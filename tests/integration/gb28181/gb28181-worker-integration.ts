@@ -716,8 +716,10 @@ try {
     // and deleted. Redelivery gets a new transport ID but keeps its DB order.
     const receiptKey = `iot:gb28181:projection:done:${projectionId}`;
     await redis.del(receiptKey);
-    const serviceSource = await Bun.file('service/features/gb28181/gb28181.processor.h').text();
-    const publishLua = serviceSource.match(
+    const projectionSource = await Bun.file(
+        'service/features/gb28181/projection/projection_stream.cpp'
+    ).text();
+    const publishLua = projectionSource.match(
         /\bkPublishProjectionScript\s*=\s*R"lua\(([\s\S]*?)\)lua"/
     )?.[1];
     assert(publishLua, 'production projection publication Lua must be available');

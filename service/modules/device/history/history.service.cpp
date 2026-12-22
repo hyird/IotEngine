@@ -136,7 +136,7 @@ ruvia::task<std::string> DeviceHistoryService::list(service::middleware::Request
     if (static_cast<bool>(requestedPage) != static_cast<bool>(requestedPageSize)) {
         service::common::fail(service::common::kValidationErrorCode, "page 与 pageSize 须同时传入；同时省略时按时间范围返回全部记录", 400);
     }
-    (void)co_await DeviceAccessService::require(c, id, DeviceAccessLevel::view, c.userId);
+    co_await DeviceAccessService::require(c, id, DeviceAccessLevel::view);
     const auto start = body.get<"startTime">().view();
     const auto end = body.get<"endTime">().view();
     const auto page = requestedPage ? std::optional<Page>(Page{ .page = static_cast<std::int64_t>(*requestedPage), .pageSize = static_cast<std::int64_t>(*requestedPageSize) })

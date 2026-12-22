@@ -1,11 +1,7 @@
-import {
-    DEVICE_TYPE_BASIC_CAPABILITIES,
-    DEVICE_TYPE_BASIC_DEFAULTS,
-    type DeviceTypeBasicConfig,
-    type Modbus,
-    type Protocol,
-} from '../protocol.types';
-import type { DeviceTypeBasicFormValues } from './device_type.types';
+import type { ProtocolType } from '../protocol.types';
+import { DEVICE_TYPE_BASIC_CAPABILITIES, DEVICE_TYPE_BASIC_DEFAULTS } from './device_type.defaults';
+import type { DeviceTypeBasicConfig, DeviceTypeBasicFormValues } from './device_type.types';
+import type { RegisterByteOrder } from './register.types';
 
 export const numberOrDefault = (value: unknown, fallback: number) => {
     const numericValue = Number(value);
@@ -14,7 +10,7 @@ export const numberOrDefault = (value: unknown, fallback: number) => {
 
 /** 按协议能力取出写入 config 的基础设置字段；不适用的字段不写入。 */
 export function buildDeviceTypeBasicConfig(
-    protocol: Protocol.Type,
+    protocol: ProtocolType,
     values: DeviceTypeBasicConfig &
         Pick<DeviceTypeBasicFormValues, 'storagePolicy' | 'storageIntervalSeconds'>
 ) {
@@ -34,7 +30,7 @@ export function buildDeviceTypeBasicConfig(
 
 /** 基础设置表单值：新增时取默认值，编辑时回填，缺省字段回填默认值。 */
 export function getDeviceTypeBasicFormValues(
-    protocol: Protocol.Type,
+    protocol: ProtocolType,
     data?: {
         name?: string;
         enabled?: boolean;
@@ -70,7 +66,7 @@ export function getDeviceTypeBasicFormValues(
 }
 
 export const ByteOrderOptions: {
-    value: Modbus.ByteOrder;
+    value: RegisterByteOrder;
     label: string;
 }[] = [
     { value: 'BIG_ENDIAN', label: 'Big-endian' },

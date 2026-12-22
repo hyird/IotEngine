@@ -310,10 +310,7 @@ target_link_libraries(iot-engine-schema PUBLIC
 iot_engine_configure_target(iot-engine-schema)
 
 add_library(iot-engine-core STATIC
-    service/assembly/assembly.lifecycle.cpp
-    service/features/access/access.processor.cpp
-    service/features/access/access.runtime.cpp
-    service/features/access/access.transport.cpp
+    service/assembly/component_lifecycle.cpp
     service/features/configuration/configuration.processor.cpp
     service/features/configuration/configuration.runtime.cpp
     service/features/derived/derived.processor.cpp
@@ -325,7 +322,19 @@ add_library(iot-engine-core STATIC
     service/features/messaging/messaging.runtime.cpp
     service/features/messaging/outbox/outbox.processor.cpp
     service/features/messaging/outbox/outbox.transport.cpp
-    service/features/observability/observability.processor.cpp
+    service/features/observability/runtime_diagnostics.cpp
+    service/features/open_access/access.runtime.cpp
+    service/features/open_access/access_audit.cpp
+    service/features/open_access/access_control.cpp
+    service/features/open_access/delivery_catalog.cpp
+    service/features/open_access/delivery_payload.cpp
+    service/features/open_access/delivery_results.cpp
+    service/features/open_access/delivery_store.cpp
+    service/features/open_access/event_dispatcher.cpp
+    service/features/open_access/mqtt.transport.cpp
+    service/features/open_access/retry_scheduler.cpp
+    service/features/open_access/target_delivery.cpp
+    service/features/open_access/webhook.transport.cpp
     service/features/packet_log/expiry/expiry.processor.cpp
     service/features/packet_log/packet_log.transport.cpp
     service/features/telemetry/latest/latest.processor.cpp
@@ -354,6 +363,8 @@ add_library(iot-engine-core STATIC
     service/modules/device/query/query.service.cpp
     service/modules/device/share/share.service.cpp
     service/modules/device_access/device_access.service.cpp
+    service/modules/device_access/device_access_policy.service.cpp
+    service/modules/device_access/device_scope_query.service.cpp
     service/modules/edge_node/access/access.service.cpp
     service/modules/edge_node/debug/debug.service.cpp
     service/modules/edge_node/debug/sessions/sessions.service.cpp
@@ -457,8 +468,8 @@ add_library(iot-engine-collector STATIC
     service/features/collector/collector.processor.cpp
     service/features/collector/collector.runtime.cpp
     service/features/collector/command/command.processor.cpp
-    service/features/collector/connection/connection.protocol.cpp
-    service/features/collector/connection/routes.runtime.cpp
+    service/features/collector/connection/connection_registry.cpp
+    service/features/collector/connection/route_registry.cpp
     service/features/collector/engine/engine.protocol.cpp
     service/features/collector/ingress/ingress.runtime.cpp
     service/features/collector/modbus/modbus.protocol.cpp
@@ -532,11 +543,20 @@ else()
 endif()
 
 add_library(iot-engine-gb28181 STATIC
+    service/features/gb28181/control/command_dispatcher.cpp
+    service/features/gb28181/control/control_port.cpp
+    service/features/gb28181/control/control_stream.cpp
     service/features/gb28181/device/device.protocol.cpp
-    service/features/gb28181/gb28181.processor.cpp
     service/features/gb28181/gb28181.runtime.cpp
     service/features/gb28181/media/media.runtime.cpp
     service/features/gb28181/media/media.transport.cpp
+    service/features/gb28181/ownership/owner_expiry.cpp
+    service/features/gb28181/ownership/owner_lease.cpp
+    service/features/gb28181/projection/config_projection.cpp
+    service/features/gb28181/projection/device_projection.cpp
+    service/features/gb28181/projection/projection_queue.cpp
+    service/features/gb28181/projection/projection_stream.cpp
+    service/features/gb28181/query/status_query.cpp
     service/features/gb28181/sip/sip.protocol.cpp
     service/features/gb28181/sip/sip.transport.cpp)
 target_link_libraries(iot-engine-gb28181
@@ -550,8 +570,11 @@ endif()
 add_library(iot-engine-runtime STATIC
     service/features/alert/alert.processor.cpp
     service/features/alert/alert.runtime.cpp
-    service/features/command/command.processor.cpp
     service/features/command/command.runtime.cpp
+    service/features/command/command_events.cpp
+    service/features/command/dispatch/command_dispatcher.cpp
+    service/features/command/result/result_projector.cpp
+    service/features/command/submission/command_submitter.cpp
     service/features/sync/sync.processor.cpp
     service/features/sync/sync.runtime.cpp)
 target_link_libraries(iot-engine-runtime PUBLIC
@@ -567,9 +590,9 @@ endif()
 
 add_library(iot-engine-main OBJECT
     service/server.cpp
-    service/assembly/assembly.collector_workers.cpp
-    service/assembly/assembly.service_workers.cpp
-    service/assembly/assembly.ports.cpp)
+    service/assembly/collector_workers.cpp
+    service/assembly/service_workers.cpp
+    service/assembly/worker_ports.cpp)
 # Give each self-registering controller its own translation unit: instantiating
 # all routes alongside the Worker runtimes exhausts MSVC's code-generation heap.
 # Auth stays in server.cpp because the Worker factory uses AuthController::port.
@@ -648,7 +671,7 @@ endif()
 iot_engine_add_test(collector-protocol LARGE
     SOURCES
         tests/unit/collector/collector-protocol-test.cpp
-    LIBRARIES iot-engine-collector iot-engine-edge
+    LIBRARIES iot-engine-runtime
     DEFINITIONS
         "IOT_TEST_REDIS_SERVER=\"${REDIS_SERVER_EXECUTABLE}\""
         "IOT_TEST_BUILD_DIRECTORY=\"${CMAKE_CURRENT_BINARY_DIR}\""

@@ -146,7 +146,7 @@ ruvia::task<void> replaceResourceShares(
 } // namespace
 
 ruvia::task<ruvia::model_boxed_array<DeviceShareItemDto>> DeviceShareService::list(service::middleware::RequestContext& c, std::string_view deviceId) {
-    (void)co_await DeviceAccessService::require(c, deviceId, DeviceAccessLevel::owner, c.userId);
+    co_await DeviceAccessService::require(c, deviceId, DeviceAccessLevel::owner);
     ruvia::db_query currentDevice;
     currentDevice.select(ruvia::db_expr::column(entities::DeviceEntity::column_name<"group_id">()))
         .from(entities::DeviceEntity::table_name())
@@ -175,7 +175,7 @@ ruvia::task<ruvia::model_boxed_array<DeviceShareItemDto>> DeviceShareService::li
 }
 
 ruvia::task<ruvia::model_boxed_array<DeviceShareTargetDto>> DeviceShareService::targets(service::middleware::RequestContext& c, std::string_view deviceId) {
-    (void)co_await DeviceAccessService::require(c, deviceId, DeviceAccessLevel::owner, c.userId);
+    co_await DeviceAccessService::require(c, deviceId, DeviceAccessLevel::owner);
     ruvia::db_query owner;
     owner.select(ruvia::db_expr::column(entities::DeviceEntity::column_name<"created_by">()))
         .from(entities::DeviceEntity::table_name())
@@ -185,11 +185,10 @@ ruvia::task<ruvia::model_boxed_array<DeviceShareTargetDto>> DeviceShareService::
 }
 
 ruvia::task<void> DeviceShareService::replace(service::middleware::RequestContext& c, std::string_view deviceId, const ReplaceDeviceSharesBody& body) {
-    auto decision =
-        co_await DeviceAccessService::require(c, deviceId, DeviceAccessLevel::owner, c.userId);
+    co_await DeviceAccessService::require(c, deviceId, DeviceAccessLevel::owner);
     auto shares = normalizeShares(body);
 
-    co_await db(c).in_transaction([&c, deviceId, &decision, &shares](ruvia::db_transaction& transaction) -> ruvia::task<void> {
+    co_await db(c).in_transaction([&c, deviceId, &shares](ruvia::db_transaction& transaction) -> ruvia::task<void> {
         co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kAcquisitionConfiguration);
         auto deviceQueryBuilder = transaction.repository<entities::DeviceEntity>().query_builder();
         deviceQueryBuilder.select({ { "created_by", sql::text(ruvia::db_expr::column(entities::DeviceEntity::column_name<"created_by">())) } }).where((ruvia::db_expr::column(entities::DeviceEntity::column_name<"id">()) == sql::uuid(deviceId)) && ruvia::db_expr::column(entities::DeviceEntity::column_name<"deleted_at">()).is_null()).lock({ .mode_ = ruvia::db_row_lock::update });
@@ -203,7 +202,7 @@ ruvia::task<void> DeviceShareService::replace(service::middleware::RequestContex
             c.worker_state<service::common::UuidV7State>(),
             "device",
             deviceId,
-            decision.actor.userId,
+            c.userId,
             "device.share.replace",
             shares
         );
@@ -212,7 +211,7 @@ ruvia::task<void> DeviceShareService::replace(service::middleware::RequestContex
 }
 
 ruvia::task<ruvia::model_boxed_array<DeviceShareItemDto>> DeviceShareService::listGroup(service::middleware::RequestContext& c, std::string_view groupId) {
-    (void)co_await DeviceAccessService::requireGroupOwner(c, groupId, c.userId);
+    co_await DeviceAccessService::requireGroupOwner(c, groupId);
     auto direct = shareRows("device_group", false);
     direct.where(ruvia::db_expr::table_column("s", "resource_id") == ruvia::db_expr::value(groupId));
     auto queryBuilder = db(c).repository<entities::DeviceGroupEntity>().query_builder("device_share");
@@ -221,7 +220,7 @@ ruvia::task<ruvia::model_boxed_array<DeviceShareItemDto>> DeviceShareService::li
 }
 
 ruvia::task<ruvia::model_boxed_array<DeviceShareTargetDto>> DeviceShareService::groupTargets(service::middleware::RequestContext& c, std::string_view groupId) {
-    (void)co_await DeviceAccessService::requireGroupOwner(c, groupId, c.userId);
+    co_await DeviceAccessService::requireGroupOwner(c, groupId);
     ruvia::db_query owner;
     owner.select(ruvia::db_expr::column(entities::DeviceGroupEntity::column_name<"created_by">()))
         .from(entities::DeviceGroupEntity::table_name())
@@ -231,9 +230,9 @@ ruvia::task<ruvia::model_boxed_array<DeviceShareTargetDto>> DeviceShareService::
 }
 
 ruvia::task<void> DeviceShareService::replaceGroup(service::middleware::RequestContext& c, std::string_view groupId, const ReplaceDeviceSharesBody& body) {
-    auto actor = co_await DeviceAccessService::requireGroupOwner(c, groupId, c.userId);
+    co_await DeviceAccessService::requireGroupOwner(c, groupId);
     auto shares = normalizeShares(body);
-    co_await db(c).in_transaction([&c, groupId, &actor, &shares](ruvia::db_transaction& transaction) -> ruvia::task<void> {
+    co_await db(c).in_transaction([&c, groupId, &shares](ruvia::db_transaction& transaction) -> ruvia::task<void> {
         co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kAcquisitionConfiguration);
         auto groupQueryBuilder = transaction.repository<entities::DeviceGroupEntity>().query_builder();
         groupQueryBuilder.select({ { "created_by", sql::text(ruvia::db_expr::column(entities::DeviceGroupEntity::column_name<"created_by">())) } }).where((ruvia::db_expr::column(entities::DeviceGroupEntity::column_name<"id">()) == sql::uuid(groupId)) && ruvia::db_expr::column(entities::DeviceGroupEntity::column_name<"deleted_at">()).is_null()).lock({ .mode_ = ruvia::db_row_lock::update });
@@ -247,7 +246,7 @@ ruvia::task<void> DeviceShareService::replaceGroup(service::middleware::RequestC
             c.worker_state<service::common::UuidV7State>(),
             "device_group",
             groupId,
-            actor.userId,
+            c.userId,
             "device_group.share.replace",
             shares
         );

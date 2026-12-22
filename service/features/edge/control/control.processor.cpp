@@ -135,4 +135,12 @@ ruvia::task<void> NodeCommandDispatcher::executeOperation(ruvia::context& contex
     co_await dispatch::enqueue(ruvia::redis(context), context.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, nodeId, service::message::edge::egressKey(nodeId), wire);
 }
 
+common::EdgeNodePort nodePort() {
+    return common::EdgeNodePort{
+        .executeNodeOperation = [](ruvia::context& c, message::edge::NodeOperation op, std::string_view nodeId, std::string_view payload) {
+            return NodeCommandDispatcher::executeOperation(c, op, nodeId, payload, c.stop_token());
+        },
+    };
+}
+
 } // namespace service::edge

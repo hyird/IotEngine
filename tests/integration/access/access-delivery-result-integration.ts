@@ -20,7 +20,7 @@ const deadlines: string[] = [];
 const barrierChannel = `${prefix}:barrier`;
 const notices: { payload: string; channel: string }[] = [];
 let barrier: (() => void) | undefined;
-const source = await Bun.file('service/features/access/access.entity.h').text();
+const source = await Bun.file('service/features/open_access/access.entity.h').text();
 function script(name: string) {
     const match = source.match(new RegExp(`\\b${name}\\s*=\\s*R"lua\\(([\\s\\S]*?)\\)lua"`));
     assert(match, `missing production Lua constant: ${name}`);

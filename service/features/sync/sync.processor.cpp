@@ -14,8 +14,8 @@
 #include "service/common/messaging/stream.h"
 #include "service/common/telemetry/parsed.message.h"
 #include "service/features/collector/collector.types.h"
-#include "service/features/command/command.processor.h"
 #include "service/features/command/command.types.h"
+#include "service/features/command/submission/command_submitter.h"
 #include "service/features/configuration/configuration.processor.h"
 #include "service/features/live/live.processor.h"
 #include "service/features/sync/sync.types.h"
@@ -209,7 +209,7 @@ ruvia::task<service::collector::ElementDefinition> targetElement(
 }
 
 ruvia::task<Outcome> write(
-    ruvia::web_worker_context& context,
+    const service::command::CommandSubmitter& submitter,
     ruvia::db_transaction& transaction,
     const Rule& rule,
     const RuleDefinition& definition,
@@ -239,7 +239,7 @@ ruvia::task<Outcome> write(
         .elements = { { rule.targetPointId, outcome.targetValue } },
     };
     try {
-        const auto commandIds = co_await service::command::CommandSubmitter::submitInTransaction(context, transaction, submission, prefetched, stop);
+        const auto commandIds = co_await submitter.submitInTransaction(transaction, submission, prefetched);
         outcome.commandId = commandIds.empty() ? std::string{} : commandIds.front();
         outcome.status = "SUBMITTED";
     } catch (const service::common::HttpError& error) {
@@ -262,8 +262,9 @@ ruvia::task<void> applyRule(
     ruvia::stop_token stop,
     const std::unordered_map<std::string, service::configuration::DeviceModel>* preloadedModels = nullptr
 ) {
-    const auto prefetched = co_await service::command::CommandSubmitter::prefetchTarget(context, rule.targetDeviceId);
-    const bool submitted = co_await ruvia::db(context, "background").in_transaction([&context, &rule, &message, &value, &prefetched, &stop, preloadedModels](ruvia::db_transaction& transaction) -> ruvia::task<bool> {
+    const service::command::CommandSubmitter submitter(context, stop);
+    const auto prefetched = co_await submitter.prefetchTarget(rule.targetDeviceId);
+    const bool submitted = co_await ruvia::db(context, "background").in_transaction([&submitter, &rule, &message, &value, &prefetched, &stop, preloadedModels](ruvia::db_transaction& transaction) -> ruvia::task<bool> {
         const auto locked = co_await lockRule(transaction, rule.id);
         if (!locked.active) {
             co_return false;
@@ -276,7 +277,7 @@ ruvia::task<void> applyRule(
             co_await recordProcessed(transaction, rule.id, message);
             co_return false;
         }
-        const auto outcome = co_await write(context, transaction, rule, locked.definition, message, value, prefetched, stop, preloadedModels);
+        const auto outcome = co_await write(submitter, transaction, rule, locked.definition, message, value, prefetched, stop, preloadedModels);
         co_await recordSynced(transaction, rule.id, message, value, outcome);
         co_return !outcome.commandId.empty();
     });
@@ -352,4 +353,11 @@ ruvia::task<void> SynchronizationProcessor::synchronize(ruvia::web_worker_contex
         }
     }
 }
+
+common::SyncControlPort controlPort() {
+    return common::SyncControlPort{
+        .refresh = &projection::refresh<ruvia::context>,
+    };
+}
+
 } // namespace service::sync

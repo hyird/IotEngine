@@ -2,7 +2,8 @@ import { useQueryClient } from '@tanstack/react-query';
 import { useCallback } from 'react';
 import * as api from '../protocol.api';
 import { getAllProtocolConfigs, protocolQueryKeys } from '../protocol.service';
-import { DEVICE_TYPE_NAME_MAX_LENGTH, type Protocol } from '../protocol.types';
+import type { CreateProtocolConfigDto, ProtocolType } from '../protocol.types';
+import { DEVICE_TYPE_NAME_MAX_LENGTH } from './device_type.defaults';
 import type { ProtocolExportItem, ProtocolImportResult } from './import_export.types';
 
 /** 生成不冲突的名称 */
@@ -20,10 +21,10 @@ function resolveNameConflict(name: string, existingNames: Set<string>): string {
     }
 }
 
-export function useProtocolConfigImport(protocol: Protocol.Type) {
+export function useProtocolConfigImport() {
     const queryClient = useQueryClient();
     return useCallback(
-        async (items: Protocol.CreateDto[]): Promise<ProtocolImportResult> => {
+        async (items: CreateProtocolConfigDto[]): Promise<ProtocolImportResult> => {
             // 数据库按全协议范围约束名称唯一，必须加载全部协议名称后再处理冲突。
             const existingList = await getAllProtocolConfigs(undefined, { _silent: true });
             const existingNames = new Set(existingList.map((config) => config.name));
@@ -39,14 +40,7 @@ export function useProtocolConfigImport(protocol: Protocol.Type) {
                     result.renamed.push(`${item.name} → ${finalName}`);
                 }
                 try {
-                    await api.create(
-                        {
-                            ...item,
-                            protocol,
-                            name: finalName,
-                        } as Protocol.CreateDto,
-                        { _silent: true }
-                    );
+                    await api.create({ ...item, name: finalName }, { _silent: true });
                     existingNames.add(finalName);
                     result.success++;
                 } catch (e) {
@@ -60,15 +54,13 @@ export function useProtocolConfigImport(protocol: Protocol.Type) {
             await queryClient.invalidateQueries({ queryKey: protocolQueryKeys.all });
             return result;
         },
-        [protocol, queryClient]
+        [queryClient]
     );
 }
 
-export async function loadProtocolExportData<P extends Protocol.Type = Protocol.Type>(
-    protocol: P
+export async function loadProtocolExportData(
+    protocol: ProtocolType
 ): Promise<ProtocolExportItem[]> {
-    const configs = await getAllProtocolConfigs<P>({ protocol }, { _silent: true });
-    return configs.map(
-        ({ id: _id, created_at: _c, updated_at: _u, ...rest }) => rest as ProtocolExportItem
-    );
+    const configs = await getAllProtocolConfigs(protocol, { _silent: true });
+    return configs.map(({ id: _id, created_at: _c, updated_at: _u, ...rest }) => rest);
 }

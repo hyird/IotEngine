@@ -1,11 +1,12 @@
-import { DEVICE_TYPE_BASIC_DEFAULTS, type Protocol } from '../protocol.types';
+import type { ProtocolConfigItem } from '../protocol.types';
+import { DEVICE_TYPE_BASIC_DEFAULTS } from '../shared/device_type.defaults';
 import { legacyRequiredPointIds } from './command.schema';
 import { compileMqttTemplate } from './compile.schema';
 import type { MqttEditorSeed, MqttTemplateDraft } from './editor.types';
 import { mqttTemplateDraft } from './migrate.schema';
 
 export function buildMqttEditorSeed(
-    item?: Protocol.ItemFor<'MQTT'>,
+    item?: ProtocolConfigItem<'MQTT'>,
     initialTab = 'points',
     pointId?: string
 ): MqttEditorSeed {

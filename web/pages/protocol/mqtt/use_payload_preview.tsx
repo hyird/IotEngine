@@ -2,7 +2,7 @@ import { Alert, Button, Collapse, Empty, Form, Input, Table } from 'antd';
 import { useCallback, useRef, useState } from 'react';
 import { JsonEditor } from '@/components/json_editor';
 import { createUuid } from '@/utils/uuid';
-import type { MqttConfig, MqttPreviewResult } from '../protocol.types';
+import type { MqttConfig, MqttPreviewResult } from './mqtt.types';
 import { useMqttPayloadPreview } from './preview.service';
 
 export function usePayloadPreview(compile: () => MqttConfig) {

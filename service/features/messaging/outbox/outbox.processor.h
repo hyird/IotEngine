@@ -11,7 +11,7 @@
 #include <ruvia/web_worker.h>
 
 #include "service/features/messaging/messaging.config.h"
-#include "service/features/observability/observability.processor.h"
+#include "service/features/observability/runtime_diagnostics.h"
 
 namespace service::messaging::outbox {
 

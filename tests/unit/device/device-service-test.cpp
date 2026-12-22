@@ -10,7 +10,7 @@
 
 #include "service/modules/device/device.types.h"
 #include "service/modules/device/history/history.service.h"
-#include "service/modules/device_access/device_access.service.h"
+#include "service/modules/device_access/device_access_policy.service.h"
 
 namespace {
 void require(bool condition, const char* message) {
@@ -30,7 +30,7 @@ void verifyDeviceCapabilities() {
             actor.canShare = (permissions & 4) != 0;
             actor.canCommand = (permissions & 8) != 0;
             for (const bool remoteControl : { false, true }) {
-                const auto result = DeviceAccessService::capabilities(actor, level, remoteControl);
+                const auto result = DeviceAccessPolicy::capabilities(actor, level, remoteControl);
                 const bool owner = level == DeviceAccessLevel::owner;
                 const bool operatorAccess = owner || level == DeviceAccessLevel::operate;
                 require(result.canEdit == (owner && actor.canEdit), "edit requires ownership and permission");
@@ -40,13 +40,19 @@ void verifyDeviceCapabilities() {
             }
         }
     }
-    require(DeviceAccessService::rank("0") == DeviceAccessLevel::none, "none rank");
-    require(DeviceAccessService::rank("1") == DeviceAccessLevel::view, "view rank");
-    require(DeviceAccessService::rank("2") == DeviceAccessLevel::operate, "operate rank");
-    require(DeviceAccessService::rank("4") == DeviceAccessLevel::owner, "owner rank");
-    for (const auto invalid : { "", "-1", "1junk", "nan", "9999999999999999999999999" }) {
-        require(DeviceAccessService::rank(invalid) == DeviceAccessLevel::none, "invalid rank must not grant access");
+    require(DeviceAccessPolicy::rank("0") == DeviceAccessLevel::none, "none rank");
+    require(DeviceAccessPolicy::rank("1") == DeviceAccessLevel::view, "view rank");
+    require(DeviceAccessPolicy::rank("2") == DeviceAccessLevel::operate, "operate rank");
+    require(DeviceAccessPolicy::rank("4") == DeviceAccessLevel::owner, "owner rank");
+    for (const auto invalid : { "", "-1", "3", "1junk", "nan", "9999999999999999999999999" }) {
+        require(DeviceAccessPolicy::rank(invalid) == DeviceAccessLevel::none, "invalid rank must not grant access");
     }
+    DeviceActor creator;
+    creator.userId = "creator";
+    require(DeviceAccessPolicy::ownsGroup(creator, "creator"), "creator must own their group");
+    require(!DeviceAccessPolicy::ownsGroup(creator, "other"), "unrelated users cannot own a group");
+    creator.superadmin = true;
+    require(DeviceAccessPolicy::ownsGroup(creator, "other"), "superadmin can manage another user's group");
 }
 
 bool packetRejected(std::string_view json) {

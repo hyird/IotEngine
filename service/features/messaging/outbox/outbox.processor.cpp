@@ -44,7 +44,7 @@
 #include "service/features/messaging/messaging.config.h"
 #include "service/features/messaging/messaging.entity.h"
 #include "service/features/messaging/messaging.transport.h"
-#include "service/features/observability/observability.processor.h"
+#include "service/features/observability/runtime_diagnostics.h"
 #include "service/features/packet_log/expiry/expiry.processor.h"
 #include "service/infra/logging/log.h"
 #include "service/infra/redis/commands.h"

@@ -1,14 +1,13 @@
 #pragma once
 
 #include <cstdint>
-#include <functional>
-#include <map>
 #include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "service/features/collector/collector.types.h"
+#include "service/features/collector/connection/device_bindings.types.h"
 
 namespace service::collector {
 
@@ -35,9 +34,9 @@ struct ProtocolSessionRefresh {
     std::string connectionId;
     std::vector<ProtocolAction> retiredActions;
     std::vector<ProtocolAction> startedActions;
+    std::uint64_t retiredEpoch = 0;
+    std::uint64_t sessionEpoch = 0;
 };
-
-using DeviceRoutes = std::map<std::string, std::uint64_t, std::less<>>;
 
 struct DebugPacketIdentity {
     std::string_view linkId;
@@ -46,7 +45,7 @@ struct DebugPacketIdentity {
     std::string_view knownDevice;
     bool deviceOnly = false;
     std::span<const std::uint8_t> bytes;
-    const DeviceRoutes* boundDevices = nullptr;
+    const DeviceBindings* boundDevices = nullptr;
 };
 
 } // namespace service::collector

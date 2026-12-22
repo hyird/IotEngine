@@ -488,4 +488,12 @@ ruvia::task<void> TerminalProcessor::saveTerminalClose(ruvia::upgraded_context& 
     co_await saveTerminalFrame(c, session, id, frame);
 }
 
+common::EdgeTerminalPort terminalPort() {
+    return common::EdgeTerminalPort{
+        .executeTerminalOperation = [](ruvia::upgraded_context& c, std::string_view op, const message::terminal::Request& req) {
+            return TerminalProcessor::executeBrowserOperation(c, op, req, c.stop_token());
+        },
+    };
+}
+
 } // namespace service::edge::terminal_state

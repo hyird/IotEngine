@@ -35,6 +35,8 @@
 #include "service/modules/device/device.entity.h"
 #include "service/modules/device/external_io/external_io.service.h"
 #include "service/modules/device_access/device_access.service.h"
+#include "service/modules/device_access/device_access_policy.service.h"
+#include "service/modules/device_access/device_scope_query.service.h"
 #include "service/modules/edge_node/edge_node.tables.entity.h"
 #include "service/modules/link/link.tables.entity.h"
 #include "service/modules/protocol/protocol.types.h"
@@ -201,9 +203,8 @@ void selectItemColumns(ruvia::db_query_builder<entities::DeviceEntity>& target) 
         .from_function(ruvia::db_expr::call("jsonb_array_elements", { functions }), "function", { .columns_ = sourceColumns7 });
     const auto protocolElementCount = ruvia::db_expr::case_when({ { entities::DeviceModelEntity::column<"protocol">("p").to_expr() == "Modbus", ruvia::db_expr::call("jsonb_array_length", { ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get(protocolConfig, "registers"), emptyArray }) }) }, { entities::DeviceModelEntity::column<"protocol">("p").to_expr() == "S7", ruvia::db_expr::call("jsonb_array_length", { ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get(protocolConfig, "areas"), emptyArray }) }) } }, ruvia::db_expr::case_when({ { entities::DeviceModelEntity::column<"protocol">("p").to_expr() == "SL651", ruvia::db_expr::coalesce({ ruvia::db_expr::subquery(functionCount.query()), sql::integer(0) }) } }, ruvia::db_expr::call("jsonb_array_length", { ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get(protocolConfig, "points"), emptyArray }) })));
 
-    target.select({ { "id", sql::text(entities::DeviceEntity::column<"id">("d").to_expr()) }, entities::DeviceEntity::column<"name">("d").select(), { "device_code", ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get_text(protocolParams, "device_code"), ruvia::db_expr::value("") }) }, { "link_id", sql::text(entities::DeviceEntity::column<"link_id">("d").to_expr()) }, { "target_id", nullableJsonText("target_id") }, { "protocol_config_id", sql::text(entities::DeviceEntity::column<"protocol_config_id">("d").to_expr()) }, { "group_id", sql::text(entities::DeviceEntity::column<"group_id">("d").to_expr()) }, entities::DeviceEntity::column<"status">("d").select(), { "online_timeout", onlineTimeout }, { "remote_control", DeviceAccessService::remoteControlEnabled(protocolParams) }, { "modbus_mode", nullableJsonText("modbus_mode") }, { "slave_id", nullableJsonText("slave_id") }, { "timezone", timezone }, { "heartbeat_mode", ruvia::pg_expr::json_path_text(protocolParams, { "heartbeat", "mode" }) }, { "heartbeat_content", ruvia::pg_expr::json_path_text(protocolParams, { "heartbeat", "content" }) }, { "registration_mode", ruvia::pg_expr::json_path_text(protocolParams, { "registration", "mode" }) }, { "registration_content", ruvia::pg_expr::json_path_text(protocolParams, { "registration", "content" }) }, entities::DeviceEntity::column<"remark">("d").coalesce(""), { "created_by", sql::text(entities::DeviceEntity::column<"created_by">("d").to_expr()) }, { "created_at", ruvia::db_expr::call("iot_utc_timestamp", { entities::DeviceEntity::column<"created_at">("d").to_expr() }) }, { "updated_at", ruvia::db_expr::call("iot_utc_timestamp", { entities::DeviceEntity::column<"updated_at">("d").to_expr() }) }, service::link::entities::LinkEntity::column<"name">("l").coalesce("", "link_name"), { "link_mode", ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get_text(endpoint, "mode"), ruvia::db_expr::value("") }) }, service::link::entities::LinkEntity::column<"protocol">("l").coalesce(""), entities::DeviceModelEntity::column<"name">("p").coalesce("", "protocol_name"), entities::DeviceModelEntity::column<"protocol">("p").coalesce("", "protocol_type"), { "read_interval", ruvia::db_expr::null_if(ruvia::pg_expr::json_get_text(protocolConfig, "readInterval"), ruvia::db_expr::value("")) }, { "storage_policy", ruvia::db_expr::null_if(ruvia::pg_expr::json_get_text(protocolConfig, "storagePolicy"), ruvia::db_expr::value("")) }, { "element_count", protocolElementCount }, { "access_rank", ruvia::db_expr::table_column("d", kAccessRankColumn) }, { "edge_node_id", ruvia::db_expr::case_when({ { edgeExecution, sql::text(service::link::entities::LinkEntity::column<"edge_node_id">("l").to_expr()) } }) }, service::edge_node::entities::EdgeNodeEntity::column<"name">("en").coalesce("", "edge_node_name"), service::edge_node::entities::EdgeNodeEntity::column<"imei">("en").coalesce(""), { "edge_transport", ruvia::db_expr::case_when({ { edgeExecution, ruvia::db_expr::null_if(ruvia::pg_expr::json_get_text(endpoint, "transport"), ruvia::db_expr::value("")) } }) }, { "edge_interface", ruvia::db_expr::case_when({ { edgeExecution, ruvia::db_expr::null_if(ruvia::pg_expr::json_get_text(endpoint, "interface"), ruvia::db_expr::value("")) } }) }, { "edge_mode", ruvia::db_expr::case_when({ { edgeExecution, ruvia::db_expr::null_if(ruvia::pg_expr::json_get_text(endpoint, "mode"), ruvia::db_expr::value("")) } }) }, { "edge_ip", ruvia::db_expr::case_when({ { edgeExecution, ruvia::db_expr::null_if(ruvia::pg_expr::json_get_text(endpoint, "ip"), ruvia::db_expr::value("")) } }) }, { "edge_port", ruvia::db_expr::case_when({ { edgeExecution, ruvia::db_expr::null_if(ruvia::pg_expr::json_get_text(endpoint, "port"), ruvia::db_expr::value("")) } }) }, { "serial_baud_rate", ruvia::db_expr::case_when({ { edgeExecution, ruvia::db_expr::null_if(ruvia::pg_expr::json_get_text(endpoint, "baud_rate"), ruvia::db_expr::value("")) } }) }, { "serial_data_bits", ruvia::db_expr::case_when({ { edgeExecution, ruvia::db_expr::null_if(ruvia::pg_expr::json_get_text(endpoint, "data_bits"), ruvia::db_expr::value("")) } }) }, { "serial_stop_bits", ruvia::db_expr::case_when({ { edgeExecution, ruvia::db_expr::null_if(ruvia::pg_expr::json_get_text(endpoint, "stop_bits"), ruvia::db_expr::value("")) } }) }, { "serial_parity", ruvia::db_expr::case_when({ { edgeExecution, ruvia::db_expr::null_if(ruvia::pg_expr::json_get_text(endpoint, "parity"), ruvia::db_expr::value("")) } }) }, entities::DeviceEntity::column<"debug_enabled">("d").select(), { "link_debug_enabled", ruvia::db_expr::coalesce({ service::link::entities::LinkEntity::column<"debug_enabled">("l").to_expr(), sql::boolean(false) }) }, { "parameters", ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get(protocolParams, "parameters"), ruvia::db_expr::value("{}").cast(ruvia::db_data_type::jsonb) }) }, { "config", ruvia::db_expr::coalesce({ entities::DeviceModelEntity::column<"config">("p").to_expr(), ruvia::db_expr::value("{}").cast(ruvia::db_data_type::jsonb) }) }, { "sort_order", sortOrderExpression(protocolParams) } });
-    target.from_cte("scoped_device")
-        .join<service::link::entities::LinkEntity>(ruvia::db_join_type::left, "l", service::link::entities::LinkEntity::column<"id">("l") == entities::DeviceEntity::column<"link_id">("d"))
+    target.select({ { "id", sql::text(entities::DeviceEntity::column<"id">("d").to_expr()) }, entities::DeviceEntity::column<"name">("d").select(), { "device_code", ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get_text(protocolParams, "device_code"), ruvia::db_expr::value("") }) }, { "link_id", sql::text(entities::DeviceEntity::column<"link_id">("d").to_expr()) }, { "target_id", nullableJsonText("target_id") }, { "protocol_config_id", sql::text(entities::DeviceEntity::column<"protocol_config_id">("d").to_expr()) }, { "group_id", sql::text(entities::DeviceEntity::column<"group_id">("d").to_expr()) }, entities::DeviceEntity::column<"status">("d").select(), { "online_timeout", onlineTimeout }, { "remote_control", DeviceScopeQuery::remoteControlEnabled(protocolParams) }, { "modbus_mode", nullableJsonText("modbus_mode") }, { "slave_id", nullableJsonText("slave_id") }, { "timezone", timezone }, { "heartbeat_mode", ruvia::pg_expr::json_path_text(protocolParams, { "heartbeat", "mode" }) }, { "heartbeat_content", ruvia::pg_expr::json_path_text(protocolParams, { "heartbeat", "content" }) }, { "registration_mode", ruvia::pg_expr::json_path_text(protocolParams, { "registration", "mode" }) }, { "registration_content", ruvia::pg_expr::json_path_text(protocolParams, { "registration", "content" }) }, entities::DeviceEntity::column<"remark">("d").coalesce(""), { "created_by", sql::text(entities::DeviceEntity::column<"created_by">("d").to_expr()) }, { "created_at", ruvia::db_expr::call("iot_utc_timestamp", { entities::DeviceEntity::column<"created_at">("d").to_expr() }) }, { "updated_at", ruvia::db_expr::call("iot_utc_timestamp", { entities::DeviceEntity::column<"updated_at">("d").to_expr() }) }, service::link::entities::LinkEntity::column<"name">("l").coalesce("", "link_name"), { "link_mode", ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get_text(endpoint, "mode"), ruvia::db_expr::value("") }) }, service::link::entities::LinkEntity::column<"protocol">("l").coalesce(""), entities::DeviceModelEntity::column<"name">("p").coalesce("", "protocol_name"), entities::DeviceModelEntity::column<"protocol">("p").coalesce("", "protocol_type"), { "read_interval", ruvia::db_expr::null_if(ruvia::pg_expr::json_get_text(protocolConfig, "readInterval"), ruvia::db_expr::value("")) }, { "storage_policy", ruvia::db_expr::null_if(ruvia::pg_expr::json_get_text(protocolConfig, "storagePolicy"), ruvia::db_expr::value("")) }, { "element_count", protocolElementCount }, { "access_rank", DeviceScopeQuery::accessRank("d") }, { "edge_node_id", ruvia::db_expr::case_when({ { edgeExecution, sql::text(service::link::entities::LinkEntity::column<"edge_node_id">("l").to_expr()) } }) }, service::edge_node::entities::EdgeNodeEntity::column<"name">("en").coalesce("", "edge_node_name"), service::edge_node::entities::EdgeNodeEntity::column<"imei">("en").coalesce(""), { "edge_transport", ruvia::db_expr::case_when({ { edgeExecution, ruvia::db_expr::null_if(ruvia::pg_expr::json_get_text(endpoint, "transport"), ruvia::db_expr::value("")) } }) }, { "edge_interface", ruvia::db_expr::case_when({ { edgeExecution, ruvia::db_expr::null_if(ruvia::pg_expr::json_get_text(endpoint, "interface"), ruvia::db_expr::value("")) } }) }, { "edge_mode", ruvia::db_expr::case_when({ { edgeExecution, ruvia::db_expr::null_if(ruvia::pg_expr::json_get_text(endpoint, "mode"), ruvia::db_expr::value("")) } }) }, { "edge_ip", ruvia::db_expr::case_when({ { edgeExecution, ruvia::db_expr::null_if(ruvia::pg_expr::json_get_text(endpoint, "ip"), ruvia::db_expr::value("")) } }) }, { "edge_port", ruvia::db_expr::case_when({ { edgeExecution, ruvia::db_expr::null_if(ruvia::pg_expr::json_get_text(endpoint, "port"), ruvia::db_expr::value("")) } }) }, { "serial_baud_rate", ruvia::db_expr::case_when({ { edgeExecution, ruvia::db_expr::null_if(ruvia::pg_expr::json_get_text(endpoint, "baud_rate"), ruvia::db_expr::value("")) } }) }, { "serial_data_bits", ruvia::db_expr::case_when({ { edgeExecution, ruvia::db_expr::null_if(ruvia::pg_expr::json_get_text(endpoint, "data_bits"), ruvia::db_expr::value("")) } }) }, { "serial_stop_bits", ruvia::db_expr::case_when({ { edgeExecution, ruvia::db_expr::null_if(ruvia::pg_expr::json_get_text(endpoint, "stop_bits"), ruvia::db_expr::value("")) } }) }, { "serial_parity", ruvia::db_expr::case_when({ { edgeExecution, ruvia::db_expr::null_if(ruvia::pg_expr::json_get_text(endpoint, "parity"), ruvia::db_expr::value("")) } }) }, entities::DeviceEntity::column<"debug_enabled">("d").select(), { "link_debug_enabled", ruvia::db_expr::coalesce({ service::link::entities::LinkEntity::column<"debug_enabled">("l").to_expr(), sql::boolean(false) }) }, { "parameters", ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get(protocolParams, "parameters"), ruvia::db_expr::value("{}").cast(ruvia::db_data_type::jsonb) }) }, { "config", ruvia::db_expr::coalesce({ entities::DeviceModelEntity::column<"config">("p").to_expr(), ruvia::db_expr::value("{}").cast(ruvia::db_data_type::jsonb) }) }, { "sort_order", sortOrderExpression(protocolParams) } });
+    target.join<service::link::entities::LinkEntity>(ruvia::db_join_type::left, "l", service::link::entities::LinkEntity::column<"id">("l") == entities::DeviceEntity::column<"link_id">("d"))
         .join<service::edge_node::entities::EdgeNodeEntity>(ruvia::db_join_type::left, "en", service::edge_node::entities::EdgeNodeEntity::column<"id">("en") == service::link::entities::LinkEntity::column<"edge_node_id">("l"))
         .join<entities::DeviceModelEntity>(ruvia::db_join_type::inner, "p", entities::DeviceModelEntity::column<"device_id">("p") == entities::DeviceEntity::column<"id">("d"));
 }
@@ -278,9 +279,9 @@ void fillItem(DeviceItemDto& item, const entities::DeviceDetails& row, const Dev
     if (!row.is_null<"storage_policy">()) {
         item.set<"storagePolicy">(row.get<"storage_policy">());
     }
-    const auto capabilities = DeviceAccessService::capabilities(
+    const auto capabilities = DeviceAccessPolicy::capabilities(
         actor,
-        DeviceAccessService::rank(row.get<"access_rank">()),
+        DeviceAccessPolicy::rank(row.get<"access_rank">()),
         row.get<"remote_control">()
     );
     item.set<"elementCount">(row.get<"element_count">());
@@ -598,11 +599,10 @@ ruvia::task<DevicePageDataDto> DeviceQueryService::list(service::middleware::Req
         result.set<"list">(ruvia::model_boxed_array<DeviceItemDto>{}).set<"total">(0);
         co_return result;
     }
-    const auto actor = co_await DeviceAccessService::actor(c, c.userId);
-    auto queryBuilder = db(c).repository<entities::DeviceEntity>().query_builder("d");
-    DeviceAccessService::addScopedDevicesCtes(queryBuilder, actor);
+    const auto actor = co_await DeviceAccessService::actor(c);
+    auto queryBuilder = DeviceScopeQuery::visibleDevices(db(c), actor, "d");
     selectItemColumns(queryBuilder);
-    queryBuilder.where(ruvia::db_expr::table_column("d", kAccessRankColumn) > sql::integer(0)).order_by(entities::DeviceEntity::column<"group_id">("d").to_expr(), ruvia::order_direction::asc, ruvia::db_nulls_order::last).add_order_by(sortOrderExpression(entities::DeviceEntity::column<"protocol_params">("d").to_expr())).add_order_by(entities::DeviceEntity::column<"created_at">("d").asc()).add_order_by(entities::DeviceEntity::column<"id">("d").asc());
+    queryBuilder.order_by(entities::DeviceEntity::column<"group_id">("d").to_expr(), ruvia::order_direction::asc, ruvia::db_nulls_order::last).add_order_by(sortOrderExpression(entities::DeviceEntity::column<"protocol_params">("d").to_expr())).add_order_by(entities::DeviceEntity::column<"created_at">("d").asc()).add_order_by(entities::DeviceEntity::column<"id">("d").asc());
     if (onlyIds) {
         queryBuilder.and_where(entities::DeviceEntity::column<"id">("d").in(ids));
     }
@@ -626,15 +626,14 @@ ruvia::task<DeviceRealtimePageDto> DeviceQueryService::realtime(service::middlew
         result.set<"list">(ruvia::model_boxed_array<DeviceRealtimeDto>{}).set<"total">(0);
         co_return result;
     }
-    const auto actor = co_await DeviceAccessService::actor(c, c.userId);
-    auto queryBuilder = db(c).repository<entities::DeviceEntity>().query_builder("d");
-    DeviceAccessService::addScopedDevicesCtes(queryBuilder, actor);
+    const auto actor = co_await DeviceAccessService::actor(c);
+    auto queryBuilder = DeviceScopeQuery::visibleDevices(db(c), actor, "d");
     const auto executionIsEdge = service::link::entities::LinkEntity::column<"execution">("l").to_expr() == "edge";
 
     using Link = service::link::entities::LinkEntity;
     const auto collectorModbus = (Link::column<"execution">("l").to_expr() == "collector") && (Link::column<"protocol">("l").to_expr() == "Modbus");
     const auto requiresRoute = view == RealtimeView::ModbusGateway ? ruvia::db_expr::coalesce({ collectorModbus, ruvia::db_expr::value(false) }) : ruvia::db_expr::value(false);
-    queryBuilder.select({ { "id", sql::text(entities::DeviceEntity::column<"id">("d").to_expr()) }, { "device_code", ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get_text(entities::DeviceEntity::column<"protocol_params">("d").to_expr(), "device_code"), ruvia::db_expr::value("") }) }, { "remote_control", DeviceAccessService::remoteControlEnabled(entities::DeviceEntity::column<"protocol_params">("d").to_expr()) }, { "access_rank", ruvia::db_expr::table_column("d", kAccessRankColumn) }, { "edge_node_id", ruvia::db_expr::case_when({ { executionIsEdge, sql::text(Link::column<"edge_node_id">("l").to_expr()) } }) }, { "edge_transport", ruvia::db_expr::case_when({ { executionIsEdge, ruvia::pg_expr::json_get_text(Link::column<"endpoint">("l").to_expr(), "transport") } }) }, { "requires_route", requiresRoute } }).from_cte("scoped_device").join<Link>(ruvia::db_join_type::left, "l", Link::column<"id">("l") == entities::DeviceEntity::column<"link_id">("d")).where(ruvia::db_expr::table_column("d", kAccessRankColumn) > sql::integer(0)).order_by(entities::DeviceEntity::column<"id">("d").asc());
+    queryBuilder.select({ { "id", sql::text(entities::DeviceEntity::column<"id">("d").to_expr()) }, { "device_code", ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get_text(entities::DeviceEntity::column<"protocol_params">("d").to_expr(), "device_code"), ruvia::db_expr::value("") }) }, { "remote_control", DeviceScopeQuery::remoteControlEnabled(entities::DeviceEntity::column<"protocol_params">("d").to_expr()) }, { "access_rank", DeviceScopeQuery::accessRank("d") }, { "edge_node_id", ruvia::db_expr::case_when({ { executionIsEdge, sql::text(Link::column<"edge_node_id">("l").to_expr()) } }) }, { "edge_transport", ruvia::db_expr::case_when({ { executionIsEdge, ruvia::pg_expr::json_get_text(Link::column<"endpoint">("l").to_expr(), "transport") } }) }, { "requires_route", requiresRoute } }).join<Link>(ruvia::db_join_type::left, "l", Link::column<"id">("l") == entities::DeviceEntity::column<"link_id">("d")).order_by(entities::DeviceEntity::column<"id">("d").asc());
     if (onlyIds) {
         queryBuilder.and_where(entities::DeviceEntity::column<"id">("d").in(ids));
     }
@@ -646,9 +645,9 @@ ruvia::task<DeviceRealtimePageDto> DeviceQueryService::realtime(service::middlew
     ruvia::model_boxed_array<DeviceRealtimeDto> items{};
     std::map<std::string, DeviceRealtimeDto*, std::less<>> itemsById;
     for (const auto& row : rows) {
-        const auto capabilities = DeviceAccessService::capabilities(
+        const auto capabilities = DeviceAccessPolicy::capabilities(
             actor,
-            DeviceAccessService::rank(row.get<"access_rank">()),
+            DeviceAccessPolicy::rank(row.get<"access_rank">()),
             row.get<"remote_control">()
         );
         auto& item = items.emplace_back();
@@ -734,11 +733,10 @@ ruvia::task<std::vector<std::string>> DeviceQueryService::devicesReferencing(
 }
 
 ruvia::task<DeviceItemDto> DeviceQueryService::load(service::middleware::RequestContext& c, std::string_view id, MqttPointBindings* bindings) {
-    const auto actor = co_await DeviceAccessService::actor(c, c.userId);
-    auto queryBuilder = db(c).repository<entities::DeviceEntity>().query_builder("d");
-    DeviceAccessService::addScopedDevicesCtes(queryBuilder, actor);
+    const auto actor = co_await DeviceAccessService::actor(c);
+    auto queryBuilder = DeviceScopeQuery::visibleDevices(db(c), actor, "d");
     selectItemColumns(queryBuilder);
-    queryBuilder.where((entities::DeviceEntity::column<"id">("d").to_expr() == sql::uuid(id)) && (ruvia::db_expr::table_column("d", kAccessRankColumn) > sql::integer(0)));
+    queryBuilder.where(entities::DeviceEntity::column<"id">("d").to_expr() == sql::uuid(id));
     const auto row = co_await queryBuilder.get_first<entities::DeviceDetails>();
     if (!row) {
         service::common::fail(18001, "设备不存在", 404);
@@ -754,17 +752,20 @@ ruvia::task<DeviceItemDto> DeviceQueryService::load(service::middleware::Request
 }
 
 ruvia::task<ruvia::model_boxed_array<DeviceOptionDto>> DeviceQueryService::options(service::middleware::RequestContext& c) {
-    const auto actor = co_await DeviceAccessService::actor(c, c.userId);
-    auto queryBuilder = db(c).repository<entities::DeviceEntity>().query_builder("scoped_device");
-    DeviceAccessService::addScopedDevicesCtes(queryBuilder, actor);
+    const auto actor = co_await DeviceAccessService::actor(c);
+    auto queryBuilder = DeviceScopeQuery::visibleDevices(db(c), actor, "d");
 
-    queryBuilder.select({ { "id", sql::text(ruvia::db_expr::column(entities::DeviceEntity::column_name<"id">())) }, { "name", ruvia::db_expr::column(entities::DeviceEntity::column_name<"name">()) }, { "device_code", ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get_text(ruvia::db_expr::column(entities::DeviceEntity::column_name<"protocol_params">()), "device_code"), ruvia::db_expr::value("") }) }, { "remote_control", DeviceAccessService::remoteControlEnabled(ruvia::db_expr::column(entities::DeviceEntity::column_name<"protocol_params">())) }, { "access_rank", ruvia::db_expr::column(kAccessRankColumn) } }).from_cte("scoped_device").where((ruvia::db_expr::column(kAccessRankColumn) > sql::integer(0)) && (ruvia::db_expr::column(entities::DeviceEntity::column_name<"status">()) == ruvia::db_expr::value("enabled"))).order_by(ruvia::db_expr::column(entities::DeviceEntity::column_name<"name">()));
+    using Device = entities::DeviceEntity;
+    const auto params = Device::column<"protocol_params">("d").to_expr();
+    queryBuilder.select({ { "id", sql::text(Device::column<"id">("d").to_expr()) }, Device::column<"name">("d").select(), { "device_code", ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get_text(params, "device_code"), ruvia::db_expr::value("") }) }, { "remote_control", DeviceScopeQuery::remoteControlEnabled(params) }, { "access_rank", DeviceScopeQuery::accessRank("d") } })
+        .where(Device::column<"status">("d").to_expr() == ruvia::db_expr::value("enabled"))
+        .order_by(Device::column<"name">("d").asc());
     const auto rows = co_await queryBuilder.get_many<entities::DeviceOption>();
     ruvia::model_boxed_array<DeviceOptionDto> result{};
     for (const auto& row : rows) {
-        const auto capabilities = DeviceAccessService::capabilities(
+        const auto capabilities = DeviceAccessPolicy::capabilities(
             actor,
-            DeviceAccessService::rank(row.get<"access_rank">()),
+            DeviceAccessPolicy::rank(row.get<"access_rank">()),
             row.get<"remote_control">()
         );
         auto& item = result.emplace_back();

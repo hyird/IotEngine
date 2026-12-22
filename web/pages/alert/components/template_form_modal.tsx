@@ -4,7 +4,7 @@ import { AutoComplete, Button, Form, Input, InputNumber, Select, Spin } from 'an
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { FormModal } from '@/components/form_modal';
 import { useProtocolConfigDetail, useProtocolConfigOptions } from '../../protocol/protocol.service';
-import type { Protocol } from '../../protocol/protocol.types';
+import type { ProtocolType } from '../../protocol/protocol.types';
 import type { Alert } from '../alert.types';
 import {
     ConditionEditor,
@@ -54,10 +54,10 @@ export function AlertTemplateFormModal({
 }: AlertTemplateFormModalProps) {
     const [form] = Form.useForm<TemplateFormValues>();
     const [conditions, setConditions] = useState<EditableCondition[]>([]);
-    const [protocolType, setProtocolType] = useState<Protocol.Type | ''>('');
+    const [protocolType, setProtocolType] = useState<ProtocolType | ''>('');
     const initializedKeyRef = useRef<string | null>(null);
     // 根据协议类型获取配置选项列表
-    const { data: configOptionsData } = useProtocolConfigOptions(protocolType as Protocol.Type, {
+    const { data: configOptionsData } = useProtocolConfigOptions(protocolType as ProtocolType, {
         enabled: open && !!protocolType,
     });
     const configOptions = configOptionsData?.list ?? [];
@@ -84,7 +84,7 @@ export function AlertTemplateFormModal({
         initializedKeyRef.current = targetKey;
         if (editing && editingDetail) {
             if (editingDetail.protocol_config_id && editing.protocol_type) {
-                setProtocolType(editing.protocol_type as Protocol.Type);
+                setProtocolType(editing.protocol_type as ProtocolType);
             } else {
                 setProtocolType('');
             }

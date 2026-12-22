@@ -8,6 +8,7 @@
 #include <ruvia/task.h>
 
 #include "service/common/edge/edge.message.h"
+#include "service/common/edge/operations.port.h"
 #include "service/features/edge/edge.protocol.h"
 #include "service/features/edge/terminal/terminal.types.h"
 
@@ -25,5 +26,7 @@ class TerminalProcessor final {
     static ruvia::task<void> saveTerminalOpened(ruvia::upgraded_context& c, const ConnectionIdentity& session, const pb::TerminalOpened& opened);
     static ruvia::task<void> saveTerminalClose(ruvia::upgraded_context& c, const ConnectionIdentity& session, const pb::TerminalClose& close);
 };
+
+[[nodiscard]] common::EdgeTerminalPort terminalPort();
 
 } // namespace service::edge::terminal_state

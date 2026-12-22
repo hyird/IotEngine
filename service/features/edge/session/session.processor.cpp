@@ -49,8 +49,10 @@ bool SessionDispatcher::failed() const noexcept {
 
 void SessionDispatcher::failSessions(std::string_view reason) noexcept {
     failed_ = true;
-    for (auto& [nodeId, target] : sessions_) {
-        (void)nodeId;
+    // Socket abort can synchronously unregister the session or its peers.
+    while (!sessions_.empty()) {
+        auto session = sessions_.extract(sessions_.begin());
+        auto& target = session.mapped();
         try {
             if (target.failure) {
                 target.failure(reason);

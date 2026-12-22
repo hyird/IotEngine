@@ -1,9 +1,16 @@
-import { DEVICE_TYPE_BASIC_DEFAULTS, type S7 } from '../protocol.types';
 import { buildDeviceTypeBasicConfig, getDeviceTypeBasicFormValues } from '../shared/device_type';
+import { DEVICE_TYPE_BASIC_DEFAULTS } from '../shared/device_type.defaults';
 import type { PlcConnectionPreset, S7DeviceTypeFormValues } from './connection.types';
 import { formatTsapValue } from './s7.schema';
+import type {
+    S7Config,
+    S7Connection,
+    S7ConnectionMode,
+    S7ConnectionType,
+    S7PlcModel,
+} from './s7.types';
 
-export const defaultConfig = (): S7.Config => ({
+export const defaultConfig = (): S7Config => ({
     deviceType: '',
     plcModel: 'S7-1200',
     connection: {
@@ -67,12 +74,12 @@ export const plcModelOptions: PlcConnectionPreset[] = [
     },
 ];
 
-export const getPlcPreset = (plcModel: S7.PlcModel) =>
+export const getPlcPreset = (plcModel: S7PlcModel) =>
     plcModelOptions.find((option) => option.value === plcModel) ??
     plcModelOptions.find((option) => option.value === 'S7-1200') ??
     plcModelOptions[0];
 
-const getConnectionTypeCode = (connectionType?: S7.ConnectionType) => {
+const getConnectionTypeCode = (connectionType?: S7ConnectionType) => {
     if (connectionType === 'OP') return 0x02;
     if (connectionType === 'S7_BASIC') return 0x03;
     return 0x01;
@@ -81,17 +88,14 @@ const getConnectionTypeCode = (connectionType?: S7.ConnectionType) => {
 export const buildRemoteTsapFromRackSlot = (
     rack: number,
     slot: number,
-    connectionType?: S7.ConnectionType
+    connectionType?: S7ConnectionType
 ) =>
     ((getConnectionTypeCode(connectionType) << 8) + rack * 0x20 + slot)
         .toString(16)
         .toUpperCase()
         .padStart(4, '0');
 
-const inferConnectionMode = (
-    plcModel: S7.PlcModel,
-    connection?: S7.Connection
-): S7.ConnectionMode => {
+const inferConnectionMode = (plcModel: S7PlcModel, connection?: S7Connection): S7ConnectionMode => {
     if (plcModel === 'S7-200') {
         return 'TSAP';
     }
@@ -104,7 +108,7 @@ const inferConnectionMode = (
     return getPlcPreset(plcModel).mode;
 };
 
-export const getConnectionFormValues = (plcModel: S7.PlcModel, connection?: S7.Connection) => {
+export const getConnectionFormValues = (plcModel: S7PlcModel, connection?: S7Connection) => {
     const preset = getPlcPreset(plcModel);
     const connectionMode = inferConnectionMode(plcModel, connection);
     const connectionType = connection?.connectionType ?? 'PG';
@@ -136,7 +140,7 @@ export const getS7DeviceTypeFormValues = (data?: {
     name?: string;
     enabled?: boolean;
     remark?: string;
-    config?: Partial<S7.Config>;
+    config?: Partial<S7Config>;
 }): S7DeviceTypeFormValues => {
     const config = data?.config;
     const plcModel = config?.plcModel ?? 'S7-1200';
@@ -147,7 +151,7 @@ export const getS7DeviceTypeFormValues = (data?: {
     };
 };
 
-export const buildConnectionConfig = (values: S7DeviceTypeFormValues): S7.Connection => {
+export const buildConnectionConfig = (values: S7DeviceTypeFormValues): S7Connection => {
     const preset = getPlcPreset(values.plcModel);
     const forceTsap = values.plcModel === 'S7-200' || values.connectionMode === 'TSAP';
     if (forceTsap) {
@@ -177,7 +181,7 @@ export const buildConnectionConfig = (values: S7DeviceTypeFormValues): S7.Connec
 };
 
 export const connectionTypeOptions: {
-    value: S7.ConnectionType;
+    value: S7ConnectionType;
     label: string;
 }[] = [
     { value: 'PG', label: 'PG' },
@@ -186,7 +190,7 @@ export const connectionTypeOptions: {
 ];
 
 const connectionModeOptions: {
-    value: S7.ConnectionMode;
+    value: S7ConnectionMode;
     label: string;
 }[] = [
     { value: 'RACK_SLOT', label: 'Rack/Slot' },
@@ -194,35 +198,32 @@ const connectionModeOptions: {
 ];
 
 export const getConnectionModeOptions = (
-    plcModel?: S7.PlcModel
+    plcModel?: S7PlcModel
 ): {
-    value: S7.ConnectionMode;
+    value: S7ConnectionMode;
     label: string;
 }[] => (plcModel === 'S7-200' ? [{ value: 'TSAP', label: 'TSAP' }] : connectionModeOptions);
 
-export const connectionTypeTips: Record<S7.ConnectionType, string> = {
+export const connectionTypeTips: Record<S7ConnectionType, string> = {
     PG: 'PG（编程）模式，常用于本地接线连接与离线调试',
     OP: 'OP（操作）模式，适合上位机常态采集场景',
     S7_BASIC: 'S7 Basic，兼容部分第三方网关的轻量模式',
 };
 
-const connectionModeTips: Record<S7.ConnectionMode, string> = {
+const connectionModeTips: Record<S7ConnectionMode, string> = {
     RACK_SLOT: '常规西门子 PLC 连接方式，适合 S7-300/400/1200/1500 等场景',
     TSAP: '直接指定本地/远端 TSAP，适合 S7-200、CP243 或需要手工指定 TSAP 的场景',
 };
 
-export const getConnectionModeTip = (
-    plcModel?: S7.PlcModel,
-    connectionMode?: S7.ConnectionMode
-) => {
+export const getConnectionModeTip = (plcModel?: S7PlcModel, connectionMode?: S7ConnectionMode) => {
     if (plcModel === 'S7-200') {
         return 'S7-200 仅支持 TSAP 连接模式';
     }
     return connectionModeTips[connectionMode || 'RACK_SLOT'];
 };
 
-export const getConnectionTypeLabel = (connectionType?: S7.ConnectionType) =>
+export const getConnectionTypeLabel = (connectionType?: S7ConnectionType) =>
     connectionTypeOptions.find((item) => item.value === connectionType)?.label || 'PG';
 
-export const getConnectionModeLabel = (connectionMode?: S7.ConnectionMode) =>
+export const getConnectionModeLabel = (connectionMode?: S7ConnectionMode) =>
     connectionModeOptions.find((item) => item.value === connectionMode)?.label || 'Rack/Slot';

@@ -1,10 +1,10 @@
 import { Button, Checkbox, Form, Input, Popconfirm } from 'antd';
 import { JsonEditor } from '@/components/json_editor';
-import type { MqttCommandMessage, MqttPoint } from '../protocol.types';
 import { FormListCards } from '../shared/form_list_cards';
 import { mqttCommandPoints } from './command.schema';
 import type { MessageEditorProps } from './editor.types';
 import { MqttMessageInput } from './message_input';
+import type { MqttCommandMessage, MqttPoint } from './mqtt.types';
 
 export function CommandFields({
     points,

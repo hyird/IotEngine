@@ -19,6 +19,7 @@
 #include <ruvia/web_worker.h>
 
 #include "service/common/messaging/stream.h"
+#include "service/common/sync/sync.port.h"
 #include "service/common/types/uuid.h"
 #include "service/features/sync/sync.entity.h"
 #include "service/infra/redis/commands.h"
@@ -98,6 +99,8 @@ ruvia::task<std::set<std::string, std::less<>>> activeSources(Context& context, 
 } // namespace service::sync::projection
 
 namespace service::sync {
+
+[[nodiscard]] common::SyncControlPort controlPort();
 
 // 消费遥测同步复制流：按源设备匹配启用规则，在规则与状态行锁内判定迟到、死区并经指令提交唯一实现写入目标点位。
 class SynchronizationProcessor final {

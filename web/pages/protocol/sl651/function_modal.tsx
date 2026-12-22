@@ -2,14 +2,15 @@ import { App, Form, Input, Select } from 'antd';
 import { useLayoutEffect, useRef } from 'react';
 import { FormModal } from '@/components/form_modal';
 import { createUuid } from '@/utils/uuid';
-import type { Protocol, SL651 } from '../protocol.types';
+import type { ProtocolConfigItem } from '../protocol.types';
 import type { DeviceModalProps } from '../shared/device_modal';
+import type { SL651Func } from './sl651.types';
 
 interface FuncModalProps extends DeviceModalProps {
     mode: 'create' | 'edit';
     typeId?: string;
-    current?: SL651.Func;
-    types: Protocol.ItemFor<'SL651'>[];
+    current?: SL651Func;
+    types: ProtocolConfigItem<'SL651'>[];
 }
 
 export function FuncModal({
@@ -20,7 +21,6 @@ export function FuncModal({
     types,
     onCancel,
     afterClose,
-    onSuccess,
     saveMutation,
 }: FuncModalProps) {
     const { message } = App.useApp();
@@ -46,7 +46,7 @@ export function FuncModal({
             message.error(`功能码 ${values.funcCode} 已存在（${duplicate.name}）`);
             return;
         }
-        const newFuncs: SL651.Func[] =
+        const newFuncs: SL651Func[] =
             mode === 'create'
                 ? [
                       ...(config.funcs || []),
@@ -75,7 +75,6 @@ export function FuncModal({
             protocol: 'SL651',
             config: { funcs: newFuncs },
         });
-        onSuccess?.();
         onCancel();
     };
     return (

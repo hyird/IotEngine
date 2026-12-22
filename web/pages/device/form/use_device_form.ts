@@ -8,10 +8,10 @@ import type { Edge } from '../../edge_node/edge_node.types';
 import type { Link } from '../../link/link.types';
 import {
     externalIoCompatible,
-    useProtocolConfigList,
+    useAllProtocolConfigs,
     useProtocolConfigOptions,
 } from '../../protocol/protocol.service';
-import type { ExternalIoConfig, Protocol } from '../../protocol/protocol.types';
+import type { ProtocolConfigItem } from '../../protocol/protocol.types';
 import type { Device } from '../device.types';
 import {
     type DeviceFormValues,
@@ -21,7 +21,7 @@ import {
 } from './device_form';
 
 const EMPTY_EDGE_NODES: Edge.Node[] = [];
-const EMPTY_IO_MODELS: Protocol.Item[] = [];
+const EMPTY_IO_MODELS: ProtocolConfigItem<'ExternalIO'>[] = [];
 
 export function useDeviceForm(
     open: boolean,
@@ -56,9 +56,9 @@ export function useDeviceForm(
     }
     const modelId = Form.useWatch('protocol_config_id', form);
     const ioValue = Form.useWatch('externalIo', { form, preserve: true });
-    const { data: ioModels = EMPTY_IO_MODELS } = useProtocolConfigList(
+    const { data: ioModels = EMPTY_IO_MODELS } = useAllProtocolConfigs(
         { protocol: 'ExternalIO' },
-        { enabled: open && source !== 'collector' }
+        open && source !== 'collector'
     );
     const selectedIoModelId = source === 'io' ? modelId : ioValue?.protocolConfigId;
     const ioModel = ioModels.find((item) => item.id === selectedIoModelId);
@@ -97,8 +97,7 @@ export function useDeviceForm(
         const options: { value: string; label: string; disabled: boolean }[] = [];
         if (source === 'io' || (source === 'edge' && nodeId)) {
             for (const item of ioModels) {
-                const disabled =
-                    !item.enabled || !externalIoCompatible(item.config as ExternalIoConfig, node);
+                const disabled = !item.enabled || !externalIoCompatible(item.config, node);
                 if (!disabled || item.id === selectedIoModelId)
                     options.push({ value: item.id, label: item.name, disabled });
             }
@@ -129,10 +128,7 @@ export function useDeviceForm(
         values.externalIo = form.getFieldValue('externalIo');
         if (source === 'collector') values.externalIo = null;
         if (source === 'io') values.externalIo = undefined;
-        if (
-            values.externalIo &&
-            (!ioModel || !externalIoCompatible(ioModel.config as ExternalIoConfig, node))
-        ) {
+        if (values.externalIo && (!ioModel || !externalIoCompatible(ioModel.config, node))) {
             form.setFields([
                 {
                     name: ['externalIo', 'protocolConfigId'],
@@ -146,7 +142,7 @@ export function useDeviceForm(
                 !nodeId ||
                 !ioSupported ||
                 !ioModel ||
-                !externalIoCompatible(ioModel.config as ExternalIoConfig, node)
+                !externalIoCompatible(ioModel.config, node)
             ) {
                 form.setFields([
                     {

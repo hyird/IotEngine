@@ -611,4 +611,10 @@ bool GatewayProcessor::firmwareDirectoryExists(const std::filesystem::path& dire
     return false;
 }
 
+common::EdgeFirmwarePort firmwarePort() {
+    return common::EdgeFirmwarePort{
+        .scheduleFirmwareCleanup = &GatewayProcessor::requestFirmwareCleanup<ruvia::context>,
+    };
+}
+
 } // namespace service::edge::gateway

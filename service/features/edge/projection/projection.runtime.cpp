@@ -6,14 +6,13 @@
 #include "service/common/messaging/envelope.h"
 #include "service/common/telemetry/parsed.message.h"
 #include "service/features/edge/acquisition/acquisition.processor.h"
+#include "service/features/edge/session/session.processor.h"
 #include "service/features/edge/stream.protocol.h"
 #include "service/infra/redis/streams.h"
 #include "service/infra/worker/task_group.h"
 #include "service/infra/worker/wake.h"
 
 namespace service::edge::projection {
-
-ProjectionRuntime::ProjectionRuntime(observability::RuntimeDiagnostics& diagnostics) : diagnostics_(diagnostics) {}
 
 ProjectionRuntime::~ProjectionRuntime() {
     stop();
@@ -363,14 +362,9 @@ auto ProjectionRuntime::markLeaseLost(ruvia::web_worker_context& context) noexce
     if (std::exchange(leaseLost_, true)) {
         return;
     }
-    try {
-        EdgeProjector::failWorker(context, diagnostics_);
-    } catch (const std::exception& error) {
-        LOG_WARN << "edge projector worker failure update failed: " << error.what();
-    } catch (...) {
-        LOG_WARN << "edge projector worker failure update failed: unknown error";
-    }
-    tasks_.requestStop();
+    constexpr std::string_view reason = "worker lease lost";
+    context.worker_state<SessionDispatcher>().failSessions(reason);
+    tasks_.fail(reason);
 }
 
 auto ProjectionRuntime::maintainLeases(ruvia::web_worker_context& context, ProjectorStreamOwner current, ruvia::stop_token scopeStop) -> ruvia::task<void> {

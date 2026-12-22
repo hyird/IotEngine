@@ -491,6 +491,17 @@ try {
     assert.equal(await visibleTo(limited), true, 'rule hidden although both devices are visible');
     await db`DELETE FROM sys_resource_grant WHERE subject_type='user' AND subject_id=${limited} AND resource_type='device' AND resource_id=${target}`;
     assert.equal(await visibleTo(limited), false, 'rule visible without target device access');
+    const taskGrant = id();
+    await db`INSERT INTO sys_resource_grant(id,subject_type,subject_id,resource_type,resource_id,actions,created_by)
+        VALUES(${taskGrant},'user',${limited},'sync_task',${rule.id},'["read"]'::jsonb,${admin})`;
+    assert.equal(
+        await visibleTo(limited),
+        true,
+        'an explicit rule grant must not require both devices'
+    );
+    await rejected('GET', `/v1/sync/points?device_id=${target}`, undefined, 404, 18001, limited);
+    await db`DELETE FROM sys_resource_grant WHERE id=${taskGrant}`;
+    assert.equal(await visibleTo(limited), false, 'revoked rule grant still allows access');
     console.log(
         'PASS rule validation: distinct points, writable native target, formula, deadband, write limits, remote control, unique name, direct and derived cycles'
     );

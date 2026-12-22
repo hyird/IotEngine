@@ -239,12 +239,7 @@ ruvia::task<DeviceCommandStatusesDto> CommandService::statuses(
             service::common::fail(kNotFoundErrorCode, "下发记录不存在", 404);
         }
     }
-    (void)co_await service::device::DeviceAccessService::requireAll(
-        context,
-        deviceIds,
-        service::device::DeviceAccessLevel::operate,
-        context.userId
-    );
+    co_await service::device::DeviceAccessService::requireAll(context, deviceIds, service::device::DeviceAccessLevel::operate);
 
     ruvia::model_boxed_array<DeviceCommandStatusDto> statuses;
     bool complete = true;

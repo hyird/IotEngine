@@ -1,8 +1,8 @@
 import { Input, Select } from 'antd';
 import { type ChangeEvent, type SyntheticEvent, useRef } from 'react';
 import { JsonEditor } from '@/components/json_editor';
-import type { MqttPoint } from '../protocol.types';
 import type { MqttTemplateDraft } from './editor.types';
+import type { MqttPoint } from './mqtt.types';
 import { formatMqttTemplate } from './template.schema';
 
 export function MqttMessageInput({

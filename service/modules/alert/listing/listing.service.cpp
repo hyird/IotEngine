@@ -11,20 +11,10 @@
 #include "service/modules/alert/alert.error.h"
 #include "service/modules/alert/alert.tables.entity.h"
 #include "service/modules/alert/listing/listing.internal.h"
-#include "service/modules/device/device.tables.entity.h"
-#include "service/modules/device_access/device_access.service.h"
 
 namespace service::alert::listing {
 
 using Type = ruvia::db_data_type;
-
-ruvia::db_query visibleDevices() {
-    ruvia::db_query ids;
-    ids.select(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">()))
-        .from("scoped_device")
-        .where(ruvia::db_expr::column(service::device::kAccessRankColumn) > ruvia::db_expr::value(0));
-    return ids;
-}
 
 void appendTextFilter(const std::optional<ruvia::model_string>& value, ruvia::db_query& query, const ruvia::db_expr& column, bool contains) {
     if (!value || value->view().empty()) {
@@ -78,17 +68,13 @@ ruvia::task<std::string> pageResult(
     const ruvia::db_query& filtered,
     const ruvia::db_query& listed,
     std::span<const std::string_view> fields,
-    std::string_view timeColumn,
-    const service::device::DeviceActor* scopeActor
+    std::string_view timeColumn
 ) {
     ruvia::db_query rows;
     const std::vector<ruvia::db_order_term> order{ { ruvia::db_expr::column(timeColumn), ruvia::order_direction::desc }, { ruvia::db_expr::column("id"), ruvia::order_direction::desc } };
     rows.select(ruvia::pg_expr::jsonb_agg(fieldJson(fields), order)).from("listed");
     auto resultBuilder = db(c).repository<service::alert::entities::OpenAlertRecordEntity>().query_builder("counted");
     resultBuilder.from_cte("counted");
-    if (scopeActor != nullptr) {
-        service::device::DeviceAccessService::addScopedDevicesCtes(resultBuilder, *scopeActor);
-    }
     const auto total = ruvia::db_expr::table_column("counted", "total");
     const auto pageSize = ruvia::db_expr::value(parameters.get<"pageSize">()).cast(Type::big_int);
     const auto pages = ruvia::db_expr::call("ceil", { total.cast(Type::numeric) / pageSize }).cast(Type::big_int);

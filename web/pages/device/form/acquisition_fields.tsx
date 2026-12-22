@@ -1,6 +1,5 @@
 import { Alert, Divider, Form, InputNumber, Select, Table } from 'antd';
 import { externalIoCompatible } from '../../protocol/protocol.service';
-import type { ExternalIoConfig } from '../../protocol/protocol.types';
 import type { DeviceFormValues } from './device_form';
 import type { useDeviceForm } from './use_device_form';
 
@@ -16,7 +15,7 @@ export function AcquisitionFields({
     node,
 }: ReturnType<typeof useDeviceForm>['acquisition']) {
     const form = Form.useFormInstance<DeviceFormValues>();
-    const ioPoints = (ioModel?.config as ExternalIoConfig | undefined)?.points ?? [];
+    const ioPoints = ioModel?.config.points ?? [];
     return (
         <>
             <Divider
@@ -71,7 +70,7 @@ export function AcquisitionFields({
                     )}
                     {selectedIoModelId &&
                         ioModel &&
-                        !externalIoCompatible(ioModel.config as ExternalIoConfig, node) && (
+                        !externalIoCompatible(ioModel.config, node) && (
                             <Alert
                                 className="mb-3"
                                 type="error"

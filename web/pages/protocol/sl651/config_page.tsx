@@ -1,7 +1,7 @@
 import { Button, Card, Empty, Flex, Popconfirm, Space, Tag } from 'antd';
 import { type ReactNode, useState } from 'react';
 import { SortableGroupList } from '@/components/sortable_group_list';
-import type { Protocol, SL651 } from '../protocol.types';
+import type { ProtocolConfigItem } from '../protocol.types';
 import { ProtocolConfigLayout } from '../shared/config_layout';
 import { ProtocolPointsCards } from '../shared/point_cards';
 import { hasSameGroupedOrder } from '../shared/point_groups';
@@ -12,14 +12,9 @@ import { ElementModal } from './element_modal';
 import { FuncModal } from './function_modal';
 import { PresetValueModal } from './preset_value_modal';
 import { ResponseElementsModal } from './response_elements_modal';
+import type { SL651Element, SL651Func } from './sl651.types';
 
-/** 带要素的功能码 */
-interface FuncWithElements extends SL651.Func {
-    elements: SL651.Element[];
-    responseElements?: SL651.Element[];
-}
-
-const EMPTY_SL651_FUNCS: FuncWithElements[] = [];
+const EMPTY_SL651_FUNCS: SL651Func[] = [];
 
 /**
  * SL651 协议配置页面
@@ -27,20 +22,20 @@ const EMPTY_SL651_FUNCS: FuncWithElements[] = [];
  */
 const SL651ConfigPage = () => {
     const shell = useProtocolConfigShell('SL651');
-    const { activeType, canAdd, canEdit, canDelete, saveMutation, types, refetch } = shell;
+    const { activeType, canAdd, canEdit, canDelete, saveMutation, types } = shell;
     const activeTypeId = activeType?.id;
 
     const [typeModalOpen, setTypeModalOpen] = useState(false);
     const [typeModalState, setTypeModalState] = useState<{
         mode: 'create' | 'edit';
-        current?: Protocol.ItemFor<'SL651'>;
+        current?: ProtocolConfigItem<'SL651'>;
     }>({ mode: 'create' });
 
     const [funcModalOpen, setFuncModalOpen] = useState(false);
     const [funcModalState, setFuncModalState] = useState<{
         mode: 'create' | 'edit';
         typeId?: string;
-        current?: SL651.Func;
+        current?: SL651Func;
     }>({ mode: 'create' });
 
     const [elementModalOpen, setElementModalOpen] = useState(false);
@@ -48,32 +43,32 @@ const SL651ConfigPage = () => {
         mode: 'create' | 'edit';
         typeId?: string;
         funcId?: string;
-        current?: SL651.Element;
+        current?: SL651Element;
     }>({ mode: 'create' });
 
     const [presetModalOpen, setPresetModalOpen] = useState(false);
     const [presetModalState, setPresetModalState] = useState<{
         typeId?: string;
         funcId?: string;
-        element?: SL651.Element;
+        element?: SL651Element;
     }>({});
 
     const [dictModalOpen, setDictModalOpen] = useState(false);
     const [dictModalState, setDictModalState] = useState<{
         typeId?: string;
         funcId?: string;
-        element?: SL651.Element;
+        element?: SL651Element;
     }>({});
 
     const [responseModalOpen, setResponseModalOpen] = useState(false);
     const [responseModalState, setResponseModalState] = useState<{
         typeId?: string;
-        func?: SL651.Func;
+        func?: SL651Func;
     }>({});
 
     const activeConfig = activeType?.config;
-    const funcs: FuncWithElements[] = activeConfig?.funcs ?? EMPTY_SL651_FUNCS;
-    const saveFuncs = async (nextFuncs: SL651.Func[]) => {
+    const funcs: SL651Func[] = activeConfig?.funcs ?? EMPTY_SL651_FUNCS;
+    const saveFuncs = async (nextFuncs: SL651Func[]) => {
         if (!activeTypeId) return;
         await saveMutation.mutateAsync({
             id: activeTypeId,
@@ -86,8 +81,8 @@ const SL651ConfigPage = () => {
     const persistElements = async (
         funcId: string,
         listKind: 'elements' | 'responseElements',
-        nextItems: SL651.Element[],
-        currentItems: SL651.Element[]
+        nextItems: SL651Element[],
+        currentItems: SL651Element[]
     ) => {
         if (hasSameGroupedOrder(nextItems, currentItems)) return;
         await saveFuncs(
@@ -98,11 +93,10 @@ const SL651ConfigPage = () => {
                     : { ...func, elements: nextItems };
             })
         );
-        await refetch();
     };
     const renderElementCard = (
-        element: SL651.Element,
-        record: FuncWithElements,
+        element: SL651Element,
+        record: SL651Func,
         listKind: 'elements' | 'responseElements',
         dragHandle: ReactNode
     ) => {
@@ -238,7 +232,7 @@ const SL651ConfigPage = () => {
         );
     };
     const renderGroupedElements = (
-        record: FuncWithElements,
+        record: SL651Func,
         listKind: 'elements' | 'responseElements',
         emptyDescription: string
     ) => {
@@ -258,7 +252,7 @@ const SL651ConfigPage = () => {
             />
         );
     };
-    const renderFuncCard = (record: FuncWithElements, dragHandle: ReactNode) => {
+    const renderFuncCard = (record: SL651Func, dragHandle: ReactNode) => {
         const elementCount = record.elements?.length ?? 0;
         const responseCount = record.responseElements?.length ?? 0;
         return (
@@ -422,7 +416,6 @@ const SL651ConfigPage = () => {
                 current={typeModalState.current}
                 onCancel={() => setTypeModalOpen(false)}
                 afterClose={() => setTypeModalState({ mode: 'create' })}
-                onSuccess={refetch}
                 saveMutation={saveMutation}
             />
             <FuncModal
@@ -433,7 +426,6 @@ const SL651ConfigPage = () => {
                 types={types}
                 onCancel={() => setFuncModalOpen(false)}
                 afterClose={() => setFuncModalState({ mode: 'create' })}
-                onSuccess={refetch}
                 saveMutation={saveMutation}
             />
             <ElementModal
@@ -445,7 +437,6 @@ const SL651ConfigPage = () => {
                 types={types}
                 onCancel={() => setElementModalOpen(false)}
                 afterClose={() => setElementModalState({ mode: 'create' })}
-                onSuccess={refetch}
                 saveMutation={saveMutation}
             />
             <PresetValueModal
@@ -456,7 +447,6 @@ const SL651ConfigPage = () => {
                 types={types}
                 onCancel={() => setPresetModalOpen(false)}
                 afterClose={() => setPresetModalState({})}
-                onSuccess={refetch}
                 saveMutation={saveMutation}
             />
             <DictConfigModal
@@ -467,7 +457,6 @@ const SL651ConfigPage = () => {
                 types={types}
                 onCancel={() => setDictModalOpen(false)}
                 afterClose={() => setDictModalState({})}
-                onSuccess={refetch}
                 saveMutation={saveMutation}
             />
             <ResponseElementsModal
@@ -477,7 +466,6 @@ const SL651ConfigPage = () => {
                 types={types}
                 onCancel={() => setResponseModalOpen(false)}
                 afterClose={() => setResponseModalState({})}
-                onSuccess={refetch}
                 saveMutation={saveMutation}
             />
         </ProtocolConfigLayout>

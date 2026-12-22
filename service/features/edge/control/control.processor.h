@@ -10,6 +10,7 @@
 #include <ruvia/web_worker.h>
 
 #include "service/common/edge/edge.message.h"
+#include "service/common/edge/operations.port.h"
 
 namespace service::edge {
 
@@ -19,5 +20,7 @@ class NodeCommandDispatcher final {
 
     static ruvia::task<void> executeOperation(ruvia::context& context, service::message::edge::NodeOperation operation, std::string_view nodeId, std::string_view requestPayload, ruvia::stop_token stop = {});
 };
+
+[[nodiscard]] common::EdgeNodePort nodePort();
 
 } // namespace service::edge

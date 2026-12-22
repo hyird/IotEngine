@@ -1,9 +1,8 @@
-import type { useProtocolConfigSave } from '../protocol.service';
+import type { ProtocolConfigSave } from './use_config_shell';
 
 export interface DeviceModalProps {
     open: boolean;
     onCancel: () => void;
     afterClose: () => void;
-    onSuccess?: () => void;
-    saveMutation: ReturnType<typeof useProtocolConfigSave>;
+    saveMutation: ProtocolConfigSave;
 }

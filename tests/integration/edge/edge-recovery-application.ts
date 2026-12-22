@@ -1,6 +1,11 @@
-import { sharedChannel } from '../../fixtures/redis/redis_channel.fixture';
 import assert from 'node:assert/strict';
-import { apiBase as base, redisUrl } from '../../fixtures/integration/architecture-fixture';
+import { connectProbe, seedNode, within } from '../../fixtures/edge/session-probe.fixture';
+import {
+    apiBase as base,
+    databaseUrl,
+    redisUrl,
+} from '../../fixtures/integration/architecture-fixture';
+import { sharedChannel } from '../../fixtures/redis/redis_channel.fixture';
 
 // Run this script only while the disposable iot-engine application fixture is
 // running. It inserts one unknown-kind entry, so the real Projector can test
@@ -15,6 +20,9 @@ const recoveryDeadlines = 'iot:v3:edge:projector:deadlines';
 const stream = `iot:v3:edge:projector:${instance}:${worker}`;
 const lease = `iot:v3:edge:projector:lease:${instance}:${worker}`;
 let scanBlocked = false;
+const db = new Bun.SQL(databaseUrl);
+const authKeys: string[] = [];
+let probe: ReturnType<typeof connectProbe> | undefined;
 
 async function until(check: () => Promise<boolean>, message: string, timeout = 45000) {
     const deadline = Date.now() + timeout;
@@ -130,9 +138,19 @@ try {
     );
     console.log('PASS running Edge Projector recovered and drained a crashed owner');
 
-    const liveLease = liveLeases[0]?.key;
-    assert(liveLease, 'no original live application projector lease was retained');
-    await redis.send('DEL', [liveLease]);
+    // Fence the Worker that actually accepted the socket, not an arbitrary lease.
+    probe = connectProbe(await seedNode(db, redis, authKeys), true);
+    await probe.expectOpen(probe.helloAck, 'waiting for v6 HelloAck', 4000);
+    const sessionKey = probe.sessionKey;
+    const route = await redis.send('GET', [sessionKey]);
+    assert.equal(typeof route, 'string');
+    const [, index, owner] = String(route).split('|');
+    const liveLease = `iot:v3:edge:projector:lease:${owner}:${index}`;
+    assert(
+        liveLeases.some(({ key }) => key === liveLease),
+        'session has no live projector'
+    );
+    assert.equal(Number(await redis.send('DEL', [liveLease])), 1);
     await until(
         async () => {
             const response = await fetch(`${base}/internal/health/ready`);
@@ -143,7 +161,13 @@ try {
         'projector lease loss was not reflected in aggregate readiness',
         20000
     );
-    console.log('PASS projector lease loss makes application readiness fail');
+    await within(probe.closed, 4000, 'failed Worker retained its Edge socket');
+    await until(
+        async () => Number(await redis.send('EXISTS', [sessionKey])) === 0,
+        'failed Worker retained its Edge routing lease',
+        4000
+    );
+    console.log('PASS projector lease loss fails readiness and releases the owned session');
 } finally {
     try {
         if (scanBlocked) {
@@ -151,6 +175,9 @@ try {
             scanBlocked = false;
         }
     } finally {
+        probe?.socket.terminate();
+        await db.close();
+        if (authKeys.length) await redis.send('DEL', authKeys);
         await redis.send('DEL', [stream, lease]);
         await redis.send('SREM', [registry, stream]);
         await redis.send('ZREM', [recoveryDeadlines, stream]);

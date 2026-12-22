@@ -3,27 +3,23 @@ import { useLayoutEffect, useMemo, useRef } from 'react';
 import { FormModal } from '@/components/form_modal';
 import { normalizeGroupName } from '@/utils/group_key';
 import { createUuid } from '@/utils/uuid';
-import type {
-    IndustrialConfig,
-    IndustrialPoint,
-    IndustrialProtocol,
-    Protocol,
-} from '../protocol.types';
+import type { ProtocolConfigItem } from '../protocol.types';
 import { ByteOrderOptions } from '../shared/device_type';
 import { PointAccessFields } from '../shared/point_access_fields';
 import { useFilterableGroupOptions } from '../shared/point_groups';
 import { useDlt645PointCreate } from './dlt645.service';
+import type { IndustrialConfig, IndustrialPoint, IndustrialProtocol } from './industrial.types';
 
 interface IndustrialPointModalProps {
     protocol: IndustrialProtocol;
     open: boolean;
     identifierLength: number;
-    target?: Protocol.ItemFor<IndustrialProtocol>;
+    target?: ProtocolConfigItem<IndustrialProtocol>;
     pointSeed?: IndustrialPoint;
     saving: boolean;
     saveConfig: (
         next: IndustrialConfig,
-        item: Protocol.ItemFor<IndustrialProtocol>
+        item: ProtocolConfigItem<IndustrialProtocol>
     ) => Promise<boolean>;
     onCancel: () => void;
     afterClose: () => void;

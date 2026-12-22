@@ -1,11 +1,11 @@
 import { z } from 'zod';
+import type { ProtocolType } from '../protocol.types';
 import {
     CONFIG_PROTOCOL_TYPES,
     DEVICE_TYPE_BASIC_CAPABILITIES,
     DEVICE_TYPE_BASIC_LIMITS,
-    type ProtocolType,
-    STORAGE_POLICIES,
-} from '../protocol.types';
+} from './device_type.defaults';
+import { STORAGE_POLICIES } from './device_type.types';
 
 export const protocolIdSchema = z.uuid({ error: 'id 必须是 UUID' });
 export const protocolTypeSchema = z.enum(CONFIG_PROTOCOL_TYPES);

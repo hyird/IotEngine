@@ -4,19 +4,15 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
-#include <unordered_set>
-#include <vector>
+#include <utility>
 
 #include <ruvia/event_loop_ref.h>
 #include <ruvia/redis_executor.h>
-#include <ruvia/redis_subscription.h>
 #include <ruvia/stop_token.h>
 #include <ruvia/task.h>
 #include <ruvia/task_group.h>
@@ -29,13 +25,12 @@
 #include "service/common/worker/identity.h"
 #include "service/features/gb28181/device/device.protocol.h"
 #include "service/features/gb28181/gb28181.config.h"
-#include "service/features/gb28181/gb28181.processor.h"
 #include "service/features/gb28181/gb28181.types.h"
 #include "service/features/gb28181/media/media.runtime.h"
 #include "service/features/gb28181/media/media.transport.h"
+#include "service/features/gb28181/projection/projection_queue.h"
 #include "service/features/gb28181/sip/sip.transport.h"
 #include "service/infra/worker/task_group.h"
-#include "service/infra/worker/uuid_v7.h"
 
 namespace service::gb28181 {
 
@@ -110,10 +105,6 @@ class CollectorRuntime final {
     execute(std::string operation, std::string payload, ruvia::stop_token stop);
     [[nodiscard]] ruvia::task<bool> publishDevice(const DeviceProjection& projection);
     [[nodiscard]] ruvia::task<bool> publishStream(const StreamProjection& projection);
-    [[nodiscard]] ruvia::task<bool> persistProjection(
-        std::vector<service::message::StreamField> fields,
-        std::string projectionId
-    );
     void enqueueBarrier(ProjectionCompletion completion, std::uint64_t after);
     [[nodiscard]] ruvia::task<bool> waitForProjection(ruvia::stop_token stop, std::uint64_t after);
     [[nodiscard]] ruvia::task<void> retainPreview(const sip::SipPreviewStartResult& preview);
@@ -147,10 +138,8 @@ class CollectorRuntime final {
 // Every Service Worker runs one projection consumer when GB28181 is enabled.
 // The shared consumer group gives each projection to one worker; owner expiry
 // is claimed from the deadline set by whichever worker wakes first.
-class GbProjectionRuntime final : public GbProjector {
+class GbProjectionRuntime final {
   public:
-    using OwnerIndex = std::size_t;
-
     explicit GbProjectionRuntime(common::WorkerIdentity identity) : identity_(std::move(identity)) {}
 
     GbProjectionRuntime(const GbProjectionRuntime&) = delete;
@@ -166,7 +155,6 @@ class GbProjectionRuntime final : public GbProjector {
     static constexpr std::size_t kBatchSize = 64;
     [[nodiscard]] ruvia::task<void>
     consume(ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop);
-    [[nodiscard]] ruvia::task<void> project(ruvia::web_worker_context& context, const ruvia::redis_executor& redis, std::string_view stream, const service::message::StreamMessage& message);
 
     const common::WorkerIdentity identity_;
     infra::WorkerTaskGroup<> tasks_;

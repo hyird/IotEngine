@@ -4,8 +4,7 @@ import { SortableGroupList } from '@/components/sortable_group_list';
 import { type DerivedPoint, derivedDataType, isDerivedInteger } from '@/utils/derived_point';
 import { orderPoints } from '@/utils/point_order';
 import { DERIVED_KIND_LABELS } from '../derived/point';
-import type { DeviceTypeCommonConfig, Protocol } from '../protocol.types';
-import { protocolDerivedPoints } from './points';
+import type { ProtocolType } from '../protocol.types';
 import type { ProtocolConfigShell } from './use_config_shell';
 
 interface NativePoint {
@@ -59,7 +58,7 @@ export function PointCard({
     );
 }
 
-interface ProtocolPointsCardsProps<T extends NativePoint, P extends Protocol.Type = Protocol.Type> {
+interface ProtocolPointsCardsProps<T extends NativePoint, P extends ProtocolType = ProtocolType> {
     nativePoints: readonly T[];
     nativeKey: 'registers' | 'areas' | 'funcs' | 'points';
     shell: ProtocolConfigShell<P>;
@@ -73,10 +72,7 @@ interface ProtocolPointsCardsProps<T extends NativePoint, P extends Protocol.Typ
 }
 
 /** 原生点位与派生值共用分组卡片，排序、换组和派生值删除走同一次配置保存。 */
-export function ProtocolPointsCards<
-    T extends NativePoint,
-    P extends Protocol.Type = Protocol.Type,
->({
+export function ProtocolPointsCards<T extends NativePoint, P extends ProtocolType = ProtocolType>({
     nativePoints,
     nativeKey,
     shell,
@@ -88,8 +84,8 @@ export function ProtocolPointsCards<
 }: ProtocolPointsCardsProps<T, P>) {
     const { activeType, canEdit: editable, saveMutation } = shell;
     const saving = saveMutation.isPending;
-    const derivedPoints = activeType ? protocolDerivedPoints(activeType) : [];
-    const config = activeType?.config as DeviceTypeCommonConfig | undefined;
+    const config = activeType?.config;
+    const derivedPoints = config?.derivedPoints ?? [];
     const nativeById = new Map(nativePoints.map((point) => [point.id, point]));
     const rows = orderPoints<PointRow<T>>(
         [

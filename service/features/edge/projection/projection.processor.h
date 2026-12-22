@@ -19,10 +19,6 @@
 #include "service/features/edge/projection/projection.types.h"
 #include "service/infra/worker/wake.h"
 
-namespace service::observability {
-class RuntimeDiagnostics;
-}
-
 namespace service::edge::projection {
 inline constexpr std::string_view kIngressGroup{ "iot-engine:edge-projector" };
 
@@ -47,7 +43,6 @@ class ProjectorStreams final {
 class EdgeProjector final {
   public:
     static ruvia::task<void> initialize(ruvia::web_worker_context& context);
-    static void failWorker(ruvia::web_worker_context& context, observability::RuntimeDiagnostics& diagnostics);
     static ruvia::task<void> project(ruvia::web_worker_context& context, ProjectionState& state, std::string_view wire, std::string_view receivedAtText, ProjectionBatch& batch);
     static ruvia::task<void> refreshMetadata(ruvia::web_worker_context& context, ProjectionState& state, std::string_view nodeId);
 };

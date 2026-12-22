@@ -1,12 +1,12 @@
 import { App } from 'antd';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { parseProtocolImport } from '../protocol.schema';
-import type { Protocol } from '../protocol.types';
+import type { CreateProtocolConfigDto, ProtocolType } from '../protocol.types';
 import { loadProtocolExportData, useProtocolConfigImport } from './import_export.service';
 
-export function useProtocolImportExport(protocol: Protocol.Type) {
+export function useProtocolImportExport(protocol: ProtocolType) {
     const { message } = App.useApp();
-    const importConfigs = useProtocolConfigImport(protocol);
+    const importConfigs = useProtocolConfigImport();
     const fileInputRef = useRef<HTMLInputElement | null>(null);
     const [exporting, setExporting] = useState(false);
     const [importing, setImporting] = useState(false);
@@ -43,7 +43,7 @@ export function useProtocolImportExport(protocol: Protocol.Type) {
             setImporting(true);
             try {
                 const text = await file.text();
-                let items: Protocol.CreateDto[];
+                let items: CreateProtocolConfigDto[];
                 try {
                     items = parseProtocolImport(text, protocol);
                 } catch (error) {

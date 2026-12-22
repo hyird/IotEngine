@@ -1,24 +1,27 @@
 import { App, Button, Empty, Space, Tag } from 'antd';
 import { useState } from 'react';
-import type { MqttPoint, Protocol } from '../protocol.types';
+import { useProtocolConfigIdByName } from '../protocol.service';
+import type { ProtocolConfigItem } from '../protocol.types';
 import { ProtocolConfigLayout } from '../shared/config_layout';
 import { PointCard, ProtocolPointsCards } from '../shared/point_cards';
 import { useProtocolConfigShell } from '../shared/use_config_shell';
 import type { MqttEditorSeed } from './editor.types';
 import { MqttEditorModal } from './editor_modal';
 import { buildMqttEditorSeed } from './editor_seed';
+import type { MqttPoint } from './mqtt.types';
 import { EMPTY_MQTT_POINTS, MQTT_POINT_TYPES } from './point';
 import { formatMqttFieldPath } from './template.schema';
 
 export default function MqttConfigPage() {
     const shell = useProtocolConfigShell('MQTT');
-    const { activeType: active, canEdit, saveMutation: save, refetch, selectType } = shell;
+    const { activeType: active, canEdit, saveMutation: save, selectType } = shell;
+    const idByName = useProtocolConfigIdByName('MQTT');
     const { message } = App.useApp();
     const [open, setOpen] = useState(false);
     const [seed, setSeed] = useState<MqttEditorSeed>();
     const config = active?.config;
 
-    const edit = (item?: Protocol.ItemFor<'MQTT'>, initialTab = 'points', pointId?: string) => {
+    const edit = (item?: ProtocolConfigItem<'MQTT'>, initialTab = 'points', pointId?: string) => {
         try {
             const nextSeed = buildMqttEditorSeed(item, initialTab, pointId);
             setSeed(nextSeed);
@@ -131,10 +134,7 @@ export default function MqttConfigPage() {
                         ...payload,
                     });
                     setOpen(false);
-                    const refreshed = await refetch();
-                    selectType(
-                        payload.id ?? refreshed.data?.find((item) => item.name === payload.name)?.id
-                    );
+                    selectType(payload.id ?? idByName(payload.name));
                 }}
             />
         </ProtocolConfigLayout>

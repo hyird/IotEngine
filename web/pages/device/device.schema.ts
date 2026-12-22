@@ -1,7 +1,9 @@
 import { z } from 'zod';
 import { derivedPointSchema } from '@/utils/derived_point';
 import { formatJson } from '@/utils/json';
-import type { DeviceParameterDefinition } from '../protocol/protocol.types';
+import type { ProtocolConfigOption } from '../protocol/protocol.types';
+
+type DeviceParameters = NonNullable<ProtocolConfigOption['parameters']>;
 
 const statusSchema = z.enum(['enabled', 'disabled']);
 const timezoneSchema = z
@@ -79,7 +81,7 @@ export const deviceParametersSchema = z.preprocess(
                 context.addIssue({ code: 'custom', message: '固有属性最多 256 项、256 KiB' });
         })
 );
-export function deviceParameterInputSchema(type: DeviceParameterDefinition['dataType']) {
+export function deviceParameterInputSchema(type: DeviceParameters[number]['dataType']) {
     if (type === 'BOOL')
         return z
             .enum(['true', 'false'])
@@ -107,7 +109,7 @@ export function deviceParameterInputSchema(type: DeviceParameterDefinition['data
     return z.string().optional();
 }
 export function deviceParameterValues(
-    definitions: DeviceParameterDefinition[],
+    definitions: DeviceParameters,
     inputs: Record<string, unknown>,
     current: Record<string, unknown> = {}
 ) {

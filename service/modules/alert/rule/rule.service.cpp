@@ -22,6 +22,7 @@
 #include "service/modules/alert/validation/validation.internal.h"
 #include "service/modules/device/device.tables.entity.h"
 #include "service/modules/device_access/device_access.service.h"
+#include "service/modules/device_access/device_scope_query.service.h"
 #include "service/modules/system/auth/auth.service.h"
 #include "service/modules/system/outbox/outbox.service.h"
 #include "service/utils/text.h"
@@ -42,7 +43,7 @@ ruvia::task<void> ensureDevice(service::middleware::RequestContext& c, std::stri
     if (!co_await queryBuilder.get_exists()) {
         service::common::fail(kNotFoundErrorCode, "关联设备不存在", 404);
     }
-    (void)co_await service::device::DeviceAccessService::require(c, id, service::device::DeviceAccessLevel::operate, c.userId);
+    co_await service::device::DeviceAccessService::require(c, id, service::device::DeviceAccessLevel::operate);
 }
 
 ruvia::task<void> requireRule(service::middleware::RequestContext& c, std::string_view id, std::string_view requiredAction = "write") {
@@ -58,7 +59,7 @@ ruvia::task<void> requireRule(service::middleware::RequestContext& c, std::strin
     if (aclActor.superadmin || co_await service::auth::ResourceAcl::hasAccess(c, aclActor, "alert_rule", id, requiredAction)) {
         co_return;
     }
-    (void)co_await service::device::DeviceAccessService::require(c, *deviceId, service::device::DeviceAccessLevel::operate, c.userId);
+    co_await service::device::DeviceAccessService::require(c, *deviceId, service::device::DeviceAccessLevel::operate);
 }
 
 ruvia::task<void> ensureRuleName(service::middleware::RequestContext& c, std::string_view name, std::string_view deviceId, std::string_view excluded = {}) {
@@ -102,7 +103,7 @@ ruvia::task<void> rule::notifyCommitted(service::middleware::RequestContext& c) 
 }
 
 ruvia::task<std::string> AlertRuleService::list(service::middleware::RequestContext& c, const AlertListQuery& parameters) {
-    const auto actor = co_await service::device::DeviceAccessService::actor(c, c.userId);
+    const auto actor = co_await service::device::DeviceAccessService::actor(c);
     ruvia::db_query filtered;
     filtered.select({ ruvia::db_selection::star("rule"), Device::column<"name">("device").as("device_name") })
         .from(Rule::table_name(), "rule")
@@ -110,7 +111,7 @@ ruvia::task<std::string> AlertRuleService::list(service::middleware::RequestCont
         .and_where(Rule::column<"deleted_at">("rule").is_null());
     if (!actor.superadmin) {
         const auto aclActor = co_await service::auth::ResourceAcl::loadActor(c, c.userId);
-        const auto devicePredicate = Rule::column<"device_id">("rule").in(listing::visibleDevices());
+        const auto devicePredicate = Rule::column<"device_id">("rule").in(service::device::DeviceScopeQuery::visibleIds(actor));
         const auto ruleGrant = ruvia::db_expr::binary(Rule::column<"id">("rule").to_expr().cast(Type::text), ruvia::db_binary_operator::in, ruvia::db_expr::subquery(service::auth::ResourceAcl::accessibleIdsQuery(aclActor, "alert_rule", "read")))
                                    .is_true();
         filtered.and_where(devicePredicate || ruleGrant);
@@ -137,7 +138,7 @@ ruvia::task<std::string> AlertRuleService::list(service::middleware::RequestCont
         Rule::column_name<"created_at">(),
         Rule::column_name<"updated_at">(),
     };
-    co_return co_await listing::pageResult(c, parameters, filtered, listed, fields, Rule::column_name<"created_at">(), actor.superadmin ? nullptr : &actor);
+    co_return co_await listing::pageResult(c, parameters, filtered, listed, fields, Rule::column_name<"created_at">());
 }
 
 ruvia::task<void> AlertRuleService::create(service::middleware::RequestContext& c, const RuleInput& input) {
@@ -230,7 +231,7 @@ ruvia::task<void> AlertRuleService::batchRemove(service::middleware::RequestCont
         }
     }
     if (!deviceIds.empty()) {
-        (void)co_await service::device::DeviceAccessService::requireAll(c, deviceIds, service::device::DeviceAccessLevel::operate, c.userId);
+        co_await service::device::DeviceAccessService::requireAll(c, deviceIds, service::device::DeviceAccessLevel::operate);
     }
     const std::span<const std::string> ruleIds(ids);
     co_await resolveAndRemove(c, Record::column<"rule_id">().in(ruleIds), Rule::column<"id">().in(ruleIds));

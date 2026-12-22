@@ -237,4 +237,12 @@ ruvia::task<void> SerialDebugProcessor::saveEvent(ruvia::upgraded_context& c, st
     }
 }
 
+common::EdgeSerialPort serialPort() {
+    return common::EdgeSerialPort{
+        .executeSerialOperation = [](ruvia::upgraded_context& c, std::string_view op, const message::serial_debug::Request& req) {
+            return SerialDebugProcessor::executeBrowserOperation(c, op, req, c.stop_token());
+        },
+    };
+}
+
 } // namespace service::edge::serial_debug

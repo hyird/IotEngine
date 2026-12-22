@@ -221,7 +221,7 @@ ruvia::task<std::string> AlertTemplateService::apply(service::middleware::Reques
     const auto templateId = input.get<"templateId">().view();
     const auto deviceIds = uniqueAlertIds(input.get<"deviceIds">());
     co_await requireTemplate(c, templateId);
-    (void)co_await service::device::DeviceAccessService::requireAll(c, deviceIds, service::device::DeviceAccessLevel::operate, c.userId);
+    co_await service::device::DeviceAccessService::requireAll(c, deviceIds, service::device::DeviceAccessLevel::operate);
     ruvia::db_query selected;
     selected.select(ruvia::db_selection::star()).from(Template::table_name()).and_where(ruvia::db_expr::column(Template::column_name<"id">()) == ruvia::db_expr::value(templateId).cast(Type::uuid)).and_where(ruvia::db_expr::column(Template::column_name<"deleted_at">()).is_null());
     const std::array<std::string_view, 1> requestedColumns{ Rule::column_name<"device_id">() };

@@ -20,8 +20,8 @@
 #include <ruvia/task.h>
 #include <ruvia/worker_pool.h>
 
-#include "service/assembly/assembly.lifecycle.h"
-#include "service/assembly/assembly.workers.h"
+#include "service/assembly/component_lifecycle.h"
+#include "service/assembly/workers.h"
 #include "service/common/http/http.h"
 #include "service/common/messaging/redis_scope.h"
 #include "service/common/types/uuid.h"

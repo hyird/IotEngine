@@ -5,21 +5,28 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { FormModal } from '@/components/form_modal';
 import { useDeviceConfigurationList } from '../../device/device.service';
 import { protocolPointOptions, useProtocolConfigDetail } from '../../protocol/protocol.service';
-import { PROTOCOL_TYPES, type Protocol } from '../../protocol/protocol.types';
+import {
+    ACQUISITION_PROTOCOLS,
+    type ProtocolConfigItem,
+    type ProtocolType,
+} from '../../protocol/protocol.types';
 import type { Alert } from '../alert.types';
 import {
     ConditionEditor,
     type EditableCondition,
-    editableCondition,
     type ElementOption,
+    editableCondition,
 } from './alert_condition_editor';
 
 /** 告警按遥测要素求值，与协议无关，所有协议类型均可配置。 */
-export const PROTOCOL_TYPE_OPTIONS = PROTOCOL_TYPES.map((value) => ({ label: value, value }));
+export const PROTOCOL_TYPE_OPTIONS = ACQUISITION_PROTOCOLS.map((value) => ({
+    label: value,
+    value,
+}));
 export const EMPTY_ELEMENT_OPTIONS: ElementOption[] = [];
 
 /** 从协议配置中提取可用于告警条件的要素。 */
-export function protocolElementOptions(item: Protocol.Item): ElementOption[] {
+export function protocolElementOptions(item: ProtocolConfigItem): ElementOption[] {
     if (item.protocol === 'SL651') {
         return (item.config.funcs ?? []).flatMap((f) =>
             (f.elements ?? []).map((e) => {
@@ -88,7 +95,7 @@ export function AlertRuleFormModal({
 }: AlertRuleFormModalProps) {
     const [form] = Form.useForm<AlertRuleFormValues>();
     const [conditions, setConditions] = useState<EditableCondition[]>([]);
-    const [protocolType, setProtocolType] = useState<Protocol.Type | ''>('');
+    const [protocolType, setProtocolType] = useState<ProtocolType | ''>('');
     const prevOpenRef = useRef(false);
     const protocolTouchedRef = useRef(false);
     // 获取带协议类型的设备列表（useMemo 稳定引用，避免 ?? [] 每次创建新数组）
@@ -123,7 +130,7 @@ export function AlertRuleFormModal({
         protocolTouchedRef.current = false;
         if (editing) {
             const editDevice = allDevices.find((d) => d.id === editing.device_id);
-            setProtocolType((editDevice?.protocol_type as Protocol.Type) || '');
+            setProtocolType(editDevice?.protocol_type || '');
             form.resetFields();
             form.setFieldsValue({
                 id: editing.id,
@@ -157,7 +164,7 @@ export function AlertRuleFormModal({
         if (!open || !editing || protocolTouchedRef.current || protocolType) return;
         const editDevice = allDevices.find((d) => d.id === editing.device_id);
         if (editDevice?.protocol_type) {
-            setProtocolType(editDevice.protocol_type as Protocol.Type);
+            setProtocolType(editDevice.protocol_type);
         }
     }, [allDevices, editing, open, protocolType]);
     const addCondition = () => {

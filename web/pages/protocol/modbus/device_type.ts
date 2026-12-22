@@ -1,5 +1,5 @@
-import type { Modbus } from '../protocol.types';
 import { getDeviceTypeBasicFormValues } from '../shared/device_type';
+import type { ModbusConfig, ModbusPacketConfig } from './modbus.types';
 
 const DEFAULT_PACKET_MERGE_GAP = 100;
 
@@ -10,7 +10,7 @@ export const getModbusDeviceTypeFormValues = (data?: {
     name?: string;
     enabled?: boolean;
     remark?: string;
-    config?: Partial<Modbus.Config>;
+    config?: Partial<ModbusConfig>;
 }) => {
     const config = data?.config;
     const packet = normalizePacketConfig(config?.packet);
@@ -23,8 +23,8 @@ export const getModbusDeviceTypeFormValues = (data?: {
 };
 
 export const normalizePacketConfig = (
-    packet?: Modbus.PacketConfig
-): Required<Modbus.PacketConfig> => {
+    packet?: ModbusPacketConfig
+): Required<ModbusPacketConfig> => {
     const mergeGapRaw = Number(packet?.mergeGap);
     const maxQuantityRaw = Number(packet?.maxQuantity);
     const mergeGap = Number.isFinite(mergeGapRaw)

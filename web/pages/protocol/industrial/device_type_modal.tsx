@@ -1,17 +1,14 @@
 import { App, Divider, Form, Input, InputNumber, Select } from 'antd';
 import { useLayoutEffect, useRef } from 'react';
 import { FormModal } from '@/components/form_modal';
-import type { useProtocolConfigSave } from '../protocol.service';
-import {
-    DEVICE_TYPE_BASIC_CAPABILITIES,
-    type IndustrialConfig,
-    type IndustrialProtocol,
-    type Protocol,
-} from '../protocol.types';
+import type { ProtocolConfigItem } from '../protocol.types';
 import { buildDeviceTypeBasicConfig, getDeviceTypeBasicFormValues } from '../shared/device_type';
+import { DEVICE_TYPE_BASIC_CAPABILITIES } from '../shared/device_type.defaults';
 import type { DeviceTypeBasicFormValues } from '../shared/device_type.types';
 import { DeviceTypeBasicSettings } from '../shared/device_type_settings';
+import type { ProtocolConfigSave } from '../shared/use_config_shell';
 import { industrialConfigSchema } from './industrial.schema';
+import type { IndustrialConfig, IndustrialProtocol } from './industrial.types';
 
 function defaultIndustrialConnection(protocol: IndustrialProtocol): IndustrialConfig['connection'] {
     if (protocol === 'MC') {
@@ -46,8 +43,8 @@ interface IndustrialTypeModalProps {
     protocol: IndustrialProtocol;
     label: string;
     open: boolean;
-    current?: Protocol.ItemFor<IndustrialProtocol>;
-    save: ReturnType<typeof useProtocolConfigSave>;
+    current?: ProtocolConfigItem<IndustrialProtocol>;
+    save: ProtocolConfigSave;
     onCancel: () => void;
     afterClose: () => void;
 }

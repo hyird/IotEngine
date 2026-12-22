@@ -20,6 +20,7 @@
 #include "service/modules/alert/validation/validation.internal.h"
 #include "service/modules/device/device.tables.entity.h"
 #include "service/modules/device_access/device_access.service.h"
+#include "service/modules/device_access/device_scope_query.service.h"
 #include "service/modules/system/outbox/outbox.service.h"
 
 namespace service::alert {
@@ -48,11 +49,11 @@ constexpr std::array<std::string_view, 13> kRecordFields{
     Record::column_name<"resolved_at">(),
 };
 
-ruvia::db_query recordFilter(const AlertListQuery& parameters, bool scoped) {
+ruvia::db_query recordFilter(const AlertListQuery& parameters, const service::device::DeviceActor& actor) {
     ruvia::db_query filtered;
     filtered.select(ruvia::db_selection::star("record")).from(Record::table_name(), "record");
-    if (scoped) {
-        filtered.and_where(Record::column<"device_id">("record").in(listing::visibleDevices()));
+    if (!actor.superadmin) {
+        filtered.and_where(Record::column<"device_id">("record").in(service::device::DeviceScopeQuery::visibleIds(actor)));
     }
     listing::appendUuidFilter(parameters.get<"deviceId">(), "deviceId", filtered, Record::column<"device_id">("record").to_expr());
     listing::appendUuidFilter(parameters.get<"ruleId">(), "ruleId", filtered, Record::column<"rule_id">("record").to_expr());
@@ -103,13 +104,10 @@ ruvia::task<bool> acknowledgeActive(service::middleware::RequestContext& c, cons
 } // namespace
 
 ruvia::task<AlertRecordPage> AlertRecordService::page(service::middleware::RequestContext& c, const AlertListQuery& parameters) {
-    const auto actor = co_await service::device::DeviceAccessService::actor(c, c.userId);
+    const auto actor = co_await service::device::DeviceAccessService::actor(c);
     auto query = db(c).repository<Record>().query_builder("counted");
-    if (!actor.superadmin) {
-        service::device::DeviceAccessService::addScopedDevicesCtes(query, actor);
-    }
     // The count survives even when OFFSET skips every row. Only real records seed the cache.
-    query.with("filtered", recordFilter(parameters, !actor.superadmin))
+    query.with("filtered", recordFilter(parameters, actor))
         .with("counted", listing::countRows())
         .with("page_rows", listing::pageRows(parameters, Record::column_name<"triggered_at">()))
         .with("listed", recordListing())
@@ -141,10 +139,9 @@ ruvia::task<std::vector<LiveCollection::Row>> AlertRecordService::rows(
     const AlertRecordChanges& changes,
     const std::vector<ruvia::uuid>& visibleIds
 ) {
-    const auto actor = co_await service::device::DeviceAccessService::actor(c, c.userId);
+    const auto actor = co_await service::device::DeviceAccessService::actor(c);
     const auto& [records, rules, devices] = changes;
     std::vector<LiveCollection::Row> result;
-    auto filtered = recordFilter(parameters, !actor.superadmin);
     const auto id = Record::column<"id">("record");
     ruvia::db_predicate matches;
     if (!records.empty()) {
@@ -163,11 +160,9 @@ ruvia::task<std::vector<LiveCollection::Row>> AlertRecordService::rows(
     if (matches.empty()) {
         co_return result;
     }
+    auto filtered = recordFilter(parameters, actor);
     filtered.and_where(matches);
     auto rowsBuilder = db(c).repository<Record>().query_builder("snapshots");
-    if (!actor.superadmin) {
-        service::device::DeviceAccessService::addScopedDevicesCtes(rowsBuilder, actor);
-    }
     rowsBuilder.with("page_rows", filtered)
         .with("listed", recordListing())
         .with("snapshots", recordSnapshots())
@@ -190,7 +185,7 @@ ruvia::task<void> AlertRecordService::acknowledge(service::middleware::RequestCo
     if (!deviceId) {
         service::common::fail(kNotFoundErrorCode, "告警记录不存在或已处理", 404);
     }
-    (void)co_await service::device::DeviceAccessService::require(c, *deviceId, service::device::DeviceAccessLevel::operate, c.userId);
+    co_await service::device::DeviceAccessService::require(c, *deviceId, service::device::DeviceAccessLevel::operate);
     if (!co_await acknowledgeActive(c, matches)) {
         service::common::fail(kNotFoundErrorCode, "告警记录不存在或已处理", 404);
     }
@@ -204,12 +199,12 @@ ruvia::task<void> AlertRecordService::batchAcknowledge(service::middleware::Requ
     const auto matches = Record::column<"id">().in(std::span<const std::string>(ids));
     auto lookup = activeDevices(c, matches);
     const auto deviceIds = co_await lookup.get_scalars<std::string>();
-    (void)co_await service::device::DeviceAccessService::requireAll(c, deviceIds, service::device::DeviceAccessLevel::operate, c.userId);
+    co_await service::device::DeviceAccessService::requireAll(c, deviceIds, service::device::DeviceAccessLevel::operate);
     (void)co_await acknowledgeActive(c, matches);
 }
 
 ruvia::task<std::string> AlertRecordService::stats(service::middleware::RequestContext& c) {
-    const auto actor = co_await service::device::DeviceAccessService::actor(c, c.userId);
+    const auto actor = co_await service::device::DeviceAccessService::actor(c);
     ruvia::db_query unresolved;
     const auto count = ruvia::db_expr::count();
     unresolved.select(count.as("total"));
@@ -226,16 +221,16 @@ ruvia::task<std::string> AlertRecordService::stats(service::middleware::RequestC
     acknowledged.select(count.as("total")).from(Record::table_name()).and_where(Record::column<"status">().to_expr() == "acknowledged");
     ruvia::db_query todayResolved;
     todayResolved.select(count.as("total")).from(Record::table_name()).and_where(Record::column<"status">().to_expr() == "resolved").and_where(Record::column<"resolved_at">().to_expr() >= today);
+    auto resultBuilder = db(c).repository<Record>().query_builder("unresolved");
     if (!actor.superadmin) {
-        const auto visible = Record::column<"device_id">().in(listing::visibleDevices());
+        resultBuilder.with("alert_devices", service::device::DeviceScopeQuery::visibleIds(actor));
+        ruvia::db_query ids;
+        ids.select(ruvia::db_expr::column("id")).from("alert_devices");
+        const auto visible = Record::column<"device_id">().in(ids);
         unresolved.and_where(visible);
         todayNew.and_where(visible);
         acknowledged.and_where(visible);
         todayResolved.and_where(visible);
-    }
-    auto resultBuilder = db(c).repository<Record>().query_builder("unresolved");
-    if (!actor.superadmin) {
-        service::device::DeviceAccessService::addScopedDevicesCtes(resultBuilder, actor);
     }
     std::vector<ruvia::db_expr> values;
     values.reserve(16);

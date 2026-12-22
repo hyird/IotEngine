@@ -26,6 +26,7 @@
 #include <ruvia/web_worker.h>
 
 #include "service/common/database/advisory_lock.h"
+#include "service/common/edge/operations.port.h"
 #include "service/features/edge/edge.protocol.h"
 #include "service/features/edge/gateway/gateway.entity.h"
 #include "service/features/edge/gateway/gateway.types.h"
@@ -396,5 +397,7 @@ class GatewayProcessor final {
 
     static bool firmwareDirectoryExists(const std::filesystem::path& directory);
 };
+
+[[nodiscard]] common::EdgeFirmwarePort firmwarePort();
 
 } // namespace service::edge::gateway

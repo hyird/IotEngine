@@ -29,7 +29,7 @@ async function drainNotices() {
     barrier = undefined;
     return notices.splice(0);
 }
-const source = await Bun.file('service/features/gb28181/gb28181.processor.h').text();
+const source = await Bun.file('service/features/gb28181/projection/projection_stream.cpp').text();
 function script(name: string) {
     const lua = source.match(new RegExp(`\\b${name}\\s*=\\s*R"lua\\(([\\s\\S]*?)\\)lua"`))?.[1];
     assert(lua, `missing production Lua constant: ${name}`);

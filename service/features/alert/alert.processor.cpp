@@ -536,4 +536,11 @@ ruvia::task<void> AlertEvaluator::evaluateTelemetry(ruvia::web_worker_context& c
         cursorWave.swap(nextWave);
     }
 }
+
+common::AlertControlPort controlPort() {
+    return common::AlertControlPort{
+        .refresh = &metadata::refresh<ruvia::context>,
+    };
+}
+
 } // namespace service::alert

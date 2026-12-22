@@ -3,7 +3,7 @@ import { useMemo, useRef, useState } from 'react';
 import { convertDerivedOutput, type DerivedPoint } from '@/utils/derived_point';
 import { FORMULA_BASIC_LEVEL, FORMULA_EDGE_FIRMWARE_NOTICE } from '@/utils/formula';
 import { useProtocolExpressionTest, validateProtocolExpression } from '../protocol.service';
-import type { ExpressionTestRequest } from '../protocol.types';
+import type { ExpressionTestRequest } from './expression.types';
 
 export function useDerivedFormula(
     form: FormInstance<DerivedPoint>,

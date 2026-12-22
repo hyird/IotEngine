@@ -10,6 +10,8 @@
 #include "service/common/http/http.h"
 #include "service/modules/device/device.tables.entity.h"
 #include "service/modules/device_access/device_access.service.h"
+#include "service/modules/device_access/device_access_policy.service.h"
+#include "service/modules/device_access/device_scope_query.service.h"
 #include "service/modules/open_access/authorization/authorization.internal.h"
 #include "service/modules/open_access/catalog/catalog.internal.h"
 #include "service/modules/open_access/open_access.error.h"
@@ -21,7 +23,7 @@ namespace service::open_access {
 namespace sql = service::common::database;
 
 ruvia::task<std::optional<ruvia::db_predicate>> KeyAuthorization::readScope(service::middleware::RequestContext& c, std::string_view keyAlias, std::optional<ruvia::db_expr> webhookId) {
-    const auto actor = co_await service::device::DeviceAccessService::actor(c, c.userId);
+    const auto actor = co_await service::device::DeviceAccessService::actor(c);
     if (actor.superadmin) {
         co_return std::nullopt;
     }
@@ -71,11 +73,10 @@ ruvia::task<KeyState> KeyAuthorization::loadKey(service::middleware::RequestCont
 }
 
 ruvia::task<void> KeyAuthorization::ensureDevicesAccessible(service::middleware::RequestContext& c, const std::vector<std::string>& ids, bool requireOperate) {
-    const auto actor = co_await service::device::DeviceAccessService::actor(c, c.userId);
-    auto queryBuilder = db(c).repository<service::device::entities::DeviceEntity>().query_builder("scoped_device");
-    service::device::DeviceAccessService::addScopedDevicesCtes(queryBuilder, actor);
-
-    queryBuilder.select({ { "value0", ruvia::db_expr::count() } }).from_cte("scoped_device").where(service::device::entities::DeviceEntity::column<"id">().in(ids) && (ruvia::db_expr::column("access_rank") >= sql::integer(requireOperate ? 2 : 1)));
+    const auto actor = co_await service::device::DeviceAccessService::actor(c);
+    const auto minimum = requireOperate ? service::device::DeviceAccessPolicy::kCommandLevel : service::device::DeviceAccessLevel::view;
+    auto queryBuilder = service::device::DeviceScopeQuery::visibleDevices(db(c), actor, "d", minimum);
+    queryBuilder.select({ { "value0", ruvia::db_expr::count() } }).where(service::device::entities::DeviceEntity::column<"id">("d").in(ids));
     const auto visible = (co_await queryBuilder.get_scalar<std::int64_t>()).value_or(-1);
     if (visible != static_cast<std::int64_t>(ids.size())) {
         service::common::fail(kForbiddenErrorCode, requireOperate ? "所选设备中包含无控制权限的设备" : "所选设备中包含无访问权限的设备", 403);

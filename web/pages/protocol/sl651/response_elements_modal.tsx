@@ -3,16 +3,17 @@ import { useLayoutEffect, useMemo, useRef } from 'react';
 import { FormModal } from '@/components/form_modal';
 import { normalizeGroupName } from '@/utils/group_key';
 import { createUuid } from '@/utils/uuid';
-import type { Protocol, SL651 } from '../protocol.types';
+import type { ProtocolConfigItem } from '../protocol.types';
 import type { DeviceModalProps } from '../shared/device_modal';
 import { FormListCards } from '../shared/form_list_cards';
 import { useFilterableGroupOptions } from '../shared/point_groups';
 import { EncodeList } from './element';
+import type { SL651Element, SL651Func } from './sl651.types';
 
 interface ResponseElementsModalProps extends DeviceModalProps {
     typeId?: string;
-    func?: SL651.Func;
-    types: Protocol.ItemFor<'SL651'>[];
+    func?: SL651Func;
+    types: ProtocolConfigItem<'SL651'>[];
 }
 
 export function ResponseElementsModal({
@@ -22,7 +23,6 @@ export function ResponseElementsModal({
     types,
     onCancel,
     afterClose,
-    onSuccess,
     saveMutation,
 }: ResponseElementsModalProps) {
     const [form] = Form.useForm();
@@ -51,7 +51,7 @@ export function ResponseElementsModal({
         const type = types.find((t) => t.id === typeId);
         if (!type) return;
         const cleanedElements = (values.responseElements || []).map(
-            (ele: Partial<SL651.Element>) => ({
+            (ele: Partial<SL651Element>) => ({
                 id: ele.id || createUuid(),
                 name: ele.name?.trim(),
                 group: normalizeGroupName(ele.group) || undefined,
@@ -79,7 +79,6 @@ export function ResponseElementsModal({
             protocol: 'SL651',
             config: { funcs: newFuncs },
         });
-        onSuccess?.();
         onCancel();
     };
     return (

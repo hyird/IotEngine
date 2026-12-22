@@ -1,7 +1,7 @@
 import { useMutationWithMessage } from '@/hooks/use_mutation';
 import * as api from '../protocol.api';
 import { protocolQueryKeys } from '../protocol.service';
-import type { Dlt645PointCreateDto } from '../protocol.types';
+import type { Dlt645PointCreateDto } from './industrial.types';
 
 export function useDlt645PointCreate() {
     return useMutationWithMessage({

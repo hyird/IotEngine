@@ -1,4 +1,4 @@
-import type { SL651 } from '../protocol.types';
+import type { SL651EncodeType } from './sl651.types';
 
 /** 编码类型列表 */
-export const EncodeList: SL651.EncodeType[] = ['BCD', 'TIME_YYMMDDHHMMSS', 'JPEG', 'DICT', 'HEX'];
+export const EncodeList: SL651EncodeType[] = ['BCD', 'TIME_YYMMDDHHMMSS', 'JPEG', 'DICT', 'HEX'];

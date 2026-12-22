@@ -1,9 +1,9 @@
+import type { DerivedPoint } from '@/utils/derived_point';
 import type { Link } from '../link/link.types';
 import type {
-    DerivedPoint,
-    DeviceParameterDefinition,
-    Protocol,
-    StoragePolicy,
+    ProtocolConfigItem,
+    ProtocolConfigOption,
+    ProtocolType,
 } from '../protocol/protocol.types';
 /**
  * 设备分组类型定义
@@ -188,7 +188,7 @@ export interface DeviceStaticData extends EdgeConnection {
     externalIo?: DeviceExternalIo | null;
     /** MQTT 卡片展示的上报点位及可见派生值 UUID。 */
     cardPointIds?: string[];
-    parameterDefinitions?: DeviceParameterDefinition[];
+    parameterDefinitions?: ProtocolConfigOption['parameters'];
     identityProperty?: string;
     debug_enabled?: boolean;
     link_debug_enabled?: boolean;
@@ -206,7 +206,7 @@ export interface DeviceStaticData extends EdgeConnection {
     online_timeout?: number;
     remote_control?: boolean;
     read_interval?: number;
-    storage_policy?: StoragePolicy;
+    storage_policy?: ProtocolConfigItem['config']['storagePolicy'];
     /** 协议配置中的展示要素数量，用于稳定设备卡片布局 */
     element_count?: number;
     modbus_mode?: ModbusMode;
@@ -221,7 +221,7 @@ export interface DeviceStaticData extends EdgeConnection {
     link_name?: string;
     link_mode?: Link.Mode;
     protocol_name?: string;
-    protocol_type?: Protocol.Type;
+    protocol_type?: ProtocolType;
     // 协议配置（按协议类型有条件返回）
     commandOperations?: CommandOperation[];
     // 资源权限
@@ -390,7 +390,7 @@ export interface CommandStatusResult {
     command_id: string;
     device_id: string;
     device_code: string;
-    protocol: Protocol.Type;
+    protocol: ProtocolType;
     status:
         | 'ACCEPTED'
         | 'DISPATCHING'
@@ -427,7 +427,7 @@ export interface HistoryPointValue {
 /** 单次设备上报的历史记录 */
 export interface HistoryRecord {
     id: string;
-    protocol: Protocol.Type;
+    protocol: ProtocolType;
     reportTime: string;
     source: string;
     functionCode?: string;

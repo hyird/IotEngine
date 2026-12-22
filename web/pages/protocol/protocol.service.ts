@@ -6,14 +6,18 @@ import type { PaginatedResult } from '@/types/pagination';
 import { fetchAllPages } from '@/utils/pagination';
 import { orderPoints } from '@/utils/point_order';
 import { createQueryKeys } from '@/utils/query';
+import type { ExternalIoConfig } from './external_io/external_io.types';
 import * as api from './protocol.api';
 import type {
-    ExpressionTestRequest,
-    ExternalIoConfig,
-    Protocol,
+    CreateProtocolConfigDto,
+    ProtocolConfigFilter,
+    ProtocolConfigItem,
+    ProtocolConfigOption,
+    ProtocolType,
     SaveProtocolConfigParams,
+    UpdateProtocolConfigDto,
 } from './protocol.types';
-import { protocolDerivedPoints, protocolPointRows } from './shared/points';
+import { protocolPointRows } from './shared/points';
 
 export function externalIoCompatible(
     config: ExternalIoConfig,
@@ -37,7 +41,7 @@ export function externalIoCompatible(
 
 /** 派生值公式试算：按填写的测试值由服务端计算结果与命中的单位条件。 */
 export function useProtocolExpressionTest() {
-    return useMutation({ mutationFn: (data: ExpressionTestRequest) => api.testExpression(data) });
+    return useMutation({ mutationFn: api.testExpression });
 }
 
 /** 用服务端表达式解析器校验公式语法与变量绑定，失败时抛出服务端给出的原因。 */
@@ -52,7 +56,7 @@ export async function validateProtocolExpression(
     );
 }
 
-export function protocolPointOptions(item: Protocol.Item): { value: string; label: string }[] {
+export function protocolPointOptions(item: ProtocolConfigItem): { value: string; label: string }[] {
     const physical =
         item.protocol === 'SL651'
             ? (item.config.funcs ?? [])
@@ -64,41 +68,49 @@ export function protocolPointOptions(item: Protocol.Item): { value: string; labe
 
 const MAX_PAGE_SIZE = 1000;
 
-export const getAllProtocolConfigs = <P extends Protocol.Type = Protocol.Type>(
-    params?: Protocol.Query & { protocol?: P },
+export function getAllProtocolConfigs<P extends ProtocolType = ProtocolType>(
+    protocol?: P,
     requestConfig?: RequestConfig
-) => {
-    const { page: _page, pageSize: _pageSize, ...filters } = params ?? {};
+) {
     return fetchAllPages(MAX_PAGE_SIZE, (page, pageSize) =>
-        api.getList<P>(
-            { ...filters, page, pageSize } as Protocol.Query & { protocol?: P },
-            requestConfig
-        )
+        api.getProtocolConfigPage<P>({ protocol, page, pageSize }, requestConfig)
     );
-};
+}
 
+const keys = createQueryKeys('protocol-configs');
 export const protocolQueryKeys = {
-    ...createQueryKeys('protocol-configs'),
-    list: (params?: Protocol.Query) => ['protocol-configs', 'list', params] as const,
+    ...keys,
+    full: <P extends ProtocolType = ProtocolType>({ protocol }: ProtocolConfigFilter<P> = {}) =>
+        [...keys.lists(), protocol] as const,
 };
 
-export function useProtocolConfigList<P extends Protocol.Type = Protocol.Type>(
-    params?: Protocol.Query & { protocol?: P },
-    options?: Omit<UseQueryOptions<Protocol.ItemFor<P>[]>, 'queryKey' | 'queryFn'>
+export function useAllProtocolConfigs<P extends ProtocolType>(
+    filter: ProtocolConfigFilter<P>,
+    enabled: boolean
 ) {
     return useQuery({
-        queryKey: protocolQueryKeys.list(params),
-        queryFn: ({ signal }) => getAllProtocolConfigs<P>(params, { signal }),
-        ...options,
+        queryKey: protocolQueryKeys.full(filter),
+        queryFn: ({ queryKey: [, , protocol], signal }) =>
+            getAllProtocolConfigs<P>(protocol, { signal }),
+        enabled,
     });
 }
 
+// 创建接口不返回 ID；保存已等待列表刷新，直接读取最新缓存，避免再请求一次。
+export function useProtocolConfigIdByName(protocol: ProtocolType) {
+    const queryClient = useQueryClient();
+    return (name: string) =>
+        queryClient
+            .getQueryData<ProtocolConfigItem[]>(protocolQueryKeys.full({ protocol }))
+            ?.find((item) => item.name === name)?.id;
+}
+
 export function useProtocolConfigOptions(
-    protocol: Protocol.Type,
-    options?: Omit<UseQueryOptions<PaginatedResult<Protocol.Option>>, 'queryKey' | 'queryFn'>
+    protocol: ProtocolType,
+    options?: Omit<UseQueryOptions<PaginatedResult<ProtocolConfigOption>>, 'queryKey' | 'queryFn'>
 ) {
     return useQuery({
-        queryKey: [...protocolQueryKeys.all, 'options', protocol],
+        queryKey: [...protocolQueryKeys.options(), protocol],
         queryFn: ({ signal }) => api.getOptions(protocol, signal),
         ...options,
     });
@@ -106,7 +118,7 @@ export function useProtocolConfigOptions(
 
 export function useProtocolConfigDetail(
     id: string | undefined,
-    options?: Omit<UseQueryOptions<Protocol.Item>, 'queryKey' | 'queryFn'>
+    options?: Omit<UseQueryOptions<ProtocolConfigItem>, 'queryKey' | 'queryFn'>
 ) {
     return useQuery({
         queryKey: protocolQueryKeys.detail(id ?? ''),
@@ -118,31 +130,34 @@ export function useProtocolConfigDetail(
 
 export function useProtocolConfigSave() {
     const queryClient = useQueryClient();
-    return useSaveMutation<SaveProtocolConfigParams, Protocol.CreateDto, Protocol.UpdateDto>({
+    return useSaveMutation<
+        SaveProtocolConfigParams,
+        CreateProtocolConfigDto,
+        UpdateProtocolConfigDto
+    >({
         createFn: api.create,
         updateFn: api.update,
         toUpdatePayload: (data) => {
             const { id, protocol: _protocol, ...rest } = data;
             if (rest.config) {
-                const previous = queryClient
-                    .getQueriesData<Protocol.Item[]>({
-                        queryKey: [...protocolQueryKeys.all, 'list'],
-                    })
-                    .flatMap(([, items]) => items ?? [])
-                    .find((item) => item.id === id);
-                if (previous) {
+                for (const [, items] of queryClient.getQueriesData<ProtocolConfigItem[]>({
+                    queryKey: protocolQueryKeys.lists(),
+                })) {
+                    const previous = items?.find((item) => item.id === id);
+                    if (!previous) continue;
                     const merged = { ...previous.config, ...rest.config };
-                    const item = { ...previous, config: merged } as Protocol.Item;
+                    const item = { ...previous, config: merged } as ProtocolConfigItem;
                     rest.config = {
                         ...merged,
                         pointOrder: orderPoints(
-                            [...protocolPointRows(item), ...protocolDerivedPoints(item)],
+                            [...protocolPointRows(item), ...(merged.derivedPoints ?? [])],
                             merged.pointOrder
                         ).map((point) => point.id),
                     };
+                    break;
                 }
             }
-            return rest as Protocol.UpdateDto;
+            return rest;
         },
         createMessage: '创建成功',
         updateMessage: '更新成功',

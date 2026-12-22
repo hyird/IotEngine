@@ -3,18 +3,19 @@ import { useLayoutEffect, useMemo, useRef } from 'react';
 import { FormModal } from '@/components/form_modal';
 import { normalizeGroupName } from '@/utils/group_key';
 import { createUuid } from '@/utils/uuid';
-import type { DeviceTypeCommonConfig, Protocol, SL651 } from '../protocol.types';
+import type { ProtocolConfigItem } from '../protocol.types';
 import type { DeviceModalProps } from '../shared/device_modal';
 import { PointAccessFields } from '../shared/point_access_fields';
 import { useFilterableGroupOptions } from '../shared/point_groups';
 import { EncodeList } from './element';
+import type { SL651Element } from './sl651.types';
 
 interface ElementModalProps extends DeviceModalProps {
     mode: 'create' | 'edit';
     typeId?: string;
     funcId?: string;
-    current?: SL651.Element;
-    types: Protocol.ItemFor<'SL651'>[];
+    current?: SL651Element;
+    types: ProtocolConfigItem<'SL651'>[];
 }
 
 export function ElementModal({
@@ -26,7 +27,6 @@ export function ElementModal({
     types,
     onCancel,
     afterClose,
-    onSuccess,
     saveMutation,
 }: ElementModalProps) {
     const [form] = Form.useForm();
@@ -59,11 +59,8 @@ export function ElementModal({
         form.setFieldValue(
             'visible',
             !current ||
-                (
-                    types.find((item) => item.id === typeId)?.config as
-                        | DeviceTypeCommonConfig
-                        | undefined
-                )?.pointVisibility?.[current.id] !== false
+                types.find((item) => item.id === typeId)?.config.pointVisibility?.[current.id] !==
+                    false
         );
     }, [current, form, funcId, open, typeId, types]);
     const handleOk = async () => {
@@ -90,7 +87,7 @@ export function ElementModal({
         if (!pointId) return;
         const newFuncs = config.funcs.map((f) => {
             if (f.id !== funcId) return f;
-            const newElements: SL651.Element[] =
+            const newElements: SL651Element[] =
                 mode === 'create'
                     ? [...(f.elements || []), { id: pointId, ...elementFields }]
                     : f.elements.map((e) =>
@@ -106,7 +103,6 @@ export function ElementModal({
                 pointVisibility: { ...config.pointVisibility, [pointId]: values.visible },
             },
         });
-        onSuccess?.();
         onCancel();
     };
     return (

@@ -3,13 +3,14 @@ import { useLayoutEffect, useMemo, useRef } from 'react';
 import { FormModal } from '@/components/form_modal';
 import { normalizeGroupName } from '@/utils/group_key';
 import { createUuid } from '@/utils/uuid';
-import type { DeviceTypeCommonConfig, Modbus, ModbusDictConfig, Protocol } from '../protocol.types';
+import type { ProtocolConfigItem } from '../protocol.types';
 import type { DeviceModalProps } from '../shared/device_modal';
 import { ByteOrderOptions } from '../shared/device_type';
 import { PointAccessFields } from '../shared/point_access_fields';
 import { useFilterableGroupOptions } from '../shared/point_groups';
 import { normalizePacketConfig } from './device_type';
 import { checkAddressConflict } from './modbus.schema';
+import type { ModbusDictConfig, ModbusRegister } from './modbus.types';
 import {
     DataTypeOptions,
     getQuantityByDataType,
@@ -20,8 +21,8 @@ import {
 interface RegisterModalProps extends DeviceModalProps {
     mode: 'create' | 'edit';
     typeId?: string;
-    current?: Modbus.Register;
-    types: Protocol.ItemFor<'Modbus'>[];
+    current?: ModbusRegister;
+    types: ProtocolConfigItem<'Modbus'>[];
 }
 
 export function RegisterModal({
@@ -32,7 +33,6 @@ export function RegisterModal({
     types,
     onCancel,
     afterClose,
-    onSuccess,
     saveMutation,
 }: RegisterModalProps) {
     const [form] = Form.useForm();
@@ -73,11 +73,8 @@ export function RegisterModal({
         form.setFieldValue(
             'visible',
             !current ||
-                (
-                    types.find((item) => item.id === typeId)?.config as
-                        | DeviceTypeCommonConfig
-                        | undefined
-                )?.pointVisibility?.[current.id] !== false
+                types.find((item) => item.id === typeId)?.config.pointVisibility?.[current.id] !==
+                    false
         );
     }, [current, form, open, typeId, types]);
     const handleOk = async () => {
@@ -155,7 +152,7 @@ export function RegisterModal({
         };
         const pointId = mode === 'create' ? createUuid() : current?.id;
         if (!pointId) return;
-        const newRegisters: Modbus.Register[] =
+        const newRegisters: ModbusRegister[] =
             mode === 'create'
                 ? [...registers, { id: pointId, ...registerFields }]
                 : registers.map((r) => (r.id === current?.id ? { ...r, ...registerFields } : r));
@@ -170,7 +167,6 @@ export function RegisterModal({
                 pointVisibility: { ...config.pointVisibility, [pointId]: values.visible },
             },
         });
-        onSuccess?.();
         onCancel();
     };
     const isBitRegister = registerType === 'COIL' || registerType === 'DISCRETE_INPUT';

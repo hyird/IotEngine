@@ -1,4 +1,4 @@
-import type { MqttPoint } from '../protocol.types';
+import type { MqttPoint } from './mqtt.types';
 
 export const MQTT_POINT_TYPES = [
     { value: 'DOUBLE', label: '数值' },

@@ -1,5 +1,5 @@
-import type { JsonValue as MqttJson } from '@/utils/json';
-import type { MqttConfig, MqttPoint } from '../protocol.types';
+import type { JsonValue } from '@/utils/json';
+import type { MqttConfig, MqttPoint } from './mqtt.types';
 import {
     mqttPointPlaceholder,
     mqttTemplateError,
@@ -7,7 +7,7 @@ import {
     visitMqttTemplate,
 } from './template.schema';
 
-export function mqttCommandReferences(value: MqttJson, names: ReadonlySet<string>) {
+export function mqttCommandReferences(value: JsonValue, names: ReadonlySet<string>) {
     const references = new Set<string>();
     visitMqttTemplate(value, (marker, path) => {
         const name = mqttPointPlaceholder(marker, 'commandTemplate', path);
@@ -37,7 +37,7 @@ function mqttCommandTopicReferences(topic: string, names: ReadonlySet<string>): 
 }
 
 /** 直接作为数组成员的占位符不可省略；对象成员仍可为选填。 */
-function collectArrayPoints(value: MqttJson, names: Set<string>): void {
+function collectArrayPoints(value: JsonValue, names: Set<string>): void {
     if (Array.isArray(value)) {
         for (const child of value) {
             if (typeof child === 'string' && child.startsWith('$point:')) names.add(child.slice(7));
@@ -61,7 +61,7 @@ export function legacyRequiredPointIds(template: string, points: readonly MqttPo
 }
 
 export function commandReferences(
-    template: MqttJson,
+    template: JsonValue,
     topic: string,
     pointNames: ReadonlySet<string>
 ) {

@@ -12,6 +12,7 @@
 #include "service/features/gb28181/gb28181.protocol.h"
 #include "service/features/gb28181/gb28181.types.h"
 #include "service/features/gb28181/media/media.runtime.h"
+#include "service/features/gb28181/projection/projection_queue.h"
 
 namespace {
 

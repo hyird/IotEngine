@@ -11,6 +11,7 @@
 
 #include "service/common/messaging/redis_scope.h"
 #include "service/common/vpn/vpn.message.h"
+#include "service/common/vpn/vpn.port.h"
 #include "service/features/vpn/edge_config/edge_config.processor.h"
 #include "service/features/vpn/wireguard/wireguard.config.h"
 #include "service/features/vpn/wireguard/wireguard.types.h"
@@ -65,5 +66,7 @@ class VpnHubProcessor final {
     const service::message::RedisChannelScope channels_;
     const bool hubEnabled_{ true };
 };
+
+[[nodiscard]] common::VpnControlPort controlPort();
 
 } // namespace service::vpn

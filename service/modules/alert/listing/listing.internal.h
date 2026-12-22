@@ -10,11 +10,8 @@
 
 #include "service/middleware/request_context.h"
 #include "service/modules/alert/alert.types.h"
-#include "service/modules/device_access/device_access.service.h"
 
 namespace service::alert::listing {
-
-ruvia::db_query visibleDevices();
 
 void appendTextFilter(const std::optional<ruvia::model_string>& value, ruvia::db_query& query, const ruvia::db_expr& column, bool contains = false);
 
@@ -31,8 +28,7 @@ ruvia::task<std::string> pageResult(
     const ruvia::db_query& filtered,
     const ruvia::db_query& listed,
     std::span<const std::string_view> fields,
-    std::string_view timeColumn,
-    const service::device::DeviceActor* scopeActor = nullptr
+    std::string_view timeColumn
 );
 
 } // namespace service::alert::listing

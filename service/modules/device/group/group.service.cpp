@@ -21,6 +21,8 @@
 #include "service/modules/device/device.entity.h"
 #include "service/modules/device/device.error.h"
 #include "service/modules/device_access/device_access.service.h"
+#include "service/modules/device_access/device_access_policy.service.h"
+#include "service/modules/device_access/device_scope_query.service.h"
 #include "service/modules/system/auth/auth.service.h"
 #include "service/modules/system/outbox/outbox.service.h"
 #include "service/modules/system/role/role.service.h"
@@ -98,21 +100,15 @@ ruvia::task<void> requireGroupManageOwner(service::middleware::RequestContext& c
 } // namespace
 
 ruvia::task<ruvia::model_boxed_array<DeviceGroupItemDto>> DeviceGroupService::list(service::middleware::RequestContext& c) {
-    const auto actor = co_await DeviceAccessService::actor(c, c.userId);
+    const auto actor = co_await DeviceAccessService::actor(c);
     auto queryBuilder = db(c).repository<entities::DeviceGroupEntity>().query_builder("g");
-    DeviceAccessService::addVisibleGroupsCtes(queryBuilder, actor);
-    ruvia::db_query visible;
-    visible.select(ruvia::db_expr::column(entities::DeviceEntity::column_name<"id">())).from("visible_group");
-    ruvia::db_query count;
-    count.select(ruvia::db_expr::count())
-        .from("scoped_device", "scoped")
-        .where((entities::DeviceEntity::column<"group_id">("scoped") == entities::DeviceGroupEntity::column<"id">("g")) && (ruvia::db_expr::table_column("scoped", kAccessRankColumn) > sql::integer(0)));
+    queryBuilder.with("listed_groups", DeviceScopeQuery::visibleGroups(actor)).from_cte("listed_groups");
 
-    queryBuilder.select({ { "id", sql::text(entities::DeviceGroupEntity::column<"id">("g").to_expr()) }, entities::DeviceGroupEntity::column<"name">("g").select(), { "parent_id", ruvia::db_expr::coalesce({ sql::text(entities::DeviceGroupEntity::column<"parent_id">("g").to_expr()), ruvia::db_expr::value("") }) }, entities::DeviceGroupEntity::column<"status">("g").select(), entities::DeviceGroupEntity::column<"sort_order">("g").select(), entities::DeviceGroupEntity::column<"remark">("g").coalesce(""), { "device_count", ruvia::db_expr::subquery(count) }, { "created_at", ruvia::db_expr::call("iot_utc_timestamp", { entities::DeviceGroupEntity::column<"created_at">("g").to_expr() }) }, { "updated_at", ruvia::db_expr::call("iot_utc_timestamp", { entities::DeviceGroupEntity::column<"updated_at">("g").to_expr() }) }, { "created_by", sql::text(entities::DeviceGroupEntity::column<"created_by">("g").to_expr()) } }).where(entities::DeviceGroupEntity::column<"deleted_at">("g").is_null() && entities::DeviceGroupEntity::column<"id">("g").in(visible)).order_by(entities::DeviceGroupEntity::column<"sort_order">("g").asc()).add_order_by(entities::DeviceGroupEntity::column<"id">("g").asc());
+    queryBuilder.select({ { "id", sql::text(entities::DeviceGroupEntity::column<"id">("g").to_expr()) }, entities::DeviceGroupEntity::column<"name">("g").select(), { "parent_id", ruvia::db_expr::coalesce({ sql::text(entities::DeviceGroupEntity::column<"parent_id">("g").to_expr()), ruvia::db_expr::value("") }) }, entities::DeviceGroupEntity::column<"status">("g").select(), entities::DeviceGroupEntity::column<"sort_order">("g").select(), entities::DeviceGroupEntity::column<"remark">("g").coalesce(""), { "device_count", ruvia::db_expr::table_column("g", "device_count") }, { "created_at", ruvia::db_expr::call("iot_utc_timestamp", { entities::DeviceGroupEntity::column<"created_at">("g").to_expr() }) }, { "updated_at", ruvia::db_expr::call("iot_utc_timestamp", { entities::DeviceGroupEntity::column<"updated_at">("g").to_expr() }) }, { "created_by", sql::text(entities::DeviceGroupEntity::column<"created_by">("g").to_expr()) } }).order_by(entities::DeviceGroupEntity::column<"sort_order">("g").asc()).add_order_by(entities::DeviceGroupEntity::column<"id">("g").asc());
     const auto rows = co_await queryBuilder.get_many<entities::DeviceGroupDetails>();
     ruvia::model_boxed_array<DeviceGroupItemDto> result{};
     for (const auto& row : rows) {
-        result.emplace_back().set<"id">(row.get<"id">()).set<"name">(row.get<"name">()).set<"parentId">(row.get<"parent_id">()).set<"status">(row.get<"status">()).set<"sortOrder">(row.get<"sort_order">()).set<"remark">(row.get<"remark">()).set<"deviceCount">(row.get<"device_count">()).set<"createdAt">(row.get<"created_at">()).set<"updatedAt">(row.get<"updated_at">()).set<"canShare">(actor.canGroupShare && (actor.superadmin || row.get<"created_by">() == actor.userId));
+        result.emplace_back().set<"id">(row.get<"id">()).set<"name">(row.get<"name">()).set<"parentId">(row.get<"parent_id">()).set<"status">(row.get<"status">()).set<"sortOrder">(row.get<"sort_order">()).set<"remark">(row.get<"remark">()).set<"deviceCount">(row.get<"device_count">()).set<"createdAt">(row.get<"created_at">()).set<"updatedAt">(row.get<"updated_at">()).set<"canShare">(actor.canGroupShare && DeviceAccessPolicy::ownsGroup(actor, row.get<"created_by">()));
     }
     co_return result;
 }

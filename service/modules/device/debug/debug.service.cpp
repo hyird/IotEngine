@@ -34,13 +34,13 @@ ruvia::task<void> DeviceDebugService::renewLease(ruvia::redis_executor redis, st
 }
 
 ruvia::task<ruvia::model_boxed_array<service::debug::DebugAcquisitionDto>> DeviceDebugService::packets(service::middleware::RequestContext& c, std::string_view id) {
-    (void)co_await DeviceAccessService::require(c, id, DeviceAccessLevel::owner, c.userId);
+    co_await DeviceAccessService::require(c, id, DeviceAccessLevel::owner);
     co_await renewLease(redis(c), id);
     co_return co_await service::debug::packets(redis(c), message::packet_log::deviceIndexKey(id));
 }
 
 ruvia::task<void> DeviceDebugService::setEnabled(service::middleware::RequestContext& c, std::string_view id, bool enabled) {
-    (void)co_await DeviceAccessService::require(c, id, DeviceAccessLevel::owner, c.userId);
+    co_await DeviceAccessService::require(c, id, DeviceAccessLevel::owner);
     const auto snapshot = co_await db(c).in_transaction([&c, id, enabled](ruvia::db_transaction& transaction) -> ruvia::task<std::string> {
         co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kAcquisitionConfiguration);
         using Link = service::link::entities::LinkEntity;

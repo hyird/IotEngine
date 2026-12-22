@@ -21,6 +21,7 @@
 #include <ruvia/web_worker.h>
 
 #include "service/common/access/access.message.h"
+#include "service/common/alert/alert.port.h"
 #include "service/common/messaging/envelope.h"
 #include "service/common/messaging/redis_scope.h"
 #include "service/common/messaging/stream.h"
@@ -28,9 +29,9 @@
 #include "service/common/telemetry/telemetry.message.h"
 #include "service/common/types/uuid.h"
 #include "service/common/worker/identity.h"
-#include "service/features/access/access.processor.h"
 #include "service/features/alert/alert.entity.h"
 #include "service/features/messaging/messaging.transport.h"
+#include "service/features/open_access/event_publisher.h"
 #include "service/infra/redis/commands.h"
 #include "service/infra/worker/uuid_v7.h"
 #include "service/modules/alert/alert.tables.entity.h"
@@ -333,6 +334,8 @@ ruvia::task<void> refresh(Context& context) {
 } // namespace service::alert::metadata
 
 namespace service::alert {
+
+[[nodiscard]] common::AlertControlPort controlPort();
 
 class AlertEvaluator final {
     using Query = ruvia::db_query;

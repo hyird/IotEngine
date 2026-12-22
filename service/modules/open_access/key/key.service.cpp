@@ -21,6 +21,7 @@
 #include "service/infra/worker/uuid_v7.h"
 #include "service/modules/device/device.tables.entity.h"
 #include "service/modules/device_access/device_access.service.h"
+#include "service/modules/device_access/device_scope_query.service.h"
 #include "service/modules/open_access/authorization/authorization.internal.h"
 #include "service/modules/open_access/catalog/catalog.internal.h"
 #include "service/modules/open_access/open_access.error.h"
@@ -119,16 +120,15 @@ ruvia::task<std::string> AccessKeyService::list(service::middleware::RequestCont
 }
 
 ruvia::task<std::string> AccessKeyService::deviceOptions(service::middleware::RequestContext& c) {
-    const auto actor = co_await service::device::DeviceAccessService::actor(c, c.userId);
-    auto queryBuilder = db(c).repository<service::device::entities::DeviceEntity>().query_builder("scoped_device");
-    service::device::DeviceAccessService::addScopedDevicesCtes(queryBuilder, actor);
-    const auto params = ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"protocol_params">());
-    const auto canCommand = (ruvia::db_expr::column("access_rank") >= sql::integer(2)) && service::device::DeviceAccessService::remoteControlEnabled(params).is_true();
+    const auto actor = co_await service::device::DeviceAccessService::actor(c);
+    auto queryBuilder = service::device::DeviceScopeQuery::visibleDevices(db(c), actor, "d");
+    const auto params = service::device::entities::DeviceEntity::column<"protocol_params">("d").to_expr();
+    const auto canCommand = service::device::DeviceScopeQuery::allowsKeyCommand("d");
     const auto item = ruvia::pg_expr::jsonb_build_object({ sql::text("id"), sql::text(ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">())), sql::text("name"), ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"name">()), sql::text("deviceCode"), ruvia::pg_expr::json_get_text(params, "device_code"), sql::text("canCommand"), canCommand });
     const std::array<ruvia::db_order_term, 2> deviceOrder{ { ruvia::db_order_term{ ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"name">()), ruvia::order_direction::asc, ruvia::db_nulls_order::default_ },
                                                              ruvia::db_order_term{ ruvia::db_expr::column(service::device::entities::DeviceEntity::column_name<"id">()), ruvia::order_direction::asc, ruvia::db_nulls_order::default_ } } };
 
-    queryBuilder.select({ { "value0", sql::text(ruvia::db_expr::coalesce({ ruvia::pg_expr::jsonb_agg(item, deviceOrder), emptyJsonArray() })) } }).from_cte("scoped_device").where(ruvia::db_expr::column("access_rank") > sql::integer(0));
+    queryBuilder.select({ { "value0", sql::text(ruvia::db_expr::coalesce({ ruvia::pg_expr::jsonb_agg(item, deviceOrder), emptyJsonArray() })) } });
     co_return (co_await queryBuilder.get_scalar<std::string>()).value_or("[]");
 }
 

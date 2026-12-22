@@ -25,7 +25,15 @@ const readPoint = crypto.randomUUID(),
     writePoint = crypto.randomUUID();
 const port = Number(Bun.env.OPEN_MQTT_BROKER_PORT ?? 18884);
 const brokerUrl = Bun.env.OPEN_MQTT_BROKER_URL ?? `mqtt://127.0.0.1:${port}`;
-const messages: { topic: string; body: Record<string, any> }[] = [];
+type DeliveryBody = {
+    deliveryId: string;
+    time: string;
+    data: {
+        points?: { id: string; value: unknown; access: string }[];
+        command?: { status: string };
+    };
+};
+const messages: { topic: string; body: DeliveryBody }[] = [];
 let key = '',
     destination = '',
     webhook = '';
@@ -179,35 +187,34 @@ async function request(
     assert.equal(response.status, status, `${path}: ${JSON.stringify(body)}`);
     return body.data;
 }
+const stream = 'iot:channel:open-access:event';
+function eventFields(event: string, eventId: string) {
+    return [
+        'event_id',
+        eventId,
+        'message_id',
+        eventId,
+        'event_type',
+        event,
+        'device_id',
+        device,
+        'device_code',
+        'D001',
+        'occurred_at_ms',
+        String(Date.now()),
+        'data_json',
+        JSON.stringify({
+            severity: 'critical',
+            commandId: 'command-1',
+            status: 'SUCCEEDED',
+            elements: [],
+            actualValues: [],
+        }),
+    ];
+}
+
 async function publish(event: string, eventId = crypto.randomUUID(), waitForAck = false) {
-    const stream = 'iot:channel:open-access:event';
-    const streamId = await publishFixtureEvent(
-        redis,
-        stream,
-        [
-            'event_id',
-            eventId,
-            'message_id',
-            eventId,
-            'event_type',
-            event,
-            'device_id',
-            device,
-            'device_code',
-            'D001',
-            'occurred_at_ms',
-            String(Date.now()),
-            'data_json',
-            JSON.stringify({
-                severity: 'critical',
-                commandId: 'command-1',
-                status: 'SUCCEEDED',
-                elements: [],
-                actualValues: [],
-            }),
-        ],
-        'webhook'
-    );
+    const streamId = await publishFixtureEvent(redis, stream, eventFields(event, eventId));
     if (waitForAck) {
         assert(typeof streamId === 'string');
         await until(async () => {
@@ -216,6 +223,75 @@ async function publish(event: string, eventId = crypto.randomUUID(), waitForAck 
         }, 'delivery event was not acknowledged and removed');
     }
     return eventId;
+}
+
+async function assertRetrySettled(event: string, id: string, target: string) {
+    const retry = `${event}:${id}:${target}`;
+    const progress = `iot:open-access:delivery-progress:${event}:${id}`;
+    await until(
+        async () => (await redis.send('HGET', [progress, target])) === '1',
+        `delivery ${retry} never settled after recovery`
+    );
+    assert.equal(await redis.send('ZSCORE', [retrySchedule, retry]), null);
+    assert.equal(await redis.send('EXISTS', [`iot:open-access:retry:entry:${retry}`]), 0);
+}
+
+async function publishOrderedPair() {
+    const alert = crypto.randomUUID();
+    const command = crypto.randomUUID();
+    const first = eventFields('device.alert.triggered', alert);
+    const second = eventFields('device.command.updated', command);
+    const retry = `device.alert.triggered:${alert}:${webhook}`;
+    retries.add(retry);
+    failingWebhook = alert;
+    // Commit both entries before waking consumers, so one Worker takes a single
+    // device lane. A stored HTTP retry must not hold the following command.
+    await redis.send('EVAL', [
+        `local split = tonumber(ARGV[1]) + 1
+         local first = redis.call('XADD', KEYS[1], '*', unpack(ARGV, 2, split))
+         local second = redis.call('XADD', KEYS[1], '*', unpack(ARGV, split + 1))
+         redis.call('PUBLISH', KEYS[2], first)
+         redis.call('PUBLISH', KEYS[2], second)
+         return second`,
+        '2',
+        stream,
+        sharedChannel(redisUrl, `consumer:input:${stream}`),
+        String(first.length),
+        ...first,
+        ...second,
+    ]);
+    await until(
+        () =>
+            webhookBodies.some((body) => body.deliveryId === command) &&
+            messages.some((row) => row.body.deliveryId === command),
+        'a failed HTTP target blocked the next event on the device'
+    );
+    const attempts = webhookBodies.filter(
+        (body) => body.deliveryId === alert || body.deliveryId === command
+    );
+    assert.deepEqual([...new Set(attempts.map((body) => body.deliveryId))], [alert, command]);
+    assert.notEqual(await redis.send('ZSCORE', [retrySchedule, retry]), null);
+    failingWebhook = '';
+    await assertRetrySettled('device.alert.triggered', alert, webhook);
+    const copies = webhookBodies.filter((body) => body.deliveryId === alert);
+    assert(copies.length >= 2, 'HTTP 503 was not retried');
+    for (const copy of copies) assert.deepEqual(copy, copies[0], 'retry changed the payload');
+    await until(
+        async () =>
+            (
+                await db`SELECT 1 FROM open_access_log WHERE webhook_id=${webhook}
+                    AND request_payload->>'deliveryId'=${alert}
+                    HAVING bool_or(status='failed' AND http_status=503)
+                       AND bool_or(status='success' AND http_status=200)`
+            ).length > 0,
+        'HTTP failure and recovery did not both reach the delivery log'
+    );
+    assert.deepEqual(
+        messages.map(({ body }) => body.deliveryId).filter((id) => id === alert || id === command),
+        [alert, command],
+        'ordered MQTT events were reordered or replayed during HTTP recovery'
+    );
+    return { alert, command };
 }
 
 // Recreate only the durable state left by a departed claimant: there is no
@@ -429,7 +505,7 @@ try {
     ).id;
     const listed = await request('GET', '/v1/open-access/mqtt-configs');
     const item = listed.find((row: { name: string }) => row.name === name);
-    assert(item && item.hasPassword);
+    assert(item?.hasPassword);
     assert(!Object.hasOwn(item, 'topic'), 'MQTT configuration must not expose a custom Topic');
     assert(!JSON.stringify(item).includes('mqtt-fixture-password'));
     destination = item.id;
@@ -439,7 +515,8 @@ try {
         () => messages.some((row) => row.body.deliveryId === event),
         'telemetry was not published'
     );
-    const telemetry = messages.find((row) => row.body.deliveryId === event)!;
+    const telemetry = messages.find((row) => row.body.deliveryId === event);
+    assert(telemetry?.body.data.points, 'telemetry event did not include points');
     assert.equal(telemetry.topic, `iot/${device}`);
     assert.equal(telemetry.body.data.points[0].value, 25.6);
     assert.equal(telemetry.body.data.points[0].id, readPoint);
@@ -463,34 +540,33 @@ try {
             ).length > 0,
         'MQTT success was not persisted'
     );
-    const alert = await publish('device.alert.triggered');
-    const command = await publish('device.command.updated');
-    await until(
-        () =>
-            messages.some((row) => row.body.deliveryId === alert) &&
-            messages.some((row) => row.body.deliveryId === command),
-        'alert or command status was not published'
-    );
+    const { alert, command } = await publishOrderedPair();
     for (const eventId of [alert, command]) {
         assert.equal(
-            messages.find((row) => row.body.deliveryId === eventId)!.topic,
+            messages.find((row) => row.body.deliveryId === eventId)?.topic,
             telemetry.topic,
             'event type must not add a topic level'
         );
     }
     assert.equal(
-        messages.find((row) => row.body.deliveryId === command)!.body.data.command.status,
+        messages.find((row) => row.body.deliveryId === command)?.body.data.command?.status,
         'SUCCEEDED'
     );
     await request('PUT', `/v1/open-access/mqtt-configs/${destination}`, {
         ...config,
         password: 'wrong-password',
     });
-    const retry = await publish('device.data.reported');
+    const retry = crypto.randomUUID();
+    const mqttRetry = `device.data.reported:${retry}:${destination}`;
+    retries.add(mqttRetry);
+    await publish('device.data.reported', retry, true);
+    assert.notEqual(await redis.send('ZSCORE', [retrySchedule, mqttRetry]), null);
     await until(
         async () =>
             (
-                await db`SELECT 1 FROM open_access_log WHERE mqtt_id=${destination} AND status='failed' AND message LIKE '%CONNACK=%'`
+                await db`SELECT 1 FROM open_access_log WHERE mqtt_id=${destination}
+                    AND request_payload->>'deliveryId'=${retry} AND status='failed'
+                    AND response_payload->>'acknowledged'='false' AND message LIKE '%CONNACK=%'`
             ).length > 0,
         'authentication failure was not recorded'
     );
@@ -501,6 +577,14 @@ try {
     await until(
         () => messages.some((row) => row.body.deliveryId === retry),
         'pending delivery did not recover after credentials were fixed'
+    );
+    await assertRetrySettled('device.data.reported', retry, destination);
+    const recovered = messages.filter((row) => row.body.deliveryId === retry);
+    assert.equal(recovered.length, 1, 'MQTT target was published twice after recovery');
+    assert.deepEqual(
+        webhookBodies.filter((body) => body.deliveryId === retry),
+        [recovered[0].body],
+        'MQTT retry changed the original body or replayed a completed HTTP target'
     );
     if (Bun.env.OPEN_MQTT_VERIFY_HOSTNAME === '1') {
         const failures = (

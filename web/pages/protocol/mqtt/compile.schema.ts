@@ -1,9 +1,9 @@
 import { z } from 'zod';
 import { normalizeGroupName } from '@/utils/group_key';
-import type { MqttConfig, MqttPoint } from '../protocol.types';
 import { commandReferences, mqttCommandReferences } from './command.schema';
 import type { MqttTemplateDraft } from './editor.types';
 import { mqttConfigSchema } from './mqtt.schema';
+import type { MqttConfig, MqttPoint } from './mqtt.types';
 import { mqttReportMappings, mqttTimeField } from './report.schema';
 import { parseMqttTemplate } from './template.schema';
 

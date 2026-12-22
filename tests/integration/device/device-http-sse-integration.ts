@@ -627,6 +627,33 @@ try {
         3,
         'a group view share grants paged history'
     );
+    const emptyChild = crypto.randomUUID();
+    try {
+        await db`INSERT INTO device_group(id,name,parent_id,created_by)
+            VALUES(${emptyChild},${`${tag}_empty`},${group},${admin})`;
+        await request('PUT', `/v1/devices/${device}/shares`, {
+            shares: [{ subject_type: 'user', subject_id: user, access_level: 'operate' }],
+        });
+        const operated = await request('GET', `/v1/devices/${device}`, undefined, 0, user);
+        assert.equal(operated.access_level, 'operate', 'the stronger direct grant must win');
+        assert.equal(operated.can_edit, false);
+        assert.equal(operated.can_command, operated.remote_control);
+        const groupView = await subscribe('/v1/devices/events', user);
+        const groups: Row[] = await snapshot(groupView, 'groups');
+        await groupView.close();
+        assert.equal(groups.find((row) => row.id === group)?.deviceCount, 1);
+        assert.equal(groups.find((row) => row.id === emptyChild)?.deviceCount, 0);
+        await request('PUT', `/v1/devices/${device}/shares`, { shares: [] });
+        const inherited = await request('GET', `/v1/devices/${device}`, undefined, 0, user);
+        assert.equal(
+            inherited.access_level,
+            'view',
+            'revocation must retain only inherited access'
+        );
+        assert.equal(inherited.can_command, false);
+    } finally {
+        await db`DELETE FROM device_group WHERE id=${emptyChild}`;
+    }
     await request('PUT', `/v1/devices/groups/${group}/shares`, { shares: [] });
     // Each channel enforces its own permission without terminating authorized channels.
     await db`UPDATE sys_role SET permissions='["iot:device:query"]'::jsonb WHERE id=${role}`;

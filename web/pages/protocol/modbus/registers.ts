@@ -1,10 +1,11 @@
-import type { Modbus } from '../protocol.types';
+import type { RegisterDataType } from '../shared/register.types';
+import type { ModbusRegister, ModbusRegisterType } from './modbus.types';
 
 /**
  * 将南桥旧配置中的寄存器类型归一化为管理端/API 使用的标准枚举。
  * 未识别值保留给兜底展示，避免一条历史脏数据导致整个配置页崩溃。
  */
-const normalizeRegisterType = (value: unknown): Modbus.RegisterType | undefined => {
+const normalizeRegisterType = (value: unknown): ModbusRegisterType | undefined => {
     if (typeof value !== 'string') return undefined;
     switch (value.trim().toUpperCase()) {
         case 'COIL':
@@ -23,7 +24,7 @@ const normalizeRegisterType = (value: unknown): Modbus.RegisterType | undefined 
     }
 };
 
-export const normalizeModbusRegisters = (registers: unknown): Modbus.Register[] => {
+export const normalizeModbusRegisters = (registers: unknown): ModbusRegister[] => {
     if (!Array.isArray(registers)) return [];
     return registers
         .filter(
@@ -31,13 +32,13 @@ export const normalizeModbusRegisters = (registers: unknown): Modbus.Register[] 
                 !!register && typeof register === 'object' && !Array.isArray(register)
         )
         .map((value) => {
-            const register = value as unknown as Modbus.Register;
+            const register = value as unknown as ModbusRegister;
             const registerType = normalizeRegisterType(value.registerType);
             return registerType ? { ...register, registerType } : register;
         });
 };
 
-export const REGISTER_TYPE_ORDER: Modbus.RegisterType[] = [
+export const REGISTER_TYPE_ORDER: ModbusRegisterType[] = [
     'COIL',
     'DISCRETE_INPUT',
     'INPUT_REGISTER',
@@ -45,7 +46,7 @@ export const REGISTER_TYPE_ORDER: Modbus.RegisterType[] = [
 ];
 
 export const REGISTER_TYPE_META: Record<
-    Modbus.RegisterType,
+    ModbusRegisterType,
     {
         label: string;
         color: string;
@@ -94,7 +95,7 @@ export const RegisterTypeOptions = REGISTER_TYPE_ORDER.map((value) => ({
 }));
 
 export const DataTypeOptions: {
-    value: Modbus.DataType;
+    value: RegisterDataType;
     label: string;
     quantity: number;
 }[] = [
@@ -109,7 +110,7 @@ export const DataTypeOptions: {
     { value: 'DOUBLE', label: 'DOUBLE (64位浮点)', quantity: 4 },
 ];
 
-export const getQuantityByDataType = (dataType: Modbus.DataType): number => {
+export const getQuantityByDataType = (dataType: RegisterDataType): number => {
     const opt = DataTypeOptions.find((o) => o.value === dataType);
     return opt?.quantity ?? 1;
 };

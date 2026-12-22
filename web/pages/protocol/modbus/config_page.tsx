@@ -1,13 +1,15 @@
 import { Button, Card, Empty, Flex, Popconfirm, Space, Tag } from 'antd';
 import { type ReactNode, useMemo, useState } from 'react';
-import { DEVICE_TYPE_BASIC_DEFAULTS, type Modbus, type Protocol } from '../protocol.types';
+import type { ProtocolConfigItem } from '../protocol.types';
 import { ProtocolConfigLayout } from '../shared/config_layout';
 import { ByteOrderOptions, numberOrDefault } from '../shared/device_type';
+import { DEVICE_TYPE_BASIC_DEFAULTS } from '../shared/device_type.defaults';
 import { ProtocolPointsCards } from '../shared/point_cards';
 import { countPointGroups } from '../shared/point_groups';
 import { useProtocolConfigShell } from '../shared/use_config_shell';
 import { normalizePacketConfig } from './device_type';
 import { ModbusDeviceTypeModal } from './device_type_modal';
+import type { ModbusRegister } from './modbus.types';
 import { RegisterModal } from './register_modal';
 import {
     DataTypeOptions,
@@ -24,17 +26,17 @@ import {
  */
 const ModbusConfigPage = () => {
     const shell = useProtocolConfigShell('Modbus');
-    const { activeType, canAdd, canEdit, canDelete, saveMutation, types, refetch } = shell;
+    const { activeType, canAdd, canEdit, canDelete, saveMutation, types } = shell;
     const [typeModalOpen, setTypeModalOpen] = useState(false);
     const [typeModalState, setTypeModalState] = useState<{
         mode: 'create' | 'edit';
-        current?: Protocol.ItemFor<'Modbus'>;
+        current?: ProtocolConfigItem<'Modbus'>;
     }>({ mode: 'create' });
     const [registerModalOpen, setRegisterModalOpen] = useState(false);
     const [registerModalState, setRegisterModalState] = useState<{
         mode: 'create' | 'edit';
         typeId?: string;
-        current?: Modbus.Register;
+        current?: ModbusRegister;
     }>({ mode: 'create' });
     const activeConfig = activeType?.config;
     const registers = useMemo(
@@ -64,7 +66,7 @@ const ModbusConfigPage = () => {
             },
         });
     };
-    const renderRegisterCard = (register: Modbus.Register, dragHandle: ReactNode) => {
+    const renderRegisterCard = (register: ModbusRegister, dragHandle: ReactNode) => {
         const meta = getRegisterTypeMeta(register.registerType);
         const typeLabel = RegisterTypeOptions.find(
             (opt) => opt.value === register.registerType
@@ -230,7 +232,6 @@ const ModbusConfigPage = () => {
                 current={typeModalState.current}
                 onCancel={() => setTypeModalOpen(false)}
                 afterClose={() => setTypeModalState({ mode: 'create' })}
-                onSuccess={refetch}
                 saveMutation={saveMutation}
             />
             <RegisterModal
@@ -241,7 +242,6 @@ const ModbusConfigPage = () => {
                 types={types}
                 onCancel={() => setRegisterModalOpen(false)}
                 afterClose={() => setRegisterModalState({ mode: 'create' })}
-                onSuccess={refetch}
                 saveMutation={saveMutation}
             />
         </ProtocolConfigLayout>

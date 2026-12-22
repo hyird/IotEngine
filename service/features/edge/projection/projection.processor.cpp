@@ -23,11 +23,9 @@
 #include "service/features/edge/metadata/metadata.processor.h"
 #include "service/features/edge/node_snapshot/node_snapshot.processor.h"
 #include "service/features/edge/projection/projection.entity.h"
-#include "service/features/edge/session/session.processor.h"
+#include "service/features/edge/session/session.entity.h"
 #include "service/features/edge/stream.protocol.h"
 #include "service/features/edge/task_result/task_result.processor.h"
-#include "service/features/observability/observability.processor.h"
-#include "service/infra/logging/log.h"
 #include "service/infra/redis/commands.h"
 #include "service/infra/redis/consumer_notifications.h"
 #include "service/infra/redis/startup_barrier.h"
@@ -261,17 +259,6 @@ ruvia::task<void> EdgeProjector::initialize(ruvia::web_worker_context& context) 
             (void)co_await metadata::hydrate(owner);
         }
     );
-}
-
-void EdgeProjector::failWorker(ruvia::web_worker_context& context, observability::RuntimeDiagnostics& diagnostics) {
-    try {
-        diagnostics.setComponentStatus("edge-projector", observability::ComponentState::Failed, "worker lease lost");
-    } catch (const std::exception& error) {
-        LOG_ERROR << "edge projector status update failed: " << error.what();
-    } catch (...) {
-        LOG_ERROR << "edge projector status update failed: unknown error";
-    }
-    context.worker_state<SessionDispatcher>().failSessions("worker lease lost");
 }
 
 // Projects one ingress entry. Telemetry, completed uploads and raw-acquisition

@@ -2,13 +2,13 @@ import { describe, expect, it } from 'bun:test';
 import { saveDeviceSchema } from '../../../web/pages/device/device.schema';
 import { ioControlSchema } from '../../../web/pages/edge_node/edge_node.schema';
 import type { Edge } from '../../../web/pages/edge_node/edge_node.types';
-import { externalIoAvailableChannels } from '../../../web/pages/protocol/external_io/hardware.service';
-import { protocolCreateSchema } from '../../../web/pages/protocol/protocol.schema';
-import { externalIoCompatible } from '../../../web/pages/protocol/protocol.service';
 import type {
     ExternalIoConfig,
     ExternalIoHardwareModel,
-} from '../../../web/pages/protocol/protocol.types';
+} from '../../../web/pages/protocol/external_io/external_io.types';
+import { externalIoAvailableChannels } from '../../../web/pages/protocol/external_io/hardware.service';
+import { protocolCreateSchema } from '../../../web/pages/protocol/protocol.schema';
+import { externalIoCompatible } from '../../../web/pages/protocol/protocol.service';
 
 const config = {
     edgeNodeModel: 'Ebyte T113-I ECM30',

@@ -10,7 +10,7 @@
 #include <ruvia/app.h>
 #include <ruvia/worker_timer.h>
 
-#include "service/assembly/assembly.lifecycle.h"
+#include "service/assembly/component_lifecycle.h"
 #include "service/infra/worker/task_group.h"
 
 #include "tests/fixtures/network/port_reservation.fixture.h"
@@ -101,13 +101,45 @@ void testLifecycleRollback() {
                  },
                   .stop = [] {
                   } });
+    runtime.add({ .name = "waiting", .dependencies = { "broken" }, .start = [] {
+                     throw std::logic_error("dependent started after failure");
+                 },
+                  .stop = [] {
+                      throw std::logic_error("unstarted dependent was stopped");
+                  } });
+    bool rejected = false;
     try {
         runtime.start();
-        require(false, "runtime accepted a failed component");
-    } catch (const std::runtime_error&) {
+    } catch (const std::runtime_error& error) {
+        rejected = std::string_view(error.what()) == "expected";
     }
-    require(stopped, "runtime did not roll back started components");
+    require(rejected && stopped, "runtime did not propagate failure and roll back started components");
     require(!metrics.areComponentsReady(), "failed runtime reported ready");
+    const auto health = metrics.healthJson();
+    require(health.find(R"("broken":{"state":"failed","detail":"expected")") != std::string::npos, "startup failure lost its cause");
+    require(health.find(R"("waiting":{"state":"stopped")") != std::string::npos, "unstarted dependent was blamed for startup failure");
+}
+
+void testFailureDuringStartup() {
+    using namespace service;
+    observability::RuntimeDiagnostics metrics;
+    assembly::ComponentLifecycle lifecycle(metrics);
+    bool stopped = false;
+    lifecycle.add({ .name = "projector", .start = [&] {
+                       metrics.setComponentStatus("projector", observability::ComponentState::Failed, "lease lost");
+                   },
+                    .stop = [&] {
+                        stopped = true;
+                        throw std::runtime_error("secondary cleanup failure");
+                    } });
+    bool rejected = false;
+    try {
+        lifecycle.start();
+    } catch (const std::runtime_error&) {
+        rejected = true;
+    }
+    require(rejected && stopped, "failure during startup did not roll back the admitted component");
+    require(metrics.healthJson().find(R"("projector":{"state":"failed","detail":"lease lost")") != std::string::npos, "rollback replaced the first failure");
 }
 
 void testOperationalAlerts() {
@@ -148,6 +180,37 @@ void testWorkerSupervision(const ruvia::web_worker_ref& worker) {
         tasks.stop();
         require(!metrics.markComponentReady("consumer") && !metrics.areComponentsReady(), "late startup overwrote Worker failure");
         require(metrics.healthJson().find(throws ? "threw" : "exited") != std::string::npos, "Worker exit reason was lost");
+    }
+    {
+        WorkerTaskGroup<2> consumers;
+        ruvia::stop_source fault;
+        std::promise<void> siblingStopped;
+        auto stopped = siblingStopped.get_future();
+        std::vector<std::string> failures;
+        consumers.start({ worker, [&failures](std::string_view reason) {
+                             failures.emplace_back(reason);
+                         } },
+                        [&consumers, &siblingStopped, trigger = fault.token()](ruvia::web_worker_context& context, StartupSignal& ready, ruvia::stop_token stop, std::size_t index) -> ruvia::task<void> {
+                            ready.markReady();
+                            if (index == 0) {
+                                ruvia::stop_group cancelled({ stop, trigger });
+                                (void)co_await ruvia::sleep_for(context.worker(), 1min, cancelled.token());
+                                if (!stop.stop_requested()) {
+                                    consumers.fail("lease lost");
+                                    consumers.fail("secondary fault");
+                                }
+                            } else {
+                                (void)co_await ruvia::sleep_for(context.worker(), 1min, stop);
+                                if (stop.stop_requested()) {
+                                    siblingStopped.set_value();
+                                }
+                            }
+                        });
+        fault.request_stop();
+        const auto result = stopped.wait_for(5s);
+        consumers.stop();
+        require(result == std::future_status::ready, "terminal failure did not cancel sibling tasks");
+        require(failures == std::vector<std::string>{ "lease lost" }, "duplicate failure replaced the first cause");
     }
     WorkerTaskGroup<2> group;
     bool retired = false;
@@ -192,6 +255,7 @@ int main() {
         testLifecycleOrder();
         testLifecycleSealing();
         testLifecycleRollback();
+        testFailureDuringStartup();
         testOperationalAlerts();
         testOnWorker();
         std::cout << "component lifecycle tests passed\n";

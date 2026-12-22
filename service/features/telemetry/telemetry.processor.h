@@ -20,6 +20,7 @@
 #include "service/common/messaging/stream.h"
 #include "service/common/telemetry/parsed.message.h"
 #include "service/common/telemetry/telemetry.message.h"
+#include "service/common/telemetry/telemetry.port.h"
 #include "service/common/worker/identity.h"
 #include "service/features/telemetry/latest/latest.entity.h"
 #include "service/features/telemetry/latest/latest.processor.h"
@@ -233,5 +234,7 @@ class TelemetryProcessor {
 
     static ruvia::task<void> persistTransaction(ruvia::db_transaction& transaction, std::span<const message::ParsedDeviceMessage> messages, bool authoritativeDerivedHistory = false);
 };
+
+[[nodiscard]] common::TelemetryPort projectionPort();
 
 } // namespace service::telemetry

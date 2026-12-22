@@ -14,13 +14,7 @@ import {
     protocolCreateSchema,
     protocolUpdateSchema,
 } from '../../../web/pages/protocol/protocol.schema';
-import {
-    CONFIG_PROTOCOL_TYPES,
-    DEVICE_TYPE_BASIC_CAPABILITIES,
-    DEVICE_TYPE_BASIC_DEFAULTS,
-    type Protocol,
-    type ProtocolType,
-} from '../../../web/pages/protocol/protocol.types';
+import type { ProtocolType } from '../../../web/pages/protocol/protocol.types';
 import {
     defaultConfig,
     getS7DeviceTypeFormValues,
@@ -31,7 +25,11 @@ import {
     getDeviceTypeBasicFormValues,
     numberOrDefault,
 } from '../../../web/pages/protocol/shared/device_type';
-import { protocolDerivedPoints } from '../../../web/pages/protocol/shared/points';
+import {
+    CONFIG_PROTOCOL_TYPES,
+    DEVICE_TYPE_BASIC_CAPABILITIES,
+    DEVICE_TYPE_BASIC_DEFAULTS,
+} from '../../../web/pages/protocol/shared/device_type.defaults';
 import { getSl651DeviceTypeFormValues } from '../../../web/pages/protocol/sl651/device_type';
 import {
     convertDerivedOutput,
@@ -529,11 +527,7 @@ test('派生输出数据类型经保存、重开、导出导入后仍供真实�
                 ]),
                 'ExternalIO'
             );
-            const [consumed] = protocolDerivedPoints({
-                ...imported,
-                id: 'model',
-                enabled: true,
-            } as Protocol.Item);
+            const [consumed] = imported.config.derivedPoints ?? [];
             expect(consumed.dataType).toBe(dataType);
             expect(consumed.rounding).toBe(rounding);
             expect(consumed.visible).toBe(false);

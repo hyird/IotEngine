@@ -1,9 +1,9 @@
-import type { S7 } from '../protocol.types';
+import type { S7Area, S7AreaDataType, S7AreaType, S7PlcModel } from './s7.types';
 
 export const normalizeAreaTypeForPlcModel = (
-    plcModel?: S7.PlcModel,
-    areaType?: S7.AreaType
-): S7.AreaType | undefined => {
+    plcModel?: S7PlcModel,
+    areaType?: S7AreaType
+): S7AreaType | undefined => {
     if (!areaType) {
         return areaType;
     }
@@ -13,7 +13,7 @@ export const normalizeAreaTypeForPlcModel = (
     return areaType;
 };
 
-const areaDataTypeSizeMap: Record<S7.AreaDataType, number> = {
+const areaDataTypeSizeMap: Record<S7AreaDataType, number> = {
     BOOL: 1,
     INT8: 1,
     UINT8: 1,
@@ -26,14 +26,14 @@ const areaDataTypeSizeMap: Record<S7.AreaDataType, number> = {
     STRING: 1,
 };
 
-export const getDataTypeSize = (dataType?: S7.AreaDataType) =>
+export const getDataTypeSize = (dataType?: S7AreaDataType) =>
     dataType ? (areaDataTypeSizeMap[dataType] ?? 1) : 1;
 
-export const writableAreaTypes: S7.AreaType[] = ['DB', 'V', 'MK', 'PA'];
+export const writableAreaTypes: S7AreaType[] = ['DB', 'V', 'MK', 'PA'];
 
-export const bitOnlyAreaTypes: S7.AreaType[] = ['PE', 'PA'];
+export const bitOnlyAreaTypes: S7AreaType[] = ['PE', 'PA'];
 
-export const normalizeS7DataType = (value?: string): S7.AreaDataType => {
+export const normalizeS7DataType = (value?: string): S7AreaDataType => {
     if (value === 'LREAL' || value === 'DOUBLE') {
         return 'LREAL';
     }
@@ -53,16 +53,16 @@ export const normalizeS7DataType = (value?: string): S7.AreaDataType => {
     return 'INT16';
 };
 
-export const supportsS7Decimals = (dataType?: S7.AreaDataType) =>
+export const supportsS7Decimals = (dataType?: S7AreaDataType) =>
     dataType === 'FLOAT' || dataType === 'LREAL';
 
-export const supportsBitAddress = (areaType?: S7.AreaType, dataType?: S7.AreaDataType) =>
+export const supportsBitAddress = (areaType?: S7AreaType, dataType?: S7AreaDataType) =>
     dataType === 'BOOL' && !!areaType && areaType !== 'CT' && areaType !== 'TM';
 
 export const getAreaTypeOptions = (
-    plcModel?: S7.PlcModel
+    plcModel?: S7PlcModel
 ): {
-    value: S7.AreaType;
+    value: S7AreaType;
     label: string;
 }[] => {
     if (plcModel === 'S7-200') {
@@ -86,7 +86,7 @@ export const getAreaTypeOptions = (
 };
 
 const areaDataTypeOptions: {
-    value: S7.AreaDataType;
+    value: S7AreaDataType;
     label: string;
 }[] = [
     { value: 'BOOL', label: '布尔（BOOL）' },
@@ -102,9 +102,9 @@ const areaDataTypeOptions: {
 ];
 
 export const getAreaDataTypeOptions = (
-    areaType?: S7.AreaType
+    areaType?: S7AreaType
 ): {
-    value: S7.AreaDataType;
+    value: S7AreaDataType;
     label: string;
 }[] => {
     if (areaType === 'CT' || areaType === 'TM') {
@@ -117,7 +117,7 @@ export const getAreaDataTypeOptions = (
 };
 
 const areaAddressPrefixMap: Record<
-    S7.AreaType,
+    S7AreaType,
     {
         bool: string;
         number: string;
@@ -132,7 +132,7 @@ const areaAddressPrefixMap: Record<
     TM: { bool: 'T', number: 'T' },
 };
 
-export const areaAddressHintMap: Record<S7.AreaType, string> = {
+export const areaAddressHintMap: Record<S7AreaType, string> = {
     DB: 'DB1.DBX0.0、DB1.DBW10、DB1.DBD0、DB1.DBD1（LREAL，DBD 为4字节）',
     V: 'V0.0、VB10、VW20、VD30',
     MK: 'M0.0、MB10、MW20、MD30',
@@ -142,7 +142,7 @@ export const areaAddressHintMap: Record<S7.AreaType, string> = {
     TM: 'T0、T1',
 };
 
-const areaAddressTypeMap: Record<S7.AreaDataType, string> = {
+const areaAddressTypeMap: Record<S7AreaDataType, string> = {
     BOOL: 'X',
     INT8: 'B',
     UINT8: 'B',
@@ -156,8 +156,8 @@ const areaAddressTypeMap: Record<S7.AreaDataType, string> = {
 };
 
 export const getAreaAddressSample = (
-    areaType?: S7.AreaType,
-    dataType?: S7.AreaDataType,
+    areaType?: S7AreaType,
+    dataType?: S7AreaDataType,
     dbNumber?: number,
     start?: number,
     bit?: number
@@ -183,7 +183,7 @@ export const getAreaAddressSample = (
     return `${area.number}${suffix}${safeStart}`;
 };
 
-export const getAddressSuffixExample = (areaType?: S7.AreaType, dataType?: S7.AreaDataType) => {
+export const getAddressSuffixExample = (areaType?: S7AreaType, dataType?: S7AreaDataType) => {
     if (!areaType) return '';
     const area = areaAddressPrefixMap[areaType];
     if (areaType === 'CT' || areaType === 'TM') return '';
@@ -196,7 +196,7 @@ export const getAddressSuffixExample = (areaType?: S7.AreaType, dataType?: S7.Ar
     return `${area.number}${suffix}0`;
 };
 
-export const getAddressRuleText = (areaType: S7.AreaType | undefined, isBool: boolean) => {
+export const getAddressRuleText = (areaType: S7AreaType | undefined, isBool: boolean) => {
     if (areaType === 'DB') {
         return isBool ? '请输入 DB 位号（如 DB1.DBX0.0）' : '请输入 DB 字节偏移（如 DB1.DBW10）';
     }
@@ -212,7 +212,7 @@ export const getAddressRuleText = (areaType: S7.AreaType | undefined, isBool: bo
     return isBool ? '请输入位地址（如 M0.0/I0.1/Q1.2）' : '请输入字节偏移';
 };
 
-export const getAreaAddressRangeText = (area: S7.Area) => {
+export const getAreaAddressRangeText = (area: S7Area) => {
     const dataType = normalizeS7DataType(area.dataType);
     const start = typeof area.start === 'number' && area.start >= 0 ? area.start : 0;
     const size =

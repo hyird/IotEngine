@@ -293,4 +293,40 @@ ruvia::task<wireguard::RuntimeStatus> VpnHubProcessor::reconcile(Context& contex
 template ruvia::task<service::message::vpn::RuntimeStatus> VpnHubProcessor::reconcileStatus(ruvia::context&, ruvia::stop_token);
 template ruvia::task<service::message::vpn::RuntimeStatus> VpnHubProcessor::reconcileStatus(ruvia::web_worker_context&, ruvia::stop_token);
 
+namespace {
+
+template <typename Context>
+VpnHubProcessor& requireVpnHub(Context& context) {
+    const auto& hub = context.template worker_state<std::shared_ptr<VpnHubProcessor>>();
+    if (!hub) {
+        common::fail(common::kServiceUnavailableErrorCode, "VPN hub service is not initialized", 503);
+    }
+    return *hub;
+}
+
+} // namespace
+
+common::VpnControlPort controlPort() {
+    return common::VpnControlPort{
+        .queueEdgeConfig = [](ruvia::context& c, std::string_view peerId, std::string_view actorId) {
+            return requireVpnHub(c).queueEdgeConfig(c, peerId, actorId, c.stop_token());
+        },
+        .syncEdgeRoutes = [](ruvia::context& c, const message::vpn::EdgeRouteSync& req) {
+            return requireVpnHub(c).syncEdgeRoutes(c, req, c.stop_token());
+        },
+        .reconcile = [](ruvia::context& c) {
+            return requireVpnHub(c).reconcileStatus(c, c.stop_token());
+        },
+        .reconcileFromWorker = [](ruvia::web_worker_context& c) {
+            return requireVpnHub(c).reconcileStatus(c, c.stop_token());
+        },
+        .notifyEdgeCapability = [](ruvia::web_worker_context& c, const message::vpn::EdgeCapability& req) {
+            return requireVpnHub(c).notifyEdgeCapability(c, req, c.stop_token());
+        },
+        .notifyEdgeConfigResult = [](ruvia::web_worker_context& c, const message::vpn::EdgeConfigResult& req) {
+            return requireVpnHub(c).notifyEdgeConfigResult(c, req, c.stop_token());
+        },
+    };
+}
+
 } // namespace service::vpn

@@ -48,14 +48,12 @@
 #include "service/common/telemetry/telemetry.message.h"
 #include "service/common/types/uuid.h"
 #include "service/common/worker/identity.h"
-#include "service/features/access/access.entity.h"
-#include "service/features/access/access.processor.h"
 #include "service/features/alert/alert.processor.h"
 #include "service/features/collector/collector.processor.h"
 #include "service/features/collector/collector.protocol.h"
 #include "service/features/collector/command/command.processor.h"
-#include "service/features/collector/connection/connection.protocol.h"
-#include "service/features/collector/connection/routes.runtime.h"
+#include "service/features/collector/connection/connection_registry.h"
+#include "service/features/collector/connection/route_registry.h"
 #include "service/features/collector/dlt645/dlt645.protocol.h"
 #include "service/features/collector/engine/engine.protocol.h"
 #include "service/features/collector/fins/fins.protocol.h"
@@ -73,7 +71,8 @@
 #include "service/features/collector/state/state.entity.h"
 #include "service/features/collector/state/state.processor.h"
 #include "service/features/collector/tcp/tcp.transport.h"
-#include "service/features/command/command.processor.h"
+#include "service/features/command/dispatch/command_dispatcher.h"
+#include "service/features/command/result/result_projector.h"
 #include "service/features/configuration/configuration.processor.h"
 #include "service/features/edge/acquisition/acquisition.processor.h"
 #include "service/features/edge/acquisition/acquisition.protocol.h"
@@ -82,6 +81,7 @@
 #include "service/features/edge/session/session.processor.h"
 #include "service/features/edge/stream.protocol.h"
 #include "service/features/messaging/messaging.transport.h"
+#include "service/features/open_access/event_publisher.h"
 #include "service/features/packet_log/packet_log.transport.h"
 #include "service/features/telemetry/latest/latest.processor.h"
 #include "service/infra/logging/log.h"
@@ -645,19 +645,19 @@ void testCommandOutcomeDomain() {
         std::string_view readbackFailure;
     };
 
-    require(service::command::collectorResultState(true, "write_ack_missing") == "UNKNOWN", "a missing write ACK was overridden by a success flag");
+    require(service::command::ResultProjector::collectorState(true, "write_ack_missing") == "UNKNOWN", "a missing write ACK was overridden by a success flag");
     constexpr ProtocolFailure failures[]{
         { "FINS", "polling_write_result_unknown", "polling_readback_timeout" },
         { "S7", "write_ack_missing:s7_readback_timeout", "s7_readback_timeout" },
         { "Modbus", "write_ack_missing:modbus_readback_timeout", "modbus_readback_timeout" },
     };
     for (const auto& failure : failures) {
-        require(service::command::collectorResultState(false, failure.lostAck) == "UNKNOWN" && !service::collector::retryableFailure(failure.lostAck), failure.protocol.data());
-        require(service::command::collectorResultState(false, failure.readbackFailure) == "UNKNOWN" && !service::collector::retryableFailure(failure.readbackFailure), failure.protocol.data());
+        require(service::command::ResultProjector::collectorState(false, failure.lostAck) == "UNKNOWN" && !service::collector::retryableFailure(failure.lostAck), failure.protocol.data());
+        require(service::command::ResultProjector::collectorState(false, failure.readbackFailure) == "UNKNOWN" && !service::collector::retryableFailure(failure.readbackFailure), failure.protocol.data());
     }
-    require(service::command::collectorResultState(false, "s7_readback_mismatch") == "READBACK_MISMATCH", "a confirmed readback mismatch lost its distinct result state");
-    require(service::command::collectorResultState(false, "engine_device_offline") == "REJECTED" && service::command::collectorResultState(false, "dispatch_deadline_expired") == "REJECTED" && !service::collector::retryableFailure("dispatch_deadline_expired") && service::command::expiredDispatchState(false) == "REJECTED" && service::command::expiredDispatchState(true) == "UNKNOWN", "definitely unsent and ambiguous command outcomes were conflated");
-    require(service::command::kResultAcceptingStatuses == std::array<std::string_view, 2>{ "DISPATCHING", "AWAITING_RESULT" }, "late command results may overwrite a terminal status");
+    require(service::command::ResultProjector::collectorState(false, "s7_readback_mismatch") == "READBACK_MISMATCH", "a confirmed readback mismatch lost its distinct result state");
+    require(service::command::ResultProjector::collectorState(false, "engine_device_offline") == "REJECTED" && service::command::ResultProjector::collectorState(false, "dispatch_deadline_expired") == "REJECTED" && !service::collector::retryableFailure("dispatch_deadline_expired") && service::command::CommandDispatcher::expiredState(false) == "REJECTED" && service::command::CommandDispatcher::expiredState(true) == "UNKNOWN", "definitely unsent and ambiguous command outcomes were conflated");
+    require(service::command::ResultProjector::kAcceptingStatuses == std::array<std::string_view, 2>{ "DISPATCHING", "AWAITING_RESULT" }, "late command results may overwrite a terminal status");
 }
 
 void testCapabilities() {
@@ -745,15 +745,29 @@ void testProtocolDebugAttribution() {
     require(engine.identifyDebugDevice(snapshot, packet) == &snapshot.devices[1], "TCP debug packet was attributed to the wrong unit");
     packet.bytes = std::span(response).first(3);
     require(!engine.identifyDebugDevice(snapshot, packet), "ambiguous TCP fragment was assigned a device");
-    collector::DeviceRoutes bound{ { "first", 1 } };
-    packet.boundDevices = &bound;
-    require(engine.identifyDebugDevice(snapshot, packet) == &snapshot.devices[0], "debug fragment ignored the connection's bound device");
+    runRedisTest([&](const ruvia::redis_executor& redis) -> ruvia::task<void> {
+        service::common::UuidV7State uuid;
+        const service::common::WorkerIdentity identity{ "instance", 0, 1, kChannels };
+        const std::string worker = "debug-worker";
+        collector::ConnectionRegistry connections;
+        const collector::ProtocolConnectionInfo info{ .connectionId = "debug", .linkId = "link", .targetId = "target", .sessionEpoch = 1 };
+        connections.opened(info);
+        require(connections.activate(info), "debug connection did not activate");
+        (void)co_await redis.set(service::message::collector::linkOwnerKey(info.linkId), identity.instanceId);
+        collector::RouteRegistry routes(redis, uuid, identity, worker, connections, [](std::string_view, std::string) {
+            throw std::runtime_error("unexpected debug route closure");
+        });
+        const collector::ProtocolAction action{ .kind = collector::ProtocolActionKind::BindDevice, .connectionId = info.connectionId, .deviceId = "first", .deviceCode = "UNIT-A" };
+        require(co_await routes.bind(action, info.sessionEpoch), "debug device registration failed");
+        auto boundPacket = packet;
+        boundPacket.boundDevices = routes.index().bindings(info.connectionId, info.sessionEpoch);
+        require(engine.identifyDebugDevice(snapshot, boundPacket) == &snapshot.devices[0], "debug fragment ignored the connection's bound device");
+        boundPacket.bytes = response;
+        require(!engine.identifyDebugDevice(snapshot, boundPacket), "debug packet escaped connection ownership");
+        boundPacket.knownDevice = "second";
+        require(engine.identifyDebugDevice(snapshot, boundPacket) == &snapshot.devices[1], "validated device identity was overridden by stale route hints");
+    });
     packet.bytes = response;
-    require(!engine.identifyDebugDevice(snapshot, packet), "debug packet escaped connection ownership");
-    packet.knownDevice = "second";
-    require(engine.identifyDebugDevice(snapshot, packet) == &snapshot.devices[1], "validated device identity was overridden by stale route hints");
-    packet.knownDevice = {};
-    packet.boundDevices = nullptr;
     packet.targetId = "another-target";
     require(!engine.identifyDebugDevice(snapshot, packet), "debug attribution escaped the client target");
     packet.targetId = "target";
@@ -835,8 +849,8 @@ void testStationScopeAndInstanceIdentity() {
     }
     require(rejected, "normalized station address alias was silently accepted");
     require(service::message::commandStream(0, true, "instance-a") != service::message::commandStream(0, true, "instance-b"), "worker 0 aliases across instances");
-    require(service::command::collectorResultState(false, "response_timeout") == "UNKNOWN", "transport timeout was misrepresented as confirmed failure");
-    require(service::command::collectorResultState(false, "device_negative_ack: {\"code\":1}") == "FAILED", "explicit device rejection was not recorded as failure");
+    require(service::command::ResultProjector::collectorState(false, "response_timeout") == "UNKNOWN", "transport timeout was misrepresented as confirmed failure");
+    require(service::command::ResultProjector::collectorState(false, "device_negative_ack: {\"code\":1}") == "FAILED", "explicit device rejection was not recorded as failure");
     require(service::message::command::terminalState("UNKNOWN") && !service::message::command::terminalState("AWAITING_RESULT"), "command wait completion semantics are incorrect");
 }
 
@@ -1450,7 +1464,7 @@ void testModbus() {
     packet.payload = modbusReadResponse(6);
     actions = engine.consume(packet);
     const auto& lostAckResult = first(actions, collector::ProtocolActionKind::FailCommand);
-    require(lostAckResult.reason == "write_ack_missing" && service::command::collectorResultState(false, lostAckResult.reason) == "UNKNOWN" && !service::collector::retryableFailure(lostAckResult.reason), "Modbus write with a missing ACK was marked successful or retried despite matching readback");
+    require(lostAckResult.reason == "write_ack_missing" && service::command::ResultProjector::collectorState(false, lostAckResult.reason) == "UNKNOWN" && !service::collector::retryableFailure(lostAckResult.reason), "Modbus write with a missing ACK was marked successful or retried despite matching readback");
     rescheduledPoll(actions);
 
     actions = engine.execute("modbus-connection", { .id = "modbus-readback-timeout", .deviceId = "modbus-device", .deviceCode = "MODBUS-1", .kind = "write", .payload = modbusWrite(7), .readbackPayload = modbusRead(8), .expectedReadbackData = { 0x12, 0x34 } });
@@ -1459,7 +1473,7 @@ void testModbus() {
     const auto readbackDeadline = first(actions, collector::ProtocolActionKind::ScheduleDeadline).deadlineToken;
     actions = engine.deadline("modbus-connection", readbackDeadline);
     const auto& readbackFailure = first(actions, collector::ProtocolActionKind::FailCommand);
-    require(readbackFailure.reason == "modbus_readback_timeout" && service::command::collectorResultState(false, readbackFailure.reason) == "UNKNOWN" && !service::collector::retryableFailure(readbackFailure.reason), "Modbus readback timeout after a confirmed write ACK was rejected or retried");
+    require(readbackFailure.reason == "modbus_readback_timeout" && service::command::ResultProjector::collectorState(false, readbackFailure.reason) == "UNKNOWN" && !service::collector::retryableFailure(readbackFailure.reason), "Modbus readback timeout after a confirmed write ACK was rejected or retried");
 
     actions = engine.deadline("modbus-connection", pollToken);
     require(has(actions, collector::ProtocolActionKind::Send), "Modbus periodic poll was not generated by its session");
@@ -1971,7 +1985,7 @@ void testS7() {
     packet.payload = s7ReadResponse(2);
     actions = engine.consume(packet);
     const auto& lostAckResult = first(actions, collector::ProtocolActionKind::FailCommand);
-    require(lostAckResult.reason == "write_ack_missing" && service::command::collectorResultState(false, lostAckResult.reason) == "UNKNOWN" && !service::collector::retryableFailure(lostAckResult.reason), "S7 write with a missing ACK was marked successful or retried despite matching readback");
+    require(lostAckResult.reason == "write_ack_missing" && service::command::ResultProjector::collectorState(false, lostAckResult.reason) == "UNKNOWN" && !service::collector::retryableFailure(lostAckResult.reason), "S7 write with a missing ACK was marked successful or retried despite matching readback");
     rescheduledPoll(actions);
 
     actions = engine.execute("s7-connection", { .id = "s7-readback-timeout", .deviceId = "s7-device", .deviceCode = "S7-1", .kind = "write", .payload = s7WriteRequest(77), .readbackPayload = s7ReadRequest(78), .expectedReadbackData = { 0x12, 0x34 } });
@@ -1982,7 +1996,7 @@ void testS7() {
     const auto readbackDeadline = first(actions, collector::ProtocolActionKind::ScheduleDeadline).deadlineToken;
     actions = engine.deadline("s7-connection", readbackDeadline);
     const auto& readbackFailure = first(actions, collector::ProtocolActionKind::FailCommand);
-    require(readbackFailure.reason == "s7_readback_timeout" && service::command::collectorResultState(false, readbackFailure.reason) == "UNKNOWN" && !service::collector::retryableFailure(readbackFailure.reason), "S7 readback timeout after a confirmed write ACK was rejected or retried");
+    require(readbackFailure.reason == "s7_readback_timeout" && service::command::ResultProjector::collectorState(false, readbackFailure.reason) == "UNKNOWN" && !service::collector::retryableFailure(readbackFailure.reason), "S7 readback timeout after a confirmed write ACK was rejected or retried");
 
     actions = engine.deadline("s7-connection", pollToken);
     require(first(actions, collector::ProtocolActionKind::Send).bytes == expectedCotp, "S7 periodic poll did not open a fresh PLC session");
@@ -2188,7 +2202,7 @@ void testConnectionGenerations() {
 
     connections.opened(info);
     require(connections.activate(info), "reopened socket could not start its session");
-    connections.advance("conn", 12);
+    require(connections.advance("conn", 12) == 11, "session refresh lost the retiring generation");
     require(!connections.activate(info), "stale open replaced refreshed epoch");
     connections.retire("conn", 11);
     require(connections.session("conn") == 12 && connections.live("conn", 12) && !connections.live("conn", 11), "stale disconnect retired a refreshed session");
@@ -2255,18 +2269,18 @@ void testCollectorRuntimeOwners() {
                 // 旧连接同步关闭期间，新连接也收到了 EOF。
                 connections.closed(info.connectionId);
             });
-            co_await routes.bind(action);
-            require(replaced == "old" && routes.table().empty() && redisInteger(co_await redisCommand(redis, { "EXISTS", key })) == 0, "registering socket closed reentrantly but still advertised a route");
+            require(!(co_await routes.bind(action, info.sessionEpoch)), "reentrant EOF reported a successful registration");
+            require(replaced == "old" && !routes.index().bindings(info.connectionId, info.sessionEpoch) && redisInteger(co_await redisCommand(redis, { "EXISTS", key })) == 0, "registering socket closed reentrantly but still advertised a route");
             connections.retire(info.connectionId, info.sessionEpoch);
             ++info.sessionEpoch;
             connections.opened(info);
             require(connections.activate(info), "replacement route session missing");
-            co_await routes.bind(action);
+            require(co_await routes.bind(action, info.sessionEpoch), "replacement registration failed");
             require(co_await redis.hget(key, "session_epoch") == "13", "replacement route registered a stale epoch");
             (void)co_await collector::CollectorStateProcessor::bindRoute(redis, kChannels, action, 14, identity.index, incarnation, info.linkId, identity.instanceId);
             routes.stop();
             co_await routes.releaseAll();
-            require(routes.table().empty() && co_await redis.hget(key, "session_epoch") == "14", "shutdown cleanup erased the replacement route");
+            require(!routes.index().bindings(info.connectionId, info.sessionEpoch) && co_await redis.hget(key, "session_epoch") == "14", "shutdown cleanup erased the replacement route");
         }
         collector::DeadlineScheduler scheduler(loop);
         ruvia::task_group scope(worker);
@@ -2934,37 +2948,78 @@ void testPacketLog() {
         packetLog::write(packetLog::Level::Info, "OTHER_WORKER", context);
     }).join();
 
-    collector::RuntimeSnapshot snapshot;
-    snapshot.links.push_back({ .id = "diagnostic-link", .mode = "TCP Server", .protocol = "Modbus" });
-    collector::ProtocolEngine engine(sessionFactories());
-    engine.reload(std::move(snapshot));
-    collector::ConnectionRegistry connections;
-    connections.opened({ .connectionId = "diagnostic-connection", .linkId = "diagnostic-link", .remoteAddress = "127.0.0.1:1502", .sessionEpoch = 19 });
-    collector::RouteTable routes{
-        { "diagnostic-connection", { { "device-a", 19 }, { "device-b", 19 } } }
-    };
-    collector::CollectorPacketProcessor packets(5, engine, connections, routes);
-    require(packets.captureBytes(), "collector packet service did not honor the active debug level");
-    collector::IngressPacket ingress{ .messageId = "diagnostic-packet", .linkId = "diagnostic-link", .connectionId = "diagnostic-connection", .remoteAddress = "127.0.0.1:1502", .sessionEpoch = 19, .payload = { 0xAB, 0xCD } };
-    packets.ingressReceived(ingress);
-    packets.ingressDropped(ingress);
-    service::message::ProtocolTask discovery;
-    discovery.kind = "discovery";
-    discovery.protocol = "Modbus";
-    discovery.linkId = "diagnostic-link";
-    discovery.messageId = "diagnostic-discovery";
-    packets.broadcastTarget(discovery, "diagnostic-connection", "diagnostic-child");
-    collector::ProtocolAction completion{ .connectionId = "diagnostic-connection",
-                                          .commandId = "diagnostic-child",
-                                          .reason = "response_timeout" };
-    packets.commandCompleted(completion, &discovery, false);
-    // Context attribution observes this Worker's current state, not a stale copy.
-    connections.opened({ .connectionId = "diagnostic-connection", .linkId = "diagnostic-link", .remoteAddress = "127.0.0.1:2502", .sessionEpoch = 20 });
-    packets.deviceBound(completion);
-    packets.deadlineUnresolved("diagnostic-connection");
-    packetLog::shutdown();
-    require(!packetLog::enabled(packetLog::Level::Error), "packet log stayed enabled after shutdown");
-    require(!packets.captureBytes(), "collector diagnostics stayed enabled after logging shutdown");
+    runRedisTest([](const ruvia::redis_executor& redis) -> ruvia::task<void> {
+        const service::common::WorkerIdentity identity{ "instance", 5, 6, kChannels };
+        service::common::UuidV7State uuid;
+        const std::string worker = "diagnostic-worker";
+        collector::RuntimeSnapshot snapshot;
+        snapshot.links.push_back({ .id = "diagnostic-link", .mode = "TCP Server", .protocol = "Modbus" });
+        collector::ProtocolEngine engine(sessionFactories());
+        engine.reload(std::move(snapshot));
+        collector::ConnectionRegistry connections;
+        collector::ProtocolConnectionInfo info{ .connectionId = "diagnostic-connection", .linkId = "diagnostic-link", .remoteAddress = "127.0.0.1:1502", .sessionEpoch = 19 };
+        connections.opened(info);
+        require(connections.activate(info), "diagnostic connection did not activate");
+        (void)co_await redis.set(service::message::collector::linkOwnerKey(info.linkId), identity.instanceId);
+        collector::RouteRegistry routes(redis, uuid, identity, worker, connections, [](std::string_view, std::string) {
+            throw std::runtime_error("diagnostic lease unexpectedly closed the connection");
+        });
+        collector::CollectorPacketProcessor packets(identity.index, engine, connections, routes.index());
+        require(packets.captureBytes(), "collector packet service did not honor the active debug level");
+        auto first = collector::ProtocolAction{ .kind = collector::ProtocolActionKind::BindDevice, .connectionId = info.connectionId, .deviceId = "device-a", .deviceCode = "UNIT-Z" };
+        const collector::ProtocolAction second{ .kind = collector::ProtocolActionKind::BindDevice, .connectionId = info.connectionId, .deviceId = "device-b", .deviceCode = "UNIT-B" };
+        require(co_await routes.bind(second, info.sessionEpoch), "second diagnostic device failed to register");
+        require(co_await routes.bind(first, info.sessionEpoch), "first diagnostic device failed to register");
+        collector::IngressPacket ingress{ .messageId = "diagnostic-packet", .linkId = info.linkId, .connectionId = info.connectionId, .remoteAddress = info.remoteAddress, .sessionEpoch = info.sessionEpoch, .payload = { 0xAB, 0xCD } };
+        packets.ingressReceived(ingress);
+        packets.ingressDropped(ingress);
+        service::message::ProtocolTask discovery;
+        discovery.kind = "discovery";
+        discovery.protocol = "Modbus";
+        discovery.linkId = info.linkId;
+        discovery.messageId = "diagnostic-discovery";
+        packets.broadcastTarget(discovery, info.connectionId, "diagnostic-child");
+        collector::ProtocolAction completion{ .connectionId = info.connectionId, .commandId = "diagnostic-child", .reason = "response_timeout" };
+        packets.commandCompleted(completion, &discovery, false);
+
+        info.sessionEpoch = 20;
+        info.remoteAddress = "127.0.0.1:2502";
+        const auto retiredEpoch = connections.advance(info.connectionId, info.sessionEpoch);
+        connections.opened(info);
+        require(!routes.index().bindings(info.connectionId, ingress.sessionEpoch) && !routes.index().bindings(info.connectionId, info.sessionEpoch), "old bindings leaked across the session transition");
+        first.deviceCode = "UNIT-NEW";
+        require(co_await routes.bind(first, info.sessionEpoch), "refreshed diagnostic route failed to bind");
+        packets.deviceBound(first);
+        const collector::ProtocolSessionRefresh refresh{ .connectionId = info.connectionId, .startedActions = { first }, .retiredEpoch = retiredEpoch, .sessionEpoch = info.sessionEpoch };
+        co_await routes.refresh(refresh);
+        require(!(co_await routes.bind(second, ingress.sessionEpoch)), "a late action registered an old device in the new session");
+        co_await routes.disconnect(info.connectionId, ingress.sessionEpoch, "late_disconnect");
+        packets.ingressRejected(ingress);
+        ingress.sessionEpoch = info.sessionEpoch;
+        ingress.remoteAddress = info.remoteAddress;
+        packets.ingressFailed(ingress, "diagnostic_error");
+        packets.deadlineUnresolved(info.connectionId);
+
+        const auto key = service::message::collector::connectionKey(first.deviceId);
+        const auto removed = service::message::collector::connectionKey(second.deviceId);
+        require(redisInteger(co_await redisCommand(redis, { "EXISTS", removed })) == 0, "refresh did not release the removed ID");
+        (void)co_await redisCommand(redis, { "PEXPIRE", key, "2000" });
+        co_await routes.renew();
+        require(redisInteger(co_await redisCommand(redis, { "PTTL", key })) > 10000 && co_await redis.hget(key, "device_code") == first.deviceCode, "renewal lost the device ID or replaced the current code");
+        (void)co_await redis.set(service::message::collector::linkOwnerKey(info.linkId), "foreign-owner");
+        bool rejected = false;
+        try {
+            (void)co_await routes.bind(second, info.sessionEpoch);
+        } catch (const std::runtime_error&) {
+            rejected = true;
+        }
+        require(rejected && routes.index().deviceCodes(info.connectionId, info.sessionEpoch) == first.deviceCode, "unconfirmed registration appeared in the diagnostic bindings");
+        co_await routes.disconnect(info.connectionId, info.sessionEpoch, "closed");
+        require(redisInteger(co_await redisCommand(redis, { "EXISTS", key })) == 0 && !routes.index().bindings(info.connectionId, info.sessionEpoch), "disconnect did not remove the current device by ID");
+        packetLog::shutdown();
+        require(!packetLog::enabled(packetLog::Level::Error), "packet log stayed enabled after shutdown");
+        require(!packets.captureBytes(), "collector diagnostics stayed enabled after logging shutdown");
+    });
 
     std::string content;
     std::size_t files = 0;
@@ -2986,7 +3041,11 @@ void testPacketLog() {
         return content.substr(start == std::string::npos ? 0 : start + 1, content.find('\n', eventAt) - (start == std::string::npos ? 0 : start + 1));
     };
     const auto dropped = diagnosticLine("RX_DROPPED");
-    require(dropped.find("worker_id=5") != std::string::npos && dropped.find("device_code=\"device-a,device-b\"") != std::string::npos && dropped.find("protocol=\"Modbus\"") != std::string::npos && dropped.find("session_epoch=19") != std::string::npos && dropped.find("hex=\"AB CD\"") != std::string::npos && dropped.find("reason=\"raw_ingress_backpressure\"") != std::string::npos, "collector ingress diagnostics lost packet ownership, attribution, bytes, or rejection reason");
+    require(dropped.find("worker_id=5") != std::string::npos && dropped.find("device_code=\"UNIT-Z,UNIT-B\"") != std::string::npos && dropped.find("protocol=\"Modbus\"") != std::string::npos && dropped.find("session_epoch=19") != std::string::npos && dropped.find("hex=\"AB CD\"") != std::string::npos && dropped.find("reason=\"raw_ingress_backpressure\"") != std::string::npos, "collector ingress diagnostics lost packet ownership, attribution, bytes, or rejection reason");
+    const auto stale = diagnosticLine("RX_REJECTED");
+    require(stale.find("session_epoch=19") != std::string::npos && stale.find("device_code=") == std::string::npos, "late ingress was attributed to a replacement session");
+    const auto refreshed = diagnosticLine("PARSE_ERROR");
+    require(refreshed.find("session_epoch=20") != std::string::npos && refreshed.find("device_code=\"UNIT-NEW\"") != std::string::npos, "refreshed ingress did not use the new binding exclusively");
     const auto target = diagnosticLine("BROADCAST_TARGET");
     require(target.find("message_id=\"diagnostic-child\"") != std::string::npos && target.find("causation_id=\"diagnostic-discovery\"") != std::string::npos, "collector broadcast diagnostics did not distinguish child and parent identities");
     const auto bound = diagnosticLine("DEVICE_BOUND");
@@ -4038,11 +4097,19 @@ void testAtomicPendingCommandDispatch() {
     runRedisTest([&dispatches](const ruvia::redis_executor& redis) -> ruvia::task<void> {
         constexpr std::string_view queue = "test:pending-command-queue";
         (void)co_await redisCommand(redis, { "XADD", queue, "1-0", "message_id", "previously-accepted" });
-        require(!(co_await service::command::dispatchPendingBatch(redis, kChannels, queue, service::command::PendingQueueKind::Stream, dispatches, 2)) && redisInteger(co_await redisCommand(redis, { "XLEN", queue })) == 1, "capacity rejection partially enqueued a command batch");
-        require(co_await service::command::dispatchPendingBatch(redis, kChannels, queue, service::command::PendingQueueKind::Stream, dispatches, 3), "batch within capacity was rejected");
+        require(!(co_await service::command::CommandDispatcher::enqueue(redis, kChannels, queue, service::command::PendingQueueKind::Stream, dispatches, 2)) && redisInteger(co_await redisCommand(redis, { "XLEN", queue })) == 1, "capacity rejection partially enqueued a command batch");
+        require(co_await service::command::CommandDispatcher::enqueue(redis, kChannels, queue, service::command::PendingQueueKind::Stream, dispatches, 3), "batch within capacity was rejected");
         const auto accepted = co_await redisCommand(redis, { "XRANGE", queue, "-", "+" });
         require(accepted.array().size() == 3 && accepted.array()[0].array()[0].string() == "1-0" && accepted.array()[0].array()[1].array()[1].string() == "previously-accepted" && accepted.array()[1].array()[1].array()[1].string() == dispatches[0].task.messageId && accepted.array()[2].array()[1].array()[1].string() == dispatches[1].task.messageId, "enqueue trimmed accepted commands or changed batch ordering");
-        require(!(co_await service::command::dispatchPendingBatch(redis, kChannels, queue, service::command::PendingQueueKind::Stream, dispatches, 3)) && redisInteger(co_await redisCommand(redis, { "XLEN", queue })) == 3, "full queue accepted or trimmed another command batch");
+        require(!(co_await service::command::CommandDispatcher::enqueue(redis, kChannels, queue, service::command::PendingQueueKind::Stream, dispatches, 3)) && redisInteger(co_await redisCommand(redis, { "XLEN", queue })) == 3, "full queue accepted or trimmed another command batch");
+
+        constexpr std::string_view edgeQueue = "test:pending-edge-command-queue";
+        dispatches[0].listPayload.assign("\x01\0\x02", 3);
+        dispatches[1].listPayload.assign("\x03\0\x04", 3);
+        require(!(co_await service::command::CommandDispatcher::enqueue(redis, kChannels, edgeQueue, service::command::PendingQueueKind::List, dispatches, 1)) && redisInteger(co_await redisCommand(redis, { "LLEN", edgeQueue })) == 0, "edge capacity rejection partially enqueued a command batch");
+        require(co_await service::command::CommandDispatcher::enqueue(redis, kChannels, edgeQueue, service::command::PendingQueueKind::List, dispatches, 2), "edge command batch within capacity was rejected");
+        const auto edgeAccepted = co_await redisCommand(redis, { "LRANGE", edgeQueue, "0", "-1" });
+        require(edgeAccepted.array().size() == 2 && edgeAccepted.array()[0].string() == dispatches[0].listPayload && edgeAccepted.array()[1].string() == dispatches[1].listPayload, "edge command queue corrupted binary payloads or changed batch ordering");
     });
 }
 

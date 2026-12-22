@@ -129,6 +129,7 @@ Ruvia 使用 Asio 的公开运行时配置与 disposition API，与 `ports/vcpkg
 - `0003_schema_cleanup` 移除旧平台投影、网络配置版本列和旧固件下载令牌，升级前必须完成旧数据归档。
 - `0004_durable_actions` 为已开启调试的设备和链路恢复到期任务，账号撤销与 Edge 快照可在提交后按事件标识恢复。每个共享队列的 Outbox 协调者额外独占一条 PostgreSQL `LISTEN` 连接；重连后先确认订阅再恢复待办。
 - `0005_delivery_fences` 从保留的投递记录恢复 Edge 空快照；无法证明旧版本内容时，节点将收到新版本。VPN 撤销后地址保留至旧 Peer 清理成功。GB28181 归属复核使用临时认领记录，未确认的投影和到期任务可重新认领。
+- `0006_access_key_notifications` 将开放接入审计和鉴权通知分开。仅更新最后使用时间或 IP 不再刷新全局权限；停用、轮换、过期时间与授权范围变更仍会触发刷新。
 
 同进程跨域控制（Edge、VPN、GB28181 等）在 Worker 启动装配阶段通过 `service/common/<领域>/*.port.h` 中的 `*Port` 契约端口直接绑定，不再维护每 Worker 独立 Redis Stream 请求流与租约；持久业务流消费组仍通过 `service/infra/redis/streams.h` 中的 `ensureGroup` / `kEnsureGroupScript` 原子创建并按需设置流过期时间。
 
@@ -183,11 +184,12 @@ UUID 的时间戳和 74-bit 序列由每个 Worker 的 `common::UuidV7State` 值
 
 `service/assembly/` 的 `ComponentLifecycle` 管理进程和各 Service Worker 的组件生命周期，`observability` 记录状态。启动前完成注册，启动后不再接受新组件；启动失败或停机时，按启动顺序逆向停止已启动的组件。
 各 Service Worker 的常驻任务由 `infra::WorkerTaskGroup` 监管。组件按显式依赖启动，收到所有任务的业务就绪信号后才对外就绪。部分启动失败会取消并等待已经接纳的任务；就绪后未取消却退出或抛错时，组件标记为 `failed`，就绪探针返回非就绪。停机先取消，再等待所有任务退出，最后释放依赖。
+不可恢复的任务故障取消同组任务；同一次启动的首次故障原因不会被回滚或停机状态覆盖。`edge-recovery-application` 验证投影租约丢失后就绪探针返回 503，并关闭所属 Worker 的设备会话、释放路由。
 `runtime-single-process-integration` 验证投影完成前不就绪，以及 `SIGTERM` 后进程正常退出。
 Collector 与 GB28181 在同一 Collector event loop 的根任务中装配。停机信号直接唤醒该任务，无须再次入队；先停止业务，再等待 Redis `shutdown()`、销毁借用对象，最后 join 根任务与线程。
 设备协议端点位于 `gateway.transport.h`，保留唯一 Ruvia 路由宏和固件线协议。
 transport 只持有本连接的 WebSocket 读写适配，不直接包含或调用 processor/runtime；
-`service/assembly/assembly.ports.cpp` 为每个 Worker 注册 `ConnectionDriver`，
+各业务域负责端口适配和取消传递；`service/assembly/worker_ports.cpp` 只绑定端口并为每个 Worker 注册 `ConnectionDriver`，
 runtime 在原 Worker 持有连接生命周期并经 protocol 解码、交所属 processor 执行业务。
 后台业务持久化归 processor，清理调度归 runtime，不建立跨 Worker 回调。
 

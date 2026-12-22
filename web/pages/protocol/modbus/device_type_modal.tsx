@@ -1,9 +1,10 @@
 import { Divider, Form, Input, InputNumber, Select, Space } from 'antd';
 import { useLayoutEffect, useRef } from 'react';
 import { FormModal } from '@/components/form_modal';
-import { DEVICE_TYPE_BASIC_CAPABILITIES, type Protocol } from '../protocol.types';
+import type { ProtocolConfigItem } from '../protocol.types';
 import type { DeviceModalProps } from '../shared/device_modal';
 import { ByteOrderOptions, buildDeviceTypeBasicConfig } from '../shared/device_type';
+import { DEVICE_TYPE_BASIC_CAPABILITIES } from '../shared/device_type.defaults';
 import { DeviceTypeBasicSettings } from '../shared/device_type_settings';
 import { getModbusDeviceTypeFormValues, normalizePacketConfig } from './device_type';
 import { normalizeModbusRegisters } from './registers';
@@ -14,7 +15,7 @@ const numericUnitClassName = 'pointer-events-none !w-20 text-center';
 
 interface ModbusDeviceTypeModalProps extends DeviceModalProps {
     mode: 'create' | 'edit';
-    current?: Protocol.ItemFor<'Modbus'>;
+    current?: ProtocolConfigItem<'Modbus'>;
 }
 
 export function ModbusDeviceTypeModal({
@@ -23,7 +24,6 @@ export function ModbusDeviceTypeModal({
     current,
     onCancel,
     afterClose,
-    onSuccess,
     saveMutation,
 }: ModbusDeviceTypeModalProps) {
     const [form] = Form.useForm();
@@ -55,7 +55,6 @@ export function ModbusDeviceTypeModal({
             },
             remark: values.remark,
         });
-        onSuccess?.();
         onCancel();
     };
     return (

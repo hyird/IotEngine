@@ -29,10 +29,10 @@
 #include "service/common/types/uuid.h"
 #include "service/infra/worker/uuid_v7.h"
 #include "service/modules/command/command.tables.entity.h"
-#include "service/modules/device/device.error.h"
 #include "service/modules/device/device.tables.entity.h"
 #include "service/modules/device/device.types.h"
 #include "service/modules/device_access/device_access.service.h"
+#include "service/modules/device_access/device_scope_query.service.h"
 #include "service/modules/protocol/protocol.tables.entity.h"
 #include "service/modules/sync/sync.entity.h"
 #include "service/modules/sync/sync.error.h"
@@ -213,18 +213,11 @@ ruvia::task<std::vector<std::string>> pointNames(service::middleware::RequestCon
 }
 
 ruvia::task<void> requireAccess(service::middleware::RequestContext& c, std::string_view sourceDeviceId, std::string_view targetDeviceId, bool requireCommand) {
-    (void)co_await service::device::DeviceAccessService::require(c, sourceDeviceId, service::device::DeviceAccessLevel::view, c.userId);
-    const auto decision = co_await service::device::DeviceAccessService::require(c, targetDeviceId, service::device::DeviceAccessLevel::operate, c.userId);
-    if (!requireCommand) {
-        co_return;
-    }
-    auto builder = db(c).repository<Device>().query_builder();
-    builder.select({ { "remote_control", service::device::DeviceAccessService::remoteControlEnabled(Device::column<"protocol_params">().to_expr()) } })
-        .where(Device::column<"id">().to_expr() == ruvia::db_expr::value(targetDeviceId).cast(Type::uuid))
-        .and_where(Device::column<"deleted_at">().is_null());
-    const bool remoteControl = (co_await builder.get_scalar<bool>()).value_or(false);
-    if (!service::device::DeviceAccessService::capabilities(decision.actor, decision.level, remoteControl).canCommand) {
-        service::common::fail(service::device::kPermissionDeniedErrorCode, "目标设备未开启远程控制或当前账号无下发权限", 403);
+    co_await service::device::DeviceAccessService::require(c, sourceDeviceId, service::device::DeviceAccessLevel::view);
+    if (requireCommand) {
+        co_await service::device::DeviceAccessService::requireCommand(c, targetDeviceId, "目标设备未开启远程控制或当前账号无下发权限");
+    } else {
+        co_await service::device::DeviceAccessService::require(c, targetDeviceId, service::device::DeviceAccessLevel::operate);
     }
 }
 
@@ -328,13 +321,16 @@ ruvia::task<void> ensureConsistent(ruvia::db_transaction& transaction, const Nor
 }
 
 void visibleRules(auto& builder, const service::device::DeviceActor& actor, const service::auth::AclActor& aclActor, const SyncListQuery& parameters) {
-    const auto rank = std::string_view(service::device::kAccessRankColumn);
-    service::device::DeviceAccessService::addScopedDevicesCtes(builder, actor);
-    builder.join_cte(ruvia::db_join_type::inner, "scoped_device", "sd", Device::column<"id">("sd") == Rule::column<"source_device_id">("r"))
-        .join_cte(ruvia::db_join_type::inner, "scoped_device", "td", Device::column<"id">("td") == Rule::column<"target_device_id">("r"))
+    builder.template join<Device>(ruvia::db_join_type::inner, "sd", Device::column<"id">("sd") == Rule::column<"source_device_id">("r"))
+        .template join<Device>(ruvia::db_join_type::inner, "td", Device::column<"id">("td") == Rule::column<"target_device_id">("r"))
+        .and_where(Device::column<"deleted_at">("sd").is_null())
+        .and_where(Device::column<"deleted_at">("td").is_null())
         .and_where(Rule::column<"deleted_at">("r").to_expr().is_null());
     if (!aclActor.superadmin) {
-        const auto deviceScope = (ruvia::db_expr::table_column("sd", rank) > 0) && (ruvia::db_expr::table_column("td", rank) > 0);
+        builder.with("rule_devices", service::device::DeviceScopeQuery::visibleIds(actor));
+        ruvia::db_query visible;
+        visible.select(ruvia::db_expr::column("id")).from("rule_devices");
+        const auto deviceScope = Rule::column<"source_device_id">("r").in(visible) && Rule::column<"target_device_id">("r").in(visible);
         const auto ruleGrant = ruvia::db_expr::binary(
                                    Rule::column<"id">("r").to_expr().cast(Type::text),
                                    ruvia::db_binary_operator::in,
@@ -383,7 +379,7 @@ ruvia::task<SyncRulePageDto> SyncRuleService::list(service::middleware::RequestC
     if (page > INT64_MAX / pageSize) {
         service::common::fail(kSyncValidationError, "分页超出范围", 400);
     }
-    const auto actor = co_await service::device::DeviceAccessService::actor(c, c.userId);
+    const auto actor = co_await service::device::DeviceAccessService::actor(c);
     const auto aclActor = co_await service::auth::ResourceAcl::loadActor(c, c.userId);
     auto builder = rulePageQuery(c, actor, aclActor, parameters, page, pageSize);
     const auto rows = co_await builder.get_many<entities::RulePageRow>();
@@ -460,7 +456,7 @@ ruvia::task<SyncRulePageDto> SyncRuleService::list(service::middleware::RequestC
 }
 
 ruvia::task<ruvia::model_boxed_array<SyncPointDto>> SyncRuleService::points(service::middleware::RequestContext& c, std::string_view deviceId) {
-    (void)co_await service::device::DeviceAccessService::require(c, deviceId, service::device::DeviceAccessLevel::view, c.userId);
+    co_await service::device::DeviceAccessService::require(c, deviceId, service::device::DeviceAccessLevel::view);
     const auto catalog = co_await pointCatalog(c, deviceId);
     const auto derived = co_await derivedPoints(db(c), std::set<std::string, std::less<>>{ std::string(deviceId) });
     std::set<std::string, std::less<>> derivedIds;

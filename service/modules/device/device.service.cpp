@@ -517,7 +517,7 @@ ruvia::task<void> DeviceService::reorder(service::middleware::RequestContext& c,
         }
         ids.emplace_back(id);
     }
-    (void)co_await DeviceAccessService::requireAll(c, ids, DeviceAccessLevel::owner, c.userId);
+    co_await DeviceAccessService::requireAll(c, ids, DeviceAccessLevel::owner);
     co_await db(c).in_transaction([&body, &ids](ruvia::db_transaction& transaction) -> ruvia::task<void> {
         if (body.is_present<"groupId">() && body.get<"groupId">() &&
             !body.get<"groupId">()->view().empty()) {
@@ -555,7 +555,7 @@ ruvia::task<void> DeviceService::reorder(service::middleware::RequestContext& c,
 
 ruvia::task<void> DeviceService::update(service::middleware::RequestContext& c, std::string_view id, const UpdateDeviceBody& input) {
     const auto& body = input;
-    (void)co_await DeviceAccessService::require(c, id, DeviceAccessLevel::owner, c.userId);
+    co_await DeviceAccessService::require(c, id, DeviceAccessLevel::owner);
     const auto events = co_await db(c).in_transaction([&c, id, &body](ruvia::db_transaction& transaction) -> ruvia::task<std::array<std::string, 2>> {
         std::string resolvedLinkId = str(body.get<"linkId">());
         co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kAcquisitionConfiguration);
@@ -723,7 +723,7 @@ ruvia::task<void> DeviceService::update(service::middleware::RequestContext& c, 
 }
 
 ruvia::task<void> DeviceService::remove(service::middleware::RequestContext& c, std::string_view id) {
-    (void)co_await DeviceAccessService::require(c, id, DeviceAccessLevel::owner, c.userId);
+    co_await DeviceAccessService::require(c, id, DeviceAccessLevel::owner);
     const auto snapshotEvent = co_await db(c).in_transaction([&c, id](ruvia::db_transaction& transaction) -> ruvia::task<std::string> {
         co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kAcquisitionConfiguration);
         const auto current = co_await currentConnection(transaction, id);

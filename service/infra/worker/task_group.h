@@ -36,8 +36,8 @@ class StartupSignal final {
     bool signalled_ = false;
 };
 
-// Lifecycle calls start/stop off-loop. Each root keeps an independent copy
-// of the failure callback until its Worker has retired the callable.
+// Lifecycle calls start/stop off-loop. The group owns the failure callback
+// until all roots on its Worker have retired.
 struct WorkerLaunch final {
     ruvia::web_worker_ref worker;
     std::function<void(std::string_view)> fail;
@@ -62,6 +62,7 @@ class WorkerTaskGroup final {
         if (!launch.worker.valid() || !launch.fail) {
             throw std::invalid_argument("incomplete Worker launch");
         }
+        reportFailure_ = launch.fail;
         stop_.emplace();
         try {
             for (std::size_t index = 0; index < Count; ++index) {
@@ -73,15 +74,19 @@ class WorkerTaskGroup final {
         }
     }
 
-    // May also be requested from a running task. Only the lifecycle owner
-    // joins and resets the source, after every caller has retired.
-    void requestStop() noexcept { stop_->request_stop(); }
+    // Only the owning Worker reports faults. Stop sibling roots, but never
+    // join them here: the failing task can itself be one of those roots.
+    void fail(std::string_view reason) {
+        if (stop_->request_stop()) {
+            reportFailure_(reason);
+        }
+    }
 
     void stop() noexcept {
         if (!stop_) {
             return;
         }
-        requestStop();
+        stop_->request_stop();
         for (auto& root : roots_) {
             if (root) {
                 root->wait();
@@ -89,6 +94,7 @@ class WorkerTaskGroup final {
             }
         }
         stop_.reset();
+        reportFailure_ = {};
     }
 
   private:
@@ -96,7 +102,7 @@ class WorkerTaskGroup final {
     void startOne(const WorkerLaunch& launch, Run run, std::size_t index) {
         std::promise<void> ready;
         auto startup = ready.get_future();
-        auto started = launch.worker.submit([ready = std::move(ready), ownerStop = stop_->token(), fail = launch.fail, run = std::move(run), index](ruvia::web_worker_context& context) mutable -> ruvia::task<void> {
+        auto started = launch.worker.submit([this, ready = std::move(ready), ownerStop = stop_->token(), run = std::move(run), index](ruvia::web_worker_context& context) mutable -> ruvia::task<void> {
             StartupSignal signal(ready);
             const ruvia::stop_group combined({ context.worker_state<ruvia::stop_token>(), std::move(ownerStop) });
             const auto cancellation = combined.token();
@@ -134,6 +140,7 @@ class WorkerTaskGroup final {
         roots_[index].emplace(std::move(root));
     }
 
+    std::function<void(std::string_view)> reportFailure_;
     std::optional<ruvia::stop_source> stop_;
     std::array<std::optional<ruvia::root_task<void>>, Count> roots_;
 };

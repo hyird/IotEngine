@@ -1,4 +1,4 @@
-import type { SL651, SL651DictMapType } from '../protocol.types';
+import type { SL651DictMapItem, SL651DictMapType, SL651Element } from './sl651.types';
 
 interface FormCondition {
     bitIndex?: string;
@@ -15,7 +15,7 @@ interface FormMapItem {
     };
 }
 
-export function dictionaryFormValues(element: SL651.Element) {
+export function dictionaryFormValues(element: SL651Element) {
     const mapType = element.dictConfig?.mapType || 'VALUE';
     const items = (element.dictConfig?.items || [])
         .filter((item) => item && typeof item === 'object')
@@ -65,7 +65,7 @@ export function dictionaryItems(values: { mapType: SL651DictMapType; items?: For
                     label: String(item.label || '').trim(),
                 };
             }
-            const cleanedItem: SL651.DictMapItem = {
+            const cleanedItem: SL651DictMapItem = {
                 key: String(item.key || '').trim(),
                 label: String(item.label || '').trim(),
                 value: item.value || '1',

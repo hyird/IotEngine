@@ -1,15 +1,16 @@
 import { Button, Form, Input } from 'antd';
 import { useLayoutEffect, useRef } from 'react';
 import { FormModal } from '@/components/form_modal';
-import type { Protocol, SL651 } from '../protocol.types';
+import type { ProtocolConfigItem } from '../protocol.types';
 import type { DeviceModalProps } from '../shared/device_modal';
 import { FormListCards } from '../shared/form_list_cards';
+import type { SL651Element } from './sl651.types';
 
 interface PresetValueModalProps extends DeviceModalProps {
     typeId?: string;
     funcId?: string;
-    element?: SL651.Element;
-    types: Protocol.ItemFor<'SL651'>[];
+    element?: SL651Element;
+    types: ProtocolConfigItem<'SL651'>[];
 }
 
 export function PresetValueModal({
@@ -20,7 +21,6 @@ export function PresetValueModal({
     types,
     onCancel,
     afterClose,
-    onSuccess,
     saveMutation,
 }: PresetValueModalProps) {
     const [form] = Form.useForm();
@@ -49,7 +49,6 @@ export function PresetValueModal({
             protocol: 'SL651',
             config: { funcs: newFuncs },
         });
-        onSuccess?.();
         onCancel();
     };
     return (

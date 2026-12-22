@@ -15,9 +15,9 @@
 #include "service/common/messaging/stream.h"
 #include "service/common/telemetry/parsed.message.h"
 #include "service/common/telemetry/telemetry.message.h"
-#include "service/features/access/access.processor.h"
 #include "service/features/configuration/configuration.processor.h"
 #include "service/features/live/live.processor.h"
+#include "service/features/open_access/event_publisher.h"
 #include "service/modules/device/device.tables.entity.h"
 
 namespace service::telemetry {
@@ -416,4 +416,14 @@ std::string consumerStream(Consumer consumer) {
     }
     return message::parsedStream();
 }
+
+common::TelemetryPort projectionPort() {
+    return common::TelemetryPort{
+        .initializeDevice = &TelemetryProcessor::initializeDevice<ruvia::context>,
+        .projectDevice = &TelemetryProcessor::projectDevice<ruvia::context>,
+        .projectProtocol = &TelemetryProcessor::projectProtocol<ruvia::context>,
+        .eraseDevice = &TelemetryProcessor::eraseDevice<ruvia::context>,
+    };
+}
+
 } // namespace service::telemetry

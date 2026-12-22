@@ -2,18 +2,14 @@ import { Alert, App, Form, Tabs } from 'antd';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { FormModal } from '@/components/form_modal';
 import { HelpTip } from '@/components/help_tip';
-import {
-    DEVICE_TYPE_BASIC_CAPABILITIES,
-    type MqttCommandMessage,
-    type MqttConfig,
-    type MqttPoint,
-} from '../protocol.types';
 import { getDeviceTypeBasicFormValues } from '../shared/device_type';
+import { DEVICE_TYPE_BASIC_CAPABILITIES } from '../shared/device_type.defaults';
 import type { DeviceTypeBasicFormValues } from '../shared/device_type.types';
 import { DeviceTypeBasicSettings } from '../shared/device_type_settings';
 import { CommandFields } from './command_fields';
 import { compileMqttTemplate } from './compile.schema';
 import type { MqttEditorSeed, MqttTemplateDraft } from './editor.types';
+import type { MqttCommandMessage, MqttConfig, MqttPoint } from './mqtt.types';
 import { EMPTY_MQTT_POINTS } from './point';
 import { PointFields } from './point_fields';
 import { PropertyFields } from './property_fields';

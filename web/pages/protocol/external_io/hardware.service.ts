@@ -1,6 +1,6 @@
 import { useQuery } from '@tanstack/react-query';
 import * as api from '../protocol.api';
-import type { ExternalIoHardwareModel, ExternalIoPoint } from '../protocol.types';
+import type { ExternalIoHardwareModel, ExternalIoPoint } from './external_io.types';
 
 export function externalIoAvailableChannels(
     hardware: ExternalIoHardwareModel | undefined,

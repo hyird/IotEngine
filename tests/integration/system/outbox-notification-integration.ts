@@ -1,7 +1,7 @@
 // Only the disposable architecture fixture, never a deployed database.
 import assert from 'node:assert/strict';
 import { apiBase, databaseUrl, redisUrl } from '../../fixtures/integration/architecture-fixture';
-import { until } from '../../fixtures/integration/integration-helpers-fixture';
+import { ADMIN_USER_ID, until } from '../../fixtures/integration/integration-helpers-fixture';
 import { sharedChannel } from '../../fixtures/redis/redis_channel.fixture';
 
 const db = new Bun.SQL(databaseUrl);
@@ -127,6 +127,37 @@ try {
     }, 'coordinator did not re-establish its only LISTEN session');
     await until(() => published(missed), 'LISTEN reconnect did not catch up missed commits');
     console.log('PASS listener reconnect catches up commits without Redis PUBLISH');
+
+    // Keep the dirty row locked in this transaction so the dispatcher cannot race the assertions.
+    try {
+        await db.begin(async (tx) => {
+            const key = crypto.randomUUID();
+            const claim = crypto.randomUUID();
+            await tx`INSERT INTO open_access_key(id,name,access_key_prefix,access_key_hash,created_by)
+                VALUES(${key},${key},'audit',${key},${ADMIN_USER_ID})`;
+            const [event] = await tx`UPDATE outbox_event SET claim_id=${claim}
+                WHERE lane=1 AND aggregate_type='auth' AND aggregate_id=''
+                  AND published_at IS NULL AND dead_lettered_at IS NULL RETURNING id`;
+            assert(event, 'creating a key did not publish an authorization change');
+            const activeClaim = async () =>
+                (await tx`SELECT claim_id FROM outbox_event WHERE id=${event.id}`)[0].claim_id;
+            await tx`UPDATE open_access_key SET last_used_at=now(),last_used_ip='127.0.0.1' WHERE id=${key}`;
+            assert.equal(
+                await activeClaim(),
+                claim,
+                'usage alone invalidated an authorization claim'
+            );
+            await tx`UPDATE open_access_key SET status='disabled',last_used_at=now() WHERE id=${key}`;
+            assert.equal(
+                await activeClaim(),
+                null,
+                'revocation did not invalidate the authorization claim'
+            );
+            throw rollback;
+        });
+    } catch (error) {
+        if (error !== rollback) throw error;
+    }
 
     const topic = `coalesce-${crypto.randomUUID()}`;
     const oldClaim = crypto.randomUUID();

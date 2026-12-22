@@ -1,10 +1,11 @@
 import { Col, Divider, Form, Input, InputNumber, Row, Select } from 'antd';
 import { useLayoutEffect, useRef } from 'react';
 import { FormModal } from '@/components/form_modal';
-import type { useProtocolConfigSave } from '../protocol.service';
-import { DEVICE_TYPE_BASIC_CAPABILITIES, type Protocol, type S7 } from '../protocol.types';
+import type { ProtocolConfigItem } from '../protocol.types';
 import { buildDeviceTypeBasicConfig } from '../shared/device_type';
+import { DEVICE_TYPE_BASIC_CAPABILITIES } from '../shared/device_type.defaults';
 import { DeviceTypeBasicSettings } from '../shared/device_type_settings';
+import type { ProtocolConfigSave } from '../shared/use_config_shell';
 import {
     buildConnectionConfig,
     buildRemoteTsapFromRackSlot,
@@ -19,14 +20,14 @@ import {
 } from './connection';
 import type { S7DeviceTypeFormValues } from './connection.types';
 import { formatTsapValue, validateTsapValue } from './s7.schema';
+import type { S7Config, S7ConnectionMode, S7ConnectionType, S7PlcModel } from './s7.types';
 
 interface S7DeviceTypeModalProps {
     open: boolean;
-    current?: Protocol.ItemFor<'S7'>;
-    saveMutation: ReturnType<typeof useProtocolConfigSave>;
+    current?: ProtocolConfigItem<'S7'>;
+    saveMutation: ProtocolConfigSave;
     onCancel: () => void;
     afterClose: () => void;
-    onSuccess: () => unknown;
 }
 
 export function S7DeviceTypeModal({
@@ -35,15 +36,14 @@ export function S7DeviceTypeModal({
     saveMutation,
     onCancel,
     afterClose,
-    onSuccess,
 }: S7DeviceTypeModalProps) {
     const [createForm] = Form.useForm<S7DeviceTypeFormValues>();
-    const selectedPlcModel = Form.useWatch('plcModel', createForm) as S7.PlcModel | undefined;
+    const selectedPlcModel = Form.useWatch('plcModel', createForm) as S7PlcModel | undefined;
     const selectedConnectionType = Form.useWatch('connectionType', createForm) as
-        | S7.ConnectionType
+        | S7ConnectionType
         | undefined;
     const selectedConnectionMode = Form.useWatch('connectionMode', createForm) as
-        | S7.ConnectionMode
+        | S7ConnectionMode
         | undefined;
     const connectionTypeTip = connectionTypeTips[selectedConnectionType || 'PG'];
     const connectionModeTip = getConnectionModeTip(selectedPlcModel, selectedConnectionMode);
@@ -56,7 +56,7 @@ export function S7DeviceTypeModal({
         createForm.resetFields();
         createForm.setFieldsValue(getS7DeviceTypeFormValues(editingDeviceTypeItem));
     }, [createForm, deviceTypeModalOpen, editingDeviceTypeItem]);
-    const handlePlcModelChange = (plcModel: S7.PlcModel) => {
+    const handlePlcModelChange = (plcModel: S7PlcModel) => {
         const preset = getPlcPreset(plcModel);
         createForm.setFieldsValue({
             connectionMode: preset.mode,
@@ -66,9 +66,9 @@ export function S7DeviceTypeModal({
             remoteTSAP: preset.remoteTSAP,
         });
     };
-    const handleConnectionModeChange = (connectionMode: S7.ConnectionMode) => {
+    const handleConnectionModeChange = (connectionMode: S7ConnectionMode) => {
         const plcModel =
-            (createForm.getFieldValue('plcModel') as S7.PlcModel | undefined) ?? 'S7-1200';
+            (createForm.getFieldValue('plcModel') as S7PlcModel | undefined) ?? 'S7-1200';
         const preset = getPlcPreset(plcModel);
         if (connectionMode === 'RACK_SLOT') {
             createForm.setFieldsValue({
@@ -78,7 +78,7 @@ export function S7DeviceTypeModal({
             return;
         }
         const connectionType =
-            (createForm.getFieldValue('connectionType') as S7.ConnectionType | undefined) ?? 'PG';
+            (createForm.getFieldValue('connectionType') as S7ConnectionType | undefined) ?? 'PG';
         const rack = (createForm.getFieldValue('rack') as number | undefined) ?? preset.rack;
         const slot = (createForm.getFieldValue('slot') as number | undefined) ?? preset.slot;
         const currentLocalTSAP = formatTsapValue(
@@ -100,7 +100,7 @@ export function S7DeviceTypeModal({
         const values = await createForm.validateFields();
         if (editingDeviceTypeItem) {
             const currentConfig = editingDeviceTypeItem.config ?? defaultConfig();
-            const nextConfig: S7.Config = {
+            const nextConfig: S7Config = {
                 ...currentConfig,
                 plcModel: values.plcModel,
                 connection: {
@@ -118,7 +118,7 @@ export function S7DeviceTypeModal({
                 remark: values.remark,
             });
         } else {
-            const nextConfig: S7.Config = {
+            const nextConfig: S7Config = {
                 ...defaultConfig(),
                 deviceType: values.name,
                 plcModel: values.plcModel,
@@ -134,7 +134,6 @@ export function S7DeviceTypeModal({
             });
         }
         onCancel();
-        await onSuccess();
     };
     return (
         <FormModal
@@ -162,7 +161,7 @@ export function S7DeviceTypeModal({
                 >
                     <Select
                         options={plcModelOptions.map(({ value, label }) => ({ value, label }))}
-                        onChange={(value) => handlePlcModelChange(value as S7.PlcModel)}
+                        onChange={(value) => handlePlcModelChange(value as S7PlcModel)}
                     />
                 </Form.Item>
                 <Form.Item
@@ -173,7 +172,7 @@ export function S7DeviceTypeModal({
                 >
                     <Select
                         options={connectionModeSelectOptions}
-                        onChange={(value) => handleConnectionModeChange(value as S7.ConnectionMode)}
+                        onChange={(value) => handleConnectionModeChange(value as S7ConnectionMode)}
                     />
                 </Form.Item>
                 {selectedConnectionMode === 'TSAP' ? (

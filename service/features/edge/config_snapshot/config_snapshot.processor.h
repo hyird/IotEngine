@@ -13,6 +13,7 @@
 #include <ruvia/task.h>
 #include <ruvia/web_worker.h>
 
+#include "service/common/edge/snapshot.port.h"
 #include "service/common/types/uuid.h"
 #include "service/features/configuration/configuration.types.h"
 #include "service/features/edge/config_snapshot/config_snapshot.entity.h"
@@ -100,5 +101,7 @@ extern template ruvia::task<std::optional<AcquisitionSnapshot>> ConfigSnapshotPu
 extern template ruvia::task<std::vector<pb::ConfigItem>> ConfigSnapshotPublisher::loadItems(ruvia::db_executor&, std::string_view, std::map<std::string, service::configuration::DerivedConfiguration>*);
 extern template ruvia::task<std::optional<AcquisitionSnapshot>> ConfigSnapshotPublisher::loadSnapshotByDigest(ruvia::db_transaction&, std::string_view, std::string_view);
 extern template ruvia::task<std::vector<pb::ConfigItem>> ConfigSnapshotPublisher::loadItems(ruvia::db_transaction&, std::string_view, std::map<std::string, service::configuration::DerivedConfiguration>*);
+
+[[nodiscard]] common::EdgeSnapshotPort snapshotPort();
 
 } // namespace service::edge

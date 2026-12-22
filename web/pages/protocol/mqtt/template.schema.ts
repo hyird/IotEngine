@@ -1,4 +1,4 @@
-import { formatJson, type JsonValue as MqttJson, parseJson } from '@/utils/json';
+import { formatJson, type JsonValue, parseJson } from '@/utils/json';
 
 export function formatMqttFieldPath(field: string): string {
     if (!field) return '';
@@ -29,10 +29,10 @@ export const mqttTemplateError = (
     throw Object.assign(new Error(`${template}${path || '（根对象）'}: ${message}`), { offset });
 };
 
-export function parseMqttTemplate(text: string, template: string): { [key: string]: MqttJson } {
+export function parseMqttTemplate(text: string, template: string): { [key: string]: JsonValue } {
     if (new TextEncoder().encode(text).length > 16384)
         mqttTemplateError(template, '', '模板不能超过 16384 UTF-8 字节');
-    let value: MqttJson;
+    let value: JsonValue;
     try {
         value = parseJson(text);
     } catch (error) {
@@ -66,7 +66,7 @@ export function formatMqttTemplate(text: string): string {
 }
 
 export function visitMqttTemplate(
-    value: MqttJson,
+    value: JsonValue,
     visit: (value: string, path: string) => void,
     parts: string[] = []
 ): void {

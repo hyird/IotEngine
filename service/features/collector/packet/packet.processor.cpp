@@ -13,27 +13,12 @@
 
 namespace service::collector {
 
-CollectorPacketProcessor::CollectorPacketProcessor(std::size_t workerIndex, const ProtocolEngine& engine, const ConnectionRegistry& connections, const RouteTable& routes)
+CollectorPacketProcessor::CollectorPacketProcessor(std::size_t workerIndex, const ProtocolEngine& engine, const ConnectionRegistry& connections, const RouteIndex& routes)
     : workerIndex_(workerIndex), engine_(engine), connections_(connections), routes_(routes) {}
 
 std::string_view CollectorPacketProcessor::protocolForLink(std::string_view linkId) const noexcept {
     const auto* link = engine_.snapshot()->findLink(linkId);
     return link ? std::string_view(link->protocol) : std::string_view{};
-}
-
-std::string CollectorPacketProcessor::deviceCodesForConnection(std::string_view connectionId) const {
-    const auto current = routes_.find(connectionId);
-    if (current == routes_.end()) {
-        return {};
-    }
-    std::string result;
-    for (const auto& [deviceCode, epoch] : current->second) {
-        if (!result.empty()) {
-            result.push_back(',');
-        }
-        result += deviceCode;
-    }
-    return result;
 }
 
 bool CollectorPacketProcessor::captureBytes() const noexcept {
@@ -74,7 +59,7 @@ void CollectorPacketProcessor::ingressReceived(const IngressPacket& packet) cons
     if (!captureBytes()) {
         return;
     }
-    const auto codes = deviceCodesForConnection(packet.connectionId);
+    const auto codes = routes_.deviceCodes(packet.connectionId, packet.sessionEpoch);
     packet_log::write(packet_log::Level::Debug, "RX_BYTES", ingressLogContext(packet, codes), packet.payload);
 }
 
@@ -82,7 +67,7 @@ void CollectorPacketProcessor::ingressDropped(const IngressPacket& packet) const
     if (!packet_log::enabled(packet_log::Level::Error)) {
         return;
     }
-    const auto codes = deviceCodesForConnection(packet.connectionId);
+    const auto codes = routes_.deviceCodes(packet.connectionId, packet.sessionEpoch);
     packet_log::write(packet_log::Level::Error, "RX_DROPPED", ingressLogContext(packet, codes), packet.payload, "raw_ingress_backpressure");
 }
 
@@ -102,7 +87,7 @@ void CollectorPacketProcessor::ingressRejected(const IngressPacket& packet) cons
     if (!packet_log::enabled(packet_log::Level::Warn)) {
         return;
     }
-    const auto codes = deviceCodesForConnection(packet.connectionId);
+    const auto codes = routes_.deviceCodes(packet.connectionId, packet.sessionEpoch);
     packet_log::write(packet_log::Level::Warn, "RX_REJECTED", ingressLogContext(packet, codes), packet.payload, "stale_session_epoch");
 }
 
@@ -110,7 +95,7 @@ void CollectorPacketProcessor::ingressFailed(const IngressPacket& packet, std::s
     if (!packet_log::enabled(packet_log::Level::Error)) {
         return;
     }
-    const auto codes = deviceCodesForConnection(packet.connectionId);
+    const auto codes = routes_.deviceCodes(packet.connectionId, packet.sessionEpoch);
     packet_log::write(packet_log::Level::Error, "PARSE_ERROR", ingressLogContext(packet, codes), packet.payload, failure);
 }
 
@@ -130,9 +115,9 @@ void CollectorPacketProcessor::deviceBound(const ProtocolAction& action) const {
     packet_log::write(packet_log::Level::Info, "DEVICE_BOUND", actionLogContext(action, "bind"));
 }
 
-void CollectorPacketProcessor::parsed(const message::ParsedDeviceMessage& parsed) const {
+void CollectorPacketProcessor::parsed(const message::ParsedDeviceMessage& parsed, std::uint64_t sessionEpoch) const {
     if (captureBytes()) {
-        packet_log::write(packet_log::Level::Debug, "PARSE_SUCCESS", parsedLogContext(parsed), {}, parsed.source);
+        packet_log::write(packet_log::Level::Debug, "PARSE_SUCCESS", parsedLogContext(parsed, sessionEpoch), {}, parsed.source);
     }
 }
 
@@ -240,7 +225,7 @@ service::packet_log::Context CollectorPacketProcessor::actionLogContext(const Pr
     return context;
 }
 
-service::packet_log::Context CollectorPacketProcessor::parsedLogContext(const message::ParsedDeviceMessage& parsed) const noexcept {
+service::packet_log::Context CollectorPacketProcessor::parsedLogContext(const message::ParsedDeviceMessage& parsed, std::uint64_t sessionEpoch) const noexcept {
     service::packet_log::Context context;
     context.workerIndex = workerIndex_;
     context.direction = "RX";
@@ -252,9 +237,9 @@ service::packet_log::Context CollectorPacketProcessor::parsedLogContext(const me
     context.connectionId = parsed.connectionId;
     context.messageId = parsed.messageId;
     context.causationId = parsed.causationId;
-    if (const auto* network = connections_.network(parsed.connectionId)) {
+    context.sessionEpoch = sessionEpoch;
+    if (const auto* network = connections_.network(parsed.connectionId); network && network->sessionEpoch == sessionEpoch) {
         context.remoteAddress = network->remoteAddress;
-        context.sessionEpoch = network->sessionEpoch;
     }
     return context;
 }

@@ -3,7 +3,6 @@ import { useLayoutEffect, useMemo, useRef } from 'react';
 import { FormModal } from '@/components/form_modal';
 import { normalizeGroupName } from '@/utils/group_key';
 import { createUuid } from '@/utils/uuid';
-import type { S7 } from '../protocol.types';
 import { PointAccessFields } from '../shared/point_access_fields';
 import { useFilterableGroupOptions } from '../shared/point_groups';
 import {
@@ -21,18 +20,19 @@ import {
     supportsS7Decimals,
     writableAreaTypes,
 } from './area';
+import type { S7Area, S7AreaDataType, S7AreaType, S7PlcModel } from './s7.types';
 
 interface AreaModalProps {
     open: boolean;
     mode: 'create' | 'edit';
-    initialValue?: S7.Area;
-    plcModel?: S7.PlcModel;
+    initialValue?: S7Area;
+    plcModel?: S7PlcModel;
     groupOptions?: string[];
     saving?: boolean;
     onCancel: () => void;
     afterClose?: () => void;
     visible?: boolean;
-    onSubmit: (value: S7.Area, visible: boolean) => Promise<void> | void;
+    onSubmit: (value: S7Area, visible: boolean) => Promise<void> | void;
 }
 
 const EMPTY_GROUP_OPTIONS: string[] = [];
@@ -49,7 +49,7 @@ export function AreaModal({
     afterClose,
     onSubmit,
 }: AreaModalProps) {
-    const [form] = Form.useForm<S7.Area & { visible: boolean }>();
+    const [form] = Form.useForm<S7Area & { visible: boolean }>();
     const prevOpenRef = useRef(false);
     const areaType = Form.useWatch('area', form);
     const dataType = normalizeS7DataType(Form.useWatch('dataType', form) as string | undefined);
@@ -57,7 +57,7 @@ export function AreaModal({
     const startAddress = Form.useWatch('start', form);
     const startBit = Form.useWatch('startBit', form);
     const stringLength = Form.useWatch('size', form);
-    const parsedAreaType = areaType as S7.AreaType | undefined;
+    const parsedAreaType = areaType as S7AreaType | undefined;
     const areaTypeOptions = getAreaTypeOptions(plcModel);
     const defaultAreaType = areaTypeOptions[0]?.value ?? 'DB';
     const normalizedInitialArea =
@@ -67,7 +67,7 @@ export function AreaModal({
         normalizedInitialArea === 'V'
             ? undefined
             : (initialValue?.dbNumber ?? (normalizedInitialArea === 'DB' ? 1 : undefined));
-    const initialFormValues = useMemo<Partial<S7.Area>>(
+    const initialFormValues = useMemo<Partial<S7Area>>(
         () =>
             initialValue
                 ? {
@@ -85,7 +85,7 @@ export function AreaModal({
                       group: undefined,
                       area: defaultAreaType,
                       dbNumber: initialDbNumber,
-                      dataType: 'INT16' as S7.AreaDataType,
+                      dataType: 'INT16' as S7AreaDataType,
                       start: 0,
                       size: 1,
                       unit: undefined,
@@ -100,7 +100,7 @@ export function AreaModal({
     const isStringType = dataType === 'STRING';
     const isBoolDataType = dataType === 'BOOL';
     const canUseDecimals = supportsS7Decimals(dataType);
-    const isWritableArea = writableAreaTypes.includes(parsedAreaType as S7.AreaType);
+    const isWritableArea = writableAreaTypes.includes(parsedAreaType as S7AreaType);
     const showBitInput = supportsBitAddress(parsedAreaType, dataType);
     const addressExample = getAddressSuffixExample(parsedAreaType, dataType);
     const calcPreviewSize =
@@ -217,11 +217,11 @@ export function AreaModal({
                         >
                             <Select
                                 options={areaTypeOptions}
-                                onChange={(value: S7.AreaType) => {
+                                onChange={(value: S7AreaType) => {
                                     const currentDataType = normalizeS7DataType(
                                         form.getFieldValue('dataType') as string | undefined
                                     );
-                                    const updates: Partial<S7.Area> = {};
+                                    const updates: Partial<S7Area> = {};
                                     const nextDataType =
                                         value === 'CT' || value === 'TM'
                                             ? 'UINT16'
@@ -262,11 +262,9 @@ export function AreaModal({
                             tooltip="不同数据类型对应不同解析方式"
                         >
                             <Select
-                                options={getAreaDataTypeOptions(
-                                    areaType as S7.AreaType | undefined
-                                )}
-                                onChange={(value: S7.AreaDataType) => {
-                                    const updates: Partial<S7.Area> = {};
+                                options={getAreaDataTypeOptions(areaType as S7AreaType | undefined)}
+                                onChange={(value: S7AreaDataType) => {
+                                    const updates: Partial<S7Area> = {};
                                     if (value !== 'BOOL') {
                                         updates.startBit = undefined;
                                     }

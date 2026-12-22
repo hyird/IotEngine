@@ -1,15 +1,18 @@
 import { Alert, Button, Empty, Popconfirm, Space, Tag } from 'antd';
 import { useState } from 'react';
-import type { ExternalIoPoint, Protocol } from '../protocol.types';
+import { useProtocolConfigIdByName } from '../protocol.service';
+import type { ProtocolConfigItem } from '../protocol.types';
 import { ProtocolConfigLayout } from '../shared/config_layout';
 import { PointCard, ProtocolPointsCards } from '../shared/point_cards';
 import { useProtocolConfigShell } from '../shared/use_config_shell';
 import { ExternalIoTypeModal } from './device_type_modal';
+import type { ExternalIoPoint } from './external_io.types';
 import { externalIoAvailableChannels, useExternalIoModels } from './hardware.service';
 import { ExternalIoPointModal } from './point_modal';
 
 export default function ExternalIoConfigPage() {
     const shell = useProtocolConfigShell('ExternalIO');
+    const idByName = useProtocolConfigIdByName('ExternalIO');
     const [open, setOpen] = useState(false);
     const [pointOpen, setPointOpen] = useState(false);
     const {
@@ -18,14 +21,14 @@ export default function ExternalIoConfigPage() {
         error: modelsError,
         refetch: refetchHardware,
     } = useExternalIoModels(shell.canQuery);
-    const [editing, setEditing] = useState<Protocol.ItemFor<'ExternalIO'>>();
+    const [editing, setEditing] = useState<ProtocolConfigItem<'ExternalIO'>>();
     const [pointTypeId, setPointTypeId] = useState<string>();
     const [pointSeed, setPointSeed] = useState<ExternalIoPoint>();
     const config = shell.activeType?.config;
     const points = config?.points ?? [];
     const hardware = hardwareModels.find((item) => item.model === config?.edgeNodeModel);
     const pointType = shell.types.find((item) => item.id === pointTypeId);
-    const show = (item?: Protocol.ItemFor<'ExternalIO'>) => {
+    const show = (item?: ProtocolConfigItem<'ExternalIO'>) => {
         setEditing(item);
         setOpen(true);
     };
@@ -40,7 +43,7 @@ export default function ExternalIoConfigPage() {
     };
 
     const savePoints = async (
-        target: Protocol.ItemFor<'ExternalIO'>,
+        target: ProtocolConfigItem<'ExternalIO'>,
         nextPoints: ExternalIoPoint[]
     ) => {
         await shell.saveMutation.mutateAsync({
@@ -179,12 +182,7 @@ export default function ExternalIoConfigPage() {
                 saveMutation={shell.saveMutation}
                 onCancel={() => setOpen(false)}
                 afterClose={() => setEditing(undefined)}
-                onSuccess={async (name) => {
-                    const refreshed = await shell.refetch();
-                    shell.selectType(
-                        editing?.id ?? refreshed.data?.find((item) => item.name === name)?.id
-                    );
-                }}
+                onSuccess={(name) => shell.selectType(editing?.id ?? idByName(name))}
             />
             <ExternalIoPointModal
                 open={pointOpen}

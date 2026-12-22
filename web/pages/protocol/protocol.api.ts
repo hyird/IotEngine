@@ -1,36 +1,42 @@
 import request, { type RequestConfig } from '@/lib/http';
 import type { PaginatedResult } from '@/types/pagination';
-import { dlt645PointCreateSchema } from './industrial/industrial.schema';
-import { protocolCreateSchema, protocolUpdateSchema } from './protocol.schema';
 import type {
-    Dlt645PointCreateDto,
     ExpressionTestRequest,
     ExpressionTestResult,
     ExpressionValidateRequest,
     ExpressionValidateResult,
-    ExternalIoHardwareModel,
-    MqttPreviewRequest,
-    MqttPreviewResult,
-    Protocol,
+} from './derived/expression.types';
+import type { ExternalIoHardwareModel } from './external_io/external_io.types';
+import { dlt645PointCreateSchema } from './industrial/industrial.schema';
+import type { Dlt645PointCreateDto } from './industrial/industrial.types';
+import type { MqttPreviewRequest, MqttPreviewResult } from './mqtt/mqtt.types';
+import { protocolCreateSchema, protocolUpdateSchema } from './protocol.schema';
+import type {
+    CreateProtocolConfigDto,
+    ProtocolConfigItem,
+    ProtocolConfigOption,
+    ProtocolConfigPageParams,
+    ProtocolType,
+    UpdateProtocolConfigDto,
 } from './protocol.types';
 import { protocolIdSchema, protocolTypeSchema } from './shared/common.schema';
 
 export const getExternalIoModels = (signal?: AbortSignal) =>
     request.get<ExternalIoHardwareModel[]>('/v1/protocols/external-io-models', { signal });
 
-export const getList = <P extends Protocol.Type = Protocol.Type>(
-    params?: Protocol.Query & { protocol?: P },
+export const getProtocolConfigPage = <P extends ProtocolType = ProtocolType>(
+    { protocol, page, pageSize }: ProtocolConfigPageParams<P>,
     config?: RequestConfig
 ) =>
-    request.get<PaginatedResult<Protocol.ItemFor<P>>>('/v1/protocols', {
+    request.get<PaginatedResult<ProtocolConfigItem<P>>>('/v1/protocols', {
         ...config,
-        params: { ...params },
+        params: { protocol, page, pageSize },
     });
 export const getDetail = (id: string, signal?: AbortSignal) =>
-    request.get<Protocol.Item>(`/v1/protocols/${protocolIdSchema.parse(id)}`, { signal });
-export const create = (data: Protocol.CreateDto, config?: RequestConfig) =>
+    request.get<ProtocolConfigItem>(`/v1/protocols/${protocolIdSchema.parse(id)}`, { signal });
+export const create = (data: CreateProtocolConfigDto, config?: RequestConfig) =>
     request.post<void>('/v1/protocols', protocolCreateSchema.parse(data), config);
-export const update = (id: string, data: Protocol.UpdateDto) =>
+export const update = (id: string, data: UpdateProtocolConfigDto) =>
     request.put<void>(
         `/v1/protocols/${protocolIdSchema.parse(id)}`,
         protocolUpdateSchema.parse(data)
@@ -42,8 +48,8 @@ export const createDlt645Point = (id: string, data: Dlt645PointCreateDto) =>
     );
 export const remove = (id: string) =>
     request.delete<void>(`/v1/protocols/${protocolIdSchema.parse(id)}`);
-export const getOptions = (protocol: Protocol.Type, signal?: AbortSignal) =>
-    request.get<PaginatedResult<Protocol.Option>>('/v1/protocols/options', {
+export const getOptions = (protocol: ProtocolType, signal?: AbortSignal) =>
+    request.get<PaginatedResult<ProtocolConfigOption>>('/v1/protocols/options', {
         params: { protocol: protocolTypeSchema.parse(protocol) },
         signal,
     });

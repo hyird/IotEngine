@@ -1,15 +1,16 @@
 import { Divider, Form, Select } from 'antd';
 import { useLayoutEffect, useRef } from 'react';
 import { FormModal } from '@/components/form_modal';
-import { DEVICE_TYPE_BASIC_CAPABILITIES, type Protocol } from '../protocol.types';
+import type { ProtocolConfigItem } from '../protocol.types';
 import type { DeviceModalProps } from '../shared/device_modal';
 import { buildDeviceTypeBasicConfig } from '../shared/device_type';
+import { DEVICE_TYPE_BASIC_CAPABILITIES } from '../shared/device_type.defaults';
 import { DeviceTypeBasicSettings } from '../shared/device_type_settings';
 import { getSl651DeviceTypeFormValues } from './device_type';
 
 interface Sl651DeviceTypeModalProps extends DeviceModalProps {
     mode: 'create' | 'edit';
-    current?: Protocol.ItemFor<'SL651'>;
+    current?: ProtocolConfigItem<'SL651'>;
 }
 
 export function Sl651DeviceTypeModal({
@@ -18,7 +19,6 @@ export function Sl651DeviceTypeModal({
     current,
     onCancel,
     afterClose,
-    onSuccess,
     saveMutation,
 }: Sl651DeviceTypeModalProps) {
     const [form] = Form.useForm();
@@ -45,7 +45,6 @@ export function Sl651DeviceTypeModal({
             },
             remark: values.remark,
         });
-        onSuccess?.();
         onCancel();
     };
     return (

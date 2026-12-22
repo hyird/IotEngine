@@ -1,13 +1,8 @@
-import type { DerivedPoint } from '@/utils/derived_point';
-import type { Protocol } from '../protocol.types';
-
-export function protocolDerivedPoints(item: Protocol.Item): DerivedPoint[] {
-    return item.config.derivedPoints ?? [];
-}
+import type { ProtocolConfigItem } from '../protocol.types';
 
 /** 原生主卡片；SL651 按功能码排列，元素分组仍保存在功能码内。 */
 export function protocolPointRows(
-    item: Protocol.Item
+    item: ProtocolConfigItem
 ): { id: string; name: string; group?: string }[] {
     if (item.protocol === 'SL651') {
         return item.config.funcs ?? [];

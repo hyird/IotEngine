@@ -60,8 +60,7 @@ const DeviceDefinition* ProtocolEngine::identifyDebugDevice(
             continue;
         }
         if (attribution == PacketAttribution::Connection && packet.knownDevice.empty() &&
-            packet.boundDevices && !packet.boundDevices->empty() &&
-            !packet.boundDevices->contains(device.id)) {
+            packet.boundDevices && !packet.boundDevices->contains(device.id)) {
             continue;
         }
         if (!factory.packetMatchesDevice(device, packet.direction, packet.bytes)) {

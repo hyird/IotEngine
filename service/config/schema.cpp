@@ -5,6 +5,7 @@
 #include "service/config/migrations/0003_schema_cleanup.h"
 #include "service/config/migrations/0004_durable_actions.h"
 #include "service/config/migrations/0005_delivery_fences.h"
+#include "service/config/migrations/0006_access_key_notifications.h"
 
 namespace service::config {
 
@@ -15,6 +16,7 @@ const std::vector<ruvia::db_migration> kSchemaMigrations{
     migrations::schemaCleanup(),
     migrations::durableActions(),
     migrations::deliveryFences(),
+    migrations::accessKeyNotifications(),
 };
 
 } // namespace service::config

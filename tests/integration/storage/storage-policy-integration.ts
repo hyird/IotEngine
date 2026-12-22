@@ -82,6 +82,7 @@ async function assertPolicy(enabled: boolean, chunkHours: number) {
             '0003_schema_cleanup',
             '0004_durable_actions',
             '0005_delivery_fences',
+            '0006_access_key_notifications',
         ],
         'migration history must hold only schema migrations'
     );

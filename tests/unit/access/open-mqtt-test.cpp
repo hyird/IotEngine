@@ -4,7 +4,9 @@
 
 #include <ruvia/worker_pool.h>
 
-#include "service/features/access/access.transport.h"
+#include "service/features/open_access/mqtt.transport.h"
+#include "service/features/open_access/outbound.transport.h"
+#include "service/utils/mqtt.h"
 
 using namespace std::chrono_literals;
 
@@ -45,6 +47,7 @@ void exchange(int scenario) {
     asio::io_context io;
     asio::ip::tcp::acceptor acceptor(io, { asio::ip::address_v4::loopback(), 0 });
     const auto port = acceptor.local_endpoint().port();
+    ruvia::stop_source stop;
     std::exception_ptr serverError;
     std::jthread server([&] {
         try {
@@ -66,12 +69,19 @@ void exchange(int scenario) {
             }
             const auto [publishHeader, publish] = readPacket(socket);
             require(publishHeader == 0x32, "PUBLISH must use QoS 1 and retain=false");
-            require(publish == std::string("\0\x0b"
-                                           "events/test\0\x01{\"value\":42}",
-                                           27),
+            require(publish == std::string("\0\x08"
+                                           "iot/test\0\x01{\"value\":42}",
+                                           24),
                     "topic, packet identifier or payload changed on the wire");
-            if (scenario == 3) {
-                std::this_thread::sleep_for(1200ms);
+            if (scenario == 3 || scenario == 4) {
+                // Cancel from outside the Worker while it is waiting for PUBACK.
+                if (scenario == 4) {
+                    stop.request_stop();
+                }
+                std::error_code error;
+                char byte{};
+                socket.read_some(asio::buffer(&byte, 1), error);
+                require(error == asio::error::eof || error == asio::error::connection_reset, "pending MQTT session was not closed");
                 return;
             }
             std::string ack("\x40\x02\0\x01", 4);
@@ -92,8 +102,18 @@ void exchange(int scenario) {
     std::promise<service::access::DeliveryResponse> resultPromise;
     auto resultFuture = resultPromise.get_future();
     auto task = [&]() -> ruvia::task<void> {
-        service::access::DeliveryClient client(loop.worker());
-        resultPromise.set_value(co_await client.publishMqtt({ false, "127.0.0.1", std::to_string(port) }, "test-client", "user", "pass", "events/test", "{\"value\":42}", 1s));
+        service::access::OutboundTransport transport(loop.worker());
+        service::access::MqttPublisher publisher(transport);
+        service::access::delivery::Target target;
+        target.id = "test-target";
+        target.url = "mqtt://127.0.0.1:" + std::to_string(port);
+        target.timeout = 1;
+        target.mqtt = service::access::delivery::MqttDestination{ "user", "pass" };
+        service::access::delivery::Delivery event;
+        event.id = "test-event";
+        event.deviceId = "test";
+        event.body = R"({"value":42})";
+        resultPromise.set_value(co_await publisher.publish(target, event, stop.token()));
     };
     auto submitted = loop.submit(task()).take_value();
     require(resultFuture.wait_for(4s) == std::future_status::ready, "MQTT operation did not respect its deadline");
@@ -106,6 +126,11 @@ void exchange(int scenario) {
         std::rethrow_exception(serverError);
     }
     require(response.error.empty() == (scenario == 0), "MQTT acceptance boundary is not PUBACK");
+    if (scenario == 3) {
+        require(response.error == "MQTT publish timed out", "missing PUBACK was not classified as a timeout");
+    } else if (scenario == 4) {
+        require(response.error == "MQTT publish was cancelled", "off-Worker cancellation did not interrupt an in-flight publish");
+    }
 }
 
 int main() {
@@ -129,7 +154,7 @@ int main() {
         rejects([] {
             (void)publish("topic", std::string(1024 * 1024, 'x'));
         });
-        for (int scenario = 0; scenario < 4; ++scenario) {
+        for (int scenario = 0; scenario < 5; ++scenario) {
             exchange(scenario);
         }
         std::cout << "MQTT publish, authentication, PUBACK and timeout tests passed\n";

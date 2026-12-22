@@ -1,8 +1,9 @@
 import { Button, Card, Empty, Flex, Popconfirm, Space, Tag } from 'antd';
 import { type ReactNode, useMemo, useState } from 'react';
 import { normalizeGroupName } from '@/utils/group_key';
-import { DEVICE_TYPE_BASIC_DEFAULTS, type Protocol, type S7 } from '../protocol.types';
+import type { ProtocolConfigItem } from '../protocol.types';
 import { ProtocolConfigLayout } from '../shared/config_layout';
+import { DEVICE_TYPE_BASIC_DEFAULTS } from '../shared/device_type.defaults';
 import { ProtocolPointsCards } from '../shared/point_cards';
 import { countPointGroups } from '../shared/point_groups';
 import { useProtocolConfigShell } from '../shared/use_config_shell';
@@ -21,8 +22,9 @@ import {
     getConnectionTypeLabel,
 } from './connection';
 import { S7DeviceTypeModal } from './device_type_modal';
+import type { S7Area, S7AreaType } from './s7.types';
 
-const EMPTY_S7_AREAS: S7.Area[] = [];
+const EMPTY_S7_AREAS: S7Area[] = [];
 
 /**
  * S7 协议配置页面
@@ -30,10 +32,10 @@ const EMPTY_S7_AREAS: S7.Area[] = [];
  */
 const S7ConfigPage = () => {
     const shell = useProtocolConfigShell('S7');
-    const { activeType, canAdd, canEdit, canDelete, saveMutation, refetch } = shell;
+    const { activeType, canAdd, canEdit, canDelete, saveMutation } = shell;
     const activeTypeId = activeType?.id;
     const [deviceTypeModalOpen, setDeviceTypeModalOpen] = useState(false);
-    const [editingDeviceTypeItem, setEditingDeviceTypeItem] = useState<Protocol.ItemFor<'S7'>>();
+    const [editingDeviceTypeItem, setEditingDeviceTypeItem] = useState<ProtocolConfigItem<'S7'>>();
     const [areaModalOpen, setAreaModalOpen] = useState(false);
     const [editingAreaId, setEditingAreaId] = useState<string | null>(null);
     const activeConfig = activeType?.config ?? null;
@@ -50,7 +52,7 @@ const S7ConfigPage = () => {
         ? getConnectionFormValues(activeConfig.plcModel, activeConfig.connection)
         : null;
     const activeConnectionMode = activeConnectionPreset?.connectionMode;
-    const renderAreaCard = (area: S7.Area, dragHandle: ReactNode) => {
+    const renderAreaCard = (area: S7Area, dragHandle: ReactNode) => {
         const displayArea =
             normalizeAreaTypeForPlcModel(activeConfig?.plcModel, area.area) ?? area.area;
         const displayDataType = normalizeS7DataType(area.dataType);
@@ -107,7 +109,6 @@ const S7ConfigPage = () => {
                                             ),
                                         },
                                     });
-                                    await refetch();
                                 }}
                             >
                                 <Button size="small" danger type="link">
@@ -141,7 +142,7 @@ const S7ConfigPage = () => {
             </Card>
         );
     };
-    const openDeviceTypeModal = (item?: Protocol.ItemFor<'S7'>) => {
+    const openDeviceTypeModal = (item?: ProtocolConfigItem<'S7'>) => {
         setEditingDeviceTypeItem(item);
         setDeviceTypeModalOpen(true);
     };
@@ -154,12 +155,12 @@ const S7ConfigPage = () => {
                       area:
                           normalizeAreaTypeForPlcModel(activeConfig?.plcModel, editingArea.area) ??
                           editingArea.area,
-                      dataType: bitOnlyAreaTypes.includes(editingArea.area as S7.AreaType)
+                      dataType: bitOnlyAreaTypes.includes(editingArea.area as S7AreaType)
                           ? ('BOOL' as const)
                           : editingArea.area === 'CT' || editingArea.area === 'TM'
                             ? ('UINT16' as const)
                             : normalizeS7DataType(editingArea.dataType),
-                      size: bitOnlyAreaTypes.includes(editingArea.area as S7.AreaType)
+                      size: bitOnlyAreaTypes.includes(editingArea.area as S7AreaType)
                           ? 1
                           : editingArea.area === 'CT' || editingArea.area === 'TM'
                             ? getDataTypeSize('UINT16')
@@ -247,7 +248,6 @@ const S7ConfigPage = () => {
                 saveMutation={saveMutation}
                 onCancel={() => setDeviceTypeModalOpen(false)}
                 afterClose={() => setEditingDeviceTypeItem(undefined)}
-                onSuccess={refetch}
             />
             <AreaModal
                 open={areaModalOpen}
@@ -276,7 +276,6 @@ const S7ConfigPage = () => {
                             },
                         },
                     });
-                    await refetch();
                     setAreaModalOpen(false);
                 }}
             />

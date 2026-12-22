@@ -580,4 +580,12 @@ template ruvia::task<std::vector<pb::ConfigItem>> ConfigSnapshotPublisher::loadI
 template ruvia::task<std::optional<AcquisitionSnapshot>> ConfigSnapshotPublisher::loadSnapshotByDigest(ruvia::db_transaction&, std::string_view, std::string_view);
 template ruvia::task<std::vector<pb::ConfigItem>> ConfigSnapshotPublisher::loadItems(ruvia::db_transaction&, std::string_view, std::map<std::string, service::configuration::DerivedConfiguration>*);
 
+common::EdgeSnapshotPort snapshotPort() {
+    return common::EdgeSnapshotPort{
+        .stageSnapshot = &ConfigSnapshotPublisher::stageSnapshot,
+        .queueSnapshot = &ConfigSnapshotPublisher::queueSnapshot<ruvia::context>,
+        .queueSnapshotFromWorker = &ConfigSnapshotPublisher::queueSnapshot<ruvia::web_worker_context>,
+    };
+}
+
 } // namespace service::edge

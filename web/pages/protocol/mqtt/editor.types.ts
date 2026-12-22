@@ -1,12 +1,11 @@
+import type { ProtocolConfigItem } from '../protocol.types';
+import type { DeviceTypeCommonConfig, StoragePolicy } from '../shared/device_type.types';
 import type {
-    DeviceTypeCommonConfig,
     MqttCommandMessage,
     MqttPoint,
     MqttReportMessage,
     MqttTimeSource,
-    Protocol,
-    StoragePolicy,
-} from '../protocol.types';
+} from './mqtt.types';
 
 export interface MqttTemplateDraft
     extends Pick<
@@ -31,7 +30,7 @@ export interface MqttTemplateDraft
 }
 
 export interface MqttEditorSeed {
-    editing?: Protocol.ItemFor<'MQTT'>;
+    editing?: ProtocolConfigItem<'MQTT'>;
     draft: MqttTemplateDraft;
     initialTab: string;
     pointId?: string;

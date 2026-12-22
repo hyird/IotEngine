@@ -17,8 +17,8 @@
 #include "service/common/types/uuid.h"
 #include "service/common/worker/identity.h"
 #include "service/features/collector/command/command.processor.h"
-#include "service/features/collector/connection/connection.protocol.h"
-#include "service/features/collector/connection/routes.runtime.h"
+#include "service/features/collector/connection/connection_registry.h"
+#include "service/features/collector/connection/route_registry.h"
 #include "service/features/collector/engine/engine.protocol.h"
 #include "service/features/collector/ingress/ingress.runtime.h"
 #include "service/features/collector/ownership/ownership.runtime.h"
@@ -57,11 +57,11 @@ class SessionRuntime final {
     static ProtocolSessionFactoryRegistry protocols();
     ruvia::task<void> consumeConnectionEvent(IngressQueue::ConnectionEvent event);
     ruvia::task<void> consumeIngress(IngressPacket packet);
-    ruvia::task<void> sendDirect(std::string connectionId, std::vector<std::uint8_t> bytes, std::string commandId, std::string acquisitionId, std::string replyToPacketId);
+    ruvia::task<void> sendDirect(std::string connectionId, std::uint64_t sessionEpoch, std::vector<std::uint8_t> bytes, std::string commandId, std::string acquisitionId, std::string replyToPacketId);
     ruvia::task<void> completeDirectEgress(bool success, EgressLogContext egressLog);
-    ruvia::task<void> captureDebug(std::string_view linkId, std::string_view connectionId, std::string_view address, std::string_view direction, std::span<const std::uint8_t> bytes, std::int64_t timestamp, std::string_view knownDevice = {}, bool deviceOnly = false, std::string_view eventId = {}, std::string_view status = {}, std::string_view reason = {}, std::string_view parsedJson = {}, std::string_view replyToPacketId = {}, std::string_view acquisitionId = {});
-    ruvia::task<void> finishDebugResponse(std::string_view connectionId, bool success, std::string_view reason = {}, std::string_view commandId = {});
-    ruvia::task<void> applyActions(std::string connectionId, std::vector<ProtocolAction> actions, std::string replyToPacketId = {}, std::string replyAcquisitionId = {});
+    ruvia::task<void> captureDebug(std::string_view linkId, std::string_view connectionId, std::uint64_t sessionEpoch, std::string_view address, std::string_view direction, std::span<const std::uint8_t> bytes, std::int64_t timestamp, std::string_view knownDevice = {}, bool deviceOnly = false, std::string_view eventId = {}, std::string_view status = {}, std::string_view reason = {}, std::string_view parsedJson = {}, std::string_view replyToPacketId = {}, std::string_view acquisitionId = {});
+    ruvia::task<void> finishDebugResponse(std::string_view connectionId, std::uint64_t sessionEpoch, bool success, std::string_view reason = {}, std::string_view commandId = {});
+    ruvia::task<void> applyActions(std::string connectionId, std::uint64_t sessionEpoch, std::vector<ProtocolAction> actions, std::string replyToPacketId = {}, std::string replyAcquisitionId = {});
     ruvia::task<void> finishCommand(std::string_view commandId, bool success, std::string_view reason);
     ruvia::task<void> failUndeliverable(std::string_view stream, std::string_view entryId, const message::ProtocolTask& task, std::string_view reason);
     ruvia::task<void> failPendingForConnection(std::string_view connectionId, std::string_view reason);

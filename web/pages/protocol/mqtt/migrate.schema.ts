@@ -1,7 +1,7 @@
-import { formatJson, type JsonValue as MqttJson, parseJson } from '@/utils/json';
-import type { MqttConfig } from '../protocol.types';
+import { formatJson, type JsonValue, parseJson } from '@/utils/json';
 import { compileMqttTemplate } from './compile.schema';
 import type { MqttTemplateDraft } from './editor.types';
+import type { MqttConfig } from './mqtt.types';
 import { mqttReportMappings } from './report.schema';
 import { mqttCanonicalField, mqttPointer } from './template.schema';
 
@@ -38,7 +38,7 @@ function mqttRestoreTimeMarker(template: string, field: string): string {
                 `${template.slice(0, end)}${Object.keys(current).length ? ',' : ''}${JSON.stringify(part)}:${value}${template.slice(end)}`
             );
         }
-        current = (current as Record<string, MqttJson>)[part];
+        current = (current as Record<string, JsonValue>)[part];
     }
     if (
         (typeof current === 'object' && current !== null) ||
@@ -102,8 +102,8 @@ export function mqttTemplateDraft(config: MqttConfig): MqttTemplateDraft {
     }
     let reportTemplate = config.reportTemplate;
     if (reportTemplate === undefined) {
-        const root: { [key: string]: MqttJson } = Object.create(null);
-        const insert = (field: string, marker: MqttJson) => {
+        const root: { [key: string]: JsonValue } = Object.create(null);
+        const insert = (field: string, marker: JsonValue) => {
             const path = mqttCanonicalField(field);
             const parts = path
                 .slice(1)
@@ -121,7 +121,7 @@ export function mqttTemplateDraft(config: MqttConfig): MqttTemplateDraft {
                     const child = object[part];
                     if (!child || typeof child !== 'object' || Array.isArray(child))
                         unsupported(`字段 ${field} 与其他字段重叠`);
-                    object = child as { [key: string]: MqttJson };
+                    object = child as { [key: string]: JsonValue };
                 }
             });
         };

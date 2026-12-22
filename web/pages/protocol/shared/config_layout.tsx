@@ -6,22 +6,22 @@ import type { DerivedPoint } from '@/utils/derived_point';
 import { orderPoints } from '@/utils/point_order';
 import { DerivedPointsEditor, type DerivedPointsEditorHandle } from '../derived/points_editor';
 import { protocolPointOptions } from '../protocol.service';
-import type { DeviceTypeCommonConfig, Protocol } from '../protocol.types';
+import type { ProtocolConfigItem, ProtocolType } from '../protocol.types';
 import { DeviceTypeTree } from './device_type_tree';
-import { protocolDerivedPoints, protocolPointRows } from './points';
+import { protocolPointRows } from './points';
 import type { ProtocolConfigShell } from './use_config_shell';
 
 const EMPTY_DERIVED_POINTS: DerivedPoint[] = [];
 
 const EMPTY_POINT_OPTIONS: { value: string; label: string }[] = [];
 
-interface ProtocolConfigLayoutProps<P extends Protocol.Type = Protocol.Type> {
+interface ProtocolConfigLayoutProps<P extends ProtocolType = ProtocolType> {
     shell: ProtocolConfigShell<P>;
     title: string;
     /** 设备类型列表中名称右侧的概要，如点位数量。 */
-    typeSummary: (item: Protocol.ItemFor<P>) => ReactNode;
+    typeSummary: (item: ProtocolConfigItem<P>) => ReactNode;
     onCreateType: () => void;
-    onEditType: (item: Protocol.ItemFor<P>) => void;
+    onEditType: (item: ProtocolConfigItem<P>) => void;
     /** 选中设备类型后右侧卡片区的标题内容。 */
     heading: ReactNode;
     /** 卡片区的协议操作，排在“新增派生值”之前。 */
@@ -33,7 +33,7 @@ interface ProtocolConfigLayoutProps<P extends Protocol.Type = Protocol.Type> {
 }
 
 /** 协议配置页外壳：左侧设备类型列表与操作，右侧分组配置卡片。 */
-export function ProtocolConfigLayout<P extends Protocol.Type = Protocol.Type>({
+export function ProtocolConfigLayout<P extends ProtocolType = ProtocolType>({
     shell,
     title,
     typeSummary,
@@ -46,10 +46,7 @@ export function ProtocolConfigLayout<P extends Protocol.Type = Protocol.Type>({
 }: ProtocolConfigLayoutProps<P>) {
     const { activeType, canEdit, saveMutation, transfer } = shell;
     const derivedEditor = useRef<DerivedPointsEditorHandle>(null);
-    const derivedPoints = useMemo(
-        () => (activeType ? protocolDerivedPoints(activeType) : EMPTY_DERIVED_POINTS),
-        [activeType]
-    );
+    const derivedPoints = activeType?.config.derivedPoints ?? EMPTY_DERIVED_POINTS;
     const sourceOptions = useMemo(
         () => (activeType ? protocolPointOptions(activeType) : EMPTY_POINT_OPTIONS),
         [activeType]
@@ -107,7 +104,7 @@ export function ProtocolConfigLayout<P extends Protocol.Type = Protocol.Type>({
                                                 aria-label="删除"
                                                 icon={<DeleteOutlined />}
                                                 disabled={!activeType}
-                                                loading={shell.deleteMutation.isPending}
+                                                loading={shell.deleting}
                                             />
                                         </Tooltip>
                                     </Popconfirm>
@@ -139,7 +136,7 @@ export function ProtocolConfigLayout<P extends Protocol.Type = Protocol.Type>({
                             </Space>
                         }
                     >
-                        <DeviceTypeTree
+                        <DeviceTypeTree<P>
                             items={shell.types}
                             loading={shell.loading}
                             selectedId={activeType?.id}
@@ -197,7 +194,7 @@ export function ProtocolConfigLayout<P extends Protocol.Type = Protocol.Type>({
                                     saving={saveMutation.isPending}
                                     onSave={(points) => {
                                         const native = protocolPointRows(activeType);
-                                        const config = activeType.config as DeviceTypeCommonConfig;
+                                        const config = activeType.config;
                                         return saveMutation.mutateAsync({
                                             id: activeType.id,
                                             config: {

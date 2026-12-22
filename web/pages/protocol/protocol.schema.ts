@@ -3,12 +3,7 @@ import { externalIoConfigSchema } from './external_io/external_io.schema';
 import { industrialConfigSchema } from './industrial/industrial.schema';
 import { validateModbusConfig } from './modbus/modbus.schema';
 import { mqttConfigSchema } from './mqtt/mqtt.schema';
-import {
-    type CreateProtocolConfigDtoFor,
-    DEVICE_TYPE_NAME_MAX_LENGTH,
-    DEVICE_TYPE_REMARK_MAX_LENGTH,
-    type ProtocolType,
-} from './protocol.types';
+import type { CreateProtocolConfigDto, ProtocolType } from './protocol.types';
 import { validateS7Config } from './s7/s7.schema';
 import {
     configIssues,
@@ -16,6 +11,10 @@ import {
     deviceTypePollingBasicsSchema,
     protocolTypeSchema,
 } from './shared/common.schema';
+import {
+    DEVICE_TYPE_NAME_MAX_LENGTH,
+    DEVICE_TYPE_REMARK_MAX_LENGTH,
+} from './shared/device_type.defaults';
 import { migrateSl651Config } from './sl651/import.schema';
 import { validateSl651Config } from './sl651/sl651.schema';
 
@@ -106,7 +105,7 @@ export const protocolUpdateSchema = baseSchema
 export function parseProtocolImport<P extends ProtocolType>(
     text: string,
     protocol: P
-): CreateProtocolConfigDtoFor<P>[] {
+): CreateProtocolConfigDto<P>[] {
     let rawItems: unknown;
     try {
         rawItems = JSON.parse(text);
@@ -138,5 +137,5 @@ export function parseProtocolImport<P extends ProtocolType>(
         }
         items.push(parsedItem.data);
     }
-    return items as unknown as CreateProtocolConfigDtoFor<P>[];
+    return items as unknown as CreateProtocolConfigDto<P>[];
 }

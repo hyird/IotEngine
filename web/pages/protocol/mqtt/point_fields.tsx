@@ -12,9 +12,9 @@ import {
 } from 'antd';
 import { useMemo } from 'react';
 import { normalizeGroupName } from '@/utils/group_key';
-import type { MqttPoint } from '../protocol.types';
 import { useFilterableGroupOptions } from '../shared/point_groups';
 import type { MqttTemplateDraft } from './editor.types';
+import type { MqttPoint } from './mqtt.types';
 import { MQTT_POINT_TYPES } from './point';
 
 interface PointFieldsProps {

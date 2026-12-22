@@ -1,9 +1,6 @@
 import { Divider, Form, Input, InputNumber, Select, Switch } from 'antd';
-import {
-    DEVICE_TYPE_BASIC_LIMITS,
-    type DeviceTypeBasicCapabilities,
-    type StoragePolicy,
-} from '../protocol.types';
+import { DEVICE_TYPE_BASIC_LIMITS } from './device_type.defaults';
+import type { DeviceTypeBasicCapabilities, StoragePolicy } from './device_type.types';
 
 const STORAGE_POLICY_OPTIONS: {
     value: StoragePolicy;

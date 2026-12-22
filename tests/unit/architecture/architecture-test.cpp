@@ -327,7 +327,9 @@ bool businessFile(std::string_view file, bool module) {
         return role == ".controller.h" || role == ".tables.entity.h" || role == ".service.h" || role == ".service.cpp" ||
             role == ".query.h" || role == ".query.cpp" || role == ".upload.h" || role == ".upload.cpp";
     }
-    static constexpr std::array<std::string_view, 9> background{
+    static constexpr std::array<std::string_view, 11> background{
+        ".h",
+        ".cpp",
         ".processor.h",
         ".processor.cpp",
         ".runtime.h",
@@ -760,8 +762,18 @@ bool isRuntimePath(std::string_view key) {
 }
 
 bool isBusinessLogic(std::string_view key) {
-    return key.ends_with(".service.h") || key.ends_with(".service.cpp") ||
-        key.ends_with(".processor.h") || key.ends_with(".processor.cpp");
+    if (key.ends_with(".service.h") || key.ends_with(".service.cpp") ||
+        key.ends_with(".processor.h") || key.ends_with(".processor.cpp")) {
+        return true;
+    }
+    // A role named by the object itself (e.g. owner_lease.cpp) has the
+    // same restrictions as a processor, never those of a pure definition.
+    if (!isFeaturePath(key)) {
+        return false;
+    }
+    const auto name = key.substr(key.find_last_of('/') + 1);
+    const auto dot = name.find('.');
+    return dot != std::string_view::npos && (name.substr(dot) == ".h" || name.substr(dot) == ".cpp");
 }
 
 bool isImplementationPath(std::string_view key) {
@@ -866,17 +878,21 @@ Dependencies implementationDependencies(const Dependencies& includes) {
 }
 
 void testImplementationDependencies() {
-    const Dependencies includes{
-        { "service/modules/device/group/group.service.cpp", { "service/modules/device/query/query.service.h" } },
-        { "service/modules/device/query/query.service.cpp", { "service/modules/device/group/group.service.h" } }
-    };
-    requireAcyclic(includes);
-    try {
-        requireAcyclic(implementationDependencies(includes));
-    } catch (const std::runtime_error&) {
-        return;
+    for (const auto& includes : {
+             Dependencies{
+                 { "service/modules/device/group/group.service.cpp", { "service/modules/device/query/query.service.h" } },
+                 { "service/modules/device/query/query.service.cpp", { "service/modules/device/group/group.service.h" } } },
+             Dependencies{
+                 { "service/features/video/control/dispatcher.cpp", { "service/features/video/ownership/owner_lease.h" } },
+                 { "service/features/video/ownership/owner_lease.cpp", { "service/features/video/control/dispatcher.h" } } } }) {
+        requireAcyclic(includes);
+        try {
+            requireAcyclic(implementationDependencies(includes));
+        } catch (const std::runtime_error&) {
+            continue;
+        }
+        throw std::runtime_error("a cycle between subdomain implementations was missed");
     }
-    throw std::runtime_error("a cycle between subdomain implementations was missed");
 }
 
 void testBusinessDependencies() {
@@ -965,6 +981,8 @@ void testDirectIncludeBoundaryDetection() {
              std::pair{ "service/modules/alpha/alpha.controller.h", "service/modules/beta/beta.types.h" },
              std::pair{ "service/modules/system/alpha/alpha.controller.h", "service/modules/system/beta/beta.entity.h" },
              std::pair{ "service/features/alpha/alpha.runtime.h", "service/features/beta/beta.processor.h" },
+             std::pair{ "service/features/alpha/alpha.runtime.h", "service/features/beta/command_dispatcher.h" },
+             std::pair{ "service/features/alpha/socket/socket.transport.cpp", "service/features/alpha/owner_lease.h" },
              std::pair{ "service/features/alpha/alpha.runtime.cpp", "service/features/beta/socket/socket.transport.h" },
              std::pair{ "service/features/alpha/socket/socket.transport.h", "service/features/alpha/alpha.runtime.h" },
              std::pair{ "service/features/alpha/socket/socket.transport.cpp", "service/features/alpha/alpha.processor.h" },

@@ -4,13 +4,15 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include "service/common/access/access.message.h"
 #include "service/common/configuration/configuration.message.h"
 #include "service/common/types/timestamp.h"
-#include "service/features/access/access.processor.h"
-#include "service/features/access/access.runtime.h"
-#include "service/features/access/access.transport.h"
+#include "service/features/open_access/delivery_payload.h"
+#include "service/features/open_access/delivery_store.h"
+#include "service/features/open_access/device_event_queue.h"
+#include "service/features/open_access/webhook.transport.h"
 #include "service/infra/security/password.h"
 #include "service/modules/open_access/key/key.service.h"
 #include "service/modules/open_access/open_access.types.h"
@@ -24,6 +26,32 @@ void require(bool condition, const char* message) {
     }
 }
 
+void testOrderedDispatch() {
+    using service::message::StreamMessage;
+    std::vector<StreamMessage> messages{
+        { "1-0", { { "device_id", "a" }, { "event_type", "device.alert.triggered" } } },
+        { "2-0", { { "device_id", "b" }, { "event_type", "device.alert.triggered" } } },
+        { "3-0", { { "device_id", "a" }, { "event_type", "device.data.reported" } } },
+        { "4-0", { { "device_id", "b" }, { "event_type", "device.command.updated" } } }
+    };
+    service::access::delivery::DeviceEventQueue queue;
+    for (auto& message : messages) {
+        queue.push(message);
+    }
+    require(queue.devices(true) == std::vector<std::string_view>{ "a" }, "realtime event behind another event was not preloaded");
+    const auto first = queue.heads();
+    require(first.size() == 2, "same-device deliveries were started concurrently");
+    for (const auto* head : first) {
+        require(head->id == "1-0" || head->id == "2-0", "a later event overtook its predecessor");
+        // Device a failed before its result was committed. Device b has a durable retry.
+        queue.finish(*head, head->id == "2-0");
+    }
+    const auto next = queue.heads();
+    require(next.size() == 1 && next.front()->id == "4-0", "a blocked lane advanced or stopped an independent device");
+    queue.finish(*next.front(), true);
+    require(queue.heads().empty(), "a blocked event was released before stream recovery");
+}
+
 int main() {
     try {
         // PBKDF2-HMAC-SHA256("password", "salt", 1, 32); legacy rows may use mixed-case hex.
@@ -31,10 +59,12 @@ int main() {
         require(service::infra::comparePassword("password", legacy), "legacy PBKDF2 digest was rejected");
         require(!service::infra::comparePassword("wrong", legacy), "incorrect password was accepted");
         require(!service::infra::comparePassword("password", "pbkdf2_sha256$1$7Z$12"), "malformed legacy salt was accepted");
-        using WebhookDelivery = service::access::delivery::DeliveryProcessor;
-        require(WebhookDelivery::mergeEventData(R"({"id":"trusted"})", R"({"device":{"id":"spoofed"},"status":"online"})") == R"({"device":{"id":"trusted"},"status":"online"})", "webhook event data must preserve the catalog device identity");
-        require(WebhookDelivery::imageEventData(R"({"id":"device-1"})", R"({"values":{"camera":{"type":"JPEG","name":"Camera","value":"data:image/jpeg;base64,AQ=="}}})", "1970-01-01T00:00:00Z") == R"({"device":{"id":"device-1"},"image":{"id":"camera","name":"Camera","data":"data:image/jpeg;base64,AQ==","time":"1970-01-01T00:00:00Z"}})", "webhook image payload contract changed");
-        require(WebhookDelivery::imageEventData(R"({"id":"device-1"})", "invalid", "unused") == R"({"device":{"id":"device-1"}})", "malformed image event fallback changed");
+        testOrderedDispatch();
+        using service::access::delivery::retryDelay;
+        require(retryDelay(1) == std::chrono::seconds(1) && retryDelay(2) == std::chrono::seconds(2) && retryDelay(11) == std::chrono::seconds(1024) && retryDelay(12) == std::chrono::minutes(30) && retryDelay(2147483647) == std::chrono::minutes(30), "delivery backoff did not double and saturate at 30 minutes");
+        require(service::access::delivery::mergeEventData(R"({"id":"trusted"})", R"({"device":{"id":"spoofed"},"status":"online"})") == R"({"device":{"id":"trusted"},"status":"online"})", "webhook event data must preserve the catalog device identity");
+        require(service::access::delivery::imageEventData(R"({"id":"device-1"})", R"({"values":{"camera":{"type":"JPEG","name":"Camera","value":"data:image/jpeg;base64,AQ=="}}})", "1970-01-01T00:00:00Z") == R"({"device":{"id":"device-1"},"image":{"id":"camera","name":"Camera","data":"data:image/jpeg;base64,AQ==","time":"1970-01-01T00:00:00Z"}})", "webhook image payload contract changed");
+        require(service::access::delivery::imageEventData(R"({"id":"device-1"})", "invalid", "unused") == R"({"device":{"id":"device-1"}})", "malformed image event fallback changed");
         require(service::utils::sha256Hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "SHA-256 contract changed");
         require(service::utils::hmacSha256Hex("key", "The quick brown fox jumps over the lazy dog") == "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8", "HMAC-SHA256 contract changed");
         require(service::utils::jsonQuoted("a\n\"b") == "\"a\\n\\\"b\"", "JSON escaping contract changed");
@@ -99,21 +129,21 @@ int main() {
         const auto ipv6Url =
             service::access::parseWebhookUrl("https://[2001:db8::1]:8443/callback");
         const auto ipv6Request =
-            service::access::DeliveryClient::request(ipv6Url, "{}", {});
+            service::access::WebhookClient::request(ipv6Url, "{}", {});
         require(ipv6Request.find("\r\nHost: [2001:db8::1]:8443\r\n") != std::string::npos, "IPv6 webhook request produced an invalid Host header");
         for (const auto& headers :
              { std::vector<std::pair<std::string, std::string>>{ { "X-Trace", "safe\r\nX-Injected: yes" } },
                std::vector<std::pair<std::string, std::string>>{ { "Content-Length", "0" } } }) {
             bool rejected = false;
             try {
-                (void)service::access::DeliveryClient::request(ipv6Url, "{}", headers);
+                (void)service::access::WebhookClient::request(ipv6Url, "{}", headers);
             } catch (const std::invalid_argument&) {
                 rejected = true;
             }
             require(rejected, "unsafe stored webhook header reached the HTTP wire request");
         }
         require(service::access::managedWebhookHeader("Transfer-Encoding", true) && service::access::managedWebhookHeader("X-IOT-Signature", true), "custom webhook headers could override transport or signature metadata");
-        require(service::access::DeliveryClient::tlsVerifyMode(false) == asio::ssl::verify_peer && service::access::DeliveryClient::tlsVerifyMode(true) == asio::ssl::verify_none, "webhook TLS verification opt-out policy changed");
+        require(service::access::WebhookClient::tlsVerifyMode(false) == asio::ssl::verify_peer && service::access::WebhookClient::tlsVerifyMode(true) == asio::ssl::verify_none, "webhook TLS verification opt-out policy changed");
         bool unsafeUrlRejected = false;
         try {
             (void)service::access::parseWebhookUrl("https://example.test/callback\r\nX-Injected: yes");
@@ -126,13 +156,13 @@ int main() {
                                      "HTTP/1.1 200 OK\r\n" }) {
             bool rejected = false;
             try {
-                (void)service::access::DeliveryClient::parseResponse(response);
+                (void)service::access::WebhookClient::parseResponse(response);
             } catch (const std::runtime_error&) {
                 rejected = true;
             }
             require(rejected, "malformed webhook response was accepted as HTTP success");
         }
-        const auto informational = service::access::DeliveryClient::parseResponse(
+        const auto informational = service::access::WebhookClient::parseResponse(
             "HTTP/1.1 103 Early Hints\r\nLink: </schema>; rel=preload\r\n\r\n"
             "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
         );

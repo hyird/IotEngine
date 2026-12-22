@@ -38,7 +38,7 @@ namespace service::edge::projection {
 // Worker-local and never shared.
 class ProjectionRuntime final {
   public:
-    explicit ProjectionRuntime(observability::RuntimeDiagnostics& diagnostics);
+    ProjectionRuntime() = default;
 
     ProjectionRuntime(const ProjectionRuntime&) = delete;
     ProjectionRuntime& operator=(const ProjectionRuntime&) = delete;
@@ -125,7 +125,6 @@ class ProjectionRuntime final {
 
     ruvia::task<void> expireDerived(ruvia::web_worker_context& context, service::message::ParsedDeviceMessage parsed, service::configuration::DerivedConfiguration config, std::chrono::milliseconds delay, std::uint64_t generation, std::shared_ptr<ruvia::stop_source> stop);
 
-    observability::RuntimeDiagnostics& diagnostics_;
     ProjectionState state_;
     std::map<std::string, DerivedExpiry> derivedExpiry_;
     std::uint64_t derivedGeneration_ = 0;

@@ -1,10 +1,10 @@
 import { z } from 'zod';
 import { pageParamsSchema } from '@/utils/pagination';
-import { PROTOCOL_TYPES } from '../protocol/protocol.types';
+import { ACQUISITION_PROTOCOLS } from '../protocol/protocol.types';
 
 const ipv4Schema = z.ipv4({ error: '请输入有效的 IPv4 地址' });
 const modeSchema = z.enum(['TCP Server', 'TCP Client'], { error: '链路模式无效' });
-const protocolSchema = z.enum(PROTOCOL_TYPES, { error: '协议无效' });
+const protocolSchema = z.enum(ACQUISITION_PROTOCOLS, { error: '协议无效' });
 const statusSchema = z.enum(['enabled', 'disabled'], { error: '状态无效' });
 const targetSchema = z.object({
     id: z.string().min(1, '目标 ID 不能为空').max(64, '目标 ID 不能超过 64 个字符'),

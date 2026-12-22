@@ -13,7 +13,8 @@
 #include "service/common/messaging/redis_scope.h"
 #include "service/common/telemetry/parsed.message.h"
 #include "service/common/types/uuid.h"
-#include "service/features/collector/connection/connection.protocol.h"
+#include "service/features/collector/connection/connection_registry.h"
+#include "service/features/collector/connection/route_index.h"
 #include "service/features/collector/engine/engine.protocol.h"
 #include "service/features/packet_log/packet_log.types.h"
 
@@ -22,11 +23,9 @@ namespace service::collector {
 // 报文诊断只读当前协议快照和连接、路由身份，不复制它们的生命周期。
 class CollectorPacketProcessor final {
   public:
-    CollectorPacketProcessor(std::size_t workerIndex, const ProtocolEngine& engine, const ConnectionRegistry& connections, const RouteTable& routes);
+    CollectorPacketProcessor(std::size_t workerIndex, const ProtocolEngine& engine, const ConnectionRegistry& connections, const RouteIndex& routes);
 
     [[nodiscard]] std::string_view protocolForLink(std::string_view linkId) const noexcept;
-
-    [[nodiscard]] std::string deviceCodesForConnection(std::string_view connectionId) const;
 
     [[nodiscard]] bool captureBytes() const noexcept;
 
@@ -62,7 +61,7 @@ class CollectorPacketProcessor final {
 
     void deviceBound(const ProtocolAction& action) const;
 
-    void parsed(const message::ParsedDeviceMessage& parsed) const;
+    void parsed(const message::ParsedDeviceMessage& parsed, std::uint64_t sessionEpoch) const;
 
     void commandCompleted(const ProtocolAction& action, const message::ProtocolTask* task, bool success) const;
 
@@ -83,7 +82,7 @@ class CollectorPacketProcessor final {
 
     [[nodiscard]] service::packet_log::Context actionLogContext(const ProtocolAction& action, std::string_view operation = {}) const noexcept;
 
-    [[nodiscard]] service::packet_log::Context parsedLogContext(const message::ParsedDeviceMessage& parsed) const noexcept;
+    [[nodiscard]] service::packet_log::Context parsedLogContext(const message::ParsedDeviceMessage& parsed, std::uint64_t sessionEpoch) const noexcept;
 
     [[nodiscard]] service::packet_log::Context egressLogContext(const EgressLogContext& egress) const noexcept;
 
@@ -92,7 +91,7 @@ class CollectorPacketProcessor final {
     std::size_t workerIndex_;
     const ProtocolEngine& engine_;
     const ConnectionRegistry& connections_;
-    const RouteTable& routes_;
+    const RouteIndex& routes_;
 };
 
 } // namespace service::collector

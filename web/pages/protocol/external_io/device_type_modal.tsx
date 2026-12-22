@@ -1,27 +1,24 @@
 import { Alert, Divider, Form, Select, Space, Tag } from 'antd';
 import { useLayoutEffect, useRef } from 'react';
 import { FormModal } from '@/components/form_modal';
-import type { useProtocolConfigSave } from '../protocol.service';
-import {
-    DEVICE_TYPE_BASIC_CAPABILITIES,
-    type ExternalIoConfig,
-    type ExternalIoHardwareModel,
-    type Protocol,
-} from '../protocol.types';
+import type { ProtocolConfigItem } from '../protocol.types';
 import { buildDeviceTypeBasicConfig, getDeviceTypeBasicFormValues } from '../shared/device_type';
+import { DEVICE_TYPE_BASIC_CAPABILITIES } from '../shared/device_type.defaults';
 import type { DeviceTypeBasicFormValues } from '../shared/device_type.types';
 import { DeviceTypeBasicSettings } from '../shared/device_type_settings';
+import type { ProtocolConfigSave } from '../shared/use_config_shell';
+import type { ExternalIoHardwareModel } from './external_io.types';
 
 interface ExternalIoTypeModalProps {
     open: boolean;
-    editing?: Protocol.ItemFor<'ExternalIO'>;
+    editing?: ProtocolConfigItem<'ExternalIO'>;
     hardwareModels: ExternalIoHardwareModel[];
     loadingModels: boolean;
     modelsError: Error | null;
-    saveMutation: ReturnType<typeof useProtocolConfigSave>;
+    saveMutation: ProtocolConfigSave;
     onCancel: () => void;
     afterClose: () => void;
-    onSuccess: (name: string) => Promise<void>;
+    onSuccess: (name: string) => void;
 }
 
 export function ExternalIoTypeModal({
@@ -73,7 +70,7 @@ export function ExternalIoTypeModal({
                         ]);
                         return;
                     }
-                    const previous = editing?.config as ExternalIoConfig | undefined;
+                    const previous = editing?.config;
                     await saveMutation.mutateAsync({
                         id: editing?.id,
                         protocol: 'ExternalIO',
@@ -88,7 +85,7 @@ export function ExternalIoTypeModal({
                         },
                     });
                     onCancel();
-                    await onSuccess(values.name);
+                    onSuccess(values.name);
                 }}
             >
                 <DeviceTypeBasicSettings {...DEVICE_TYPE_BASIC_CAPABILITIES.ExternalIO} />

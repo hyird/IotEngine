@@ -2,7 +2,8 @@
 
 #include "service/common/live/live.port.h"
 #include "service/common/messaging/stream.h"
-#include "service/features/command/command.processor.h"
+#include "service/features/command/dispatch/command_dispatcher.h"
+#include "service/features/command/result/result_projector.h"
 #include "service/infra/logging/log.h"
 #include "service/infra/redis/consumer_notifications.h"
 #include "service/infra/redis/streams.h"
@@ -46,8 +47,7 @@ ruvia::task<void> CommandDispatchRuntime::run(ruvia::web_worker_context& context
                 try {
                     if (checkDispatch || (dispatchAt && std::chrono::steady_clock::now() >= *dispatchAt)) {
                         checkDispatch = false;
-                        co_await CommandDispatchProcessor::dispatch(context);
-                        const auto delay = co_await CommandDispatchProcessor::nextDispatchDelay(context);
+                        const auto delay = co_await CommandDispatcher::dispatch(context);
                         dispatchAt = delay ? std::optional(ruvia::deadline_after(*delay)) : std::nullopt;
                     }
                     auto batches = co_await infra::redis::consumeGroup(
@@ -67,7 +67,7 @@ ruvia::task<void> CommandDispatchRuntime::run(ruvia::web_worker_context& context
                         &checkDispatch
                     );
                     for (const auto& batch : batches) {
-                        co_await CommandResultProcessor::project(context, batch.messages);
+                        co_await ResultProjector::project(context, batch.messages);
                         co_await infra::redis::acknowledgeAndDeleteMany(redis, identity.channels, batch.stream, kGroup, batch.messages);
                     }
                 } catch (const std::exception& error) {

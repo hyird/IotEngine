@@ -1,17 +1,13 @@
 import { App, Button, Empty, Popconfirm, Space, Tag } from 'antd';
 import { useState } from 'react';
-import {
-    DEVICE_TYPE_BASIC_DEFAULTS,
-    type IndustrialConfig,
-    type IndustrialPoint,
-    type IndustrialProtocol,
-    type Protocol,
-} from '../protocol.types';
+import type { ProtocolConfigItem } from '../protocol.types';
 import { ProtocolConfigLayout } from '../shared/config_layout';
+import { DEVICE_TYPE_BASIC_DEFAULTS } from '../shared/device_type.defaults';
 import { PointCard, ProtocolPointsCards } from '../shared/point_cards';
 import { useProtocolConfigShell } from '../shared/use_config_shell';
 import { IndustrialTypeModal } from './device_type_modal';
 import { industrialConfigSchema } from './industrial.schema';
+import type { IndustrialConfig, IndustrialPoint, IndustrialProtocol } from './industrial.types';
 import { IndustrialPointModal } from './point_modal';
 
 const EMPTY_INDUSTRIAL_POINTS: IndustrialPoint[] = [];
@@ -21,13 +17,13 @@ export default function IndustrialConfigPage({ protocol }: { protocol: Industria
     const { message } = App.useApp();
     const config = active?.config;
     const [typeOpen, setTypeOpen] = useState(false);
-    const [editingType, setEditingType] = useState<Protocol.ItemFor<IndustrialProtocol>>();
+    const [editingType, setEditingType] = useState<ProtocolConfigItem<IndustrialProtocol>>();
     const [pointOpen, setPointOpen] = useState(false);
     const [pointSeed, setPointSeed] = useState<IndustrialPoint>();
     const [pointTypeId, setPointTypeId] = useState<string>();
     const label =
         protocol === 'MC' ? '三菱 MC / SLMP' : protocol === 'FINS' ? '欧姆龙 FINS' : 'DL/T645';
-    const openType = (item?: Protocol.ItemFor<IndustrialProtocol>) => {
+    const openType = (item?: ProtocolConfigItem<IndustrialProtocol>) => {
         setEditingType(item);
         setTypeOpen(true);
     };
@@ -55,7 +51,7 @@ export default function IndustrialConfigPage({ protocol }: { protocol: Industria
         <ProtocolConfigLayout
             shell={shell}
             title={`${label}配置`}
-            typeSummary={(item) => `${(item.config as IndustrialConfig).points?.length ?? 0}个点位`}
+            typeSummary={(item) => `${item.config.points?.length ?? 0}个点位`}
             onCreateType={() => openType()}
             onEditType={openType}
             heading={

@@ -1,30 +1,25 @@
 import { Empty, Flex, Skeleton, Space, Tag, Tooltip, Tree } from 'antd';
 import type { ReactNode } from 'react';
 
-export interface DeviceTypeTreeItem {
-    id: string;
-    name: string;
-    enabled: boolean;
-    remark?: string;
-}
+import type { ProtocolConfigItem, ProtocolType } from '../protocol.types';
 
-interface DeviceTypeTreeProps<T extends DeviceTypeTreeItem> {
-    items: readonly T[];
+interface DeviceTypeTreeProps<P extends ProtocolType> {
+    items: readonly ProtocolConfigItem<P>[];
     loading: boolean;
     selectedId?: string;
     onSelect: (id: string) => void;
     /** 名称右侧的概要标签内容，如点位数量。 */
-    summary: (item: T) => ReactNode;
+    summary: (item: ProtocolConfigItem<P>) => ReactNode;
 }
 
 /** 协议设备类型侧栏列表：名称、概要、启用状态，悬停显示备注。 */
-export function DeviceTypeTree<T extends DeviceTypeTreeItem>({
+export function DeviceTypeTree<P extends ProtocolType>({
     items,
     loading,
     selectedId,
     onSelect,
     summary,
-}: DeviceTypeTreeProps<T>) {
+}: DeviceTypeTreeProps<P>) {
     if (loading) return <Skeleton active paragraph={{ rows: 6 }} />;
     if (items.length === 0) return <Empty description="暂无设备类型" />;
     return (

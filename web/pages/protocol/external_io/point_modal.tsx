@@ -3,19 +3,20 @@ import { useLayoutEffect, useMemo, useRef } from 'react';
 import { FormModal } from '@/components/form_modal';
 import { normalizeGroupName } from '@/utils/group_key';
 import { createUuid } from '@/utils/uuid';
-import type { ExternalIoHardwareModel, ExternalIoPoint, Protocol } from '../protocol.types';
+import type { ProtocolConfigItem } from '../protocol.types';
 import { PointAccessFields } from '../shared/point_access_fields';
 import { useFilterableGroupOptions } from '../shared/point_groups';
+import type { ExternalIoHardwareModel, ExternalIoPoint } from './external_io.types';
 import { externalIoAvailableChannels } from './hardware.service';
 
 interface ExternalIoPointModalProps {
     open: boolean;
-    pointType?: Protocol.ItemFor<'ExternalIO'>;
+    pointType?: ProtocolConfigItem<'ExternalIO'>;
     pointSeed?: ExternalIoPoint;
     hardwareModels: ExternalIoHardwareModel[];
     saving: boolean;
     savePoints: (
-        target: Protocol.ItemFor<'ExternalIO'>,
+        target: ProtocolConfigItem<'ExternalIO'>,
         points: ExternalIoPoint[]
     ) => Promise<void>;
     onCancel: () => void;

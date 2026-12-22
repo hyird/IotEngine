@@ -1,0 +1,55 @@
+#pragma once
+
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include <ruvia/db_executor.h>
+#include <ruvia/redis_executor.h>
+#include <ruvia/stop_token.h>
+#include <ruvia/task.h>
+
+#include "service/common/command/command.port.h"
+#include "service/common/types/uuid.h"
+#include "service/common/worker/identity.h"
+#include "service/features/command/command.types.h"
+#include "service/features/edge/edge.config.h"
+
+namespace service::command {
+
+// 管理接口和数据同步分别从请求和 Worker 借用资源。预取目标在事务外完成，
+// 共享锁、幂等校验、协议编译和命令写入在同一事务内完成。
+class CommandSubmitter final {
+  public:
+    template <typename Context>
+    CommandSubmitter(Context& context, ruvia::stop_token stop)
+        : database_(ruvia::db(context, "background")),
+          redis_(ruvia::redis(context)),
+          identity_(context.template worker_state<std::optional<common::WorkerIdentity>>()),
+          uuidState_(context.template worker_state<common::UuidV7State>()),
+          platformId_(context.template worker_state<edge::config::PlatformIdentity>().id),
+          stop_(stop) {}
+
+    struct PrefetchedTarget final {
+        std::optional<DeviceRoute> collectorRoute;
+        std::string edgeNodeId;
+        bool edgeOnline{ false };
+    };
+
+    ruvia::task<PrefetchedTarget> prefetchTarget(std::string_view deviceId) const;
+    ruvia::task<std::vector<std::string>> submitInTransaction(ruvia::db_transaction& transaction, const CommandSubmission& submission, const PrefetchedTarget& prefetched) const;
+    ruvia::task<std::vector<std::string>> submit(const CommandSubmission& submission);
+
+  private:
+    ruvia::db_executor database_;
+    ruvia::redis_executor redis_;
+    const std::optional<common::WorkerIdentity>& identity_;
+    common::UuidV7State& uuidState_;
+    std::string_view platformId_;
+    ruvia::stop_token stop_;
+};
+
+[[nodiscard]] common::CommandDispatchPort dispatchPort();
+
+} // namespace service::command

@@ -1,16 +1,17 @@
 import { Button, Form, Input, Select } from 'antd';
 import { useLayoutEffect, useRef } from 'react';
 import { FormModal } from '@/components/form_modal';
-import type { Protocol, SL651 } from '../protocol.types';
+import type { ProtocolConfigItem } from '../protocol.types';
 import type { DeviceModalProps } from '../shared/device_modal';
 import { FormListCards, type FormListRow } from '../shared/form_list_cards';
 import { dictionaryFormValues, dictionaryItems } from './dictionary';
+import type { SL651Element } from './sl651.types';
 
 interface DictConfigModalProps extends DeviceModalProps {
     typeId?: string;
     funcId?: string;
-    element?: SL651.Element;
-    types: Protocol.ItemFor<'SL651'>[];
+    element?: SL651Element;
+    types: ProtocolConfigItem<'SL651'>[];
 }
 
 export function DictConfigModal({
@@ -21,7 +22,6 @@ export function DictConfigModal({
     types,
     onCancel,
     afterClose,
-    onSuccess,
     saveMutation,
 }: DictConfigModalProps) {
     const [form] = Form.useForm();
@@ -62,7 +62,6 @@ export function DictConfigModal({
             protocol: 'SL651',
             config: { funcs: newFuncs },
         });
-        onSuccess?.();
         onCancel();
     };
     const mapType = Form.useWatch('mapType', form);

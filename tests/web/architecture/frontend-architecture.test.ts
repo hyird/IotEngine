@@ -45,7 +45,7 @@ for (const file of sources) {
 
 const isPageView = (path: string) =>
     path.startsWith('web/pages/') &&
-    (path.endsWith('.tsx') || !/\.(api|service|types|schema)\.ts$/.test(path));
+    (path.endsWith('.tsx') || !/\.(api|service|types|schema|defaults)\.ts$/.test(path));
 
 const isPublicPageContract = (path: string) =>
     /^web\/pages\/([^/]+)\/\1\.(service|types)\.ts$/.test(path);
@@ -71,7 +71,7 @@ test('page modules keep view logic and validation private to their page', () => 
             const valid =
                 /^[a-z][a-z0-9_]*$/.test(name) &&
                 (rootAllowed.has(local) ||
-                    /^(?:[a-z][a-z0-9_]*\/)+[a-z][a-z0-9_]*(?:\.tsx|(?:\.(?:types|service|schema))?\.ts)$/.test(
+                    /^(?:[a-z][a-z0-9_]*\/)+[a-z][a-z0-9_]*(?:\.tsx|(?:\.(?:types|service|schema|defaults))?\.ts)$/.test(
                         local
                     ));
             if (!valid) violations.push(repoPath(file));
@@ -195,19 +195,20 @@ test('page views do not own query caching or import transport infrastructure', (
     expect(violations).toEqual([]);
 });
 
-test('module types and schemas are pure and API clients do not own UI or query caching', () => {
+test('types, defaults and schemas are pure and API clients do not own UI or query caching', () => {
     const violations: string[] = [];
     for (const [file, imports] of edges) {
         const path = repoPath(file);
         if (!path.startsWith('web/pages/')) continue;
         const source = readFileSync(file, 'utf8');
-        if (/\.(types|schema)\.ts$/.test(path)) {
+        if (/\.(types|schema|defaults)\.ts$/.test(path)) {
             for (const target of imports) {
                 const targetPath = repoPath(target);
                 if (
                     !/^web\/(?:utils|types)\//.test(targetPath) &&
                     !targetPath.endsWith('.types.ts') &&
-                    !targetPath.endsWith('.schema.ts')
+                    !targetPath.endsWith('.defaults.ts') &&
+                    !(targetPath.endsWith('.schema.ts') && !path.endsWith('.defaults.ts'))
                 )
                     violations.push(`${path} -> ${targetPath}`);
             }

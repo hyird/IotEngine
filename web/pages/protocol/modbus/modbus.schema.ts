@@ -1,6 +1,6 @@
 import { z } from 'zod';
-import type { Modbus } from '../protocol.types';
 import { isObject } from '../shared/common.schema';
+import type { ModbusRegister, ModbusRegisterType } from './modbus.types';
 
 export const modbusRegisterSchema = z.object({
     id: z.string().min(1, '寄存器 ID 不能为空'),
@@ -67,16 +67,16 @@ export function validateModbusConfig(
 
 /** 检查寄存器地址是否冲突 */
 export const checkAddressConflict = (
-    registers: Modbus.Register[],
+    registers: ModbusRegister[],
     newRegister: {
-        registerType: Modbus.RegisterType;
+        registerType: ModbusRegisterType;
         address: number;
         quantity: number;
     },
     excludeId?: string
 ): {
     conflict: boolean;
-    conflictWith?: Modbus.Register;
+    conflictWith?: ModbusRegister;
 } => {
     const newStart = newRegister.address;
     const newEnd = newRegister.address + newRegister.quantity - 1;
