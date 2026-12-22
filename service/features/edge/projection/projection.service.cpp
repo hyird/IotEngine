@@ -248,7 +248,7 @@ ruvia::task<void> ProjectionService::initialize(ruvia::web_worker_context& conte
     const auto& identity = context.worker_state<std::optional<service::common::WorkerIdentity>>().value();
     co_await service::utils::initializeOnce(
         context,
-        service::message::edge::projector_stream::kStartupLock,
+        identity.channels,
         service::message::edge::projector_stream::startupKey(identity.instanceId),
         [](ruvia::web_worker_context& owner) -> ruvia::task<void> {
             co_await ProjectorStreams::cleanupRegistry(ruvia::redis(owner));

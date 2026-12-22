@@ -23,9 +23,11 @@
 namespace service::access::persistence {
 
 // 访问会话投影激活：KEYS[1]=当前版本指针，KEYS[2]=新版本 Hash；ARGV[1]=新版本，ARGV[2]=版本键前缀，
-// ARGV[3]=旧版本保留秒数。切换指针、持久化新版本并让旧版本按宽限期过期，返回旧版本或空串。
+// ARGV[3..5]=旧版本保留秒数、读库前的版本、预期字段数。并发替换时丢弃候选并重新读库。
 inline constexpr std::string_view kSessionActivateScript = R"lua(
 local previous = redis.call('GET', KEYS[1])
+if (previous or '') ~= ARGV[4] then return false end
+if redis.call('HLEN', KEYS[2]) ~= tonumber(ARGV[5]) then return redis.error_reply('incomplete session snapshot') end
 redis.call('SET', KEYS[1], ARGV[1])
 redis.call('PERSIST', KEYS[2])
 if previous and previous ~= ARGV[1] then
@@ -34,21 +36,100 @@ end
 return previous or ''
 )lua";
 
-// 投递结果入队与 deliveryProgressKey 进度原子写入：KEYS[1]=结果流，KEYS[2]=进度 Hash，
-// KEYS[3]=结果流输入通知频道。
-// ARGV[1]=目标 ID，ARGV[2]=结果流长度上限，ARGV[3]=进度 TTL 秒，
-// ARGV[4]='1' 时记录目标已完成，ARGV[5..]=结果字段名/值。目标已完成时返回 false。
-inline constexpr std::string_view kDeliveryResultScript = R"lua(
-if redis.call('HEXISTS', KEYS[2], ARGV[1]) ~= 0 then return false end
-local arguments = {'MAXLEN', '~', ARGV[2], '*'}
-for index = 5, #ARGV do arguments[#arguments + 1] = ARGV[index] end
-local id = redis.call('XADD', KEYS[1], unpack(arguments))
-if ARGV[4] == '1' then
-redis.call('HSET', KEYS[2], ARGV[1], '1')
-redis.call('EXPIRE', KEYS[2], ARGV[3])
+// 原事件可能在结果落地后、ACK 前重放。已持久排期的目标只由认领者发送；缺失条目的
+// 孤立分数不能当成排期成功。KEYS：进度、排期；ARGV：条目前缀、事件前缀、目标列表。
+inline constexpr std::string_view kInitialTargetsScript = R"lua(
+local indexes = {}
+for i = 3, #ARGV do
+  local target = ARGV[i]
+  local id = ARGV[2] .. target
+  if redis.call('HEXISTS', KEYS[1], target) == 0 and
+      (not redis.call('ZSCORE', KEYS[2], id) or redis.call('HGET', ARGV[1] .. id, 'target_id') ~= target) then
+    indexes[#indexes + 1] = i - 3
+  end
 end
-redis.call('PUBLISH', KEYS[3], id)
-return id
+return indexes
+)lua";
+
+// 一次写入投递结果及其后继状态（成功进度或重试），调用方收到成功答复后才可 ACK 原事件。
+// KEYS：结果流、进度 Hash、结果通知频道、排期 ZSet、重试 Hash、截止通知频道。
+// ARGV：目标、流容量、保留秒数、是否成功、重试 ID、认领令牌（首次为空）、退避毫秒、
+// 事件 ID、发生时间、结果字段对。重试复用原始快照和 TTL，不重复存储凭据。
+inline constexpr std::string_view kDeliveryResultScript = R"lua(
+local function check(key, expected)
+  local kind = redis.call('TYPE', key).ok
+  if kind ~= 'none' and kind ~= expected then error('unexpected delivery key type: expected ' .. expected) end
+  return kind == expected
+end
+local function positive(value)
+  return value and value:match('^[1-9]%d*$') and tonumber(value) <= 2147483647
+end
+if #KEYS ~= 6 or #ARGV < 11 or #ARGV % 2 ~= 1 or ARGV[1] == '' or not positive(ARGV[2])
+    or not positive(ARGV[3]) or (ARGV[4] ~= '0' and ARGV[4] ~= '1') or ARGV[5] == ''
+    or not positive(ARGV[7]) or ARGV[8] == '' then
+  return redis.error_reply('invalid delivery arguments')
+end
+check(KEYS[1], 'stream')
+check(KEYS[2], 'hash')
+check(KEYS[4], 'zset')
+local hasEntry = check(KEYS[5], 'hash')
+local target, id, token = ARGV[1], ARGV[5], ARGV[6]
+local success = ARGV[4] == '1'
+if redis.call('HEXISTS', KEYS[2], target) ~= 0 then return false end
+local now
+if not success or token ~= '' then
+  local clock = redis.call('TIME')
+  now = clock[1] * 1000 + math.floor(clock[2] / 1000)
+end
+local lease = redis.call('ZSCORE', KEYS[4], id)
+local attempts = 1
+if token ~= '' then
+  if not lease or tonumber(lease) <= now or redis.call('HGET', KEYS[5], 'claim_token') ~= token then return false end
+  local previous = redis.call('HGET', KEYS[5], 'attempts')
+  if not positive(previous) then return redis.error_reply('invalid retry attempts') end
+  attempts = tonumber(previous) + 1
+elseif hasEntry then
+  if lease then return false end
+  -- 恢复旧写入曾留下的孤立 Hash，不能将它视为已成功排期。
+  if redis.call('HGET', KEYS[5], 'target_id') ~= target or redis.call('HGET', KEYS[5], 'event_id') ~= ARGV[8] then
+    return redis.error_reply('invalid orphan retry')
+  end
+end
+local fields = {}
+for index = 10, #ARGV, 2 do fields[ARGV[index]] = ARGV[index + 1] end
+if not fields.event_type or not fields.access_key_id or not fields.device_id or not fields.device_code
+    or not fields.request_payload or id ~= fields.event_type .. ':' .. ARGV[8] .. ':' .. target then
+  return redis.error_reply('invalid delivery fields')
+end
+local changesQueue = not success or lease or hasEntry
+local before = changesQueue and redis.call('ZRANGE', KEYS[4], 0, 0, 'WITHSCORES')[2]
+local result = redis.call('XADD', KEYS[1], 'MAXLEN', '~', ARGV[2], '*', unpack(ARGV, 10))
+if success then
+  redis.call('HSET', KEYS[2], target, '1')
+  redis.call('EXPIRE', KEYS[2], ARGV[3])
+  if changesQueue then
+    redis.call('DEL', KEYS[5])
+    redis.call('ZREM', KEYS[4], id)
+  end
+else
+  if token == '' then
+    local ttl = redis.call('PTTL', KEYS[5])
+    redis.call('HSET', KEYS[5], 'target_id', target, 'access_key_id', fields.access_key_id,
+        'event_id', ARGV[8], 'event_type', fields.event_type, 'device_id', fields.device_id,
+        'device_code', fields.device_code, 'occurred_at', ARGV[9], 'body', fields.request_payload, 'attempts', attempts)
+    if ttl < 0 then redis.call('EXPIRE', KEYS[5], ARGV[3]) end
+  else
+    redis.call('HSET', KEYS[5], 'attempts', attempts)
+    redis.call('HDEL', KEYS[5], 'claim_token')
+  end
+  redis.call('ZADD', KEYS[4], now + tonumber(ARGV[7]), id)
+end
+if changesQueue then
+  local after = redis.call('ZRANGE', KEYS[4], 0, 0, 'WITHSCORES')[2]
+  if before ~= after then redis.call('PUBLISH', KEYS[6], after or '') end
+end
+redis.call('PUBLISH', KEYS[3], result)
+return result
 )lua";
 
 using service::common::entities::OpenAccessKeyDeviceEntity;
@@ -61,50 +142,55 @@ RUVIA_DB_PROJECTION(SessionSnapshot, RUVIA_DB_COLUMN(access_key_hash, std::strin
 
 RUVIA_DB_PROJECTION(DeliveryTarget, RUVIA_DB_COLUMN(device_id, std::string), RUVIA_DB_COLUMN(device_name, std::string), RUVIA_DB_COLUMN(device_code, std::string), RUVIA_DB_COLUMN(id, std::string), RUVIA_DB_COLUMN(access_key_id, std::string), RUVIA_DB_COLUMN(url, std::string), RUVIA_DB_COLUMN(secret, std::string), RUVIA_DB_COLUMN(headers, std::string), RUVIA_DB_COLUMN(timeout_seconds, std::int64_t), RUVIA_DB_COLUMN(skip_tls_verify, bool), RUVIA_DB_COLUMN(expires_at_ms, std::int64_t, ruvia::db_column_options{ .nullable_ = true }), RUVIA_DB_COLUMN(event_type, std::string, ruvia::db_column_options{ .nullable_ = true }), RUVIA_DB_COLUMN(username, std::string), RUVIA_DB_COLUMN(password, std::string));
 
-// 投递重试队列：Sorted Set（KEYS[1]）按下次投递毫秒时间排序重试 ID；条目 Hash 为 ARGV 前缀 + 重试 ID，
-// 保存事件快照、目标与已尝试次数，自首次失败起按保留期 PEXPIREAT 过期，过期后由 Redis 丢弃。
-// 入队：KEYS[1]=队列，KEYS[2]=条目；ARGV[1]=重试 ID，ARGV[2]=到期毫秒，ARGV[3]=过期毫秒，
-// ARGV[4..]=条目字段名/值。条目已存在（同一事件目标重复失败）时不重置，返回 0。由入队的 Worker 按最近到期唤醒处理。
-inline constexpr std::string_view kScheduleRetryScript = R"lua(
-if redis.call('EXISTS', KEYS[2]) ~= 0 then return 0 end
-local fields = {}
-for index = 4, #ARGV do fields[#fields + 1] = ARGV[index] end
-redis.call('HSET', KEYS[2], unpack(fields))
-redis.call('PEXPIREAT', KEYS[2], ARGV[3])
-redis.call('ZADD', KEYS[1], ARGV[2], ARGV[1])
-return 1
-)lua";
-
-// 认领到期重试：KEYS[1]=队列；ARGV[1]=当前毫秒，ARGV[2]=认领租约到期毫秒，ARGV[3]=最多条数，ARGV[4]=条目键前缀。
-// 已过期的条目从队列移除；认领的条目推迟到租约到期，认领者失联后由其他 Worker 接手。
-// 返回 {{重试 ID, 条目字段数组}...}, 最近到期毫秒或 false。
+// 排期与租约统一使用 Redis 时钟。先读完整批次，避免较晚的错误类型导致前面的条目被部分认领。
+// KEYS：排期、截止通知频道；ARGV：租约毫秒、批量、条目前缀、本次令牌。返回认领项与最近等待毫秒。
 inline constexpr std::string_view kClaimRetryScript = R"lua(
-local due = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1], 'LIMIT', 0, tonumber(ARGV[3]))
-local claimed = {}
+local lease, limit = tonumber(ARGV[1]), tonumber(ARGV[2])
+if #KEYS ~= 2 or #ARGV ~= 4 or not lease or lease < 1 or lease > 2147483647 or lease ~= math.floor(lease)
+    or not limit or limit < 1 or limit > 100 or limit ~= math.floor(limit) or ARGV[3] == '' or ARGV[4] == '' then
+  return redis.error_reply('invalid retry claim arguments')
+end
+local clock = redis.call('TIME')
+local now = clock[1] * 1000 + math.floor(clock[2] / 1000)
+local due = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', now, 'LIMIT', 0, limit)
+local claimed, expired = {}, {}
 for _, id in ipairs(due) do
-  local fields = redis.call('HGETALL', ARGV[4] .. id)
+  local fields = redis.call('HGETALL', ARGV[3] .. id)
   if #fields == 0 then
-    redis.call('ZREM', KEYS[1], id)
+    expired[#expired + 1] = id
   else
-    redis.call('ZADD', KEYS[1], ARGV[2], id)
     claimed[#claimed + 1] = {id, fields}
   end
 end
-local first = redis.call('ZRANGE', KEYS[1], 0, 0, 'WITHSCORES')
-return {claimed, first[2] or false}
+local before = redis.call('ZRANGE', KEYS[1], 0, 0, 'WITHSCORES')[2]
+for _, id in ipairs(expired) do redis.call('ZREM', KEYS[1], id) end
+for _, entry in ipairs(claimed) do
+  redis.call('HSET', ARGV[3] .. entry[1], 'claim_token', ARGV[4])
+  redis.call('ZADD', KEYS[1], now + lease, entry[1])
+end
+local after = redis.call('ZRANGE', KEYS[1], 0, 0, 'WITHSCORES')[2]
+if before ~= after then redis.call('PUBLISH', KEYS[2], after or '') end
+return {claimed, after and math.max(0, tonumber(after) - now) or false}
 )lua";
 
-// 重试结束：KEYS[1]=队列，KEYS[2]=条目；ARGV[1]=重试 ID，ARGV[2]=下次到期毫秒（空串表示完成并删除）。
-// 重新排期时累加尝试次数；条目已过期则一并移出队列。返回尝试次数，删除时返回 0。
-inline constexpr std::string_view kSettleRetryScript = R"lua(
-if ARGV[2] == '' or redis.call('EXISTS', KEYS[2]) == 0 then
-  redis.call('DEL', KEYS[2])
-  redis.call('ZREM', KEYS[1], ARGV[1])
-  return 0
-end
-local attempts = redis.call('HINCRBY', KEYS[2], 'attempts', 1)
-redis.call('ZADD', KEYS[1], ARGV[2], ARGV[1])
-return attempts
+// 查库期间可能已过租约。仅当前认领者可发送或清理已完成、已撤权的任务。
+// KEYS：排期、条目、进度、截止通知频道；ARGV：重试 ID、认领令牌、目标、是否仍授权。
+inline constexpr std::string_view kPrepareRetryScript = R"lua(
+if #KEYS ~= 4 or #ARGV ~= 4 or ARGV[1] == '' or ARGV[2] == '' or ARGV[3] == ''
+    or (ARGV[4] ~= '1' and ARGV[4] ~= '0') then return redis.error_reply('invalid retry arguments') end
+local lease = redis.call('ZSCORE', KEYS[1], ARGV[1])
+local token = redis.call('HGET', KEYS[2], 'claim_token')
+local completed = redis.call('HEXISTS', KEYS[3], ARGV[3])
+local clock = redis.call('TIME')
+local now = clock[1] * 1000 + math.floor(clock[2] / 1000)
+if not lease or tonumber(lease) <= now or token ~= ARGV[2] then return 0 end
+if ARGV[4] == '1' and completed == 0 then return 1 end
+local before = redis.call('ZRANGE', KEYS[1], 0, 0, 'WITHSCORES')[2]
+redis.call('DEL', KEYS[2])
+redis.call('ZREM', KEYS[1], ARGV[1])
+local after = redis.call('ZRANGE', KEYS[1], 0, 0, 'WITHSCORES')[2]
+if before ~= after then redis.call('PUBLISH', KEYS[4], after or '') end
+return 0
 )lua";
 
 } // namespace service::access::persistence
@@ -125,6 +211,7 @@ struct DeliveryRetryRecord final {
 
     std::string id;
     std::string targetId;
+    std::string accessKeyId;
     std::int64_t attempts{ 0 };
     Delivery delivery;
 
@@ -150,6 +237,8 @@ struct DeliveryRetryRecord final {
             std::string value(values[index + 1].string());
             if (name == "target_id") {
                 record.targetId = std::move(value);
+            } else if (name == "access_key_id") {
+                record.accessKeyId = std::move(value);
             } else if (name == "attempts") {
                 record.attempts = service::utils::parseInt64(std::optional<std::string_view>(value)).value_or(0);
             } else if (name == "event_id") {
@@ -166,8 +255,10 @@ struct DeliveryRetryRecord final {
                 record.delivery.body = std::move(value);
             }
         }
-        if (record.targetId.empty() || record.delivery.id.empty() || record.delivery.eventType.empty()) {
-            throw std::runtime_error("read delivery retry: missing target or event");
+        if (record.targetId.empty() || record.delivery.id.empty() || !message::supportedEvent(record.delivery.eventType) ||
+            record.id != retryId(record.delivery.eventType, record.delivery.id, record.targetId) ||
+            record.attempts <= 0 || record.attempts > 2147483647) {
+            throw std::runtime_error("read delivery retry: invalid target, event or attempts");
         }
         return record;
     }

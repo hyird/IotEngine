@@ -245,12 +245,6 @@ struct Request final {
     }
 };
 
-struct SessionIdentity final {
-    const std::string connectionId;
-    std::string accessToken;
-    std::uint64_t revision{};
-};
-
 class EventContext;
 
 // Resource implementations retain only state belonging to this connection.

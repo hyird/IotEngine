@@ -18,6 +18,7 @@
 #include "service/features/collector/sl651/sl651.protocol.h"
 #include "service/features/collector/snapshot/snapshot.protocol.h"
 #include "service/features/configuration/configuration.protocol.h"
+#include "service/features/derived/derived.protocol.h"
 #include "service/features/edge/edge.service.h"
 
 namespace {
@@ -342,14 +343,14 @@ void testDerivedFunctionLevel() {
     require(rejection(1).find("between") != std::string::npos, "unit conditions must count toward the function level");
     model.derivedPoints.front().unitRules.clear();
     require(rejection(1).empty(), "basic formulas must still reach level 1 firmware");
-    require(service::common::derivedFunctionLevel(ruvia::json_value::parse(R"({"derivedPoints":true})").value()) == 1 && service::common::derivedFunctionLevel(ruvia::json_value::parse(R"({"derivedPoints":false})").value()) == 0 && service::common::derivedFunctionLevel(ruvia::json_value::parse("{}").value()) == 0 && service::common::derivedFunctionLevel(ruvia::json_value::parse(R"({"derivedPoints":true,"derivedFunctionLevel":2})").value()) == 2 && service::common::derivedFunctionLevel(ruvia::json_value::parse(R"({"derivedPoints":false,"derivedFunctionLevel":0})").value()) == 0, "capability level decoding changed");
+    require(service::derived::derivedFunctionLevel(ruvia::json_value::parse(R"({"derivedPoints":true})").value()) == 1 && service::derived::derivedFunctionLevel(ruvia::json_value::parse(R"({"derivedPoints":false})").value()) == 0 && service::derived::derivedFunctionLevel(ruvia::json_value::parse("{}").value()) == 0 && service::derived::derivedFunctionLevel(ruvia::json_value::parse(R"({"derivedPoints":true,"derivedFunctionLevel":2})").value()) == 2 && service::derived::derivedFunctionLevel(ruvia::json_value::parse(R"({"derivedPoints":false,"derivedFunctionLevel":0})").value()) == 0, "capability level decoding changed");
     require(item->derived_point().data_type().empty() && item->derived_point().rounding().empty(), "legacy nodes must not receive unsupported output fields");
     model.derivedPoints.front().dataType = "FLOAT64";
     require(rejection(1).empty(), "explicit standard FLOAT64 remains expressible by legacy Double");
     for (const auto type : { "INT8", "UINT8", "INT16", "UINT16", "INT32", "UINT32", "INT64", "UINT64", "FLOAT32" }) {
         auto& point = model.derivedPoints.front();
         point.dataType = type;
-        point.rounding = service::common::derivedIntegerType(type) ? "truncate" : "";
+        point.rounding = service::derived::derivedIntegerType(type) ? "truncate" : "";
         require(rejection(2).find("0.3.89") != std::string::npos, "legacy firmware must reject typed output with upgrade advice");
         std::vector<pb::ConfigItem> typedItems;
         service::edge::ConfigService::appendConfiguredDevices(typedItems, { model }, 2, false, true);

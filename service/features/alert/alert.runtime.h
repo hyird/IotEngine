@@ -17,7 +17,6 @@
 #include <ruvia/web_worker.h>
 #include <ruvia/worker_timer.h>
 
-#include "service/common/advisory_lock.h"
 #include "service/common/message_collector.h"
 #include "service/common/message_envelope.h"
 #include "service/common/worker.h"
@@ -147,7 +146,7 @@ class AlertRuntime final {
         co_await service::utils::redis::ensureGroup(redis, streams.front(), kMetadataGroup);
         co_await service::utils::initializeOnce(
             context,
-            service::message::lock::kAlertStartup,
+            identity.channels,
             service::message::alert::startupKey(identity.instanceId),
             [](ruvia::web_worker_context& workerContext) -> ruvia::task<void> {
                 co_await metadata::refresh(workerContext);

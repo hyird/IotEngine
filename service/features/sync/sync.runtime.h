@@ -13,7 +13,6 @@
 #include <ruvia/web_worker.h>
 #include <ruvia/worker_timer.h>
 
-#include "service/common/advisory_lock.h"
 #include "service/common/message_collector.h"
 #include "service/common/worker.h"
 #include "service/features/sync/sync.service.h"
@@ -71,7 +70,7 @@ class SyncRuntime final {
         co_await service::utils::redis::ensureGroup(redis, streams.front(), kTelemetryGroup);
         co_await service::utils::initializeOnce(
             context,
-            service::message::lock::kSyncStartup,
+            identity.channels,
             service::message::sync::startupKey(identity.instanceId),
             [](ruvia::web_worker_context& workerContext) {
                 return projection::refresh(workerContext);

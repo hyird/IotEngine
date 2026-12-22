@@ -15,6 +15,10 @@ export interface LiveContext {
     token: string;
     /** Channel every source must also carry for `createShared` observers. */
     shared?: string;
+    /** A newly selected channel has no baseline belonging to this wire selection. */
+    needsSnapshot?: boolean;
+    /** The transport is sending this selection, not just queueing it behind another one. */
+    scopeSent?(): void;
 }
 
 /** Delivery callbacks of one opened source; calls after it was closed are ignored. */
@@ -24,10 +28,10 @@ export interface LiveSink {
     delta(channel: string, delta: SnapshotDelta): void;
     /** One channel was rejected; the other channels of the source stay live. */
     reject(channel: string, error: Error): void;
-    /** Transport is disconnected, but its bounded automatic retry is still active. */
-    interrupted(error: Error): void;
-    /** The source ended. `unauthorized` asks the registry to refresh the session once. */
-    fail(error: Error, unauthorized?: boolean): void;
+    /** Bounded recovery is active. A failed query invalidates only that channel's baseline. */
+    interrupted(error: Error, failedChannel?: string): void;
+    /** On 401 allow one refresh until the rejected channel itself recovers. */
+    fail(error: Error, unauthorized?: boolean, failedChannel?: string): void;
 }
 
 export interface LiveConnection<Target = unknown> {
@@ -66,17 +70,18 @@ interface Entry<Target> {
     key: string;
     target: Target;
     observers: Map<SnapshotObserver<unknown>, ObserverEntry<Target>>;
-    /** A null scope discards frames still arriving after a dynamic channel was released. */
+    /** Last selection sent on the wire. Null discards frames after a removal was sent. */
     channelScopes: Map<string, string | null>;
     syncQueued: boolean;
     run?: Run<Target>;
     failure?: Error;
     connectionError?: Error;
+    recoveryChannel?: string;
     /** Latest full value per channel; deltas are merged into it for late readers. */
     values: Map<string, unknown>;
     errors: Map<string, Error>;
-    /** A session refresh was spent since the last delivered value. */
-    refreshed: boolean;
+    /** Channel awaiting the result of a token refresh; empty for a source-wide 401. */
+    refreshChannel?: string;
     /** Waiting for that refresh; the source stays closed until it settles. */
     refreshing: boolean;
 }
@@ -202,36 +207,31 @@ export class LiveSubscriptions<Target> {
                     syncQueued: false,
                     values: new Map(),
                     errors: new Map(),
-                    refreshed: false,
                     refreshing: false,
                 };
                 this.entries.set(key, entry);
             }
             const subscribed = entry;
             const previousScope = entry.channelScopes.get(channel);
-            if (previousScope !== undefined && previousScope !== scopeKey) {
-                entry.values.delete(channel);
-                entry.errors.delete(channel);
-            }
-            entry.channelScopes.set(channel, scopeKey);
+            const sameScope =
+                previousScope === scopeKey || (previousScope === undefined && !scopeKey);
+            let channelError = sameScope ? entry.errors.get(channel) : undefined;
             const awaitingRecovery = !!(options?.fresh && entry.connectionError);
-            if (
-                options?.fresh &&
-                (entry.failure || entry.connectionError || entry.errors.has(channel))
-            ) {
+            if (options?.fresh && (entry.failure || entry.connectionError || channelError)) {
                 this.close(entry);
-                if (!entry.connectionError || entry.failure || entry.errors.has(channel)) {
+                if (!entry.connectionError || entry.failure || channelError) {
                     entry.values.clear();
                     entry.errors.clear();
+                    channelError = undefined;
                 }
                 entry.failure = undefined;
             }
             const untyped = untypedObserver(observer);
             entry.observers.set(untyped, { channel, target, scopeKey });
             reportConnectionError(untyped, entry.connectionError ?? null);
-            const error = entry.failure ?? entry.errors.get(channel);
+            const error = entry.failure ?? channelError;
             if (error) observer.error(error);
-            else if (entry.values.has(channel) && !awaitingRecovery)
+            else if (sameScope && entry.values.has(channel) && !awaitingRecovery)
                 observer.next(entry.values.get(channel) as T);
             this.scheduleSync(subscribed);
             return () => {
@@ -255,38 +255,52 @@ export class LiveSubscriptions<Target> {
             entry.syncQueued = false;
             this.syncShared();
             if (this.entries.get(entry.key) !== entry || !entry.observers.size) return;
-            // A one-shot read can release before React attaches its lasting observer.
-            // Only scopes removed from the wire lose their baseline. Fixed channels
-            // keep receiving deltas until the shared source closes.
-            for (const [channel, scope] of entry.channelScopes) {
-                if (!scope) continue;
-                let active = false;
-                for (const observer of entry.observers.values()) {
-                    if (observer.channel === channel) {
-                        active = true;
-                        break;
-                    }
-                }
-                if (active) continue;
-                entry.values.delete(channel);
-                entry.errors.delete(channel);
-                entry.channelScopes.set(channel, null);
-            }
             if (!entry.run) {
                 this.start(entry);
                 return;
             }
             const token = this.session.token;
-            if (!token || entry.refreshing || entry.failure) return;
-            entry.run.update?.(this.activeTargets(entry), {
-                token,
-                shared: this.sharedChannel,
-            });
+            if (!token || entry.refreshing || entry.failure || !entry.run.update) return;
+            const { targets, context } = this.selection(entry, token);
+            entry.run.update(targets, context);
         });
     }
 
-    private activeTargets(entry: Entry<Target>): Target[] {
-        return [...entry.observers.values()].map((item) => item.target);
+    private selection(entry: Entry<Target>, token: string) {
+        const targets: Target[] = [];
+        const context: LiveContext = { token, shared: this.sharedChannel };
+        let selection: Map<string, string | null> | undefined;
+        for (const { channel, target, scopeKey } of entry.observers.values()) {
+            targets.push(target);
+            if (!scopeKey && !entry.channelScopes.has(channel)) continue;
+            selection ??= new Map();
+            selection.set(channel, scopeKey);
+        }
+        if (!selection && !entry.channelScopes.size) return { targets, context };
+        const scopes = selection ?? new Map<string, string | null>();
+        for (const [channel, scope] of scopes) {
+            if (scope === entry.channelScopes.get(channel)) continue;
+            context.needsSnapshot = true;
+            break;
+        }
+        // A queued removal can be superseded before it ever reaches the server.
+        // Until dispatch, keep merging frames for the previous wire scope, but
+        // only let observers of that exact scope read them.
+        context.scopeSent = () => {
+            for (const [channel, previous] of entry.channelScopes) {
+                // Fixed channels keep receiving updates even without a local observer.
+                if (previous !== '' && !scopes.has(channel)) scopes.set(channel, null);
+            }
+            for (const [channel, scope] of scopes) {
+                if (scope === entry.channelScopes.get(channel)) continue;
+                if (entry.refreshChannel === channel) entry.refreshChannel = undefined;
+                if (entry.recoveryChannel === channel) entry.recoveryChannel = undefined;
+                entry.values.delete(channel);
+                entry.errors.delete(channel);
+            }
+            entry.channelScopes = scopes;
+        };
+        return { targets, context };
     }
 
     private start(entry: Entry<Target>) {
@@ -306,9 +320,10 @@ export class LiveSubscriptions<Target> {
             run.live &&
             entry.run === run &&
             (channel === undefined || entry.channelScopes.get(channel) !== null);
+        const { targets, context } = this.selection(entry, token);
         const opened = this.options.transport.open(
             entry.target,
-            { token, shared: this.sharedChannel },
+            context,
             {
                 next: (channel, value) => {
                     if (current(channel)) this.deliver(entry, channel, value);
@@ -319,17 +334,30 @@ export class LiveSubscriptions<Target> {
                 reject: (channel, error) => {
                     if (current(channel)) this.reject(entry, channel, error);
                 },
-                interrupted: (error) => {
-                    if (current()) this.setConnectionError(entry, error);
+                interrupted: (error, failedChannel) => {
+                    if (!current()) return;
+                    if (failedChannel && current(failedChannel)) {
+                        entry.recoveryChannel = failedChannel;
+                        entry.values.delete(failedChannel);
+                        entry.errors.delete(failedChannel);
+                        if (failedChannel === this.sharedChannel && entry === this.primary()) {
+                            this.sharedReceived = false;
+                            this.sharedValue = undefined;
+                            this.sharedError = undefined;
+                        }
+                    }
+                    this.setConnectionError(entry, error);
                 },
-                fail: (error, unauthorized) => {
+                fail: (error, unauthorized, failedChannel) => {
                     if (!current()) return;
                     this.close(entry);
-                    if (unauthorized && !entry.refreshed) void this.refresh(entry, error, token);
-                    else this.fail(entry, error);
+                    if (unauthorized && entry.refreshChannel === undefined) {
+                        entry.refreshChannel = failedChannel ?? '';
+                        void this.refresh(entry, error, token);
+                    } else this.fail(entry, error);
                 },
             },
-            this.activeTargets(entry)
+            targets
         );
         if (typeof opened === 'function') {
             run.close = opened;
@@ -349,13 +377,18 @@ export class LiveSubscriptions<Target> {
     }
 
     private deliver(entry: Entry<Target>, channel: string, value: unknown, delta?: SnapshotDelta) {
-        if (!delta) this.setConnectionError(entry, null);
-        entry.refreshed = false;
+        if (!delta && (!entry.recoveryChannel || entry.recoveryChannel === channel)) {
+            entry.recoveryChannel = undefined;
+            this.setConnectionError(entry, null);
+        }
+        if (entry.refreshChannel === '' || entry.refreshChannel === channel)
+            entry.refreshChannel = undefined;
         entry.errors.delete(channel);
         entry.values.set(channel, value);
         if (channel === this.sharedChannel && entry === this.primary()) this.publishShared(value);
+        const scope = entry.channelScopes.get(channel) ?? '';
         for (const [observer, meta] of [...entry.observers]) {
-            if (meta.channel !== channel) continue;
+            if (meta.channel !== channel || meta.scopeKey !== scope) continue;
             try {
                 if (delta && observer.delta) observer.delta(delta, value);
                 else observer.next(value);
@@ -385,21 +418,24 @@ export class LiveSubscriptions<Target> {
             this.reject(entry, channel, error instanceof Error ? error : new Error(String(error)));
             return;
         }
-        entry.refreshed = false;
         if (value !== previous) this.deliver(entry, channel, value, delta);
     }
 
     private reject(entry: Entry<Target>, channel: string, error: Error) {
+        if (entry.recoveryChannel === channel) {
+            entry.recoveryChannel = undefined;
+            this.setConnectionError(entry, null);
+        }
         entry.values.delete(channel);
         entry.errors.set(channel, error);
         if (channel === this.sharedChannel && entry === this.primary())
             this.publishSharedError(error);
+        const scope = entry.channelScopes.get(channel) ?? '';
         for (const [observer, meta] of [...entry.observers])
-            if (meta.channel === channel) reportError(observer, error);
+            if (meta.channel === channel && meta.scopeKey === scope) reportError(observer, error);
     }
 
     private async refresh(entry: Entry<Target>, error: Error, token: string) {
-        entry.refreshed = true;
         this.refreshing ??= this.options
             .refresh()
             .catch(() => false)

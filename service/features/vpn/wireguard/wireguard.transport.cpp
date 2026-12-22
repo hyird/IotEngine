@@ -10,6 +10,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -27,10 +28,10 @@
 #include <net/if.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 #endif
 
-#include "service/common/advisory_lock.h"
 #include "service/common/message_vpn.h"
 #include "service/common/wireguard.h"
 #include "service/features/vpn/wireguard/wireguard.config.h"
@@ -1026,9 +1027,34 @@ using LinuxController = linux_detail::Controller;
 
 #endif
 
-// The interface is a per-host kernel resource. Each Worker thread owns its own
-// controller (netlink sockets are opened per call); every change is serialized
-// across Workers and instances by lock::kVpnReconciliation in the runtime.
+KernelReservation::KernelReservation() {
+#ifdef __linux__
+    // An abstract Unix address has exactly the network namespace lifetime and
+    // visibility of the shared nftables table. No filesystem lock or waiter.
+    constexpr auto name = service::message::vpn::kHubKernelOwner;
+    sockaddr_un address{};
+    static_assert(name.size() + 1 <= sizeof(address.sun_path));
+    address.sun_family = AF_UNIX;
+    std::memcpy(address.sun_path + 1, name.data(), name.size());
+    socket_ = ::socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (socket_ < 0) {
+        throw std::system_error(errno, std::generic_category(), "VPN kernel reservation socket");
+    }
+    constexpr auto size = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + name.size());
+    if (::bind(socket_, reinterpret_cast<const sockaddr*>(&address), size) != 0) {
+        const auto error = errno;
+        ::close(socket_);
+        throw std::system_error(error, std::generic_category(), "VPN kernel reservation");
+    }
+#endif
+}
+
+KernelReservation::~KernelReservation() {
+#ifdef __linux__
+    ::close(socket_);
+#endif
+}
+
 IWireGuardController& controller() {
 #ifdef __linux__
     static thread_local LinuxController value;

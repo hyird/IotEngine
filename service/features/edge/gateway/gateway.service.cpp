@@ -267,7 +267,7 @@ ruvia::task<void> GatewayService::acceptPayload(
             constexpr std::uint64_t retryIntervalMs = 30000;
             const auto now = service::message::utcNowMilliseconds();
             if (capabilitySeen && (configSentAtMs == 0 || now - configSentAtMs >= retryIntervalMs)) {
-                (void)co_await ConfigService::requeueIfStale(
+                co_await ConfigService::requeueIfStale(
                     c,
                     identity.nodeId,
                     input.heartbeat().active_config_version()

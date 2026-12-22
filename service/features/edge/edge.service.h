@@ -32,7 +32,6 @@
 #include <ruvia/web_worker.h>
 
 #include "service/common/database.h"
-#include "service/common/derived_point.h"
 #include "service/common/device.entity.h"
 #include "service/common/edge.entity.h"
 #include "service/common/feature_ports.h"
@@ -44,6 +43,7 @@
 #include "service/common/redis_scope.h"
 #include "service/common/uuid.h"
 #include "service/features/configuration/configuration.service.h"
+#include "service/features/derived/derived.protocol.h"
 #include "service/features/edge/edge.config.h"
 #include "service/features/edge/edge.entity.h"
 #include "service/features/edge/edge.protocol.h"
@@ -214,17 +214,6 @@ inline ruvia::db_predicate capabilityEnabled() {
     return booleanText(ruvia::pg_expr::json_get_text(persistence::EdgeNodeEntity::column<"capability">().to_expr(), "deviceConfig")).is_true();
 }
 
-inline ruvia::db_expr snapshotEpochIsStale() {
-    using Snapshot = persistence::EdgeAcquisitionSnapshotEntity;
-    using Epoch = service::common::entities::AcquisitionEpochEntity;
-    using ruvia::db_expr;
-    const auto snapshotEpoch = db_expr::coalesce({
-        ruvia::pg_expr::json_get_text(Snapshot::column<"payload">("snapshot").to_expr(), "epoch").cast(ruvia::db_data_type::big_int),
-        db_expr::value(std::int64_t{ -1 }),
-    });
-    return snapshotEpoch < Epoch::column<"epoch">("epoch").to_expr();
-}
-
 template <typename Database>
 auto queueSnapshotQuery(Database&& database, std::string_view nodeId, std::optional<std::uint64_t> observedDesired) {
     using Node = persistence::EdgeNodeEntity;
@@ -260,22 +249,10 @@ auto queueSnapshotQuery(Database&& database, std::string_view nodeId, std::optio
         .and_where(capabilityEnabled())
         .returning({ { "revision", desired } });
     if (observedDesired) {
-        using Snapshot = persistence::EdgeAcquisitionSnapshotEntity;
-        using Epoch = service::common::entities::AcquisitionEpochEntity;
+        // A stale or unverifiable revision can only be superseded once. A
+        // concurrent writer that has already done so owns the new revision.
         const auto expected = db_expr::value(static_cast<std::int64_t>(*observedDesired)).cast(db_data_type::big_int);
-        const auto snapshotNode = Snapshot::column<"node_id">("snapshot").to_expr();
-        ruvia::db_query staleSnapshot;
-        staleSnapshot.select(snapshotNode)
-            .from(Snapshot::table_name(), "snapshot")
-            .join_using(ruvia::db_join_type::inner, Epoch::table_name(), "epoch", { Snapshot::column_name<"node_id">() })
-            .where(snapshotNode == db_expr::value(nodeId).cast(db_data_type::uuid))
-            .and_where(Snapshot::column<"revision">("snapshot").to_expr() == expected)
-            .and_where(snapshotEpochIsStale());
-        // Claim the observed revision once, even after rejection, only if its
-        // snapshot predates the current epoch under the acquisition fence.
-        updateBuilder.and_where(desired == expected)
-            .and_where(active <= desired)
-            .and_where(ruvia::db_predicate::exists(staleSnapshot));
+        updateBuilder.and_where(desired == expected).and_where(active <= desired);
     }
     return updateBuilder;
 }
@@ -283,6 +260,7 @@ auto queueSnapshotQuery(Database&& database, std::string_view nodeId, std::optio
 template <typename Database>
 auto requeueDesiredQuery(Database&& database, std::string_view nodeId, std::optional<std::uint64_t> reportedRevision = std::nullopt) {
     using Node = persistence::EdgeNodeEntity;
+    using Revision = persistence::EdgeConfigRevisionEntity;
     using Snapshot = persistence::EdgeAcquisitionSnapshotEntity;
     using Epoch = service::common::entities::AcquisitionEpochEntity;
     using ruvia::db_data_type;
@@ -290,16 +268,26 @@ auto requeueDesiredQuery(Database&& database, std::string_view nodeId, std::opti
     const auto status = Node::column<"status">("node").to_expr();
     const auto node = Node::column<"id">("node").to_expr();
     const auto desired = configVersion(status, "desiredVersion");
-    const auto hasSnapshot = Snapshot::column<"revision">("snapshot").is_not_null();
+    const auto empty = Revision::column<"empty_snapshot">("revision").to_expr();
+    const auto known = Revision::column<"revision">("revision").is_not_null();
+    const auto hasSnapshot = known && (empty.is_not_null() || Snapshot::column<"revision">("snapshot").is_not_null());
+    const auto snapshotEpoch = db_expr::coalesce({
+        ruvia::pg_expr::json_get_text(empty, "epoch").cast(db_data_type::big_int),
+        ruvia::pg_expr::json_get_text(Snapshot::column<"payload">("snapshot").to_expr(), "epoch").cast(db_data_type::big_int),
+        db_expr::value(std::int64_t{ -1 }),
+    });
+    const auto currentEpoch = db_expr::coalesce({ Epoch::column<"epoch">("epoch").to_expr(), db_expr::value(std::int64_t{ -1 }) });
     auto queryBuilder = database.template repository<Node>().query_builder("node");
     queryBuilder.select({
                             { "desired_revision", desired },
                             { "state", configState(status) },
                             { "message", db_expr::coalesce({ ruvia::pg_expr::json_path_text(status, { "config", "message" }), db_expr::value(std::string_view{}) }) },
-                            { "stale_snapshot", db_expr::case_when({ { hasSnapshot, snapshotEpochIsStale() } }, db_expr::value(false).cast(db_data_type::boolean)) },
+                            { "stale_snapshot", db_expr::case_when({ { hasSnapshot, snapshotEpoch < currentEpoch } }, known) },
                             { "has_snapshot", hasSnapshot },
+                            Revision::column<"delivery_generation">("revision").select(),
                         })
-        .template join<Snapshot>(ruvia::db_join_type::left, "snapshot", (Snapshot::column<"node_id">("snapshot").to_expr() == node) && (Snapshot::column<"revision">("snapshot").to_expr() == desired))
+        .template join<Revision>(ruvia::db_join_type::left, "revision", (Revision::column<"node_id">("revision").to_expr() == node) && (Revision::column<"revision">("revision").to_expr() == desired))
+        .template join<Snapshot>(ruvia::db_join_type::left, "snapshot", (Snapshot::column<"node_id">("snapshot") == Revision::column<"node_id">("revision")) && (Snapshot::column<"revision">("snapshot") == Revision::column<"revision">("revision")))
         .template join<Epoch>(ruvia::db_join_type::left, "epoch", Epoch::column<"node_id">("epoch").to_expr() == node)
         .where(node == db_expr::value(nodeId).cast(db_data_type::uuid))
         .and_where(Node::column<"enrollment_status">("node") == "approved")
@@ -681,66 +669,6 @@ class ConfigService final {
         co_return delivery.revision;
     }
 
-    template <typename Context>
-    static ruvia::task<bool> requeueIfStale(Context& c, std::string_view nodeId, std::optional<std::uint64_t> reportedRevision = std::nullopt) {
-        const auto desired = co_await config::detail::requeueDesiredQuery(db(c), nodeId, reportedRevision).template get_first<persistence::DesiredConfiguration>();
-        if (!desired) {
-            co_return false;
-        }
-        const auto revision = desired->template get<"desired_revision">();
-        const auto& state = desired->template get<"state">();
-        const auto activeRevision = reportedRevision ? *reportedRevision : desired->template get<"active_revision">();
-        const bool staleSnapshot = !desired->template is_null<"stale_snapshot">() && desired->template get<"stale_snapshot">();
-        const auto& message = desired->template get<"message">();
-        if (staleSnapshot) {
-            if (activeRevision > revision) {
-                co_return false;
-            }
-        } else if ((state == "rejected" && desired->template get<"has_snapshot">()) ||
-                   !config::detail::needsConfigurationReplay(revision, activeRevision, state, message)) {
-            co_return false;
-        }
-
-        Delivery delivery;
-        delivery.nodeId = nodeId;
-        delivery.replay = !staleSnapshot;
-        const auto eventId = co_await service::configuration::lockAcquisition(c, [&c, &delivery, revision, &state, &message](ruvia::db_transaction& fence) -> ruvia::task<std::string> {
-            if (delivery.replay) {
-                const auto updated = co_await config::detail::requeuePendingQuery(fence, delivery.nodeId, revision, state, message).execute();
-                if (updated.affected_rows() == 0) {
-                    co_return std::string{};
-                }
-                delivery.revision = revision;
-                delivery.snapshot = co_await loadSnapshotByRevision(fence, delivery.nodeId, revision);
-            } else {
-                const auto next = co_await config::detail::queueSnapshotQuery(fence, delivery.nodeId, revision).template get_scalar<std::uint64_t>();
-                if (!next) {
-                    co_return std::string{};
-                }
-                delivery.revision = *next;
-            }
-            if (!delivery.snapshot) {
-                co_await buildAndStore(c, fence, delivery);
-            }
-            if (!delivery.snapshot) {
-                co_return std::string{};
-            }
-            co_await recordReplay(fence, delivery.nodeId, delivery.revision, *delivery.snapshot);
-            SnapshotRequest request;
-            request.set<"replay">(delivery.replay);
-            bindRevision(request, delivery);
-            co_return co_await insertRequest(fence, c.template worker_state<service::common::UuidV7State>(), delivery.nodeId, request);
-        });
-        if (delivery.revision != 0) {
-            co_await service::live::notifyOutboxIfWorker(c);
-        }
-        if (eventId.empty()) {
-            co_return false;
-        }
-        co_await deliver(c, eventId, delivery);
-        co_return true;
-    }
-
   private:
     using Snapshot = AcquisitionSnapshot;
     using Outbox = service::common::entities::OutboxEventEntity;
@@ -750,26 +678,102 @@ class ConfigService final {
         std::uint64_t revision{};
         std::optional<Snapshot> snapshot;
         std::int64_t errorCode{};
-        bool replay{};
+        std::int64_t generation{};
         bool claimed{};
         bool published{};
     };
 
-    static ruvia::task<void> recordReplay(ruvia::db_transaction& fence, std::string_view nodeId, std::uint64_t revision, const Snapshot& snapshot) {
-        auto insert = revisionInsert(fence, nodeId, revision, snapshot, std::nullopt);
-        using Revision = persistence::EdgeConfigRevisionEntity;
-        ruvia::db_conflict_options conflict;
+  public:
+    // The report cursor and its recovery request commit together. Retrying a
+    // committed report leaves its original event to the durable outbox.
+    class Recovery final {
+        friend class ConfigService;
+        Delivery delivery;
+        std::string eventId;
+    };
 
-        const std::array<ruvia::borrowed_text, 2> sourceColumns1{ { Revision::column<"node_id">().name(), Revision::column<"revision">().name() } };
-        conflict.conflict_target_ = sourceColumns1;
+    static ruvia::task<void> stageReportRecovery(ruvia::web_worker_context& c, ruvia::db_transaction& fence, std::string_view nodeId, Recovery& recovery) {
+        const auto desired = co_await config::detail::requeueDesiredQuery(fence, nodeId).get_first<persistence::DesiredConfiguration>();
+        if (desired && needsRecovery(*desired, desired->get<"active_revision">())) {
+            co_await stageRecovery(c, fence, nodeId, *desired, recovery);
+        }
+    }
 
-        const std::array<ruvia::db_assignment, 5> conflictUpdates2{ { Revision::column<"sha256">().set_excluded(), Revision::column<"item_count">().set_excluded(), Revision::column<"status">().set(std::string_view{ "pending" }), Revision::column<"message">().set(std::string_view{}), Revision::column<"completed_at">().set_null() } };
-        const std::array<ruvia::borrowed_text, 5> updatedColumns{ { Revision::column<"sha256">().name(), Revision::column<"item_count">().name(), Revision::column<"status">().name(), Revision::column<"message">().name(), Revision::column<"completed_at">().name() } };
-        conflict.update_columns_ = updatedColumns;
-        conflict.update_set_ = conflictUpdates2;
+    template <typename Context>
+    static ruvia::task<void> finishRecovery(Context& c, const Recovery& recovery, bool changed) {
+        if (changed || recovery.delivery.revision != 0) {
+            co_await service::live::notifyOutboxIfWorker(c);
+        }
+        if (!recovery.eventId.empty()) {
+            co_await deliver(c, recovery.eventId, recovery.delivery);
+        }
+    }
 
-        insert.on_conflict(conflict);
-        (void)co_await insert.execute();
+    template <typename Context>
+    static ruvia::task<void> requeueIfStale(Context& c, std::string_view nodeId, std::uint64_t reportedRevision) {
+        // Current heartbeats need only the read, not an acquisition fence.
+        const auto desired = co_await config::detail::requeueDesiredQuery(db(c), nodeId, reportedRevision).template get_first<persistence::DesiredConfiguration>();
+        if (!desired || !needsRecovery(*desired, reportedRevision)) {
+            co_return;
+        }
+        Recovery recovery;
+        co_await service::configuration::lockAcquisition(c, [&c, nodeId, &desired, &recovery](ruvia::db_transaction& fence) {
+            return stageRecovery(c, fence, nodeId, *desired, recovery);
+        });
+        co_await finishRecovery(c, recovery, false);
+    }
+
+  private:
+    static bool needsRecovery(const persistence::DesiredConfiguration& desired, std::uint64_t activeRevision) {
+        const auto revision = desired.get<"desired_revision">();
+        if (desired.get<"stale_snapshot">()) {
+            return activeRevision <= revision;
+        }
+        const auto& state = desired.get<"state">();
+        return !(state == "rejected" && desired.get<"has_snapshot">()) &&
+            config::detail::needsConfigurationReplay(revision, activeRevision, state, desired.get<"message">());
+    }
+
+    template <typename Context>
+    static ruvia::task<void> stageRecovery(Context& c, ruvia::db_transaction& fence, std::string_view nodeId, const persistence::DesiredConfiguration& desired, Recovery& recovery) {
+        auto& delivery = recovery.delivery;
+        delivery.nodeId = nodeId;
+        const auto revision = desired.get<"desired_revision">();
+        if (desired.get<"has_snapshot">() && !desired.get<"stale_snapshot">()) {
+            const auto updated = co_await config::detail::requeuePendingQuery(fence, nodeId, revision, desired.get<"state">(), desired.get<"message">()).execute();
+            if (updated.affected_rows() == 0) {
+                co_return;
+            }
+            delivery.revision = revision;
+            delivery.snapshot = co_await loadSnapshotByRevision(fence, nodeId, revision);
+            // Never upsert content on replay: only receipt state and the
+            // delivery generation belong to this attempt.
+            using Revision = persistence::EdgeConfigRevisionEntity;
+            auto pending = fence.repository<Revision>().update_builder();
+            pending.set(Revision::column<"status">().set("pending"))
+                .set(Revision::column<"message">().set(""))
+                .set(Revision::column<"completed_at">().set_null())
+                .set(Revision::column<"delivery_generation">().increment(1))
+                .where(Revision::column<"node_id">() == nodeId)
+                .and_where(Revision::column<"revision">() == static_cast<std::int64_t>(revision))
+                .returning({ Revision::column<"delivery_generation">().select() });
+            delivery.generation = (co_await pending.get_scalar<std::int64_t>()).value();
+        } else {
+            // Legacy nodes can have a desired version without recoverable
+            // frames. Build from today's rows only under a fresh version.
+            const auto next = co_await config::detail::queueSnapshotQuery(fence, nodeId, revision).get_scalar<std::uint64_t>();
+            if (!next) {
+                co_return;
+            }
+            delivery.revision = *next;
+            co_await buildAndStore(c, fence, delivery, std::nullopt);
+            if (!delivery.snapshot) {
+                co_return;
+            }
+        }
+        SnapshotRequest request;
+        bindRevision(request, delivery);
+        recovery.eventId = co_await insertRequest(fence, c.template worker_state<service::common::UuidV7State>(), nodeId, request);
     }
 
     static ruvia::task<std::string> insertRequest(ruvia::db_transaction& transaction, service::common::UuidV7State& ids, std::string_view nodeId, const SnapshotRequest& request) {
@@ -804,19 +808,39 @@ class ConfigService final {
         }
         if (delivery.errorCode != 0) {
             request.set<"errorCode">(delivery.errorCode);
-        } else if (delivery.snapshot && delivery.snapshot->items.empty()) {
-            request.set<"emptySnapshot">(snapshotDocument(*delivery.snapshot));
+        } else if (delivery.snapshot) {
+            request.set<"generation">(delivery.generation);
         }
     }
 
     template <typename Context>
-    static ruvia::task<void> buildAndStore(Context& c, ruvia::db_transaction& fence, Delivery& delivery) {
-        auto built = co_await buildSnapshot(c, fence, delivery.nodeId, delivery.revision);
-        if (!built) {
+    static ruvia::task<void> buildAndStore(Context& c, ruvia::db_transaction& fence, Delivery& delivery, std::optional<std::string_view> actorId) {
+        delivery.snapshot = co_await buildSnapshot(c, fence, delivery.nodeId, delivery.revision);
+        if (!delivery.snapshot) {
             delivery.errorCode = 17012;
             co_return;
         }
-        delivery.snapshot = co_await storeSnapshot(fence, delivery.nodeId, std::move(*built));
+        const auto& snapshot = *delivery.snapshot;
+        // Empty configurations share a digest across versions and therefore
+        // live on the revision, not in the digest-keyed acquisition history.
+        auto document = snapshotDocument(snapshot);
+        if (!snapshot.items.empty()) {
+            using Entity = persistence::EdgeAcquisitionSnapshotEntity;
+            Entity row;
+            row.set<"node_id">(delivery.nodeId).set<"revision">(static_cast<std::int64_t>(delivery.revision)).set<"digest">(snapshot.digest);
+            row.set<"payload">(std::move(document));
+            (void)co_await fence.repository<Entity>().insert(row);
+        }
+        using Revision = persistence::EdgeConfigRevisionEntity;
+        Revision row;
+        row.set<"node_id">(delivery.nodeId).set<"revision">(static_cast<std::int64_t>(delivery.revision)).set<"sha256">(snapshot.digest).set<"item_count">(static_cast<std::int32_t>(snapshot.itemCount));
+        if (actorId) {
+            row.set<"created_by">(*actorId);
+        }
+        if (snapshot.items.empty()) {
+            row.set<"empty_snapshot">(std::move(document));
+        }
+        (void)co_await fence.repository<Revision>().insert(row);
     }
 
     template <typename Context>
@@ -834,7 +858,7 @@ class ConfigService final {
         auto request = std::move(ruvia::parse_json<SnapshotRequest>(event->get<"payload">())).value();
         delivery.nodeId = event->get<"aggregate_id">();
         delivery.revision = request.get<"revision">().value_or(0);
-        delivery.replay = request.get<"replay">().value_or(false);
+        delivery.generation = request.get<"generation">().value_or(0);
         delivery.claimed = !event->is_null<"claim_id">();
         delivery.published = !event->is_null<"published_at">();
         delivery.errorCode = request.get<"errorCode">().value_or(0);
@@ -852,15 +876,11 @@ class ConfigService final {
                 desired->get<"active_revision">() >= delivery.revision || desired->get<"state">() == "rejected") {
                 co_return;
             }
-            if (const auto& empty = request.get<"emptySnapshot">()) {
-                ruvia::sha256 hash;
-                delivery.snapshot = decodeSnapshot(delivery.nodeId, delivery.revision, ruvia::encode_lower_hex(hash.finish()), empty->view());
-            } else {
-                delivery.snapshot = co_await loadSnapshotByRevision(fence, delivery.nodeId, delivery.revision);
-                if (!delivery.snapshot) {
-                    throw std::runtime_error("missing persisted edge snapshot");
-                }
+            if (!desired->is_null<"delivery_generation">() && desired->get<"delivery_generation">() > delivery.generation) {
+                co_return;
             }
+            const auto& empty = request.get<"emptySnapshot">();
+            delivery.snapshot = co_await loadSnapshotByRevision(fence, delivery.nodeId, delivery.revision, empty ? empty->view() : std::string_view{});
             co_return;
         }
 
@@ -870,8 +890,7 @@ class ConfigService final {
         }
         if (!desired) {
             delivery.errorCode = 17011;
-        } else if (!request.get<"manual">().value_or(false) && desired->get<"has_snapshot">() &&
-                   (desired->is_null<"stale_snapshot">() || !desired->get<"stale_snapshot">())) {
+        } else if (!request.get<"manual">().value_or(false) && desired->get<"has_snapshot">() && !desired->get<"stale_snapshot">()) {
             // Another writer or heartbeat already covered this acquisition epoch.
             delivery.revision = desired->get<"desired_revision">();
             request.set<"covered">(true);
@@ -881,10 +900,7 @@ class ConfigService final {
                 throw std::runtime_error("locked edge snapshot target unavailable");
             }
             delivery.revision = *next;
-            co_await buildAndStore(c, fence, delivery);
-            if (delivery.snapshot) {
-                (void)co_await revisionInsert(fence, delivery.nodeId, delivery.revision, *delivery.snapshot, actor->view()).execute();
-            }
+            co_await buildAndStore(c, fence, delivery, actor->view());
         }
         bindRevision(request, delivery);
         const auto payload = ruvia::to_json(request);
@@ -1010,58 +1026,26 @@ class ConfigService final {
         return snapshot;
     }
 
-    template <typename Database>
-    static ruvia::task<std::optional<Snapshot>> loadSnapshotByRevision(Database& database, std::string_view nodeId, std::uint64_t revision) {
-        using Entity = persistence::EdgeAcquisitionSnapshotEntity;
-        ruvia::db_find_options options;
-        options.where_ = (Entity::column<"node_id">() == nodeId) && (Entity::column<"revision">() == static_cast<std::int64_t>(revision));
-        const auto row = co_await database.template repository<Entity>().find_first(options);
-        if (!row) {
-            co_return std::nullopt;
-        }
-        co_return decodeSnapshot(nodeId, revision, row->template get<"digest">(), row->template get<"payload">());
-    }
-
-    static ruvia::task<Snapshot> storeSnapshot(ruvia::db_transaction& fence, std::string_view nodeId, Snapshot snapshot) {
-        // An empty configuration has no devices that can produce samples. Its
-        // digest is constant across revisions, so there is nothing to retain.
-        if (snapshot.items.empty()) {
-            co_return snapshot;
-        }
-        using Entity = persistence::EdgeAcquisitionSnapshotEntity;
-        Entity row;
-        const auto revision = snapshot.revision;
-        auto document = snapshotDocument(snapshot);
-        row.template set<"node_id">(nodeId).template set<"revision">(static_cast<std::int64_t>(revision)).template set<"digest">(snapshot.digest);
-        row.template set<"payload">(std::move(document));
-        const auto upsertResult = co_await fence.repository<Entity>().upsert(row, { .do_nothing_ = true });
-        if (upsertResult.affected_rows() == 0) {
-            auto stored = co_await loadSnapshotByRevision(fence, nodeId, revision);
-            if (!stored) {
-                throw std::runtime_error("edge acquisition snapshot was not persisted");
-            }
-            co_return std::move(*stored);
-        }
-        co_return snapshot;
-    }
-
-    // edge_config_revision row of a built snapshot; background replays have no actor.
-    template <typename Database>
-    static auto revisionInsert(Database&& database, std::string_view nodeId, std::uint64_t revision, const Snapshot& snapshot, std::optional<std::string_view> actorId)
-        -> decltype(database.template repository<persistence::EdgeConfigRevisionEntity>().insert_builder()) {
+    static ruvia::task<Snapshot> loadSnapshotByRevision(ruvia::db_transaction& fence, std::string_view nodeId, std::uint64_t revision, std::string_view legacyEmpty = {}) {
         using Revision = persistence::EdgeConfigRevisionEntity;
-        const std::array<std::string_view, 5> insertColumns{ Revision::column<"node_id">().name(), Revision::column<"revision">().name(), Revision::column<"sha256">().name(), Revision::column<"item_count">().name(), Revision::column<"created_by">().name() };
-        auto insertBuilder = database.template repository<persistence::EdgeConfigRevisionEntity>().insert_builder();
-        ruvia::db_values_builder insertValues(insertColumns);
-        insertValues.row({
-            (ruvia::db_expr::value(nodeId)).cast(ruvia::db_data_type::uuid),
-            ruvia::db_expr::value(static_cast<std::int64_t>(revision)),
-            ruvia::db_expr::value(snapshot.digest),
-            ruvia::db_expr::value(static_cast<std::int64_t>(snapshot.itemCount)),
-            actorId ? (ruvia::db_expr::value(*actorId)).cast(ruvia::db_data_type::uuid) : ruvia::db_expr::null(),
-        });
-        insertBuilder.insert_from(insertColumns, insertValues.query());
-        return insertBuilder;
+        using Entity = persistence::EdgeAcquisitionSnapshotEntity;
+        using ruvia::db_expr;
+        auto payload = db_expr::coalesce({ Revision::column<"empty_snapshot">("revision").to_expr(), Entity::column<"payload">("snapshot").to_expr() });
+        if (!legacyEmpty.empty()) {
+            // Even the sole surviving copy from a legacy event must match
+            // the revision's stored digest before it can reach the queue.
+            payload = db_expr::coalesce({ payload, db_expr::value(legacyEmpty).cast(ruvia::db_data_type::jsonb) });
+        }
+        auto query = fence.repository<Revision>().query_builder("revision");
+        query.select({ Revision::column<"sha256">("revision").as("digest"), { "payload", payload } })
+            .join<Entity>(ruvia::db_join_type::left, "snapshot", (Entity::column<"node_id">("snapshot") == Revision::column<"node_id">("revision")) && (Entity::column<"revision">("snapshot") == Revision::column<"revision">("revision")))
+            .where(Revision::column<"node_id">("revision") == nodeId)
+            .and_where(Revision::column<"revision">("revision") == static_cast<std::int64_t>(revision));
+        const auto row = co_await query.get_first<Entity>();
+        if (!row) {
+            throw std::runtime_error("missing persisted edge snapshot");
+        }
+        co_return decodeSnapshot(nodeId, revision, row->get<"digest">(), row->get<"payload">());
     }
 
     static pb::Protocol protocolValue(std::string_view value) {
@@ -1237,13 +1221,15 @@ class ConfigService final {
         const std::string key = service::message::edge::configKey(nodeId);
         const std::string revisionKey = service::message::edge::configRevisionKey(nodeId);
         const std::string deliveryKey = service::message::edge::configDeliveryKey(nodeId);
-        const std::array<std::string_view, 3> keys{ key, revisionKey, deliveryKey };
+        const auto generationKey = service::message::edge::configGenerationKey(nodeId);
+        const std::array<std::string_view, 4> keys{ key, revisionKey, deliveryKey, generationKey };
         const auto revisionText = std::to_string(delivery.revision);
+        const auto generation = std::to_string(delivery.generation);
         std::vector<std::string_view> values;
         values.reserve(wires.size() + 3);
         values.push_back(revisionText);
         values.push_back(eventId);
-        values.push_back(delivery.replay ? "1" : "0");
+        values.push_back(generation);
         for (const auto& wire : wires) {
             values.push_back(wire);
         }
@@ -1345,7 +1331,7 @@ class ConfigService final {
         }
         const auto& capabilityJson = parsedCapability.value();
         const auto dtuSupported = capabilityJson.template get<bool>("dtu").take_value();
-        const unsigned derivedFunctionLevel = supported ? service::common::derivedFunctionLevel(capabilityJson) : 0U;
+        const unsigned derivedFunctionLevel = supported ? service::derived::derivedFunctionLevel(capabilityJson) : 0U;
         const bool derivedOutputTypes = capabilityJson.template get<bool>("derivedOutputTypes").take_value().value_or(false);
         const auto externalIo = capabilityJson.template get<ruvia::json_value>("externalIo").take_value();
         const auto externalIoSupportedValue = externalIo ? externalIo->template get<bool>("supported").take_value() : std::nullopt;
@@ -1519,11 +1505,11 @@ class ConfigService final {
                 if (derivedFunctionLevel == 0) {
                     throw DerivedFunctionsUnsupported("边缘固件尚不支持派生点，请先升级固件");
                 }
-                const auto required = service::common::derivedFunctionRequirements(point, derivedFunctionLevel);
+                const auto required = service::derived::derivedFunctionRequirements(point, derivedFunctionLevel);
                 if (required.level > derivedFunctionLevel) {
                     throw DerivedFunctionsUnsupported("设备「" + definition.name + "」的派生点「" + point.name + "」使用的 " + required.names + " 需要公式函数级别 " + std::to_string(required.level) + "，固件仅支持级别 " + std::to_string(derivedFunctionLevel) + "，请先升级边缘固件");
                 }
-                if (!derivedOutputTypes && service::common::hasExtendedDerivedOutput(point)) {
+                if (!derivedOutputTypes && service::derived::hasExtendedDerivedOutput(point)) {
                     throw DerivedFunctionsUnsupported("设备「" + definition.name + "」的派生点「" + point.name + "」的输出数据类型需要升级边缘固件至 0.3.89 或更新版本");
                 }
                 pb::ConfigItem item;
@@ -1537,7 +1523,7 @@ class ConfigService final {
                 target->set_expression(point.expression);
                 target->set_boolean_result(point.valueType == "boolean");
                 if (derivedOutputTypes) {
-                    target->set_data_type(std::string(service::common::derivedDataType(point)));
+                    target->set_data_type(std::string(service::derived::derivedDataType(point)));
                     target->set_rounding(point.rounding);
                 }
                 target->set_source_alias(point.sourceAlias);

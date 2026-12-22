@@ -2401,17 +2401,22 @@ void testCollectorLeaseBatches() {
     });
 }
 
+ruvia::task<std::string> publishRuntime(const ruvia::redis_executor& redis, const collector::RuntimeSnapshot& snapshot, service::common::UuidV7State& uuidState) {
+    const auto expected = (co_await redis.get(service::message::projection::kRuntimePublicationKey)).value_or("");
+    co_return (co_await collector::config::project(redis, snapshot, uuidState, expected)).value();
+}
+
 void testRuntimeProjectionRejectsRedisErrors() {
     runRedisTest([](const ruvia::redis_executor& redis) -> ruvia::task<void> {
         service::common::UuidV7State uuidState;
         collector::RuntimeSnapshot snapshot;
-        const auto previous = co_await collector::config::project(redis, snapshot, uuidState);
+        const auto previous = co_await publishRuntime(redis, snapshot, uuidState);
         snapshot.links.push_back({ .id = "new-link" });
         for (const auto denied : { "-hset", "-set" }) {
             co_await redis.command<void>("ACL", "SETUSER", "default", denied);
             bool rejected = false;
             try {
-                (void)co_await collector::config::project(redis, snapshot, uuidState);
+                (void)co_await publishRuntime(redis, snapshot, uuidState);
             } catch (const ruvia::redis_error& error) {
                 rejected = error.code() == ruvia::backend_error_code::command_failed;
             }
@@ -2433,11 +2438,16 @@ void testRuntimeProjectionRefreshesPreviousGrace() {
         device.linkId = "link";
         device.elements = { { .configKey = "point", .id = "point", .name = "first" }, { .configKey = "point", .id = "point", .name = "second" } };
         snapshot.realtimeDevices.push_back({ .id = device.id, .points = { { "p1", "first", "V" }, { "p2", "second", "A" } } });
-        const auto previous = co_await config::project(redis, snapshot, uuidState);
-        require(co_await config::project(redis, snapshot, uuidState) == previous, "unchanged snapshot created a new version");
+        const auto previous = co_await publishRuntime(redis, snapshot, uuidState);
+        const auto oldPublication = (co_await redis.get(projection::kRuntimePublicationKey)).value();
+        require(co_await publishRuntime(redis, snapshot, uuidState) == previous, "unchanged snapshot created a new version");
+        snapshot.links.front().name = "stale";
+        require(!(co_await config::project(redis, snapshot, uuidState, oldPublication)) && co_await config::activeVersion(redis) == previous, "late snapshot replaced a newer unchanged publication");
         (void)co_await redis.zadd(projection::kRuntimeVersionsKey, 0, previous);
         snapshot.links.front().name = "updated";
-        const auto current = co_await config::project(redis, snapshot, uuidState);
+        const auto current = co_await publishRuntime(redis, snapshot, uuidState);
+        co_await config::eraseExpiredSnapshots(redis, service::message::utcNowMilliseconds() + config::kSnapshotGraceMilliseconds, previous);
+        require(co_await redis.exists(config::metadataKey(current)), "retirement using a stale pointer erased the active generation");
         const auto refreshed = co_await redis.zscore(projection::kRuntimeVersionsKey, previous);
         require(current != previous && refreshed && *refreshed > 0 && co_await config::activeVersion(redis) == current, "runtime projection did not restart the previous snapshot grace window");
         const auto loaded = co_await config::load(redis, previous);

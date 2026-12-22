@@ -1,13 +1,10 @@
 #pragma once
 
-#include <algorithm>
-#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <map>
 #include <optional>
 #include <set>
-#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -15,116 +12,31 @@
 
 #include <ruvia/model_json.h>
 
-#include "service/utils/json.h"
-#include "service/utils/mqtt.h"
 #include "service/utils/payload.h"
 
 namespace service::common {
 
-inline std::string mqttDeviceIdentifier(std::string_view name, const ruvia::json_value& properties) {
-    const auto value = properties.get<ruvia::model_string>(name).take_value();
-    if (name.empty() || !value || value->view().empty()) {
-        throw std::invalid_argument("设备标识固有属性不能为空: " + std::string(name));
-    }
-    return std::string(value->view());
-}
-
-inline std::string mqttPropertyTopic(std::string_view topic, const ruvia::json_value& properties, bool controlPoints = false) {
-    std::string result;
-    bool first = true;
-    for (const auto level : utils::splitPayload(topic, "/")) {
-        if (!first) {
-            result += '/';
-        }
-        first = false;
-        if (level.starts_with("{param:") && level.ends_with('}')) {
-            const auto name = level.substr(7, level.size() - 8);
-            const auto value = properties.get<ruvia::json_value>(name).take_value();
-            std::optional<utils::PayloadScalar> scalar;
-            if (value) {
-                if (const auto text = value->get<ruvia::model_string>()) {
-                    scalar = std::string(text->view());
-                } else if (const auto number = value->get<double>()) {
-                    scalar = *number;
-                } else if (const auto flag = value->get<bool>()) {
-                    scalar = *flag;
-                }
-            }
-            if (!scalar) {
-                throw std::invalid_argument("Topic 固有属性缺失或不是标量: " + std::string(name));
-            }
-            const auto text = utils::payloadScalarText(*scalar);
-            if (text.empty() || text.find_first_of("/+#\0", 0, 4) != std::string::npos) {
-                throw std::invalid_argument("Topic 固有属性值无效: " + std::string(name));
-            }
-            result += text;
-        } else {
-            if (level.find_first_of("{}") != std::string_view::npos && !(controlPoints && level.starts_with("{point:") && level.ends_with('}'))) {
-                throw std::invalid_argument("Topic 只能引用用户定义的属性，且须独占一层");
-            }
-            result += level;
-        }
-    }
-    if (result.size() > 1024) {
-        throw std::invalid_argument("Topic 超过 1024 字节");
-    }
-    return result;
-}
-
 RUVIA_MODEL(MqttReportField, RUVIA_REQUIRED_FIELD(pointId, ruvia::model_string), RUVIA_REQUIRED_FIELD(field, ruvia::model_string));
 RUVIA_MODEL(MqttReport, RUVIA_REQUIRED_FIELD(id, ruvia::model_string), RUVIA_REQUIRED_FIELD(name, ruvia::model_string), RUVIA_REQUIRED_FIELD(topic, ruvia::model_string), RUVIA_REQUIRED_FIELD(reportTemplate, ruvia::model_string), RUVIA_REQUIRED_FIELD(pointFields, ruvia::model_array<MqttReportField>), RUVIA_OPTIONAL_FIELD(qos, std::int64_t), RUVIA_OPTIONAL_FIELD(recordsPath, ruvia::model_string), RUVIA_OPTIONAL_FIELD(deviceCodeField, ruvia::model_string), RUVIA_OPTIONAL_FIELD(identitySource, ruvia::model_string), RUVIA_OPTIONAL_FIELD(topicDeviceSegment, std::int64_t), RUVIA_OPTIONAL_FIELD(timeField, ruvia::model_string), RUVIA_OPTIONAL_FIELD(timeSource, ruvia::model_string), RUVIA_OPTIONAL_FIELD(timeFormat, ruvia::model_string));
 
-// 缺少 reports 表示旧版单条消息。存在时，每条消息必须有唯一的标识、名称和可区分的 Topic。
-inline ruvia::model_array<MqttReport> decodeMqttReports(const ruvia::json_value& config) {
-    const auto reports = config.get<ruvia::json_value>("reports").take_value();
-    if (!reports) {
-        return {};
-    }
-    auto decoded = reports->get<ruvia::model_array<MqttReport>>();
-    const auto points = config.get<ruvia::json_value>("points").take_value();
-    if (!decoded || decoded->empty() || decoded->size() > 32 || !points || !points->is_array()) {
-        throw std::invalid_argument("MQTT 上报消息须为 1–32 条，并定义设备属性");
-    }
-    std::set<std::string_view> reportIds, names;
-    std::vector<std::vector<std::string_view>> filters;
-    filters.reserve(decoded->size());
-    for (const auto& report : *decoded) {
-        auto levels = utils::splitPayload(report.get<"topic">().view(), "/");
-        for (auto& level : levels) {
-            if (level.starts_with("{param:")) {
-                level = "+";
-            }
-        }
-        for (const auto& previous : filters) {
-            if (utils::mqtt::filtersOverlap(previous, levels)) {
-                throw std::invalid_argument("同一设备的上报 Topic 不能重复或交叉匹配");
-            }
-        }
-        if (!ruvia::uuid::try_parse(report.get<"id">().view()) || !reportIds.emplace(report.get<"id">().view()).second ||
-            report.get<"name">().view().empty() || report.get<"name">().view().size() > 100 ||
-            !names.emplace(report.get<"name">().view()).second) {
-            throw std::invalid_argument("上报消息标识、名称和 Topic 必须有效且唯一");
-        }
-        filters.push_back(std::move(levels));
-    }
-    return std::move(*decoded);
-}
+// 管理端写入与试算的已校验点位。采集侧另读历史协议的宽松结构。
+inline constexpr ruvia::fixed_string kMqttPointInvalid{ "MQTT 点位名称、标识、JSON 字段或类型无效" };
+inline constexpr ruvia::fixed_string kMqttEnumInvalid{ "枚举原值、转换值须唯一且符合点位类型" };
+RUVIA_MODEL(MqttValueMapping, RUVIA_REQUIRED_FIELD(input, ruvia::model_string, RUVIA_MAX_BYTES(256, kMqttEnumInvalid)), RUVIA_REQUIRED_FIELD(output, ruvia::model_string, RUVIA_MAX_BYTES(256, kMqttEnumInvalid)));
+RUVIA_MODEL(MqttPoint, RUVIA_REQUIRED_FIELD(id, ruvia::model_string, RUVIA_UUID(kMqttPointInvalid)), RUVIA_REQUIRED_FIELD(name, ruvia::model_string, RUVIA_MIN_BYTES(1, kMqttPointInvalid), RUVIA_MAX_BYTES(100, kMqttPointInvalid)), RUVIA_REQUIRED_FIELD(field, ruvia::model_string, RUVIA_MAX_BYTES(256, kMqttPointInvalid)), RUVIA_REQUIRED_FIELD(dataType, ruvia::model_string, RUVIA_ONE_OF(kMqttPointInvalid, "BOOL", "STRING", "DOUBLE")), RUVIA_OPTIONAL_FIELD(unit, ruvia::model_string, RUVIA_MAX_BYTES(32, "MQTT 点位单位过长")), RUVIA_OPTIONAL_FIELD(writable, bool), RUVIA_OPTIONAL_FIELD(enumValues, ruvia::model_array<MqttValueMapping>, RUVIA_MAX(64, "最多 64 条枚举映射")));
 
-// 一个消息的绑定与设备属性按 pointId 关联；视图仅在该消息存活期间有效。
-inline std::map<std::string_view, std::string_view> mqttReportFields(const MqttReport& report, const std::set<std::string, std::less<>>& pointIds) {
-    std::map<std::string_view, std::string_view> fields;
-    for (const auto& field : report.get<"pointFields">()) {
-        const auto id = field.get<"pointId">().view();
-        const auto selector = field.get<"field">().view();
-        if (!pointIds.contains(id) || selector.empty() || !fields.emplace(id, selector).second) {
-            throw std::invalid_argument("上报消息引用了未知或重复属性");
-        }
-    }
-    if (fields.empty()) {
-        throw std::invalid_argument("每条上报消息至少绑定一个属性");
-    }
-    return fields;
-}
+// 只借用调用方已解析的字段；校验和缺省值由采集协议统一处理。
+struct MqttReportOptions {
+    const std::optional<ruvia::model_string>& recordsPath;
+    const std::optional<ruvia::model_string>& deviceCodeField;
+    const std::optional<ruvia::model_string>& identitySource;
+    const std::optional<ruvia::model_string>& timeFormat;
+    const std::optional<std::int64_t>& topicDeviceSegment;
+    const std::optional<ruvia::model_string>& payloadFormat;
+    const std::optional<ruvia::model_string>& delimiter;
+    const std::optional<ruvia::model_string>& recordDelimiter;
+    const std::optional<std::int64_t>& recordLength;
+};
 
 // 上报消息中一个已绑定载荷字段的设备属性。
 struct MqttReportPoint {
@@ -147,163 +59,19 @@ struct MqttReportRecord {
     std::vector<std::optional<utils::PayloadScalar>> values;
 };
 
-inline void findMqttTimeField(const ruvia::json_value& value, const std::string& path, std::string& result, unsigned depth = 0) {
-    if (depth > 32) {
-        throw std::invalid_argument("JSON 不能超过 32 层");
-    }
-    if (const auto text = value.get<ruvia::model_string>(); text && text->view() == "$time") {
-        if (!result.empty()) {
-            throw std::invalid_argument("$time 只能出现一次");
-        }
-        result = path;
-    } else if (value.is_object()) {
-        (void)value.for_each_field([&](std::string_view key, const ruvia::json_value& child) {
-            std::string escaped;
-            for (const auto ch : key) {
-                escaped += ch == '~' ? "~0" : ch == '/' ? "~1"
-                                                        : std::string(1, ch);
-            }
-            findMqttTimeField(child, path + '/' + escaped, result, depth + 1);
-            return true;
-        });
-    } else if (value.is_array()) {
-        std::size_t index = 0;
-        (void)value.for_each_element([&](const ruvia::json_value& child) {
-            findMqttTimeField(child, path + '/' + std::to_string(index++), result, depth + 1);
-            return true;
-        });
-    }
-}
+struct MqttReportPort final {
+    std::string (*deviceIdentifier)(std::string_view, const ruvia::json_value&){};
+    std::string (*propertyTopic)(std::string_view, const ruvia::json_value&, bool){};
+    ruvia::model_array<MqttReport> (*reports)(const ruvia::json_value&){};
+    // 返回的字段视图只在对应的 report 存活期间有效。
+    std::map<std::string_view, std::string_view> (*fields)(const MqttReport&, const std::set<std::string, std::less<>>&){};
+    std::string (*timeField)(const std::optional<ruvia::model_string>& source, const std::optional<ruvia::model_string>& field, const ruvia::model_string* reportTemplate){};
+    MqttReportLayout (*layout)(const MqttReportOptions&, const ruvia::model_array<MqttPoint>&, std::string){};
+    std::vector<MqttReportRecord> (*decode)(const MqttReportLayout&, std::string_view, std::string_view, std::string_view, std::string_view, std::int64_t){};
 
-// 从模板解析时间位置，保留未声明 timeSource 的旧 API 选择器契约。
-template <typename Config>
-std::string mqttReportTimeField(const Config& config) {
-    const auto& source = config.template get<"timeSource">();
-    const auto& configured = config.template get<"timeField">();
-    const auto mode = source ? source->view() : std::string_view{};
-    const auto field = configured ? configured->view() : std::string_view{};
-    std::string marker;
-    if (const auto& text = config.template optional<"reportTemplate">(); text) {
-        const auto parsed = ruvia::json_value::parse(text->view());
-        if (!parsed.has_value()) {
-            throw std::invalid_argument("上报模板 JSON 无效");
-        }
-        findMqttTimeField(parsed.value(), "", marker);
+    [[nodiscard]] explicit operator bool() const noexcept {
+        return deviceIdentifier && propertyTopic && reports && fields && timeField && layout && decode;
     }
-    if (source && mode != "payload" && mode != "received") {
-        throw std::invalid_argument("数据时间无效");
-    }
-    if (mode == "received" && (!marker.empty() || !field.empty())) {
-        throw std::invalid_argument("数据时间选择“以上报时间为准”时，不能配置 $time 或时间字段路径");
-    }
-    if (mode == "payload" && marker.empty()) {
-        throw std::invalid_argument("数据时间选择 $time 时，上报模板必须包含一个完整的 \"$time\"");
-    }
-    if (!marker.empty() && !field.empty() && utils::jsonFieldSegments(marker) != utils::jsonFieldSegments(field)) {
-        throw std::invalid_argument("$time 所在位置与保存的时间字段不一致");
-    }
-    return marker.empty() ? std::string(field) : marker;
-}
-
-// 旧配置从点位自身读取字段，多消息配置只使用当前消息的绑定，均按设备属性顺序解码。
-template <typename Config, typename Points>
-MqttReportLayout mqttReportLayout(const Config& config, const Points& points, const std::map<std::string_view, std::string_view>& fields = {}) {
-    const auto option = [](const auto& value, std::string_view fallback) {
-        return value ? std::string(value->view()) : std::string(fallback);
-    };
-    MqttReportLayout layout;
-    if constexpr (std::same_as<Config, MqttReport>) {
-        layout.format = "json";
-        layout.delimiter = ",";
-        layout.recordDelimiter = "\n";
-    } else {
-        layout.format = option(config.template get<"payloadFormat">(), "json");
-        layout.delimiter = option(config.template get<"delimiter">(), ",");
-        layout.recordDelimiter = option(config.template get<"recordDelimiter">(), "\n");
-        layout.recordLength = static_cast<std::size_t>(config.template get<"recordLength">().value_or(0));
-    }
-    layout.recordsPath = option(config.template get<"recordsPath">(), "");
-    layout.deviceCodeField = option(config.template get<"deviceCodeField">(), "");
-    layout.identitySource = option(config.template get<"identitySource">(), layout.deviceCodeField.empty() ? "bound" : "payload");
-    layout.timeField = mqttReportTimeField(config);
-    layout.timeFormat = option(config.template get<"timeFormat">(), "unix_ms");
-    layout.topicDeviceSegment = static_cast<std::size_t>(config.template get<"topicDeviceSegment">().value_or(1));
-    for (const auto& point : points) {
-        const auto id = point.template get<"id">().view();
-        std::string_view field;
-        if constexpr (std::same_as<Config, MqttReport>) {
-            const auto match = fields.find(id);
-            if (match == fields.end()) {
-                continue;
-            }
-            field = match->second;
-        } else {
-            field = point.template get<"field">().view();
-            if (field.empty()) {
-                continue;
-            }
-        }
-        auto& mapped = layout.points.emplace_back();
-        mapped.id = id;
-        mapped.name = point.template get<"name">().view();
-        mapped.field = field;
-        mapped.dataType = point.template get<"dataType">().view();
-        mapped.unit = option(point.template get<"unit">(), "");
-        if (const auto& mappings = point.template get<"enumValues">(); mappings) {
-            for (const auto& mapping : *mappings) {
-                mapped.enums.emplace_back(mapping.template get<"input">().view(), mapping.template get<"output">().view());
-            }
-        }
-    }
-    return layout;
-}
-
-// identitySource=topic 时 Topic 指定层即设备编码；层不存在时为空。
-inline std::string_view mqttReportTopicDeviceCode(const MqttReportLayout& layout, std::string_view topic) {
-    const auto levels = utils::splitPayload(topic, "/");
-    return layout.topicDeviceSegment < levels.size() ? levels[layout.topicDeviceSegment] : std::string_view{};
-}
-
-// 按上报配置解码一条消息：拆分记录、提取设备编码、解析设备时间、映射枚举并转换类型。
-// boundDeviceCode 为 identitySource=bound 时的设备编码；记录无设备时间时使用 receivedAtMs，
-// 设备时间无效时 timeValid=false。载荷或字段选择器无效时抛出 std::invalid_argument。
-inline std::vector<MqttReportRecord> decodeMqttReport(const MqttReportLayout& layout, std::string_view topic, std::string_view payload, std::string_view boundDeviceCode, std::string_view timezone, std::int64_t receivedAtMs) {
-    const auto records = utils::payloadRecords(payload, layout.format, layout.recordsPath, layout.recordDelimiter, layout.recordLength);
-    std::vector<MqttReportRecord> result;
-    result.reserve(records.size());
-    for (const auto& input : records) {
-        const utils::PayloadRecord record(input, layout.format, layout.delimiter);
-        auto& decoded = result.emplace_back();
-        if (layout.identitySource == "payload") {
-            const auto code = record.field(layout.deviceCodeField);
-            decoded.deviceCode = code ? utils::payloadScalarText(*code) : std::string{};
-        } else {
-            decoded.deviceCode = layout.identitySource == "topic" ? mqttReportTopicDeviceCode(layout, topic) : boundDeviceCode;
-        }
-        decoded.occurredAtMs = receivedAtMs;
-        if (!layout.timeField.empty()) {
-            if (const auto time = record.field(layout.timeField)) {
-                const auto timestamp = utils::payloadTimestamp(*time, layout.timeFormat, timezone);
-                decoded.timeValid = timestamp.has_value();
-                if (timestamp) {
-                    decoded.occurredAtMs = *timestamp;
-                }
-            }
-        }
-        decoded.values.reserve(layout.points.size());
-        for (const auto& point : layout.points) {
-            auto value = record.field(point.field);
-            if (value && !point.enums.empty()) {
-                const auto key = utils::payloadScalarText(*value);
-                const auto found = std::find_if(point.enums.begin(), point.enums.end(), [&](const auto& mapping) {
-                    return mapping.first == key;
-                });
-                value = found == point.enums.end() ? std::nullopt : std::optional(utils::PayloadScalar{ found->second });
-            }
-            decoded.values.push_back(value ? utils::convertPayloadValue(*value, point.dataType) : std::nullopt);
-        }
-    }
-    return result;
-}
+};
 
 } // namespace service::common

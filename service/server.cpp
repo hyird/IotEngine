@@ -41,10 +41,12 @@
 #include "service/features/alert/alert.runtime.h"
 #include "service/features/alert/alert.service.h"
 #include "service/features/collector/collector.runtime.h"
+#include "service/features/collector/mqtt/mqtt.protocol.h"
 #include "service/features/command/command.runtime.h"
 #include "service/features/command/command.service.h"
 #include "service/features/configuration/configuration.runtime.h"
 #include "service/features/configuration/configuration.service.h"
+#include "service/features/derived/derived.protocol.h"
 #include "service/features/edge/edge.config.h"
 #include "service/features/edge/edge.runtime.h"
 #include "service/features/edge/edge.service.h"
@@ -763,6 +765,8 @@ void configureServer(
         .use_worker_state<std::shared_ptr<service::common::LivePort>>()
         .use_worker_state<std::shared_ptr<service::auth::AuthSessionCache>>()
         .use_worker_state<std::shared_ptr<service::vpn::VpnHubService>>()
+        .use_worker_state<service::common::DerivedPointPort>(&service::derived::pointPort)
+        .use_worker_state<service::common::MqttReportPort>(&service::collector::mqtt::reportPort)
         .use_worker_state<service::common::TelemetryPort>([] {
             return service::common::TelemetryPort{
                 .initializeDevice = &service::telemetry::TelemetryService::initializeDevice<ruvia::context>,
@@ -826,9 +830,6 @@ void configureServer(
                 },
                 .reconcileFromWorker = [](ruvia::web_worker_context& c) {
                     return requireVpnHub(c).reconcileStatus(c, c.stop_token());
-                },
-                .removePeer = [](ruvia::context& c, std::string_view publicKey) {
-                    return requireVpnHub(c).removePeer(c, publicKey, c.stop_token());
                 },
                 .notifyEdgeCapability = [](ruvia::web_worker_context& c, const service::message::vpn::EdgeCapability& req) {
                     return requireVpnHub(c).notifyEdgeCapability(c, req, c.stop_token());

@@ -29,6 +29,7 @@
 #include "service/common/uuid.h"
 #include "service/common/wireguard.h"
 #include "service/common/worker.h"
+#include "service/features/configuration/configuration.service.h"
 #include "service/features/edge/edge.service.h"
 #include "service/features/edge/node_snapshot/node_snapshot.entity.h"
 #include "service/features/edge/task_result/task_result.service.h"
@@ -423,10 +424,8 @@ ruvia::task<void> NodeSnapshotProjection::saveCapabilities(
     const auto vpnPublicKey = report.has_vpn() && service::common::wireguard::validManagedKey(report.vpn().public_key())
         ? std::string_view(report.vpn().public_key())
         : std::string_view{};
-    enum class Result { Stale,
-                        Unchanged,
-                        Changed };
-    const auto saved = co_await ruvia::db(context).in_transaction([&context, nodeId, &report, &envelope, receivedAtMs, vpnPublicKey](ruvia::db_transaction& transaction) -> ruvia::task<Result> {
+    ConfigService::Recovery recovery;
+    const bool notify = co_await service::configuration::lockAcquisition(context, [&context, nodeId, &report, &envelope, receivedAtMs, vpnPublicKey, &recovery](ruvia::db_transaction& transaction) -> ruvia::task<bool> {
         using ruvia::db_expr;
         using ruvia::db_data_type;
         using service::common::database::boolean;
@@ -530,12 +529,8 @@ ruvia::task<void> NodeSnapshotProjection::saveCapabilities(
             .and_where(newSession || lastSequence.is_null() || lastSequence <= incoming)
             .lock({ .mode_ = ruvia::db_row_lock::update });
         const auto delta = co_await current.get_first<persistence::CapabilityDelta>();
-        if (!delta) {
-            co_return Result::Stale;
-        }
-        if (delta->get<"replay">()) {
-            // A crash after commit may still have interrupted config restoration.
-            co_return Result::Unchanged;
+        if (!delta || delta->get<"replay">()) {
+            co_return false;
         }
 
         const auto node = uuid(nodeId);
@@ -607,14 +602,10 @@ ruvia::task<void> NodeSnapshotProjection::saveCapabilities(
             capability.set<"nodeId">(nodeId).set<"publicKey">(vpnPublicKey).set<"sessionEpoch">(epoch);
             co_await VpnTaskEvents::enqueueVpn(context, transaction, nodeId, service::message::vpn::kEdgeCapabilityOperation, ruvia::to_json(capability));
         }
-        co_return changed || interfacesChanged || networksChanged || serialChanged || notifyVpn ? Result::Changed : Result::Unchanged;
+        co_await ConfigService::stageReportRecovery(context, transaction, nodeId, recovery);
+        co_return changed || interfacesChanged || networksChanged || serialChanged || notifyVpn;
     });
-    if (saved == Result::Changed) {
-        co_await service::live::notifyOutboxIfWorker(context);
-    }
-    if (saved != Result::Stale) {
-        (void)co_await ConfigService::requeueIfStale(context, nodeId);
-    }
+    co_await ConfigService::finishRecovery(context, recovery, notify);
 }
 
 ruvia::task<void> NodeSnapshotProjection::saveIoState(ruvia::web_worker_context& context, std::string_view nodeId, std::uint64_t epoch, std::uint64_t sequence, const pb::ExternalIoStatus& status) {

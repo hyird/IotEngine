@@ -393,7 +393,16 @@ try {
         ).status,
         200
     );
-    channel.reset();
+    // Keep the authenticated socket open. The server must reject subsequent
+    // commands and release the device independently of browser disconnect.
+    await rejected(
+        channel.request('edge.serial.command', {
+            id: node,
+            sessionId: logoutSession.id,
+            command: { action: 'write', requestId: 2, hex: 'FF' },
+        }),
+        11006
+    );
     await until(async () => closed(logoutSession.id), 'logout left the serial resource open');
     token = await issueAccessToken(db, admin, { sessionId: crypto.randomUUID() });
     channel.reset();

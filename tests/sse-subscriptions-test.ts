@@ -139,6 +139,101 @@ test('disconnect retries are bounded, and release cancels an open stream', async
     release();
 });
 
+test('a transient channel failure waits for a recovery snapshot before merging more deltas', async () => {
+    const wires = [connection(), connection()];
+    const resume = Promise.withResolvers<void>();
+    const attempts: number[] = [];
+    const urls: string[] = [];
+    const errors: Error[] = [];
+    const states: (Error | null)[] = [];
+    const values: unknown[] = [];
+    const subscriptions = sseRegistry({
+        session: () => ({ token: 'token', userId: 'user' }),
+        refresh: async () => false,
+        fetch: (async (url) => {
+            const wire = wires[urls.length];
+            urls.push(String(url));
+            return wire.response;
+        }) as typeof fetch,
+        retryDelay: (attempt) => {
+            attempts.push(attempt);
+            return resume.promise;
+        },
+    });
+    const links = subscriptions.create({ path: '/v1/links/events', scope: { page: 2 } }, 'links');
+    const release = links.subscribe({
+        next: (value) => values.push(value),
+        error: (error) => errors.push(error),
+        connectionError: (error) => states.push(error),
+    });
+    const original = [{ id: 'a', online: false }, { id: 'old' }];
+    const recovered = [{ id: 'a', online: false }, { id: 'new' }];
+    try {
+        await tick();
+        wires[0].send('links', { code: 0, data: original });
+        wires[0].send('links', { code: 10009, message: 'unavailable' });
+        await tick();
+        expect(wires[0].cancelled()).toBe(true);
+        expect(attempts).toEqual([1]);
+        expect(states.at(-1)).toMatchObject({ status: 503, message: 'unavailable' });
+        const pending = links.first(AbortSignal.timeout(1000));
+        resume.resolve();
+        await tick();
+        expect(urls).toEqual(['/v1/links/events?page=2', '/v1/links/events?page=2']);
+        wires[1].send('user', { code: 0, data: { id: 'user' } });
+        await tick();
+        expect(states.at(-1)).toMatchObject({ status: 503 });
+        wires[1].send('links', { code: 0, data: recovered });
+        wires[1].send('links', {
+            code: 0,
+            delta: { upsert: [{ id: 'a', online: true }], remove: [] },
+        });
+        expect(await pending).toEqual(recovered);
+        await tick();
+        expect(values).toEqual([original, recovered, [{ id: 'a', online: true }, { id: 'new' }]]);
+        expect(states.at(-1)).toBeNull();
+        expect(errors).toEqual([]);
+    } finally {
+        resume.resolve();
+        release();
+    }
+});
+
+test('persistent named service errors exhaust the retry budget even with healthy sibling frames', async () => {
+    const attempts: number[] = [];
+    const errors: Error[] = [];
+    let refreshes = 0;
+    const subscriptions = sseRegistry({
+        session: () => ({ token: 'token', userId: 'user' }),
+        refresh: async () => {
+            refreshes++;
+            return false;
+        },
+        fetch: (async () => {
+            const wire = connection();
+            wire.send('user', { code: 0, data: { id: 'user' } });
+            wire.send('links', { code: 10004, message: 'query failed' });
+            return wire.response;
+        }) as typeof fetch,
+        retryDelay: async (attempt) => {
+            attempts.push(attempt);
+        },
+    });
+    const release = subscriptions.create('/v1/links/events', 'links').subscribe({
+        next: () => {},
+        error: (error) => errors.push(error),
+    });
+    try {
+        await tick();
+        expect(attempts).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+        expect(errors).toHaveLength(1);
+        expect(errors[0]).toMatchObject({ status: 500, message: 'query failed' });
+        expect(refreshes).toBe(0);
+    } finally {
+        release();
+    }
+});
+
 test('account replacement aborts old subscriptions and discards a late response', async () => {
     let session = { token: 'old', userId: 'old-user' };
     const wire = connection();
@@ -200,6 +295,50 @@ test('expired stream refreshes its token and reconnects with a fresh snapshot', 
     expect(values).toEqual([{ id: 'user' }]);
     expect(errors).toEqual([]);
     release();
+});
+
+test('a named token-expired frame refreshes once instead of entering transient backoff', async () => {
+    const wires = [connection(), connection()];
+    const headers: string[] = [];
+    const attempts: number[] = [];
+    let session = { token: 'initial', userId: 'user' };
+    let refreshes = 0;
+    const errors: Error[] = [];
+    const subscriptions = sseRegistry({
+        session: () => session,
+        refresh: async () => {
+            refreshes++;
+            session = { ...session, token: 'refreshed' };
+            return true;
+        },
+        fetch: (async (_url, init) => {
+            const wire = wires[headers.length];
+            headers.push(new Headers(init?.headers).get('Authorization') ?? '');
+            return wire.response;
+        }) as typeof fetch,
+        retryDelay: async (attempt) => {
+            attempts.push(attempt);
+        },
+    });
+    const release = subscriptions.create('/v1/links/events', 'links').subscribe({
+        next: () => {},
+        error: (error) => errors.push(error),
+    });
+    try {
+        await tick();
+        wires[0].send('links', { code: 11005, message: 'expired' });
+        await tick();
+        expect(wires[0].cancelled()).toBe(true);
+        expect(headers).toEqual(['Bearer initial', 'Bearer refreshed']);
+        wires[1].send('user', { code: 0, data: { id: 'user' } });
+        wires[1].send('links', { code: 11005, message: 'still expired' });
+        await tick();
+        expect(errors.map((error) => error.message)).toEqual(['still expired']);
+        expect(attempts).toEqual([]);
+        expect(refreshes).toBe(1);
+    } finally {
+        release();
+    }
 });
 
 test('a token still rejected after one refresh fails closed instead of refreshing again', async () => {
@@ -1649,7 +1788,179 @@ test('closing debug while its PUT is in flight clears the server scope on the sa
     }
 });
 
-for (const status of [200, 401, 404]) {
+for (const reopen of ['same', 'different'] as const) {
+    test(`reopening a ${reopen} scope before its PUT settles only delivers its own current snapshot`, async () => {
+        const path = '/v1/edge-nodes/events';
+        const wire = connection();
+        wire.response.headers.set('X-SSE-Session', 'edge');
+        const adding = Promise.withResolvers<Response>();
+        const updates: unknown[] = [];
+        const values: unknown[] = [];
+        const errors: Error[] = [];
+        let gets = 0;
+        const subscriptions = sseRegistry({
+            session: () => ({ token: 'token', userId: 'user' }),
+            refresh: async () => false,
+            fetch: (async (_url, init) => {
+                if (init?.method === 'PUT') {
+                    updates.push(JSON.parse(String(init.body)));
+                    if (updates.length === 1) return adding.promise;
+                    return Response.json({ code: 0 });
+                }
+                gets++;
+                return wire.response;
+            }) as typeof fetch,
+        });
+        const observer = {
+            next: (value: unknown) => values.push(value),
+            error: (error: Error) => errors.push(error),
+        };
+        const releaseNodes = subscriptions.create({ path }, 'nodes').subscribe({
+            next: () => {},
+            error: observer.error,
+        });
+        const first = subscriptions.create({ path, scope: { nodeId: 'A' } }, 'detail');
+        let release: (() => void) | undefined;
+        try {
+            await tick();
+            release = first.subscribe(observer);
+            await tick();
+            expect(updates).toEqual([{ nodeId: 'A' }]);
+            release();
+            await tick();
+            wire.send('detail', { code: 0, data: { id: 'A', name: 'initial' } });
+            wire.send('detail', { code: 0, data: { id: 'A', name: 'latest' } });
+            await tick();
+            expect(values).toEqual([]);
+            const second =
+                reopen === 'same'
+                    ? first
+                    : subscriptions.create({ path, scope: { nodeId: 'B' } }, 'detail');
+            release = second.subscribe(observer);
+            await tick();
+            if (reopen === 'different') {
+                // An event from A in transit must not be attributed to B while B is queued.
+                wire.send('detail', { code: 0, data: { id: 'A', name: 'late' } });
+                await tick();
+                expect(values).toEqual([]);
+            }
+            adding.resolve(Response.json({ code: 0 }));
+            await tick();
+            if (reopen === 'same') {
+                // No later event: the server already sent its only snapshot for this selection.
+                expect(values).toEqual([{ id: 'A', name: 'latest' }]);
+                expect(updates).toEqual([{ nodeId: 'A' }]);
+            } else {
+                expect(updates).toEqual([{ nodeId: 'A' }, { nodeId: 'B' }]);
+                wire.send('detail', { code: 0, data: { id: 'B', name: 'fresh' } });
+                await tick();
+                expect(values).toEqual([{ id: 'B', name: 'fresh' }]);
+            }
+            expect(gets).toBe(1);
+            expect(wire.cancelled()).toBe(false);
+            expect(errors).toEqual([]);
+        } finally {
+            adding.resolve(Response.json({ code: 0 }));
+            release?.();
+            releaseNodes();
+        }
+    });
+}
+
+test('a new dynamic channel with an unchanged merged query recovers a missing baseline', async () => {
+    const path = '/v1/edge-nodes/events';
+    const wires = [connection(), connection()];
+    const requests: string[] = [];
+    const errors: Error[] = [];
+    const subscriptions = sseRegistry({
+        session: () => ({ token: 'token', userId: 'user' }),
+        refresh: async () => false,
+        fetch: (async (url, init) => {
+            const wire = wires[requests.length];
+            requests.push(`${init?.method ?? 'GET'} ${url}`);
+            wire.response.headers.set('X-SSE-Session', 'edge');
+            return wire.response;
+        }) as typeof fetch,
+    });
+    const logs = subscriptions.create({ path, scope: { nodeId: 'A', logs: true } }, 'logs');
+    const detail = subscriptions.create({ path, scope: { nodeId: 'A' } }, 'detail');
+    const release = logs.subscribe({ next: () => {}, error: (error) => errors.push(error) });
+    try {
+        await tick();
+        wires[0].send('logs', { code: 0, data: [] });
+        await tick();
+        const pending = detail.first(AbortSignal.timeout(1000));
+        await tick();
+        expect(wires[0].cancelled()).toBe(true);
+        expect(requests).toEqual([
+            `GET ${path}?logs=true&nodeId=A`,
+            `GET ${path}?logs=true&nodeId=A`,
+        ]);
+        wires[1].send('detail', { code: 0, data: { id: 'A' } });
+        expect(await pending).toEqual({ id: 'A' });
+        expect(errors).toEqual([]);
+    } finally {
+        release();
+    }
+});
+
+test('a failed scope PUT backs off and opens the latest selection once', async () => {
+    const path = '/v1/edge-nodes/events';
+    const wires = [connection(), connection()];
+    wires[0].response.headers.set('X-SSE-Session', 'edge');
+    const requests: string[] = [];
+    const attempts: number[] = [];
+    const resume = Promise.withResolvers<void>();
+    const values: unknown[] = [];
+    const errors: Error[] = [];
+    const subscriptions = sseRegistry({
+        session: () => ({ token: 'token', userId: 'user' }),
+        refresh: async () => false,
+        fetch: (async (url, init) => {
+            requests.push(`${init?.method ?? 'GET'} ${url}`);
+            if (init?.method === 'PUT') return Response.json({ code: 10009 }, { status: 503 });
+            return wires[requests.length === 1 ? 0 : 1].response;
+        }) as typeof fetch,
+        retryDelay: (attempt) => {
+            attempts.push(attempt);
+            return resume.promise;
+        },
+    });
+    const observer = {
+        next: (value: unknown) => values.push(value),
+        error: (error: Error) => errors.push(error),
+    };
+    const releaseNodes = subscriptions.create({ path }, 'nodes').subscribe(observer);
+    let release: (() => void) | undefined;
+    try {
+        await tick();
+        release = subscriptions
+            .create({ path, scope: { nodeId: 'A' } }, 'detail')
+            .subscribe(observer);
+        await tick();
+        expect(attempts).toEqual([1]);
+        expect(requests).toEqual([`GET ${path}`, `PUT ${path}/edge`]);
+        expect(wires[0].cancelled()).toBe(true);
+        release();
+        release = subscriptions
+            .create({ path, scope: { nodeId: 'B' } }, 'detail')
+            .subscribe(observer);
+        await tick();
+        resume.resolve();
+        await tick();
+        expect(requests).toEqual([`GET ${path}`, `PUT ${path}/edge`, `GET ${path}?nodeId=B`]);
+        wires[1].send('detail', { code: 0, data: { id: 'B' } });
+        await tick();
+        expect(values).toEqual([{ id: 'B' }]);
+        expect(errors).toEqual([]);
+    } finally {
+        resume.resolve();
+        release?.();
+        releaseNodes();
+    }
+});
+
+for (const status of [200, 401, 404, 503]) {
     test(`a late ${status} scope response cannot block or change the replacement SSE`, async () => {
         const path = '/v1/links/events';
         const debugLinkId = '00000000-0000-7000-8000-000000000123';

@@ -37,6 +37,7 @@
 #include "service/features/collector/collector.types.h"
 #include "service/features/configuration/configuration.entity.h"
 #include "service/features/configuration/configuration.protocol.h"
+#include "service/features/derived/derived.protocol.h"
 #include "service/features/live/live.service.h"
 #include "service/features/messaging/messaging.service.h"
 #include "service/features/messaging/messaging.transport.h"
@@ -49,7 +50,7 @@
 namespace service::configuration {
 
 // Configuration writers take the exclusive transaction lock in database triggers.
-// Consumers retain this shared lock through their final database/Redis side effects.
+// Read epochs and their immutable inputs in one database-only critical section.
 template <typename Context, ruvia::db_transaction_callback Callback>
 auto lockAcquisition(Context& context, Callback apply) {
     return db(context, "fence").in_transaction([apply = std::move(apply)](ruvia::db_transaction& transaction) mutable -> ruvia::task<ruvia::db_transaction_result_t<Callback>> {
@@ -71,18 +72,16 @@ ruvia::task<std::int64_t> acquisitionEpoch(Database& database, std::string_view 
     co_return (co_await query.template get_scalar<std::int64_t>()).value_or(-1);
 }
 
-// Without a consumer, release the lock as soon as the messages have been classified.
-template <typename Context, typename Consumer = std::nullptr_t>
-ruvia::task<void> fenceAcquisition(Context& context, std::vector<service::message::ParsedDeviceMessage>& messages, Consumer consume = nullptr) {
+// Each consumer reclassifies the immutable message at admission. Never run a
+// consumer under the epoch lock: it may await Redis or a separate database.
+template <typename Context>
+ruvia::task<void> fenceAcquisition(Context& context, std::vector<service::message::ParsedDeviceMessage>& messages) {
     if (std::ranges::none_of(messages, [](const auto& value) {
-            return !value.configurationDigest.empty();
+            return !value.historyOnly && !value.configurationDigest.empty();
         })) {
-        if constexpr (!std::is_same_v<Consumer, std::nullptr_t>) {
-            co_await consume();
-        }
         co_return;
     }
-    co_await lockAcquisition(context, [&messages, &consume](ruvia::db_transaction& transaction) -> ruvia::task<void> {
+    co_await lockAcquisition(context, [&messages](ruvia::db_transaction& transaction) -> ruvia::task<void> {
         std::map<std::string, std::int64_t, std::less<>> epochs;
         for (auto& value : messages) {
             if (value.configurationDigest.empty() || value.historyOnly) {
@@ -93,9 +92,6 @@ ruvia::task<void> fenceAcquisition(Context& context, std::vector<service::messag
                 found = epochs.emplace(value.connectionId, co_await acquisitionEpoch(transaction, value.connectionId)).first;
             }
             value.historyOnly = value.configurationEpoch < 0 || value.configurationEpoch != found->second;
-        }
-        if constexpr (!std::is_same_v<Consumer, std::nullptr_t>) {
-            co_await consume();
         }
     });
 }
@@ -365,9 +361,8 @@ ruvia::task<std::vector<DeviceModel>> loadDeviceModels(Database& database, const
         if (!parsedDerivedConfig.has_value()) {
             throw std::invalid_argument("invalid derived configuration");
         }
-        const auto combined = service::common::orderDerivedPoints(parsedDerivedConfig.value(), sources);
-        model.derivedPoints = combined;
-        for (const auto& point : combined) {
+        model.derivedPoints = service::derived::orderDerivedPoints(parsedDerivedConfig.value(), sources);
+        for (const auto& point : model.derivedPoints) {
             if (std::ranges::none_of(model.points, [&](const auto& existing) {
                     return existing.id == point.id;
                 })) {
@@ -528,7 +523,7 @@ class ConfigurationService final {
         const auto& identity = context.template worker_state<std::optional<service::common::WorkerIdentity>>().value();
         co_await service::utils::initializeOnce(
             context,
-            service::message::lock::kConfigurationStartup,
+            identity.channels,
             service::message::configuration::startupProjectionKey(identity.instanceId),
             [](Context& owner) -> ruvia::task<void> {
                 (void)co_await project(owner);
@@ -538,45 +533,46 @@ class ConfigurationService final {
 
     template <typename Context>
     static ruvia::task<std::string> project(Context& context, bool notify = false) {
-        auto version = co_await db(context).in_transaction([&context](ruvia::db_transaction& transaction) -> ruvia::task<std::string> {
-            // Load only after earlier projections finish, so a slower request cannot overwrite newer state.
-            co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kConfigurationProjection);
-            auto snapshot = co_await service::configuration::loadRuntimeSnapshot(transaction, service::common::masterSecretKey(context));
-            co_return co_await service::collector::config::project(redis(context), snapshot, context.template worker_state<service::common::UuidV7State>());
-        });
-        if (notify) {
-            co_await service::live::publish(redis(context), context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, service::message::live::topic::kRuntimeConfig);
+        const auto cache = redis(context);
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            const auto expected = (co_await cache.get(service::message::projection::kRuntimePublicationKey)).value_or("");
+            const auto snapshot = co_await db(context).in_transaction([&context](ruvia::db_transaction& transaction) {
+                return service::configuration::loadRuntimeSnapshot(transaction, service::common::masterSecretKey(context));
+            },
+                                                                      ruvia::db_transaction_options{ .isolation_ = ruvia::db_transaction_isolation::repeatable_read, .access_mode_ = ruvia::db_transaction_access_mode::read_only });
+            auto version = co_await service::collector::config::project(cache, snapshot, context.template worker_state<service::common::UuidV7State>(), expected);
+            if (version) {
+                if (notify) {
+                    co_await service::live::publish(cache, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, service::message::live::topic::kRuntimeConfig);
+                }
+                co_return std::move(*version);
+            }
         }
-        co_return version;
+        throw std::runtime_error("runtime projection changed repeatedly during publication");
     }
 
-    // Serialize retirement with publication, so an active generation cannot be
-    // removed while another Worker switches the pointer. Return the next real
-    // inactive generation deadline instead of scheduling a periodic scan.
+    // Redis checks the pointer and grace deadline atomically before retirement.
     template <typename Context>
     static ruvia::task<std::optional<std::int64_t>> retireSnapshots(Context& context) {
-        return db(context).in_transaction([&context](ruvia::db_transaction& transaction) -> ruvia::task<std::optional<std::int64_t>> {
-            co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kConfigurationProjection);
-            const auto redisExecutor = redis(context);
-            const auto active = co_await redisExecutor.get(service::message::projection::kRuntimeActiveVersionKey);
-            if (!active) {
-                co_return std::nullopt;
-            }
-            co_await service::collector::config::eraseExpiredSnapshots(redisExecutor, service::message::utcNowMilliseconds(), *active);
-            const auto generations = co_await redisExecutor.zrange_with_scores(service::message::projection::kRuntimeVersionsKey, 0, 1);
-            for (const auto& generation : generations) {
-                if (generation.value() == *active) {
-                    continue;
-                }
-                const auto createdAt = service::utils::redis::deadlineScore(generation.score());
-                constexpr auto grace = service::collector::config::kSnapshotGraceMilliseconds;
-                if (createdAt > (std::numeric_limits<std::int64_t>::max)() - grace) {
-                    throw std::runtime_error("invalid runtime snapshot deadline");
-                }
-                co_return createdAt + grace;
-            }
+        const auto redisExecutor = redis(context);
+        const auto active = co_await redisExecutor.get(service::message::projection::kRuntimeActiveVersionKey);
+        if (!active) {
             co_return std::nullopt;
-        });
+        }
+        co_await service::collector::config::eraseExpiredSnapshots(redisExecutor, service::message::utcNowMilliseconds(), *active);
+        const auto generations = co_await redisExecutor.zrange_with_scores(service::message::projection::kRuntimeVersionsKey, 0, 1);
+        for (const auto& generation : generations) {
+            if (generation.value() == *active) {
+                continue;
+            }
+            const auto createdAt = service::utils::redis::deadlineScore(generation.score());
+            constexpr auto grace = service::collector::config::kSnapshotGraceMilliseconds;
+            if (createdAt > (std::numeric_limits<std::int64_t>::max)() - grace) {
+                throw std::runtime_error("invalid runtime snapshot deadline");
+            }
+            co_return createdAt + grace;
+        }
+        co_return std::nullopt;
     }
 
     // 处理一批运行配置变更流条目：按持久回执跳过已处理事件；link/device/protocol 变更重新投影运行配置，

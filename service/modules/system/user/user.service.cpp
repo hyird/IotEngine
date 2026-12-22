@@ -2,6 +2,7 @@
 
 #include <string>
 #include <utility>
+#include <vector>
 
 #include <ruvia/db_executor.h>
 
@@ -150,7 +151,7 @@ ruvia::task<void> UserService::update(ruvia::context& c, std::string_view id, co
         changes.departmentId = fieldValue(body.get<"departmentId">()).value_or("");
     }
     const bool changed = changes.nickname || changes.phone || changes.email || changes.status || changes.passwordHash || changes.departmentId;
-    const auto targetId = co_await ruvia::db(c).in_transaction([&c, id, operatorId, &changes, changed, &body](ruvia::db_transaction& tx) -> ruvia::task<std::string> {
+    const auto revoked = co_await ruvia::db(c).in_transaction([&c, id, operatorId, &changes, changed, &body](ruvia::db_transaction& tx) -> ruvia::task<std::vector<std::string>> {
         auto target = co_await identity::lockAccount(tx, id);
         const auto actor = co_await writer(tx, operatorId, "system:user:edit");
         co_await ensureTargetManageable(tx, actor, target);
@@ -170,12 +171,12 @@ ruvia::task<void> UserService::update(ruvia::context& c, std::string_view id, co
             co_await identity::replaceRoles(tx, target.id, *body.get<"roleIds">(), c.worker_state<service::common::UuidV7State>());
         }
         if (changes.revokesSessions()) {
-            co_await auth::AuthService::revokeUserSessions(tx, c.worker_state<service::common::UuidV7State>(), target.id);
+            co_return co_await auth::AuthService::revokeUserSessions(tx, c.worker_state<service::common::UuidV7State>(), target.id);
         }
-        co_return std::move(target.id);
+        co_return std::vector<std::string>{};
     });
-    if (changes.revokesSessions()) {
-        auth::AuthService::invalidateLocal(c, "user", targetId);
+    if (!revoked.empty()) {
+        auth::AuthService::invalidateLocal(c, revoked);
     }
     if (changed || body.get<"roleIds">()) {
         co_await service::system::OutboxService::notifyCommitted(c);
@@ -183,7 +184,7 @@ ruvia::task<void> UserService::update(ruvia::context& c, std::string_view id, co
 }
 
 ruvia::task<void> UserService::remove(ruvia::context& c, std::string_view id, std::string_view operatorId) {
-    const auto targetId = co_await ruvia::db(c).in_transaction([&c, id, operatorId](ruvia::db_transaction& tx) -> ruvia::task<std::string> {
+    const auto revoked = co_await ruvia::db(c).in_transaction([&c, id, operatorId](ruvia::db_transaction& tx) -> ruvia::task<std::vector<std::string>> {
         auto target = co_await identity::lockAccount(tx, id);
         if (target.id == operatorId) {
             service::common::fail(12004, "不能删除当前登录用户", 400);
@@ -194,10 +195,9 @@ ruvia::task<void> UserService::remove(ruvia::context& c, std::string_view id, st
         const auto actor = co_await writer(tx, operatorId, "system:user:delete");
         co_await ensureTargetManageable(tx, actor, target);
         co_await identity::deleteAccount(tx, target.id);
-        co_await auth::AuthService::revokeUserSessions(tx, c.worker_state<service::common::UuidV7State>(), target.id);
-        co_return std::move(target.id);
+        co_return co_await auth::AuthService::revokeUserSessions(tx, c.worker_state<service::common::UuidV7State>(), target.id);
     });
-    auth::AuthService::invalidateLocal(c, "user", targetId);
+    auth::AuthService::invalidateLocal(c, revoked);
     co_await service::system::OutboxService::notifyCommitted(c);
 }
 

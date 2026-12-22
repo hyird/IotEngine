@@ -6,6 +6,7 @@ import {
     signAccessToken,
     until,
 } from './integration-helpers-fixture';
+import { sharedChannel } from './redis_channel.fixture';
 
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
@@ -24,12 +25,19 @@ let key = '',
     destination = '',
     webhook = '';
 const webhookBodies: Record<string, unknown>[] = [];
+const retrySchedule = 'iot:open-access:retry:schedule';
+const retryChannel = sharedChannel(redisUrl, 'open-access:retry:deadline');
+const retries = new Set<string>();
+let failingWebhook = '';
 const receiver = Bun.serve({
     hostname: '127.0.0.1',
     port: 0,
     async fetch(request) {
-        webhookBodies.push(await request.json());
-        return new Response('ok');
+        const body = await request.json();
+        webhookBodies.push(body);
+        return body.deliveryId === failingWebhook
+            ? new Response('unavailable', { status: 503 })
+            : new Response('ok');
     },
 });
 let subscriber: Bun.Socket | undefined;
@@ -166,10 +174,11 @@ async function request(
     assert.equal(response.status, status, `${path}: ${JSON.stringify(body)}`);
     return body.data;
 }
-async function publish(event: string, eventId = crypto.randomUUID()) {
-    await publishFixtureEvent(
+async function publish(event: string, eventId = crypto.randomUUID(), waitForAck = false) {
+    const stream = 'iot:channel:open-access:event';
+    const streamId = await publishFixtureEvent(
         redis,
-        'iot:channel:open-access:event',
+        stream,
         [
             'event_id',
             eventId,
@@ -194,7 +203,86 @@ async function publish(event: string, eventId = crypto.randomUUID()) {
         ],
         'webhook'
     );
+    if (waitForAck) {
+        assert(typeof streamId === 'string');
+        await until(async () => {
+            const remaining = await redis.send('XRANGE', [stream, streamId, streamId]);
+            return Array.isArray(remaining) && remaining.length === 0;
+        }, 'delivery event was not acknowledged and removed');
+    }
     return eventId;
+}
+
+// Recreate only the durable state left by a departed claimant: there is no
+// source stream message or local retry timer to drive this delivery.
+async function recoverAbandonedRetry(reconnect: boolean) {
+    const event = 'device.alert.triggered';
+    const deliveryId = crypto.randomUUID();
+    const retry = `${event}:${deliveryId}:${webhook}`;
+    retries.add(retry);
+    const entry = `iot:open-access:retry:entry:${retry}`;
+    const progress = `iot:open-access:delivery-progress:${event}:${deliveryId}`;
+    const time = new Date().toISOString();
+    const body = { event, time, deliveryId, data: { device: { id: device } } };
+    await redis.send('HSET', [
+        entry,
+        'target_id',
+        webhook,
+        'access_key_id',
+        key,
+        'attempts',
+        '1',
+        'event_id',
+        deliveryId,
+        'event_type',
+        event,
+        'device_id',
+        device,
+        'device_code',
+        'D001',
+        'occurred_at',
+        time,
+        'body',
+        JSON.stringify(body),
+        'claim_token',
+        crypto.randomUUID(),
+    ]);
+    await redis.send('EXPIRE', [entry, '60']);
+    const deadline = String(Date.now() + 400);
+    await redis.send('ZADD', [retrySchedule, deadline, retry]);
+    if (reconnect) {
+        // Lost notification. Only interrupt subscribers in this disposable logical DB.
+        const database = Number(new URL(redisUrl).pathname.slice(1));
+        const clients = String(await redis.send('CLIENT', ['LIST', 'TYPE', 'PUBSUB']));
+        let disconnected = 0;
+        for (const line of clients.split('\n')) {
+            if (!line.includes(` db=${database} `)) continue;
+            const id = /(?:^| )id=(\d+)(?: |$)/.exec(line)?.[1];
+            assert(id);
+            disconnected += Number(await redis.send('CLIENT', ['KILL', 'ID', id]));
+        }
+        assert(disconnected >= 2, 'expected multiple fixture subscribers to reconnect');
+    } else {
+        assert(
+            Number(await redis.send('PUBLISH', [retryChannel, deadline])) >= 2,
+            'all Service Workers must observe changes to the shared retry deadline'
+        );
+    }
+    try {
+        await until(
+            async () => (await redis.send('HGET', [progress, webhook])) === '1',
+            `abandoned delivery not recovered on ${reconnect ? 'reconnect' : 'deadline notice'}`,
+            10000
+        );
+        assert.deepEqual(
+            webhookBodies.filter((row) => row.deliveryId === deliveryId),
+            [body]
+        );
+        assert.equal(await redis.send('ZSCORE', [retrySchedule, retry]), null);
+        assert.equal(await redis.send('EXISTS', [entry]), 0);
+    } finally {
+        await redis.send('DEL', [progress]);
+    }
 }
 try {
     subscriber = await Bun.connect({
@@ -454,22 +542,49 @@ try {
         (await db`SELECT password FROM open_mqtt WHERE id=${destination}`)[0].password,
         storedCiphertext
     );
+    await recoverAbandonedRetry(false);
+    await recoverAbandonedRetry(true);
+
+    // Revoke in PostgreSQL without first invalidating the worker's local
+    // catalog. The due retry must see the committed state even without a wake.
+    for (const revoke of ['binding', 'scope']) {
+        const id = crypto.randomUUID();
+        const retryId = `device.alert.triggered:${id}:${webhook}`;
+        retries.add(retryId);
+        failingWebhook = id;
+        await publish('device.alert.triggered', id, true);
+        await until(
+            async () => (await redis.send('ZSCORE', [retrySchedule, retryId])) !== null,
+            'failed webhook was acknowledged without durable retry'
+        );
+        if (revoke === 'binding') {
+            await db`DELETE FROM open_access_key_device WHERE access_key_id=${key} AND device_id=${device}`;
+        } else {
+            await db`UPDATE open_access_key SET scopes='["device:realtime"]'::jsonb WHERE id=${key}`;
+        }
+        const delivered = webhookBodies.filter((row) => row.deliveryId === id).length;
+        assert(delivered >= 1);
+        failingWebhook = '';
+        await until(
+            async () => (await redis.send('ZSCORE', [retrySchedule, retryId])) === null,
+            `pending webhook retained after ${revoke} revocation`,
+            10000
+        );
+        assert.equal(
+            webhookBodies.filter((row) => row.deliveryId === id).length,
+            delivered,
+            `webhook retried with revoked ${revoke}`
+        );
+        assert.equal(await redis.send('EXISTS', [`iot:open-access:retry:entry:${retryId}`]), 0);
+        if (revoke === 'binding') {
+            await request('PUT', `/v1/open-access/keys/${key}`, { deviceIds: [device] });
+        }
+    }
     await request('PUT', `/v1/open-access/keys/${key}`, { scopes: ['device:realtime'] });
     await request('PUT', `/v1/open-access/mqtt-configs/${destination}`, config, 403);
-    const denied = await publish('device.alert.triggered');
-    await until(
-        async () =>
-            Number(
-                (
-                    (await redis.send('XPENDING', [
-                        'iot:channel:open-access:event',
-                        'iot-engine:open-webhook',
-                    ])) as unknown[]
-                )[0]
-            ) === 0,
-        'revoked event was not drained'
-    );
+    const denied = await publish('device.alert.triggered', crypto.randomUUID(), true);
     assert(!messages.some((row) => row.body.deliveryId === denied));
+    assert(!webhookBodies.some((row) => row.deliveryId === denied));
     await request('DELETE', `/v1/open-access/keys/${key}`);
     assert(
         !(await request('GET', '/v1/open-access/mqtt-configs')).some(
@@ -483,6 +598,10 @@ try {
     subscriber?.end();
     receiver.stop(true);
     gate.stop(true);
+    for (const id of retries) {
+        await redis.send('ZREM', [retrySchedule, id]);
+        await redis.send('DEL', [`iot:open-access:retry:entry:${id}`]);
+    }
     if (key) await db`DELETE FROM open_access_log WHERE access_key_id=${key}`;
     // Soft-delete like the API: late access audits and delivery results still
     // reference these rows, and a missing row would fail their persistence.

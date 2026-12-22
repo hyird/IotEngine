@@ -10,7 +10,6 @@
 #include <ruvia/db_executor.h>
 #include <ruvia/db_pg_query.h>
 #include <ruvia/db_repository.h>
-#include <ruvia/redis_executor.h>
 #include <ruvia/web_worker.h>
 
 #include "service/common/advisory_lock.h"
@@ -268,9 +267,31 @@ ruvia::task<bool> syncEdgeBridgeRoutes(ruvia::db_transaction& db, std::string_vi
 
 } // namespace
 
-ruvia::task<void> syncEdgeRoutes(ruvia::context& context, std::string_view peerId, std::string_view networkId, std::string_view edgeNodeId, std::string_view actorId) {
-    const bool changed = co_await db(context, "coordination").in_transaction([&context, peerId, networkId, edgeNodeId, actorId](ruvia::db_transaction& transaction) -> ruvia::task<bool> {
+ruvia::task<void> syncEdgeRoutes(ruvia::context& context, const service::message::vpn::EdgeRouteSync& request) {
+    const bool changed = co_await db(context, "coordination").in_transaction([&context, &request](ruvia::db_transaction& transaction) -> ruvia::task<bool> {
+        const auto peerId = request.get<"peerId">().view();
+        const auto networkId = request.get<"networkId">().view();
+        const auto edgeNodeId = request.get<"edgeNodeId">().view();
+        const auto actorId = request.get<"actorId">().view();
         co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kVpnAddressAllocation);
+        using Peer = service::common::entities::VpnPeerEntity;
+        auto current = transaction.repository<Peer>().query_builder();
+        current.select({ Peer::column<"id">().select() })
+            .where(Peer::column<"id">() == peerId)
+            .and_where(Peer::column<"network_id">() == networkId)
+            .and_where(Peer::column<"edge_node_id">() == edgeNodeId)
+            .and_where(Peer::column<"release_id">().is_null())
+            .lock({ .mode_ = ruvia::db_row_lock::update });
+        if (const auto revision = request.get<"reservationRevision">()) {
+            current.and_where(Peer::column<"status">() == "revoked")
+                .and_where(Peer::column<"config_revision">() == revision)
+                .and_where(Peer::column<"revoked_at">().is_null());
+        } else {
+            current.and_where(Peer::column<"status">() != "revoked");
+        }
+        if (!co_await current.get_first()) {
+            service::common::fail(21003, "VPN Peer 不存在或正在撤销", 409);
+        }
         co_return co_await syncEdgeBridgeRoutes(transaction, peerId, networkId, edgeNodeId, actorId, context.template worker_state<service::common::UuidV7State>(), SyncOrigin::Manual);
     });
     if (changed) {

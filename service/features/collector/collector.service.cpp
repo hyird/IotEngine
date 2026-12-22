@@ -185,14 +185,25 @@ std::string elementKey(std::string_view version, std::string_view deviceId, std:
 }
 
 ruvia::task<void> eraseExpiredSnapshots(const ruvia::redis_executor& redis, std::int64_t nowMilliseconds, std::string_view preserveVersion) {
+    const auto cutoff = std::to_string(nowMilliseconds - kSnapshotGraceMilliseconds);
     const auto expired = co_await redis.command<std::vector<std::string>>(
         "ZRANGEBYSCORE",
         message::projection::kRuntimeVersionsKey,
         "-inf",
-        std::to_string(nowMilliseconds - kSnapshotGraceMilliseconds)
+        cutoff
     );
+    static const ruvia::redis_script retire(kRetireRuntimeScript);
+    const std::string_view keys[]{ message::projection::kRuntimeActiveVersionKey, message::projection::kRuntimeVersionsKey };
     for (const auto& candidate : expired) {
         if (candidate == preserveVersion) {
+            continue;
+        }
+        const std::string_view args[]{ candidate, cutoff };
+        const auto result = co_await redis.eval_script(retire, keys, args);
+        if (result.kind() != ruvia::redis_value::kind_type::integer) {
+            service::utils::redis::throwValue("retire runtime generation", result);
+        }
+        if (!result.integer()) {
             continue;
         }
         co_await eraseSnapshot(redis, candidate);
@@ -202,15 +213,28 @@ ruvia::task<void> eraseExpiredSnapshots(const ruvia::redis_executor& redis, std:
 
 // Service projection. The version pointer is switched only after every readable
 // Hash/Set/List has been written, so readers never observe a partial snapshot.
-ruvia::task<std::string> project(const ruvia::redis_executor& redis, const RuntimeSnapshot& snapshot, service::common::UuidV7State& uuidState) {
+ruvia::task<std::optional<std::string>> project(const ruvia::redis_executor& redis, const RuntimeSnapshot& snapshot, service::common::UuidV7State& uuidState, std::string_view expectedPublication) {
+    const auto version = service::utils::nextUuid(uuidState);
+    const auto activate = [&redis, &version, expectedPublication](std::string_view target) -> ruvia::task<bool> {
+        static const ruvia::redis_script script(kActivateRuntimeScript);
+        const std::string_view keys[]{ message::projection::kRuntimePublicationKey, message::projection::kRuntimeActiveVersionKey, message::projection::kRuntimeVersionsKey };
+        const auto switchedAt = std::to_string(message::utcNowMilliseconds());
+        const std::string_view args[]{ expectedPublication, version, target, switchedAt };
+        const auto result = co_await redis.eval_script(script, keys, args);
+        if (result.kind() != ruvia::redis_value::kind_type::integer) {
+            service::utils::redis::throwValue("activate runtime generation", result);
+        }
+        co_return result.integer() == 1;
+    };
     const auto snapshotSignature = signature(snapshot);
     if (auto active = co_await redis.get(message::projection::kRuntimeActiveVersionKey)) {
         if (co_await redis.hget(metadataKey(*active), "signature") == snapshotSignature) {
-            co_return std::move(*active);
+            if (co_await activate(*active)) {
+                co_return active;
+            }
+            co_return std::nullopt;
         }
     }
-
-    const auto version = service::utils::nextUuid(uuidState);
     const auto createdAt = message::utcNowMilliseconds();
     const auto score = static_cast<double>(createdAt);
     (void)co_await redis.zadd(message::projection::kRuntimeVersionsKey, score, version);
@@ -301,14 +325,10 @@ ruvia::task<std::string> project(const ruvia::redis_executor& redis, const Runti
     }
     co_await writer.flush();
 
-    // 发布期间活动版本可能变化，重新读取并从本次切换起计算旧版本宽限期。
-    const auto previous = co_await redis.get(message::projection::kRuntimeActiveVersionKey);
-    if (previous && !previous->empty() && *previous != version) {
-        (void)co_await redis.zadd(message::projection::kRuntimeVersionsKey, score, *previous);
-    }
-    const auto activated = co_await redis.set(message::projection::kRuntimeActiveVersionKey, version);
-    if (!activated.applied()) {
-        throw std::runtime_error("SET active runtime version was not applied");
+    if (!co_await activate(version)) {
+        co_await eraseSnapshot(redis, version);
+        (void)co_await redis.zrem(message::projection::kRuntimeVersionsKey, version);
+        co_return std::nullopt;
     }
 
     // A worker may have read the previous pointer just before this switch. Keep completed

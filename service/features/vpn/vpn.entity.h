@@ -5,71 +5,72 @@
 
 namespace service::vpn::persistence {
 
-// Redis sorted-set mappings used by VPN business operations:
-// message::vpn::desktopSessionKey(peerId): connection ID -> Redis-clock expiry.
-// message::vpn::hubScheduleKey(instanceId): desktop/retry -> actual deadline,
-// initialized -> +inf. kHubSchedule*Script implements atomic claim/recovery,
-// which cannot be expressed as Redis ORM hash entities. The schedule's 10-minute
-// TTL reclaims keys of exited instances; active claims/retries renew it.
-// Both deadline Lua reads return this pair of integer milliseconds. A zero
-// deadline means no active member; the Redis clock avoids host clock skew.
+// Desktop session ZSETs and the Hub schedule use Redis-clock milliseconds.
+// A zero deadline means no active work.
 struct DeadlineSnapshot final {
     std::int64_t redisNowMs{};
     std::int64_t deadlineMs{};
 };
 
-// A finite score is an actual desktop expiry, failed attempt, or claim recovery
-// deadline. The +inf sentinel makes startup initialization once-per-instance.
+// A trigger is a level, not a timestamp-based debounce. Claim clears only the
+// pending work it observed. A subsequent trigger stays pending through success,
+// failure and lease recovery, even when Redis TIME has not advanced.
 inline constexpr std::string_view kHubScheduleUpdateScript = R"lua(
+local action,owner,desktop=ARGV[1],ARGV[2],tonumber(ARGV[3])
 local time=redis.call('TIME')
 local now=time[1]*1000+math.floor(time[2]/1000)
-local action=ARGV[1]
-if action=='initialize' then
-  if redis.call('ZSCORE',KEYS[1],'initialized') then return 0 end
-  redis.call('ZADD',KEYS[1],'+inf','initialized',now,'retry')
-elseif action=='trigger' then
-  local last=tonumber(redis.call('ZSCORE',KEYS[1],'auth_trigger') or '0')
-  if last>0 and now-last<1000 then return 0 end
-  redis.call('ZADD',KEYS[1],now,'auth_trigger',now,'retry')
-elseif action=='attempt' or action=='failed' then
-  redis.call('ZADD',KEYS[1],now+300000,'retry')
+local active=redis.call('HGET',KEYS[1],'owner')
+if action=='initialize' or action=='trigger' then
+  if action=='initialize' and not redis.call('SET',KEYS[3],'1','NX','EX',600) then return 0 end
+  if redis.call('HSETNX',KEYS[1],'pending',now)==0 then return 0 end
+elseif action=='complete' or action=='failed' then
+  if not owner or active~=owner or tonumber(redis.call('HGET',KEYS[1],'lease'))<=now then return 0 end
+  if ARGV[3]~='' and (not desktop or desktop<=0 or desktop>9007199254740991) then
+    return redis.error_reply('invalid VPN desktop deadline')
+  end
+  redis.call('HDEL',KEYS[1],'owner','lease')
+  if action=='failed' then redis.call('HSET',KEYS[1],'retry',now+5000) end
+  if desktop then redis.call('HSET',KEYS[1],'desktop',desktop) end
 else
-  redis.call('ZREM',KEYS[1],'retry')
+  return redis.error_reply('invalid VPN schedule action')
 end
-if action=='complete' or action=='failed' then
-  if ARGV[2]~='' then redis.call('ZADD',KEYS[1],ARGV[2],'desktop')
-  else redis.call('ZREM',KEYS[1],'desktop') end
-end
-redis.call('PEXPIRE',KEYS[1],600000)
 redis.call('PUBLISH',KEYS[2],'changed')
 return 1
 )lua";
 
+// While an owner is working, wait for its completion notification or lease
+// deadline. Pending work cannot cause a busy loop on the other Workers.
 inline constexpr std::string_view kHubScheduleReadScript = R"lua(
 local time=redis.call('TIME')
 local now=time[1]*1000+math.floor(time[2]/1000)
-local items=redis.call('ZRANGEBYSCORE',KEYS[1],'-inf','9007199254740991','WITHSCORES')
-for i=1,#items,2 do
-  if items[i]~='auth_trigger' then return {now,tonumber(items[i+1]) or 0} end
-end
-return {now,0}
+local fields=redis.call('HMGET',KEYS[1],'lease','pending','desktop','retry')
+if fields[1] then return {now,tonumber(fields[1])} end
+local deadline=math.min(tonumber(fields[2]) or math.huge,tonumber(fields[3]) or math.huge,tonumber(fields[4]) or math.huge)
+return {now,deadline==math.huge and 0 or deadline}
 )lua";
 
-// Leave the claimed member in place at a recovery deadline until reconciliation
-// acknowledges the entire operation. An exception/crash never drops the work.
+// Return 1 for ownership, 0 for idle, or a negative remaining lease for a
+// contending synchronous RPC. Persist its request before it waits. Deleting
+// the final hash member on success leaves no key or timer to maintain.
 inline constexpr std::string_view kHubScheduleClaimScript = R"lua(
+local owner,mode=ARGV[1],ARGV[2]
+if not owner or owner=='' or (mode~='due' and mode~='direct' and mode~='waiting') then
+  return redis.error_reply('invalid VPN claim')
+end
 local time=redis.call('TIME')
 local now=time[1]*1000+math.floor(time[2]/1000)
-local due=redis.call('ZRANGEBYSCORE',KEYS[1],'-inf',now)
-local claimed=0
-for _,member in ipairs(due) do
-  if member~='auth_trigger' then
-    redis.call('ZADD',KEYS[1],now+300000,member)
-    claimed=1
+local fields=redis.call('HMGET',KEYS[1],'lease','pending','desktop','retry')
+local lease=tonumber(fields[1])
+if lease and lease>now then
+  if mode=='direct' then
+    redis.call('HSETNX',KEYS[1],'pending',now)
   end
+  return mode=='due' and 0 or now-lease
 end
-if claimed==0 then return 0 end
-redis.call('PEXPIRE',KEYS[1],600000)
+if not lease and mode=='due' and not fields[2] and
+   (tonumber(fields[3]) or math.huge)>now and (tonumber(fields[4]) or math.huge)>now then return 0 end
+redis.call('HSET',KEYS[1],'owner',owner,'lease',now+30000)
+redis.call('HDEL',KEYS[1],'pending','retry','desktop')
 redis.call('PUBLISH',KEYS[2],'claimed')
 return 1
 )lua";

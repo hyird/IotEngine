@@ -21,7 +21,6 @@
 #include <ruvia/task.h>
 #include <ruvia/web_worker.h>
 
-#include "service/common/advisory_lock.h"
 #include "service/common/device.entity.h"
 #include "service/common/http.h"
 #include "service/common/message_collector.h"
@@ -789,7 +788,7 @@ inline ruvia::task<void> hydrate(ruvia::web_worker_context& context) {
     const auto& identity = context.worker_state<std::optional<service::common::WorkerIdentity>>().value();
     co_await service::utils::initializeOnce(
         context,
-        service::message::lock::kLatestHydration,
+        identity.channels,
         service::message::telemetry::startupHydrationKey(identity.instanceId),
         hydrateRecords
     );

@@ -6,8 +6,6 @@
 #include <unordered_map>
 #include <unordered_set>
 
-#include <ruvia/db_executor.h>
-#include <ruvia/redis_executor.h>
 #include <ruvia/stop_token.h>
 #include <ruvia/task.h>
 
@@ -19,19 +17,16 @@ namespace service::vpn {
 // Edge peers demanded by live desktop sessions, and when that demand may shrink.
 struct DesktopDemand final {
     std::unordered_set<std::string> edgePeers;
-    // Earliest Redis-clock millisecond at which an active desktop client's
-    // newest session lapses. Empty when no desktop session is active.
+    // Next session expiry or idle-peer reclaim, in Redis-clock milliseconds.
     std::optional<std::int64_t> nextExpiryMs;
 };
 
 namespace peers {
 
-ruvia::task<DesktopDemand> desktopDemand(ruvia::db_executor database, ruvia::redis_executor executor);
-
-// Reclaim client-managed Windows peers that have no live SSE session and
-// whose idle grace window has elapsed. Caller must hold kVpnAddressAllocation.
+// Derive demand and idle candidates from the same batch of Redis leases.
+// Idle times are revalidated at the conditional revocation write.
 template <typename Context>
-ruvia::task<std::optional<std::int64_t>> reclaimUnusedPeers(Context& context);
+ruvia::task<DesktopDemand> reclaimUnusedPeers(Context& context);
 
 template <typename Context>
 ruvia::task<void> updatePeerHandshakes(
@@ -42,7 +37,7 @@ ruvia::task<void> updatePeerHandshakes(
 // Apply the database view of active peers to the kernel interface and the
 // firewall, then record the handshakes the interface reports.
 template <typename Context>
-ruvia::task<wireguard::RuntimeStatus> applyHub(Context& context, const wireguard::HubConfig& fallback, ruvia::stop_token stop);
+ruvia::task<wireguard::RuntimeStatus> applyHub(Context& context, const std::optional<wireguard::HubConfig>& config, const wireguard::HubConfig& fallback, bool enabled, ruvia::stop_token stop);
 
 } // namespace peers
 

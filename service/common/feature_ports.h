@@ -132,7 +132,6 @@ struct VpnControlPort final {
     ruvia::task<void> (*syncEdgeRoutes)(ruvia::context&, const service::message::vpn::EdgeRouteSync&){};
     ruvia::task<service::message::vpn::RuntimeStatus> (*reconcile)(ruvia::context&){};
     ruvia::task<service::message::vpn::RuntimeStatus> (*reconcileFromWorker)(ruvia::web_worker_context&){};
-    ruvia::task<void> (*removePeer)(ruvia::context&, std::string_view){};
     ruvia::task<void> (*notifyEdgeCapability)(ruvia::web_worker_context&, const service::message::vpn::EdgeCapability&){};
     ruvia::task<void> (*notifyEdgeConfigResult)(ruvia::web_worker_context&, const service::message::vpn::EdgeConfigResult&){};
 

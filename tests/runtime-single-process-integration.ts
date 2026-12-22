@@ -1,9 +1,9 @@
 // One disposable local process must already be running with media and VPN enabled.
 import assert from 'node:assert/strict';
-import type { Subprocess } from 'bun';
 import { copyFile, link, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { basename, join } from 'node:path';
+import type { Subprocess } from 'bun';
 import { apiBase as base, databaseUrl, fixtureDirectory, redisUrl } from './architecture-fixture';
 
 const health = await fetch(`${base}/internal/health/ready`, { signal: AbortSignal.timeout(5000) });
@@ -44,14 +44,13 @@ async function stopChild(child: Subprocess): Promise<number> {
     }
 }
 
-// A real advisory-lock barrier must hold every Worker before any new reader
-// can observe the configuration projection. No Worker index is privileged.
+// Hold the first projection read. Only the claimant should reach PostgreSQL;
+// the other Worker must await the same result without holding a transaction.
 const engine = Bun.env.IOT_TEST_ENGINE;
 assert(engine, 'IOT_TEST_ENGINE is required');
 const directory = await mkdtemp(join(fixtureDirectory, 'startup-claim-'));
 const coordinator = new Bun.SQL(databaseUrl, { max: 1 });
 const redis = new Bun.RedisClient(redisUrl);
-const lock = 5282804697543808076n;
 let child: Subprocess<'ignore', 'pipe', 'pipe'> | undefined;
 let output: Promise<string> | undefined;
 let locked = false;
@@ -87,8 +86,9 @@ try {
     await writeFile(join(directory, '.env'), settings.join('\n'));
     const prefix = 'iot:v3:startup:configuration:';
     const before = new Set((await redis.send('KEYS', [prefix + '*'])) as string[]);
-    await coordinator`SELECT pg_advisory_lock(${String(lock)}::bigint)`;
+    await coordinator`BEGIN`;
     locked = true;
+    await coordinator`LOCK TABLE link IN ACCESS EXCLUSIVE MODE`;
     child = Bun.spawn([executable], { cwd: directory, stdout: 'pipe', stderr: 'pipe' });
     output = Promise.all([
         new Response(child.stdout).text(),
@@ -99,11 +99,12 @@ try {
         if (child.exitCode !== null) throw new Error(`startup process exited: ${await output}`);
         const [waiting] = await coordinator`
             SELECT count(*)::int AS count FROM pg_locks
-            WHERE locktype='advisory' AND NOT granted
-              AND classid=${String(lock >> 32n)}::oid
-              AND objid=${String(lock & 0xffffffffn)}::oid`;
-        if (waiting?.count === 2) break;
-        assert(Date.now() < deadline, 'both Workers did not wait on the startup claim');
+            WHERE locktype='relation' AND NOT granted AND relation='link'::regclass
+              AND database=(SELECT oid FROM pg_database WHERE datname=current_database())`;
+        const keys = (await redis.send('KEYS', [prefix + '*'])) as string[];
+        const claim = keys.find((key) => !before.has(key));
+        if (claim && (await redis.get(claim)) === 'running' && waiting?.count === 1) break;
+        assert(Date.now() < deadline, 'startup did not elect a single projection reader');
         await Bun.sleep(25);
     }
     const premature = await fetch(`http://127.0.0.1:${port}/internal/health/ready`, {
@@ -111,7 +112,7 @@ try {
     }).catch(() => undefined);
     assert.notEqual(premature?.status, 200, 'readers became ready before configuration projection');
     await premature?.body?.cancel();
-    await coordinator`SELECT pg_advisory_unlock(${String(lock)}::bigint)`;
+    await coordinator`COMMIT`;
     locked = false;
     for (;;) {
         if (child.exitCode !== null) throw new Error(`startup process exited: ${await output}`);
@@ -168,7 +169,7 @@ try {
     );
     console.log('PASS graceful SIGTERM joins Service and Collector Workers');
 } finally {
-    if (locked) await coordinator`SELECT pg_advisory_unlock(${String(lock)}::bigint)`;
+    if (locked) await coordinator`ROLLBACK`;
     if (child && child.exitCode === null) await stopChild(child);
     await output;
     redis.close();

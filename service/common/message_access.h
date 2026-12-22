@@ -4,8 +4,11 @@
 #include <array>
 #include <cstdint>
 #include <optional>
+#include <set>
+#include <stdexcept>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include <ruvia/decimal_text.h>
 #include <ruvia/model_json.h>
@@ -195,6 +198,10 @@ auto encodeEventPublication(const RedisChannelScope& scope, std::string_view eve
 } // namespace service::message::access::stream
 
 namespace service::message::access {
+
+inline std::string retryDeadlineChannel(const RedisChannelScope& scope) {
+    return scope.name({ "open-access:retry:deadline" });
+}
 
 // access.audit: open-access request audit forwarded by the module to the feature.
 RUVIA_MODEL(AuditRequest, RUVIA_OPTIONAL_FIELD(action, ruvia::model_string), RUVIA_OPTIONAL_FIELD(accessKeyId, ruvia::model_string), RUVIA_OPTIONAL_FIELD(method, ruvia::model_string), RUVIA_OPTIONAL_FIELD(target, ruvia::model_string), RUVIA_OPTIONAL_FIELD(requestIp, ruvia::model_string), RUVIA_OPTIONAL_FIELD(httpStatus, std::int64_t), RUVIA_OPTIONAL_FIELD(deviceId, ruvia::model_string), RUVIA_OPTIONAL_FIELD(requestPayload, ruvia::json_value), RUVIA_OPTIONAL_FIELD(responsePayload, ruvia::json_value));

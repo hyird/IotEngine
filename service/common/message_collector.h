@@ -229,6 +229,7 @@ inline std::optional<Point> decodePoint(std::string_view value) {
 
 namespace service::message::projection {
 inline constexpr std::string_view kRuntimeActiveVersionKey = "iot:config:runtime:active-version";
+inline constexpr std::string_view kRuntimePublicationKey = "iot:config:runtime:publication";
 inline constexpr std::string_view kRuntimeVersionsKey = "iot:config:runtime:versions";
 inline constexpr std::string_view kRuntimeVersionPrefix = "iot:config:runtime:";
 

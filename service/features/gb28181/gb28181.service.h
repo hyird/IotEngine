@@ -297,21 +297,6 @@ return acknowledged
 
 class GbProjectionService {
   public:
-    static ruvia::task<bool> projectionOwnerMatches(const ruvia::redis_executor& redis, std::string_view aggregateId, bool online, std::string_view ownerToken) {
-        if (ownerToken.empty()) {
-            co_return false;
-        }
-        const auto current = co_await redis.get(
-            control_protocol::stream::owner(aggregateId)
-        );
-        if (online) {
-            co_return current&& std::string_view(*current) == ownerToken;
-        }
-        // A legitimate offline event removes its owner key.  An old offline event
-        // must not overwrite a newer online owner.
-        co_return !current || std::string_view(*current) == ownerToken;
-    }
-
     // Configuration and media health are immutable for the process lifetime.
     // The Collector holding the SDK handle passes its ports and capabilities;
     // Service Workers and the media proxy read this projection instead of a
@@ -465,20 +450,47 @@ class GbProjectionService {
         }
     }
 
-    // The advisory lock serializes this check with projections of the same
-    // device; the owner key is read again under the lock so a newly acquired
-    // owner is never cleared.
+    // Serialize admission and finalization, not the Redis wait between them.
+    // A newer observation supersedes a pending ticket; the Stream PEL or the
+    // owner deadline then retries the losing operation against fresh state.
+    struct OwnerObservation {
+        std::string ticket;
+        bool matches{};
+    };
+
+    static ruvia::task<OwnerObservation> observeOwner(ruvia::web_worker_context& context, std::string_view identity, bool online = false, std::string_view token = {}) {
+        using Fence = persistence::OwnerFenceEntity;
+        OwnerObservation observation{ service::utils::nextUuid(context.worker_state<common::UuidV7State>()) };
+        co_await ruvia::db(context).in_transaction([identity, &observation](ruvia::db_transaction& transaction) -> ruvia::task<void> {
+            co_await ruvia::pg_transaction(transaction).advisory_lock(identity, service::message::lock::kGb28181OwnerSeed);
+            Fence fence;
+            fence.set<"identity">(identity).set<"ticket">(observation.ticket);
+            (void)co_await transaction.repository<Fence>().upsert(fence, Fence::column_name<"identity">());
+        });
+        const auto owner = co_await ruvia::redis(context).get(control_protocol::stream::owner(identity));
+        observation.matches = owner ? !token.empty() && *owner == token : !online;
+        co_return observation;
+    }
+
+    static ruvia::task<bool> consumeObservation(ruvia::db_transaction& transaction, std::string_view identity, const OwnerObservation& observation) {
+        using Fence = persistence::OwnerFenceEntity;
+        const auto result = co_await transaction.repository<Fence>().delete_by(Fence::column<"identity">() == identity && Fence::column<"ticket">() == std::string_view(observation.ticket));
+        if (!result.affected_rows()) {
+            throw std::runtime_error("GB28181 owner observation superseded");
+        }
+        co_return observation.matches;
+    }
+
     static ruvia::task<void> releaseUnownedDevice(ruvia::web_worker_context& context, std::string id) {
-        const auto ownerKey = control_protocol::stream::owner(id);
-        const bool released = co_await ruvia::db(context).in_transaction([&context, &id, &ownerKey](ruvia::db_transaction& transaction) -> ruvia::task<bool> {
-            co_await ruvia::pg_transaction(transaction).advisory_lock(id, service::message::lock::kGb28181OwnerSeed);
+        const auto observed = co_await observeOwner(context, id);
+        const bool released = co_await ruvia::db(context).in_transaction([&id, &observed](ruvia::db_transaction& transaction) -> ruvia::task<bool> {
+            if (!co_await consumeObservation(transaction, id, observed)) {
+                co_return false;
+            }
 
             auto currentQueryBuilder = transaction.template repository<service::gb28181::persistence::Gb28181DeviceEntity>().query_builder();
             currentQueryBuilder.select({ service::gb28181::persistence::Gb28181DeviceEntity::column<"online">().select() }).where((ruvia::db_expr::column(service::gb28181::persistence::Gb28181DeviceEntity::column_name<"id">()) == ruvia::db_expr::value(id))).lock({ .mode_ = ruvia::db_row_lock::update });
             if (!(co_await currentQueryBuilder.get_scalar<bool>()).value_or(false)) {
-                co_return false;
-            }
-            if (co_await ruvia::redis(context).get(ownerKey)) {
                 co_return false;
             }
 
@@ -497,16 +509,15 @@ class GbProjectionService {
         const auto& stream = target.stream;
         const auto& schema = target.schema;
         const auto identity = media::StreamStatus::identity(app, stream, schema);
-        const auto ownerKey = control_protocol::stream::owner(identity);
-        const bool released = co_await ruvia::db(context).in_transaction([&context, &identity, &app, &stream, &schema, &ownerKey](ruvia::db_transaction& transaction) -> ruvia::task<bool> {
-            co_await ruvia::pg_transaction(transaction).advisory_lock(identity, service::message::lock::kGb28181OwnerSeed);
+        const auto observed = co_await observeOwner(context, identity);
+        const bool released = co_await ruvia::db(context).in_transaction([&identity, &app, &stream, &schema, &observed](ruvia::db_transaction& transaction) -> ruvia::task<bool> {
+            if (!co_await consumeObservation(transaction, identity, observed)) {
+                co_return false;
+            }
 
             auto currentQueryBuilder = transaction.template repository<service::gb28181::persistence::Gb28181StreamEntity>().query_builder();
             currentQueryBuilder.select({ service::gb28181::persistence::Gb28181StreamEntity::column<"online">().select() }).where((ruvia::db_expr::column(service::gb28181::persistence::Gb28181StreamEntity::column_name<"app">()) == ruvia::db_expr::value(app))).and_where((ruvia::db_expr::column(service::gb28181::persistence::Gb28181StreamEntity::column_name<"stream">()) == ruvia::db_expr::value(stream))).and_where((ruvia::db_expr::column(service::gb28181::persistence::Gb28181StreamEntity::column_name<"schema">()) == ruvia::db_expr::value(schema))).lock({ .mode_ = ruvia::db_row_lock::update });
             if (!(co_await currentQueryBuilder.get_scalar<bool>()).value_or(false)) {
-                co_return false;
-            }
-            if (co_await ruvia::redis(context).get(ownerKey)) {
                 co_return false;
             }
 
@@ -675,28 +686,19 @@ class GbProjectionService {
         ruvia::web_worker_context& context,
         const device::Device& device,
         device::DeviceChangeSet changes,
-        std::string ownerKey,
-        std::string ownerToken,
-        std::string streamMessageId
+        std::string_view ownerToken,
+        std::string_view streamMessageId
     ) {
-        const auto result = co_await ruvia::db(context).in_transaction([&context, &device, &changes, &ownerKey, &ownerToken, &streamMessageId](ruvia::db_transaction& transaction) -> ruvia::task<ProjectionResult> {
-            co_await ruvia::pg_transaction(transaction).advisory_lock(device.id, service::message::lock::kGb28181OwnerSeed);
+        const auto observed = co_await observeOwner(context, device.id, device.online, ownerToken);
+        const auto result = co_await ruvia::db(context).in_transaction([&device, &changes, &observed, streamMessageId](ruvia::db_transaction& transaction) -> ruvia::task<ProjectionResult> {
+            if (!co_await consumeObservation(transaction, device.id, observed)) {
+                co_return ProjectionResult::OwnerChanged;
+            }
 
             auto cursorQueryBuilder = transaction.template repository<service::gb28181::persistence::Gb28181DeviceEntity>().query_builder();
             cursorQueryBuilder.select({ { "projection_cursor", (ruvia::db_expr::column(service::gb28181::persistence::Gb28181DeviceEntity::column_name<"projection_cursor">()) >= projectionCursor(streamMessageId)) } }).where((ruvia::db_expr::column(service::gb28181::persistence::Gb28181DeviceEntity::column_name<"id">()) == ruvia::db_expr::value(device.id))).lock({ .mode_ = ruvia::db_row_lock::update });
             if ((co_await cursorQueryBuilder.get_scalar<bool>()).value_or(false)) {
                 co_return ProjectionResult::AlreadyApplied;
-            }
-            const auto currentOwner = co_await ruvia::redis(context).get(ownerKey);
-            const bool ownerMatches = device.online
-                ? currentOwner &&
-                    std::string_view(*currentOwner) ==
-                        ownerToken
-                : !currentOwner ||
-                    std::string_view(*currentOwner) ==
-                        ownerToken;
-            if (!ownerMatches) {
-                co_return ProjectionResult::OwnerChanged;
             }
             const auto lastSeen = service::common::utcTimestamp(device.lastSeen);
 
@@ -786,30 +788,20 @@ class GbProjectionService {
     static ruvia::task<bool> applyStreamProjection(
         ruvia::web_worker_context& context,
         const media::StreamStatus& stream,
-        std::string ownerKey,
-        std::string ownerToken,
-        std::string streamMessageId
+        std::string_view ownerToken,
+        std::string_view streamMessageId
     ) {
-        const auto identity =
-            media::StreamStatus::identity(stream.app, stream.stream, stream.schema);
-        const auto result = co_await ruvia::db(context).in_transaction([&context, &identity, &stream, &ownerKey, &ownerToken, &streamMessageId](ruvia::db_transaction& transaction) -> ruvia::task<ProjectionResult> {
-            co_await ruvia::pg_transaction(transaction).advisory_lock(identity, service::message::lock::kGb28181OwnerSeed);
+        const auto identity = media::StreamStatus::identity(stream.app, stream.stream, stream.schema);
+        const auto observed = co_await observeOwner(context, identity, stream.online, ownerToken);
+        const auto result = co_await ruvia::db(context).in_transaction([&identity, &stream, &observed, streamMessageId](ruvia::db_transaction& transaction) -> ruvia::task<ProjectionResult> {
+            if (!co_await consumeObservation(transaction, identity, observed)) {
+                co_return ProjectionResult::OwnerChanged;
+            }
 
             auto cursorQueryBuilder = transaction.template repository<service::gb28181::persistence::Gb28181StreamEntity>().query_builder();
             cursorQueryBuilder.select({ { "projection_cursor", (ruvia::db_expr::column(service::gb28181::persistence::Gb28181StreamEntity::column_name<"projection_cursor">()) >= projectionCursor(streamMessageId)) } }).where((ruvia::db_expr::column(service::gb28181::persistence::Gb28181StreamEntity::column_name<"app">()) == ruvia::db_expr::value(stream.app))).and_where((ruvia::db_expr::column(service::gb28181::persistence::Gb28181StreamEntity::column_name<"stream">()) == ruvia::db_expr::value(stream.stream))).and_where((ruvia::db_expr::column(service::gb28181::persistence::Gb28181StreamEntity::column_name<"schema">()) == ruvia::db_expr::value(stream.schema))).lock({ .mode_ = ruvia::db_row_lock::update });
             if ((co_await cursorQueryBuilder.get_scalar<bool>()).value_or(false)) {
                 co_return ProjectionResult::AlreadyApplied;
-            }
-            const auto currentOwner = co_await ruvia::redis(context).get(ownerKey);
-            const bool ownerMatches = stream.online
-                ? currentOwner &&
-                    std::string_view(*currentOwner) ==
-                        ownerToken
-                : !currentOwner ||
-                    std::string_view(*currentOwner) ==
-                        ownerToken;
-            if (!ownerMatches) {
-                co_return ProjectionResult::OwnerChanged;
             }
 
             using Stream = persistence::Gb28181StreamEntity;

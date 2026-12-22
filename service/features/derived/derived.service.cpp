@@ -175,7 +175,7 @@ std::optional<DeviceCalculation> DerivedService::prepare(std::string_view device
         }
         sourceValues.push_back(std::move(value).value());
     }
-    auto definitions = common::orderDerivedPoints(parsed.value(), sourceValues);
+    auto definitions = orderDerivedPoints(parsed.value(), sourceValues);
     if (definitions.empty()) {
         return std::nullopt;
     }

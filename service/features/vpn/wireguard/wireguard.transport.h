@@ -25,9 +25,21 @@ class IWireGuardController {
     ) = 0;
 };
 
-// The interface is a per-host kernel resource. Each Worker thread owns its own
-// controller (netlink sockets are opened per call); every change is serialized
-// across Workers and instances by lock::kVpnReconciliation in the runtime.
+// Netlink has no fencing token. A non-blocking, process-lifetime-bounded
+// reservation covers the snapshot and its application even if the Redis
+// lease expires during a blocking kernel call.
+class KernelReservation final {
+  public:
+    KernelReservation();
+    ~KernelReservation();
+    KernelReservation(const KernelReservation&) = delete;
+    KernelReservation& operator=(const KernelReservation&) = delete;
+#ifdef __linux__
+  private:
+    int socket_{ -1 };
+#endif
+};
+
 IWireGuardController& controller();
 
 } // namespace service::vpn::wireguard

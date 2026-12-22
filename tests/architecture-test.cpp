@@ -1389,6 +1389,9 @@ void testStorageOwnership(const IncludeGraph& graph) {
             for (const auto name : { "co_await", "task_group", "enable_shared_from_this", "worker_pool", "worker_timer", "stop_source" }) {
                 requireFeatureRule(!containsWord(content, name), path, "common contract owns runtime state or executes I/O");
             }
+            for (const auto name : { "decodeMqttReport", "orderedDerivedPoints", "validateDeviceParameterDefinitions", "deviceParameterValueMatches" }) {
+                requireFeatureRule(!containsWord(content, name), path, "common contract implements protocol or business rules");
+            }
         }
         if (isModulePath(key)) {
             for (std::size_t i = 0; i < content.size(); ++i) {

@@ -7,7 +7,6 @@
 
 #include <ruvia/model_json.h>
 
-#include "service/common/advisory_lock.h"
 #include "service/common/message_envelope.h"
 #include "service/common/redis_scope.h"
 
@@ -86,6 +85,10 @@ inline std::string configRevisionKey(std::string_view nodeId) {
 
 inline std::string configDeliveryKey(std::string_view nodeId) {
     return "iot:edge:config-delivery:" + std::string(nodeId);
+}
+
+inline std::string configGenerationKey(std::string_view nodeId) {
+    return "iot:edge:config-generation:" + std::string(nodeId);
 }
 
 inline std::string commandQueueKey(std::string_view nodeId) {
@@ -176,7 +179,6 @@ inline constexpr std::string_view kStreamPrefix{ "iot:v3:edge:projector:" };
 inline constexpr std::string_view kLeasePrefix{ "iot:v3:edge:projector:lease:" };
 inline constexpr std::string_view kStreamRegistry{ "iot:v3:edge:projector:streams" };
 inline constexpr std::string_view kRecoveryDeadlines{ "iot:v3:edge:projector:deadlines" };
-inline constexpr std::int64_t kStartupLock = service::message::lock::kEdgeProjectorStartup;
 
 inline std::string startupKey(std::string_view instance) {
     return "iot:v3:edge:projector:startup:" + std::string(instance);

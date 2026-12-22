@@ -11,6 +11,7 @@
 
 #include "service/common/message_vpn.h"
 #include "service/common/redis_scope.h"
+#include "service/features/vpn/edge_config/edge_config.service.h"
 #include "service/features/vpn/wireguard/wireguard.config.h"
 #include "service/features/vpn/wireguard/wireguard.types.h"
 
@@ -43,20 +44,21 @@ class VpnHubService final {
     template <typename Context>
     ruvia::task<service::message::vpn::RuntimeStatus> reconcileStatus(Context& context, ruvia::stop_token stop = {});
 
-    ruvia::task<void> removePeer(ruvia::context& context, std::string_view publicKey, ruvia::stop_token stop = {});
-
     ruvia::task<void> notifyEdgeCapability(ruvia::web_worker_context& context, const service::message::vpn::EdgeCapability& request, ruvia::stop_token stop = {});
 
     ruvia::task<void> notifyEdgeConfigResult(ruvia::web_worker_context& context, const service::message::vpn::EdgeConfigResult& request, ruvia::stop_token stop = {});
 
   private:
     template <typename Context>
-    ruvia::task<void> updateSchedule(Context& context, std::string_view action, std::optional<std::int64_t> desktop = std::nullopt);
+    ruvia::task<void> updateSchedule(Context& context, std::string_view action, std::string_view owner = {}, std::optional<std::int64_t> desktop = std::nullopt, bool requireOwnership = false);
+
+    template <typename Context>
+    ruvia::task<std::string> claim(Context& context, bool dueOnly, ruvia::stop_token stop);
 
     ruvia::task<void> activateEdge(ruvia::web_worker_context& context, std::string_view nodeId, std::string_view publicKey, std::string_view sessionEpoch);
 
     template <typename Context>
-    ruvia::task<wireguard::RuntimeStatus> reconcile(Context& context, ruvia::stop_token stop = {});
+    ruvia::task<wireguard::RuntimeStatus> reconcile(Context& context, ruvia::stop_token stop, edge_config::Delivery delivery = {}, bool dueOnly = false);
 
     const wireguard::HubConfig fallback_;
     const std::string instanceId_;

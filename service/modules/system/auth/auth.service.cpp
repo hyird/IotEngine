@@ -74,18 +74,19 @@ class LoginRateLimiter final {
     }
 };
 
-ruvia::task<void> enqueueRevocation(ruvia::db_transaction& tx, service::common::UuidV7State& state, std::string_view kind, std::string_view id) {
-    using Event = service::common::entities::OutboxEventEntity;
-    Event event;
+using Revocation = service::common::entities::OutboxEventEntity;
+
+Revocation sessionRevocation(service::common::UuidV7State& state, std::string_view id) {
+    Revocation event;
     event.set<"id">(service::utils::nextUuid(state));
     event.set<"event_type">(service::message::live::kAuthRevoked);
-    event.set<"aggregate_type">(kind);
+    event.set<"aggregate_type">("session");
     event.set<"aggregate_id">(id);
     event.set<"action">("revoke");
     event.set<"schema_version">(1);
     event.set<"payload">("{}");
     event.set<"lane">(0);
-    (void)co_await tx.repository<Event>().insert(event);
+    return event;
 }
 
 ruvia::task<void> revokeSession(ruvia::db_transaction& tx, service::common::UuidV7State& state, const JwtPayload& payload) {
@@ -95,7 +96,8 @@ ruvia::task<void> revokeSession(ruvia::db_transaction& tx, service::common::Uuid
         .set(Session::column<"updated_at">().set_now())
         .where(Session::column<"id">() == payload.sessionId && Session::column<"user_id">() == payload.userId && Session::column<"revoked_at">().is_null());
     if ((co_await revoke.execute()).affected_rows() != 0) {
-        co_await enqueueRevocation(tx, state, "session", payload.sessionId);
+        const auto event = sessionRevocation(state, payload.sessionId);
+        (void)co_await tx.repository<Revocation>().insert(event);
     }
 }
 
@@ -166,16 +168,9 @@ ruvia::task<void> verifyActiveSessionDb(
     if (!ruvia::uuid::try_parse(check.sessionId) || !ruvia::uuid::try_parse(check.userId)) {
         service::common::fail(service::common::kTokenInvalidErrorCode, "Token 无效", 401);
     }
-    if (cache) {
-        if (cache->isKnownRevoked(check.userId, check.sessionId, check.authEpoch)) {
-            service::common::fail(service::common::kTokenInvalidErrorCode, "Token 已失效", 401);
-        }
-        if (const auto cachedEpoch = cache->lookupVerified(check.sessionId, check.userId, check.tokenVersion)) {
-            check.authEpoch = *cachedEpoch;
-            co_return;
-        }
+    if (cache && cache->isKnownRevoked(check.sessionId, check.authEpoch)) {
+        service::common::fail(service::common::kTokenInvalidErrorCode, "Token 已失效", 401);
     }
-    const auto verification = cache ? cache->beginVerification(check.userId) : AuthSessionCache::Verification{};
     using Session = entities::AuthSessionEntity;
     auto query = database.repository<Session>().query_builder("s");
     const auto expires = ruvia::pg_expr::extract(ruvia::pg_date_part::epoch, Session::column<"expires_at">("s").to_expr());
@@ -186,16 +181,21 @@ ruvia::task<void> verifyActiveSessionDb(
         .where(Session::column<"id">("s").to_expr() == sql::uuid(check.sessionId))
         .and_where(Session::column<"revoked_at">("s").is_null())
         .and_where(Session::column<"token_version">("s") == check.tokenVersion);
-    const auto ttl = co_await query.get_scalar<std::int64_t>();
-    if (!ttl || *ttl <= 0 || (check.expiresAt && std::chrono::system_clock::now() >= *check.expiresAt)) {
-        service::common::fail(service::common::kTokenInvalidErrorCode, "Token 已失效", 401);
-    }
-    if (cache) {
-        const auto lifetime = (std::min)(std::chrono::milliseconds(*ttl), std::chrono::duration_cast<std::chrono::milliseconds>(AuthSessionCache::kCacheTtl));
-        if (!cache->storeVerified(verification, check.sessionId, check.userId, check.tokenVersion, lifetime)) {
+    for (;;) {
+        const auto verification = cache ? cache->beginVerification() : AuthSessionCache::Verification{};
+        const auto started = std::chrono::steady_clock::now();
+        const auto ttl = co_await query.get_scalar<std::int64_t>();
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started);
+        if (!ttl || *ttl <= elapsed.count() || (check.expiresAt && std::chrono::system_clock::now() >= *check.expiresAt) ||
+            (cache && cache->isKnownRevoked(check.sessionId, verification.authEpoch))) {
             service::common::fail(service::common::kTokenInvalidErrorCode, "Token 已失效", 401);
         }
-        check.authEpoch = verification.userEpoch;
+        if (!cache || !cache->needsRecheck(verification)) {
+            check.authEpoch = verification.authEpoch;
+            co_return;
+        }
+        // A gap, legacy event or tombstone reclamation crossed this read.
+        // Do not accept its pre-invalidation snapshot.
     }
 }
 
@@ -539,28 +539,44 @@ ruvia::task<void> ResourceAcl::revokeGrant(
     }
 }
 
-ruvia::task<void> AuthService::revokeUserSessions(ruvia::db_transaction& tx, service::common::UuidV7State& state, std::string_view userId) {
+ruvia::task<std::vector<std::string>> AuthService::revokeUserSessions(ruvia::db_transaction& tx, service::common::UuidV7State& state, std::string_view userId) {
+    // The caller holds the account lock shared by login/refresh. RETURNING
+    // identifies exactly the sessions this transaction revoked, even if a
+    // logout raced it. A later login can never be a target of an outbox retry.
     using Session = entities::AuthSessionEntity;
-    const ruvia::db_assignment changes[]{
-        Session::column<"revoked_at">().set_now(),
-        Session::column<"updated_at">().set_now(),
-    };
-    (void)co_await tx.repository<Session>().update(
-        Session::column<"user_id">() == userId && Session::column<"revoked_at">().is_null(),
-        changes
-    );
-    co_await enqueueRevocation(tx, state, "user", userId);
+    auto revoke = tx.repository<Session>().update_builder();
+    revoke.set(Session::column<"revoked_at">().set_now())
+        .set(Session::column<"updated_at">().set_now())
+        .where(Session::column<"user_id">() == userId && Session::column<"revoked_at">().is_null())
+        .returning({ { "id", sql::text(Session::column<"id">().to_expr()) } });
+    auto ids = co_await revoke.get_scalars<std::string>();
+    constexpr std::size_t batchSize = 512;
+    std::vector<Revocation> events;
+    events.reserve((std::min)(ids.size(), batchSize));
+    for (const auto& id : ids) {
+        events.push_back(sessionRevocation(state, id));
+        if (events.size() == batchSize) {
+            (void)co_await tx.repository<Revocation>().insert(events);
+            events.clear();
+        }
+    }
+    if (!events.empty()) {
+        (void)co_await tx.repository<Revocation>().insert(events);
+    }
+    co_return ids;
 }
 
-void AuthService::invalidateLocal(ruvia::context& c, std::string_view kind, std::string_view targetId) {
+void AuthService::invalidateLocal(ruvia::context& c, std::span<const std::string> sessionIds) {
     if (const auto cache = sessionCache(c)) {
-        cache->applyRevocation(kind, targetId);
+        for (const auto& id : sessionIds) {
+            cache->applyRevocation("session", id);
+        }
     }
 }
 
 bool AuthService::isCachedSessionRevoked(ruvia::context& c, const service::middleware::AuthenticatedUser& user) {
     if (const auto cache = sessionCache(c)) {
-        return cache->isKnownRevoked(user.userId, user.sessionId, user.authEpoch);
+        return cache->isKnownRevoked(user.sessionId, user.authEpoch);
     }
     return false;
 }
@@ -768,7 +784,7 @@ ruvia::task<LoginResultDto> AuthService::refresh(ruvia::context& c, const Refres
     if (const auto* failure = std::get_if<RefreshFailure>(&rotation)) {
         std::string_view message = "刷新令牌无效";
         if (*failure != RefreshFailure::Missing) {
-            invalidateLocal(c, "session", payload.sessionId);
+            invalidateLocal(c, { &payload.sessionId, 1 });
             co_await service::system::OutboxService::notifyCommitted(c);
             message = *failure == RefreshFailure::Conflict ? "刷新令牌并发冲突，会话已注销" : "刷新令牌无效或已失效";
         }
@@ -795,7 +811,7 @@ ruvia::task<void> AuthService::logout(ruvia::context& c) {
     co_await ruvia::db(c).in_transaction([&c, &payload](ruvia::db_transaction& tx) {
         return revokeSession(tx, c.worker_state<service::common::UuidV7State>(), payload);
     });
-    invalidateLocal(c, "session", payload.sessionId);
+    invalidateLocal(c, { &payload.sessionId, 1 });
     co_await service::system::OutboxService::notifyCommitted(c);
 }
 

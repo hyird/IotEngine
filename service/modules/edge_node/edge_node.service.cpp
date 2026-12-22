@@ -448,13 +448,20 @@ const service::middleware::AuthPort& debugAuth(ruvia::upgraded_context& context)
     return auth;
 }
 
-service::middleware::AccessTokenCheck debugPrincipal(ruvia::upgraded_context& context, std::string_view token) {
-    auto principal = debugAuth(context).verifyUpgradedAccessToken(context, token);
-    if (principal.state != service::middleware::AccessTokenState::valid) {
-        const bool expired = principal.state == service::middleware::AccessTokenState::expired;
-        throw debug::EventError(expired ? 11005 : 11006, expired ? "登录已过期" : "登录令牌无效");
+void requireDebugPrincipal(const service::middleware::AccessTokenCheck& principal) {
+    using State = service::middleware::AccessTokenState;
+    if (principal.state == State::expired || (principal.expiresAt && *principal.expiresAt <= std::chrono::system_clock::now())) {
+        throw debug::EventError(11005, "登录已过期");
     }
-    return principal;
+    if (principal.state != State::valid) {
+        throw debug::EventError(11006, "登录令牌无效");
+    }
+}
+
+ruvia::task<service::middleware::AccessTokenCheck> debugPrincipal(ruvia::upgraded_context& context, service::middleware::AccessTokenCheck principal) {
+    requireDebugPrincipal(principal);
+    co_await debugAuth(context).verifyUpgradedSession(context, principal);
+    co_return principal;
 }
 
 ruvia::task<void> applyEdgeNodeScope(service::middleware::RequestContext& c, ruvia::db_query_builder<entities::EdgeNodeEntity>& builder) {
@@ -2746,15 +2753,12 @@ ruvia::task<void> EdgeService::finishFirmwareUpload(
 ruvia::task<debug::EventResult> EdgeService::authenticateDebugConnection(debug::EventContext& c, const DebugAuthenticationBody& body) {
     const auto revision = c.identity.revision;
     const auto token = body.get<"token">().view();
-    auto principal = debugPrincipal(c.connection, token);
     const auto& auth = debugAuth(c.connection);
-    co_await auth.verifyUpgradedSession(c.connection, principal);
-    c.userId = std::move(principal.userId);
-    (void)co_await auth.currentUserSnapshot(c);
+    auto principal = co_await debugPrincipal(c.connection, auth.verifyUpgradedAccessToken(c.connection, token));
     if (c.stop.stop_requested() || c.identity.revision != revision) {
         throw debug::EventError(10002, "认证操作已取消或会话已变更");
     }
-    c.identity.accessToken.assign(token);
+    c.identity.principal = std::move(principal);
     ++c.identity.revision;
     co_return debug::EventResult{ "null", {}, true };
 }
@@ -3243,7 +3247,7 @@ ruvia::task<void> EdgeService::setLogLevel(service::middleware::RequestContext& 
 // ===== DebugConnection =====
 
 DebugConnection::DebugConnection(ruvia::upgraded_context& context, ruvia::websocket& socket, const debug::EventRegistry<debug::EventContext>& registry)
-    : context_(context), socket_(socket), writeFinished_(context.worker()), tasks_(context.worker()), stop_({ context.stop_token(), tasks_.token() }),
+    : context_(context), socket_(socket), writeFinished_(context.worker()), authWake_(context.worker()), tasks_(context.worker()), stop_({ context.stop_token(), tasks_.token() }),
       registry_(registry),
       identity_{ service::utils::nextUuid(context.worker_state<service::common::UuidV7State>()) } {}
 
@@ -3253,17 +3257,27 @@ ruvia::task<void> DebugConnection::run() {
     if (!hub) {
         throw std::runtime_error("edge debug authorization watcher requires the Worker live port");
     }
-    const auto authTopic = service::message::live::channel(context_.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, service::message::live::topic::kAuth);
-    service::utils::WorkerWake authWake(context_.worker());
+    const auto& scope = context_.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels;
+    const auto revokeTopic = service::message::live::authRevokeChannel(scope);
     service::utils::WorkerWake authConfirm(context_.worker());
     const auto authWatcher = hub->watch(
-        std::vector<std::string>{ authTopic },
-        [&authWake](std::string_view, std::string_view) {
-            authWake.notify();
+        { service::message::live::channel(scope, service::message::live::topic::kAuth), revokeTopic },
+        [this, &revokeTopic](std::string_view channel, std::string_view payload) {
+            if (channel == revokeTopic) {
+                const auto event = service::message::live::decodeAuthRevoke(payload);
+                auto& principal = identity_.principal;
+                if (!event.matches(principal.userId, principal.sessionId)) {
+                    return;
+                }
+                if (event.kind != "user") {
+                    principal.state = service::middleware::AccessTokenState::invalid;
+                }
+            }
+            authWake_.notify();
         },
-        [&authWake, &authConfirm](bool) {
+        [this, &authConfirm](bool) {
             authConfirm.notify();
-            authWake.notify();
+            authWake_.notify();
         }
     );
     while (!authWatcher->confirmed()) {
@@ -3277,8 +3291,7 @@ ruvia::task<void> DebugConnection::run() {
     }
     bool malformed = false;
     try {
-        tasks_.spawn(watchResourceAuthorization(authWake, authConfirm, *authWatcher));
-        tasks_.spawn(watchTokenExpiry());
+        tasks_.spawn(watchResourceAuthorization(authConfirm, *authWatcher));
         while (!closing_) {
             auto frame = co_await socket_.read();
             if (!frame || closing_) {
@@ -3302,7 +3315,6 @@ ruvia::task<void> DebugConnection::run() {
     }
     operations_.clear();
     co_await closeResources({});
-    identity_.accessToken.clear();
 }
 
 ruvia::task<void> DebugConnection::close(ruvia::websocket_close_options options) {
@@ -3413,7 +3425,7 @@ ruvia::task<void> DebugConnection::execute(std::shared_ptr<debug::Operation> ope
     try {
         if (subscription) {
             (void)registry_.policy(request.event);
-            if (identity_.accessToken.empty()) {
+            if (identity_.principal.sessionId.empty()) {
                 throw debug::EventError(11004, "未登录");
             }
             const auto document = std::move(ruvia::json_value::parse(request.data)).value();
@@ -3471,17 +3483,19 @@ ruvia::task<void> DebugConnection::execute(std::shared_ptr<debug::Operation> ope
                 debug::EventContext event(context_, identity_, request, stop, resources_, operation->state);
                 const auto policy = registry_.policy(request.event);
                 if (policy.authenticated) {
-                    if (identity_.accessToken.empty()) {
+                    if (identity_.principal.sessionId.empty()) {
                         throw debug::EventError(11004, "未登录");
                     }
-                    event.userId = debugPrincipal(context_, identity_.accessToken).userId;
+                    event.userId = (co_await debugPrincipal(context_, identity_.principal)).userId;
                     if (!policy.permission.empty()) {
                         co_await service::middleware::authPort(event).requirePermission(event, event.userId, policy.permission);
                     }
                     if (stop.stop_requested() || identity_.revision != revision) {
                         break;
                     }
+                    requireDebugPrincipal(identity_.principal);
                 }
+                const auto previousSession = policy.authenticated ? std::string{} : identity_.principal.sessionId;
                 auto result = co_await registry_.invoke(event);
                 if (!resultStop) {
                     resultLifetime = result.lifetime;
@@ -3503,13 +3517,16 @@ ruvia::task<void> DebugConnection::execute(std::shared_ptr<debug::Operation> ope
                             pending->stop.request_stop();
                         }
                     }
-                    std::string owner;
-                    if (!identity_.accessToken.empty()) {
-                        owner = debugPrincipal(context_, identity_.accessToken).userId;
-                    }
-                    co_await closeResources(owner);
+                    // Refresh can retain resources, a different login cannot
+                    // inherit them even when the user id is unchanged.
+                    const auto& principal = identity_.principal;
+                    co_await closeResources(previousSession == principal.sessionId ? std::string_view(principal.userId) : std::string_view{});
+                    authWake_.notify();
                 }
                 if (first || result.incremental || previous != result.data) {
+                    if (policy.authenticated) {
+                        requireDebugPrincipal(identity_.principal);
+                    }
                     co_await reply(request.id, result.data, stop);
                 }
                 first = false;
@@ -3608,7 +3625,6 @@ ruvia::task<void> DebugConnection::closeResources(std::string_view retainedOwner
 }
 
 ruvia::task<void> DebugConnection::watchResourceAuthorization(
-    service::utils::WorkerWake& wake,
     service::utils::WorkerWake& confirmWake,
     const service::common::LivePort::Watcher& watcher
 ) {
@@ -3627,7 +3643,20 @@ ruvia::task<void> DebugConnection::watchResourceAuthorization(
                     break;
                 }
             } else {
-                const auto status = co_await wake.wait({ .stop_token_ = stop });
+                ruvia::operation_options options{ .stop_token_ = stop };
+                auto& principal = identity_.principal;
+                if (principal.state == service::middleware::AccessTokenState::valid && principal.expiresAt) {
+                    options.timeout_ = ruvia::operation_timeout::try_from_value(*principal.expiresAt - std::chrono::system_clock::now());
+                    if (!options.timeout_) {
+                        principal.state = service::middleware::AccessTokenState::expired;
+                        co_await closeResources({});
+                        continue;
+                    }
+                }
+                const auto status = co_await authWake_.wait(std::move(options));
+                if (status == ruvia::wait_status::timed_out) {
+                    continue;
+                }
                 if (status != ruvia::wait_status::value || stop.stop_requested()) {
                     break;
                 }
@@ -3644,7 +3673,10 @@ ruvia::task<void> DebugConnection::watchResourceAuthorization(
             debug::EventContext event(context_, identity_, request, stop_.token(), resources_, state);
             bool denied = false;
             try {
-                event.userId = debugPrincipal(context_, identity_.accessToken).userId;
+                event.userId = (co_await debugPrincipal(context_, identity_.principal)).userId;
+                if (identity_.revision != revision || stop.stop_requested()) {
+                    continue;
+                }
                 std::unordered_set<std::string> permissions;
                 for (const auto& [id, resource] : resources_) {
                     permissions.insert(resource->permission);
@@ -3673,25 +3705,6 @@ ruvia::task<void> DebugConnection::watchResourceAuthorization(
     if (!stop.stop_requested()) {
         co_await closeResources({});
         co_await close({ .code_ = ruvia::websocket_close_status::internal_error, .reason_ = "authorization subscription ended" });
-    }
-}
-
-ruvia::task<void> DebugConnection::watchTokenExpiry() {
-    const auto stop = tasks_.token();
-    while (co_await ruvia::sleep_for(context_.worker(), std::chrono::seconds(15), stop) == ruvia::sleep_status::elapsed) {
-        if (identity_.accessToken.empty()) {
-            continue;
-        }
-        bool expired = false;
-        try {
-            expired = debugAuth(context_).verifyUpgradedAccessToken(context_, identity_.accessToken).state != service::middleware::AccessTokenState::valid;
-        } catch (const std::exception& error) {
-            LOG_DEBUG << "edge debug authorization expired: " << error.what();
-            expired = true;
-        }
-        if (expired) {
-            co_await closeResources({});
-        }
     }
 }
 

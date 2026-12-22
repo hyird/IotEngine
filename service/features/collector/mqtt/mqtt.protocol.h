@@ -37,22 +37,7 @@ inline void text(Bytes& bytes, std::string_view value) {
     bytes.insert(bytes.end(), value.begin(), value.end());
 }
 
-inline std::string deviceTopic(std::string_view input, const ruvia::json_value& properties, bool filter = false, bool controlPoints = false) {
-    auto topic = service::common::mqttPropertyTopic(input, properties, controlPoints);
-    if (topic.empty() || !validText(topic) || (!filter && topic.find_first_of("+#") != std::string::npos)) {
-        throw std::invalid_argument("MQTT topic must be a concrete UTF-8 topic");
-    }
-    if (filter) {
-        const auto levels = service::utils::splitPayload(topic, "/");
-        for (std::size_t i = 0; i < levels.size(); ++i) {
-            if ((levels[i].find('+') != std::string_view::npos && levels[i] != "+") ||
-                (levels[i].find('#') != std::string_view::npos && (levels[i] != "#" || i + 1 != levels.size()))) {
-                throw std::invalid_argument("invalid MQTT topic filter");
-            }
-        }
-    }
-    return topic;
-}
+[[nodiscard]] common::MqttReportPort reportPort();
 
 inline Bytes packet(std::uint8_t header, std::string_view body) {
     const auto encoded = service::utils::mqtt::packet(header, body);
