@@ -1,4 +1,7 @@
-import { Descriptions, Drawer, Space, Tag, Typography } from 'antd';
+import { CopyText } from '@/components/ui/copy_text';
+import { Drawer } from '@/components/ui/dialog';
+import { DetailsList } from '@/components/ui/panel';
+import { StatusChip } from '@/components/ui/status';
 import { formatDateTime } from '@/utils/date_time';
 import { eventMeta } from '../delivery/events';
 import { renderDeviceIdentity } from '../keys/device_scope';
@@ -15,17 +18,18 @@ function JsonPayloadCard({
     emptyText?: string;
 }) {
     return (
-        <div className="rounded-xl border border-slate-200 bg-slate-50 p-4">
-            <div className="mb-3 text-sm font-medium text-slate-800">{title}</div>
+        <div className="rounded-xl border border-separator bg-surface-secondary p-4">
+            <div className="mb-3 text-sm font-medium text-foreground">{title}</div>
             {content ? (
-                <Typography.Paragraph
-                    copyable={{ text: content, tooltips: ['复制内容', '已复制'] }}
-                    className="!mb-0 max-h-[360px] overflow-auto whitespace-pre-wrap rounded-lg bg-slate-950 p-3 font-mono text-xs !text-slate-100"
+                <CopyText
+                    text={content}
+                    label="复制内容"
+                    className="!mb-0 max-h-[360px] overflow-auto whitespace-pre-wrap rounded-lg bg-console p-3 font-mono text-xs !text-inverse"
                 >
                     {content}
-                </Typography.Paragraph>
+                </CopyText>
             ) : (
-                <div className="rounded-lg bg-white px-3 py-6 text-center text-sm text-slate-400">
+                <div className="rounded-lg bg-surface px-3 py-6 text-center text-sm text-muted">
                     {emptyText}
                 </div>
             )}
@@ -63,9 +67,8 @@ export function AccessLogDetailDrawer({
         >
             {selectedLog && (
                 <div className="space-y-4">
-                    <Descriptions
+                    <DetailsList
                         bordered
-                        size="small"
                         column={{ xs: 1, sm: 2 }}
                         items={[
                             {
@@ -77,8 +80,8 @@ export function AccessLogDetailDrawer({
                                 key: 'status',
                                 label: '结果',
                                 children: (
-                                    <Space size={8} wrap>
-                                        <Tag
+                                    <div className="inline-flex flex-wrap items-center gap-2">
+                                        <StatusChip
                                             color={
                                                 selectedLog.status === 'success'
                                                     ? 'success'
@@ -86,13 +89,13 @@ export function AccessLogDetailDrawer({
                                             }
                                         >
                                             {selectedLog.status === 'success' ? '成功' : '失败'}
-                                        </Tag>
+                                        </StatusChip>
                                         <span>
                                             {selectedLog.action === 'mqtt'
                                                 ? 'MQTT / QoS 1'
                                                 : `HTTP ${selectedLog.httpStatus ?? '--'}`}
                                         </span>
-                                    </Space>
+                                    </div>
                                 ),
                             },
                             {
@@ -109,11 +112,11 @@ export function AccessLogDetailDrawer({
                                 key: 'direction',
                                 label: '来源',
                                 children: (
-                                    <Tag
+                                    <StatusChip
                                         color={selectedLog.direction === 'pull' ? 'blue' : 'purple'}
                                     >
                                         {selectedLog.direction === 'pull' ? '主动调用' : '事件推送'}
-                                    </Tag>
+                                    </StatusChip>
                                 ),
                             },
                             {
@@ -125,9 +128,9 @@ export function AccessLogDetailDrawer({
                                 key: 'eventType',
                                 label: '事件',
                                 children: selectedLog.eventType ? (
-                                    <Tag color={selectedEvent?.color ?? 'default'}>
+                                    <StatusChip color={selectedEvent?.color ?? 'default'}>
                                         {selectedEvent?.label ?? selectedLog.eventType}
-                                    </Tag>
+                                    </StatusChip>
                                 ) : (
                                     '--'
                                 ),

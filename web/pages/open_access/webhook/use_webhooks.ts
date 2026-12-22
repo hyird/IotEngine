@@ -75,7 +75,12 @@ export function useWebhooks(active: boolean, accessKeys: Access.KeyItem[]) {
             eventTypes: values.eventTypes,
             secret: secret || undefined,
         };
-        const validated = validateForm(editor.form, webhookSaveSchema, payload);
+        const validated = validateForm(editor.form, webhookSaveSchema, payload, (path) => {
+            if (path[0] !== 'headers' || typeof path[1] !== 'string') return path;
+            const index = values.headers?.findIndex((item) => item.key.trim() === path[1]) ?? -1;
+            if (index < 0) return path;
+            return ['headers', index, /[\r\n]/.test(headers[path[1]]) ? 'value' : 'key'];
+        });
         if (!validated) return;
         const options = { onSuccess: editor.close };
         if (editor.editing)

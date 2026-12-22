@@ -1,14 +1,13 @@
 import { expect, test } from 'bun:test';
 import { QueryClient } from '@tanstack/react-query';
-import { Form } from 'antd';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { resolveFormModalStyles } from '../../../web/components/form_modal';
-import { HelpTip } from '../../../web/components/help_tip';
-import { LiveQueryError } from '../../../web/components/live_query_error';
-import { PageContainer } from '../../../web/components/page_container';
-import { APP_PALETTE, appTheme } from '../../../web/config/theme';
-import { snapshotCacheObserver } from '../../../web/hooks/use_snapshot_query';
-import { PointAccessFields } from '../../../web/pages/protocol/shared/point_access_fields';
+import { resolveFormModalStyles } from '@/components/form_modal';
+import { HelpTip } from '@/components/help_tip';
+import { LiveQueryError } from '@/components/live_query_error';
+import { PageContainer } from '@/components/page_container';
+import { Form } from '@/components/ui/form';
+import { snapshotCacheObserver } from '@/hooks/use_snapshot_query';
+import { PointAccessFields } from '@/pages/protocol/shared/point_access_fields';
 
 test('PointAccessFields places visible switch in the first column when writable is hidden', () => {
     const readOnlyMarkup = renderToStaticMarkup(
@@ -44,20 +43,16 @@ test('PageContainer renders a flex-col body and LiveQueryError reserves bottom s
 });
 
 test('FormModal lets caller styles override defaults and uses maxHeight instead of fixed height', () => {
-    const token = { colorBgContainer: '#ffffff', colorSplit: '#f0f0f0' };
-    const customStyles = resolveFormModalStyles(
-        {
-            container: { height: 'min(720px, 90dvh)' },
-            body: { overflow: 'hidden', padding: 12 },
-        },
-        token
-    ) as Record<string, Record<string, unknown>>;
+    const customStyles = resolveFormModalStyles({
+        container: { height: 'min(720px, 90dvh)' },
+        body: { overflow: 'hidden', padding: 12 },
+    }) as Record<string, Record<string, unknown>>;
     expect(customStyles.container.maxHeight).toBe('min(720px, 90dvh)');
     expect(customStyles.container.height).toBe('min(720px, 90dvh)');
     expect(customStyles.body.overflow).toBe('hidden');
     expect(customStyles.body.padding).toBe(12);
 
-    const compactStyles = resolveFormModalStyles(undefined, token) as Record<
+    const compactStyles = resolveFormModalStyles(undefined) as Record<
         string,
         Record<string, unknown>
     >;
@@ -75,17 +70,10 @@ test('LiveQueryError hides when error is null and renders retry feedback when pr
     expect(markup).toContain('会话已断开');
 });
 
-test('appTheme exposes unified Slate neutrals and single precision cobalt accent', () => {
-    expect(appTheme.token?.colorPrimary).toBe(APP_PALETTE.primary);
-    expect(appTheme.token?.colorBgLayout).toBe(APP_PALETTE.canvas);
-    expect(appTheme.token?.colorText).toBe(APP_PALETTE.textPrimary);
-    expect(appTheme.token?.colorText).not.toBe('#000000');
-});
-
-test('HelpTip renders an accessible question-circle button with tooltip label', () => {
+test('HelpTip renders an accessible help button with tooltip label', () => {
     const markup = renderToStaticMarkup(<HelpTip title="选择节点筛选直属部门" />);
     expect(markup).toContain('aria-label="选择节点筛选直属部门"');
-    expect(markup).toContain('anticon-question-circle');
+    expect(markup).toContain('<button');
 });
 
 test('snapshotCacheObserver keeps latest realtime value across streamKey re-subscriptions on one cache key', () => {

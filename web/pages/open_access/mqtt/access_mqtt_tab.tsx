@@ -1,7 +1,9 @@
-import { Alert, App, Button, Space, Table, Typography } from 'antd';
-import type { ColumnsType } from 'antd/es/table';
+import { Button } from '@heroui/react/button';
 import { useMemo } from 'react';
 import { StatusTag } from '@/components/status_tag';
+import { type ColumnsType, DataTable } from '@/components/ui/data_table';
+import { dialog } from '@/components/ui/dialog';
+import { Notice } from '@/components/ui/feedback';
 import { formatDateTime } from '@/utils/date_time';
 import { renderEventTypes } from '../delivery/events';
 import type { Access } from '../open_access.types';
@@ -25,7 +27,6 @@ export function AccessMqttTab({
     onEdit: (row: Access.MqttItem) => void;
     onDelete: (id: string) => Promise<void>;
 }) {
-    const { modal } = App.useApp();
     const filteredMqtt = useMemo(() => {
         const keyword = search.trim().toLowerCase();
         if (!keyword) return items;
@@ -43,7 +44,7 @@ export function AccessMqttTab({
             render: (_, row) => (
                 <>
                     <div>{row.name}</div>
-                    <Typography.Text type="secondary">{row.accessKeyName}</Typography.Text>
+                    <span className="text-muted">{row.accessKeyName}</span>
                 </>
             ),
         },
@@ -54,7 +55,7 @@ export function AccessMqttTab({
             render: (_, row) => (
                 <>
                     <div className="break-all">{row.brokerUrl}</div>
-                    <Typography.Text type="secondary">{'iot/{deviceId}（固定）'}</Typography.Text>
+                    <span className="text-muted">{'iot/{deviceId}（固定）'}</span>
                 </>
             ),
         },
@@ -79,18 +80,17 @@ export function AccessMqttTab({
             width: 160,
             fixed: fixedActions ? 'right' : undefined,
             render: (_, row) => (
-                <Space>
+                <div className="inline-flex items-center gap-2">
                     {canEdit && (
-                        <Button type="link" onClick={() => onEdit(row)}>
+                        <Button className="text-accent" variant="ghost" onPress={() => onEdit(row)}>
                             编辑
                         </Button>
                     )}
                     {canDelete && (
                         <Button
-                            type="link"
-                            danger
-                            onClick={() =>
-                                modal.confirm({
+                            variant="danger-soft"
+                            onPress={() =>
+                                dialog.confirm({
                                     title: '删除 MQTT 推送？',
                                     content: row.name,
                                     okButtonProps: { danger: true },
@@ -101,19 +101,19 @@ export function AccessMqttTab({
                             删除
                         </Button>
                     )}
-                </Space>
+                </div>
             ),
         },
     ];
     return (
         <div className="space-y-4">
-            <Alert
+            <Notice
                 type="info"
                 showIcon
                 title="MQTT 事件推送"
                 description="推送授权设备的数据、图片、命令状态和告警。QoS 1 确认成功后完成投递，失败自动重试；可手动刷新查看结果。"
             />
-            <Table<Access.MqttItem>
+            <DataTable<Access.MqttItem>
                 rowKey="id"
                 columns={mqttColumns}
                 loading={loading}

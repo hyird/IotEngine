@@ -1,4 +1,5 @@
-import { Tag, Tooltip } from 'antd';
+import { Tooltip } from '@/components/ui/popover';
+import { StatusChip } from '@/components/ui/status';
 import { formatDateTime } from '@/utils/date_time';
 import type { Link } from '../../link/link.types';
 import type { Device, EdgeStatus } from '../device.types';
@@ -101,30 +102,30 @@ export function DeviceConnection({ device, link }: { device: Device.Overview; li
             <div className="flex w-full min-w-0 flex-wrap items-center gap-1">
                 {device.edge_node_id ? (
                     <>
-                        <Tag
+                        <StatusChip
                             color="blue"
                             className="!mr-0 !rounded !px-1.5 !py-0 !text-[11px] !leading-[18px]"
                         >
                             边缘：{edgeNodeLabel(device)}
-                        </Tag>
-                        <Tag
+                        </StatusChip>
+                        <StatusChip
                             color="cyan"
                             className="!mr-0 !rounded !px-1.5 !py-0 !text-[11px] !leading-[18px]"
                         >
                             {edgeEndpointLabel(device)}
-                        </Tag>
+                        </StatusChip>
                     </>
                 ) : (
-                    <Tag
+                    <StatusChip
                         color="blue"
                         className="!mr-0 !rounded !px-1.5 !py-0 !text-[11px] !leading-[18px]"
                     >
                         {device.link_name || '未绑定连接'}
-                    </Tag>
+                    </StatusChip>
                 )}
                 {isTcp && (
                     <Tooltip title={tcpStatus?.reason || undefined}>
-                        <Tag
+                        <StatusChip
                             color={tcpStateColor(tcpStatus)}
                             className="!mr-0 !rounded !px-1.5 !py-0 !text-[11px] !leading-[18px]"
                         >
@@ -132,26 +133,26 @@ export function DeviceConnection({ device, link }: { device: Device.Overview; li
                                 tcpStatus,
                                 device.edge_node_id ? device.edge_mode : device.link_mode
                             )}
-                        </Tag>
+                        </StatusChip>
                     </Tooltip>
                 )}
                 {registrationConfigured && (
-                    <Tag
+                    <StatusChip
                         color={device.connected ? 'green' : 'default'}
                         className="!mr-0 !rounded !px-1.5 !py-0 !text-[11px] !leading-[18px]"
                     >
                         注册：{device.connected ? '已注册' : '未注册'}
-                    </Tag>
+                    </StatusChip>
                 )}
-                <Tag
+                <StatusChip
                     color="purple"
                     className="!mr-0 !rounded !px-1.5 !py-0 !text-[11px] !leading-[18px]"
                 >
                     {device.protocol_name || device.protocol_type || '未配置协议'}
-                </Tag>
+                </StatusChip>
             </div>
             <div
-                className="truncate text-[11px] leading-3.5 text-slate-400"
+                className="truncate text-[11px] leading-3.5 text-muted"
                 title={`上报时间：${reportTime}`}
             >
                 上报时间：{reportTime}

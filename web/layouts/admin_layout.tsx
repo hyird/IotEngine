@@ -1,66 +1,51 @@
+import { Button, Drawer, Dropdown, Spinner } from '@heroui/react';
+import { Sidebar, useSidebar } from '@heroui-pro/react/sidebar';
 import {
-    AlertOutlined,
-    ApartmentOutlined,
-    ApiOutlined,
-    AppstoreOutlined,
-    CloudServerOutlined,
-    ClusterOutlined,
-    DownOutlined,
-    HddOutlined,
-    LinkOutlined,
-    LogoutOutlined,
-    MenuFoldOutlined,
-    MenuUnfoldOutlined,
-    SafetyCertificateOutlined,
-    SettingOutlined,
-    SyncOutlined,
-    UserOutlined,
-    VideoCameraOutlined,
-} from '@ant-design/icons';
-import {
-    Avatar,
-    Breadcrumb,
-    Button,
-    Dropdown,
-    Layout,
-    Menu,
-    type MenuProps,
-    Space,
-    Spin,
-    theme,
-} from 'antd';
-import { type ReactNode, useMemo, useState } from 'react';
+    BellRing,
+    ChevronDown,
+    HardDrive,
+    Link2,
+    LogOut,
+    type LucideIcon,
+    Network,
+    Plug,
+    RefreshCw,
+    Server,
+    Settings,
+    ShieldCheck,
+    UserRound,
+    Video,
+    Workflow,
+} from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
 import { Outlet, useLocation, useNavigate } from 'react-router-dom';
-import { APP_NAME } from '@/config/app';
-import { APP_PALETTE } from '@/config/theme';
+import { Brand } from '@/components/brand';
+import { ThemeMenu } from '@/components/theme_menu';
 import { usePermissions } from '@/hooks/use_permission';
 import {
-    expandedMenuKeys,
     getVisibleNavigationGroups,
     type NavigationFeatures,
+    type NavigationGroup,
     type NavigationIcon,
     navigationGroups,
 } from '@/routes/navigation';
 import type { SessionUser } from '@/types/session';
 
-const { Header, Sider, Content } = Layout;
-
-const navigationIcons: Record<NavigationIcon, ReactNode> = {
-    link: <LinkOutlined />,
-    edge_node: <CloudServerOutlined />,
-    protocol: <ClusterOutlined />,
-    device: <HddOutlined />,
-    alert: <AlertOutlined />,
-    sync: <SyncOutlined />,
-    gb28181: <VideoCameraOutlined />,
-    open_access: <ApiOutlined />,
-    system: <SettingOutlined />,
-    role: <SafetyCertificateOutlined />,
-    dept: <ApartmentOutlined />,
-    user: <UserOutlined />,
+const icons: Record<NavigationIcon, LucideIcon> = {
+    link: Link2,
+    edge_node: Server,
+    protocol: Workflow,
+    device: HardDrive,
+    alert: BellRing,
+    sync: RefreshCw,
+    gb28181: Video,
+    open_access: Plug,
+    system: Settings,
+    role: ShieldCheck,
+    dept: Network,
+    user: UserRound,
 };
 
-/** 会话与功能开关由路由层注入，布局不依赖页面 Service。 */
 export interface AdminLayoutProps {
     user?: SessionUser;
     userLoading: boolean;
@@ -68,254 +53,216 @@ export interface AdminLayoutProps {
     onLogout: () => void;
 }
 
-export default function AdminLayout({ user, userLoading, features, onLogout }: AdminLayoutProps) {
-    const [collapsed, setCollapsed] = useState(false);
-    const [breadcrumbOpen, setBreadcrumbOpen] = useState(false);
+function Navigation({ groups, path }: { groups: NavigationGroup[]; path: string }) {
+    const { isMobile, isOpen, setOpen } = useSidebar();
+    const activeGroup = groups.find((group) =>
+        group.pages.some((page) => page.path === path)
+    )?.menuKey;
+    const [expanded, setExpanded] = useState(activeGroup);
+    useEffect(() => setExpanded(activeGroup), [activeGroup]);
+    const menu = (
+        <>
+            <Sidebar.Header className="min-h-16 px-4">
+                <Brand compact={!isMobile && !isOpen} />
+            </Sidebar.Header>
+            <Sidebar.Content>
+                <nav aria-label="管理菜单">
+                    {groups.map((group) => {
+                        const Icon = icons[group.icon];
+                        const links = group.pages.map((page) => {
+                            const PageIcon = page.icon && icons[page.icon];
+                            const active = path === page.path;
+                            return (
+                                <Sidebar.MenuItem
+                                    key={page.id}
+                                    id={page.id}
+                                    textValue={page.title}
+                                    href={`#${page.path}`}
+                                    isCurrent={active}
+                                >
+                                    <Sidebar.MenuItemContent
+                                        className={
+                                            active ? 'bg-accent-soft font-semibold' : undefined
+                                        }
+                                    >
+                                        {PageIcon && (
+                                            <Sidebar.MenuIcon>
+                                                <PageIcon size={17} />
+                                            </Sidebar.MenuIcon>
+                                        )}
+                                        <Sidebar.MenuLabel
+                                            className={
+                                                active ? 'text-accent-soft-foreground' : undefined
+                                            }
+                                        >
+                                            {page.title}
+                                        </Sidebar.MenuLabel>
+                                    </Sidebar.MenuItemContent>
+                                </Sidebar.MenuItem>
+                            );
+                        });
+                        return (
+                            <Sidebar.Group key={group.key} className="py-1">
+                                {!group.menuKey && (
+                                    <Sidebar.GroupLabel>{group.title}</Sidebar.GroupLabel>
+                                )}
+                                <Sidebar.Menu
+                                    aria-label={group.title}
+                                    expandedKeys={
+                                        group.menuKey && expanded === group.menuKey
+                                            ? [expanded]
+                                            : []
+                                    }
+                                    onExpandedChange={(keys) =>
+                                        setExpanded(keys.size ? group.menuKey : undefined)
+                                    }
+                                >
+                                    {group.menuKey ? (
+                                        <Sidebar.MenuItem
+                                            id={group.menuKey}
+                                            textValue={group.title}
+                                            onAction={
+                                                !isOpen && !isMobile
+                                                    ? () => {
+                                                          setOpen(true);
+                                                          setExpanded(group.menuKey);
+                                                      }
+                                                    : undefined
+                                            }
+                                        >
+                                            <Sidebar.MenuIcon>
+                                                <Icon size={17} />
+                                            </Sidebar.MenuIcon>
+                                            <Sidebar.MenuLabel>{group.title}</Sidebar.MenuLabel>
+                                            <Sidebar.MenuTrigger>
+                                                <Sidebar.MenuIndicator />
+                                            </Sidebar.MenuTrigger>
+                                            <Sidebar.Submenu>{links}</Sidebar.Submenu>
+                                        </Sidebar.MenuItem>
+                                    ) : (
+                                        links
+                                    )}
+                                </Sidebar.Menu>
+                            </Sidebar.Group>
+                        );
+                    })}
+                </nav>
+            </Sidebar.Content>
+        </>
+    );
+    return isMobile ? (
+        <Sidebar.Mobile className="bg-surface">
+            <Drawer.Heading className="sr-only">管理菜单</Drawer.Heading>
+            {menu}
+        </Sidebar.Mobile>
+    ) : (
+        <Sidebar className="border-e border-separator bg-surface">{menu}</Sidebar>
+    );
+}
+
+function TopBar({
+    groups,
+    user,
+    onLogout,
+    path,
+}: Pick<AdminLayoutProps, 'user' | 'onLogout'> & { groups: NavigationGroup[]; path: string }) {
+    const { isMobile, isMobileOpen, isOpen } = useSidebar();
+    const expanded = isMobile ? isMobileOpen : isOpen;
     const navigate = useNavigate();
-    const location = useLocation();
+    const current = navigationGroups.find((group) =>
+        group.pages.some((page) => page.path === path)
+    );
+    const title = current?.pages.find((page) => page.path === path)?.title;
+    const siblings = groups.find((group) => group.key === current?.key)?.pages ?? [];
+    const name = user?.nickname || user?.username;
+    return (
+        <header className="flex h-14 shrink-0 items-center gap-2 border-b border-separator bg-surface px-3 sm:px-5">
+            <Sidebar.Trigger
+                aria-label={expanded ? '收起侧边栏' : '展开侧边栏'}
+                aria-expanded={expanded}
+            />
+            <nav aria-label="当前位置" className="flex min-w-0 flex-1 items-center gap-2 text-sm">
+                {current && (
+                    <div className="hidden items-center gap-2 text-muted sm:flex">
+                        {siblings.length > 1 ? (
+                            <Dropdown>
+                                <Button variant="ghost" size="sm" className="text-secondary">
+                                    {current.title}
+                                    <ChevronDown size={14} />
+                                </Button>
+                                <Dropdown.Popover>
+                                    <Dropdown.Menu
+                                        aria-label={current.title}
+                                        disabledKeys={[path]}
+                                        onAction={(key) => navigate(String(key))}
+                                    >
+                                        {siblings.map((page) => (
+                                            <Dropdown.Item id={page.path} key={page.id}>
+                                                {page.title}
+                                            </Dropdown.Item>
+                                        ))}
+                                    </Dropdown.Menu>
+                                </Dropdown.Popover>
+                            </Dropdown>
+                        ) : (
+                            current.title
+                        )}
+                        <span aria-hidden="true">/</span>
+                    </div>
+                )}
+                <span aria-current="page" className="truncate font-medium">
+                    {title ?? '运营控制台'}
+                </span>
+            </nav>
+            <ThemeMenu />
+            <Dropdown>
+                <Button
+                    variant="ghost"
+                    className="max-w-48 px-1.5"
+                    aria-label={`账户：${name ?? ''}`}
+                >
+                    <span className="grid size-7 shrink-0 place-items-center rounded-full bg-accent-soft text-accent-soft-foreground">
+                        <UserRound size={16} />
+                    </span>
+                    <span className="hidden truncate sm:inline">{name}</span>
+                    <ChevronDown size={14} />
+                </Button>
+                <Dropdown.Popover placement="bottom end">
+                    <Dropdown.Menu aria-label="账户操作" onAction={onLogout}>
+                        <Dropdown.Item id="logout" textValue="退出登录" variant="danger">
+                            <LogOut size={16} />
+                            退出登录
+                        </Dropdown.Item>
+                    </Dropdown.Menu>
+                </Dropdown.Popover>
+            </Dropdown>
+        </header>
+    );
+}
+
+export default function AdminLayout({ user, userLoading, features, onLogout }: AdminLayoutProps) {
+    const { pathname } = useLocation();
     const { has } = usePermissions();
-    const gb28181Enabled = features.gb28181;
-    const { token } = theme.useToken();
-    const visibleGroups = useMemo(
-        () => getVisibleNavigationGroups(has, { gb28181: gb28181Enabled }),
-        [has, gb28181Enabled]
-    );
-    const currentBreadcrumbGroup = navigationGroups.find((group) =>
-        group.pages.some((route) => route.path === location.pathname)
-    );
-    const currentBreadcrumbRoute = currentBreadcrumbGroup?.pages.find(
-        (route) => route.path === location.pathname
-    );
-    const siblingRoutes =
-        visibleGroups.find((group) => group.key === currentBreadcrumbGroup?.key)?.pages ?? [];
-
-    const breadcrumbItems = currentBreadcrumbGroup
-        ? [
-              {
-                  title:
-                      siblingRoutes.length > 1 ? (
-                          <Dropdown
-                              trigger={['click']}
-                              open={breadcrumbOpen}
-                              onOpenChange={setBreadcrumbOpen}
-                              autoFocus
-                              menu={{
-                                  items: siblingRoutes.map((route) => ({
-                                      key: route.path,
-                                      label: route.title,
-                                      disabled: route.path === location.pathname,
-                                      onClick: () => {
-                                          setBreadcrumbOpen(false);
-                                          navigate(route.path);
-                                      },
-                                  })),
-                              }}
-                          >
-                              <button
-                                  type="button"
-                                  aria-haspopup="menu"
-                                  aria-expanded={breadcrumbOpen}
-                                  className="inline-flex cursor-pointer items-center gap-1 rounded border-0 bg-transparent p-0 align-top hover:opacity-75 focus-visible:outline-2 focus-visible:outline-offset-2"
-                                  style={{ color: token.colorTextSecondary }}
-                              >
-                                  {navigationIcons[currentBreadcrumbGroup.icon]}
-                                  {currentBreadcrumbGroup.title}
-                                  <DownOutlined className="text-[10px]" />
-                              </button>
-                          </Dropdown>
-                      ) : (
-                          <span className="inline-flex items-center gap-1 align-top">
-                              {navigationIcons[currentBreadcrumbGroup.icon]}
-                              {currentBreadcrumbGroup.title}
-                          </span>
-                      ),
-              },
-              {
-                  title: (
-                      <span
-                          className="inline-flex items-center gap-1 align-top font-medium"
-                          style={{ color: token.colorText }}
-                      >
-                          {currentBreadcrumbRoute?.title}
-                      </span>
-                  ),
-              },
-          ]
-        : [
-              {
-                  title: (
-                      <span className="inline-flex items-center gap-1 align-top">
-                          <AppstoreOutlined />
-                          运营控制台
-                      </span>
-                  ),
-              },
-          ];
-
-    const menuItems = useMemo(() => {
-        const items: NonNullable<MenuProps['items']> = [];
-        for (const group of visibleGroups) {
-            const children = group.pages.map((page) => ({
-                key: page.path,
-                label: page.title,
-                icon: page.icon ? navigationIcons[page.icon] : undefined,
-            }));
-            if (group.menuKey) {
-                items.push({
-                    key: group.menuKey,
-                    icon: navigationIcons[group.icon],
-                    label: group.title,
-                    children,
-                });
-            } else {
-                items.push(...children);
-            }
-        }
-        return items;
-    }, [visibleGroups]);
-
-    if (userLoading && !user) {
+    const { gb28181 } = features;
+    const groups = useMemo(() => getVisibleNavigationGroups(has, { gb28181 }), [has, gb28181]);
+    if (userLoading && !user)
         return (
-            <div className="flex h-dvh items-center justify-center">
-                <Spin size="large" />
+            <div className="grid h-dvh place-items-center">
+                <Spinner aria-label="正在获取用户信息" />
             </div>
         );
-    }
-
     return (
-        <Layout className="h-dvh overflow-hidden" style={{ background: token.colorBgLayout }}>
-            <Sider
-                theme="dark"
-                width={200}
-                collapsedWidth={64}
-                collapsible
-                collapsed={collapsed}
-                trigger={null}
-                breakpoint="lg"
-                onBreakpoint={(broken) => setCollapsed(broken)}
-                style={{
-                    background: APP_PALETTE.sidebarBg,
-                    borderInlineEnd: `1px solid ${APP_PALETTE.sidebarBorder}`,
-                }}
-            >
-                <div className="flex h-full flex-col overflow-hidden">
-                    <div
-                        className={`flex h-[60px] shrink-0 items-center ${
-                            collapsed ? 'justify-center px-2' : 'px-3.5'
-                        }`}
-                        style={{ borderBlockEnd: `1px solid ${APP_PALETTE.sidebarBorder}` }}
-                    >
-                        <div
-                            className="flex size-8 shrink-0 items-center justify-center rounded-md text-base"
-                            style={{
-                                background: APP_PALETTE.sidebarBrandBg,
-                                color: '#fff',
-                                boxShadow: '0 4px 12px rgba(2, 6, 23, 0.28)',
-                            }}
-                        >
-                            <AppstoreOutlined />
-                        </div>
-                        {!collapsed && (
-                            <div className="ml-2.5 min-w-0">
-                                <div
-                                    className="truncate text-[14px] font-semibold tracking-wide"
-                                    style={{ color: '#fff' }}
-                                >
-                                    {APP_NAME}
-                                </div>
-                                <div
-                                    className="mt-0.5 text-[10px] tracking-[0.12em]"
-                                    style={{ color: APP_PALETTE.sidebarTextMuted }}
-                                >
-                                    INDUSTRIAL IOT
-                                </div>
-                            </div>
-                        )}
-                    </div>
-                    {!collapsed && (
-                        <div
-                            className="px-4 pb-1.5 pt-4 text-[11px] font-medium tracking-[0.14em]"
-                            style={{ color: APP_PALETTE.sidebarTextMuted }}
-                        >
-                            运营控制台
-                        </div>
-                    )}
-                    <Menu
-                        theme="dark"
-                        mode="inline"
-                        inlineIndent={16}
-                        selectedKeys={[location.pathname]}
-                        defaultOpenKeys={expandedMenuKeys}
-                        items={menuItems}
-                        onClick={({ key }) => navigate(key)}
-                        className="min-h-0 flex-1 overflow-y-auto border-none py-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
-                        style={{ background: APP_PALETTE.sidebarBg }}
-                    />
-                </div>
-            </Sider>
-            <Layout className="min-w-0" style={{ background: token.colorBgLayout }}>
-                <Header
-                    className="z-10 flex h-[60px] shrink-0 items-center justify-between px-3 sm:px-5"
-                    style={{
-                        background: token.colorBgContainer,
-                        borderBlockEnd: `1px solid ${token.colorBorderSecondary}`,
-                    }}
-                >
-                    <div className="flex min-w-0 flex-1 items-center gap-2">
-                        <Button
-                            type="text"
-                            aria-label={collapsed ? '展开侧边栏' : '收起侧边栏'}
-                            icon={collapsed ? <MenuUnfoldOutlined /> : <MenuFoldOutlined />}
-                            onClick={() => setCollapsed((value) => !value)}
-                        />
-                        <div className="hidden min-w-0 sm:block">
-                            <Breadcrumb items={breadcrumbItems} />
-                        </div>
-                    </div>
-                    <Dropdown
-                        trigger={['click']}
-                        menu={{
-                            items: [
-                                {
-                                    key: 'logout',
-                                    icon: <LogoutOutlined />,
-                                    label: '退出登录',
-                                },
-                            ],
-                            onClick: onLogout,
-                        }}
-                    >
-                        <Button type="text" className="h-10 px-2">
-                            <Space size={10}>
-                                <Avatar
-                                    size={30}
-                                    icon={<UserOutlined />}
-                                    style={{
-                                        background: token.colorPrimaryBg,
-                                        color: token.colorPrimary,
-                                    }}
-                                />
-                                <span
-                                    className="hidden text-sm font-medium sm:inline"
-                                    style={{ color: token.colorText }}
-                                >
-                                    {user?.nickname || user?.username}
-                                </span>
-                            </Space>
-                        </Button>
-                    </Dropdown>
-                </Header>
-                <Content
-                    className="m-3 min-h-0 overflow-hidden rounded-lg sm:m-4"
-                    style={{
-                        background: token.colorBgContainer,
-                        border: `1px solid ${token.colorBorderSecondary}`,
-                        boxShadow: token.boxShadowTertiary,
-                    }}
-                >
+        <Sidebar.Provider
+            className="h-dvh min-h-0 overflow-hidden bg-background [--sidebar-width:15rem]"
+            toggleShortcut={false}
+        >
+            <Navigation groups={groups} path={pathname} />
+            <Sidebar.Main className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-background">
+                <TopBar groups={groups} path={pathname} user={user} onLogout={onLogout} />
+                <div className="m-2 min-h-0 flex-1 overflow-hidden rounded-xl border border-separator bg-surface shadow-surface sm:m-4">
                     <Outlet />
-                </Content>
-            </Layout>
-        </Layout>
+                </div>
+            </Sidebar.Main>
+        </Sidebar.Provider>
     );
 }

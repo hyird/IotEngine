@@ -1,24 +1,17 @@
-import { PlusOutlined } from '@ant-design/icons';
-import {
-    Alert,
-    Button,
-    Divider,
-    Empty,
-    Flex,
-    Form,
-    Input,
-    InputNumber,
-    Popconfirm,
-    Select,
-    Space,
-    Switch,
-    Table,
-    Tag,
-} from 'antd';
-import type { ColumnsType } from 'antd/es/table';
+import { Button } from '@heroui/react/button';
+import { Plus } from 'lucide-react';
 import { useContext, useEffect, useState } from 'react';
 import { FormModal } from '@/components/form_modal';
 import { LiveQueryError } from '@/components/live_query_error';
+import { Switch } from '@/components/ui/choice';
+import { type ColumnsType, DataTable } from '@/components/ui/data_table';
+import { EmptyState, Notice } from '@/components/ui/feedback';
+import { Field, Form, useForm, useWatch } from '@/components/ui/form';
+import { Input, NumberInput, TextArea } from '@/components/ui/input';
+import { SectionDivider } from '@/components/ui/panel';
+import { ConfirmAction } from '@/components/ui/popover';
+import { Select } from '@/components/ui/select';
+import { StatusChip } from '@/components/ui/status';
 import { usePermissions } from '@/hooks/use_permission';
 import { createUuid } from '@/utils/uuid';
 import { validateForm } from '@/utils/validation';
@@ -71,7 +64,7 @@ function DtuPacketInput({
                         setError('');
                     }}
                 />
-                <Input.TextArea
+                <TextArea
                     id={id}
                     rows={2}
                     placeholder={
@@ -104,7 +97,7 @@ function DtuPacketInput({
                     }}
                 />
             </div>
-            {error && <span className="text-xs text-red-500">{error}</span>}
+            {error && <span className="text-xs text-danger">{error}</span>}
         </div>
     );
 }
@@ -122,8 +115,8 @@ export function DtuPanel({ node, enabled = true }: { node: Edge.Node; enabled?: 
         channelId: string;
         value: boolean;
     } | null>(null);
-    const [form] = Form.useForm<Edge.DtuChannel>();
-    const mode = Form.useWatch('southMode', form);
+    const [form] = useForm<Edge.DtuChannel>();
+    const mode = useWatch('southMode', form);
     const canWrite = has('iot:edge:config') && query.data?.supported;
     const channels = query.data?.channels ?? [];
     const selected = channels.find((item) => item.channelId === traceChannel);
@@ -183,10 +176,10 @@ export function DtuPanel({ node, enabled = true }: { node: Edge.Node; enabled?: 
             dataIndex: 'name',
             width: 150,
             render: (name, row) => (
-                <Space>
+                <div className="inline-flex items-center gap-2">
                     <span>{name}</span>
-                    {!row.enabled && <Tag>停用</Tag>}
-                </Space>
+                    {!row.enabled && <StatusChip>停用</StatusChip>}
+                </div>
             ),
         },
         {
@@ -199,7 +192,7 @@ export function DtuPanel({ node, enabled = true }: { node: Edge.Node; enabled?: 
                             ? `${row.serialPath} · ${row.baudRate ?? 9600} · ${row.dataBits ?? 8}${row.parity === 'even' ? 'E' : row.parity === 'odd' ? 'O' : 'N'}${row.stopBits ?? 1}`
                             : `${row.southMode === 'tcp_server' ? 'TCP Server' : 'TCP Client'} ${row.southHost}:${row.southPort}`}
                     </div>
-                    <span className="text-xs text-slate-500">
+                    <span className="text-xs text-muted">
                         {row.enabled
                             ? (states[row.status?.southState ?? ''] ?? '等待应用')
                             : '已停用'}{' '}
@@ -214,7 +207,7 @@ export function DtuPanel({ node, enabled = true }: { node: Edge.Node; enabled?: 
             render: (_, row) => (
                 <div>
                     {row.northHost}:{row.northPort}
-                    <div className="text-xs text-slate-500">
+                    <div className="text-xs text-muted">
                         {row.enabled
                             ? (states[row.status?.northState ?? ''] ?? '等待应用')
                             : '已停用'}
@@ -230,9 +223,7 @@ export function DtuPanel({ node, enabled = true }: { node: Edge.Node; enabled?: 
                     上行 {row.status?.upstreamBytes ?? 0}
                     <br />
                     下行 {row.status?.downstreamBytes ?? 0}
-                    <div className="text-xs text-slate-500">
-                        缓冲 {row.status?.queuedBytes ?? 0} B
-                    </div>
+                    <div className="text-xs text-muted">缓冲 {row.status?.queuedBytes ?? 0} B</div>
                 </div>
             ),
         },
@@ -241,28 +232,34 @@ export function DtuPanel({ node, enabled = true }: { node: Edge.Node; enabled?: 
             width: 210,
             fixed: 'right',
             render: (_, row) => (
-                <Space size={0}>
-                    <Button type="link" disabled={!canWrite} onClick={() => edit(row)}>
+                <div className="inline-flex items-center">
+                    <Button
+                        className="text-accent"
+                        variant="ghost"
+                        isDisabled={!canWrite}
+                        onPress={() => edit(row)}
+                    >
                         配置
                     </Button>
                     <Button
-                        type="link"
-                        onClick={() => {
+                        className="text-accent"
+                        variant="ghost"
+                        onPress={() => {
                             setTraceChannel(row.channelId);
                             setTraceOpen(true);
                         }}
                     >
                         调试
                     </Button>
-                    <Popconfirm
+                    <ConfirmAction
                         title="删除此透传通道？"
                         onConfirm={() => remove.mutateAsync(row.channelId)}
                     >
-                        <Button type="link" danger disabled={!canWrite}>
+                        <Button variant="danger-soft" isDisabled={!canWrite}>
                             删除
                         </Button>
-                    </Popconfirm>
-                </Space>
+                    </ConfirmAction>
+                </div>
             ),
         },
     ];
@@ -274,22 +271,20 @@ export function DtuPanel({ node, enabled = true }: { node: Edge.Node; enabled?: 
                 loading={query.isFetching}
             />
             {query.data && !query.data.supported && (
-                <Alert type="warning" title="当前固件未声明 DTU 能力，请升级支持透传的固件" />
+                <Notice type="warning" title="当前固件未声明 DTU 能力，请升级支持透传的固件" />
             )}
-            <Flex justify="flex-end" align="center">
-                <Space>
-                    <Button onClick={() => void query.refetch()}>刷新</Button>
-                    <Button
-                        type="primary"
-                        icon={<PlusOutlined />}
-                        disabled={!canWrite || channels.length >= 8}
-                        onClick={() => edit()}
-                    >
+            <div className="flex items-center justify-end">
+                <div className="inline-flex items-center gap-2">
+                    <Button variant="outline" onPress={() => void query.refetch()}>
+                        刷新
+                    </Button>
+                    <Button isDisabled={!canWrite || channels.length >= 8} onPress={() => edit()}>
+                        <Plus size="1em" />
                         新增通道
                     </Button>
-                </Space>
-            </Flex>
-            <Table
+                </div>
+            </div>
+            <DataTable
                 rowKey="channelId"
                 size="small"
                 loading={query.isLoading}
@@ -313,21 +308,21 @@ export function DtuPanel({ node, enabled = true }: { node: Edge.Node; enabled?: 
                     setEditing(false);
                 }}
             >
-                <Form form={form} layout="vertical">
-                    <Form.Item name="channelId" hidden>
+                <Form form={form}>
+                    <Field name="channelId" hidden>
                         <Input />
-                    </Form.Item>
-                    <Divider titlePlacement="start" plain className="!mt-0 !mb-4">
+                    </Field>
+                    <SectionDivider plain className="!mt-0 !mb-4">
                         基础与南向连接
-                    </Divider>
-                    <Form.Item name="name" label="通道名称" required>
+                    </SectionDivider>
+                    <Field name="name" label="通道名称" required>
                         <Input maxLength={100} />
-                    </Form.Item>
+                    </Field>
                     <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
-                        <Form.Item name="enabled" label="启用透传" valuePropName="checked">
+                        <Field name="enabled" label="启用透传" valuePropName="checked">
                             <Switch />
-                        </Form.Item>
-                        <Form.Item name="southMode" label="南向连接">
+                        </Field>
+                        <Field name="southMode" label="南向连接">
                             <Select
                                 options={[
                                     { value: 'serial', label: '串口' },
@@ -335,36 +330,36 @@ export function DtuPanel({ node, enabled = true }: { node: Edge.Node; enabled?: 
                                     { value: 'tcp_server', label: 'TCP Server（设备接入）' },
                                 ]}
                             />
-                        </Form.Item>
+                        </Field>
                     </div>
                     {mode === 'serial' ? (
                         <>
-                            <Form.Item name="serialPath" label="独占串口" required>
+                            <Field name="serialPath" label="独占串口" required>
                                 <Select
                                     options={node.serialPorts?.map((port) => ({
                                         value: port.path,
                                         label: `${port.displayName || port.path} (${port.path})`,
                                     }))}
                                 />
-                            </Form.Item>
+                            </Field>
                             <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
-                                <Form.Item name="baudRate" label="波特率">
+                                <Field name="baudRate" label="波特率">
                                     <Select
                                         options={[
                                             300, 600, 1200, 2400, 4800, 9600, 19200, 38400, 57600,
                                             115200, 230400,
                                         ].map((value) => ({ value, label: String(value) }))}
                                     />
-                                </Form.Item>
-                                <Form.Item name="dataBits" label="数据位">
+                                </Field>
+                                <Field name="dataBits" label="数据位">
                                     <Select
                                         options={[5, 6, 7, 8].map((value) => ({
                                             value,
                                             label: String(value),
                                         }))}
                                     />
-                                </Form.Item>
-                                <Form.Item name="parity" label="校验">
+                                </Field>
+                                <Field name="parity" label="校验">
                                     <Select
                                         options={[
                                             { value: 'none', label: '无 (N)' },
@@ -372,88 +367,88 @@ export function DtuPanel({ node, enabled = true }: { node: Edge.Node; enabled?: 
                                             { value: 'odd', label: '奇校验 (O)' },
                                         ]}
                                     />
-                                </Form.Item>
-                                <Form.Item name="stopBits" label="停止位">
+                                </Field>
+                                <Field name="stopBits" label="停止位">
                                     <Select
                                         options={[
                                             { value: 1, label: '1' },
                                             { value: 2, label: '2' },
                                         ]}
                                     />
-                                </Form.Item>
-                                <Form.Item name="rs485" label="RS485" valuePropName="checked">
+                                </Field>
+                                <Field name="rs485" label="RS485" valuePropName="checked">
                                     <Switch />
-                                </Form.Item>
-                                <Form.Item name="serialFrameMs" label="空闲组帧间隔">
-                                    <InputNumber
+                                </Field>
+                                <Field name="serialFrameMs" label="空闲组帧间隔">
+                                    <NumberInput
                                         min={0}
                                         max={1000}
                                         suffix="ms"
                                         className="w-full"
                                     />
-                                </Form.Item>
+                                </Field>
                             </div>
                         </>
                     ) : (
                         <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
-                            <Form.Item
+                            <Field
                                 name="southHost"
                                 label={mode === 'tcp_server' ? '监听地址' : '设备地址'}
                                 required
                             >
                                 <Input />
-                            </Form.Item>
-                            <Form.Item name="southPort" label="南向端口" required>
-                                <InputNumber min={1} max={65535} className="w-full" />
-                            </Form.Item>
+                            </Field>
+                            <Field name="southPort" label="南向端口" required>
+                                <NumberInput min={1} max={65535} className="w-full" />
+                            </Field>
                         </div>
                     )}
-                    <Divider titlePlacement="start" plain className="!my-4">
+                    <SectionDivider plain className="!my-4">
                         北向服务与缓冲
-                    </Divider>
+                    </SectionDivider>
                     <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
-                        <Form.Item name="northHost" label="北向 TCP 服务器" required>
+                        <Field name="northHost" label="北向 TCP 服务器" required>
                             <Input placeholder="域名或 IP" />
-                        </Form.Item>
-                        <Form.Item name="northPort" label="北向端口" required>
-                            <InputNumber min={1} max={65535} className="w-full" />
-                        </Form.Item>
+                        </Field>
+                        <Field name="northPort" label="北向端口" required>
+                            <NumberInput min={1} max={65535} className="w-full" />
+                        </Field>
                     </div>
                     <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
                         {mode === 'tcp_server' && (
-                            <Form.Item name="maxClients" label="TCP Server 客户端上限">
-                                <InputNumber min={1} max={16} className="w-full" />
-                            </Form.Item>
+                            <Field name="maxClients" label="TCP Server 客户端上限">
+                                <NumberInput min={1} max={16} className="w-full" />
+                            </Field>
                         )}
-                        <Form.Item name="queueBytes" label="单向缓冲大小">
-                            <InputNumber
+                        <Field name="queueBytes" label="单向缓冲大小">
+                            <NumberInput
                                 min={4096}
                                 max={65536}
                                 step={4096}
                                 suffix="字节"
                                 className="w-full"
                             />
-                        </Form.Item>
+                        </Field>
                     </div>
-                    <Divider titlePlacement="start" plain className="!my-4">
+                    <SectionDivider plain className="!my-4">
                         注册包、心跳与调试
-                    </Divider>
-                    <Form.Item name="registrationHex" label="注册包">
+                    </SectionDivider>
+                    <Field name="registrationHex" label="注册包">
                         <DtuPacketInput />
-                    </Form.Item>
-                    <Form.Item name="heartbeatHex" label="心跳包">
+                    </Field>
+                    <Field name="heartbeatHex" label="心跳包">
                         <DtuPacketInput />
-                    </Form.Item>
-                    <Form.Item name="heartbeatIntervalSec" label="心跳间隔（0 关闭）">
-                        <InputNumber min={0} max={86400} suffix="秒" className="w-full" />
-                    </Form.Item>
+                    </Field>
+                    <Field name="heartbeatIntervalSec" label="心跳间隔（0 关闭）">
+                        <NumberInput min={0} max={86400} suffix="秒" className="w-full" />
+                    </Field>
                     <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
-                        <Form.Item name="uplinkOnly" label="仅上行" valuePropName="checked">
+                        <Field name="uplinkOnly" label="仅上行" valuePropName="checked">
                             <Switch />
-                        </Form.Item>
-                        <Form.Item name="debugEnabled" label="独立透传调试" valuePropName="checked">
+                        </Field>
+                        <Field name="debugEnabled" label="独立透传调试" valuePropName="checked">
                             <Switch />
-                        </Form.Item>
+                        </Field>
                     </div>
                 </Form>
             </FormModal>
@@ -466,13 +461,18 @@ export function DtuPanel({ node, enabled = true }: { node: Edge.Node; enabled?: 
                     setTraceChannel(undefined);
                     setPendingDebug(null);
                 }}
-                footer={<Button onClick={() => setTraceOpen(false)}>关闭窗口</Button>}
+                footer={
+                    <Button variant="outline" onPress={() => setTraceOpen(false)}>
+                        关闭窗口
+                    </Button>
+                }
             >
                 {selected && (
-                    <Space orientation="vertical" className="w-full" size="middle">
-                        <Flex justify="space-between">
+                    <div className="flex flex-col gap-4 w-full">
+                        <div className="flex justify-between">
                             <span>透传调试</span>
                             <Switch
+                                aria-label="透传调试"
                                 checked={displayedDebugEnabled}
                                 disabled={!canWrite}
                                 loading={save.isPending}
@@ -487,33 +487,33 @@ export function DtuPanel({ node, enabled = true }: { node: Edge.Node; enabled?: 
                                     );
                                 }}
                             />
-                        </Flex>
+                        </div>
                         {selected.status?.error && (
-                            <Alert type="warning" title={selected.status.error} />
+                            <Notice type="warning" title={selected.status.error} />
                         )}
-                        <span className="text-xs text-slate-500">
+                        <span className="text-xs text-muted">
                             省略的调试事件：{selected.status?.omittedTraces ?? 0}
                         </span>
                         {selected.debugEnabled ? (
                             (selected.status?.traces ?? []).map((trace) => (
                                 <div
                                     key={`${trace.monotonicMs}-${trace.sequence}`}
-                                    className="rounded border border-slate-200 p-3"
+                                    className="rounded border border-separator p-3"
                                 >
-                                    <Space>
-                                        <Tag>{trace.direction}</Tag>
+                                    <div className="inline-flex items-center gap-2">
+                                        <StatusChip>{trace.direction}</StatusChip>
                                         <span>客户端 {trace.clientSlot ?? 0}</span>
                                         <span>{trace.totalBytes ?? 0} B</span>
-                                    </Space>
+                                    </div>
                                     <pre className="mt-2 whitespace-pre-wrap break-all text-xs">
                                         {dtuTraceHex(trace.payload)}
                                     </pre>
                                 </div>
                             ))
                         ) : (
-                            <Empty description="透传调试已关闭" />
+                            <EmptyState description="透传调试已关闭" />
                         )}
-                    </Space>
+                    </div>
                 )}
             </FormModal>
         </div>

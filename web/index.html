@@ -1,160 +1,28 @@
 <!doctype html>
 <html lang="zh-CN">
-
 <head>
     <meta charset="UTF-8" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="#0f172a" />
+    <meta name="color-scheme" content="light dark" />
     <title>正在加载</title>
-    <style>
-        @property --arc-start {
-            syntax: "<angle>";
-            inherits: false;
-            initial-value: 0deg;
-        }
-
-        @property --arc-end {
-            syntax: "<angle>";
-            inherits: false;
-            initial-value: 158deg;
-        }
-
-        @property --progress-dash-animation {
-            syntax: "*";
-            inherits: false;
-            initial-value: , app-progress-dash 2.4s ease-in-out infinite;
-        }
-
-        .app-loading {
-            position: fixed;
-            inset: 0;
-            z-index: 9999;
-            display: flex;
-            flex-direction: column;
-            align-items: center;
-            justify-content: center;
-            gap: 20px;
-            background: #f8fafc;
-            color: #475569;
-            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
-            overflow: hidden;
-        }
-
-        @media (prefers-reduced-motion: no-preference) {
-            .app-loading {
-                transition: opacity 200ms ease-out;
-            }
-        }
-
-        .app-loading.is-ready {
-            opacity: 0;
-            pointer-events: none;
-        }
-
-        progress.app-loading-spinner:indeterminate::-webkit-progress-bar,
-        progress.app-loading-spinner:indeterminate::-webkit-progress-value,
-        progress.app-loading-spinner:indeterminate::-moz-progress-bar {
-            display: none;
-            background: none;
-        }
-
-        progress.app-loading-spinner:indeterminate {
-            --_from: calc(90deg + var(--arc-start, 0deg));
-            --_to: calc(90deg + var(--arc-end, 158deg));
-            --size: 42px;
-            --thickness: 3px;
-            --spinner-color: #2563eb;
-            --track-color: #e2e8f0;
-            --_used-spinner-duration: 1.3s;
-
-            position: relative;
-            width: var(--size);
-            height: var(--size);
-            border: 0;
-            border-radius: 50%;
-            appearance: none;
-            background: conic-gradient(
-                from var(--_from),
-                var(--spinner-color) calc(var(--_to) - var(--_from)),
-                transparent 0
-            ) var(--track-color);
-            animation: app-progress-spin var(--_used-spinner-duration) linear infinite var(--progress-dash-animation, );
-        }
-
-        @supports (background-clip: border-area) {
-            progress.app-loading-spinner:indeterminate {
-                background-clip: border-area;
-                border: var(--thickness) solid transparent;
-                background-origin: border-box;
-            }
-        }
-
-        @supports not (background-clip: border-area) {
-            progress.app-loading-spinner:indeterminate {
-                --clip-boundary: calc(100% - var(--thickness));
-                mask-image: radial-gradient(
-                    farthest-side,
-                    transparent var(--clip-boundary),
-                    #000 var(--clip-boundary)
-                );
-            }
-        }
-
-        @media (forced-colors: active) {
-            progress.app-loading-spinner:indeterminate {
-                forced-color-adjust: none;
-                --spinner-color: CanvasText;
-                --track-color: Canvas;
-            }
-        }
-
-        @media (prefers-reduced-motion: reduce) {
-            progress.app-loading-spinner:indeterminate {
-                --_used-spinner-duration: 6s;
-                --progress-dash-animation: ;
-                --arc-end: 158deg;
-            }
-        }
-
-        .app-loading-text {
-            font-size: 13px;
-            letter-spacing: 0.08em;
-            color: #475569;
-        }
-
-        @keyframes app-progress-spin {
-            to {
-                rotate: 1turn;
-            }
-        }
-
-        @keyframes app-progress-dash {
-            from {
-                --arc-start: 0deg;
-                --arc-end: 12deg;
-            }
-
-            50% {
-                --arc-start: 100deg;
-                --arc-end: 348deg;
-            }
-
-            to {
-                --arc-start: 360deg;
-                --arc-end: 372deg;
-            }
-        }
-    </style>
+    <script>
+        const root = document.documentElement;
+        let theme;
+        try { theme = localStorage.getItem('iot-theme'); } catch { /* 浏览器禁用存储时跟随系统。 */ }
+        const fixed = theme === 'light' || theme === 'dark';
+        root.dataset.preference = fixed ? theme : 'system';
+        root.dataset.theme = fixed ? theme : matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+        root.style.colorScheme = root.dataset.theme;
+    </script>
 </head>
-
-<body>
-    <div id="root"></div>
-    <div id="app-loading" class="app-loading" role="status" aria-live="polite">
-        <progress aria-label="正在加载" class="app-loading-spinner"></progress>
-        <div id="app-loading-text" class="app-loading-text">正在加载</div>
+<body class="bg-background font-sans text-sm text-foreground tabular-nums antialiased">
+    <div id="root">
+        <div role="status" style="display:grid;min-height:100dvh;place-content:center;justify-items:center;gap:1rem">
+            <progress aria-label="正在加载"></progress>
+            <span id="app-loading-text">正在加载</span>
+        </div>
     </div>
     <script type="module" src="/main.tsx"></script>
 </body>
-
 </html>

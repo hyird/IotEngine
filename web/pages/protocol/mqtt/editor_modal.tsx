@@ -1,7 +1,10 @@
-import { Alert, App, Form, Tabs } from 'antd';
+import { toast } from '@heroui/react/toast';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { FormModal } from '@/components/form_modal';
 import { HelpTip } from '@/components/help_tip';
+import { Notice } from '@/components/ui/feedback';
+import { Form, useForm, useWatch } from '@/components/ui/form';
+import { PageTabs } from '@/components/ui/tabs';
 import { getDeviceTypeBasicFormValues } from '../shared/device_type';
 import { DEVICE_TYPE_BASIC_CAPABILITIES } from '../shared/device_type.defaults';
 import type { DeviceTypeBasicFormValues } from '../shared/device_type.types';
@@ -45,17 +48,15 @@ export function MqttEditorModal({
     afterClose,
     onSave,
 }: MqttEditorModalProps) {
-    const { message } = App.useApp();
     const [tab, setTab] = useState('points');
     const [expandedPoints, setExpandedPoints] = useState<string[]>([]);
-    const [form] = Form.useForm<MqttTemplateDraft & DeviceTypeBasicFormValues>();
+    const [form] = useForm<MqttTemplateDraft & DeviceTypeBasicFormValues>();
     const prevOpen = useRef(false);
-    const points: MqttPoint[] =
-        Form.useWatch('points', { form, preserve: true }) ?? EMPTY_MQTT_POINTS;
+    const points: MqttPoint[] = useWatch('points', { form, preserve: true }) ?? EMPTY_MQTT_POINTS;
     const commands: MqttCommandMessage[] =
-        Form.useWatch('commands', { form, preserve: true }) ?? EMPTY_MQTT_COMMANDS;
+        useWatch('commands', { form, preserve: true }) ?? EMPTY_MQTT_COMMANDS;
     const properties: NonNullable<MqttTemplateDraft['parameters']> =
-        Form.useWatch('parameters', { form, preserve: true }) ?? EMPTY_MQTT_PROPERTIES;
+        useWatch('parameters', { form, preserve: true }) ?? EMPTY_MQTT_PROPERTIES;
     const [formError, setFormError] = useState('');
     const editor = useRef<HTMLDivElement>(null);
     const compile = () => {
@@ -87,7 +88,7 @@ export function MqttEditorModal({
     const validateMessages = () => {
         try {
             compile();
-            message.success('属性引用与消息配置校验通过');
+            toast.success('属性引用与消息配置校验通过');
         } catch (error) {
             setFormError(error instanceof Error ? error.message : '模板无效');
         }
@@ -144,17 +145,16 @@ export function MqttEditorModal({
             <div ref={editor}>
                 <Form
                     form={form}
-                    layout="vertical"
                     onValuesChange={() => {
                         invalidatePreview();
                         setFormError('');
                     }}
                 >
                     {formError && (
-                        <Alert type="error" showIcon title={formError} className="mb-3" />
+                        <Notice type="error" showIcon title={formError} className="mb-3" />
                     )}
                     <DeviceTypeBasicSettings {...DEVICE_TYPE_BASIC_CAPABILITIES.MQTT} />
-                    <Tabs
+                    <PageTabs
                         activeKey={tab}
                         onChange={(key) => {
                             setTab(key);

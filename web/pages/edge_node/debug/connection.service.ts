@@ -1,6 +1,7 @@
+import { toast } from '@heroui/react/toast';
 import { DebugOperationError } from '@/lib/edge_debug_connection';
 import { refreshSession } from '@/lib/http';
-import { getMessageInstance } from '@/providers/message_context_bridge';
+
 import { useAuthStore } from '@/store/auth_store';
 import {
     authenticateDebugConnection,
@@ -31,6 +32,6 @@ async function restoreDebugConnectionSession(): Promise<void> {
 }
 
 configureDebugErrorNotification((message) => {
-    void getMessageInstance()?.error(message);
+    void toast.danger(message);
 });
 edgeDebugConnection.configureSessionRestore(restoreDebugConnectionSession);

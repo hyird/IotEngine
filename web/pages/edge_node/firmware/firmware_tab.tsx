@@ -1,6 +1,8 @@
-import { UploadOutlined } from '@ant-design/icons';
-import { Button, Descriptions, Flex, Progress } from 'antd';
+import { Button } from '@heroui/react/button';
+import { Upload } from 'lucide-react';
 import { HelpTip } from '@/components/help_tip';
+import { Progress } from '@/components/ui/feedback';
+import { DetailsList } from '@/components/ui/panel';
 import { usePermissions } from '@/hooks/use_permission';
 import { statusTag } from '../components/status_tag';
 import { TaskHistory } from '../detail/task_history';
@@ -18,19 +20,19 @@ export function FirmwareTab({
     const canFirmware = has('iot:edge:firmware');
     return (
         <>
-            <Flex justify="space-between" align="center" gap={12} className="mb-3">
+            <div className="flex items-center justify-between gap-3 mb-3">
                 <HelpTip title="查看当前版本、刷写进度与历史升级记录" />
                 {detail.enrollmentStatus === 'approved' &&
                     canFirmware &&
                     detail.capability.firmwareUpdate && (
-                        <Button danger icon={<UploadOutlined />} onClick={() => onFirmware(detail)}>
+                        <Button variant="danger-soft" onPress={() => onFirmware(detail)}>
+                            <Upload size="1em" />
                             上传固件并刷写
                         </Button>
                     )}
-            </Flex>
-            <Descriptions
+            </div>
+            <DetailsList
                 bordered
-                size="small"
                 column={{ xs: 1, sm: 2 }}
                 className="mb-3"
                 items={[
@@ -53,7 +55,6 @@ export function FirmwareTab({
                             detail.firmware.state === 'running' ? (
                                 <Progress
                                     percent={detail.firmware.progressPercent}
-                                    size="small"
                                     status="active"
                                     format={(percent) =>
                                         `${percent ?? 0}% · ${formatBytes(detail.firmware.downloadedBytes)} / ${formatBytes(detail.firmware.totalBytes)}`

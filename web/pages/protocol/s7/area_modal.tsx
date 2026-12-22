@@ -1,6 +1,8 @@
-import { AutoComplete, Col, Flex, Form, Input, InputNumber, Row, Select } from 'antd';
 import { useLayoutEffect, useMemo, useRef } from 'react';
 import { FormModal } from '@/components/form_modal';
+import { Field, Form, useForm, useWatch } from '@/components/ui/form';
+import { Input, NumberInput, TextArea } from '@/components/ui/input';
+import { AutoComplete, Select } from '@/components/ui/select';
 import { normalizeGroupName } from '@/utils/group_key';
 import { createUuid } from '@/utils/uuid';
 import { PointAccessFields } from '../shared/point_access_fields';
@@ -49,14 +51,14 @@ export function AreaModal({
     afterClose,
     onSubmit,
 }: AreaModalProps) {
-    const [form] = Form.useForm<S7Area & { visible: boolean }>();
+    const [form] = useForm<S7Area & { visible: boolean }>();
     const prevOpenRef = useRef(false);
-    const areaType = Form.useWatch('area', form);
-    const dataType = normalizeS7DataType(Form.useWatch('dataType', form) as string | undefined);
-    const dbNumber = Form.useWatch('dbNumber', form);
-    const startAddress = Form.useWatch('start', form);
-    const startBit = Form.useWatch('startBit', form);
-    const stringLength = Form.useWatch('size', form);
+    const areaType = useWatch('area', form);
+    const dataType = normalizeS7DataType(useWatch('dataType', form) as string | undefined);
+    const dbNumber = useWatch('dbNumber', form);
+    const startAddress = useWatch('start', form);
+    const startBit = useWatch('startBit', form);
+    const stringLength = useWatch('size', form);
     const parsedAreaType = areaType as S7AreaType | undefined;
     const areaTypeOptions = getAreaTypeOptions(plcModel);
     const defaultAreaType = areaTypeOptions[0]?.value ?? 'DB';
@@ -185,15 +187,15 @@ export function AreaModal({
             onOk={handleOk}
             destroyOnHidden
         >
-            <Form form={form} layout="vertical" initialValues={initialFormValues}>
-                <Form.Item
+            <Form form={form} initialValues={initialFormValues}>
+                <Field
                     name="name"
                     label="数据区名称"
                     rules={[{ required: true, message: '请输入数据区名称' }]}
                 >
                     <Input placeholder="例如: 温度" />
-                </Form.Item>
-                <Form.Item name="group" label="分组" tooltip="留空归入未分组；拖动到其他分组可换组">
+                </Field>
+                <Field name="group" label="分组" tooltip="留空归入未分组；拖动到其他分组可换组">
                     <AutoComplete
                         allowClear
                         options={groupOptionList.options}
@@ -202,10 +204,10 @@ export function AreaModal({
                         onOpenChange={groupOptionList.onOpenChange}
                         onSearch={groupOptionList.onSearch}
                     />
-                </Form.Item>
-                <Row gutter={12}>
-                    <Col xs={24} sm={12}>
-                        <Form.Item
+                </Field>
+                <div className="grid grid-cols-1 gap-x-3 sm:grid-cols-2">
+                    <div>
+                        <Field
                             name="area"
                             label="数据区类型"
                             rules={[{ required: true }]}
@@ -252,10 +254,10 @@ export function AreaModal({
                                     }
                                 }}
                             />
-                        </Form.Item>
-                    </Col>
-                    <Col xs={24} sm={12}>
-                        <Form.Item
+                        </Field>
+                    </div>
+                    <div>
+                        <Field
                             name="dataType"
                             label="数据类型"
                             rules={[{ required: true }]}
@@ -289,25 +291,25 @@ export function AreaModal({
                                     }
                                 }}
                             />
-                        </Form.Item>
-                    </Col>
-                </Row>
+                        </Field>
+                    </div>
+                </div>
                 {areaType === 'DB' && (
-                    <Row gutter={12}>
-                        <Col xs={24} sm={12}>
-                            <Form.Item
+                    <div className="grid grid-cols-1 gap-x-3 sm:grid-cols-2">
+                        <div>
+                            <Field
                                 name="dbNumber"
                                 label="DB 编号"
                                 rules={[{ required: true, message: '请输入 DB 编号' }]}
                                 tooltip="示例：S7-300 上可读 DB1~DB999；S7-1200 常见为 DB1、DB100 等"
                             >
-                                <InputNumber min={1} className="w-full" />
-                            </Form.Item>
-                        </Col>
-                    </Row>
+                                <NumberInput min={1} className="w-full" />
+                            </Field>
+                        </div>
+                    </div>
                 )}
-                <Flex gap={16} className="w-full" align="flex-start" wrap>
-                    <Form.Item
+                <div className="flex flex-wrap items-start gap-4 w-full">
+                    <Field
                         name="start"
                         label="起始偏移"
                         rules={[
@@ -319,10 +321,10 @@ export function AreaModal({
                         ]}
                         className="flex-1"
                     >
-                        <InputNumber min={0} className="!w-full" />
-                    </Form.Item>
+                        <NumberInput min={0} className="!w-full" />
+                    </Field>
                     {showBitInput && (
-                        <Form.Item
+                        <Field
                             name="startBit"
                             label="位号"
                             rules={
@@ -340,60 +342,60 @@ export function AreaModal({
                             }
                             className="flex-1"
                         >
-                            <InputNumber min={0} max={7} className="!w-full" />
-                        </Form.Item>
+                            <NumberInput min={0} max={7} className="!w-full" />
+                        </Field>
                     )}
                     {isStringType && (
-                        <Form.Item
+                        <Field
                             name="size"
                             label="长度（字节）"
                             rules={[{ required: true, message: '请输入字符串长度' }]}
                             className="flex-1"
                             tooltip="字符串长度单位为字节"
                         >
-                            <InputNumber min={1} className="!w-full" />
-                        </Form.Item>
+                            <NumberInput min={1} className="!w-full" />
+                        </Field>
                     )}
-                </Flex>
-                <Form.Item label="地址示例">
-                    <div className="text-xs text-slate-500">
+                </div>
+                <Field label="地址示例">
+                    <div className="text-xs text-muted">
                         参考示例：
                         {addressExample ||
                             (parsedAreaType ? '按区域规则自动拼接' : '请先选择数据区类型')}
                     </div>
-                    <div className="text-xs text-slate-500">
+                    <div className="text-xs text-muted">
                         {areaType ? `示例：${areaAddressHintMap[areaType]}` : '请先选择数据区类型'}
                     </div>
-                    <div className="text-xs text-slate-500">
+                    <div className="text-xs text-muted">
                         当前起始地址：{addressSample || '暂无'}
                     </div>
-                    <div className="text-xs text-slate-500">
+                    <div className="text-xs text-muted">
                         当前结束地址：{endAddressSample || '暂无'}
                     </div>
-                </Form.Item>
-                <Row gutter={12}>
-                    <Col xs={24} sm={canUseDecimals ? 12 : 24}>
-                        <Form.Item name="unit" label="单位">
+                </Field>
+                <div className="grid grid-cols-1 gap-x-3 sm:grid-cols-2">
+                    <div className={canUseDecimals ? undefined : 'sm:col-span-2'}>
+                        <Field name="unit" label="单位">
                             <Input placeholder="如：V、A、℃、%" />
-                        </Form.Item>
-                    </Col>
+                        </Field>
+                    </div>
                     {canUseDecimals && (
-                        <Col xs={24} sm={12}>
-                            <Form.Item name="decimals" label="小数位数">
-                                <InputNumber
+                        <div>
+                            <Field name="decimals" label="小数位数">
+                                <NumberInput
                                     min={0}
                                     max={8}
                                     placeholder="例如 2"
                                     className="!w-full"
                                 />
-                            </Form.Item>
-                        </Col>
+                            </Field>
+                        </div>
                     )}
-                </Row>
+                </div>
                 <PointAccessFields showWritable={isWritableArea} />
-                <Form.Item name="remark" label="备注">
-                    <Input.TextArea rows={3} placeholder="备注说明" />
-                </Form.Item>
+                <Field name="remark" label="备注">
+                    <TextArea rows={3} placeholder="备注说明" />
+                </Field>
             </Form>
         </FormModal>
     );

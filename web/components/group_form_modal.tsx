@@ -1,5 +1,8 @@
-import { Form, Input, InputNumber, Select, TreeSelect } from 'antd';
 import { useEffect, useMemo, useRef } from 'react';
+import { Field, Form, useForm } from '@/components/ui/form';
+import { Input, NumberInput, TextArea } from '@/components/ui/input';
+import { Select } from '@/components/ui/select';
+import { TreeSelect } from '@/components/ui/tree';
 import { FormModal } from './form_modal';
 
 export type GroupStatus = 'enabled' | 'disabled';
@@ -67,7 +70,7 @@ export function GroupFormModal({
     afterClose,
     onFinish,
 }: GroupFormModalProps) {
-    const [form] = Form.useForm<GroupFormValues>();
+    const [form] = useForm<GroupFormValues>();
     const prevOpenRef = useRef(false);
     useEffect(() => {
         const wasOpen = prevOpenRef.current;
@@ -93,38 +96,38 @@ export function GroupFormModal({
             onOk={() => form.submit()}
             destroyOnHidden
         >
-            <Form form={form} layout="vertical" onFinish={onFinish}>
-                <Form.Item name="id" hidden>
+            <Form form={form} onFinish={onFinish}>
+                <Field name="id" hidden>
                     <Input />
-                </Form.Item>
-                <Form.Item
+                </Field>
+                <Field
                     label="分组名称"
                     name="name"
                     rules={[{ required: true, message: '请输入分组名称' }]}
                 >
                     <Input placeholder="请输入分组名称" maxLength={100} />
-                </Form.Item>
-                <Form.Item label="上级分组" name="parentId">
+                </Field>
+                <Field label="上级分组" name="parentId">
                     <TreeSelect
                         allowClear
                         treeData={treeData}
                         placeholder="不选则为顶级分组"
                         treeDefaultExpandAll
                     />
-                </Form.Item>
-                <Form.Item label="排序" name="sortOrder">
-                    <InputNumber className="!w-full" min={0} placeholder="数值越小越靠前" />
-                </Form.Item>
-                <Form.Item
+                </Field>
+                <Field label="排序" name="sortOrder">
+                    <NumberInput className="!w-full" min={0} placeholder="数值越小越靠前" />
+                </Field>
+                <Field
                     label="状态"
                     name="status"
                     rules={[{ required: true, message: '请选择状态' }]}
                 >
                     <Select options={STATUS_OPTIONS} />
-                </Form.Item>
-                <Form.Item label="备注" name="remark">
-                    <Input.TextArea rows={2} maxLength={remarkMaxLength} placeholder="可选备注" />
-                </Form.Item>
+                </Field>
+                <Field label="备注" name="remark">
+                    <TextArea rows={2} maxLength={remarkMaxLength} placeholder="可选备注" />
+                </Field>
             </Form>
         </FormModal>
     );

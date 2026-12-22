@@ -1,7 +1,8 @@
-import { Flex, Tag, Tooltip } from 'antd';
 import type { CSSProperties, ReactNode } from 'react';
 import { memo, useMemo } from 'react';
 import DeviceCard from '@/components/device_card';
+import { Tooltip } from '@/components/ui/popover';
+import { StatusChip } from '@/components/ui/status';
 import type { Link } from '../../link/link.types';
 import { DeviceCardActions, type DeviceCardActionsProps } from './device_card_actions';
 import { buildCardItems, getDeviceSpan } from './device_card_items';
@@ -27,36 +28,31 @@ export const DeviceGridItem = memo(
             <div className="flex h-full min-w-0 flex-col" style={spanStyle}>
                 <DeviceCard
                     title={
-                        <Flex
-                            justify="space-between"
-                            align="start"
-                            gap={6}
-                            className="w-full min-w-0"
-                        >
+                        <div className="flex items-start justify-between gap-1.5 w-full min-w-0">
                             <div className="min-w-0 flex-1 text-left">
                                 <Tooltip title={device.name}>
-                                    <div className="truncate whitespace-nowrap text-[13px] font-semibold leading-4 text-slate-900">
+                                    <div className="truncate whitespace-nowrap text-[13px] font-semibold leading-4 text-foreground">
                                         {device.name}
                                     </div>
                                 </Tooltip>
                                 <Tooltip
                                     title={`编码：${device.device_code} · 设备 ID：${device.id}`}
                                 >
-                                    <div className="mt-0.5 truncate text-[11px] font-normal leading-3.5 text-slate-400">
+                                    <div className="mt-0.5 truncate text-[11px] font-normal leading-3.5 text-muted">
                                         编码：{device.device_code}
                                     </div>
                                 </Tooltip>
                             </div>
-                            <Flex align="center" gap={2} className="shrink-0">
-                                <Tag
+                            <div className="flex items-center gap-0.5 shrink-0">
+                                <StatusChip
                                     color={online ? 'success' : 'error'}
                                     className="!mr-0 shrink-0 !rounded !px-1.5 !py-0 !text-[11px] !leading-[18px]"
                                 >
                                     {online ? '在线' : '离线'}
-                                </Tag>
+                                </StatusChip>
                                 {dragHandle}
-                            </Flex>
-                        </Flex>
+                            </div>
+                        </div>
                     }
                     subtitle={
                         <DeviceConnection device={device} link={linkById.get(device.link_id)} />

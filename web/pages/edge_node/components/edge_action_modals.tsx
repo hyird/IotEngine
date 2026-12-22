@@ -1,6 +1,8 @@
-import { Form, Input, TreeSelect } from 'antd';
 import { useLayoutEffect, useMemo, useRef } from 'react';
 import { FormModal } from '@/components/form_modal';
+import { Field, Form, useForm } from '@/components/ui/form';
+import { Input } from '@/components/ui/input';
+import { TreeSelect } from '@/components/ui/tree';
 import { validateForm } from '@/utils/validation';
 import { EDGE_ACTION_MODAL_Z_INDEX } from '../detail/edge_detail_context';
 import { nodeNameSchema } from '../edge_node.schema';
@@ -19,7 +21,7 @@ export function RenameNodeModal({
     onClose: () => void;
     afterClose?: () => void;
 }) {
-    const [form] = Form.useForm<Edge.NameDto>();
+    const [form] = useForm<Edge.NameDto>();
     const nodeName = useRenameEdgeNode();
     const prevOpenRef = useRef(false);
     useLayoutEffect(() => {
@@ -46,16 +48,15 @@ export function RenameNodeModal({
         >
             <Form
                 form={form}
-                layout="vertical"
                 onFinish={(values) => {
                     const parsed = validateForm(form, nodeNameSchema, values);
                     if (parsed && node)
                         nodeName.mutate({ id: node.id, data: parsed }, { onSuccess: onClose });
                 }}
             >
-                <Form.Item label="节点名称" name="name" required>
+                <Field label="节点名称" name="name" required>
                     <Input maxLength={100} showCount placeholder="请输入节点名称" />
-                </Form.Item>
+                </Field>
             </Form>
         </FormModal>
     );
@@ -74,7 +75,7 @@ export function GroupNodeModal({
     onClose: () => void;
     afterClose?: () => void;
 }) {
-    const [form] = Form.useForm<Edge.GroupDto>();
+    const [form] = useForm<Edge.GroupDto>();
     const nodeGroup = useAssignEdgeNodeGroup();
     const edgeGroupOptions = useMemo(() => groupSelectOptions(edgeGroups), [edgeGroups]);
     const prevOpenRef = useRef(false);
@@ -102,7 +103,6 @@ export function GroupNodeModal({
         >
             <Form
                 form={form}
-                layout="vertical"
                 onFinish={(values) => {
                     if (!node) return;
                     nodeGroup.mutate(
@@ -114,14 +114,14 @@ export function GroupNodeModal({
                     );
                 }}
             >
-                <Form.Item label="所属分组" name="groupId">
+                <Field label="所属分组" name="groupId">
                     <TreeSelect
                         allowClear
                         treeDefaultExpandAll
                         treeData={edgeGroupOptions}
                         placeholder="不选则为未分组"
                     />
-                </Form.Item>
+                </Field>
             </Form>
         </FormModal>
     );

@@ -2,27 +2,20 @@
 
 ## 1. Visual Theme & Atmosphere
 
-冷静、精密、高信息密度的工业控制室仪表盘（Cockpit Balanced，密度 7/10，动效克制 3/10）。
-界面以高可读性与操作确定性为核心，使用统一的冷石板中性色体系（Slate）承托高频遥测数据、设备状态与多协议配置表单，避免装饰性渐变与高饱和视觉噪音。
+高信息密度的工业控制台，优先保证设备状态、遥测数据和操作结果易读。登录页和管理端使用同一套 HeroUI Pro 主题，默认跟随系统，可在主题菜单切换并记住偏好。
 
 ## 2. Color Palette & Roles
 
-所有表面、边框与文字严格锁定单一 Slate 中性色系，禁止冷暖灰混用与纯黑（`#000000`）：
+以 [全局主题](web/styles/index.css) 为明暗两套 OKLCH 令牌的唯一来源。布局与状态使用 Tailwind CSS 语义工具类，不在业务页定义独立色板或覆盖组件库样式。
 
-- **Canvas Slate** (`#F1F5F9`) — 应用外壳与页面底层画布（`colorBgLayout`）
-- **Elevated Surface** (`#FFFFFF`) — 主内容区、卡片、表单弹窗与顶部栏表面（`colorBgContainer`）
-- **Subtle Panel** (`#F8FAFC`) — 表头底色、设备分组面板与只读摘要区底色
-- **Navigation Slate** (`#0F172A`) — 左侧深色导航栏底色，与全站 Slate 色系一致
-- **Charcoal Ink** (`#0F172A`) — 主标题、数值与正文文字（`colorText`）
-- **Muted Steel** (`#475569`) — 次级标签、说明文本与元数据（`colorTextSecondary`）
-- **Quiet Caption** (`#64748B`) — 弱提示与占位信息（`colorTextTertiary`）
-- **Hairline Border** (`#E2E8F0` / `#CBD5E1`) — 容器分隔线（`colorBorderSecondary`）与控件描边（`colorBorder`）
-- **Precision Cobalt** (`#2563EB`) — 唯一主强调色（`colorPrimary`，主按钮、选中状态、焦点环、页面标题指示条），悬停 `#1D4ED8`，浅底 `#EFF6FF`
-- **Semantic Status** — 仅用于运行态与告警分级：成功 `#16A34A`、警告 `#D97706`、危险 `#DC2626`、信息 `#0284C7`
+- 画布 `bg-background`，面板 `bg-surface`，次级区域 `bg-surface-secondary`，浮层 `bg-overlay`。
+- 主文字 `text-foreground`，说明 `text-secondary`，弱提示 `text-muted`，边框 `border-border`，分隔线 `border-separator`。
+- 主操作 `bg-accent text-accent-foreground`，焦点 `outline-focus`。状态使用 `success`、`warning`、`danger` 及相应的前景色，不单靠颜色区分。
+- 编辑器与图表使用主题令牌；终端、原始报文和视频保留固定反色显示。
 
 ## 3. Typography Rules
 
-- **UI Sans**：系统现代无衬线字体栈（`-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif`），禁止在后台中使用衬线体。
+- **UI Sans**：本地加载 Inter Variable，中文回退到苹方、微软雅黑或系统无衬线字体。
 - **Numeric & Telemetry**：所有实时指标、地址、端口、时间戳、统计数字统一使用 `tabular-nums` 等宽数字对齐，避免 SSE 刷新时数字横向抖动。
 - **Code & Protocol Mono**：协议表达式、JSON 模板、IMEI/ICCID、原始报文统一使用等宽字体（`ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace`）。
 - **Hierarchy**：页面标题 `18px / 600`，区块标题 `14px / 600`，正文与表单 `14px / 400`，卡片高密度遥测 `11px–12px`。
@@ -30,7 +23,7 @@
 ## 4. Component Stylings
 
 - **Buttons & Interactive Cards**：克制扁平，不使用霓虹外发光；可点击设备卡片仅对 `border-color`、`box-shadow`、`transform` 做 `150ms ease-out` 过渡，按下 `scale(0.99)` 给出清晰物理触感，并带高对比 `:focus-visible` 焦点环。
-- **Tables**：表头固定且使用 `#F8FAFC` 轻底色区分正文；分页固定在 `PageContainer.footer`，滚动高度由 `useTableScrollY` 自适应测量。
+- **Tables**：表头固定且使用 `bg-surface-secondary` 区分正文；分页固定在 `PageContainer.footer`，滚动高度由 `useTableScrollY` 自适应测量。
 - **Forms & Modals**：统一通过 `FormModal` 承载（默认宽 `720px`、最大高 `min(720px, 90dvh)`，短表单自适应紧凑高度，长表单固定头尾与独立内容滚动），标签纵排、`itemMarginBottom: 20`，所有必填项显式标注红星，单位统一使用输入框 `suffix`。
 - **Loading & Feedback**：首屏加载使用语义化 `<progress>` 与 `role="status"`；列表加载优先骨架屏匹配布局尺寸；错误提示内联展示并附带一键重试。
 
@@ -49,6 +42,5 @@
 ## 7. Anti-Patterns (Banned)
 
 - 禁止 AI 紫色霓虹发光渐变与多主色混用。
-- 禁止冷暖灰混搭（例如 `#f5f5f5` 与 Tailwind `slate-*` 混用）或纯黑 `#000000`。
-- 禁止在 `web/styles/index.css` 编写 Ant Design 组件覆盖样式（主题调整归 [web/config/theme.ts](web/config/theme.ts)）。
+- 禁止用自定义组件选择器覆盖 HeroUI 样式；优先使用组件属性、Tailwind 工具类和主题令牌。
 - 禁止在弹窗退场动画期间同帧清空 `editing` 或 `resetFields()`，禁止在 `useEffect` 监听易变列表/SSE 时重置编辑中表单。

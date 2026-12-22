@@ -1,6 +1,9 @@
-import { AutoComplete, Form, Input, InputNumber, Modal, Select } from 'antd';
 import { useLayoutEffect, useMemo, useRef } from 'react';
 import { FormModal } from '@/components/form_modal';
+import { dialog } from '@/components/ui/dialog';
+import { Field, Form, useForm, useWatch } from '@/components/ui/form';
+import { Input, NumberInput } from '@/components/ui/input';
+import { AutoComplete, Select } from '@/components/ui/select';
 import { normalizeGroupName } from '@/utils/group_key';
 import { createUuid } from '@/utils/uuid';
 import type { ProtocolConfigItem } from '../protocol.types';
@@ -35,9 +38,9 @@ export function RegisterModal({
     afterClose,
     saveMutation,
 }: RegisterModalProps) {
-    const [form] = Form.useForm();
-    const registerType = Form.useWatch('registerType', form);
-    const dataType = Form.useWatch('dataType', form);
+    const [form] = useForm();
+    const registerType = useWatch('registerType', form);
+    const dataType = useWatch('dataType', form);
     const groupNames = useMemo(() => {
         const currentType = types.find((t) => t.id === typeId);
         const groups = new Set<string>();
@@ -86,7 +89,7 @@ export function RegisterModal({
         const registers = normalizeModbusRegisters(config.registers);
         const actualQuantity = getQuantityByDataType(values.dataType);
         if (values.address + actualQuantity - 1 > 65535) {
-            Modal.error({
+            dialog.error({
                 title: '地址溢出',
                 content: `地址 ${values.address} + 数量 ${actualQuantity} 超出范围（末地址不能超过 65535）`,
             });
@@ -104,7 +107,7 @@ export function RegisterModal({
         if (conflictCheck.conflict) {
             const reg = conflictCheck.conflictWith;
             if (!reg) return;
-            Modal.error({
+            dialog.error({
                 title: '地址冲突',
                 content: `与寄存器「${reg.name}」地址范围冲突 (地址 ${reg.address}-${reg.address + reg.quantity - 1})`,
             });
@@ -184,16 +187,12 @@ export function RegisterModal({
             confirmLoading={saveMutation.isPending}
             forceRender
         >
-            <Form form={form} layout="vertical">
-                <Form.Item
-                    label="名称"
-                    name="name"
-                    rules={[{ required: true, message: '请输入名称' }]}
-                >
+            <Form form={form}>
+                <Field label="名称" name="name" rules={[{ required: true, message: '请输入名称' }]}>
                     <Input placeholder="如：温度、湿度、电压" />
-                </Form.Item>
+                </Field>
 
-                <Form.Item label="分组" name="group" tooltip="留空归入未分组；拖动到其他分组可换组">
+                <Field label="分组" name="group" tooltip="留空归入未分组；拖动到其他分组可换组">
                     <AutoComplete
                         allowClear
                         options={groupOptions.options}
@@ -202,10 +201,10 @@ export function RegisterModal({
                         onOpenChange={groupOptions.onOpenChange}
                         onSearch={groupOptions.onSearch}
                     />
-                </Form.Item>
+                </Field>
 
                 <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
-                    <Form.Item
+                    <Field
                         label="寄存器类型"
                         name="registerType"
                         rules={[{ required: true, message: '请选择寄存器类型' }]}
@@ -233,22 +232,22 @@ export function RegisterModal({
                                 }
                             }}
                         />
-                    </Form.Item>
-                    <Form.Item
+                    </Field>
+                    <Field
                         label="地址"
                         name="address"
                         rules={[{ required: true, message: '请输入地址' }]}
                     >
-                        <InputNumber
+                        <NumberInput
                             min={0}
                             max={65535}
                             className="!w-full"
                             placeholder="0-65535"
                         />
-                    </Form.Item>
+                    </Field>
                 </div>
 
-                <Form.Item
+                <Field
                     label="数据类型"
                     name="dataType"
                     rules={[{ required: true, message: '请选择数据类型' }]}
@@ -256,13 +255,7 @@ export function RegisterModal({
                     <Select
                         options={
                             isBitRegister
-                                ? [
-                                      {
-                                          value: 'BOOL' as const,
-                                          label: 'BOOL (1 bit)',
-                                          quantity: 1,
-                                      },
-                                  ]
+                                ? DataTypeOptions.filter((option) => option.value === 'BOOL')
                                 : isWordRegister
                                   ? DataTypeOptions.filter((o) => o.value !== 'BOOL')
                                   : DataTypeOptions
@@ -276,37 +269,37 @@ export function RegisterModal({
                             });
                         }}
                     />
-                </Form.Item>
+                </Field>
 
                 {isWordRegister && (
-                    <Form.Item
+                    <Field
                         label="字节序"
                         name="byteOrder"
                         tooltip="留空时继承设备配置；选择后仅覆盖当前寄存器的读写字节序"
                     >
                         <Select allowClear options={ByteOrderOptions} placeholder="继承设备配置" />
-                    </Form.Item>
+                    </Field>
                 )}
 
                 {dataType === 'BOOL' && (
                     <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
-                        <Form.Item label="0 值显示" name="boolLabel0">
+                        <Field label="0 值显示" name="boolLabel0">
                             <Input placeholder="如：关闭、OFF" />
-                        </Form.Item>
-                        <Form.Item label="1 值显示" name="boolLabel1">
+                        </Field>
+                        <Field label="1 值显示" name="boolLabel1">
                             <Input placeholder="如：开启、ON" />
-                        </Form.Item>
+                        </Field>
                     </div>
                 )}
 
                 <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
-                    <Form.Item label="单位" name="unit">
+                    <Field label="单位" name="unit">
                         <Input placeholder="如：V、A、℃、%" />
-                    </Form.Item>
+                    </Field>
                     {(dataType === 'FLOAT32' || dataType === 'DOUBLE') && (
-                        <Form.Item label="小数位数" name="decimals">
-                            <InputNumber min={0} max={8} placeholder="不限制" className="!w-full" />
-                        </Form.Item>
+                        <Field label="小数位数" name="decimals">
+                            <NumberInput min={0} max={8} placeholder="不限制" className="!w-full" />
+                        </Field>
                     )}
                 </div>
 
@@ -314,9 +307,9 @@ export function RegisterModal({
                     showWritable={registerType === 'COIL' || registerType === 'HOLDING_REGISTER'}
                 />
 
-                <Form.Item label="备注" name="remark">
+                <Field label="备注" name="remark">
                     <Input placeholder="备注信息" />
-                </Form.Item>
+                </Field>
             </Form>
         </FormModal>
     );

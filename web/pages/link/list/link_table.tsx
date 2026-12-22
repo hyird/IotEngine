@@ -1,7 +1,10 @@
-import { App, Button, Space, Table, Tag, Tooltip } from 'antd';
-import type { ColumnsType } from 'antd/es/table';
+import { Button } from '@heroui/react/button';
 import { useEffect, useState } from 'react';
 import { StatusTag } from '@/components/status_tag';
+import { type ColumnsType, DataTable } from '@/components/ui/data_table';
+import { dialog } from '@/components/ui/dialog';
+import { Tooltip } from '@/components/ui/popover';
+import { StatusChip } from '@/components/ui/status';
 import { useTableScrollY } from '@/hooks/use_table_scroll_y';
 import { formatDateTime } from '@/utils/date_time';
 import { LinkDebug } from '../debug/link_debug';
@@ -45,7 +48,7 @@ interface LinkTableProps {
 
 export function LinkTable({ items, loading, canEdit, canDelete, onEdit }: LinkTableProps) {
     const [debugLinkId, setDebugLinkId] = useState<string>();
-    const { modal } = App.useApp();
+
     const { containerRef: tableAreaRef, scrollY: tableScrollY } = useTableScrollY();
     useEffect(() => {
         if (items && debugLinkId && !items.some((item) => item.id === debugLinkId))
@@ -53,7 +56,7 @@ export function LinkTable({ items, loading, canEdit, canDelete, onEdit }: LinkTa
     }, [items, debugLinkId]);
     const remove = useLinkDelete();
     const onDelete = (record: Link.Item) =>
-        modal.confirm({
+        dialog.confirm({
             title: `确认删除链路「${record.name}」吗？`,
             content: '删除后该链路下的所有设备将无法通信。此操作不可撤销。',
             okText: '确定删除',
@@ -90,7 +93,9 @@ export function LinkTable({ items, loading, canEdit, canDelete, onEdit }: LinkTa
                             </div>
                         ))}
                     >
-                        <Tag color="blue">{record.endpoint.targets.length} 个目标</Tag>
+                        <StatusChip color="blue">
+                            {record.endpoint.targets.length} 个目标
+                        </StatusChip>
                     </Tooltip>
                 ),
         },
@@ -103,19 +108,22 @@ export function LinkTable({ items, loading, canEdit, canDelete, onEdit }: LinkTa
             title: '连接状态',
             key: 'conn_status',
             render: (_, record) => {
-                if (record.execution === 'edge') return <Tag>由设备配置</Tag>;
+                if (record.execution === 'edge') return <StatusChip>由设备配置</StatusChip>;
                 const runtime = record.runtime;
                 const state = runtime?.state ?? 'stopped';
                 const display = connectionLabels[state] ?? connectionLabels.stopped;
                 if (record.endpoint.mode === 'TCP Server' && state === 'listening') {
                     const clientCount = (
-                        <Tag color="blue" className={runtime?.clientCount ? 'cursor-pointer' : ''}>
+                        <StatusChip
+                            color="blue"
+                            className={runtime?.clientCount ? 'cursor-pointer' : ''}
+                        >
                             {runtime?.clientCount ?? 0} 客户端
-                        </Tag>
+                        </StatusChip>
                     );
                     return (
-                        <Space size={4}>
-                            <Tag color={display.color}>{display.text}</Tag>
+                        <div className="inline-flex items-center gap-1">
+                            <StatusChip color={display.color}>{display.text}</StatusChip>
                             {runtime?.clientCount ? (
                                 <Tooltip
                                     styles={tooltipStyles}
@@ -133,7 +141,7 @@ export function LinkTable({ items, loading, canEdit, canDelete, onEdit }: LinkTa
                             ) : (
                                 clientCount
                             )}
-                        </Space>
+                        </div>
                     );
                 }
                 if (record.endpoint.mode === 'TCP Client') {
@@ -141,7 +149,7 @@ export function LinkTable({ items, loading, canEdit, canDelete, onEdit }: LinkTa
                         (target) => target.status === 'enabled'
                     );
                     return (
-                        <Space size={4}>
+                        <div className="inline-flex items-center gap-1">
                             <Tooltip
                                 styles={tooltipStyles}
                                 title={enabledTargets.map((target) => (
@@ -155,15 +163,15 @@ export function LinkTable({ items, loading, canEdit, canDelete, onEdit }: LinkTa
                                     </div>
                                 ))}
                             >
-                                <Tag color={display.color}>{display.text}</Tag>
+                                <StatusChip color={display.color}>{display.text}</StatusChip>
                             </Tooltip>
-                            <Tag color="blue">
+                            <StatusChip color="blue">
                                 {runtime?.clientCount ?? 0}/{enabledTargets.length} 服务端
-                            </Tag>
-                        </Space>
+                            </StatusChip>
+                        </div>
                     );
                 }
-                return <Tag color={display.color}>{display.text}</Tag>;
+                return <StatusChip color={display.color}>{display.text}</StatusChip>;
             },
         },
         {
@@ -178,7 +186,7 @@ export function LinkTable({ items, loading, canEdit, canDelete, onEdit }: LinkTa
             width: 180,
             fixed: 'right',
             render: (_, record) => (
-                <Space>
+                <div className="inline-flex items-center gap-2">
                     {canEdit && (
                         <LinkDebug
                             item={record}
@@ -192,22 +200,26 @@ export function LinkTable({ items, loading, canEdit, canDelete, onEdit }: LinkTa
                         />
                     )}
                     {canEdit && record.execution !== 'edge' && (
-                        <Button type="link" onClick={() => onEdit(record)}>
+                        <Button
+                            className="text-accent"
+                            variant="ghost"
+                            onPress={() => onEdit(record)}
+                        >
                             编辑
                         </Button>
                     )}
                     {canDelete && record.execution !== 'edge' && (
-                        <Button type="link" danger onClick={() => onDelete(record)}>
+                        <Button variant="danger-soft" onPress={() => onDelete(record)}>
                             删除
                         </Button>
                     )}
-                </Space>
+                </div>
             ),
         },
     ];
     return (
         <div ref={tableAreaRef} className="min-h-0 flex-1 overflow-hidden">
-            <Table<Link.Item>
+            <DataTable<Link.Item>
                 rowKey="id"
                 columns={columns}
                 dataSource={items}

@@ -1,6 +1,8 @@
-import { Alert, App, Typography } from 'antd';
 import dayjs, { type Dayjs } from 'dayjs';
 import { useMemo } from 'react';
+import { CopyText } from '@/components/ui/copy_text';
+import { dialog } from '@/components/ui/dialog';
+import { Notice } from '@/components/ui/feedback';
 import { validateForm } from '@/utils/validation';
 import { useAccessEditor } from '../form/use_access_editor';
 import { keySaveSchema } from '../open_access.schema';
@@ -24,7 +26,6 @@ interface AccessKeyFormValues {
 }
 
 export function useAccessKeys(showLogs: boolean) {
-    const { modal } = App.useApp();
     const editor = useAccessEditor<Access.KeyItem, AccessKeyFormValues>((editing) =>
         editing
             ? {
@@ -62,26 +63,26 @@ export function useAccessKeys(showLogs: boolean) {
     const keyRotate = useKeyRotate();
     const keyDelete = useKeyDelete();
     const showSecret = (secret: Access.KeySecret, title: string) => {
-        modal.info({
+        dialog.info({
             title,
             width: 640,
             okText: '我已保存',
             content: (
                 <div className="space-y-3">
-                    <Alert
+                    <Notice
                         type="warning"
                         showIcon
                         title="该认证 Key 只会展示这一次"
                         description="请立即复制保存；后续页面只保留前缀，无法再次查看完整明文。"
                     />
-                    <div className="rounded-lg bg-slate-50 p-3">
-                        <div className="mb-2 text-sm text-slate-500">完整认证 Key</div>
-                        <Typography.Paragraph
-                            copyable={{ text: secret.accessKey }}
+                    <div className="rounded-lg bg-surface-secondary p-3">
+                        <div className="mb-2 text-sm text-muted">完整认证 Key</div>
+                        <CopyText
+                            text={secret.accessKey}
                             className="!mb-0 break-all font-mono text-sm"
                         >
                             {secret.accessKey}
-                        </Typography.Paragraph>
+                        </CopyText>
                     </div>
                 </div>
             ),

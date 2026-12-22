@@ -1,11 +1,11 @@
 import { expect, test } from 'bun:test';
 import { QueryClient } from '@tanstack/react-query';
-import { snapshotCacheObserver } from '../../../web/hooks/use_snapshot_query';
-import { LiveSubscriptions } from '../../../web/lib/live_subscriptions';
-import { SseTransport } from '../../../web/lib/sse_transport';
-import type { Device } from '../../../web/pages/device/device.types';
-import { getDeviceCardElements } from '../../../web/pages/device/grid/device_card_items';
-import { mergeDeviceRealtimeSnapshot } from '../../../web/pages/device/grid/device_projection';
+import { snapshotCacheObserver } from '@/hooks/use_snapshot_query';
+import { LiveSubscriptions } from '@/lib/live_subscriptions';
+import { SseTransport } from '@/lib/sse_transport';
+import type { Device } from '@/pages/device/device.types';
+import { getDeviceCardElements } from '@/pages/device/grid/device_card_items';
+import { mergeDeviceRealtimeSnapshot } from '@/pages/device/grid/device_projection';
 
 type Page<T> = { list: T[]; total: number };
 

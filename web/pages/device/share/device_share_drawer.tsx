@@ -1,19 +1,13 @@
-import { DeleteOutlined } from '@ant-design/icons';
-import {
-    App,
-    Button,
-    Drawer,
-    Form,
-    Popconfirm,
-    Select,
-    Space,
-    Table,
-    Tag,
-    Tooltip,
-    Typography,
-} from 'antd';
-import type { ColumnsType } from 'antd/es/table';
+import { Button } from '@heroui/react/button';
+import { toast } from '@heroui/react/toast';
+import { Trash2 } from 'lucide-react';
 import { useMemo } from 'react';
+import { type ColumnsType, DataTable } from '@/components/ui/data_table';
+import { Drawer } from '@/components/ui/dialog';
+import { Field, Form, useForm } from '@/components/ui/form';
+import { ConfirmAction, Tooltip } from '@/components/ui/popover';
+import { Select } from '@/components/ui/select';
+import { StatusChip } from '@/components/ui/status';
 import { formatDateTime } from '@/utils/date_time';
 import type { Device } from '../device.types';
 import { useDeviceSharing } from './share.service';
@@ -38,8 +32,7 @@ interface DeviceShareDrawerProps {
 }
 
 export const DeviceShareDrawer = ({ resource, onClose }: DeviceShareDrawerProps) => {
-    const { message } = App.useApp();
-    const [form] = Form.useForm<DeviceShareFormValues>();
+    const [form] = useForm<DeviceShareFormValues>();
     const open = !!resource;
     const isGroup = resource?.kind === 'group';
     const { shares, targets, sharesLoading, targetsLoading, replacing, replace } =
@@ -63,7 +56,7 @@ export const DeviceShareDrawer = ({ resource, onClose }: DeviceShareDrawerProps)
         const departmentIds = values.department_ids ?? [];
         const userIds = values.user_ids ?? [];
         if (departmentIds.length === 0 && userIds.length === 0) {
-            message.warning('请至少选择一个部门或用户');
+            toast.warning('请至少选择一个部门或用户');
             return;
         }
         const nextShares = new Map<string, Device.ReplaceSharesDto['shares'][number]>();
@@ -111,9 +104,9 @@ export const DeviceShareDrawer = ({ resource, onClose }: DeviceShareDrawerProps)
             width: 82,
             render: (value: Device.ShareItem['subject_type']) =>
                 value === 'department' ? (
-                    <Tag color="purple">部门</Tag>
+                    <StatusChip color="purple">部门</StatusChip>
                 ) : (
-                    <Tag color="blue">用户</Tag>
+                    <StatusChip color="blue">用户</StatusChip>
                 ),
         },
         { title: '分享对象', dataIndex: 'subject_name', ellipsis: true },
@@ -124,7 +117,9 @@ export const DeviceShareDrawer = ({ resource, onClose }: DeviceShareDrawerProps)
             render: (value: Device.ShareAccessLevel) => {
                 const option = DEVICE_ACCESS_LEVEL_OPTIONS.find((item) => item.value === value);
                 const color = value === 'operate' ? 'orange' : 'blue';
-                return <Tag color={color}>{option?.label.split('：')[0] ?? value}</Tag>;
+                return (
+                    <StatusChip color={color}>{option?.label.split('：')[0] ?? value}</StatusChip>
+                );
             },
         },
         {
@@ -140,10 +135,10 @@ export const DeviceShareDrawer = ({ resource, onClose }: DeviceShareDrawerProps)
             render: (_, share) =>
                 share.inherited ? (
                     <Tooltip title={`只能在设备分组「${share.source_group_name}」中修改`}>
-                        <Tag color="cyan">继承 · {share.source_group_name}</Tag>
+                        <StatusChip color="cyan">继承 · {share.source_group_name}</StatusChip>
                     </Tooltip>
                 ) : (
-                    <Tag>直接授权</Tag>
+                    <StatusChip>直接授权</StatusChip>
                 ),
         },
         {
@@ -152,18 +147,19 @@ export const DeviceShareDrawer = ({ resource, onClose }: DeviceShareDrawerProps)
             width: 104,
             render: (_, share) =>
                 share.inherited ? (
-                    <Typography.Text type="secondary">分组维护</Typography.Text>
+                    <span className="text-muted">分组维护</span>
                 ) : (
-                    <Popconfirm
+                    <ConfirmAction
                         title={`取消「${share.subject_name}」的分享？`}
                         okText="确认"
                         cancelText="取消"
                         onConfirm={() => removeShare(share)}
                     >
-                        <Button type="link" danger icon={<DeleteOutlined />}>
+                        <Button variant="danger-soft">
+                            <Trash2 size="1em" />
                             移除
                         </Button>
-                    </Popconfirm>
+                    </ConfirmAction>
                 ),
         },
     ];
@@ -183,51 +179,46 @@ export const DeviceShareDrawer = ({ resource, onClose }: DeviceShareDrawerProps)
                 if (!nextOpen) form.resetFields();
             }}
         >
-            <Space orientation="vertical" size="large" className="w-full">
-                <Typography.Text type="secondary">
+            <div className="flex flex-col gap-6 w-full">
+                <span className="text-muted">
                     {isGroup
                         ? '权限覆盖本组及全部子分组，新增或移入的设备自动继承，移出后自动失效。分享对象只能查看设备或下发命令。'
                         : '分组继承权限在这里仅展示，必须回到来源分组修改；设备直接授权可独立新增、更新或移除，最终权限与继承权限取并集。'}
-                </Typography.Text>
+                </span>
                 <Form<DeviceShareFormValues>
                     form={form}
-                    layout="vertical"
                     initialValues={{ department_ids: [], user_ids: [], access_level: 'view' }}
                 >
-                    <Form.Item label="部门" name="department_ids">
+                    <Field label="部门" name="department_ids">
                         <Select
                             mode="multiple"
-                            maxTagCount="responsive"
                             allowClear
                             showSearch
-                            optionFilterProp="label"
                             placeholder="选择部门（可多选）"
                             options={departmentOptions}
                             loading={targetsLoading}
                         />
-                    </Form.Item>
-                    <Form.Item label="用户" name="user_ids">
+                    </Field>
+                    <Field label="用户" name="user_ids">
                         <Select
                             mode="multiple"
-                            maxTagCount="responsive"
                             allowClear
                             showSearch
-                            optionFilterProp="label"
                             placeholder="选择用户（可多选）"
                             options={userOptions}
                             loading={targetsLoading}
                         />
-                    </Form.Item>
-                    <Form.Item label="访问级别" name="access_level">
+                    </Field>
+                    <Field label="访问级别" name="access_level">
                         <Select options={DEVICE_ACCESS_LEVEL_OPTIONS} />
-                    </Form.Item>
-                    <Form.Item className="!mb-0">
-                        <Button type="primary" block loading={replacing} onClick={addOrUpdate}>
+                    </Field>
+                    <Field className="!mb-0">
+                        <Button fullWidth isPending={replacing} onPress={addOrUpdate}>
                             添加 / 更新分享
                         </Button>
-                    </Form.Item>
+                    </Field>
                 </Form>
-                <Table<Device.ShareItem>
+                <DataTable<Device.ShareItem>
                     rowKey={(share) => `${share.source_type ?? 'device'}:${share.id}`}
                     columns={columns}
                     dataSource={shares}
@@ -239,7 +230,7 @@ export const DeviceShareDrawer = ({ resource, onClose }: DeviceShareDrawerProps)
                         emptyText: isGroup ? '当前分组暂无分享记录' : '当前设备暂无分享记录',
                     }}
                 />
-            </Space>
+            </div>
         </Drawer>
     );
 };

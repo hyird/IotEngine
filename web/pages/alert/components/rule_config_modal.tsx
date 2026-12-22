@@ -1,8 +1,14 @@
-import { App, Button, Divider, Form, Input, Select, Space, Table, Tag } from 'antd';
-import type { ColumnsType } from 'antd/es/table';
+import { Button } from '@heroui/react/button';
 import { useMemo, useState } from 'react';
 import { FormModal } from '@/components/form_modal';
 import { StatusTag } from '@/components/status_tag';
+import { type ColumnsType, DataTable } from '@/components/ui/data_table';
+import { dialog } from '@/components/ui/dialog';
+import { Field, Form } from '@/components/ui/form';
+import { SearchInput } from '@/components/ui/input';
+import { SectionDivider } from '@/components/ui/panel';
+import { Select } from '@/components/ui/select';
+import { StatusChip } from '@/components/ui/status';
 import { useDebounceFn } from '@/hooks/use_debounce_fn';
 import { usePermission } from '@/hooks/use_permission';
 import { useDeviceOptions } from '../../device/device.service';
@@ -21,7 +27,6 @@ import type { Alert } from '../alert.types';
 import { AlertRuleFormModal } from './rule_form_modal';
 import { AlertTemplateFormModal } from './template_form_modal';
 
-const { Search } = Input;
 export const SEVERITY_OPTIONS = [
     { label: '全部级别', value: '' },
     { label: '严重', value: 'critical' },
@@ -71,7 +76,7 @@ export function RuleConfigModal({ open, onClose }: { open: boolean; onClose: () 
     const [applyingTemplate, setApplyingTemplate] = useState<Alert.TemplateItem | null>(null);
     const [applyModalOpen, setApplyModalOpen] = useState(false);
     const [selectedDeviceIds, setSelectedDeviceIds] = useState<string[]>([]);
-    const { modal } = App.useApp();
+
     const canAdd = usePermission('iot:alert:add');
     const canEdit = usePermission('iot:alert:edit');
     const canDelete = usePermission('iot:alert:delete');
@@ -115,7 +120,7 @@ export function RuleConfigModal({ open, onClose }: { open: boolean; onClose: () 
         setRuleFormVisible(true);
     };
     const onRuleDelete = (record: Alert.RuleItem) => {
-        modal.confirm({
+        dialog.confirm({
             title: `确认删除规则「${record.name}」吗？`,
             content: '删除后该规则将停止告警检测。此操作不可撤销。',
             okText: '确定删除',
@@ -125,7 +130,7 @@ export function RuleConfigModal({ open, onClose }: { open: boolean; onClose: () 
     };
     const onRuleBatchDelete = () => {
         if (ruleSelectedKeys.length === 0) return;
-        modal.confirm({
+        dialog.confirm({
             title: '批量删除',
             content: `确认删除选中的 ${ruleSelectedKeys.length} 条规则？此操作不可撤销。`,
             okText: '确定删除',
@@ -153,7 +158,7 @@ export function RuleConfigModal({ open, onClose }: { open: boolean; onClose: () 
         }
     };
     const onTplDelete = (record: Alert.TemplateItem) => {
-        modal.confirm({
+        dialog.confirm({
             title: `确认删除模板「${record.name}」吗？`,
             content: '此操作不可撤销。',
             okText: '确定删除',
@@ -186,7 +191,7 @@ export function RuleConfigModal({ open, onClose }: { open: boolean; onClose: () 
             dataIndex: 'severity',
             width: 100,
             render: (v: Alert.Severity) => (
-                <Tag color={SEVERITY_COLORS[v]}>{SEVERITY_LABELS[v] || v}</Tag>
+                <StatusChip color={SEVERITY_COLORS[v]}>{SEVERITY_LABELS[v] || v}</StatusChip>
             ),
         },
         {
@@ -199,7 +204,7 @@ export function RuleConfigModal({ open, onClose }: { open: boolean; onClose: () 
             title: '逻辑',
             dataIndex: 'logic',
             width: 80,
-            render: (v: string) => <Tag>{v === 'and' ? '全部满足' : '任一满足'}</Tag>,
+            render: (v: string) => <StatusChip>{v === 'and' ? '全部满足' : '任一满足'}</StatusChip>,
         },
         {
             title: '状态',
@@ -213,18 +218,22 @@ export function RuleConfigModal({ open, onClose }: { open: boolean; onClose: () 
             width: 150,
             fixed: 'right' as const,
             render: (_, record) => (
-                <Space>
+                <div className="inline-flex items-center gap-2">
                     {canEdit && (
-                        <Button type="link" onClick={() => openRuleEdit(record)}>
+                        <Button
+                            className="text-accent"
+                            variant="ghost"
+                            onPress={() => openRuleEdit(record)}
+                        >
                             编辑
                         </Button>
                     )}
                     {canDelete && (
-                        <Button type="link" danger onClick={() => onRuleDelete(record)}>
+                        <Button variant="danger-soft" onPress={() => onRuleDelete(record)}>
                             删除
                         </Button>
                     )}
-                </Space>
+                </div>
             ),
         },
     ];
@@ -238,9 +247,9 @@ export function RuleConfigModal({ open, onClose }: { open: boolean; onClose: () 
                 v ? (
                     <span>
                         {v}
-                        <Tag className="ml-1" variant="filled">
+                        <StatusChip className="ml-1" variant="filled">
                             {record.protocol_type}
-                        </Tag>
+                        </StatusChip>
                     </span>
                 ) : (
                     '-'
@@ -252,7 +261,7 @@ export function RuleConfigModal({ open, onClose }: { open: boolean; onClose: () 
             dataIndex: 'severity',
             width: 100,
             render: (v: Alert.Severity) => (
-                <Tag color={SEVERITY_COLORS[v]}>{SEVERITY_LABELS[v] || v}</Tag>
+                <StatusChip color={SEVERITY_COLORS[v]}>{SEVERITY_LABELS[v] || v}</StatusChip>
             ),
         },
         {
@@ -261,23 +270,31 @@ export function RuleConfigModal({ open, onClose }: { open: boolean; onClose: () 
             width: 200,
             fixed: 'right' as const,
             render: (_, record) => (
-                <Space>
+                <div className="inline-flex items-center gap-2">
                     {canAdd && (
-                        <Button type="link" onClick={() => openApplyModal(record)}>
+                        <Button
+                            className="text-accent"
+                            variant="ghost"
+                            onPress={() => openApplyModal(record)}
+                        >
                             应用
                         </Button>
                     )}
                     {canEdit && (
-                        <Button type="link" onClick={() => openTplEdit(record)}>
+                        <Button
+                            className="text-accent"
+                            variant="ghost"
+                            onPress={() => openTplEdit(record)}
+                        >
                             编辑
                         </Button>
                     )}
                     {canDelete && (
-                        <Button type="link" danger onClick={() => onTplDelete(record)}>
+                        <Button variant="danger-soft" onPress={() => onTplDelete(record)}>
                             删除
                         </Button>
                     )}
-                </Space>
+                </div>
             ),
         },
     ];
@@ -294,13 +311,9 @@ export function RuleConfigModal({ open, onClose }: { open: boolean; onClose: () 
             {/* ---- 规则模板 ---- */}
             <div className="flex items-center justify-between flex-wrap gap-2 mb-2">
                 <span className="font-medium text-base">规则模板</span>
-                {canAdd && (
-                    <Button type="primary" onClick={openTplCreate}>
-                        新建模板
-                    </Button>
-                )}
+                {canAdd && <Button onPress={openTplCreate}>新建模板</Button>}
             </div>
-            <Table<Alert.TemplateItem>
+            <DataTable<Alert.TemplateItem>
                 rowKey="id"
                 columns={tplColumns}
                 dataSource={templatePage?.list || []}
@@ -319,13 +332,13 @@ export function RuleConfigModal({ open, onClose }: { open: boolean; onClose: () 
                 scroll={{ x: 'max-content' }}
             />
 
-            <Divider className="my-3" />
+            <SectionDivider className="my-3" />
 
             {/* ---- 告警规则 ---- */}
             <div className="flex items-center justify-between flex-wrap gap-2 mb-2">
-                <Space wrap>
+                <div className="inline-flex flex-wrap items-center gap-2">
                     <span className="font-medium text-base">告警规则</span>
-                    <Search
+                    <SearchInput
                         allowClear
                         placeholder="规则名称 / 备注"
                         onChange={(e) => debouncedRuleSearch(e.target.value)}
@@ -342,25 +355,21 @@ export function RuleConfigModal({ open, onClose }: { open: boolean; onClose: () 
                         aria-label="告警级别"
                         className="w-[120px]"
                     />
-                </Space>
-                <Space>
+                </div>
+                <div className="inline-flex items-center gap-2">
                     {canDelete && ruleSelectedKeys.length > 0 && (
                         <Button
-                            danger
-                            onClick={onRuleBatchDelete}
-                            loading={ruleBatchDeleteMutation.isPending}
+                            variant="danger-soft"
+                            onPress={onRuleBatchDelete}
+                            isPending={ruleBatchDeleteMutation.isPending}
                         >
                             批量删除 ({ruleSelectedKeys.length})
                         </Button>
                     )}
-                    {canAdd && (
-                        <Button type="primary" onClick={openRuleCreate}>
-                            新建规则
-                        </Button>
-                    )}
-                </Space>
+                    {canAdd && <Button onPress={openRuleCreate}>新建规则</Button>}
+                </div>
             </div>
-            <Table<Alert.RuleItem>
+            <DataTable<Alert.RuleItem>
                 rowKey="id"
                 columns={ruleColumns}
                 dataSource={rulePage?.list || []}
@@ -458,8 +467,8 @@ function ApplyTemplateModal({
             okButtonProps={{ disabled: selectedDeviceIds.length === 0 }}
             destroyOnHidden
         >
-            <Form layout="vertical">
-                <Form.Item
+            <Form>
+                <Field
                     label="目标设备"
                     required
                     extra={
@@ -474,12 +483,10 @@ function ApplyTemplateModal({
                         onChange={onDeviceIdsChange}
                         options={deviceOptions}
                         showSearch
-                        optionFilterProp="label"
                         placeholder="搜索并选择设备"
                         className="w-full"
-                        maxTagCount="responsive"
                     />
-                </Form.Item>
+                </Field>
             </Form>
         </FormModal>
     );

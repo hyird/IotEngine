@@ -1,10 +1,7 @@
 import { expect, test } from 'bun:test';
 import { QueryClient } from '@tanstack/react-query';
-import { protocolQueryKeys } from '../../../web/pages/protocol/protocol.service';
-import type {
-    ProtocolConfigItem,
-    ProtocolConfigPageParams,
-} from '../../../web/pages/protocol/protocol.types';
+import { protocolQueryKeys } from '@/pages/protocol/protocol.service';
+import type { ProtocolConfigItem, ProtocolConfigPageParams } from '@/pages/protocol/protocol.types';
 
 test('全量配置跨页复用，切换协议后缓存和失效范围相互隔离', async () => {
     const client = new QueryClient();

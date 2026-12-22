@@ -1,4 +1,8 @@
-import { Button, Form, Input, Popconfirm, Select, Space } from 'antd';
+import { Button } from '@heroui/react/button';
+import { Field, FieldList, useFormInstance, useWatch } from '@/components/ui/form';
+import { Input } from '@/components/ui/input';
+import { ConfirmAction } from '@/components/ui/popover';
+import { Select } from '@/components/ui/select';
 import { FormListCards } from '../shared/form_list_cards';
 import type { MessageEditorProps, MqttTemplateDraft } from './editor.types';
 import { MqttMessageInput } from './message_input';
@@ -12,11 +16,11 @@ export function ReportFields({
     validateMessages,
     invalidatePreview,
 }: MessageEditorProps & { invalidatePreview: () => void }) {
-    const form = Form.useFormInstance<MqttTemplateDraft>();
+    const form = useFormInstance<MqttTemplateDraft>();
     const reports: NonNullable<MqttTemplateDraft['reports']> =
-        Form.useWatch('reports', { form, preserve: true }) ?? EMPTY_MQTT_REPORTS;
+        useWatch('reports', { form, preserve: true }) ?? EMPTY_MQTT_REPORTS;
     return (
-        <Form.List name="reports">
+        <FieldList name="reports">
             {(fields, { add, remove, move }) => (
                 <>
                     <FormListCards
@@ -33,10 +37,10 @@ export function ReportFields({
                                 required: true,
                                 render: (field) => (
                                     <>
-                                        <Form.Item name={[field.name, 'id']} hidden>
+                                        <Field name={[field.name, 'id']} hidden>
                                             <Input />
-                                        </Form.Item>
-                                        <Form.Item
+                                        </Field>
+                                        <Field
                                             name={[field.name, 'name']}
                                             rules={[
                                                 {
@@ -52,7 +56,7 @@ export function ReportFields({
                                                 aria-label={`上报消息 ${field.name + 1} 名称`}
                                                 maxLength={100}
                                             />
-                                        </Form.Item>
+                                        </Field>
                                     </>
                                 ),
                             },
@@ -61,7 +65,7 @@ export function ReportFields({
                                 tooltip:
                                     'Topic 用 {param:固有属性名} 引用设备值；共享 Topic 时，在模板中引用所选设备标识固有属性。',
                                 render: (field) => (
-                                    <Form.Item name={[field.name, 'topic']} className="!mb-0">
+                                    <Field name={[field.name, 'topic']} className="!mb-0">
                                         <MqttMessageInput
                                             label={`上报消息 ${field.name + 1} Topic`}
                                             points={points}
@@ -69,20 +73,20 @@ export function ReportFields({
                                             topic
                                             report
                                         />
-                                    </Form.Item>
+                                    </Field>
                                 ),
                             },
                             {
                                 label: '订阅 QoS',
                                 render: (field) => (
-                                    <Form.Item name={[field.name, 'qos']} className="!mb-0">
+                                    <Field name={[field.name, 'qos']} className="!mb-0">
                                         <Select
                                             options={[0, 1, 2].map((value) => ({
                                                 value,
                                                 label: `QoS ${value}`,
                                             }))}
                                         />
-                                    </Form.Item>
+                                    </Field>
                                 ),
                             },
                             {
@@ -90,7 +94,7 @@ export function ReportFields({
                                 tooltip:
                                     '选择 $time 时，上报模板必须包含且只能包含一个完整的 "$time"。',
                                 render: (field) => (
-                                    <Form.Item
+                                    <Field
                                         name={[field.name, 'timeSource']}
                                         rules={[
                                             {
@@ -112,13 +116,13 @@ export function ReportFields({
                                                 },
                                             ]}
                                         />
-                                    </Form.Item>
+                                    </Field>
                                 ),
                             },
                             {
                                 label: '设备时间格式',
                                 render: (field) => (
-                                    <Form.Item name={[field.name, 'timeFormat']} className="!mb-0">
+                                    <Field name={[field.name, 'timeFormat']} className="!mb-0">
                                         <Select
                                             disabled={reports[field.name]?.timeSource !== 'payload'}
                                             options={[
@@ -136,7 +140,7 @@ export function ReportFields({
                                                 },
                                             ]}
                                         />
-                                    </Form.Item>
+                                    </Field>
                                 ),
                             },
                             {
@@ -144,24 +148,21 @@ export function ReportFields({
                                 tooltip:
                                     '用 $point:属性名 绑定消息属性，$param:固有属性名 标记设备标识。所有 JSON 字段均由你定义。',
                                 render: (field) => (
-                                    <Form.Item
-                                        name={[field.name, 'reportTemplate']}
-                                        className="!mb-0"
-                                    >
+                                    <Field name={[field.name, 'reportTemplate']} className="!mb-0">
                                         <MqttMessageInput
                                             label={`上报消息 ${field.name + 1} 模板`}
                                             points={points}
                                             properties={properties}
                                             report
                                         />
-                                    </Form.Item>
+                                    </Field>
                                 ),
                             },
                             {
                                 label: '操作',
                                 action: true,
                                 render: (field) => (
-                                    <Popconfirm
+                                    <ConfirmAction
                                         title="删除此上报消息？"
                                         disabled={fields.length === 1}
                                         onConfirm={() => {
@@ -170,22 +171,22 @@ export function ReportFields({
                                         }}
                                     >
                                         <Button
-                                            size="small"
-                                            type="text"
-                                            danger
-                                            disabled={fields.length === 1}
+                                            size="sm"
+                                            variant="danger-soft"
+                                            isDisabled={fields.length === 1}
                                         >
                                             删除消息
                                         </Button>
-                                    </Popconfirm>
+                                    </ConfirmAction>
                                 ),
                             },
                         ]}
                     />
-                    <Space wrap className="mt-3">
+                    <div className="inline-flex flex-wrap items-center gap-2 mt-3">
                         <Button
-                            disabled={fields.length >= 32}
-                            onClick={() =>
+                            variant="outline"
+                            isDisabled={fields.length >= 32}
+                            onPress={() =>
                                 add({
                                     id: crypto.randomUUID(),
                                     name: `上报消息 ${fields.length + 1}`,
@@ -199,10 +200,12 @@ export function ReportFields({
                         >
                             添加上报消息
                         </Button>
-                        <Button onClick={validateMessages}>校验消息配置</Button>
-                    </Space>
+                        <Button variant="outline" onPress={validateMessages}>
+                            校验消息配置
+                        </Button>
+                    </div>
                 </>
             )}
-        </Form.List>
+        </FieldList>
     );
 }

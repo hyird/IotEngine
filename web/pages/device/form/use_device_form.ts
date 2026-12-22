@@ -1,5 +1,5 @@
-import { Form } from 'antd';
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useForm, useWatch } from '@/components/ui/form';
 import {
     useEdgeConfigurationDetail,
     useEdgeSelectionList,
@@ -29,15 +29,15 @@ export function useDeviceForm(
     linkOptions: Link.Option[],
     onFinish: (values: Device.CreateDto) => void
 ) {
-    const [form] = Form.useForm<DeviceFormValues>();
+    const [form] = useForm<DeviceFormValues>();
     const [source, setSource] = useState<DeviceSource>('collector');
     const [nodeId, setNodeId] = useState<string>();
     const { data: node } = useEdgeConfigurationDetail(
         open && source !== 'collector' ? nodeId : undefined
     );
-    const edgeProtocol = Form.useWatch('edge_protocol', form);
-    const edgeTransport = Form.useWatch('edge_transport', form);
-    const edgeMode = Form.useWatch('edge_mode', form);
+    const edgeProtocol = useWatch('edge_protocol', form);
+    const edgeTransport = useWatch('edge_transport', form);
+    const edgeMode = useWatch('edge_mode', form);
     const { data: nodes = EMPTY_EDGE_NODES, isLoading: loadingNodes } = useEdgeSelectionList(
         open && source !== 'collector'
     );
@@ -54,8 +54,8 @@ export function useDeviceForm(
             label: editing.edge_node_name || editing.edge_node_imei || editing.edge_node_id,
         });
     }
-    const modelId = Form.useWatch('protocol_config_id', form);
-    const ioValue = Form.useWatch('externalIo', { form, preserve: true });
+    const modelId = useWatch('protocol_config_id', form);
+    const ioValue = useWatch('externalIo', { form, preserve: true });
     const { data: ioModels = EMPTY_IO_MODELS } = useAllProtocolConfigs(
         { protocol: 'ExternalIO' },
         open && source !== 'collector'
@@ -65,7 +65,7 @@ export function useDeviceForm(
     const ioSupported =
         node?.capability.externalIo?.supported === true &&
         (source !== 'io' || node.capability.protocols?.includes('ExternalIO') === true);
-    const linkId = Form.useWatch('link_id', form);
+    const linkId = useWatch('link_id', form);
     const channel = linkOptions.find((value) => value.id === linkId);
     const protocol =
         source === 'io' ? 'ExternalIO' : source === 'edge' ? edgeProtocol : channel?.protocol;

@@ -1,4 +1,3 @@
-import { HolderOutlined } from '@ant-design/icons';
 import {
     closestCenter,
     DndContext,
@@ -16,7 +15,8 @@ import {
     useSortable,
 } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
-import { Button } from 'antd';
+import { GripVertical } from 'lucide-react';
+
 import { memo, useCallback, useMemo } from 'react';
 import { VirtualGrid } from '@/components/virtual_grid';
 import type { Device } from '../device.types';
@@ -60,11 +60,9 @@ const SortableDeviceCard = memo(
                     span={1}
                     online={isDeviceOnline(device)}
                     dragHandle={
-                        <Button
+                        <button
                             ref={handle.setActivatorNodeRef}
-                            type="text"
-                            size="small"
-                            icon={<HolderOutlined />}
+                            type="button"
                             disabled={sortDisabled}
                             aria-label="拖动排序"
                             title={
@@ -72,11 +70,13 @@ const SortableDeviceCard = memo(
                                     ? '搜索筛选中暂不可拖动排序'
                                     : '按住拖动可自由调整卡片顺序（支持方向键排序）'
                             }
-                            className="!flex !h-5 !w-5 !cursor-grab items-center justify-center !p-0 text-slate-400 hover:!bg-slate-100 hover:!text-slate-700 active:!cursor-grabbing"
+                            className="inline-flex items-center justify-center gap-2 rounded-md px-2 py-1.5 text-sm font-medium focus-visible:outline-2 focus-visible:outline-focus disabled:opacity-50 !flex !h-5 !w-5 !cursor-grab items-center justify-center !p-0 text-muted hover:!bg-default hover:!text-secondary active:!cursor-grabbing"
                             style={{ touchAction: 'none' }}
                             {...handle.attributes}
                             {...handle.listeners}
-                        />
+                        >
+                            <GripVertical size="1em" />
+                        </button>
                     }
                     {...itemProps}
                 />

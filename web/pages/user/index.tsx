@@ -1,10 +1,17 @@
-import { App, Button, Form, Input, Pagination, Result, Select, Space, Table, Tag } from 'antd';
-import type { ColumnsType } from 'antd/es/table';
+import { Button } from '@heroui/react/button';
 import { useMemo, useState } from 'react';
 import { FormModal } from '@/components/form_modal';
 import { HelpTip } from '@/components/help_tip';
 import { PageContainer } from '@/components/page_container';
 import { StatusTag } from '@/components/status_tag';
+import { type ColumnsType, DataTable } from '@/components/ui/data_table';
+import { dialog } from '@/components/ui/dialog';
+import { Result } from '@/components/ui/feedback';
+import { Field, Form, useForm } from '@/components/ui/form';
+import { Input, PasswordInput, SearchInput } from '@/components/ui/input';
+import { Pagination } from '@/components/ui/pagination';
+import { Select } from '@/components/ui/select';
+import { StatusChip } from '@/components/ui/status';
 import { useDebounceFn } from '@/hooks/use_debounce_fn';
 import { usePermissions } from '@/hooks/use_permission';
 import { useTableScrollY } from '@/hooks/use_table_scroll_y';
@@ -20,7 +27,7 @@ import type { User } from './user.types';
 /**
  * 用户管理
  */
-const { Search } = Input;
+
 const EMPTY_ROLE_OPTIONS: Role.Option[] = [];
 const EMPTY_DEPT_OPTIONS: Dept.Option[] = [];
 interface UserFormValues {
@@ -39,8 +46,8 @@ const SystemUserPage = () => {
     const [pagination, setPagination] = useState({ page: 1, pageSize: 10 });
     const [modalVisible, setModalVisible] = useState(false);
     const [editing, setEditing] = useState<User.Item | null>(null);
-    const [form] = Form.useForm<UserFormValues>();
-    const { modal } = App.useApp();
+    const [form] = useForm<UserFormValues>();
+
     const { has } = usePermissions();
     const { containerRef: tableAreaRef, scrollY: tableScrollY } = useTableScrollY();
     const canQuery = has('system:user:query');
@@ -103,7 +110,7 @@ const SystemUserPage = () => {
         setModalVisible(true);
     };
     const onDelete = (record: User.Item) => {
-        modal.confirm({
+        dialog.confirm({
             title: `确认删除用户「${record.username}」吗？`,
             content: '删除后该用户将无法登录系统。此操作不可撤销。',
             okText: '确定删除',
@@ -172,9 +179,9 @@ const SystemUserPage = () => {
             dataIndex: 'roles',
             render: (roles: User.Item['roles']) =>
                 roles.map((r) => (
-                    <Tag key={r.id} color="blue">
+                    <StatusChip key={r.id} color="blue">
                         {r.name}
-                    </Tag>
+                    </StatusChip>
                 )),
         },
         {
@@ -190,27 +197,27 @@ const SystemUserPage = () => {
             render: (_, record) => {
                 const isBuiltinAdmin = record.username === 'admin';
                 return (
-                    <Space>
+                    <div className="inline-flex items-center gap-2">
                         {canEdit && (
                             <Button
-                                type="link"
-                                onClick={() => openEditModal(record)}
-                                disabled={isBuiltinAdmin}
+                                className="text-accent"
+                                variant="ghost"
+                                onPress={() => openEditModal(record)}
+                                isDisabled={isBuiltinAdmin}
                             >
                                 编辑
                             </Button>
                         )}
                         {canDelete && (
                             <Button
-                                type="link"
-                                danger
-                                onClick={() => onDelete(record)}
-                                disabled={isBuiltinAdmin}
+                                variant="danger-soft"
+                                onPress={() => onDelete(record)}
+                                isDisabled={isBuiltinAdmin}
                             >
                                 删除
                             </Button>
                         )}
-                    </Space>
+                    </div>
                 );
             },
         },
@@ -220,23 +227,19 @@ const SystemUserPage = () => {
             header={
                 <div className="flex flex-wrap items-center justify-between gap-3">
                     <div className="flex items-center gap-1.5">
-                        <h2 className="m-0 text-lg font-semibold text-slate-900">用户管理</h2>
+                        <h2 className="m-0 text-lg font-semibold text-foreground">用户管理</h2>
                         <HelpTip title="维护用户资料、角色与账号状态" />
                     </div>
-                    <Space wrap>
-                        <Search
+                    <div className="inline-flex flex-wrap items-center gap-2">
+                        <SearchInput
                             allowClear
                             placeholder="用户名 / 昵称 / 手机 / 邮箱"
                             onChange={(e) => debouncedSearch(e.target.value)}
                             onSearch={doSearch}
                             className="w-full sm:w-[260px]"
                         />
-                        {canAdd && (
-                            <Button type="primary" onClick={openCreateModal}>
-                                新建用户
-                            </Button>
-                        )}
-                    </Space>
+                        {canAdd && <Button onPress={openCreateModal}>新建用户</Button>}
+                    </div>
                 </div>
             }
             footer={
@@ -253,7 +256,7 @@ const SystemUserPage = () => {
             }
         >
             <div ref={tableAreaRef} className="min-h-0 flex-1 overflow-hidden">
-                <Table<User.Item>
+                <DataTable<User.Item>
                     rowKey="id"
                     columns={columns}
                     dataSource={userPage?.list || []}
@@ -278,13 +281,13 @@ const SystemUserPage = () => {
                 confirmLoading={saveMutation.isPending}
                 destroyOnHidden
             >
-                <Form<UserFormValues> form={form} layout="vertical" onFinish={onFinish}>
-                    <Form.Item name="id" hidden>
+                <Form<UserFormValues> form={form} onFinish={onFinish}>
+                    <Field name="id" hidden>
                         <Input />
-                    </Form.Item>
+                    </Field>
 
                     <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
-                        <Form.Item label="用户名" name="username" required>
+                        <Field label="用户名" name="username" required>
                             <Input
                                 placeholder="登录用户名"
                                 disabled={!!editing}
@@ -294,30 +297,30 @@ const SystemUserPage = () => {
                                 autoCorrect="off"
                                 spellCheck={false}
                             />
-                        </Form.Item>
+                        </Field>
 
-                        <Form.Item label="密码" name="password" required={!editing}>
-                            <Input.Password
+                        <Field label="密码" name="password" required={!editing}>
+                            <PasswordInput
                                 placeholder={editing ? '留空则不修改密码' : '请输入密码'}
                                 maxLength={100}
                                 autoComplete="new-password"
                             />
-                        </Form.Item>
+                        </Field>
 
-                        <Form.Item label="昵称" name="nickname">
+                        <Field label="昵称" name="nickname">
                             <Input placeholder="用户昵称" maxLength={100} autoComplete="nickname" />
-                        </Form.Item>
+                        </Field>
 
-                        <Form.Item label="状态" name="status" required>
+                        <Field label="状态" name="status" required>
                             <Select
                                 options={[
                                     { value: 'enabled', label: '启用' },
                                     { value: 'disabled', label: '禁用' },
                                 ]}
                             />
-                        </Form.Item>
+                        </Field>
 
-                        <Form.Item label="手机号" name="phone">
+                        <Field label="手机号" name="phone">
                             <Input
                                 type="tel"
                                 inputMode="tel"
@@ -325,9 +328,9 @@ const SystemUserPage = () => {
                                 placeholder="7–20 位数字，可包含 +、- 或空格"
                                 maxLength={20}
                             />
-                        </Form.Item>
+                        </Field>
 
-                        <Form.Item label="邮箱" name="email">
+                        <Field label="邮箱" name="email">
                             <Input
                                 type="email"
                                 inputMode="email"
@@ -336,32 +339,29 @@ const SystemUserPage = () => {
                                 placeholder="电子邮箱"
                                 maxLength={100}
                             />
-                        </Form.Item>
+                        </Field>
                     </div>
 
-                    <Form.Item label="部门" name="department_id">
+                    <Field label="部门" name="department_id">
                         <Select
                             allowClear
                             showSearch
-                            optionFilterProp="label"
                             placeholder={canQueryDept ? '选择部门' : '无部门查询权限'}
                             disabled={!canQueryDept}
                             options={departmentSelectOptions}
                         />
-                    </Form.Item>
+                    </Field>
 
-                    <Form.Item label="角色" name="role_ids" required>
+                    <Field label="角色" name="role_ids" required>
                         <Select
                             mode="multiple"
-                            maxTagCount="responsive"
                             allowClear={false}
                             showSearch
-                            optionFilterProp="label"
                             placeholder="选择角色"
                             disabled={editing?.username === 'admin'}
                             options={roleSelectOptions}
                         />
-                    </Form.Item>
+                    </Field>
                 </Form>
             </FormModal>
         </PageContainer>

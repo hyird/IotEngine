@@ -1,6 +1,8 @@
-import { AutoComplete, Col, Form, Input, InputNumber, Row, Select } from 'antd';
 import { useLayoutEffect, useMemo, useRef } from 'react';
 import { FormModal } from '@/components/form_modal';
+import { Field, Form, useForm, useWatch } from '@/components/ui/form';
+import { Input, NumberInput, TextArea } from '@/components/ui/input';
+import { AutoComplete, Select } from '@/components/ui/select';
 import { normalizeGroupName } from '@/utils/group_key';
 import { createUuid } from '@/utils/uuid';
 import type { ProtocolConfigItem } from '../protocol.types';
@@ -29,8 +31,8 @@ export function ElementModal({
     afterClose,
     saveMutation,
 }: ElementModalProps) {
-    const [form] = Form.useForm();
-    const positionMode = Form.useWatch('positionMode', form);
+    const [form] = useForm();
+    const positionMode = useWatch('positionMode', form);
     const groupNames = useMemo(() => {
         const type = types.find((t) => t.id === typeId);
         const groups = new Set<string>();
@@ -118,19 +120,19 @@ export function ElementModal({
             confirmLoading={saveMutation.isPending}
             forceRender
         >
-            <Form form={form} layout="vertical">
-                <Row gutter={12}>
-                    <Col xs={24} sm={12}>
-                        <Form.Item
+            <Form form={form}>
+                <div className="grid grid-cols-1 gap-x-3 sm:grid-cols-2">
+                    <div>
+                        <Field
                             label="要素名称"
                             name="name"
                             rules={[{ required: true, message: '请输入名称' }]}
                         >
                             <Input />
-                        </Form.Item>
-                    </Col>
-                    <Col xs={24} sm={12}>
-                        <Form.Item
+                        </Field>
+                    </div>
+                    <div>
+                        <Field
                             label="分组"
                             name="group"
                             tooltip="留空归入未分组；拖动到其他分组可换组"
@@ -143,10 +145,10 @@ export function ElementModal({
                                 onOpenChange={groupOptions.onOpenChange}
                                 onSearch={groupOptions.onSearch}
                             />
-                        </Form.Item>
-                    </Col>
-                    <Col xs={24} sm={12}>
-                        <Form.Item label="定位方式" name="positionMode" initialValue="GUIDE">
+                        </Field>
+                    </div>
+                    <div>
+                        <Field label="定位方式" name="positionMode" initialValue="GUIDE">
                             <Select
                                 options={[
                                     { value: 'GUIDE', label: '按引导符' },
@@ -156,10 +158,10 @@ export function ElementModal({
                                     form.setFieldValue('position', value === 'OFFSET' ? 0 : '')
                                 }
                             />
-                        </Form.Item>
-                    </Col>
-                    <Col xs={24} sm={12}>
-                        <Form.Item
+                        </Field>
+                    </div>
+                    <div>
+                        <Field
                             label={positionMode === 'OFFSET' ? '正文偏移（字节）' : '引导符（HEX）'}
                             name="position"
                             tooltip={
@@ -178,7 +180,7 @@ export function ElementModal({
                             ]}
                         >
                             {positionMode === 'OFFSET' ? (
-                                <InputNumber
+                                <NumberInput
                                     min={0}
                                     max={8388607}
                                     precision={0}
@@ -187,45 +189,45 @@ export function ElementModal({
                             ) : (
                                 <Input placeholder="例如：3912、FFB028 或 F3F3" />
                             )}
-                        </Form.Item>
-                    </Col>
-                    <Col xs={24} sm={12}>
-                        <Form.Item
+                        </Field>
+                    </div>
+                    <div>
+                        <Field
                             label="编码"
                             name="encode"
                             rules={[{ required: true, message: '请选择编码' }]}
                         >
                             <Select options={EncodeList.map((e) => ({ value: e, label: e }))} />
-                        </Form.Item>
-                    </Col>
-                    <Col xs={24} sm={12}>
-                        <Form.Item
+                        </Field>
+                    </div>
+                    <div>
+                        <Field
                             label="长度（变长要素填 0）"
                             name="length"
                             rules={[{ required: true, message: '请输入长度' }]}
                         >
-                            <InputNumber min={0} className="!w-full" />
-                        </Form.Item>
-                    </Col>
-                    <Col xs={24} sm={12}>
-                        <Form.Item label="单位" name="unit">
+                            <NumberInput min={0} className="!w-full" />
+                        </Field>
+                    </div>
+                    <div>
+                        <Field label="单位" name="unit">
                             <Input placeholder="例如 V、℃、m³/s" />
-                        </Form.Item>
-                    </Col>
-                    <Col xs={24} sm={12}>
-                        <Form.Item
+                        </Field>
+                    </div>
+                    <div>
+                        <Field
                             label="小数位数"
                             name="digits"
                             rules={[{ required: true, message: '请输入小数位数' }]}
                         >
-                            <InputNumber min={0} max={7} className="!w-full" />
-                        </Form.Item>
-                    </Col>
-                </Row>
+                            <NumberInput min={0} max={7} className="!w-full" />
+                        </Field>
+                    </div>
+                </div>
                 <PointAccessFields />
-                <Form.Item label="备注" name="remark">
-                    <Input.TextArea rows={2} />
-                </Form.Item>
+                <Field label="备注" name="remark">
+                    <TextArea rows={2} />
+                </Field>
             </Form>
         </FormModal>
     );

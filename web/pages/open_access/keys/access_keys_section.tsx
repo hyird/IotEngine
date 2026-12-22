@@ -1,7 +1,10 @@
-import { ReloadOutlined } from '@ant-design/icons';
-import { Alert, App, Button, Space, Table, Tag, Typography } from 'antd';
-import type { ColumnsType } from 'antd/es/table';
+import { Button } from '@heroui/react/button';
+import { RefreshCw } from 'lucide-react';
 import { StatusTag } from '@/components/status_tag';
+import { type ColumnsType, DataTable } from '@/components/ui/data_table';
+import { dialog } from '@/components/ui/dialog';
+import { Notice } from '@/components/ui/feedback';
+import { StatusChip } from '@/components/ui/status';
 import { formatDateTime } from '@/utils/date_time';
 import type { Access } from '../open_access.types';
 import { renderDeviceScope } from './device_scope';
@@ -19,13 +22,13 @@ const SCOPE_OPTIONS: Array<{
 
 function renderScopes(scopes: Access.Scope[]) {
     return (
-        <Space size={[4, 4]} wrap>
+        <div className="inline-flex flex-wrap items-center gap-1">
             {SCOPE_OPTIONS.filter((item) => scopes.includes(item.value)).map((item) => (
-                <Tag key={item.value} color={item.color}>
+                <StatusChip key={item.value} color={item.color}>
                     {item.shortLabel}
-                </Tag>
+                </StatusChip>
             ))}
-        </Space>
+        </div>
     );
 }
 
@@ -52,7 +55,6 @@ export function AccessKeysSection({
     onRotate: (id: string) => Promise<void>;
     onDelete: (id: string) => Promise<void>;
 }) {
-    const { modal } = App.useApp();
     const accessKeyColumns: ColumnsType<Access.KeyItem> = [
         { title: '名称', dataIndex: 'name', width: 180 },
         {
@@ -60,9 +62,9 @@ export function AccessKeysSection({
             dataIndex: 'accessKeyPrefix',
             width: 180,
             render: (value: string) => (
-                <Typography.Text code className="font-mono text-xs">
+                <code className="rounded bg-default px-1 py-0.5 font-mono text-xs font-mono text-xs">
                     {value}
-                </Typography.Text>
+                </code>
             ),
         },
         {
@@ -93,7 +95,7 @@ export function AccessKeysSection({
                 record.lastUsedAt ? (
                     <div className="leading-5">
                         <div>{formatDateTime(record.lastUsedAt)}</div>
-                        <div className="text-xs text-slate-500">{record.lastUsedIp || '--'}</div>
+                        <div className="text-xs text-muted">{record.lastUsedIp || '--'}</div>
                     </div>
                 ) : (
                     '--'
@@ -112,18 +114,22 @@ export function AccessKeysSection({
             width: 220,
             fixed: fixedActions ? 'right' : undefined,
             render: (_, record) => (
-                <Space wrap>
+                <div className="inline-flex flex-wrap items-center gap-2">
                     {canEdit && (
-                        <Button type="link" onClick={() => onEdit(record)}>
+                        <Button
+                            className="text-accent"
+                            variant="ghost"
+                            onPress={() => onEdit(record)}
+                        >
                             编辑
                         </Button>
                     )}
                     {canEdit && (
                         <Button
-                            type="link"
-                            icon={<ReloadOutlined />}
-                            onClick={() =>
-                                modal.confirm({
+                            className="text-accent"
+                            variant="ghost"
+                            onPress={() =>
+                                dialog.confirm({
                                     title: `确认轮换「${record.name}」的认证 Key 吗？`,
                                     content: '旧 Key 会立即失效，第三方系统需要同步更新新 Key。',
                                     okText: '确认轮换',
@@ -131,15 +137,15 @@ export function AccessKeysSection({
                                 })
                             }
                         >
+                            <RefreshCw size="1em" />
                             轮换
                         </Button>
                     )}
                     {canDelete && (
                         <Button
-                            type="link"
-                            danger
-                            onClick={() =>
-                                modal.confirm({
+                            variant="danger-soft"
+                            onPress={() =>
+                                dialog.confirm({
                                     title: `确认删除「${record.name}」吗？`,
                                     content:
                                         '删除后主动调用、关联 Webhook 和 MQTT 推送都会失效，此操作不可撤销。',
@@ -152,19 +158,19 @@ export function AccessKeysSection({
                             删除
                         </Button>
                     )}
-                </Space>
+                </div>
             ),
         },
     ];
     return (
         <div className="mb-4 space-y-4">
-            <Alert
+            <Notice
                 type="info"
                 showIcon
                 title="调用配置说明"
                 description="支持创建多个 AccessKey；每个调用配置可单独设置设备范围与访问权限，Webhook 和 MQTT 推送再绑定到对应配置。"
             />
-            <Table<Access.KeyItem>
+            <DataTable<Access.KeyItem>
                 rowKey="id"
                 columns={accessKeyColumns}
                 dataSource={accessKeys}

@@ -34,8 +34,9 @@ export const useEdgeInventory = (enabled = true) =>
         enabled,
         placeholderData: keepPreviousData,
     });
-export const useEdgeGroupTree = () =>
+export const useEdgeGroupTree = (enabled: boolean) =>
     useQuery({
+        enabled,
         queryKey: edgeQueryKeys.groups(),
         queryFn: async ({ signal }) => buildGroupTree(await getEdgeGroups(signal)),
         refetchOnWindowFocus: false,

@@ -1,11 +1,10 @@
 import { afterEach, expect, spyOn, test } from 'bun:test';
+import { toast } from '@heroui/react/toast';
 import { QueryClient, QueryClientProvider, QueryObserver } from '@tanstack/react-query';
-import { App } from 'antd';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import request from '../../../web/lib/http';
-import { getRecords, getStats } from '../../../web/pages/alert/alert.api';
-import { useAuthStore } from '../../../web/store/auth_store';
+import request from '@/lib/http';
+import { getRecords, getStats } from '@/pages/alert/alert.api';
 import {
     alertKeys,
     useAlertAcknowledge,
@@ -13,7 +12,8 @@ import {
     useAlertRuleSave,
     useAlertTemplateLoader,
     useAlertTemplateSave,
-} from '../../../web/pages/alert/alert.service';
+} from '@/pages/alert/alert.service';
+import { useAuthStore } from '@/store/auth_store';
 
 const clients: QueryClient[] = [];
 const disposals: Array<() => void> = [];
@@ -27,10 +27,7 @@ function fixture() {
         defaultOptions: { queries: { retry: false, staleTime: Infinity } },
     });
     clients.push(client);
-    const messages = spyOn(App, 'useApp').mockReturnValue({
-        message: { success: () => {} },
-    } as ReturnType<typeof App.useApp>);
-    disposals.push(() => messages.mockRestore());
+    disposals.push(() => toast.clear());
     const requests: string[] = [];
     const keys = {
         templates: alertKeys.templates({ page: 1 }),

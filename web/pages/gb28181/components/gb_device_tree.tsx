@@ -1,12 +1,18 @@
-import { EditOutlined, VideoCameraOutlined } from '@ant-design/icons';
-import { Badge, Button, Card, Space, Statistic, Table, Tag, Tooltip, Typography } from 'antd';
-import type { ColumnsType } from 'antd/es/table';
+import { Button } from '@heroui/react/button';
+import { Pencil, Video } from 'lucide-react';
+import { type ColumnsType, DataTable } from '@/components/ui/data_table';
+import { Panel } from '@/components/ui/panel';
+import { Tooltip } from '@/components/ui/popover';
+import { StatusChip } from '@/components/ui/status';
 import type { GB28181 } from '../gb28181.types';
 
-const { Text } = Typography;
-
 export const onlineTag = (online: boolean) => (
-    <Badge status={online ? 'processing' : 'default'} text={online ? '在线' : '离线'} />
+    <span className="inline-flex items-center gap-1.5">
+        <span
+            className={online ? 'size-2 rounded-full bg-success' : 'size-2 rounded-full bg-muted'}
+        />
+        {online ? '在线' : '离线'}
+    </span>
 );
 export const displayText = (value?: string | number | null) => {
     if (value === undefined || value === null || value === '') return '--';
@@ -21,15 +27,19 @@ export const remoteEndpoint = (device?: GB28181.Device) => {
 };
 export const registrationSourceTag = (source?: string) => {
     if (source === 'mock') {
-        return <Tag color="orange">模拟</Tag>;
+        return <StatusChip color="orange">模拟</StatusChip>;
     }
     return null;
 };
 export const ptzCapabilityTag = (channel?: GB28181.Channel) => {
     if (!channel || channel.ptz_type === undefined || channel.ptz_type < 0) {
-        return <Tag>云台未知</Tag>;
+        return <StatusChip>云台未知</StatusChip>;
     }
-    return channel.ptz_capable ? <Tag color="green">支持云台</Tag> : <Tag color="red">无云台</Tag>;
+    return channel.ptz_capable ? (
+        <StatusChip color="green">支持云台</StatusChip>
+    ) : (
+        <StatusChip color="red">无云台</StatusChip>
+    );
 };
 
 type DeviceStats = {
@@ -69,32 +79,30 @@ export function DeviceListCard({
             dataIndex: 'name',
             ellipsis: true,
             render: (name: string, record) => (
-                <Space orientation="vertical" size={2} className="min-w-0">
-                    <Space size={4}>
-                        <Text strong>{displayText(name)}</Text>
+                <div className="flex flex-col gap-0.5 min-w-0">
+                    <div className="inline-flex items-center gap-1">
+                        <strong className="font-semibold">{displayText(name)}</strong>
                         {registrationSourceTag(record.registration_source)}
                         {canRename && (
                             <Tooltip title="编辑摄像头名称">
                                 <Button
-                                    type="text"
-                                    size="small"
-                                    icon={<EditOutlined />}
+                                    isIconOnly
+                                    variant="ghost"
+                                    size="sm"
                                     aria-label={`编辑摄像头 ${name || record.id} 的名称`}
                                     onClick={(event) => {
                                         event.stopPropagation();
                                         onRename(record);
                                     }}
-                                />
+                                >
+                                    <Pencil size="1em" />
+                                </Button>
                             </Tooltip>
                         )}
-                    </Space>
-                    <Text type="secondary" className="text-xs">
-                        {record.id}
-                    </Text>
-                    <Text type="secondary" className="text-xs">
-                        IP {remoteEndpoint(record)}
-                    </Text>
-                </Space>
+                    </div>
+                    <span className="text-muted text-xs">{record.id}</span>
+                    <span className="text-muted text-xs">IP {remoteEndpoint(record)}</span>
+                </div>
             ),
         },
         {
@@ -105,37 +113,40 @@ export function DeviceListCard({
         },
     ];
     return (
-        <Card
+        <Panel
+            classNames={{ body: 'flex flex-col' }}
             size="small"
-            className="flex h-full min-h-0 flex-col [&_.ant-card-body]:flex [&_.ant-card-body]:min-h-0 [&_.ant-card-body]:flex-1 [&_.ant-card-body]:flex-col"
+            className="flex h-full min-h-0 flex-col"
             title={
-                <Space>
-                    <VideoCameraOutlined />
+                <div className="inline-flex items-center gap-2">
+                    <Video size="1em" />
                     设备列表
-                </Space>
+                </div>
             }
             extra={
-                <Tag color="blue">
+                <StatusChip color="blue">
                     {stats.onlineDevices}/{devices.length}
-                </Tag>
+                </StatusChip>
             }
         >
             <div className="grid grid-cols-2 gap-3 mb-3">
-                <Statistic
-                    title="设备在线"
-                    value={stats.onlineDevices}
-                    suffix={`/ ${devices.length}`}
-                    styles={{ content: { fontSize: 20 } }}
-                />
-                <Statistic
-                    title="通道在线"
-                    value={stats.onlineChannels}
-                    suffix={`/ ${stats.channelCount}`}
-                    styles={{ content: { fontSize: 20 } }}
-                />
+                <div>
+                    <div className="text-xs text-muted">设备在线</div>
+                    <div className="text-xl font-semibold">
+                        {stats.onlineDevices}{' '}
+                        <span className="text-sm font-normal text-muted">{`/ ${devices.length}`}</span>
+                    </div>
+                </div>
+                <div>
+                    <div className="text-xs text-muted">通道在线</div>
+                    <div className="text-xl font-semibold">
+                        {stats.onlineChannels}{' '}
+                        <span className="text-sm font-normal text-muted">{`/ ${stats.channelCount}`}</span>
+                    </div>
+                </div>
             </div>
             <div className="min-h-0 flex-1 overflow-auto">
-                <Table
+                <DataTable
                     sticky
                     rowKey="id"
                     size="small"
@@ -144,15 +155,10 @@ export function DeviceListCard({
                     loading={loading}
                     scroll={{ x: 'max-content' }}
                     pagination={{ pageSize: 10, size: 'small' }}
-                    onRow={(record) => ({
-                        onClick: () => onSelect(record),
-                        className:
-                            record.id === selectedDevice?.id
-                                ? 'cursor-pointer bg-blue-50'
-                                : 'cursor-pointer',
-                    })}
+                    selectedKey={selectedDevice?.id}
+                    onRowAction={onSelect}
                 />
             </div>
-        </Card>
+        </Panel>
     );
 }

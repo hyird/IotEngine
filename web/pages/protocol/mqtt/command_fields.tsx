@@ -1,5 +1,9 @@
-import { Button, Checkbox, Form, Input, Popconfirm } from 'antd';
+import { Button } from '@heroui/react/button';
 import { JsonEditor } from '@/components/json_editor';
+import { CheckboxGroup } from '@/components/ui/choice';
+import { Field, FieldList } from '@/components/ui/form';
+import { Input } from '@/components/ui/input';
+import { ConfirmAction } from '@/components/ui/popover';
 import { FormListCards } from '../shared/form_list_cards';
 import { mqttCommandPoints } from './command.schema';
 import type { MessageEditorProps } from './editor.types';
@@ -14,7 +18,7 @@ export function CommandFields({
     validateMessages,
 }: MessageEditorProps & { commands: MqttCommandMessage[] }) {
     return (
-        <Form.List name="commands">
+        <FieldList name="commands">
             {(fields, { add, remove: removeCommand, move }) => (
                 <>
                     <FormListCards
@@ -27,7 +31,7 @@ export function CommandFields({
                                 label: '消息名称',
                                 required: true,
                                 render: (field) => (
-                                    <Form.Item
+                                    <Field
                                         name={[field.name, 'name']}
                                         rules={[
                                             {
@@ -44,7 +48,7 @@ export function CommandFields({
                                             maxLength={100}
                                             placeholder="例如：设置目标温度"
                                         />
-                                    </Form.Item>
+                                    </Field>
                                 ),
                             },
                             {
@@ -52,14 +56,14 @@ export function CommandFields({
                                 tooltip:
                                     '可插入 {param:固有属性名} 或 {point:属性名}，每个占位符独占一层。',
                                 render: (field) => (
-                                    <Form.Item name={[field.name, 'topic']} className="!mb-0">
+                                    <Field name={[field.name, 'topic']} className="!mb-0">
                                         <MqttMessageInput
                                             label={`控制消息 ${field.name + 1} Topic`}
                                             points={points}
                                             properties={properties}
                                             topic
                                         />
-                                    </Form.Item>
+                                    </Field>
                                 ),
                             },
                             {
@@ -67,13 +71,13 @@ export function CommandFields({
                                 tooltip:
                                     '使用 "$point:属性名" 引用本次填写的控制值，"$param:固有属性名" 引用设备固有属性。字段名称、结构和指令关联值均由你定义。',
                                 render: (field) => (
-                                    <Form.Item name={[field.name, 'template']} className="!mb-0">
+                                    <Field name={[field.name, 'template']} className="!mb-0">
                                         <MqttMessageInput
                                             label={`控制消息 ${field.name + 1} 模板`}
                                             points={points}
                                             properties={properties}
                                         />
-                                    </Form.Item>
+                                    </Field>
                                 ),
                             },
                             {
@@ -81,7 +85,7 @@ export function CommandFields({
                                 tooltip:
                                     'matchFields 与原指令同路径字段比较，须包含用户定义的必填控制属性；关联值应在每次操作中唯一。超时不会自动重发。留空时仅确认 Broker 接收。',
                                 render: (field) => (
-                                    <Form.Item
+                                    <Field
                                         name={[field.name, 'response']}
                                         getValueProps={(value: unknown) => ({
                                             value:
@@ -99,7 +103,7 @@ export function CommandFields({
                                                 '{"topic":"用户定义的设备回执 Topic","matchFields":["/用户定义的关联字段"],"codeField":"/用户定义的结果字段","successCode":0,"timeoutMs":10000}'
                                             }
                                         />
-                                    </Form.Item>
+                                    </Field>
                                 ),
                             },
                             {
@@ -119,17 +123,18 @@ export function CommandFields({
                                         /* 编辑中的模板由保存校验报告错误。 */
                                     }
                                     return (
-                                        <Form.Item
+                                        <Field
                                             name={[field.name, 'requiredPointIds']}
                                             className="!mb-0"
                                         >
-                                            <Checkbox.Group
+                                            <CheckboxGroup
+                                                aria-label="必填控制点"
                                                 options={referenced.map((point) => ({
                                                     label: point.name,
                                                     value: point.id,
                                                 }))}
                                             />
-                                        </Form.Item>
+                                        </Field>
                                     );
                                 },
                             },
@@ -137,21 +142,22 @@ export function CommandFields({
                                 label: '操作',
                                 action: true,
                                 render: (field) => (
-                                    <Popconfirm
+                                    <ConfirmAction
                                         title="删除此控制消息？"
                                         onConfirm={() => removeCommand(field.name)}
                                     >
-                                        <Button size="small" type="text" danger>
+                                        <Button size="sm" variant="danger-soft">
                                             删除消息
                                         </Button>
-                                    </Popconfirm>
+                                    </ConfirmAction>
                                 ),
                             },
                         ]}
                     />
                     <Button
-                        disabled={fields.length >= 32}
-                        onClick={() => {
+                        variant="outline"
+                        isDisabled={fields.length >= 32}
+                        onPress={() => {
                             add({
                                 id: crypto.randomUUID(),
                                 name: '',
@@ -163,11 +169,11 @@ export function CommandFields({
                     >
                         添加控制消息
                     </Button>
-                    <Button className="ml-2" onClick={validateMessages}>
+                    <Button variant="outline" className="ml-2" onPress={validateMessages}>
                         校验消息配置
                     </Button>
                 </>
             )}
-        </Form.List>
+        </FieldList>
     );
 }

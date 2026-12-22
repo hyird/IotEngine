@@ -3,7 +3,7 @@ import {
     parseProtocolImport,
     protocolCreateSchema,
     protocolUpdateSchema,
-} from '../../../web/pages/protocol/protocol.schema';
+} from '@/pages/protocol/protocol.schema';
 
 const config = (position: string | number, length: number, digits: number) => ({
     responseMode: 'M3',

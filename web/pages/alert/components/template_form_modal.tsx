@@ -1,8 +1,12 @@
-import { PlusOutlined } from '@ant-design/icons';
+import { Button } from '@heroui/react/button';
 import type { UseMutationResult } from '@tanstack/react-query';
-import { AutoComplete, Button, Form, Input, InputNumber, Select, Spin } from 'antd';
+import { Plus } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { FormModal } from '@/components/form_modal';
+import { Loading } from '@/components/ui/feedback';
+import { Field, Form, useForm, useWatch } from '@/components/ui/form';
+import { Input, NumberInput, TextArea } from '@/components/ui/input';
+import { AutoComplete, Select } from '@/components/ui/select';
 import { useProtocolConfigDetail, useProtocolConfigOptions } from '../../protocol/protocol.service';
 import type { ProtocolType } from '../../protocol/protocol.types';
 import type { Alert } from '../alert.types';
@@ -52,7 +56,7 @@ export function AlertTemplateFormModal({
     onClose,
     afterClose,
 }: AlertTemplateFormModalProps) {
-    const [form] = Form.useForm<TemplateFormValues>();
+    const [form] = useForm<TemplateFormValues>();
     const [conditions, setConditions] = useState<EditableCondition[]>([]);
     const [protocolType, setProtocolType] = useState<ProtocolType | ''>('');
     const initializedKeyRef = useRef<string | null>(null);
@@ -62,7 +66,7 @@ export function AlertTemplateFormModal({
     });
     const configOptions = configOptionsData?.list ?? [];
     // 监听表单中选中的协议配置 ID
-    const selectedConfigId = Form.useWatch('protocol_config_id', form);
+    const selectedConfigId = useWatch('protocol_config_id', form);
     // 获取协议配置详情以提取要素
     const { data: protocolConfig, isLoading: isLoadingConfig } = useProtocolConfigDetail(
         selectedConfigId,
@@ -162,21 +166,21 @@ export function AlertTemplateFormModal({
             confirmLoading={saveMutation.isPending}
             destroyOnHidden
         >
-            <Form<TemplateFormValues> form={form} layout="vertical" onFinish={onFinish}>
-                <Form.Item name="id" hidden>
+            <Form<TemplateFormValues> form={form} onFinish={onFinish}>
+                <Field name="id" hidden>
                     <Input />
-                </Form.Item>
+                </Field>
 
-                <Form.Item
+                <Field
                     label="模板名称"
                     name="name"
                     rules={[{ required: true, message: '请输入模板名称' }]}
                 >
                     <Input placeholder="如：高温告警模板" />
-                </Form.Item>
+                </Field>
 
                 <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
-                    <Form.Item label="分类" name="category">
+                    <Field label="分类" name="category">
                         <AutoComplete
                             options={['温度', '水位', '流量', '压力', '湿度', '通用'].map((v) => ({
                                 value: v,
@@ -184,42 +188,41 @@ export function AlertTemplateFormModal({
                             placeholder="选择或输入分类"
                             filterOption
                         />
-                    </Form.Item>
+                    </Field>
 
-                    <Form.Item label="协议类型">
+                    <Field label="协议类型">
                         <Select
                             value={protocolType || undefined}
                             onChange={(v) => {
-                                setProtocolType(v);
+                                setProtocolType(v ?? '');
                                 form.setFieldValue('protocol_config_id', undefined);
                             }}
                             allowClear
                             placeholder="选择协议"
                             options={PROTOCOL_TYPE_OPTIONS}
                         />
-                    </Form.Item>
+                    </Field>
                 </div>
 
-                <Form.Item
+                <Field
                     label="设备类型（协议配置）"
                     name="protocol_config_id"
                     rules={[{ required: true, message: '请选择设备类型' }]}
                 >
                     <Select
                         showSearch
-                        optionFilterProp="label"
                         placeholder={protocolType ? '选择设备类型' : '请先选择协议类型'}
                         disabled={!protocolType}
                         options={configOptions.map((c) => ({ label: c.name, value: c.id }))}
                     />
-                </Form.Item>
+                </Field>
 
-                <Form.Item label="描述" name="description">
-                    <Input.TextArea rows={2} placeholder="模板描述（可选）" />
-                </Form.Item>
+                <Field label="描述" name="description">
+                    <TextArea rows={2} placeholder="模板描述（可选）" />
+                </Field>
 
                 <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
-                    <Form.Item label="严重级别" name="severity">
+                    <Field label="严重级别" name="severity">
                         <Select
                             options={[
                                 { value: 'critical', label: '严重' },
@@ -227,16 +230,16 @@ export function AlertTemplateFormModal({
                                 { value: 'info', label: '信息' },
                             ]}
                         />
-                    </Form.Item>
+                    </Field>
 
-                    <Form.Item label="条件逻辑" name="logic">
+                    <Field label="条件逻辑" name="logic">
                         <Select
                             options={[
                                 { value: 'and', label: '全部满足 (AND)' },
                                 { value: 'or', label: '任一满足 (OR)' },
                             ]}
                         />
-                    </Form.Item>
+                    </Field>
                 </div>
 
                 <div className="mb-4">
@@ -244,20 +247,21 @@ export function AlertTemplateFormModal({
                         <span className="font-medium">
                             告警条件
                             {isLoadingConfig && selectedConfigId && (
-                                <Spin size="small" className="ml-2" />
+                                <Loading size="small" className="ml-2" />
                             )}
                         </span>
                         <Button
-                            type="dashed"
-                            size="small"
-                            icon={<PlusOutlined />}
-                            onClick={addCondition}
+                            className="border-dashed"
+                            variant="outline"
+                            size="sm"
+                            onPress={addCondition}
                         >
+                            <Plus size="1em" />
                             添加条件
                         </Button>
                     </div>
                     {conditions.length === 0 && (
-                        <div className="text-slate-400 text-center py-4 border border-dashed rounded">
+                        <div className="text-muted text-center py-4 border border-dashed rounded">
                             {selectedConfigId
                                 ? '暂无条件，请点击"添加条件"'
                                 : '请先选择设备类型，再添加条件'}
@@ -275,11 +279,11 @@ export function AlertTemplateFormModal({
                 </div>
 
                 <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
-                    <Form.Item label="冷却时间" name="silence_duration">
-                        <InputNumber min={0} max={86400} suffix="秒" className="w-full" />
-                    </Form.Item>
+                    <Field label="冷却时间" name="silence_duration">
+                        <NumberInput min={0} max={86400} suffix="秒" className="w-full" />
+                    </Field>
 
-                    <Form.Item label="恢复策略" name="recovery_condition">
+                    <Field label="恢复策略" name="recovery_condition">
                         <Select
                             options={[
                                 { value: 'reverse', label: '条件反向恢复' },
@@ -289,12 +293,12 @@ export function AlertTemplateFormModal({
                                 { value: 'auto_3600', label: '自动恢复 (1小时)' },
                             ]}
                         />
-                    </Form.Item>
+                    </Field>
                 </div>
 
-                <Form.Item label="恢复等待" name="recovery_wait_seconds">
-                    <InputNumber min={0} max={86400} suffix="秒" className="w-full" />
-                </Form.Item>
+                <Field label="恢复等待" name="recovery_wait_seconds">
+                    <NumberInput min={0} max={86400} suffix="秒" className="w-full" />
+                </Field>
             </Form>
         </FormModal>
     );

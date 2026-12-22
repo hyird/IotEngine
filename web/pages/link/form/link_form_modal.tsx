@@ -1,5 +1,7 @@
-import { Form, Input, InputNumber, Select } from 'antd';
 import { FormModal } from '@/components/form_modal';
+import { Field, Form } from '@/components/ui/form';
+import { Input, NumberInput } from '@/components/ui/input';
+import { Select } from '@/components/ui/select';
 import type { LinkFormValues } from './link_form';
 import { LinkTargets } from './link_targets';
 import type { useLinkEditor } from './use_link_editor';
@@ -15,18 +17,18 @@ export function LinkFormModal({ editor }: { editor: ReturnType<typeof useLinkEdi
             confirmLoading={editor.saving}
             destroyOnHidden
         >
-            <Form<LinkFormValues> form={editor.form} layout="vertical" onFinish={editor.onFinish}>
-                <Form.Item name="id" hidden>
+            <Form<LinkFormValues> form={editor.form} onFinish={editor.onFinish}>
+                <Field name="id" hidden>
                     <Input />
-                </Form.Item>
-                <Form.Item
+                </Field>
+                <Field
                     label="链路名称"
                     name="name"
                     rules={[{ required: true, message: '请输入链路名称' }]}
                 >
                     <Input placeholder="链路名称" />
-                </Form.Item>
-                <Form.Item
+                </Field>
+                <Field
                     label="模式"
                     name="mode"
                     rules={[{ required: true, message: '请选择模式' }]}
@@ -37,8 +39,8 @@ export function LinkFormModal({ editor }: { editor: ReturnType<typeof useLinkEdi
                         options={editor.modes.map((value) => ({ value, label: value }))}
                         onChange={editor.changeMode}
                     />
-                </Form.Item>
-                <Form.Item
+                </Field>
+                <Field
                     label="协议"
                     name="protocol"
                     rules={[{ required: true, message: '请选择协议' }]}
@@ -49,19 +51,19 @@ export function LinkFormModal({ editor }: { editor: ReturnType<typeof useLinkEdi
                         options={editor.protocols.map((value) => ({ value, label: value }))}
                         onChange={editor.changeProtocol}
                     />
-                </Form.Item>
-                <Form.Item noStyle shouldUpdate={(previous, next) => previous.mode !== next.mode}>
+                </Field>
+                <Field noStyle shouldUpdate={(previous, next) => previous.mode !== next.mode}>
                     {({ getFieldValue }) =>
                         getFieldValue('mode') === 'TCP Server' ? (
                             <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
-                                <Form.Item
+                                <Field
                                     label="监听IP"
                                     name="ip"
                                     rules={[{ required: true, message: '请输入监听IP' }]}
                                 >
                                     <Input placeholder="0.0.0.0" disabled />
-                                </Form.Item>
-                                <Form.Item
+                                </Field>
+                                <Field
                                     label="监听端口"
                                     name="port"
                                     rules={[
@@ -74,20 +76,20 @@ export function LinkFormModal({ editor }: { editor: ReturnType<typeof useLinkEdi
                                         },
                                     ]}
                                 >
-                                    <InputNumber
+                                    <NumberInput
                                         className="!w-full"
                                         min={1}
                                         max={65535}
                                         placeholder="如: 8080"
                                     />
-                                </Form.Item>
+                                </Field>
                             </div>
                         ) : (
                             <LinkTargets mqtt={editor.mqtt} newTarget={editor.newTarget} />
                         )
                     }
-                </Form.Item>
-                <Form.Item
+                </Field>
+                <Field
                     label="状态"
                     name="status"
                     rules={[{ required: true, message: '请选择状态' }]}
@@ -98,7 +100,7 @@ export function LinkFormModal({ editor }: { editor: ReturnType<typeof useLinkEdi
                             { value: 'disabled', label: '禁用' },
                         ]}
                     />
-                </Form.Item>
+                </Field>
             </Form>
         </FormModal>
     );

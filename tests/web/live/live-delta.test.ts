@@ -1,9 +1,9 @@
 import { expect, spyOn, test } from 'bun:test';
 import { QueryClient, QueryObserver } from '@tanstack/react-query';
-import { snapshotCacheObserver } from '../../../web/hooks/use_snapshot_query';
-import { applySnapshotDelta } from '../../../web/lib/snapshot_stream';
-import { getDeviceList } from '../../../web/pages/device/device.api';
-import { useAuthStore } from '../../../web/store/auth_store';
+import { snapshotCacheObserver } from '@/hooks/use_snapshot_query';
+import { applySnapshotDelta } from '@/lib/snapshot_stream';
+import { getDeviceList } from '@/pages/device/device.api';
+import { useAuthStore } from '@/store/auth_store';
 
 const tick = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 

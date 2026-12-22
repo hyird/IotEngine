@@ -1,4 +1,4 @@
-import { App } from 'antd';
+import { toast } from '@heroui/react/toast';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useAuthStore } from '@/store/auth_store';
 import type { Edge } from '../edge_node.types';
@@ -18,7 +18,6 @@ function orderConfirmed(nodes: Edge.Node[], ids: string[]) {
 }
 
 export function useEdgeNodeOrder(nodes: Edge.Node[], canReorder: boolean) {
-    const { message } = App.useApp();
     const owner = useAuthStore((state) => state.user?.id);
     const [preview, setPreview] = useState<{ owner?: string; ids: string[] }>();
     const [pending, setPending] = useState(false);
@@ -52,12 +51,12 @@ export function useEdgeNodeOrder(nodes: Edge.Node[], canReorder: boolean) {
                         setPreview({ owner, ids: next });
                 }
             );
-            if (useAuthStore.getState().user?.id === owner) message.success('节点顺序已保存');
+            if (useAuthStore.getState().user?.id === owner) toast.success('节点顺序已保存');
             return true;
         } catch (error) {
             if (useAuthStore.getState().user?.id === owner) {
                 setPreview(preview);
-                message.error(
+                toast.danger(
                     `排序保存失败，已恢复原顺序：${error instanceof Error ? error.message : String(error)}`
                 );
             }

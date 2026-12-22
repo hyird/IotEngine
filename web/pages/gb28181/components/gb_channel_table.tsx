@@ -1,4 +1,4 @@
-import { Card, Descriptions } from 'antd';
+import { DetailsList, Panel } from '@/components/ui/panel';
 import type { GB28181 } from '../gb28181.types';
 import { displayText, onlineTag, ptzCapabilityTag, remoteEndpoint } from './gb_device_tree';
 
@@ -13,9 +13,8 @@ export function SessionDetailsCard({
     activeSession,
 }: SessionDetailsCardProps) {
     return (
-        <Card size="small" title="当前会话">
-            <Descriptions
-                size="small"
+        <Panel size="small" title="当前会话">
+            <DetailsList
                 column={{ xs: 1, lg: 2 }}
                 items={[
                     { key: 'device', label: '设备', children: displayText(selectedDevice?.id) },
@@ -49,6 +48,6 @@ export function SessionDetailsCard({
                     },
                 ]}
             />
-        </Card>
+        </Panel>
     );
 }

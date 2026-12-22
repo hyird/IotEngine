@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { formatJson, parseJson } from '../../../web/utils/json';
+import { formatJson, parseJson } from '@/utils/json';
 
 test('JSON editor formatting preserves exact numbers, escaped strings and nested arrays', () => {
     const source = '[{"number":9007199254740993,"raw":1e-6,"text":"\\u4e2d"},[]]';

@@ -27,7 +27,7 @@ MSVC 14.5x 对含大量临时查询表达式的协程无法完成对称转移所
 
 ## 配置、构建与测试
 
-先安装前端依赖：
+前端依赖 [HeroUI Pro](https://heroui.pro/docs/react/getting-started/installation)。首次安装前使用 `bunx heroui-pro login` 登录已授权账号，或通过环境变量 `HEROUI_AUTH_TOKEN` 提供 CI/CD 令牌。GitHub Actions 使用同名仓库 Secret，仅安装依赖时注入。不要把令牌写入 `.env`、源码或制品。
 
 ```text
 bun install --frozen-lockfile
@@ -92,7 +92,7 @@ CI 每次运行（无论成败）都把 fixture 日志、PostgreSQL 与 Redis �
 `windows-http-sse-integration` 由 `clients/windows` 的 `windows-native-tests` 运行。
 前端与契约测试在仓库根执行 `bun test ./tests/web`。`tests/web/edge/terminal-state.test.ts` 默认从 `PATH` 启动临时 `redis-server`；也可设置 `IOT_TEST_REDIS_URL` 指向专用于测试的 Redis，CI 使用该方式连接独立服务容器。
 
-前端样式按 `theme → antd → utilities` 分层，仅加载 Ant Design reset 和 Tailwind 主题、工具类，不加载 Tailwind preflight。面包屑中的原生下拉按钮显式清除默认边框、背景和内边距；自定义内联内容统一顶端对齐，避免浏览器默认外观和基线空隙影响顶部导航对齐。
+前端在 `web/styles/index.css` 依次加载 Tailwind CSS、HeroUI 和 HeroUI Pro，明暗主题共用语义令牌。Inter 字体随构建产物本地提供，不依赖外部字体服务。
 
 权限恢复、租约恢复及链路 SSE 竞态测试为每次执行启动独立的本地 Redis 和应用进程，故障注入不影响其他 fixture。
 这些用例还需要可执行的 `redis-server`，由 CMake 的 `REDIS_SERVER_EXECUTABLE` 定位；日志和进程记录仍位于对应 fixture 目录。

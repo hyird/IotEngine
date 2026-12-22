@@ -1,13 +1,13 @@
 import { afterAll, afterEach, expect, spyOn, test } from 'bun:test';
-import { edgeDebugConnection } from '../../../web/pages/edge_node/edge_node.api';
 import {
     acknowledgeTerminalOutput,
     closeTerminal,
+    edgeDebugConnection,
     keepTerminalAlive,
     openTerminal,
     resizeTerminal,
     writeTerminal,
-} from '../../../web/pages/edge_node/edge_node.api';
+} from '@/pages/edge_node/edge_node.api';
 
 const node = '00000000-0000-7000-8000-000000000001';
 const sessionId = '00000000-0000-7000-8000-000000000002';

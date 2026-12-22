@@ -1,11 +1,16 @@
-import { DownloadOutlined, ReloadOutlined } from '@ant-design/icons';
-import { Button, Empty, Flex, Input, Result, Select, Skeleton, Space, Tag, Tooltip } from 'antd';
+import { Button } from '@heroui/react/button';
+import { Download, RefreshCw } from 'lucide-react';
 import type { CSSProperties, ReactNode } from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { GroupTreePanel } from '@/components/group_tree_panel';
 import { HelpTip } from '@/components/help_tip';
 import { LiveQueryError } from '@/components/live_query_error';
 import { PageContainer } from '@/components/page_container';
+import { EmptyState, Result, Skeleton } from '@/components/ui/feedback';
+import { SearchInput } from '@/components/ui/input';
+import { Tooltip } from '@/components/ui/popover';
+import { Select } from '@/components/ui/select';
+import { StatusChip } from '@/components/ui/status';
 import { usePermissions } from '@/hooks/use_permission';
 import { GroupNodeModal, RenameNodeModal } from './components/edge_action_modals';
 import { EdgeNodeCard, EdgeNodeGrid } from './components/edge_node_grid';
@@ -61,7 +66,8 @@ export function EdgeNodePage() {
         error: inventoryError,
         connectionError: inventoryConnectionError,
     } = useEdgeInventory(canQuery);
-    const { data: edgeGroups = EMPTY_GROUPS, isLoading: groupsLoading } = useEdgeGroupTree();
+    const { data: edgeGroups = EMPTY_GROUPS, isLoading: groupsLoading } =
+        useEdgeGroupTree(canQuery);
     const groupSave = useEdgeGroupSave();
     const groupDelete = useEdgeGroupDelete();
     const { orderedNodes, reorder, disabled } = useEdgeNodeOrder(
@@ -139,11 +145,11 @@ export function EdgeNodePage() {
             offline: items.filter((node) => !node.status.online).length,
         };
         return (
-            <Space size={6} wrap>
-                <Tag color="blue">{stats.total} 个</Tag>
-                {stats.online > 0 && <Tag color="green">{stats.online} 在线</Tag>}
-                {stats.offline > 0 && <Tag color="red">{stats.offline} 离线</Tag>}
-            </Space>
+            <div className="inline-flex flex-wrap items-center gap-1.5">
+                <StatusChip color="blue">{stats.total} 个</StatusChip>
+                {stats.online > 0 && <StatusChip color="green">{stats.online} 在线</StatusChip>}
+                {stats.offline > 0 && <StatusChip color="red">{stats.offline} 离线</StatusChip>}
+            </div>
         );
     };
 
@@ -157,22 +163,22 @@ export function EdgeNodePage() {
         return (
             <section
                 key={group.id}
-                className="rounded-xl border border-slate-200 bg-slate-50/70 p-2.5 [margin-left:var(--group-depth-offset)]"
+                className="rounded-xl border border-separator bg-surface-secondary/70 p-2.5 [margin-left:var(--group-depth-offset)]"
                 style={
                     {
                         '--group-depth-offset': depth > 0 ? `${depth * 12}px` : '0px',
                     } as CSSProperties
                 }
             >
-                <Flex justify="space-between" align="center" gap={8} wrap>
-                    <div className="text-sm font-semibold text-slate-800">{group.name}</div>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-sm font-semibold text-foreground">{group.name}</div>
                     {renderSectionStats(direct, stats)}
-                </Flex>
+                </div>
                 {direct.length > 0 && renderNodeCards(direct)}
                 {children.length > 0 && (
-                    <Space orientation="vertical" className="mt-2.5 w-full" size="small">
+                    <div className="flex flex-col gap-2 mt-2.5 w-full">
                         {children.map((child) => renderGroupSection(child, depth + 1))}
-                    </Space>
+                    </div>
                 )}
             </section>
         );
@@ -180,14 +186,14 @@ export function EdgeNodePage() {
 
     const renderUngroupedSection = (items: Edge.Node[]) =>
         items.length > 0 && (
-            <section className="rounded-xl border border-slate-200 bg-slate-50/70 p-2.5">
-                <Flex justify="space-between" align="center" gap={8} wrap>
+            <section className="rounded-xl border border-separator bg-surface-secondary/70 p-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex min-w-0 items-center gap-1.5">
-                        <div className="text-sm font-semibold text-slate-800">未分组</div>
+                        <div className="text-sm font-semibold text-foreground">未分组</div>
                         <HelpTip title="没有绑定节点分组的卡片会统一在这里展示" />
                     </div>
                     {renderSectionStats(items)}
-                </Flex>
+                </div>
                 {renderNodeCards(items)}
             </section>
         );
@@ -197,14 +203,15 @@ export function EdgeNodePage() {
             header={
                 <div className="flex flex-wrap items-center justify-between gap-2">
                     <h3 className="m-0 text-base font-medium">边缘节点</h3>
-                    <Space wrap>
-                        <Button
-                            icon={<DownloadOutlined />}
+                    <div className="inline-flex flex-wrap items-center gap-2">
+                        <a
+                            className="inline-flex items-center justify-center gap-2 rounded-md px-2 py-1.5 text-sm font-medium focus-visible:outline-2 focus-visible:outline-focus disabled:opacity-50 border border-border bg-surface hover:bg-default"
                             href={windowsClientDownloadUrl}
                             download
                         >
+                            <Download size="1em" />
                             下载 Windows 客户端
-                        </Button>
+                        </a>
                         <GroupTreePanel
                             groups={edgeGroups}
                             loading={groupsLoading}
@@ -224,7 +231,7 @@ export function EdgeNodePage() {
                             }
                             onDelete={(group) => groupDelete.mutateAsync(group.id)}
                         />
-                        <Input.Search
+                        <SearchInput
                             allowClear
                             className="w-[240px]"
                             placeholder="IMEI / 名称 / 型号"
@@ -249,12 +256,15 @@ export function EdgeNodePage() {
                         />
                         <Tooltip title="刷新">
                             <Button
-                                icon={<ReloadOutlined />}
-                                loading={isFetching}
-                                onClick={() => void refetch()}
-                            />
+                                isIconOnly
+                                variant="outline"
+                                isPending={isFetching}
+                                onPress={() => void refetch()}
+                            >
+                                <RefreshCw size="1em" />
+                            </Button>
                         </Tooltip>
-                    </Space>
+                    </div>
                 </div>
             }
         >
@@ -270,17 +280,19 @@ export function EdgeNodePage() {
                 {isLoading && nodes.length === 0 ? (
                     <div className={EDGE_CARD_GRID_CLASS}>
                         {['first', 'second', 'third', 'fourth'].map((key) => (
-                            <div key={key} className="rounded-lg bg-white px-3.5 py-3">
-                                <Skeleton active paragraph={{ rows: 4 }} />
+                            <div key={key} className="rounded-lg bg-surface px-3.5 py-3">
+                                <Skeleton paragraph={{ rows: 4 }} />
                             </div>
                         ))}
                     </div>
                 ) : nodes.length === 0 ? (
                     <div className="py-16">
-                        <Empty description={keyword ? '未找到匹配的边缘节点' : '暂无边缘节点'} />
+                        <EmptyState
+                            description={keyword ? '未找到匹配的边缘节点' : '暂无边缘节点'}
+                        />
                     </div>
                 ) : (
-                    <Space orientation="vertical" className="w-full" size="small">
+                    <div className="flex flex-col gap-2 w-full">
                         {groupView.roots.length > 0 ? (
                             <>
                                 {groupView.roots.map((group) => renderGroupSection(group))}
@@ -290,17 +302,17 @@ export function EdgeNodePage() {
                         ) : selectedGroupId === 'ungrouped' ? (
                             renderUngroupedSection(nodes)
                         ) : (
-                            <section className="rounded-xl border border-slate-200 bg-slate-50/70 p-2.5">
-                                <Flex justify="space-between" align="center" gap={8} wrap>
-                                    <div className="text-sm font-semibold text-slate-800">
+                            <section className="rounded-xl border border-separator bg-surface-secondary/70 p-2.5">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <div className="text-sm font-semibold text-foreground">
                                         全部节点
                                     </div>
                                     {renderSectionStats(nodes)}
-                                </Flex>
+                                </div>
                                 {renderNodeCards(nodes)}
                             </section>
                         )}
-                    </Space>
+                    </div>
                 )}
             </div>
 

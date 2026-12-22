@@ -1,17 +1,28 @@
-import {
-    EditOutlined,
-    PauseCircleOutlined,
-    PlayCircleOutlined,
-    ReloadOutlined,
-    SendOutlined,
-    VideoCameraOutlined,
-} from '@ant-design/icons';
-import { App, Button, Card, Form, Input, Result, Select, Space, Tag, Typography } from 'antd';
+import { Button } from '@heroui/react/button';
+import { toast } from '@heroui/react/toast';
+import { CirclePause, CirclePlay, Pencil, RefreshCw, Send, Video } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { FormModal } from '@/components/form_modal';
 import { LiveQueryError } from '@/components/live_query_error';
 import { PageContainer } from '@/components/page_container';
+import { Result } from '@/components/ui/feedback';
+import { Field, Form } from '@/components/ui/form';
+import { Input, SearchInput } from '@/components/ui/input';
+import { Panel } from '@/components/ui/panel';
+import { Select } from '@/components/ui/select';
+import { StatusChip } from '@/components/ui/status';
 import { usePermission } from '@/hooks/use_permission';
+import { SessionDetailsCard } from './components/gb_channel_table';
+import {
+    DeviceListCard,
+    displayText,
+    onlineTag,
+    ptzCapabilityTag,
+    registrationSourceTag,
+    remoteEndpoint,
+} from './components/gb_device_tree';
+import { Gb28181LivePlayer } from './components/gb_preview_player';
+import { PtzPanel } from './components/gb_ptz_panel';
 import {
     useGb28181CatalogQuery,
     useGb28181Devices,
@@ -24,32 +35,19 @@ import {
     usePreviewLease,
 } from './gb28181.service';
 import type { GB28181 } from './gb28181.types';
-import { SessionDetailsCard } from './components/gb_channel_table';
-import {
-    DeviceListCard,
-    displayText,
-    onlineTag,
-    ptzCapabilityTag,
-    registrationSourceTag,
-    remoteEndpoint,
-} from './components/gb_device_tree';
-import { Gb28181LivePlayer } from './components/gb_preview_player';
-import { PtzPanel } from './components/gb_ptz_panel';
 
 export {
     DeviceListCard,
     displayText,
     Gb28181LivePlayer,
     onlineTag,
-    ptzCapabilityTag,
     PtzPanel,
+    ptzCapabilityTag,
     registrationSourceTag,
     remoteEndpoint,
     SessionDetailsCard,
 };
 
-const { Text } = Typography;
-const { Title } = Typography;
 const EMPTY_DEVICES: GB28181.Device[] = [];
 type RenameTarget =
     | {
@@ -64,7 +62,6 @@ type RenameTarget =
           reportedName: string;
       };
 export function Gb28181Page() {
-    const { message } = App.useApp();
     const canQuery = usePermission('iot:gb28181:query');
     const canControl = usePermission('iot:gb28181:control');
     const canRecord = usePermission('iot:gb28181:record');
@@ -189,7 +186,7 @@ export function Gb28181Page() {
         if (!renameTarget) return;
         const name = renameValue.trim();
         if (!name) {
-            message.warning('名称不能为空');
+            toast.warning('名称不能为空');
             return;
         }
         const close = () => setRenameOpen(false);
@@ -211,14 +208,14 @@ export function Gb28181Page() {
     };
     const currentTarget = () => {
         if (!selectedDevice || !selectedChannel) {
-            message.warning('请选择在线设备和通道');
+            toast.warning('请选择在线设备和通道');
             return null;
         }
         return { deviceId: selectedDevice.id, channelId: selectedChannel.id };
     };
     const handleQueryCatalog = () => {
         if (!selectedDevice) {
-            message.warning('请选择设备');
+            toast.warning('请选择设备');
             return;
         }
         catalogMutation.mutate(selectedDevice.id);
@@ -230,21 +227,21 @@ export function Gb28181Page() {
     };
     const handleStopSession = () => {
         if (!activeSession) {
-            message.warning('当前没有活动会话');
+            toast.warning('当前没有活动会话');
             return;
         }
         lease.stop();
     };
     const handlePtz = async (action: GB28181.PtzAction) => {
         if (action !== 'stop' && !activeSession) {
-            message.warning('请先开始实时预览');
+            toast.warning('请先开始实时预览');
             return;
         }
         try {
             await lease.ptz(action, ptzSpeed);
         } catch (error) {
             if (action !== 'stop') {
-                message.error(error instanceof Error ? error.message : '云台指令发送失败');
+                toast.danger(error instanceof Error ? error.message : '云台指令发送失败');
             }
             throw error;
         }
@@ -253,14 +250,14 @@ export function Gb28181Page() {
         position: Pick<GB28181.PtzPositionPayload, 'pan' | 'tilt' | 'zoom'>
     ) => {
         if (!activeSession) {
-            message.warning('请先开始实时预览');
+            toast.warning('请先开始实时预览');
             return;
         }
         try {
             await lease.ptzPosition(position);
-            message.success('云台绝对定位指令已发送');
+            toast.success('云台绝对定位指令已发送');
         } catch (error) {
-            message.error(error instanceof Error ? error.message : '云台绝对定位指令发送失败');
+            toast.danger(error instanceof Error ? error.message : '云台绝对定位指令发送失败');
             throw error;
         }
     };
@@ -302,31 +299,26 @@ export function Gb28181Page() {
     }
     const pageHeader = (
         <div className="flex flex-wrap items-center justify-between gap-3">
-            <Space size={12} wrap>
-                <Title level={4} className="!mb-0">
-                    视频监控
-                </Title>
-                {healthQuery.data?.status === 'disabled' && <Tag>模块未启用</Tag>}
+            <div className="inline-flex flex-wrap items-center gap-3">
+                <h2 className="text-lg font-semibold !mb-0">视频监控</h2>
+                {healthQuery.data?.status === 'disabled' && <StatusChip>模块未启用</StatusChip>}
                 {(healthQuery.isError || healthQuery.data?.status === 'error') && (
-                    <Tag color="error">模块异常</Tag>
+                    <StatusChip color="error">模块异常</StatusChip>
                 )}
-            </Space>
-            <Space wrap>
-                <Input.Search
+            </div>
+            <div className="inline-flex flex-wrap items-center gap-2">
+                <SearchInput
                     allowClear
                     placeholder="搜索设备、编号、厂商、地址"
                     value={keyword}
                     onChange={(event) => setKeyword(event.target.value)}
                     className="w-[280px]"
                 />
-                <Button
-                    icon={<ReloadOutlined />}
-                    loading={devicesQuery.isFetching}
-                    onClick={refreshAll}
-                >
+                <Button variant="outline" isPending={devicesQuery.isFetching} onPress={refreshAll}>
+                    <RefreshCw size="1em" />
                     刷新
                 </Button>
-            </Space>
+            </div>
         </div>
     );
     return (
@@ -354,22 +346,24 @@ export function Gb28181Page() {
                 </div>
 
                 <div className="min-h-0 min-w-0 space-y-4 overflow-y-auto pr-1">
-                    <Card
+                    <Panel
                         size="small"
                         title={
-                            <Space wrap size={6}>
-                                <PlayCircleOutlined />
+                            <div className="inline-flex flex-wrap items-center gap-1.5">
+                                <CirclePlay size="1em" />
                                 <span>实时预览</span>
                                 {selectedDevice && (
-                                    <Tag>{selectedDevice.name || selectedDevice.id}</Tag>
+                                    <StatusChip>
+                                        {selectedDevice.name || selectedDevice.id}
+                                    </StatusChip>
                                 )}
                                 {ptzCapabilityTag(selectedChannel)}
-                                {isRecording && <Tag color="red">录像中</Tag>}
-                            </Space>
+                                {isRecording && <StatusChip color="red">录像中</StatusChip>}
+                            </div>
                         }
                     >
-                        <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
-                            <Space wrap size={8}>
+                        <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-separator pb-3">
+                            <div className="inline-flex flex-wrap items-center gap-2">
                                 <Select
                                     size="small"
                                     value={selectedChannel?.id}
@@ -380,81 +374,84 @@ export function Gb28181Page() {
                                     onChange={setSelectedChannelId}
                                 />
                                 <Button
-                                    size="small"
-                                    icon={<EditOutlined />}
-                                    disabled={!canControl || !selectedChannel}
-                                    onClick={openRenameChannel}
+                                    variant="outline"
+                                    size="sm"
+                                    isDisabled={!canControl || !selectedChannel}
+                                    onPress={openRenameChannel}
                                 >
+                                    <Pencil size="1em" />
                                     编辑通道名
                                 </Button>
-                            </Space>
-                            <Space wrap size={8}>
+                            </div>
+                            <div className="inline-flex flex-wrap items-center gap-2">
                                 <Button
-                                    size="small"
-                                    icon={<SendOutlined />}
-                                    disabled={!selectedDevice || !canControl}
-                                    loading={catalogMutation.isPending}
-                                    onClick={handleQueryCatalog}
+                                    variant="outline"
+                                    size="sm"
+                                    isDisabled={!selectedDevice || !canControl}
+                                    isPending={catalogMutation.isPending}
+                                    onPress={handleQueryCatalog}
                                 >
+                                    <Send size="1em" />
                                     目录查询
                                 </Button>
                                 <Button
-                                    size="small"
-                                    type="primary"
-                                    icon={<PlayCircleOutlined />}
-                                    disabled={!canControl}
-                                    loading={lease.starting}
-                                    onClick={handleStartPreview}
+                                    size="sm"
+                                    isDisabled={!canControl}
+                                    isPending={lease.starting}
+                                    onPress={handleStartPreview}
                                 >
+                                    <CirclePlay size="1em" />
                                     开始预览
                                 </Button>
                                 <Button
-                                    size="small"
-                                    danger
-                                    icon={<PauseCircleOutlined />}
-                                    disabled={!activeSession || !canControl}
-                                    loading={lease.stopping}
-                                    onClick={handleStopSession}
+                                    variant="danger-soft"
+                                    size="sm"
+                                    isDisabled={!activeSession || !canControl}
+                                    isPending={lease.stopping}
+                                    onPress={handleStopSession}
                                 >
+                                    <CirclePause size="1em" />
                                     停止
                                 </Button>
                                 <Button
-                                    size="small"
-                                    disabled={
+                                    variant="outline"
+                                    size="sm"
+                                    isDisabled={
                                         !canRecord ||
                                         !activeSession ||
                                         healthQuery.data?.media_capabilities.recording !== true ||
                                         isRecording
                                     }
-                                    loading={recordingStartMutation.isPending}
-                                    onClick={handleStartRecording}
+                                    isPending={recordingStartMutation.isPending}
+                                    onPress={handleStartRecording}
                                 >
                                     开始录像
                                 </Button>
                                 <Button
-                                    size="small"
-                                    disabled={!canRecord || !activeSession || !isRecording}
-                                    loading={recordingStopMutation.isPending}
-                                    onClick={handleStopRecording}
+                                    variant="outline"
+                                    size="sm"
+                                    isDisabled={!canRecord || !activeSession || !isRecording}
+                                    isPending={recordingStopMutation.isPending}
+                                    onPress={handleStopRecording}
                                 >
                                     停止录像
                                 </Button>
-                            </Space>
+                            </div>
                         </div>
-                        <div className="relative aspect-video overflow-hidden rounded bg-slate-950">
+                        <div className="relative aspect-video overflow-hidden rounded bg-console">
                             {activeSession ? (
                                 <Gb28181LivePlayer
                                     key={activeSession.session_id}
                                     session={activeSession}
                                 />
                             ) : (
-                                <div className="flex h-full flex-col items-center justify-center text-white/70">
-                                    <VideoCameraOutlined className="mb-3 text-5xl" />
-                                    <Text className="!text-white/80">
+                                <div className="flex h-full flex-col items-center justify-center text-inverse/70">
+                                    <Video size="1em" className="mb-3 text-5xl" />
+                                    <span className="!text-inverse/80">
                                         {selectedDevice
                                             ? `${selectedDevice.name || selectedDevice.id} / ${selectedChannel?.name || selectedChannel?.id || '未选择通道'}`
                                             : '请选择设备和通道'}
-                                    </Text>
+                                    </span>
                                 </div>
                             )}
 
@@ -470,7 +467,7 @@ export function Gb28181Page() {
                                 </div>
                             ) : null}
                         </div>
-                    </Card>
+                    </Panel>
 
                     <SessionDetailsCard
                         selectedDevice={selectedDevice}
@@ -490,8 +487,8 @@ export function Gb28181Page() {
                 afterClose={() => setRenameTarget(undefined)}
                 destroyOnHidden
             >
-                <Form layout="vertical" onFinish={submitRename}>
-                    <Form.Item
+                <Form onFinish={submitRename}>
+                    <Field
                         label="名称"
                         required
                         extra={`设备上报名称：${renameTarget?.reportedName || '--'}`}
@@ -505,7 +502,7 @@ export function Gb28181Page() {
                             onChange={(event) => setRenameValue(event.target.value)}
                             onPressEnter={submitRename}
                         />
-                    </Form.Item>
+                    </Field>
                 </Form>
             </FormModal>
         </PageContainer>

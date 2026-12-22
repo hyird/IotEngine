@@ -1,9 +1,14 @@
-import { PlusOutlined } from '@ant-design/icons';
-import { App, Button, Flex, Form, InputNumber, Popconfirm, Space, Table, Tag } from 'antd';
-import type { ColumnsType } from 'antd/es/table';
+import { Button } from '@heroui/react/button';
+import { toast } from '@heroui/react/toast';
+import { Plus } from 'lucide-react';
 import { useLayoutEffect, useRef, useState } from 'react';
 import { FormModal } from '@/components/form_modal';
 import { HelpTip } from '@/components/help_tip';
+import { type ColumnsType, DataTable } from '@/components/ui/data_table';
+import { useForm } from '@/components/ui/form';
+import { NumberInput } from '@/components/ui/input';
+import { ConfirmAction } from '@/components/ui/popover';
+import { StatusChip } from '@/components/ui/status';
 import { EDGE_ACTION_MODAL_Z_INDEX } from '../detail/edge_detail_context';
 import type { Edge } from '../edge_node.types';
 import {
@@ -29,9 +34,8 @@ export function NetworkInterfaceModal({
     onClose: () => void;
     afterClose?: () => void;
 }) {
-    const { message } = App.useApp();
     const network = useConfigureEdgeNetwork();
-    const [networkForm] = Form.useForm<Edge.NetworkConfig>();
+    const [networkForm] = useForm<Edge.NetworkConfig>();
     const [networkDraft, setNetworkDraft] = useState<NetworkDraftItem[]>([]);
     const [networkUplinkPreference, setNetworkUplinkPreference] =
         useState<Edge.NetworkUplinkPreference>();
@@ -111,7 +115,7 @@ export function NetworkInterfaceModal({
             pendingUplinkPreference
         );
         if (!result.data) {
-            void message.error(result.error);
+            void toast.danger(result.error);
             return;
         }
         network.mutate({ id: node.id, data: result.data }, { onSuccess: onClose });
@@ -165,22 +169,24 @@ export function NetworkInterfaceModal({
             title: '修改状态',
             width: 100,
             render: (_, item) => {
-                if (item.operation === 'delete') return <Tag color="error">待删除</Tag>;
-                if (!item.original) return <Tag color="success">待新增</Tag>;
-                if (item.dirty) return <Tag color="processing">待更新</Tag>;
-                return <Tag>未修改</Tag>;
+                if (item.operation === 'delete')
+                    return <StatusChip color="error">待删除</StatusChip>;
+                if (!item.original) return <StatusChip color="success">待新增</StatusChip>;
+                if (item.dirty) return <StatusChip color="processing">待更新</StatusChip>;
+                return <StatusChip>未修改</StatusChip>;
             },
         },
         {
             title: '操作',
             width: 140,
             render: (_, item) => (
-                <Space size={4}>
+                <div className="inline-flex items-center gap-1">
                     {item.operation === 'delete' ? (
                         <Button
-                            type="link"
-                            size="small"
-                            onClick={() => {
+                            className="text-accent"
+                            variant="ghost"
+                            size="sm"
+                            onPress={() => {
                                 const sourceName = item.sourceName ?? item.name;
                                 const original = node?.networks?.find(
                                     (candidate) => candidate.name === sourceName
@@ -203,14 +209,15 @@ export function NetworkInterfaceModal({
                     ) : (
                         <>
                             <Button
-                                type="link"
-                                size="small"
-                                disabled={hasUplinkPreferenceChange}
-                                onClick={() => showNetworkEditor(item)}
+                                className="text-accent"
+                                variant="ghost"
+                                size="sm"
+                                isDisabled={hasUplinkPreferenceChange}
+                                onPress={() => showNetworkEditor(item)}
                             >
                                 编辑
                             </Button>
-                            <Popconfirm
+                            <ConfirmAction
                                 disabled={hasUplinkPreferenceChange}
                                 title={`将逻辑接口 ${item.name} 标记为待删除？`}
                                 description="这里只修改草稿，点击“保存并下发全部配置”后节点才会应用。"
@@ -236,17 +243,16 @@ export function NetworkInterfaceModal({
                                 }
                             >
                                 <Button
-                                    type="link"
-                                    size="small"
-                                    danger
-                                    disabled={hasUplinkPreferenceChange}
+                                    variant="danger-soft"
+                                    size="sm"
+                                    isDisabled={hasUplinkPreferenceChange}
                                 >
                                     删除
                                 </Button>
-                            </Popconfirm>
+                            </ConfirmAction>
                         </>
                     )}
-                </Space>
+                </div>
             ),
         },
     ];
@@ -310,12 +316,13 @@ export function NetworkInterfaceModal({
                         disabled={network.isPending}
                         onUplinkPreferenceChange={setNetworkUplinkPreference}
                     />
-                    <Flex justify="space-between" align="center" gap={12} className="mb-3">
+                    <div className="flex items-center justify-between gap-3 mb-3">
                         <HelpTip title="全部变更一次生效；手动修改网桥时，无线 AP 由节点自动加入对应网桥。" />
-                        <Space>
+                        <div className="inline-flex items-center gap-2">
                             <Button
-                                disabled={!hasNetworkChanges || network.isPending}
-                                onClick={() => {
+                                variant="outline"
+                                isDisabled={!hasNetworkChanges || network.isPending}
+                                onPress={() => {
                                     setNetworkUplinkPreference(undefined);
                                     setNetworkDraft(networkDraftFor(node));
                                 }}
@@ -323,16 +330,15 @@ export function NetworkInterfaceModal({
                                 撤销全部修改
                             </Button>
                             <Button
-                                type="primary"
-                                icon={<PlusOutlined />}
-                                disabled={hasUplinkPreferenceChange}
-                                onClick={() => showNetworkEditor()}
+                                isDisabled={hasUplinkPreferenceChange}
+                                onPress={() => showNetworkEditor()}
                             >
+                                <Plus size="1em" />
                                 添加接口
                             </Button>
-                        </Space>
-                    </Flex>
-                    <Table
+                        </div>
+                    </div>
+                    <DataTable
                         rowKey={(item) => item.sourceName ?? item.name}
                         size="small"
                         pagination={false}
@@ -341,11 +347,11 @@ export function NetworkInterfaceModal({
                         scroll={{ x: 'max-content' }}
                     />
                     <div className="mt-4">
-                        <div className="mb-1.5 flex items-center gap-1.5 text-sm font-medium text-slate-700">
+                        <div className="mb-1.5 flex items-center gap-1.5 text-sm font-medium text-secondary">
                             <span>失联自动回滚</span>
                             <HelpTip title="节点先保存并应用整套 UCI 配置；若管理链路未恢复，再还原旧配置。" />
                         </div>
-                        <InputNumber
+                        <NumberInput
                             min={30}
                             max={300}
                             suffix="秒"

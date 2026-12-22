@@ -1,44 +1,41 @@
 import { expect, test } from 'bun:test';
-import { saveDeviceSchema } from '../../../web/pages/device/device.schema';
+import { saveDeviceSchema } from '@/pages/device/device.schema';
 
 import {
     dlt645PointCreateSchema,
     industrialConfigSchema,
-} from '../../../web/pages/protocol/industrial/industrial.schema';
-import { getModbusDeviceTypeFormValues } from '../../../web/pages/protocol/modbus/device_type';
-import { compileMqttTemplate } from '../../../web/pages/protocol/mqtt/compile.schema';
-import { mqttTemplateDraft } from '../../../web/pages/protocol/mqtt/migrate.schema';
-import { mqttConfigSchema } from '../../../web/pages/protocol/mqtt/mqtt.schema';
+} from '@/pages/protocol/industrial/industrial.schema';
+import { getModbusDeviceTypeFormValues } from '@/pages/protocol/modbus/device_type';
+import { compileMqttTemplate } from '@/pages/protocol/mqtt/compile.schema';
+import { mqttTemplateDraft } from '@/pages/protocol/mqtt/migrate.schema';
+import { mqttConfigSchema } from '@/pages/protocol/mqtt/mqtt.schema';
 import {
     parseProtocolImport,
     protocolCreateSchema,
     protocolUpdateSchema,
-} from '../../../web/pages/protocol/protocol.schema';
-import type { ProtocolType } from '../../../web/pages/protocol/protocol.types';
-import {
-    defaultConfig,
-    getS7DeviceTypeFormValues,
-} from '../../../web/pages/protocol/s7/connection';
-import { deviceTypeBasicSchema } from '../../../web/pages/protocol/shared/common.schema';
+} from '@/pages/protocol/protocol.schema';
+import type { ProtocolType } from '@/pages/protocol/protocol.types';
+import { defaultConfig, getS7DeviceTypeFormValues } from '@/pages/protocol/s7/connection';
+import { deviceTypeBasicSchema } from '@/pages/protocol/shared/common.schema';
 import {
     buildDeviceTypeBasicConfig,
     getDeviceTypeBasicFormValues,
     numberOrDefault,
-} from '../../../web/pages/protocol/shared/device_type';
+} from '@/pages/protocol/shared/device_type';
 import {
     CONFIG_PROTOCOL_TYPES,
     DEVICE_TYPE_BASIC_CAPABILITIES,
     DEVICE_TYPE_BASIC_DEFAULTS,
-} from '../../../web/pages/protocol/shared/device_type.defaults';
-import { getSl651DeviceTypeFormValues } from '../../../web/pages/protocol/sl651/device_type';
+} from '@/pages/protocol/shared/device_type.defaults';
+import { getSl651DeviceTypeFormValues } from '@/pages/protocol/sl651/device_type';
 import {
     convertDerivedOutput,
     DERIVED_DATA_TYPES,
     derivedDataType,
     derivedPointSchema,
     isDerivedInteger,
-} from '../../../web/utils/derived_point';
-import { orderPoints } from '../../../web/utils/point_order';
+} from '@/utils/derived_point';
+import { orderPoints } from '@/utils/point_order';
 
 const mqttPointId = '00000000-0000-7000-8000-000000000001';
 const protocolConfigs: Record<ProtocolType, Record<string, unknown>> = {

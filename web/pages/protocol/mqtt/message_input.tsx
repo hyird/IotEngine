@@ -1,6 +1,7 @@
-import { Input, Select } from 'antd';
 import { type ChangeEvent, type SyntheticEvent, useRef } from 'react';
 import { JsonEditor } from '@/components/json_editor';
+import { Input } from '@/components/ui/input';
+import { Select } from '@/components/ui/select';
 import type { MqttTemplateDraft } from './editor.types';
 import type { MqttPoint } from './mqtt.types';
 import { formatMqttTemplate } from './template.schema';

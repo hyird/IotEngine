@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test';
 
-import { toRuleDto } from '../../../web/pages/sync/rules/rule_payload';
-import { syncRuleSchema } from '../../../web/pages/sync/sync.schema';
+import { toRuleDto } from '@/pages/sync/rules/rule_payload';
+import { syncRuleSchema } from '@/pages/sync/sync.schema';
 
 const SOURCE_DEVICE = '00000000-0000-4000-8000-000000000001';
 const TARGET_DEVICE = '00000000-0000-4000-8000-000000000002';

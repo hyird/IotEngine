@@ -1,23 +1,17 @@
-import { CopyOutlined } from '@ant-design/icons';
-import {
-    App,
-    Button,
-    DatePicker,
-    Empty,
-    Flex,
-    Grid,
-    Modal,
-    Pagination,
-    Popover,
-    Segmented,
-    Table,
-    Tooltip,
-    Typography,
-} from 'antd';
-import type { ColumnsType } from 'antd/es/table';
+import { Button } from '@heroui/react/button';
+import { toast } from '@heroui/react/toast';
 import type { Dayjs } from 'dayjs';
 import dayjs from 'dayjs';
+import { Copy } from 'lucide-react';
 import { useMemo, useState } from 'react';
+import { Segmented } from '@/components/ui/choice';
+import { type ColumnsType, DataTable } from '@/components/ui/data_table';
+import { DateTimeRange } from '@/components/ui/date_time';
+import { Dialog } from '@/components/ui/dialog';
+import { EmptyState } from '@/components/ui/feedback';
+import { Pagination } from '@/components/ui/pagination';
+import { Popover, Tooltip } from '@/components/ui/popover';
+import { useBreakpoint } from '@/hooks/use_breakpoint';
 import { useTableScrollY } from '@/hooks/use_table_scroll_y';
 import { formatDateTime } from '@/utils/date_time';
 import type { Device } from '../device.types';
@@ -62,8 +56,7 @@ const HISTORY_VIEW_OPTIONS: Array<{ label: string; value: HistoryViewMode }> = [
 const HISTORY_TABLE_MIN_BODY_HEIGHT = 120;
 
 function HistoryRawPayloadButton({ payloads }: { payloads: string[] }) {
-    const { message } = App.useApp();
-    if (!payloads.length) return <Typography.Text type="secondary">—</Typography.Text>;
+    if (!payloads.length) return <span className="text-muted">—</span>;
     const text = JSON.stringify(payloads, null, 2);
     return (
         <Popover
@@ -75,19 +68,21 @@ function HistoryRawPayloadButton({ payloads }: { payloads: string[] }) {
             }
         >
             <Button
-                type="text"
-                size="small"
-                icon={<CopyOutlined />}
+                isIconOnly
+                variant="ghost"
+                size="sm"
                 aria-label="复制原始报文"
-                onClick={async () => {
+                onPress={async () => {
                     try {
                         await navigator.clipboard.writeText(text);
-                        message.success('原始报文已复制');
+                        toast.success('原始报文已复制');
                     } catch {
-                        message.error('复制失败，请在悬浮内容中手动复制');
+                        toast.danger('复制失败，请在悬浮内容中手动复制');
                     }
                 }}
-            />
+            >
+                <Copy size="1em" />
+            </Button>
         </Popover>
     );
 }
@@ -102,7 +97,7 @@ export const DeviceHistoryModal = ({
     const [mode, setMode] = useState<HistoryViewMode>('table');
     const [chartTotal, setChartTotal] = useState<number>();
     // 窄屏用简洁分页，保证分页条单行，不把表格挤出弹窗。
-    const compactPagination = !(Grid.useBreakpoint().sm ?? true);
+    const compactPagination = !useBreakpoint('sm');
     const [pagination, setPagination] = useState({ page: 1, pageSize: 20 });
     const [range, setRange] = useState<[Dayjs, Dayjs]>(createDefaultHistoryRange);
     const historyRange = useMemo<Device.HistoryRange>(
@@ -162,7 +157,7 @@ export const DeviceHistoryModal = ({
     }, [pointColumns]);
     const tableWidth = Math.max(760, 280 + pointColumns.length * 150);
     return (
-        <Modal
+        <Dialog
             open
             centered
             onCancel={onClose}
@@ -180,23 +175,15 @@ export const DeviceHistoryModal = ({
             }}
         >
             <div className="flex h-full min-h-0 flex-col">
-                <Flex
-                    justify="space-between"
-                    align="center"
-                    gap={12}
-                    wrap
-                    className="mb-3 shrink-0"
-                >
-                    <Flex align="center" gap={12} wrap className="min-w-0">
+                <div className="flex flex-wrap items-center justify-between gap-3 mb-3 shrink-0">
+                    <div className="flex flex-wrap items-center gap-3 min-w-0">
                         <Segmented<HistoryViewMode>
+                            aria-label="历史记录视图"
                             options={HISTORY_VIEW_OPTIONS}
                             value={mode}
                             onChange={setMode}
                         />
-                        <DatePicker.RangePicker
-                            className="max-w-full"
-                            showTime
-                            allowClear={false}
+                        <DateTimeRange
                             value={range}
                             presets={getHistoryTimePresets()}
                             onChange={(value) => {
@@ -205,21 +192,22 @@ export const DeviceHistoryModal = ({
                                 setPagination((current) => ({ ...current, page: 1 }));
                             }}
                         />
-                    </Flex>
-                    <Flex align="center" gap={12}>
+                    </div>
+                    <div className="flex items-center gap-3">
                         {mode === 'chart' && chartTotal !== undefined && (
-                            <Typography.Text type="secondary">共 {chartTotal} 条</Typography.Text>
+                            <span className="text-muted">共 {chartTotal} 条</span>
                         )}
                         <Button
-                            onClick={() => {
+                            variant="outline"
+                            onPress={() => {
                                 setRange(createDefaultHistoryRange());
                                 setPagination((current) => ({ ...current, page: 1 }));
                             }}
                         >
                             重置
                         </Button>
-                    </Flex>
-                </Flex>
+                    </div>
+                </div>
                 {mode === 'chart' ? (
                     <DeviceHistoryChart
                         device={device}
@@ -229,7 +217,7 @@ export const DeviceHistoryModal = ({
                 ) : (
                     <>
                         <div ref={tableAreaRef} className="min-h-0 flex-1 overflow-hidden">
-                            <Table
+                            <DataTable
                                 rowKey="id"
                                 size="small"
                                 pagination={false}
@@ -238,11 +226,13 @@ export const DeviceHistoryModal = ({
                                 loading={isLoading || isFetching}
                                 scroll={{ x: tableWidth, y: tableBodyHeight }}
                                 locale={{
-                                    emptyText: <Empty description="当前时间范围暂无历史数据" />,
+                                    emptyText: (
+                                        <EmptyState description="当前时间范围暂无历史数据" />
+                                    ),
                                 }}
                             />
                         </div>
-                        <Flex justify="flex-end" className="mt-3 shrink-0">
+                        <div className="flex justify-end mt-3 shrink-0">
                             <Pagination
                                 current={pagination.page}
                                 pageSize={pagination.pageSize}
@@ -252,10 +242,10 @@ export const DeviceHistoryModal = ({
                                 showTotal={(total) => `共 ${total} 条`}
                                 onChange={(page, pageSize) => setPagination({ page, pageSize })}
                             />
-                        </Flex>
+                        </div>
                     </>
                 )}
             </div>
-        </Modal>
+        </Dialog>
     );
 };

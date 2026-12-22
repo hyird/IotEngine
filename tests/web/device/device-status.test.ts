@@ -1,15 +1,15 @@
 import { describe, expect, test } from 'bun:test';
-import { reorderDevicesSchema } from '../../../web/pages/device/device.schema';
-import type { Device } from '../../../web/pages/device/device.types';
+import { reorderDevicesSchema } from '@/pages/device/device.schema';
+import type { Device } from '@/pages/device/device.types';
 import {
     getDeviceCardElements,
     getExternalIoDerivedStart,
-} from '../../../web/pages/device/grid/device_card_items';
+} from '@/pages/device/grid/device_card_items';
 import {
     isDeviceOnline,
     mergeDeviceRealtimeSnapshot,
     sortDevices,
-} from '../../../web/pages/device/grid/device_projection';
+} from '@/pages/device/grid/device_projection';
 
 const device = (values: Partial<Device.Overview>): Device.Overview =>
     ({

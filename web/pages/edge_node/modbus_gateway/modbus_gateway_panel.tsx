@@ -1,21 +1,15 @@
-import {
-    Alert,
-    Button,
-    Empty,
-    Flex,
-    Form,
-    InputNumber,
-    Select,
-    Skeleton,
-    Space,
-    Switch,
-    Tag,
-    Tooltip,
-} from 'antd';
-import type { ColumnsType } from 'antd/es/table';
+import { Button } from '@heroui/react/button';
 import { useContext, useMemo, useState } from 'react';
 import { FormModal } from '@/components/form_modal';
 import { SortableGroupHandle, SortableGroupList } from '@/components/sortable_group_list';
+import { Switch } from '@/components/ui/choice';
+import type { ColumnsType } from '@/components/ui/data_table';
+import { EmptyState, Notice, Skeleton } from '@/components/ui/feedback';
+import { Field, Form, useForm } from '@/components/ui/form';
+import { NumberInput } from '@/components/ui/input';
+import { Tooltip } from '@/components/ui/popover';
+import { Select } from '@/components/ui/select';
+import { StatusChip } from '@/components/ui/status';
 import { formatDateTime } from '@/utils/date_time';
 import {
     EDGE_ACTION_MODAL_Z_INDEX,
@@ -76,7 +70,7 @@ const modbusGatewayColumns: ColumnsType<GatewaySortRow> = [
         render: (name, point) => (
             <div>
                 <div>{name || point.elementId}</div>
-                <div className="break-all text-xs text-slate-500">{point.elementId}</div>
+                <div className="break-all text-xs text-muted">{point.elementId}</div>
             </div>
         ),
     },
@@ -89,7 +83,7 @@ const modbusGatewayColumns: ColumnsType<GatewaySortRow> = [
         title: '映射状态',
         dataIndex: 'state',
         render: (value) => (
-            <Tag
+            <StatusChip
                 color={
                     value === 'active'
                         ? 'success'
@@ -101,7 +95,7 @@ const modbusGatewayColumns: ColumnsType<GatewaySortRow> = [
                 }
             >
                 {gatewayMappingStates[value] ?? value}
-            </Tag>
+            </StatusChip>
         ),
     },
     {
@@ -301,30 +295,30 @@ export function ModbusGatewayPanel({ node, canConfig }: { node: Edge.Node; canCo
         }
     }
     const [open, setOpen] = useState(false);
-    const [form] = Form.useForm<Edge.ModbusGateway>();
+    const [form] = useForm<Edge.ModbusGateway>();
     const options = (node.networks ?? [])
         .filter((item) => modbusGatewaySchema.shape.interfaceName.safeParse(item.name).success)
         .map((item) => ({ value: item.name, label: item.name }));
     const needsConfigUpgrade =
         !node.capability.modbusGatewayConfig || isGatewayUpgradeError(save.error);
     if (isGatewayUpgradeError(query.error))
-        return <Alert type="info" title="请升级节点固件" role="status" showIcon />;
+        return <Notice type="info" title="请升级节点固件" role="status" showIcon />;
     return (
         <div className="flex min-w-0 w-full flex-col gap-4">
             <section aria-label="Modbus TCP 网关配置摘要与操作" className="min-w-0">
-                <Flex align="center" justify="space-between" gap={8} wrap>
-                    <Flex align="center" gap={12} wrap className="min-w-0">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-3 min-w-0">
                         <strong>Modbus TCP 网关</strong>
                         {query.data && (
                             <>
                                 <span>
                                     {(!node.status.online || query.isError) && '上次读取：'}
                                     {query.data.enabled ? (
-                                        <Tag color="success" className="m-0">
+                                        <StatusChip color="success" className="m-0">
                                             已启用
-                                        </Tag>
+                                        </StatusChip>
                                     ) : (
-                                        <Tag className="m-0">已关闭</Tag>
+                                        <StatusChip className="m-0">已关闭</StatusChip>
                                     )}
                                 </span>
                                 <span>
@@ -334,26 +328,26 @@ export function ModbusGatewayPanel({ node, canConfig }: { node: Edge.Node; canCo
                                 <span>从站 ID：{query.data.unitId}</span>
                             </>
                         )}
-                    </Flex>
-                    <Space wrap className="shrink-0">
+                    </div>
+                    <div className="inline-flex flex-wrap items-center gap-2 shrink-0">
                         <Button
-                            disabled={!node.status.online || save.isPending || reorder.isPending}
-                            loading={query.isFetching}
-                            onClick={() => void refreshGateway()}
+                            variant="outline"
+                            isDisabled={!node.status.online || save.isPending || reorder.isPending}
+                            isPending={query.isFetching}
+                            onPress={() => void refreshGateway()}
                         >
                             读取当前配置
                         </Button>
                         {canConfig && !needsConfigUpgrade && (
                             <Button
-                                type="primary"
-                                disabled={
+                                isDisabled={
                                     !node.status.online ||
                                     !query.data ||
                                     query.isFetching ||
                                     query.isError ||
                                     reorder.isPending
                                 }
-                                onClick={() => {
+                                onPress={() => {
                                     if (query.data) {
                                         save.reset();
                                         form.resetFields();
@@ -372,25 +366,25 @@ export function ModbusGatewayPanel({ node, canConfig }: { node: Edge.Node; canCo
                                 配置网关
                             </Button>
                         )}
-                    </Space>
-                </Flex>
+                    </div>
+                </div>
             </section>
             {canConfig && needsConfigUpgrade && (
-                <Alert type="info" title="请升级节点固件" role="status" showIcon />
+                <Notice type="info" title="请升级节点固件" role="status" showIcon />
             )}
             {!node.status.online && (
-                <Alert type="warning" title="节点离线，连接恢复后可读取和配置网关。" showIcon />
+                <Notice type="warning" title="节点离线，连接恢复后可读取和配置网关。" showIcon />
             )}
             {query.error && (
-                <Alert
+                <Notice
                     type="error"
                     title="无法读取网关配置"
                     description={query.error.message}
                     showIcon
                 />
             )}
-            {query.isPending && node.status.online && <Skeleton active />}
-            <Flex justify="space-between" align="center" wrap gap={8}>
+            {query.isPending && node.status.online && <Skeleton />}
+            <div className="flex flex-wrap items-center justify-between gap-2">
                 <strong>
                     点位映射
                     {!node.status.online || query.isError || points.isError ? ' · 上次读取' : ''}
@@ -403,12 +397,12 @@ export function ModbusGatewayPanel({ node, canConfig }: { node: Edge.Node; canCo
                         ? `读取于 ${formatDateTime(points.dataUpdatedAt)}`
                         : ''}
                 </span>
-            </Flex>
+            </div>
             {[points.error, reorder.error].some(isGatewayUpgradeError) && (
-                <Alert type="info" title="请升级节点固件" role="status" showIcon />
+                <Notice type="info" title="请升级节点固件" role="status" showIcon />
             )}
             {points.error && !isGatewayUpgradeError(points.error) && (
-                <Alert
+                <Notice
                     type="error"
                     title="映射表读取失败"
                     description={points.error.message}
@@ -416,7 +410,7 @@ export function ModbusGatewayPanel({ node, canConfig }: { node: Edge.Node; canCo
                 />
             )}
             {reorder.error && !isGatewayUpgradeError(reorder.error) && (
-                <Alert
+                <Notice
                     type="error"
                     showIcon
                     title="排序结果待确认"
@@ -424,9 +418,9 @@ export function ModbusGatewayPanel({ node, canConfig }: { node: Edge.Node; canCo
                 />
             )}
             {points.isPending && node.status.online && query.isSuccess ? (
-                <Skeleton active />
+                <Skeleton />
             ) : registerGroups.length === 0 ? (
-                <Empty
+                <EmptyState
                     description={
                         node.status.online && query.isSuccess
                             ? '节点尚未收到当前平台的点位配置'
@@ -436,10 +430,10 @@ export function ModbusGatewayPanel({ node, canConfig }: { node: Edge.Node; canCo
             ) : (
                 registerGroups.map((group) => (
                     <section key={group.key} aria-label={group.label} className="min-w-0">
-                        <Flex align="center" gap={8} className="mb-2">
-                            <Tag color={group.color}>{group.label}</Tag>
+                        <div className="flex items-center gap-2 mb-2">
+                            <StatusChip color={group.color}>{group.label}</StatusChip>
                             <span>{group.rows.length} 个点位</span>
-                        </Flex>
+                        </div>
                         <SortableGroupList<GatewaySortRow>
                             items={group.rows}
                             disabled={
@@ -451,7 +445,7 @@ export function ModbusGatewayPanel({ node, canConfig }: { node: Edge.Node; canCo
                             table={{
                                 size: 'small',
                                 tableLayout: 'auto',
-                                className: '[&_.ant-table-cell]:whitespace-nowrap',
+                                className: '[&_td]:whitespace-nowrap [&_th]:whitespace-nowrap',
                                 loading: points.isFetching || reorder.isPending,
                                 columns,
                                 sticky: detailTableSticky,
@@ -483,7 +477,6 @@ export function ModbusGatewayPanel({ node, canConfig }: { node: Edge.Node; canCo
             >
                 <Form
                     form={form}
-                    layout="vertical"
                     initialValues={{ unitId: 1 }}
                     disabled={
                         save.isPending ||
@@ -509,7 +502,7 @@ export function ModbusGatewayPanel({ node, canConfig }: { node: Edge.Node; canCo
                     }}
                 >
                     {needsConfigUpgrade && (
-                        <Alert
+                        <Notice
                             className="mb-3"
                             type="info"
                             title="请升级节点固件"
@@ -518,7 +511,7 @@ export function ModbusGatewayPanel({ node, canConfig }: { node: Edge.Node; canCo
                         />
                     )}
                     {save.error && !isGatewayUpgradeError(save.error) && (
-                        <Alert
+                        <Notice
                             className="mb-3"
                             type="error"
                             title="网关配置未应用"
@@ -526,10 +519,10 @@ export function ModbusGatewayPanel({ node, canConfig }: { node: Edge.Node; canCo
                             showIcon
                         />
                     )}
-                    <Form.Item name="enabled" label="启用 Modbus TCP 网关" valuePropName="checked">
+                    <Field name="enabled" label="启用 Modbus TCP 网关" valuePropName="checked">
                         <Switch />
-                    </Form.Item>
-                    <Form.Item
+                    </Field>
+                    <Field
                         name="interfaceName"
                         label="监听接口"
                         rules={[
@@ -542,9 +535,9 @@ export function ModbusGatewayPanel({ node, canConfig }: { node: Edge.Node; canCo
                             },
                         ]}
                     >
-                        <Select options={options} showSearch={{ optionFilterProp: 'label' }} />
-                    </Form.Item>
-                    <Form.Item
+                        <Select options={options} showSearch />
+                    </Field>
+                    <Field
                         name="port"
                         label="监听端口"
                         rules={[
@@ -557,9 +550,9 @@ export function ModbusGatewayPanel({ node, canConfig }: { node: Edge.Node; canCo
                             },
                         ]}
                     >
-                        <InputNumber min={1} max={65535} precision={0} className="w-full" />
-                    </Form.Item>
-                    <Form.Item
+                        <NumberInput min={1} max={65535} precision={0} className="w-full" />
+                    </Field>
+                    <Field
                         name="unitId"
                         label="从站 ID"
                         rules={[
@@ -572,15 +565,15 @@ export function ModbusGatewayPanel({ node, canConfig }: { node: Edge.Node; canCo
                             },
                         ]}
                     >
-                        <InputNumber
+                        <NumberInput
                             min={1}
                             max={247}
                             step={1}
                             inputMode="numeric"
                             className="w-full"
                         />
-                    </Form.Item>
-                    <Alert type="warning" title="修改配置会断开现有连接" showIcon />
+                    </Field>
+                    <Notice type="warning" title="修改配置会断开现有连接" showIcon />
                 </Form>
             </FormModal>
         </div>

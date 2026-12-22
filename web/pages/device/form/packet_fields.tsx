@@ -1,5 +1,6 @@
-import { Form, Input, Select } from 'antd';
-
+import { Field } from '@/components/ui/form';
+import { Input } from '@/components/ui/input';
+import { Select } from '@/components/ui/select';
 export const PacketFields = ({
     name,
     label,
@@ -8,7 +9,7 @@ export const PacketFields = ({
     label: string;
 }) => (
     <div className="col-span-full grid grid-cols-1 gap-x-4 sm:grid-cols-[140px_minmax(0,1fr)]">
-        <Form.Item label={`${label}模式`} name={[name, 'mode']}>
+        <Field label={`${label}模式`} name={[name, 'mode']}>
             <Select
                 options={[
                     { value: 'OFF', label: '关闭' },
@@ -16,13 +17,13 @@ export const PacketFields = ({
                     { value: 'ASCII', label: 'ASCII' },
                 ]}
             />
-        </Form.Item>
-        <Form.Item noStyle dependencies={[[name, 'mode']]}>
+        </Field>
+        <Field noStyle dependencies={[[name, 'mode']]}>
             {({ getFieldValue }) => {
                 const mode = getFieldValue([name, 'mode']);
                 if (!mode || mode === 'OFF') return null;
                 return (
-                    <Form.Item
+                    <Field
                         label={`${label}内容`}
                         name={[name, 'content']}
                         rules={[
@@ -47,9 +48,9 @@ export const PacketFields = ({
                         }
                     >
                         <Input placeholder={mode === 'HEX' ? 'AA BB CC DD' : 'HELLO\\r\\n'} />
-                    </Form.Item>
+                    </Field>
                 );
             }}
-        </Form.Item>
+        </Field>
     </div>
 );

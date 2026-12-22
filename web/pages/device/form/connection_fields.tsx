@@ -1,4 +1,7 @@
-import { Divider, Form, Radio, Select } from 'antd';
+import { RadioGroup } from '@/components/ui/choice';
+import { Field, useFormInstance } from '@/components/ui/form';
+import { SectionDivider } from '@/components/ui/panel';
+import { Select } from '@/components/ui/select';
 import type { DeviceFormValues } from './device_form';
 import { EdgeFields } from './edge_fields';
 import type { useDeviceForm } from './use_device_form';
@@ -18,19 +21,15 @@ export function ConnectionFields({
     linkOptions,
     channel,
 }: ReturnType<typeof useDeviceForm>['connection']) {
-    const form = Form.useFormInstance<DeviceFormValues>();
+    const form = useFormInstance<DeviceFormValues>();
 
     return (
         <>
-            <Divider
-                className="col-span-full"
-                style={{ margin: '8px 0 12px' }}
-                titlePlacement="start"
-            >
+            <SectionDivider className="col-span-full" style={{ margin: '8px 0 12px' }}>
                 接入配置
-            </Divider>
-            <Form.Item label="接入方式" className="col-span-full">
-                <Radio.Group
+            </SectionDivider>
+            <Field label="接入方式" className="col-span-full">
+                <RadioGroup
                     aria-label="接入方式"
                     optionType="button"
                     value={source}
@@ -54,9 +53,9 @@ export function ConnectionFields({
                         clearChannel();
                     }}
                 />
-            </Form.Item>
+            </Field>
             {source !== 'collector' && (
-                <Form.Item
+                <Field
                     name="edge_node_id"
                     label="边缘节点"
                     rules={[{ required: true, message: '请选择边缘节点' }]}
@@ -65,7 +64,6 @@ export function ConnectionFields({
                         aria-label="边缘节点"
                         value={nodeId}
                         showSearch
-                        optionFilterProp="label"
                         placeholder="请选择边缘节点"
                         loading={loadingNodes}
                         options={nodeOptions}
@@ -76,7 +74,7 @@ export function ConnectionFields({
                             clearChannel();
                         }}
                     />
-                </Form.Item>
+                </Field>
             )}
             {source === 'edge' && (
                 <EdgeFields
@@ -88,7 +86,7 @@ export function ConnectionFields({
                 />
             )}
             {source === 'collector' && (
-                <Form.Item
+                <Field
                     name="link_id"
                     label="本地链路"
                     rules={[
@@ -100,7 +98,6 @@ export function ConnectionFields({
                 >
                     <Select
                         showSearch
-                        optionFilterProp="label"
                         placeholder="请选择链路"
                         options={linkOptions
                             .filter((link) => link.execution !== 'edge')
@@ -115,17 +112,17 @@ export function ConnectionFields({
                             })
                         }
                     />
-                </Form.Item>
+                </Field>
             )}
             {source === 'collector' && channel?.endpoint.mode === 'TCP Client' && (
-                <Form.Item name="target_id" label="目标地址" rules={[{ required: true }]}>
+                <Field name="target_id" label="目标地址" rules={[{ required: true }]}>
                     <Select
                         options={channel.endpoint.targets.map((t) => ({
                             value: t.id,
                             label: `${t.name} · ${t.ip}:${t.port}`,
                         }))}
                     />
-                </Form.Item>
+                </Field>
             )}
         </>
     );

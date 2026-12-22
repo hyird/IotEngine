@@ -1,4 +1,4 @@
-import { getMessageInstance } from '@/providers/message_context_bridge';
+import { toast } from '@heroui/react/toast';
 import { useAuthStore } from '@/store/auth_store';
 
 export interface RequestConfig {
@@ -194,6 +194,6 @@ const request = new HttpClient({
     fetch: (input, init) => fetch(input, init),
     token: () => useAuthStore.getState().token,
     refresh: refreshSession,
-    reportError: (error) => getMessageInstance()?.error(error.message),
+    reportError: (error) => toast.danger(error.message),
 });
 export default request;

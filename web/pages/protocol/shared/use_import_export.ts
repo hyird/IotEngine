@@ -1,11 +1,10 @@
-import { App } from 'antd';
+import { toast } from '@heroui/react/toast';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { parseProtocolImport } from '../protocol.schema';
 import type { CreateProtocolConfigDto, ProtocolType } from '../protocol.types';
 import { loadProtocolExportData, useProtocolConfigImport } from './import_export.service';
 
 export function useProtocolImportExport(protocol: ProtocolType) {
-    const { message } = App.useApp();
     const importConfigs = useProtocolConfigImport();
     const fileInputRef = useRef<HTMLInputElement | null>(null);
     const [exporting, setExporting] = useState(false);
@@ -15,7 +14,7 @@ export function useProtocolImportExport(protocol: ProtocolType) {
         try {
             const exportData = await loadProtocolExportData(protocol);
             if (!exportData.length) {
-                message.warning('没有可导出的配置');
+                toast.warning('没有可导出的配置');
                 return;
             }
             const json = JSON.stringify(exportData, null, 2);
@@ -30,14 +29,14 @@ export function useProtocolImportExport(protocol: ProtocolType) {
             a.click();
             a.remove();
             window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-            message.success(`已导出 ${exportData.length} 条配置`);
+            toast.success(`已导出 ${exportData.length} 条配置`);
         } catch (error) {
             const reason = error instanceof Error ? error.message : '未知错误';
-            message.error(`导出失败：${reason}`);
+            toast.danger(`导出失败：${reason}`);
         } finally {
             setExporting(false);
         }
-    }, [protocol, message]);
+    }, [protocol]);
     const processImport = useCallback(
         async (file: File) => {
             setImporting(true);
@@ -47,29 +46,29 @@ export function useProtocolImportExport(protocol: ProtocolType) {
                 try {
                     items = parseProtocolImport(text, protocol);
                 } catch (error) {
-                    message.error(error instanceof Error ? error.message : '未知错误');
+                    toast.danger(error instanceof Error ? error.message : '未知错误');
                     return;
                 }
                 const result = await importConfigs(items);
                 if (result.success === result.total) {
                     const renameInfo =
                         result.renamed.length > 0 ? `\n重命名：${result.renamed.join('、')}` : '';
-                    message.success(`成功导入 ${result.success} 条配置${renameInfo}`);
+                    toast.success(`成功导入 ${result.success} 条配置${renameInfo}`);
                 } else {
                     const failInfo = result.failed.map((f) => `${f.name}(${f.reason})`).join('、');
-                    message.warning(
+                    toast.warning(
                         `导入完成：${result.success}/${result.total} 成功${failInfo ? `，失败：${failInfo}` : ''}`
                     );
                 }
             } catch (error) {
                 const reason = error instanceof Error ? error.message : '未知错误';
-                message.error(`导入失败：${reason}`);
+                toast.danger(`导入失败：${reason}`);
             } finally {
                 setImporting(false);
                 if (fileInputRef.current) fileInputRef.current.value = '';
             }
         },
-        [protocol, message, importConfigs]
+        [protocol, importConfigs]
     );
     const triggerImport = useCallback(() => {
         if (!fileInputRef.current) {

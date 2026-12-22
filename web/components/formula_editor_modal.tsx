@@ -1,6 +1,6 @@
 import { snippet } from '@codemirror/autocomplete';
+import { Button } from '@heroui/react/button';
 import type { EditorView } from '@uiw/react-codemirror';
-import { Alert, Button, Grid, InputNumber, Tabs, Typography, theme } from 'antd';
 import type { ReactNode } from 'react';
 import { useEffect, useId, useRef, useState } from 'react';
 import { FORM_MODAL_BODY_PADDING_BLOCK, FormModal } from '@/components/form_modal';
@@ -9,6 +9,10 @@ import {
     type FormulaValidate,
     type FormulaVariable,
 } from '@/components/formula_code_editor';
+import { Notice } from '@/components/ui/feedback';
+import { NumberInput } from '@/components/ui/input';
+import { PageTabs } from '@/components/ui/tabs';
+import { useBreakpoint } from '@/hooks/use_breakpoint';
 import {
     FORMULA_CONSTANTS,
     FORMULA_EDGE_FIRMWARE_NOTICE,
@@ -143,8 +147,7 @@ export function FormulaEditorModal({
     onOk,
     onCancel,
 }: FormulaEditorModalProps) {
-    const { token } = theme.useToken();
-    const wide = Grid.useBreakpoint().md ?? false;
+    const wide = useBreakpoint('md');
     const [draft, setDraft] = useState(value);
     const [selected, setSelected] = useState<CatalogItem>({
         kind: 'function',
@@ -208,40 +211,15 @@ export function FormulaEditorModal({
                 title="双击插入"
                 onClick={() => setSelected(item)}
                 onDoubleClick={() => insert(item)}
-                className="flex w-full cursor-pointer items-center justify-between gap-2 border-0 text-left"
-                style={{
-                    padding: `2px ${token.paddingXS}px`,
-                    borderRadius: token.borderRadiusSM,
-                    background: active ? token.controlItemBgActive : 'transparent',
-                    color: token.colorText,
-                    fontFamily: token.fontFamilyCode,
-                }}
+                className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-sm px-2 py-0.5 text-left font-mono text-foreground hover:bg-default aria-pressed:bg-accent-soft"
             >
                 <span className="truncate">{title}</span>
-                {hint && (
-                    <span
-                        className="shrink-0"
-                        style={{
-                            color: token.colorTextTertiary,
-                            fontFamily: token.fontFamily,
-                            fontSize: token.fontSizeSM,
-                        }}
-                    >
-                        {hint}
-                    </span>
-                )}
+                {hint && <span className="shrink-0 font-sans text-xs text-muted">{hint}</span>}
             </button>
         );
     };
     const heading = (text: string) => (
-        <div
-            key={`h:${text}`}
-            style={{
-                color: token.colorTextTertiary,
-                fontSize: token.fontSizeSM,
-                padding: `${token.paddingXXS}px ${token.paddingXS}px 0`,
-            }}
-        >
+        <div key={`h:${text}`} className="px-2 pt-1 text-xs text-muted">
             {text}
         </div>
     );
@@ -288,15 +266,7 @@ export function FormulaEditorModal({
         },
     ];
     const panelBox = (children: ReactNode) => (
-        <div
-            style={{
-                padding: token.paddingXXS,
-                border: `1px solid ${token.colorBorderSecondary}`,
-                borderRadius: token.borderRadius,
-            }}
-        >
-            {children}
-        </div>
+        <div className="rounded-md border border-separator p-1">{children}</div>
     );
     const doc = describe(selected, edgeFirmwareNotice);
     return (
@@ -311,12 +281,11 @@ export function FormulaEditorModal({
             {/* 弹窗内容区是唯一滚动区域：编辑区吸顶，目录、说明与测试区按自然高度展开，公式与测试结果始终同屏。 */}
             <div>
                 <div
-                    className="sticky z-10 pb-4"
+                    className="sticky z-10 bg-surface pb-4"
                     style={{
                         top: -FORM_MODAL_BODY_PADDING_BLOCK,
                         marginTop: -FORM_MODAL_BODY_PADDING_BLOCK,
                         paddingTop: FORM_MODAL_BODY_PADDING_BLOCK,
-                        background: token.colorBgContainer,
                     }}
                 >
                     <FormulaCodeEditor
@@ -342,13 +311,13 @@ export function FormulaEditorModal({
                         <div className="grid grid-cols-3 gap-3">
                             {panels.map((panel) => (
                                 <section key={panel.key} aria-label={panel.label}>
-                                    <Typography.Text strong>{panel.label}</Typography.Text>
+                                    <strong className="font-semibold">{panel.label}</strong>
                                     <div className="mt-1">{panelBox(panel.children)}</div>
                                 </section>
                             ))}
                         </div>
                     ) : (
-                        <Tabs
+                        <PageTabs
                             size="small"
                             items={panels.map((panel) => ({
                                 ...panel,
@@ -357,33 +326,32 @@ export function FormulaEditorModal({
                         />
                     )}
                     <div
-                        className="mt-3 flex flex-wrap items-start justify-between gap-3"
-                        style={{
-                            padding: `${token.paddingXS}px ${token.paddingSM}px`,
-                            borderRadius: token.borderRadius,
-                            background: token.colorFillQuaternary,
-                        }}
+                        className="mt-3 flex flex-wrap items-start justify-between gap-3 rounded-md bg-surface-secondary px-3 py-2"
                         aria-live="polite"
                     >
                         <div className="min-w-0 flex-1">
-                            <Typography.Text code>{doc.syntax}</Typography.Text>
-                            <div
-                                className="mt-1 whitespace-pre-line"
-                                style={{ color: token.colorTextSecondary }}
-                            >
+                            <code className="rounded bg-default px-1 py-0.5 font-mono text-xs">
+                                {doc.syntax}
+                            </code>
+                            <div className="mt-1 whitespace-pre-line text-secondary">
                                 {doc.description}
                             </div>
                             {doc.example && (
                                 <div className="mt-1">
-                                    示例：<Typography.Text code>{doc.example}</Typography.Text>
+                                    示例：
+                                    <code className="rounded bg-default px-1 py-0.5 font-mono text-xs">
+                                        {doc.example}
+                                    </code>
                                 </div>
                             )}
                         </div>
-                        <Button onClick={() => insert(selected)}>插入</Button>
+                        <Button variant="outline" onPress={() => insert(selected)}>
+                            插入
+                        </Button>
                     </div>
                     {test && (
                         <section className="mt-4" aria-label="测试">
-                            <Typography.Text strong>测试</Typography.Text>
+                            <strong className="font-semibold">测试</strong>
                             <div className="mt-2 grid grid-cols-1 gap-3 sm:grid-cols-3">
                                 {variables.map((variable) => (
                                     <label
@@ -392,10 +360,12 @@ export function FormulaEditorModal({
                                         className="flex flex-col gap-1"
                                     >
                                         <span className="truncate" title={variable.description}>
-                                            <Typography.Text code>{variable.name}</Typography.Text>
+                                            <code className="rounded bg-default px-1 py-0.5 font-mono text-xs">
+                                                {variable.name}
+                                            </code>
                                             {variable.description ? ` ${variable.description}` : ''}
                                         </span>
-                                        <InputNumber
+                                        <NumberInput
                                             id={`${sampleId}-${variable.name}`}
                                             aria-label={`${variable.name} 的测试值`}
                                             value={samples[variable.name] ?? null}
@@ -414,14 +384,15 @@ export function FormulaEditorModal({
                             </div>
                             <div ref={resultRef} className="mt-3 flex flex-wrap items-center gap-3">
                                 <Button
-                                    loading={testing}
-                                    disabled={!draft.trim()}
-                                    onClick={runTest}
+                                    variant="outline"
+                                    isPending={testing}
+                                    isDisabled={!draft.trim()}
+                                    onPress={runTest}
                                 >
                                     计算
                                 </Button>
                                 {result && (
-                                    <Alert
+                                    <Notice
                                         className="min-w-0 flex-1"
                                         showIcon
                                         type={result.ok ? 'success' : 'error'}

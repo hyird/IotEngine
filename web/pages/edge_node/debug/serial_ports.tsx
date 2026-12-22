@@ -1,6 +1,7 @@
-import { Button, Table, Tooltip } from 'antd';
-import type { ColumnsType } from 'antd/es/table';
+import { Button } from '@heroui/react/button';
 import { useContext } from 'react';
+import { type ColumnsType, DataTable } from '@/components/ui/data_table';
+import { Tooltip } from '@/components/ui/popover';
 import { usePermissions } from '@/hooks/use_permission';
 import { EdgeDetailTableStickyContext } from '../detail/edge_detail_context';
 import type { Edge } from '../edge_node.types';
@@ -42,14 +43,15 @@ export function SerialPorts({
                         }
                     >
                         <Button
-                            type="link"
-                            size="small"
-                            disabled={
+                            className="text-accent"
+                            variant="ghost"
+                            size="sm"
+                            isDisabled={
                                 !detail.capability.serialDebug ||
                                 !detail.status.online ||
                                 !port.available
                             }
-                            onClick={() =>
+                            onPress={() =>
                                 onSerialDebug({
                                     nodeId: detail.id,
                                     path: port.path,
@@ -64,7 +66,7 @@ export function SerialPorts({
         },
     ];
     return (
-        <Table
+        <DataTable
             rowKey="path"
             size="small"
             pagination={false}

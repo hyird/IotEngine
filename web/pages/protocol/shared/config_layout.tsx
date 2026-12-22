@@ -1,7 +1,10 @@
-import { DeleteOutlined, DownloadOutlined, EditOutlined, UploadOutlined } from '@ant-design/icons';
-import { Button, Card, Empty, Flex, Popconfirm, Result, Skeleton, Space, Tooltip } from 'antd';
+import { Button } from '@heroui/react/button';
+import { Download, Pencil, Trash2, Upload } from 'lucide-react';
 import { type ReactNode, useMemo, useRef } from 'react';
 import { PageContainer } from '@/components/page_container';
+import { EmptyState, Result, Skeleton } from '@/components/ui/feedback';
+import { Panel } from '@/components/ui/panel';
+import { ConfirmAction, Tooltip } from '@/components/ui/popover';
 import type { DerivedPoint } from '@/utils/derived_point';
 import { orderPoints } from '@/utils/point_order';
 import { DerivedPointsEditor, type DerivedPointsEditorHandle } from '../derived/points_editor';
@@ -65,8 +68,8 @@ export function ProtocolConfigLayout<P extends ProtocolType = ProtocolType>({
     return (
         <PageContainer title={title}>
             <div className="flex h-full min-h-0 flex-col gap-3 overflow-hidden lg:flex-row lg:gap-0">
-                <div className="h-48 min-h-0 shrink-0 lg:h-full lg:w-[272px] lg:pr-3">
-                    <Card
+                <div className="h-48 min-h-0 shrink-0 lg:h-full lg:w-80 lg:pr-3">
+                    <Panel
                         title={<span className="whitespace-nowrap">设备类型</span>}
                         className="flex h-full min-h-0 flex-col overflow-hidden"
                         styles={{
@@ -74,66 +77,77 @@ export function ProtocolConfigLayout<P extends ProtocolType = ProtocolType>({
                             body: { flex: 1, minHeight: 0, overflow: 'auto', padding: 10 },
                         }}
                         extra={
-                            <Space size={4}>
+                            <div className="inline-flex items-center gap-1">
                                 {shell.canAdd && (
-                                    <Button size="small" type="primary" onClick={onCreateType}>
+                                    <Button size="sm" onPress={onCreateType}>
                                         新增
                                     </Button>
                                 )}
                                 {canEdit && (
                                     <Tooltip title="编辑">
                                         <Button
-                                            size="small"
+                                            isIconOnly
+                                            variant="outline"
+                                            size="sm"
                                             aria-label="编辑"
-                                            icon={<EditOutlined />}
-                                            disabled={!activeType}
-                                            onClick={() => activeType && onEditType(activeType)}
-                                        />
+                                            isDisabled={!activeType}
+                                            onPress={() => activeType && onEditType(activeType)}
+                                        >
+                                            <Pencil size="1em" />
+                                        </Button>
                                     </Tooltip>
                                 )}
                                 {shell.canDelete && (
-                                    <Popconfirm
+                                    <ConfirmAction
                                         title="确认删除该设备类型？"
                                         disabled={!activeType}
                                         onConfirm={shell.deleteActiveType}
                                     >
                                         <Tooltip title="删除">
                                             <Button
-                                                size="small"
-                                                danger
+                                                isIconOnly
+                                                variant="danger-soft"
+                                                size="sm"
                                                 aria-label="删除"
-                                                icon={<DeleteOutlined />}
-                                                disabled={!activeType}
-                                                loading={shell.deleting}
-                                            />
+                                                isDisabled={!activeType}
+                                                isPending={shell.deleting}
+                                            >
+                                                <Trash2 size="1em" />
+                                            </Button>
                                         </Tooltip>
-                                    </Popconfirm>
+                                    </ConfirmAction>
                                 )}
                                 {shell.canExport && (
                                     <Tooltip title="导出">
                                         <Button
-                                            size="small"
+                                            isIconOnly
+                                            variant="outline"
+                                            size="sm"
                                             aria-label="导出"
-                                            icon={<DownloadOutlined />}
-                                            disabled={shell.loading || transfer.importing}
-                                            loading={transfer.exporting}
-                                            onClick={transfer.exportConfigs}
-                                        />
+                                            isDisabled={shell.loading || transfer.importing}
+                                            isPending={transfer.exporting}
+                                            onPress={transfer.exportConfigs}
+                                        >
+                                            <Download size="1em" />
+                                        </Button>
                                     </Tooltip>
                                 )}
                                 {shell.canImport && (
                                     <Tooltip title="导入">
                                         <Button
-                                            size="small"
+                                            isIconOnly
+                                            variant="outline"
+                                            size="sm"
                                             aria-label="导入"
-                                            icon={<UploadOutlined />}
-                                            disabled={transfer.exporting}
-                                            loading={transfer.importing}
-                                            onClick={transfer.triggerImport}
-                                        />
+                                            isDisabled={transfer.exporting}
+                                            isPending={transfer.importing}
+                                            onPress={transfer.triggerImport}
+                                        >
+                                            <Upload size="1em" />
+                                        </Button>
                                     </Tooltip>
                                 )}
-                            </Space>
+                            </div>
                         }
                     >
                         <DeviceTypeTree<P>
@@ -143,26 +157,29 @@ export function ProtocolConfigLayout<P extends ProtocolType = ProtocolType>({
                             onSelect={shell.selectType}
                             summary={typeSummary}
                         />
-                    </Card>
+                    </Panel>
                 </div>
                 <div className="min-h-0 min-w-0 flex-1">
-                    <Card
+                    <Panel
                         title={
-                            <Flex justify="space-between" align="center" gap={8} wrap>
+                            <div className="flex flex-wrap items-center justify-between gap-2">
                                 <div className="min-w-0 whitespace-normal">
                                     {activeType ? heading : '暂无设备类型'}
                                 </div>
                                 {activeType && (
-                                    <Space wrap className="shrink-0">
+                                    <div className="inline-flex flex-wrap items-center gap-2 shrink-0">
                                         {actions}
                                         {canEdit && (
-                                            <Button onClick={() => derivedEditor.current?.create()}>
+                                            <Button
+                                                variant="outline"
+                                                onPress={() => derivedEditor.current?.create()}
+                                            >
                                                 新增派生值
                                             </Button>
                                         )}
-                                    </Space>
+                                    </div>
                                 )}
-                            </Flex>
+                            </div>
                         }
                         className="flex h-full min-h-0 flex-col overflow-hidden"
                         styles={{
@@ -178,7 +195,7 @@ export function ProtocolConfigLayout<P extends ProtocolType = ProtocolType>({
                         }}
                     >
                         {shell.loading ? (
-                            <Skeleton active paragraph={{ rows: 6 }} />
+                            <Skeleton paragraph={{ rows: 6 }} />
                         ) : activeType ? (
                             <>
                                 {body((point) => derivedEditor.current?.edit(point))}
@@ -210,9 +227,9 @@ export function ProtocolConfigLayout<P extends ProtocolType = ProtocolType>({
                                 />
                             </>
                         ) : (
-                            <Empty description="暂无设备类型，请先新增设备类型" />
+                            <EmptyState description="暂无设备类型，请先新增设备类型" />
                         )}
-                    </Card>
+                    </Panel>
                 </div>
             </div>
             {children}

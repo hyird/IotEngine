@@ -1,6 +1,10 @@
-import { Alert, Divider, Form, Select, Space, Tag } from 'antd';
 import { useLayoutEffect, useRef } from 'react';
 import { FormModal } from '@/components/form_modal';
+import { Notice } from '@/components/ui/feedback';
+import { Field, Form, useForm, useWatch } from '@/components/ui/form';
+import { SectionDivider } from '@/components/ui/panel';
+import { Select } from '@/components/ui/select';
+import { StatusChip } from '@/components/ui/status';
 import type { ProtocolConfigItem } from '../protocol.types';
 import { buildDeviceTypeBasicConfig, getDeviceTypeBasicFormValues } from '../shared/device_type';
 import { DEVICE_TYPE_BASIC_CAPABILITIES } from '../shared/device_type.defaults';
@@ -32,9 +36,9 @@ export function ExternalIoTypeModal({
     afterClose,
     onSuccess,
 }: ExternalIoTypeModalProps) {
-    const [form] = Form.useForm<DeviceTypeBasicFormValues & { edgeNodeModel: string }>();
+    const [form] = useForm<DeviceTypeBasicFormValues & { edgeNodeModel: string }>();
     const prevOpen = useRef(false);
-    const selectedModel = Form.useWatch('edgeNodeModel', form);
+    const selectedModel = useWatch('edgeNodeModel', form);
     const selectedHardware = hardwareModels.find((item) => item.model === selectedModel);
     useLayoutEffect(() => {
         if (open && !prevOpen.current) {
@@ -62,7 +66,6 @@ export function ExternalIoTypeModal({
             <Form
                 name="external-io-config"
                 form={form}
-                layout="vertical"
                 onFinish={async (values) => {
                     if (!hardwareModels.some((item) => item.model === values.edgeNodeModel)) {
                         form.setFields([
@@ -89,10 +92,10 @@ export function ExternalIoTypeModal({
                 }}
             >
                 <DeviceTypeBasicSettings {...DEVICE_TYPE_BASIC_CAPABILITIES.ExternalIO} />
-                <Divider titlePlacement="start" plain className="!my-4">
+                <SectionDivider plain className="!my-4">
                     协议参数
-                </Divider>
-                <Form.Item
+                </SectionDivider>
+                <Field
                     name="edgeNodeModel"
                     label="边缘节点型号"
                     rules={[{ required: true, message: '请选择边缘节点型号' }]}
@@ -111,11 +114,11 @@ export function ExternalIoTypeModal({
                             label: item.model,
                         }))}
                     />
-                </Form.Item>
+                </Field>
                 {selectedHardware && (
-                    <Space wrap>
+                    <div className="inline-flex flex-wrap items-center gap-2">
                         {['DI', 'DO', 'AI'].map((kind) => (
-                            <Tag key={kind}>
+                            <StatusChip key={kind}>
                                 {kind}{' '}
                                 {
                                     selectedHardware.channels.filter(
@@ -123,12 +126,12 @@ export function ExternalIoTypeModal({
                                     ).length
                                 }{' '}
                                 路
-                            </Tag>
+                            </StatusChip>
                         ))}
-                    </Space>
+                    </div>
                 )}
                 {modelsError && (
-                    <Alert type="error" showIcon title="边缘节点型号加载失败，请重试。" />
+                    <Notice type="error" showIcon title="边缘节点型号加载失败，请重试。" />
                 )}
             </Form>
         </FormModal>

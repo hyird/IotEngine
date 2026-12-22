@@ -1,4 +1,3 @@
-import { HolderOutlined } from '@ant-design/icons';
 import {
     type Collision,
     type CollisionDetection,
@@ -6,8 +5,8 @@ import {
     DndContext,
     type DragEndEvent,
     type DraggableAttributes,
-    DragOverlay,
     type DraggableSyntheticListeners,
+    DragOverlay,
     type KeyboardCoordinateGetter,
     KeyboardSensor,
     PointerSensor,
@@ -24,10 +23,13 @@ import {
     verticalListSortingStrategy,
 } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
-import { App, Button, Empty, Flex, Space, Table, Tag } from 'antd';
-import type { TableProps } from 'antd';
+import { toast } from '@heroui/react/toast';
+import { GripVertical } from 'lucide-react';
 import type { CSSProperties, HTMLAttributes, ReactNode } from 'react';
 import { createContext, useContext, useMemo, useRef, useState } from 'react';
+import { DataTable, type TableProps } from '@/components/ui/data_table';
+import { EmptyState } from '@/components/ui/feedback';
+import { StatusChip } from '@/components/ui/status';
 import { orderPoints } from '@/utils/point_order';
 
 interface SortableItem {
@@ -85,19 +87,19 @@ interface DragHandleProps {
 
 function DragHandle({ attributes, listeners, setActivatorNodeRef, disabled }: DragHandleProps) {
     return (
-        <Button
+        <button
             ref={setActivatorNodeRef}
-            type="text"
-            size="small"
-            icon={<HolderOutlined />}
+            type="button"
             disabled={disabled}
             aria-label="拖动排序"
             title="拖动排序；也可按空格选中、方向键移动、空格确认，Escape 取消"
-            className="!cursor-grab active:!cursor-grabbing"
+            className="inline-flex items-center justify-center gap-2 rounded-md px-2 py-1.5 text-sm font-medium focus-visible:outline-2 focus-visible:outline-focus disabled:opacity-50 !cursor-grab active:!cursor-grabbing"
             style={{ touchAction: 'none' }}
             {...attributes}
             {...listeners}
-        />
+        >
+            <GripVertical size="1em" />
+        </button>
     );
 }
 
@@ -116,8 +118,7 @@ function useSortableFrame(id: string, disabled: boolean, tableRow: boolean) {
         position: 'relative',
         zIndex: handle.isDragging ? 2 : undefined,
         opacity: handle.isDragging && !tableRow ? 0.75 : undefined,
-        background:
-            tableRow && handle.isDragging ? 'var(--ant-color-bg-container, white)' : undefined,
+        background: tableRow && handle.isDragging ? 'var(--surface)' : undefined,
         boxShadow: tableRow && handle.isDragging ? '0 4px 12px rgb(0 0 0 / 12%)' : undefined,
     };
     return {
@@ -231,15 +232,15 @@ function GroupSectionFrame<T>({
                 transition: handle.transition,
                 position: 'relative',
                 zIndex: handle.isDragging ? 2 : undefined,
-                outline: handle.isOver ? '2px dashed var(--ant-color-primary)' : undefined,
+                outline: handle.isOver ? '2px dashed var(--accent)' : undefined,
             }}
         >
-            <Flex justify="space-between" align="center" gap={12} wrap>
-                <div className="min-w-0 text-sm font-semibold text-slate-800">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="min-w-0 text-sm font-semibold text-foreground">
                     {section.name || '未分组'}
                 </div>
-                <Space size={6} wrap>
-                    <Tag color="blue">{section.items.length} 个</Tag>
+                <div className="inline-flex flex-wrap items-center gap-1.5">
+                    <StatusChip color="blue">{section.items.length} 个</StatusChip>
                     {meta}
                     {section.name && (
                         <DragHandle
@@ -249,13 +250,13 @@ function GroupSectionFrame<T>({
                             disabled={disabled}
                         />
                     )}
-                </Space>
-            </Flex>
+                </div>
+            </div>
             <div className="mt-4">
                 {section.items.length ? (
                     children
                 ) : (
-                    <div className="rounded-xl border border-dashed border-slate-300 py-4 text-center text-xs text-slate-400">
+                    <div className="rounded-xl border border-dashed border-border py-4 text-center text-xs text-muted">
                         拖到此处移出分组
                     </div>
                 )}
@@ -276,11 +277,10 @@ export function SortableGroupList<T extends SortableItem>({
     disabled = false,
     empty,
     groupMeta,
-    sectionClassName = 'rounded-2xl border border-slate-200 bg-slate-50/70 p-4',
+    sectionClassName = 'rounded-2xl border border-separator bg-surface-secondary/70 p-4',
     table,
     onReorder,
 }: SortableGroupListProps<T> & SortableGroupListView<T>) {
-    const { message } = App.useApp();
     const [saving, setSaving] = useState(false);
     const savingRef = useRef(false);
     const sectionIds = useRef(new Map<string, number>());
@@ -468,7 +468,7 @@ export function SortableGroupList<T extends SortableItem>({
         try {
             await onReorder(next);
         } catch (error) {
-            message.error(error instanceof Error ? error.message : '排序保存失败，请重试');
+            toast.danger(error instanceof Error ? error.message : '排序保存失败，请重试');
         } finally {
             savingRef.current = false;
             setSaving(false);
@@ -476,7 +476,8 @@ export function SortableGroupList<T extends SortableItem>({
         }
     };
 
-    if (items.length === 0 && !table) return <>{empty ?? <Empty description="暂无配置项" />}</>;
+    if (items.length === 0 && !table)
+        return <>{empty ?? <EmptyState description="暂无配置项" />}</>;
     const renderGrid = (sectionItems: T[]) => (
         <SortableContext items={sectionItems.map((item) => item.id)} strategy={rectSortingStrategy}>
             <ItemGrid minItemWidth={minItemWidth}>
@@ -555,7 +556,7 @@ export function SortableGroupList<T extends SortableItem>({
                             ))}
                     </div>
                 ) : table ? (
-                    <Table<T>
+                    <DataTable<T>
                         {...table}
                         dataSource={display.ordered}
                         rowKey="id"

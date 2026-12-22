@@ -192,9 +192,6 @@ export const navigationGroups: readonly NavigationGroup[] = [
 ];
 
 export const managementPages = navigationGroups.flatMap((group) => group.pages);
-export const expandedMenuKeys = navigationGroups.flatMap((group) =>
-    group.menuKey ? [group.menuKey] : []
-);
 
 export function getManagementPagePath(id: ManagementPageId): string {
     const page = managementPages.find((item) => item.id === id);

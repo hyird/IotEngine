@@ -1,4 +1,5 @@
-import { Popover, Space, Tag } from 'antd';
+import { Popover } from '@/components/ui/popover';
+import { StatusChip } from '@/components/ui/status';
 import type { Access } from '../open_access.types';
 
 export function deviceSearchText(
@@ -20,7 +21,7 @@ export function renderDeviceIdentity(
     return (
         <span className="inline-flex min-w-0 flex-col leading-4">
             <span className="truncate">{name}</span>
-            {code && <span className="font-mono text-[11px] text-slate-400">{code}</span>}
+            {code && <span className="font-mono text-[11px] text-muted">{code}</span>}
         </span>
     );
 }
@@ -34,12 +35,12 @@ export function renderDeviceScope(
     const hiddenCount = deviceIds.length - visible.length;
     return (
         <div className="max-w-[300px]">
-            <div className="mb-1 text-xs text-slate-500">{deviceIds.length} 台设备</div>
-            <Space size={[4, 4]} wrap>
+            <div className="mb-1 text-xs text-muted">{deviceIds.length} 台设备</div>
+            <div className="inline-flex flex-wrap items-center gap-1">
                 {visible.map((deviceId) => (
-                    <Tag key={deviceId} className="!py-1">
+                    <StatusChip key={deviceId} className="!py-1">
                         {renderDeviceIdentity(deviceMap, deviceId)}
-                    </Tag>
+                    </StatusChip>
                 ))}
                 {hiddenCount > 0 && (
                     <Popover
@@ -47,20 +48,20 @@ export function renderDeviceScope(
                         title="设备明细"
                         content={
                             <div className="max-w-[360px]">
-                                <Space size={[4, 4]} wrap>
+                                <div className="inline-flex flex-wrap items-center gap-1">
                                     {deviceIds.map((deviceId) => (
-                                        <Tag key={deviceId} className="!py-1">
+                                        <StatusChip key={deviceId} className="!py-1">
                                             {renderDeviceIdentity(deviceMap, deviceId)}
-                                        </Tag>
+                                        </StatusChip>
                                     ))}
-                                </Space>
+                                </div>
                             </div>
                         }
                     >
-                        <Tag color="processing">+{hiddenCount}</Tag>
+                        <StatusChip color="processing">+{hiddenCount}</StatusChip>
                     </Popover>
                 )}
-            </Space>
+            </div>
         </div>
     );
 }

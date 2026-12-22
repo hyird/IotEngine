@@ -1,6 +1,7 @@
-import { SyncOutlined } from '@ant-design/icons';
-import { Button, Descriptions, Flex } from 'antd';
+import { Button } from '@heroui/react/button';
+import { RefreshCw } from 'lucide-react';
 import { HelpTip } from '@/components/help_tip';
+import { DetailsList } from '@/components/ui/panel';
 import { statusTag } from '../components/status_tag';
 import type { Edge } from '../edge_node.types';
 import { formatConfigVersions, validConfigTimestamp } from '../logic/node_format';
@@ -11,26 +12,26 @@ export function EdgeConfig({ detail, canConfig }: { detail: Edge.Node; canConfig
     const { config } = detail.status;
     return (
         <>
-            <Flex justify="space-between" align="center" gap={12} className="mb-3">
+            <div className="flex items-center justify-between gap-3 mb-3">
                 <HelpTip title="查看平台目标版本与节点实际应用版本" />
                 {detail.enrollmentStatus === 'approved' &&
                     canConfig &&
                     detail.capability.deviceConfig && (
                         <Button
-                            icon={<SyncOutlined />}
-                            loading={
+                            variant="outline"
+                            isPending={
                                 deviceConfigSync.isPending &&
                                 deviceConfigSync.variables === detail.id
                             }
-                            onClick={() => deviceConfigSync.mutate(detail.id)}
+                            onPress={() => deviceConfigSync.mutate(detail.id)}
                         >
+                            <RefreshCw size="1em" />
                             同步设备配置
                         </Button>
                     )}
-            </Flex>
-            <Descriptions
+            </div>
+            <DetailsList
                 bordered
-                size="small"
                 column={{ xs: 1, sm: 2 }}
                 items={[
                     {

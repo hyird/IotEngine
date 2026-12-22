@@ -1,5 +1,5 @@
-import type { FormInstance } from 'antd';
 import { useMemo, useRef, useState } from 'react';
+import type { FormInstance } from '@/components/ui/form';
 import { convertDerivedOutput, type DerivedPoint } from '@/utils/derived_point';
 import { FORMULA_BASIC_LEVEL, FORMULA_EDGE_FIRMWARE_NOTICE } from '@/utils/formula';
 import { useProtocolExpressionTest, validateProtocolExpression } from '../protocol.service';

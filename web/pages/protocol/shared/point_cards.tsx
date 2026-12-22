@@ -1,6 +1,9 @@
-import { Button, Card, Flex, Popconfirm, Space, Tag } from 'antd';
+import { Button } from '@heroui/react/button';
 import type { ReactNode } from 'react';
 import { SortableGroupList } from '@/components/sortable_group_list';
+import { Panel } from '@/components/ui/panel';
+import { ConfirmAction } from '@/components/ui/popover';
+import { StatusChip } from '@/components/ui/status';
 import { type DerivedPoint, derivedDataType, isDerivedInteger } from '@/utils/derived_point';
 import { orderPoints } from '@/utils/point_order';
 import { DERIVED_KIND_LABELS } from '../derived/point';
@@ -34,27 +37,25 @@ export function PointCard({
     dragHandle: ReactNode;
 }) {
     return (
-        <Card
+        <Panel
             size="small"
             hoverable
-            className="h-full border-slate-200 shadow-[0_1px_4px_rgba(15,23,42,0.06)]"
+            className="h-full border-separator shadow-[0_1px_4px_rgba(15,23,42,0.06)]"
             styles={{ body: { padding: 12 } }}
         >
-            <Flex justify="space-between" gap={12} align="start" className="mb-2">
+            <div className="flex items-start justify-between gap-3 mb-2">
                 <div className="min-w-0 flex-1">
-                    <div className="truncate text-sm font-semibold text-slate-800">{name}</div>
-                    <div className="mt-0.5 truncate text-[12px] text-slate-400">{subtitle}</div>
+                    <div className="truncate text-sm font-semibold text-foreground">{name}</div>
+                    <div className="mt-0.5 truncate text-[12px] text-muted">{subtitle}</div>
                 </div>
-                <Space size={4} className="shrink-0">
+                <div className="inline-flex items-center gap-1 shrink-0">
                     {dragHandle}
                     {actions}
-                </Space>
-            </Flex>
-            <Space size={6} wrap className="mb-2">
-                {tags}
-            </Space>
-            {note ? <div className="break-all text-xs leading-5 text-slate-500">{note}</div> : null}
-        </Card>
+                </div>
+            </div>
+            <div className="inline-flex flex-wrap items-center gap-1.5 mb-2">{tags}</div>
+            {note ? <div className="break-all text-xs leading-5 text-muted">{note}</div> : null}
+        </Panel>
     );
 }
 
@@ -118,65 +119,70 @@ export function ProtocolPointsCards<T extends NativePoint, P extends ProtocolTyp
         });
     };
     const renderDerived = (point: DerivedPoint, dragHandle: ReactNode) => (
-        <Card
+        <Panel
             size="small"
             hoverable
-            className="h-full border-slate-200 shadow-[0_1px_4px_rgba(15,23,42,0.06)]"
+            className="h-full border-separator shadow-[0_1px_4px_rgba(15,23,42,0.06)]"
             styles={{ body: { padding: 12 } }}
         >
-            <Flex justify="space-between" gap={12} align="start" className="mb-2">
+            <div className="flex items-start justify-between gap-3 mb-2">
                 <div className="min-w-0 flex-1">
-                    <div className="truncate text-sm font-semibold text-slate-800">
+                    <div className="truncate text-sm font-semibold text-foreground">
                         {point.name}
                     </div>
-                    <div className="mt-0.5 text-[12px] text-slate-400">
+                    <div className="mt-0.5 text-[12px] text-muted">
                         {DERIVED_KIND_LABELS[point.kind]}
                     </div>
                 </div>
-                <Space size={4} className="shrink-0">
+                <div className="inline-flex items-center gap-1 shrink-0">
                     {dragHandle}
                     {editable && (
                         <>
                             <Button
-                                size="small"
-                                type="link"
-                                disabled={saving}
-                                onClick={() => editDerived(point)}
+                                className="text-accent"
+                                size="sm"
+                                variant="ghost"
+                                isDisabled={saving}
+                                onPress={() => editDerived(point)}
                             >
                                 编辑
                             </Button>
-                            <Popconfirm
+                            <ConfirmAction
                                 title="删除此派生值？引用它的公式也需要修改。"
                                 disabled={saving}
                                 onConfirm={() => persist(rows.filter((row) => row.id !== point.id))}
                             >
-                                <Button size="small" type="link" danger disabled={saving}>
+                                <Button size="sm" variant="danger-soft" isDisabled={saving}>
                                     删除
                                 </Button>
-                            </Popconfirm>
+                            </ConfirmAction>
                         </>
                     )}
-                </Space>
-            </Flex>
-            <Space size={4} wrap className="mb-2">
-                <Tag color="purple">派生值</Tag>
-                <Tag>只读</Tag>
+                </div>
+            </div>
+            <div className="inline-flex flex-wrap items-center gap-1 mb-2">
+                <StatusChip color="purple">派生值</StatusChip>
+                <StatusChip>只读</StatusChip>
                 {point.unitMode === 'conditional' ? (
-                    <Tag color="cyan">条件单位</Tag>
+                    <StatusChip color="cyan">条件单位</StatusChip>
                 ) : (
-                    point.unit && <Tag>{point.unit}</Tag>
+                    point.unit && <StatusChip>{point.unit}</StatusChip>
                 )}
-                {point.kind !== 'expression' && <Tag>{point.windowSeconds} 秒窗口</Tag>}
-                <Tag>{derivedDataType(point)}</Tag>
+                {point.kind !== 'expression' && (
+                    <StatusChip>{point.windowSeconds} 秒窗口</StatusChip>
+                )}
+                <StatusChip>{derivedDataType(point)}</StatusChip>
                 {isDerivedInteger(derivedDataType(point)) && (
-                    <Tag>{point.rounding === 'truncate' ? '向零截断' : '四舍五入'}</Tag>
+                    <StatusChip>
+                        {point.rounding === 'truncate' ? '向零截断' : '四舍五入'}
+                    </StatusChip>
                 )}
-                {!point.visible && <Tag>隐藏</Tag>}
-            </Space>
-            <div className="break-all text-xs leading-5 text-slate-500">
+                {!point.visible && <StatusChip>隐藏</StatusChip>}
+            </div>
+            <div className="break-all text-xs leading-5 text-muted">
                 {point.kind === 'expression' ? point.expression : `统计输入：${point.sourceAlias}`}
             </div>
-        </Card>
+        </Panel>
     );
     return (
         <SortableGroupList<PointRow<T>>
@@ -194,7 +200,9 @@ export function ProtocolPointsCards<T extends NativePoint, P extends ProtocolTyp
                 return (
                     <>
                         {nativeMeta?.(native)}
-                        {derivedCount > 0 ? <Tag color="purple">派生 {derivedCount}</Tag> : null}
+                        {derivedCount > 0 ? (
+                            <StatusChip color="purple">派生 {derivedCount}</StatusChip>
+                        ) : null}
                     </>
                 );
             }}

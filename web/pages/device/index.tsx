@@ -1,8 +1,13 @@
-import { ApartmentOutlined, PlusOutlined, ReloadOutlined } from '@ant-design/icons';
-import { Alert, App, Button, Input, Result, Space, Tooltip } from 'antd';
+import { Button } from '@heroui/react/button';
+import { toast } from '@heroui/react/toast';
+import { Network, Plus, RefreshCw } from 'lucide-react';
 import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import { LiveQueryError } from '@/components/live_query_error';
 import { PageContainer } from '@/components/page_container';
+import { dialog } from '@/components/ui/dialog';
+import { Notice, Result } from '@/components/ui/feedback';
+import { SearchInput } from '@/components/ui/input';
+import { Tooltip } from '@/components/ui/popover';
 import { usePermissions } from '@/hooks/use_permission';
 import { useDeviceCommands } from './command/use_device_commands';
 import { useDeviceDelete, useDeviceDetailLoader } from './device.service';
@@ -19,14 +24,12 @@ import { useDeviceGroups } from './group/use_device_groups';
 import { DeviceHistoryModal } from './history/device_history_modal';
 import { DeviceShareDrawer } from './share/device_share_drawer';
 
-const { Search } = Input;
 const EMPTY_GROUP_TREE: DeviceGroup.TreeItem[] = [];
 
 /**
  * 设备管理页面。
  */
 const DevicePage = () => {
-    const { modal, message } = App.useApp();
     const { has } = usePermissions();
     const canQuery = has('iot:device:query');
     const canAdd = has('iot:device:add');
@@ -52,7 +55,7 @@ const DevicePage = () => {
     );
     const unknownCommandWarning =
         commands.warning !== undefined ? (
-            <Alert
+            <Notice
                 type="warning"
                 showIcon
                 closable
@@ -117,7 +120,7 @@ const DevicePage = () => {
     }, []);
     const remove = useCallback(
         (device: Device.Overview) => {
-            modal.confirm({
+            dialog.confirm({
                 title: `确认删除设备「${device.name}」吗？`,
                 content: '删除后设备将停止数据采集，历史数据仍会保留。此操作不可撤销。',
                 okText: '确定删除',
@@ -125,9 +128,9 @@ const DevicePage = () => {
                 onOk: () => deleteDevice(device.id),
             });
         },
-        [deleteDevice, modal]
+        [deleteDevice]
     );
-    const unavailable = useCallback(() => message.info('拓扑视图暂未开放'), [message]);
+    const unavailable = useCallback(() => toast.info('拓扑视图暂未开放'), []);
     const renderDeviceCards = (devices: Device.Overview[]) => (
         <DeviceGrid
             debugDeviceId={debugDeviceId}
@@ -164,7 +167,11 @@ const DevicePage = () => {
                     status="error"
                     title="设备数据加载失败"
                     subTitle={error.message}
-                    extra={<Button onClick={reload}>重新加载</Button>}
+                    extra={
+                        <Button variant="outline" onPress={reload}>
+                            重新加载
+                        </Button>
+                    }
                 />
             </PageContainer>
         );
@@ -174,7 +181,7 @@ const DevicePage = () => {
             header={
                 <div className="flex flex-wrap items-center justify-between gap-2">
                     <h3 className="m-0 text-base font-medium">设备管理</h3>
-                    <Space wrap>
+                    <div className="inline-flex flex-wrap items-center gap-2">
                         <DeviceGroupPanel
                             groups={groupTree}
                             loading={isGroupTreeLoading}
@@ -184,7 +191,7 @@ const DevicePage = () => {
                             ungroupedCount={groups.ungroupedCount}
                             onShare={openGroupShare}
                         />
-                        <Search
+                        <SearchInput
                             allowClear
                             enterButton
                             value={searchText}
@@ -198,21 +205,27 @@ const DevicePage = () => {
                             className="w-60"
                         />
                         <Tooltip title="拓扑视图">
-                            <Button icon={<ApartmentOutlined />} onClick={unavailable} />
+                            <Button isIconOnly variant="outline" onPress={unavailable}>
+                                <Network size="1em" />
+                            </Button>
                         </Tooltip>
                         <Tooltip title="刷新">
                             <Button
-                                icon={<ReloadOutlined />}
-                                onClick={reload}
-                                loading={isFetching}
-                            />
+                                isIconOnly
+                                variant="outline"
+                                onPress={reload}
+                                isPending={isFetching}
+                            >
+                                <RefreshCw size="1em" />
+                            </Button>
                         </Tooltip>
                         {canAdd && (
-                            <Button type="primary" icon={<PlusOutlined />} onClick={openCreate}>
+                            <Button onPress={openCreate}>
+                                <Plus size="1em" />
                                 新建设备
                             </Button>
                         )}
-                    </Space>
+                    </div>
                 </div>
             }
         >

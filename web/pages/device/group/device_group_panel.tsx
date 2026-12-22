@@ -1,4 +1,4 @@
-import { ShareAltOutlined } from '@ant-design/icons';
+import { Share2 } from 'lucide-react';
 import { useCallback } from 'react';
 import type { GroupFormValues } from '@/components/group_form_modal';
 import { type GroupTreeAction, GroupTreePanel } from '@/components/group_tree_panel';
@@ -45,7 +45,7 @@ export const DeviceGroupPanel = ({
                       {
                           key: 'share',
                           label: '分享分组',
-                          icon: <ShareAltOutlined />,
+                          icon: <Share2 size="1em" />,
                           onClick: () => onShare(group),
                       },
                   ]

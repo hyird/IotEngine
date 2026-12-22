@@ -1,6 +1,11 @@
-import { Alert, Button, Popover, Select, Space, Table, Tag, Tooltip, Typography } from 'antd';
-import type { ColumnsType } from 'antd/es/table';
+import { Button } from '@heroui/react/button';
 import { useMemo, useState } from 'react';
+import { CopyText } from '@/components/ui/copy_text';
+import { type ColumnsType, DataTable } from '@/components/ui/data_table';
+import { Notice } from '@/components/ui/feedback';
+import { Popover, Tooltip } from '@/components/ui/popover';
+import { Select } from '@/components/ui/select';
+import { StatusChip } from '@/components/ui/status';
 import { formatDateTime } from '@/utils/date_time';
 import { eventMeta } from '../delivery/events';
 import { deviceSearchText, renderDeviceIdentity } from '../keys/device_scope';
@@ -68,15 +73,16 @@ export function AccessLogsTab({
                 trigger="click"
                 title={title}
                 content={
-                    <Typography.Paragraph
-                        copyable={{ text: content, tooltips: ['复制内容', '已复制'] }}
-                        className="!mb-0 max-h-[360px] max-w-[520px] overflow-auto whitespace-pre-wrap rounded-lg bg-slate-950 p-3 font-mono text-xs !text-slate-100"
+                    <CopyText
+                        text={content}
+                        label="复制内容"
+                        className="!mb-0 max-h-[360px] max-w-[520px] overflow-auto whitespace-pre-wrap rounded-lg bg-console p-3 font-mono text-xs !text-inverse"
                     >
                         {content}
-                    </Typography.Paragraph>
+                    </CopyText>
                 }
             >
-                <Button size="small" type="link" className="!px-0">
+                <Button size="sm" variant="ghost" className="text-accent !px-0">
                     {title}
                 </Button>
             </Popover>
@@ -91,7 +97,7 @@ export function AccessLogsTab({
             render: (_, record) => (
                 <div className="leading-5">
                     <div>{record.accessKeyName ?? '--'}</div>
-                    <div className="text-xs text-slate-500">
+                    <div className="text-xs text-muted">
                         {record.mqttName
                             ? `MQTT：${record.mqttName}`
                             : record.webhookName
@@ -106,9 +112,9 @@ export function AccessLogsTab({
             dataIndex: 'direction',
             width: 120,
             render: (value: 'pull' | 'push') => (
-                <Tag color={value === 'pull' ? 'blue' : 'purple'}>
+                <StatusChip color={value === 'pull' ? 'blue' : 'purple'}>
                     {value === 'pull' ? '主动调用' : '事件推送'}
-                </Tag>
+                </StatusChip>
             ),
         },
         {
@@ -120,11 +126,11 @@ export function AccessLogsTab({
                 return (
                     <div className="leading-5">
                         <div>{actionLabel(record.action)}</div>
-                        <div className="text-xs text-slate-500">
+                        <div className="text-xs text-muted">
                             {record.eventType ? (
-                                <Tag color={meta?.color ?? 'default'} className="!mr-0">
+                                <StatusChip color={meta?.color ?? 'default'} className="!mr-0">
                                     {meta?.label ?? record.eventType}
-                                </Tag>
+                                </StatusChip>
                             ) : (
                                 '--'
                             )}
@@ -158,7 +164,7 @@ export function AccessLogsTab({
                 <Tooltip title={record.target ?? '--'}>
                     <div className="leading-5">
                         <div className="truncate">{record.target ?? '--'}</div>
-                        <div className="text-xs text-slate-500">
+                        <div className="text-xs text-muted">
                             {record.httpMethod?.toUpperCase() || '--'}
                         </div>
                     </div>
@@ -171,13 +177,13 @@ export function AccessLogsTab({
             width: 130,
             render: (_, record) => (
                 <div className="leading-5">
-                    <Tag
+                    <StatusChip
                         color={record.status === 'success' ? 'success' : 'error'}
                         className="!mr-0"
                     >
                         {record.status === 'success' ? '成功' : '失败'}
-                    </Tag>
-                    <div className="text-xs text-slate-500">
+                    </StatusChip>
+                    <div className="text-xs text-muted">
                         {record.action === 'mqtt'
                             ? 'MQTT / QoS 1'
                             : `HTTP ${record.httpStatus ?? '--'}`}
@@ -199,10 +205,10 @@ export function AccessLogsTab({
                 const request = renderLogPayload('请求体', record.requestPayload);
                 const response = renderLogPayload('响应体', record.responsePayload);
                 return request || response ? (
-                    <Space size={8} wrap>
+                    <div className="inline-flex flex-wrap items-center gap-2">
                         {request}
                         {response}
-                    </Space>
+                    </div>
                 ) : (
                     '--'
                 );
@@ -214,7 +220,7 @@ export function AccessLogsTab({
             width: 90,
             fixed: fixedActions ? 'right' : undefined,
             render: (_, record) => (
-                <Button type="link" onClick={() => onSelectLog(record)}>
+                <Button className="text-accent" variant="ghost" onPress={() => onSelectLog(record)}>
                     详情
                 </Button>
             ),
@@ -222,7 +228,7 @@ export function AccessLogsTab({
     ];
     return (
         <div className="space-y-4">
-            <Alert
+            <Notice
                 type="info"
                 showIcon
                 title="记录说明"
@@ -261,9 +267,11 @@ export function AccessLogsTab({
                     options={LOG_STATUS_OPTIONS}
                     onChange={(status) => onUpdateQuery({ status })}
                 />
-                <Button onClick={onReset}>重置筛选</Button>
+                <Button variant="outline" onPress={onReset}>
+                    重置筛选
+                </Button>
             </div>
-            <Table<Access.LogItem>
+            <DataTable<Access.LogItem>
                 rowKey="id"
                 columns={logColumns}
                 dataSource={logs}

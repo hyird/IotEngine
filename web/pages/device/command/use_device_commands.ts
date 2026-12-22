@@ -1,4 +1,4 @@
-import { App } from 'antd';
+import { toast } from '@heroui/react/toast';
 import { useCallback, useEffect, useState } from 'react';
 import { useAuthStore } from '@/store/auth_store';
 import type { Device } from '../device.types';
@@ -15,7 +15,6 @@ export function useDeviceCommands(
     canQuery: boolean,
     loadDeviceDetail: (id: string) => Promise<Device.Overview>
 ) {
-    const { message } = App.useApp();
     const token = useAuthStore((state) => state.token);
     const [commandPopoverOpen, setCommandPopoverOpen] = useState(false);
     const [commandDevice, setCommandDevice] = useState<Device.Overview | null>(null);
@@ -39,7 +38,7 @@ export function useDeviceCommands(
             return;
         }
         if (!canQuery || error) {
-            if (tracking && error) message.error(error.message || '指令结果连接失败');
+            if (tracking && error) toast.danger(error.message || '指令结果连接失败');
             if (submitted.state === 'pending') setSubmitted(null);
             else if (submitted.tracking) setSubmitted({ ...submitted, tracking: false });
             return;
@@ -59,16 +58,16 @@ export function useDeviceCommands(
             return;
         }
         const summary = summarizeDeviceCommandResult(data);
-        if (summary.failed) message.error(summary.message);
-        else message.success(summary.message);
+        if (summary.failed) toast.danger(summary.message);
+        else toast.success(summary.message);
         setSubmitted(null);
-    }, [canQuery, data, error, message, submitted, token, tracking]);
+    }, [canQuery, data, error, submitted, token, tracking]);
 
     const onSubmitCommand = useCallback(
         (deviceId: string, command: Device.Command) => {
             if (submit.isPending) return;
             if (submitted?.state === 'unknown') {
-                message.warning('请先核对设备状态并关闭结果未知警示，再下发新指令；勿直接重发');
+                toast.warning('请先核对设备状态并关闭结果未知警示，再下发新指令；勿直接重发');
                 return;
             }
             submit.mutate(
@@ -81,7 +80,7 @@ export function useDeviceCommands(
                 }
             );
         },
-        [message, submitted, submit]
+        [submitted, submit]
     );
     const onOpenCommandPopover = useCallback(
         async (device: Device.Overview) => {
@@ -91,19 +90,19 @@ export function useDeviceCommands(
                 const detail = await loadDeviceDetail(device.id);
                 const operations = detail.commandOperations;
                 if (!operations?.length) {
-                    message.info('当前协议没有可下发要素');
+                    toast.info('当前协议没有可下发要素');
                     return;
                 }
                 setCommandDevice({ ...device, ...detail });
                 setCommandFunc(operations.length === 1 ? operations[0] : null);
                 setCommandPopoverOpen(true);
             } catch {
-                message.error('加载下发要素失败');
+                toast.danger('加载下发要素失败');
             } finally {
                 setCommandLoadingId(undefined);
             }
         },
-        [loadDeviceDetail, message]
+        [loadDeviceDetail]
     );
     const onCloseCommandPopover = useCallback(() => {
         setCommandPopoverOpen(false);

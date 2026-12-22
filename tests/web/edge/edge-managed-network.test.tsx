@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test';
 import type { ComponentProps } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { ManagedNetworkControls } from '../../../web/pages/edge_node/network/managed_network_controls';
+import { ManagedNetworkControls } from '@/pages/edge_node/network/managed_network_controls';
 
 type Controls = ComponentProps<typeof ManagedNetworkControls>;
 const render = (props: Partial<Controls> = {}) =>

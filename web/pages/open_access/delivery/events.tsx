@@ -1,4 +1,4 @@
-import { Space, Tag } from 'antd';
+import { StatusChip } from '@/components/ui/status';
 import type { Access } from '../open_access.types';
 
 export const EVENT_TYPE_OPTIONS: Array<{
@@ -20,15 +20,15 @@ export function eventMeta(eventType?: string | null) {
 
 export function renderEventTypes(eventTypes: Access.EventType[]) {
     return (
-        <Space size={[4, 4]} wrap>
+        <div className="inline-flex flex-wrap items-center gap-1">
             {eventTypes.map((eventType) => {
                 const meta = eventMeta(eventType);
                 return (
-                    <Tag key={eventType} color={meta?.color ?? 'default'}>
+                    <StatusChip key={eventType} color={meta?.color ?? 'default'}>
                         {meta?.label ?? eventType}
-                    </Tag>
+                    </StatusChip>
                 );
             })}
-        </Space>
+        </div>
     );
 }

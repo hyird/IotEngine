@@ -1,13 +1,15 @@
-import { Button, Input, Pagination, Result, Space, Tag } from 'antd';
+import { Button } from '@heroui/react/button';
 import { LiveQueryError } from '@/components/live_query_error';
 import { PageContainer } from '@/components/page_container';
+import { Result } from '@/components/ui/feedback';
+import { SearchInput } from '@/components/ui/input';
+import { Pagination } from '@/components/ui/pagination';
+import { StatusChip } from '@/components/ui/status';
 import { usePermissions } from '@/hooks/use_permission';
 import { LinkFormModal } from './form/link_form_modal';
 import { useLinkEditor } from './form/use_link_editor';
 import { LinkTable } from './list/link_table';
 import { useLinkOverview } from './list/use_link_overview';
-
-const { Search } = Input;
 
 export function IotLinkPage() {
     const { has } = usePermissions();
@@ -33,24 +35,22 @@ export function IotLinkPage() {
         <PageContainer
             header={
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                    <Space wrap>
+                    <div className="inline-flex flex-wrap items-center gap-2">
                         <h3 className="m-0 text-base font-medium">链路管理</h3>
-                        {publicIp?.ip ? <Tag color="blue">公网 IP: {publicIp.ip}</Tag> : null}
-                    </Space>
-                    <Space wrap>
-                        <Search
+                        {publicIp?.ip ? (
+                            <StatusChip color="blue">公网 IP: {publicIp.ip}</StatusChip>
+                        ) : null}
+                    </div>
+                    <div className="inline-flex flex-wrap items-center gap-2">
+                        <SearchInput
                             allowClear
                             className="w-60 max-w-full"
                             placeholder="链路名称 / IP地址"
                             onChange={(event) => debouncedSearch(event.target.value)}
                             onSearch={doSearch}
                         />
-                        {canAdd && (
-                            <Button type="primary" onClick={() => editor.show(null)}>
-                                新建链路
-                            </Button>
-                        )}
-                    </Space>
+                        {canAdd && <Button onPress={() => editor.show(null)}>新建链路</Button>}
+                    </div>
                 </div>
             }
             footer={

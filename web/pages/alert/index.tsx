@@ -1,8 +1,14 @@
-import { App, Button, Grid, Pagination, Result, Select, Skeleton, Space, Table, Tag } from 'antd';
-import type { ColumnsType } from 'antd/es/table';
+import { Button } from '@heroui/react/button';
 import { useState } from 'react';
 import { LiveQueryError } from '@/components/live_query_error';
 import { PageContainer } from '@/components/page_container';
+import { type ColumnsType, DataTable } from '@/components/ui/data_table';
+import { dialog } from '@/components/ui/dialog';
+import { Result, SkeletonInput } from '@/components/ui/feedback';
+import { Pagination } from '@/components/ui/pagination';
+import { Select } from '@/components/ui/select';
+import { StatusChip } from '@/components/ui/status';
+import { useBreakpoint } from '@/hooks/use_breakpoint';
 import { usePermission } from '@/hooks/use_permission';
 import { useTableScrollY } from '@/hooks/use_table_scroll_y';
 import { formatDateTime } from '@/utils/date_time';
@@ -37,6 +43,7 @@ export {
     type DictItem,
     type ElementOption,
 };
+
 const DATE_TIME_COLUMN_WIDTH = 180;
 
 const AlertPage = () => {
@@ -47,9 +54,9 @@ const AlertPage = () => {
     const [pagination, setPagination] = useState({ page: 1, pageSize: 20 });
     const [selectedRowKeys, setSelectedRowKeys] = useState<string[]>([]);
     const [configModalOpen, setConfigModalOpen] = useState(false);
-    const compactPagination = !(Grid.useBreakpoint().sm ?? true);
+    const compactPagination = !useBreakpoint('sm');
     const { containerRef: tableAreaRef, scrollY: tableBodyHeight } = useTableScrollY();
-    const { modal } = App.useApp();
+
     const recordParams = {
         page: pagination.page,
         pageSize: pagination.pageSize,
@@ -82,7 +89,7 @@ const AlertPage = () => {
         );
     }
     const onAcknowledge = (record: Alert.RecordItem) => {
-        modal.confirm({
+        dialog.confirm({
             title: '确认告警',
             content: `确认告警「${record.message}」？`,
             okText: '确认',
@@ -91,7 +98,7 @@ const AlertPage = () => {
     };
     const onBatchAcknowledge = () => {
         if (selectedRowKeys.length === 0) return;
-        modal.confirm({
+        dialog.confirm({
             title: '批量确认',
             content: `确认选中的 ${selectedRowKeys.length} 条告警？`,
             okText: '确认',
@@ -108,7 +115,7 @@ const AlertPage = () => {
             dataIndex: 'severity',
             width: 80,
             render: (v: Alert.Severity) => (
-                <Tag color={SEVERITY_COLORS[v]}>{SEVERITY_LABELS[v] || v}</Tag>
+                <StatusChip color={SEVERITY_COLORS[v]}>{SEVERITY_LABELS[v] || v}</StatusChip>
             ),
         },
         { title: '告警消息', dataIndex: 'message', ellipsis: true },
@@ -123,7 +130,7 @@ const AlertPage = () => {
             dataIndex: 'status',
             width: 90,
             render: (v: Alert.RecordStatus) => (
-                <Tag color={STATUS_COLORS[v]}>{STATUS_LABELS[v] || v}</Tag>
+                <StatusChip color={STATUS_COLORS[v]}>{STATUS_LABELS[v] || v}</StatusChip>
             ),
         },
         {
@@ -139,7 +146,11 @@ const AlertPage = () => {
             fixed: 'right' as const,
             render: (_, record) =>
                 canAck && record.status === 'active' ? (
-                    <Button type="link" onClick={() => onAcknowledge(record)}>
+                    <Button
+                        className="text-accent"
+                        variant="ghost"
+                        onPress={() => onAcknowledge(record)}
+                    >
                         确认
                     </Button>
                 ) : null,
@@ -167,34 +178,36 @@ const AlertPage = () => {
                     {/* 概要统计 + 管理入口 */}
                     <div className="flex items-center justify-between flex-wrap gap-2 mb-4">
                         {statsLoading ? (
-                            <Skeleton.Input
-                                active
-                                size="small"
-                                style={{ width: 'min(500px, 100%)' }}
-                            />
+                            <SkeletonInput style={{ width: 'min(500px, 100%)' }} />
                         ) : (
-                            <Space size="middle" wrap>
+                            <div className="inline-flex flex-wrap items-center gap-4">
                                 <span className="font-medium">
                                     活跃告警
                                     <span className="text-lg font-semibold ml-1">
                                         {stats?.total ?? 0}
                                     </span>
                                 </span>
-                                <Tag color="red">严重 {stats?.critical ?? 0}</Tag>
-                                <Tag color="orange">警告 {stats?.warning ?? 0}</Tag>
-                                <Tag color="blue">信息 {stats?.info ?? 0}</Tag>
-                                <Tag color="cyan">已确认 {stats?.acknowledged ?? 0}</Tag>
-                                <Tag color="green">今日恢复 {stats?.today_resolved ?? 0}</Tag>
-                                <Tag>今日新增 {stats?.today_new ?? 0}</Tag>
-                                <Tag>涉及设备 {stats?.affected_devices ?? 0}</Tag>
-                            </Space>
+                                <StatusChip color="red">严重 {stats?.critical ?? 0}</StatusChip>
+                                <StatusChip color="orange">警告 {stats?.warning ?? 0}</StatusChip>
+                                <StatusChip color="blue">信息 {stats?.info ?? 0}</StatusChip>
+                                <StatusChip color="cyan">
+                                    已确认 {stats?.acknowledged ?? 0}
+                                </StatusChip>
+                                <StatusChip color="green">
+                                    今日恢复 {stats?.today_resolved ?? 0}
+                                </StatusChip>
+                                <StatusChip>今日新增 {stats?.today_new ?? 0}</StatusChip>
+                                <StatusChip>涉及设备 {stats?.affected_devices ?? 0}</StatusChip>
+                            </div>
                         )}
-                        <Button onClick={() => setConfigModalOpen(true)}>规则配置</Button>
+                        <Button variant="outline" onPress={() => setConfigModalOpen(true)}>
+                            规则配置
+                        </Button>
                     </div>
 
                     {/* 记录筛选 + 操作 */}
                     <div className="flex items-center justify-between flex-wrap gap-2">
-                        <Space wrap>
+                        <div className="inline-flex flex-wrap items-center gap-2">
                             <Select
                                 value={severity}
                                 onChange={(v) => {
@@ -215,18 +228,17 @@ const AlertPage = () => {
                                 aria-label="告警状态"
                                 className="w-[120px]"
                             />
-                        </Space>
-                        <Space>
+                        </div>
+                        <div className="inline-flex items-center gap-2">
                             {canAck && selectedRowKeys.length > 0 && (
                                 <Button
-                                    type="primary"
-                                    onClick={onBatchAcknowledge}
-                                    loading={batchAckMutation.isPending}
+                                    onPress={onBatchAcknowledge}
+                                    isPending={batchAckMutation.isPending}
                                 >
                                     批量确认 ({selectedRowKeys.length})
                                 </Button>
                             )}
-                        </Space>
+                        </div>
                     </div>
                 </>
             }
@@ -246,7 +258,7 @@ const AlertPage = () => {
         >
             {/* 表头和分页固定，只滚动表体。 */}
             <div ref={tableAreaRef} className="min-h-0 flex-1 overflow-hidden">
-                <Table<Alert.RecordItem>
+                <DataTable<Alert.RecordItem>
                     rowKey="id"
                     columns={recordColumns}
                     dataSource={recordPage?.list || []}

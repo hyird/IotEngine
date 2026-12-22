@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { orderPoints } from '../../../web/utils/point_order';
+import { orderPoints } from '@/utils/point_order';
 
 const native = { id: 'native', group: '基础', name: '原生' };
 const derived = { id: 'derived', group: '基础', name: '派生' };

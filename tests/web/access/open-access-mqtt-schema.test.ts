@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
-import { mqttPayload } from '../../../web/pages/open_access/mqtt/mqtt_form';
-import { mqttSaveSchema } from '../../../web/pages/open_access/open_access.schema';
+import { mqttPayload } from '@/pages/open_access/mqtt/mqtt_form';
+import { mqttSaveSchema } from '@/pages/open_access/open_access.schema';
 
 const valid = {
     accessKeyId: '00000000-0000-7000-8000-000000000001',

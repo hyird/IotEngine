@@ -61,7 +61,27 @@ export function TimeSeriesChart({
     useLayoutEffect(() => {
         const element = container.current;
         if (!element) return;
-        const instance = init(element, undefined, { renderer: 'canvas' });
+        const root = document.documentElement;
+        const chartTheme = () => {
+            const style = getComputedStyle(root);
+            return {
+                darkMode: root.dataset.theme === 'dark',
+                backgroundColor: style.getPropertyValue('--surface'),
+                textStyle: {
+                    color: style.getPropertyValue('--foreground'),
+                    fontFamily: style.fontFamily,
+                },
+                legend: { textStyle: { color: style.getPropertyValue('--foreground') } },
+                tooltip: {
+                    backgroundColor: style.getPropertyValue('--overlay'),
+                    borderColor: style.getPropertyValue('--border'),
+                    textStyle: { color: style.getPropertyValue('--overlay-foreground') },
+                },
+            };
+        };
+        const instance = init(element, chartTheme(), { renderer: 'canvas' });
+        const themeObserver = new MutationObserver(() => instance.setTheme(chartTheme()));
+        themeObserver.observe(root, { attributeFilter: ['data-theme'] });
         chart.current = instance;
         instance.on('legendselectchanged', (event: unknown) => {
             if (
@@ -78,6 +98,7 @@ export function TimeSeriesChart({
         observer.observe(element);
         return () => {
             observer.disconnect();
+            themeObserver.disconnect();
             instance.dispose();
             chart.current = null;
         };

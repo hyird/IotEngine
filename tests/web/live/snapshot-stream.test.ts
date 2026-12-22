@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { SnapshotStream, type SnapshotObserver } from '../../../web/lib/snapshot_stream';
+import { type SnapshotObserver, SnapshotStream } from '@/lib/snapshot_stream';
 
 describe('SSE query resource ownership', () => {
     test('command completion keeps one subscription until a terminal snapshot', async () => {

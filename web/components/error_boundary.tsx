@@ -1,5 +1,6 @@
-import { Button, Result } from 'antd';
+import { Button } from '@heroui/react/button';
 import { Component, type ErrorInfo, type ReactNode } from 'react';
+import { Result } from '@/components/ui/feedback';
 import { getAppTitle } from '@/config/app';
 
 interface ErrorBoundaryProps {
@@ -46,10 +47,10 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
                         title={getAppTitle('页面出现异常')}
                         subTitle={this.state.error?.message || '未知错误'}
                         extra={[
-                            <Button key="retry" type="primary" onClick={this.handleReset}>
+                            <Button key="retry" onPress={this.handleReset}>
                                 重试
                             </Button>,
-                            <Button key="reload" onClick={this.handleReload}>
+                            <Button variant="outline" key="reload" onPress={this.handleReload}>
                                 刷新页面
                             </Button>,
                         ]}
