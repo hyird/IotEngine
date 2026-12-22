@@ -68,14 +68,6 @@ class RequestContext {
             .with_options({ .stop_token_ = request.stop });
     }
 
-    friend ruvia::db_executor db(const RequestContext& request, std::string_view alias) {
-        return std::visit([alias](auto* host) {
-                   return ruvia::db(*host, alias);
-               },
-                          request.connection_)
-            .with_options({ .stop_token_ = request.stop });
-    }
-
     friend ruvia::redis_executor redis(const RequestContext& request) {
         return std::visit([](auto* host) {
                    return ruvia::redis(*host);

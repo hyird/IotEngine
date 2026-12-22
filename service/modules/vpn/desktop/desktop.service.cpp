@@ -83,7 +83,7 @@ ruvia::task<std::string> VpnDesktopService::enroll(service::middleware::RequestC
         bool created;
     };
 
-    const auto [id, created] = co_await db(c, "coordination").in_transaction([&c, &name, &publicKey, &ids](ruvia::db_transaction& tx) -> ruvia::task<Enrollment> {
+    const auto [id, created] = co_await db(c).in_transaction([&c, &name, &publicKey, &ids](ruvia::db_transaction& tx) -> ruvia::task<Enrollment> {
         co_await ruvia::pg_transaction(tx).advisory_lock(service::message::lock::kVpnAddressAllocation);
         auto existingQueryBuilder = tx.repository<entities::VpnPeerEntity>().query_builder();
         existingQueryBuilder.select({ { "id", ruvia::db_expr::column(entities::VpnPeerEntity::column_name<"id">()).cast(ruvia::db_data_type::text) }, { "user_id", ruvia::db_expr::column(entities::VpnPeerEntity::column_name<"user_id">()).cast(ruvia::db_data_type::text) }, entities::VpnPeerEntity::column<"status">().select(), entities::VpnPeerEntity::column<"client_managed">().select() }).where(ruvia::db_expr::column(entities::VpnPeerEntity::column_name<"public_key">()) == publicKey).lock({ .mode_ = ruvia::db_row_lock::update });

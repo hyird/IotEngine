@@ -85,7 +85,7 @@ ruvia::task<void> syncEdgeRoutes(service::middleware::RequestContext& c, std::st
 }
 
 ruvia::task<void> discardEdgePeer(service::middleware::RequestContext& c, std::string_view id, std::int64_t revision) {
-    co_await db(c, "coordination").in_transaction([id, revision](ruvia::db_transaction& transaction) -> ruvia::task<void> {
+    co_await db(c).in_transaction([id, revision](ruvia::db_transaction& transaction) -> ruvia::task<void> {
         co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kVpnAddressAllocation);
         auto removalBuilder = transaction.repository<entities::VpnPeerEntity>().delete_builder();
         removalBuilder.where(ruvia::db_expr::column(entities::VpnPeerEntity::column_name<"id">()) == ruvia::db_expr::value(id).cast(ruvia::db_data_type::uuid)).and_where(ruvia::db_expr::column(entities::VpnPeerEntity::column_name<"peer_type">()) == "edge").and_where(ruvia::db_expr::column(entities::VpnPeerEntity::column_name<"status">()) == "revoked");
@@ -201,7 +201,7 @@ ruvia::task<std::string> VpnPeerService::create(service::middleware::RequestCont
         std::int64_t revision;
     };
 
-    auto [id, reused, revision] = co_await db(c, "coordination").in_transaction([&c, &networkId, &peerType, &edgeNodeId, &userId, &name, &publicKey, &allowedRoutesJson, &overlay, edge, status](ruvia::db_transaction& transaction) -> ruvia::task<Allocation> {
+    auto [id, reused, revision] = co_await db(c).in_transaction([&c, &networkId, &peerType, &edgeNodeId, &userId, &name, &publicKey, &allowedRoutesJson, &overlay, edge, status](ruvia::db_transaction& transaction) -> ruvia::task<Allocation> {
         co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kVpnAddressAllocation);
         if (edge) {
             const auto revokedFirst = ruvia::db_expr::case_when(
@@ -260,7 +260,7 @@ ruvia::task<std::string> VpnPeerService::create(service::middleware::RequestCont
             }
             std::rethrow_exception(failure);
         }
-        co_await db(c, "coordination").in_transaction([&name, &publicKey, &allowedRoutesJson, status, &id, revision](ruvia::db_transaction& transaction) -> ruvia::task<void> {
+        co_await db(c).in_transaction([&name, &publicKey, &allowedRoutesJson, status, &id, revision](ruvia::db_transaction& transaction) -> ruvia::task<void> {
             co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kVpnAddressAllocation);
             auto reactivationBuilder = transaction.repository<entities::VpnPeerEntity>().update_builder();
             reactivationBuilder.set(entities::VpnPeerEntity::column<"name">().set(name)).set(entities::VpnPeerEntity::column<"public_key">().set(publicKey)).set(entities::VpnPeerEntity::column<"allowed_routes">().set(ruvia::db_expr::value(allowedRoutesJson).cast(ruvia::db_data_type::jsonb))).set(entities::VpnPeerEntity::column<"status">().set(status)).set(entities::VpnPeerEntity::column<"revoked_at">().set_null()).set(entities::VpnPeerEntity::column<"updated_at">().set_now()).where(ruvia::db_expr::column(entities::VpnPeerEntity::column_name<"id">()) == ruvia::db_expr::value(id).cast(ruvia::db_data_type::uuid)).and_where(ruvia::db_expr::column(entities::VpnPeerEntity::column_name<"peer_type">()) == "edge").and_where(ruvia::db_expr::column(entities::VpnPeerEntity::column_name<"status">()) == "revoked");

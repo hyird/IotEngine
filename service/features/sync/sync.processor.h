@@ -40,7 +40,7 @@ ruvia::task<void> refresh(Context& context) {
     using Device = service::device::entities::DeviceEntity;
     for (int attempt = 0; attempt < 4; ++attempt) {
         const auto expected = (co_await redis(context).get(kReadyKey)).value_or("");
-        auto builder = db(context, "background").template repository<Rule>().query_builder("r");
+        auto builder = db(context).template repository<Rule>().query_builder("r");
         builder.select({ { "source_device_id", (Rule::column<"source_device_id">("r").to_expr()).cast(Type::text) } })
             .distinct()
             .template join<Device>(ruvia::db_join_type::inner, "s", Device::column<"id">("s") == Rule::column<"source_device_id">("r"))

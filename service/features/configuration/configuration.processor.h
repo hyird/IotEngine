@@ -54,7 +54,7 @@ namespace service::configuration {
 // Read epochs and their immutable inputs in one database-only critical section.
 template <typename Context, ruvia::db_transaction_callback Callback>
 auto lockAcquisition(Context& context, Callback apply) {
-    return db(context, "fence").in_transaction([apply = std::move(apply)](ruvia::db_transaction& transaction) mutable -> ruvia::task<ruvia::db_transaction_result_t<Callback>> {
+    return db(context).in_transaction([apply = std::move(apply)](ruvia::db_transaction& transaction) mutable -> ruvia::task<ruvia::db_transaction_result_t<Callback>> {
         // pg_transaction::advisory_lock takes an exclusive lock; readers must share this one.
         ruvia::db_query singleton;
         singleton.values({ ruvia::db_expr::value(1) });

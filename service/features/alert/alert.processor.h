@@ -269,7 +269,7 @@ template <typename Context>
 ruvia::task<void> refresh(Context& context) {
     for (int attempt = 0; attempt < 4; ++attempt) {
         auto expected = (co_await redis(context).get(kReadyKey)).value_or("");
-        const auto query = detail::refreshQuery(db(context, "background"));
+        const auto query = detail::refreshQuery(db(context));
         const auto rows = co_await query.template get_many<persistence::RuleMetadata>();
 
         struct OfflineEntry final {

@@ -25,7 +25,7 @@ class CommandSubmitter final {
   public:
     template <typename Context>
     CommandSubmitter(Context& context, ruvia::stop_token stop)
-        : database_(ruvia::db(context, "background")),
+        : database_(ruvia::db(context)),
           redis_(ruvia::redis(context)),
           identity_(context.template worker_state<std::optional<common::WorkerIdentity>>()),
           uuidState_(context.template worker_state<common::UuidV7State>()),

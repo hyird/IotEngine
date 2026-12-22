@@ -185,7 +185,7 @@ ruvia::task<DesktopDemand> reclaimUnusedPeers(Context& context) {
     // A concurrent open touches updated_at after obtaining its Redis lease.
     // An expired connection cannot renew itself. Rechecking both SQL clocks
     // closes the window between Redis inspection and this conditional write.
-    const auto changed = co_await db(context, "coordination").in_transaction([&expiredPeerIds, &updatedIdleMs, &handshakeIdleMs, snapshotEnd](ruvia::db_transaction& transaction) -> ruvia::task<bool> {
+    const auto changed = co_await db(context).in_transaction([&expiredPeerIds, &updatedIdleMs, &handshakeIdleMs, snapshotEnd](ruvia::db_transaction& transaction) -> ruvia::task<bool> {
         if (!expiredPeerIds.empty() && std::chrono::steady_clock::now() >= snapshotEnd) {
             service::common::fail(21005, "VPN desktop lease snapshot expired", 503);
         }

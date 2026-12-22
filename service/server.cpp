@@ -252,16 +252,8 @@ void configureServer(
     const service::edge::config::Config& edge,
     const std::shared_ptr<ApplicationComponents>& components
 ) {
-    auto namedPool = process.database;
-    namedPool.pool_size_per_worker_ = 2;
-    for (const auto alias : { "coordination", "fence", "background" }) {
-        app.install(ruvia::use_db(ruvia::db_registration_config{
-            .alias_ = alias,
-            .config_ = namedPool,
-        }));
-    }
-    // 请求、SSE 快照与 Worker 业务任务共用主池；容量覆盖并发请求峰值，避免取连接超时。
-    process.database.pool_size_per_worker_ = 6;
+    // 事务外查询自动流水化；显式事务独占连接，另一条可供同一 Worker 的其他操作使用。
+    process.database.pool_size_per_worker_ = 2;
     if (process.accessLog) {
         app.set_callbacks(ruvia::http_server_callbacks{ .access_ = &logAccess });
     }

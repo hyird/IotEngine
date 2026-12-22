@@ -61,7 +61,7 @@ ruvia::task<void> VpnRouteService::update(
         }
         co_await requireNetworkAccess(c, *networkId, "write");
     }
-    const auto edgePeerId = co_await db(c, "coordination").in_transaction([id, &payload](ruvia::db_transaction& transaction) -> ruvia::task<std::string> {
+    const auto edgePeerId = co_await db(c).in_transaction([id, &payload](ruvia::db_transaction& transaction) -> ruvia::task<std::string> {
         co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kVpnAddressAllocation);
         auto currentBuilder = transaction.repository<entities::VpnRouteEntity>().query_builder();
         currentBuilder.select({ entities::VpnRouteEntity::column<"edge_peer_id">().select(), entities::VpnRouteEntity::column<"lan_interface">().select(), entities::VpnRouteEntity::column<"target_cidr">().select(), entities::VpnRouteEntity::column<"virtual_cidr">().select(), entities::VpnRouteEntity::column<"mode">().select(), entities::VpnRouteEntity::column<"enabled">().select() }).where(ruvia::db_expr::column(entities::VpnRouteEntity::column_name<"id">()) == ruvia::db_expr::value(id).cast(ruvia::db_data_type::uuid));

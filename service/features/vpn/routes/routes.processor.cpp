@@ -268,7 +268,7 @@ ruvia::task<bool> syncEdgeBridgeRoutes(ruvia::db_transaction& db, std::string_vi
 } // namespace
 
 ruvia::task<void> syncEdgeRoutes(ruvia::context& context, const service::message::vpn::EdgeRouteSync& request) {
-    const bool changed = co_await db(context, "coordination").in_transaction([&context, &request](ruvia::db_transaction& transaction) -> ruvia::task<bool> {
+    const bool changed = co_await db(context).in_transaction([&context, &request](ruvia::db_transaction& transaction) -> ruvia::task<bool> {
         const auto peerId = request.get<"peerId">().view();
         const auto networkId = request.get<"networkId">().view();
         const auto edgeNodeId = request.get<"edgeNodeId">().view();
@@ -304,7 +304,7 @@ ruvia::task<std::vector<std::string>> activateEdgePeers(ruvia::web_worker_contex
     using Network = service::vpn::entities::VpnNetworkEntity;
     using Node = service::edge_node::entities::EdgeNodeEntity;
     bool changed = false;
-    auto peers = co_await db(context, "coordination").in_transaction([&context, &changed, nodeId, publicKey, sessionEpoch](ruvia::db_transaction& transaction) -> ruvia::task<std::vector<std::string>> {
+    auto peers = co_await db(context).in_transaction([&context, &changed, nodeId, publicKey, sessionEpoch](ruvia::db_transaction& transaction) -> ruvia::task<std::vector<std::string>> {
         co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kVpnAddressAllocation);
         // Lock the inventory and eligible peers together. Even a retry from
         // this session can predate a key rotation or revocation.

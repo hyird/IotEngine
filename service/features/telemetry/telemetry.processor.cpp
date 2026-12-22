@@ -332,7 +332,7 @@ ruvia::task<void> TelemetryProcessor::persist(ruvia::web_worker_context& context
     if (messages.empty()) {
         co_return;
     }
-    co_await ruvia::db(context, "background").in_transaction([&messages](ruvia::db_transaction& transaction) {
+    co_await ruvia::db(context).in_transaction([&messages](ruvia::db_transaction& transaction) {
         return persistTransaction(transaction, messages);
     });
 }

@@ -148,7 +148,7 @@ ruvia::task<void> recomputeHistoricalDerived(ruvia::web_worker_context& context,
         if (!prepared) {
             continue;
         }
-        const bool changed = co_await ruvia::db(context, "background").in_transaction([&context, &nodeId, &digest, &deviceId, &samples, &prepared](ruvia::db_transaction& transaction) -> ruvia::task<bool> {
+        const bool changed = co_await ruvia::db(context).in_transaction([&context, &nodeId, &digest, &deviceId, &samples, &prepared](ruvia::db_transaction& transaction) -> ruvia::task<bool> {
             co_await ruvia::pg_transaction(transaction).advisory_lock(deviceId, service::message::lock::kTelemetryDeviceSeed);
             std::vector<service::message::ParsedDeviceMessage> insertedInputs;
             for (const auto* sample : samples) {
@@ -604,7 +604,7 @@ ruvia::task<void> TelemetryProjection::project(ruvia::web_worker_context& contex
             co_await NodeSnapshotProjection::saveDeviceStatus(context, nodeId, report);
         }
     } else {
-        auto database = ruvia::db(context, "coordination");
+        auto database = ruvia::db(context);
         co_await projectRecords(database);
     }
 }

@@ -164,7 +164,7 @@ SQL 实体使用 `column<"字段">()` 构造条件和赋值，纯列名通过 `c
 升级验收包含实际数据库表达式、分页与时间字段读写，以及语句失败后连接的继续使用。
 
 服务通过 HTTP/1.1 提供接口，项目继续通过 Nginx 终止 TLS 并反代后端；显式关闭 Ruvia 默认启用的 HTTP/2、HTTP/3 构建选项，不引入未使用的 nghttp2、nghttp3、ngtcp2 依赖。
-数据库主连接池每个 Service Worker 6 条连接，`coordination`、`fence`、`background` 别名各 2 条，启动时全部建立，取连接最多等待 5 秒；迁移使用独立连接。部署时 PostgreSQL `max_connections` 须覆盖各实例的 Service Worker 数 × 12 条连接。保留 30 秒逐语句查询超时，显式禁用整段事务租约截止时间，避免大型事务和历史迁移被默认 60 秒上限中断。
+每个 Service Worker 只有一个 PostgreSQL 连接池，启动时建立 2 条连接，HTTP、SSE 快照和后台任务共用。事务外的并发查询由 Ruvia 自动流水化，显式事务独占连接直至提交或回滚。Collector Worker 不连接 PostgreSQL。部署时 `max_connections` 须覆盖所有实例的 Service Worker 总数 × 2，加上每个共享 Outbox 队列协调者的 1 条专用 `LISTEN` 连接，并为迁移和其他客户端预留连接。取连接最多等待 5 秒，逐语句查询超时 30 秒；禁用整段事务租约截止时间，避免大型事务和历史迁移被默认 60 秒上限中断。
 独立 PostgreSQL、Redis 和 HTTP 客户端统一通过 `executor()` 获取操作能力。应用通过 `app.install(ruvia::use_db(...))`、`app.install(ruvia::use_redis(...))` 和 `app.install(ruvia::use_http_client(...))` 注册，每个 Worker 持有独立客户端；请求与 Worker 上下文使用 `ruvia::db(host)`、`ruvia::redis(host)`。公网 IP 查询和媒体代理显式禁用默认重定向，分别保持拒绝 302 与原样透传 302 的契约。
 句柄及结果在所属客户端释放前销毁，客户端在所属 `event_loop_ref` 等待 `shutdown()` 后再关闭线程。Collector event loop 借用一个单线程阻塞池解析 `REDIS_HOST` 等 DNS 主机名，Ruvia 拒绝在无阻塞池的 loop 上为 DNS 主机构造客户端；该池在 loop 全部 join 后再 join。
 `event_loop_ref::submit()` 返回提交结果，接受后提取 `root_task`，完成或异常通过 `std::move(task).take_value()` 消费。应用通过 `set_workers(config)` 配置 Worker 数量，`worker_refs()` 取得 Worker 列表，并显式安装进程信号处理。Worker 内合并唤醒与单次完成通知通过 `service/infra/worker/` 的 `WakeLatch` / `makeWorkerCompletion`（基于公开 `ruvia::pool_lease_scheduler`）实现，不再使用已移除的 `channel` / `one_shot`。

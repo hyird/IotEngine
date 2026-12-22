@@ -51,7 +51,7 @@ ruvia::task<void> applyConfigResult(ruvia::web_worker_context& context, const se
     const auto lastError = applied ? std::string_view{} : result.get<"errorMessage">().view();
     // The LAN can disappear before the replacement revision is queued.
     // Even a current ACK applies only to routes eligible for that request.
-    const auto changed = co_await db(context, "coordination").in_transaction([&result, &revision, peerId, status, lastError](ruvia::db_transaction& transaction) -> ruvia::task<bool> {
+    const auto changed = co_await db(context).in_transaction([&result, &revision, peerId, status, lastError](ruvia::db_transaction& transaction) -> ruvia::task<bool> {
         co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kVpnAddressAllocation);
         auto updateBuilder = transaction.repository<Route>().update_builder("route");
         updateBuilder.set(Route::column<"status">().set(status))
@@ -94,7 +94,7 @@ ruvia::task<void> queueEdgeConfig(
         bool created;
     };
 
-    const auto dispatch = co_await db(c, "coordination").in_transaction([&c, peerId, actorId, sessionEpoch, demanded](ruvia::db_transaction& configuration) -> ruvia::task<std::optional<Dispatch>> {
+    const auto dispatch = co_await db(c).in_transaction([&c, peerId, actorId, sessionEpoch, demanded](ruvia::db_transaction& configuration) -> ruvia::task<std::optional<Dispatch>> {
         // Route mapping, revision publication and result projection use the
         // same short SQL-only critical section. Redis dispatch follows commit.
         ruvia::pg_transaction locks(configuration);

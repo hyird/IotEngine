@@ -40,7 +40,7 @@ struct LockedRule {
 ruvia::task<std::map<std::string, std::vector<Rule>, std::less<>>> enabledRules(ruvia::web_worker_context& context, const std::set<std::string, std::less<>>& sourceIds) {
     using Device = service::device::entities::DeviceEntity;
     const std::vector<std::string_view> ids(sourceIds.begin(), sourceIds.end());
-    auto builder = db(context, "background").template repository<RuleEntity>().query_builder("r");
+    auto builder = db(context).template repository<RuleEntity>().query_builder("r");
     builder.select({ { "id", (RuleEntity::column<"id">("r").to_expr()).cast(Type::text) }, { "source_device_id", (RuleEntity::column<"source_device_id">("r").to_expr()).cast(Type::text) }, RuleEntity::column<"source_point_id">("r").select(), { "target_device_id", (RuleEntity::column<"target_device_id">("r").to_expr()).cast(Type::text) }, RuleEntity::column<"target_point_id">("r").select() })
         .template join<Device>(ruvia::db_join_type::inner, "s", Device::column<"id">("s") == RuleEntity::column<"source_device_id">("r"))
         .template join<Device>(ruvia::db_join_type::inner, "t", Device::column<"id">("t") == RuleEntity::column<"target_device_id">("r"))
@@ -265,7 +265,7 @@ ruvia::task<void> applyRule(
 ) {
     const service::command::CommandSubmitter submitter(context, stop);
     const auto prefetched = co_await submitter.prefetchTarget(rule.targetDeviceId);
-    const bool submitted = co_await ruvia::db(context, "background").in_transaction([&submitter, &rule, &message, &value, &prefetched, &stop, preloadedModels](ruvia::db_transaction& transaction) -> ruvia::task<bool> {
+    const bool submitted = co_await ruvia::db(context).in_transaction([&submitter, &rule, &message, &value, &prefetched, &stop, preloadedModels](ruvia::db_transaction& transaction) -> ruvia::task<bool> {
         const auto locked = co_await lockRule(transaction, rule.id);
         if (!locked.active) {
             co_return false;
@@ -334,7 +334,7 @@ ruvia::task<void> SynchronizationProcessor::synchronize(ruvia::web_worker_contex
     std::unordered_map<std::string, service::configuration::DeviceModel> modelsByTarget;
     if (!targetDeviceIds.empty()) {
         using Device = service::device::entities::DeviceEntity;
-        auto executor = db(context, "background");
+        auto executor = db(context);
         auto builder = service::configuration::deviceModelsQuery(executor);
         builder.and_where(Device::column<"id">("d").in(targetDeviceIds));
         for (auto& model : co_await service::configuration::loadDeviceModels(executor, builder)) {
