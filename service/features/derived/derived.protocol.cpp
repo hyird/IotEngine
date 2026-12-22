@@ -16,8 +16,6 @@
 
 #include <ruvia/model_json.h>
 
-#include "service/utils/json.h"
-
 namespace service::derived {
 
 using common::DerivedFunctionRequirements;
@@ -260,42 +258,69 @@ common::DerivedPointPort pointPort() {
     return { .decode = decodeDerivedPoints, .order = orderDerivedPoints, .integerType = derivedIntegerType, .functionLevel = derivedFunctionLevel, .requirements = derivedFunctionRequirements, .extendedOutput = hasExtendedDerivedOutput };
 }
 
-std::string StateCodec::encode(const State& state) {
-    std::string result = "{\"latest\":{";
-    bool first = true;
-    common::DerivedPoint definition;
-    definition.valueType = "number";
-    for (const auto& [id, sample] : state.latest) {
-        if (!first) {
-            result += ',';
-        }
-        first = false;
-        auto point = Calculation::pointJson(definition, sample);
-        if (sample.scalar) {
-            point.pop_back();
-            point += ",\"scalarType\":" + std::to_string(sample.scalar->index()) + '}';
-        }
-        result += utils::jsonQuoted(id) + ':' + point;
-    }
-    result += "},\"windows\":{";
-    first = true;
-    for (const auto& [id, window] : state.windows) {
-        if (!first) {
-            result += ',';
-        }
-        first = false;
-        result += utils::jsonQuoted(id) + ":{\"unit\":" + utils::jsonQuoted(window.unit) + ",\"overflowUntil\":" + std::to_string(window.overflowUntil) + ",\"samples\":[";
-        bool firstSample = true;
-        for (const auto& [at, value] : window.samples) {
-            if (!firstSample) {
-                result += ',';
+namespace {
+template <ruvia::model_field_type Scalar>
+struct PointWire final : ruvia::model_base<PointWire<Scalar>, RUVIA_REQUIRED_FIELD(name, ruvia::model_string), RUVIA_REQUIRED_FIELD(value, Scalar, RUVIA_NULLABLE), RUVIA_REQUIRED_FIELD(value_text, ruvia::model_string), RUVIA_REQUIRED_FIELD(unit, ruvia::model_string), RUVIA_REQUIRED_FIELD(quality, ruvia::model_string), RUVIA_REQUIRED_FIELD(sample_time_ms, std::int64_t), RUVIA_REQUIRED_FIELD(derived, bool), RUVIA_REQUIRED_FIELD(visible, bool), RUVIA_OPTIONAL_FIELD(scalarType, std::uint64_t)> {};
+
+RUVIA_MODEL(WindowWire, RUVIA_REQUIRED_FIELD(unit, ruvia::model_string), RUVIA_REQUIRED_FIELD(overflowUntil, std::int64_t), RUVIA_REQUIRED_FIELD(samples, ruvia::model_array<PointWire<double>>));
+RUVIA_MODEL(StateWire, RUVIA_REQUIRED_FIELD(latest, ruvia::model_map<ruvia::json_value>), RUVIA_REQUIRED_FIELD(windows, ruvia::model_map<WindowWire>));
+
+template <typename Scalar>
+PointWire<Scalar> pointWire(const common::DerivedPoint& definition, const Sample& sample, Scalar value) {
+    PointWire<Scalar> point;
+    point.template set<"name">(definition.name);
+    point.template set<"value_text">(ruvia::to_json(value));
+    point.template set<"value">(std::move(value));
+    point.template set<"unit">(sample.unit);
+    point.template set<"quality">(sample.quality);
+    point.template set<"sample_time_ms">(sample.at);
+    point.template set<"derived">(true);
+    point.template set<"visible">(definition.visible);
+    return point;
+}
+
+ruvia::json_value encodePoint(const common::DerivedPoint& definition, const Sample& sample, bool checkpoint) {
+    if (sample.scalar) {
+        return std::visit([&](auto number) {
+            auto point = pointWire(definition, sample, number);
+            if (checkpoint) {
+                point.template set<"scalarType">(static_cast<std::uint64_t>(sample.scalar->index()));
             }
-            firstSample = false;
-            result += Calculation::pointJson(definition, Sample{ value, "", at, "good" });
-        }
-        result += "]}";
+            return ruvia::json_value(point);
+        },
+                          *sample.scalar);
     }
-    return result + "}}";
+    if (sample.value) {
+        return ruvia::json_value(pointWire(definition, sample, *sample.value));
+    }
+    return ruvia::json_value(pointWire(definition, sample, ruvia::json_value{}));
+}
+} // namespace
+
+ruvia::json_value Calculation::pointValue(const common::DerivedPoint& definition, const Sample& sample) {
+    return encodePoint(definition, sample, false);
+}
+
+std::string StateCodec::encode(const State& state) {
+    StateWire result;
+    auto& latest = result.ensure<"latest">();
+    auto& windows = result.ensure<"windows">();
+    latest.reserve(state.latest.size());
+    windows.reserve(state.windows.size());
+    const common::DerivedPoint definition;
+    for (const auto& [id, sample] : state.latest) {
+        latest.insert_or_assign(id, encodePoint(definition, sample, true));
+    }
+    for (const auto& [id, window] : state.windows) {
+        auto& encoded = windows.insert_or_assign(id);
+        encoded.set<"unit">(window.unit).set<"overflowUntil">(window.overflowUntil);
+        auto& samples = encoded.ensure<"samples">();
+        samples.reserve(window.samples.size());
+        for (const auto& [at, value] : window.samples) {
+            samples.push_back(pointWire(definition, Sample{ value, "", at, "good" }, value));
+        }
+    }
+    return ruvia::to_json(result);
 }
 
 Sample StateCodec::sample(const ruvia::json_value& value, std::int64_t timestamp) {
@@ -304,28 +329,22 @@ Sample StateCodec::sample(const ruvia::json_value& value, std::int64_t timestamp
     if (const auto at = value.get<std::int64_t>("sample_time_ms").take_value()) {
         result.at = *at;
     }
-    if (const auto number = value.get<double>("value").take_value(); number && std::isfinite(*number)) {
-        result.value = *number;
-    } else if (const auto boolean = value.get<bool>("value").take_value()) {
-        result.value = *boolean ? 1 : 0;
-    }
-    // 保留整数的精确 JSON 表示；链式公式仍按既有 double 精度计算。
-    if (const auto signedValue = value.get<std::int64_t>("value").take_value()) {
-        result.scalar = *signedValue;
-    } else if (const auto unsignedValue = value.get<std::uint64_t>("value").take_value()) {
-        result.scalar = *unsignedValue;
-    } else if (const auto boolean = value.get<bool>("value").take_value()) {
-        result.scalar = *boolean;
-    } else if (result.value) {
-        result.scalar = *result.value;
-    }
-    if (const auto type = value.get<std::int64_t>("scalarType").take_value(); type && result.value) {
-        if (*type == 2) {
-            if (const auto integer = value.get<std::uint64_t>("value").take_value()) {
-                result.scalar = *integer;
+    // 只读取一次动态 value；整数和布尔按原类型保留，链式公式仍使用 double。
+    if (const auto raw = value.get<ruvia::json_value>("value").take_value()) {
+        if (const auto boolean = raw->get<bool>()) {
+            result.value = *boolean ? 1 : 0;
+            result.scalar = *boolean;
+        } else if (const auto number = raw->get<double>(); number && std::isfinite(*number)) {
+            result.value = *number;
+            result.scalar = *number;
+            const auto type = value.get<std::int64_t>("scalarType").take_value();
+            if (type != 3) {
+                if (const auto integer = raw->get<std::int64_t>(); integer && type != 2) {
+                    result.scalar = *integer;
+                } else if (const auto unsignedValue = raw->get<std::uint64_t>()) {
+                    result.scalar = *unsignedValue;
+                }
             }
-        } else if (*type == 3) {
-            result.scalar = *result.value;
         }
     }
     if (const auto unit = value.get<ruvia::model_string>("unit").take_value()) {

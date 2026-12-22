@@ -1,20 +1,19 @@
 #pragma once
 
-#include <string>
+#include <ruvia/model_schema.h>
+
+#include "service/common/observability/observability.message.h"
 
 namespace service::system {
 
-struct OperationsReadiness {
-    bool ready;
-    std::string json;
-};
+RUVIA_MODEL(OperationsLiveness, RUVIA_REQUIRED_FIELD(status, ruvia::model_string));
 
-struct WorkerDiagnosticSnapshot final {
-    bool metricsPresent{ false };
-    bool readinessPresent{ false };
-    bool ready{ false };
-    std::string metrics;
-    std::string healthJson;
-};
+RUVIA_MODEL(
+    OperationsReadiness,
+    RUVIA_REQUIRED_FIELD(status, ruvia::model_string),
+    RUVIA_REQUIRED_FIELD(components, ruvia::model_map<service::message::worker_metrics::ComponentHealth>),
+    RUVIA_REQUIRED_FIELD(alerts, ruvia::model_map<service::message::worker_metrics::AlertHealth>),
+    RUVIA_REQUIRED_FIELD(workers, ruvia::model_map<service::message::worker_metrics::WorkerHealth>)
+);
 
 } // namespace service::system

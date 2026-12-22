@@ -351,9 +351,8 @@ ruvia::task<void> CollectorRuntime::shutdown() {
 }
 
 void CollectorRuntime::startProjectionDrain() {
-    if (!projectionDrainRunning_) {
-        projectionDrainRunning_ = true;
-        projectionScope_.spawn(drainProjection());
+    if (ruvia::lane_lease lease{ projectionDrainRunning_ }) {
+        projectionScope_.spawn(drainProjection(std::move(lease)));
     }
 }
 
@@ -823,9 +822,10 @@ void CollectorRuntime::invalidateOwnerTarget(const std::string& key, const std::
     }
 }
 
-ruvia::task<void> CollectorRuntime::drainProjection() {
+ruvia::task<void> CollectorRuntime::drainProjection(ruvia::lane_lease lease) {
     requireCurrentLoop();
-    while (!projectionQueue_.empty() && !projectionScope_.stop_requested()) {
+    // Release the lane when the loop exits, not when the task group retires the frame.
+    for (auto draining = std::move(lease); !projectionQueue_.empty() && !projectionScope_.stop_requested();) {
         auto event = projectionQueue_.pop();
         bool retry = false;
         bool succeeded = true;
@@ -856,7 +856,6 @@ ruvia::task<void> CollectorRuntime::drainProjection() {
             (void)co_await ruvia::sleep_for(worker_, std::chrono::milliseconds(250), projectionScope_.token());
         }
     }
-    projectionDrainRunning_ = false;
     if (drainWaitStop_) {
         drainWaitStop_->request_stop();
     }

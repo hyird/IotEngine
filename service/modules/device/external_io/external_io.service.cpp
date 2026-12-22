@@ -98,7 +98,8 @@ ruvia::task<void> DeviceExternalIoService::save(const common::DerivedPointPort& 
             service::common::fail(18002, "节点固件不支持独立外部 IO，请先升级固件", 400);
         }
     }
-    const auto io = std::move(ruvia::parse_json<service::protocol::ExternalIoConfig>(ioConfig)).value();
+    const std::array sources{ ruvia::json_value::parse(primaryConfig).value(), ruvia::json_value::parse(ioConfig).value() };
+    const auto io = ruvia::from_json<service::protocol::ExternalIoConfig>(sources[1]).value();
     service::protocol::ProtocolExternalIoService::validateExternalIoCapability(io, node->get<"model">(), capability);
     co_await service::protocol::ProtocolExternalIoService::requireExternalIoOutputs(transaction, nodeId, id, ioModelId, io);
     service::protocol::DerivedPointsConfig derived{};
@@ -106,7 +107,6 @@ ruvia::task<void> DeviceExternalIoService::save(const common::DerivedPointPort& 
         derived.set<"derivedPoints">(*input.get<"derivedPoints">());
     }
     const auto derivedValue = ruvia::json_value(derived);
-    const std::array sources{ std::move(ruvia::json_value::parse(primaryConfig)).value(), std::move(ruvia::json_value::parse(ioConfig)).value() };
     (void)service::protocol::ProtocolDerivedService::validateDerivedPoints(rules, derivedValue, sources);
     Source source;
     source.set<"device_id">(id).set<"link_id">(linkId).set<"node_id">(nodeId).set<"protocol_config_id">(ioModelId).set<"derived_config">(derivedValue.view());

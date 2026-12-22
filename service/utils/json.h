@@ -11,101 +11,10 @@
 #include <utility>
 #include <vector>
 
-#include <ruvia/binary_text_encoding.h>
 #include <ruvia/decimal_text.h>
 #include <ruvia/model_json.h>
-#include <ruvia/utf8.h>
 
 namespace service::utils {
-
-inline void appendJsonUnicodeEscape(std::string& output, unsigned char byte) {
-    output += "\\u00";
-    output.push_back(ruvia::lower_hex_digit(byte >> 4U));
-    output.push_back(ruvia::lower_hex_digit(byte));
-}
-
-// 按 JSON 规范转义字符串内容：引号、反斜杠与 \b \f \n \r \t 用短转义，其余控制字符用 \u00xx；
-// 非法 UTF-8 字节按其码位 U+00xx 转义，保证输出总是合法 JSON 文本。
-inline void appendJsonEscaped(std::string& output, std::string_view value) {
-    for (std::size_t index = 0; index < value.size();) {
-        const auto ch = static_cast<unsigned char>(value[index]);
-        if (ch >= 0x80) {
-            const auto sequence = ruvia::scan_utf8_sequence(value, index);
-            const auto bytes = value.substr(index, sequence.length_);
-            if (sequence.well_formed_) {
-                output.append(bytes);
-            } else {
-                for (const auto byte : bytes) {
-                    appendJsonUnicodeEscape(output, static_cast<unsigned char>(byte));
-                }
-            }
-            index += sequence.length_;
-            continue;
-        }
-        ++index;
-        switch (ch) {
-            case '"':
-                output += "\\\"";
-                break;
-            case '\\':
-                output += "\\\\";
-                break;
-            case '\b':
-                output += "\\b";
-                break;
-            case '\f':
-                output += "\\f";
-                break;
-            case '\n':
-                output += "\\n";
-                break;
-            case '\r':
-                output += "\\r";
-                break;
-            case '\t':
-                output += "\\t";
-                break;
-            default:
-                if (ch < 0x20) {
-                    appendJsonUnicodeEscape(output, ch);
-                } else {
-                    output.push_back(static_cast<char>(ch));
-                }
-        }
-    }
-}
-
-inline std::string jsonEscape(std::string_view value) {
-    std::string output;
-    output.reserve(value.size() + 8);
-    appendJsonEscaped(output, value);
-    return output;
-}
-
-inline std::string jsonQuoted(std::string_view value) {
-    std::string output;
-    output.reserve(value.size() + 10);
-    output.push_back('"');
-    appendJsonEscaped(output, value);
-    output.push_back('"');
-    return output;
-}
-
-// 修复已编码 JSON 文本中的非法 UTF-8：合法序列原样保留，非法字节替换为 \u00xx，其他内容不变。
-inline std::string sanitizeJsonUtf8(std::string_view json) {
-    std::string output;
-    output.reserve(json.size());
-    while (!json.empty()) {
-        const auto valid = ruvia::utf8_prefix(json, json.size());
-        output.append(valid);
-        json.remove_prefix(valid.size());
-        if (!json.empty()) {
-            appendJsonUnicodeEscape(output, static_cast<unsigned char>(json.front()));
-            json.remove_prefix(1);
-        }
-    }
-    return output;
-}
 
 // 传入 segments 时在校验的同时收集解码后的键，供写路径和配置比较使用。
 inline void parseJsonFieldPath(std::string_view path, std::vector<std::string>* segments) {
@@ -189,7 +98,7 @@ class JsonValueTemplate final {
     using Tokens = std::set<std::string, std::less<>>;
     using Values = std::map<std::string, std::string, std::less<>>;
 
-    JsonValueTemplate(std::string_view input, const Tokens& allowed, const Tokens& sparse = {}, bool unique = false, std::size_t maxBytes = 16384, unsigned maxDepth = 32, const Tokens& prefixes = {}) : capacity_(input.size()) {
+    JsonValueTemplate(std::string_view input, const Tokens& allowed, const Tokens& sparse = {}, bool unique = false, std::size_t maxBytes = 16384, unsigned maxDepth = 32, const Tokens& prefixes = {}) {
         if (input.empty() || input.size() > maxBytes) {
             throw std::invalid_argument("JSON 模板字节长度无效");
         }
@@ -205,10 +114,7 @@ class JsonValueTemplate final {
     const Tokens& references() const noexcept { return references_; }
 
     std::string render(const Values& values) const {
-        std::string result;
-        result.reserve(capacity_);
-        append(root_, values, result);
-        return result;
+        return ruvia::to_json(renderObject(root_, values));
     }
 
   private:
@@ -242,7 +148,7 @@ class JsonValueTemplate final {
                 if (!keys.emplace(key).second) {
                     throw std::invalid_argument("JSON 模板对象键重复");
                 }
-                node.members.emplace_back(jsonQuoted(key), parse(child, allowed, sparse, unique, depth + 1, maxDepth, prefixes));
+                node.members.emplace_back(std::string(key), parse(child, allowed, sparse, unique, depth + 1, maxDepth, prefixes));
                 return true;
             });
         } else if (raw.is_array()) {
@@ -271,49 +177,42 @@ class JsonValueTemplate final {
         return node;
     }
 
-    static void append(const Node& node, const Values& values, std::string& result) {
+    static ruvia::model_map<ruvia::json_value> renderObject(const Node& node, const Values& values) {
+        ruvia::model_map<ruvia::json_value> result;
+        result.reserve(node.members.size());
+        for (const auto& [key, child] : node.members) {
+            if (child.kind == Node::Kind::Token && child.sparse && !values.contains(child.value)) {
+                continue;
+            }
+            result.insert_or_assign(key, renderValue(child, values));
+        }
+        return result;
+    }
+
+    static ruvia::json_value renderValue(const Node& node, const Values& values) {
         switch (node.kind) {
             case Node::Kind::Scalar:
-                result += node.value;
-                return;
+                return ruvia::json_value::parse(node.value).value();
             case Node::Kind::Token: {
                 const auto value = values.find(node.value);
                 if (value == values.end()) {
                     throw std::invalid_argument("JSON 模板占位符缺少值: " + node.value);
                 }
-                result += value->second;
-                return;
-            }
-            case Node::Kind::Object: {
-                result += '{';
-                bool first = true;
-                for (const auto& [key, child] : node.members) {
-                    if (child.kind == Node::Kind::Token && child.sparse && !values.contains(child.value)) {
-                        continue;
-                    }
-                    if (!first) {
-                        result += ',';
-                    }
-                    first = false;
-                    result += key;
-                    result += ':';
-                    append(child, values, result);
+                auto parsed = ruvia::json_value::parse(value->second);
+                if (!parsed) {
+                    throw std::invalid_argument("JSON 模板占位符的值无效: " + node.value);
                 }
-                result += '}';
-                return;
+                return std::move(*parsed);
             }
+            case Node::Kind::Object:
+                return ruvia::json_value::parse(ruvia::to_json(renderObject(node, values))).value();
             case Node::Kind::Array: {
-                result += '[';
-                bool first = true;
+                ruvia::model_array<ruvia::json_value> items;
+                items.reserve(node.elements.size());
                 for (const auto& child : node.elements) {
-                    if (!first) {
-                        result += ',';
-                    }
-                    first = false;
-                    append(child, values, result);
+                    items.push_back(renderValue(child, values));
                 }
-                result += ']';
-                return;
+                return ruvia::json_value::parse(ruvia::to_json(items)).value();
             }
         }
         throw std::invalid_argument("JSON 模板节点无效");
@@ -321,7 +220,6 @@ class JsonValueTemplate final {
 
     Node root_;
     Tokens references_;
-    std::size_t capacity_;
 };
 
 } // namespace service::utils

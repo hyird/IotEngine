@@ -23,7 +23,6 @@
 #include "service/modules/open_access/query/page.internal.h"
 #include "service/modules/system/auth/auth.service.h"
 #include "service/modules/system/outbox/outbox.service.h"
-#include "service/utils/json.h"
 #include "service/utils/text.h"
 
 namespace service::open_access {
@@ -39,7 +38,7 @@ struct WebhookState final {
     std::string status;
     std::int64_t timeout{ 5 };
     bool skipTlsVerify{ false };
-    std::string headers{ "{}" };
+    std::string headers;
     std::set<std::string, std::less<>> events;
     std::optional<std::string> secret;
     std::optional<std::string> storedSecret;
@@ -116,10 +115,7 @@ ruvia::task<std::string> WebhookService::list(service::middleware::RequestContex
     co_return (co_await queryBuilder.get_scalar<std::string>()).value_or("[]");
 }
 
-ruvia::task<std::string> WebhookService::create(service::middleware::RequestContext& c, const CreateWebhookBody& payload) {
-    if (const auto& headers = payload.get<"headers">(); headers && !isWebhookHeaders(*headers)) {
-        service::common::fail(kInvalidRequestErrorCode, "自定义 Header 包含非法或保留字段", 400);
-    }
+ruvia::task<CreatedWebhook> WebhookService::create(service::middleware::RequestContext& c, const CreateWebhookBody& payload) {
     const auto accessKeyId = payload.get<"accessKeyId">().view();
     const auto key = co_await KeyAuthorization::loadKey(c, accessKeyId);
     if (!key.deviceIds.empty()) {
@@ -130,12 +126,14 @@ ruvia::task<std::string> WebhookService::create(service::middleware::RequestCont
     const auto status = payload.get<"status">().view();
     const auto timeout = payload.get<"timeoutSeconds">();
     const auto skipTlsVerify = payload.get<"skipTlsVerify">();
-    const std::string headers(payload.get<"headers">() ? payload.get<"headers">()->view() : "{}");
+    auto headerValues = payload.get<"headers">() ? payload.get<"headers">()->clone() : service::common::WebhookHeaders{};
+    const auto headers = ruvia::to_json(headerValues);
     const auto events = payload.get<"eventTypes">() ? accessStringSet(*payload.get<"eventTypes">()) : std::set<std::string, std::less<>>{ "device.data.reported" };
     const auto secret = trimAccessText(payload.get<"secret">());
     co_await ensureWebhookNameAvailable(c, accessKeyId, name, std::nullopt);
     const auto id = service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>());
-    const auto eventJson = stringArrayJson(events);
+    auto eventValues = accessStrings(events);
+    const auto eventJson = ruvia::to_json(eventValues);
     const auto encryptedSecret = secret && !secret->empty()
         ? service::common::encryptPersistedSecret(service::common::masterSecretKey(c), "open_webhook:secret:" + id, *secret)
         : std::string{};
@@ -156,20 +154,14 @@ ruvia::task<std::string> WebhookService::create(service::middleware::RequestCont
         co_await service::system::OutboxService::enqueueConfigEvent(transaction, "webhook", "created", id, service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>()));
     });
     co_await notifyCatalogCommitted(c);
-    co_return "{\"id\":" + service::utils::jsonQuoted(id) + ",\"accessKeyId\":" + service::utils::jsonQuoted(accessKeyId) +
-        ",\"name\":" + service::utils::jsonQuoted(name) + ",\"url\":" + service::utils::jsonQuoted(url) +
-        ",\"status\":" + service::utils::jsonQuoted(status) + ",\"timeoutSeconds\":" + std::to_string(timeout) +
-        ",\"skipTlsVerify\":" + (skipTlsVerify ? "true" : "false") +
-        ",\"headers\":" + headers + ",\"eventTypes\":" + eventJson +
-        ",\"hasSecret\":" + (secret && !secret->empty() ? "true" : "false") + "}";
+    CreatedWebhook result;
+    result.set<"id">(id).set<"accessKeyId">(accessKeyId).set<"name">(name).set<"url">(url).set<"status">(status).set<"timeoutSeconds">(timeout).set<"skipTlsVerify">(skipTlsVerify).set<"headers">(std::move(headerValues)).set<"eventTypes">(std::move(eventValues)).set<"hasSecret">(secret.has_value());
+    co_return result;
 }
 
 ruvia::task<void> WebhookService::update(service::middleware::RequestContext& c, std::string_view id, const UpdateWebhookBody& payload) {
-    if (const auto& headers = payload.get<"headers">(); headers && !isWebhookHeaders(*headers)) {
-        service::common::fail(kInvalidRequestErrorCode, "自定义 Header 包含非法或保留字段", 400);
-    }
     service::common::requireUuid(kInvalidRequestErrorCode, id, "Webhook ID 无效");
-    const auto existing = co_await requireWebhook(c, id);
+    auto existing = co_await requireWebhook(c, id);
     const auto accessKeyId = trimAccessText(payload.get<"accessKeyId">()).value_or(existing.accessKeyId);
     if (accessKeyId != existing.accessKeyId) {
         const auto key = co_await KeyAuthorization::loadKey(c, accessKeyId);
@@ -182,12 +174,12 @@ ruvia::task<void> WebhookService::update(service::middleware::RequestContext& c,
     const auto status = trimAccessText(payload.get<"status">()).value_or(existing.status);
     const auto timeout = payload.get<"timeoutSeconds">().value_or(existing.timeout);
     const auto skipTlsVerify = payload.get<"skipTlsVerify">().value_or(existing.skipTlsVerify);
-    const std::string headers(payload.get<"headers">() ? payload.get<"headers">()->view() : existing.headers);
-    const auto events = payload.get<"eventTypes">() ? accessStringSet(*payload.get<"eventTypes">()) : existing.events;
+    const auto headers = payload.get<"headers">() ? ruvia::to_json(*payload.get<"headers">()) : std::move(existing.headers);
+    const auto events = payload.get<"eventTypes">() ? accessStringSet(*payload.get<"eventTypes">()) : std::move(existing.events);
     const bool secretProvided = payload.is_present<"secret">();
     const auto secret = secretProvided ? trimAccessText(payload.get<"secret">()) : existing.secret;
     co_await ensureWebhookNameAvailable(c, accessKeyId, name, id);
-    const auto eventJson = stringArrayJson(events);
+    const auto eventJson = ruvia::to_json(accessStrings(events));
     const auto encryptedSecret = secret && !secret->empty()
         ? (!secretProvided && existing.storedSecret && !existing.storedSecret->empty()
                ? *existing.storedSecret
@@ -195,7 +187,17 @@ ruvia::task<void> WebhookService::update(service::middleware::RequestContext& c,
         : std::string{};
     co_await db(c).in_transaction([&](ruvia::db_transaction& transaction) -> ruvia::task<void> {
         auto updateBuilder = transaction.repository<entities::OpenWebhookEntity>().update_builder();
-        updateBuilder.set(entities::OpenWebhookEntity::column<"access_key_id">().set(sql::uuid(accessKeyId))).set(entities::OpenWebhookEntity::column<"name">().set(name)).set(entities::OpenWebhookEntity::column<"url">().set(url)).set(entities::OpenWebhookEntity::column<"status">().set(status)).set(entities::OpenWebhookEntity::column<"timeout_seconds">().set(timeout)).set(entities::OpenWebhookEntity::column<"skip_tls_verify">().set(skipTlsVerify)).set(entities::OpenWebhookEntity::column<"headers">().set(ruvia::db_expr::value(headers).cast(ruvia::db_data_type::jsonb))).set(entities::OpenWebhookEntity::column<"event_types">().set(ruvia::db_expr::value(eventJson).cast(ruvia::db_data_type::jsonb))).set(entities::OpenWebhookEntity::column<"secret">().set(ruvia::db_expr::null_if(ruvia::db_expr::value(encryptedSecret), ruvia::db_expr::value("")))).set(entities::OpenWebhookEntity::column<"updated_at">().set_now()).where((entities::OpenWebhookEntity::column<"id">().to_expr() == sql::uuid(id)) && entities::OpenWebhookEntity::column<"deleted_at">().is_null());
+        updateBuilder.set(entities::OpenWebhookEntity::column<"access_key_id">().set(sql::uuid(accessKeyId)))
+            .set(entities::OpenWebhookEntity::column<"name">().set(name))
+            .set(entities::OpenWebhookEntity::column<"url">().set(url))
+            .set(entities::OpenWebhookEntity::column<"status">().set(status))
+            .set(entities::OpenWebhookEntity::column<"timeout_seconds">().set(timeout))
+            .set(entities::OpenWebhookEntity::column<"skip_tls_verify">().set(skipTlsVerify))
+            .set(entities::OpenWebhookEntity::column<"headers">().set(ruvia::db_expr::value(headers).cast(ruvia::db_data_type::jsonb)))
+            .set(entities::OpenWebhookEntity::column<"event_types">().set(ruvia::db_expr::value(eventJson).cast(ruvia::db_data_type::jsonb)))
+            .set(entities::OpenWebhookEntity::column<"secret">().set_null_if_empty(encryptedSecret))
+            .set(entities::OpenWebhookEntity::column<"updated_at">().set_now())
+            .where((entities::OpenWebhookEntity::column<"id">().to_expr() == sql::uuid(id)) && entities::OpenWebhookEntity::column<"deleted_at">().is_null());
         (void)co_await updateBuilder.execute();
         co_await service::system::OutboxService::enqueueConfigEvent(transaction, "webhook", "updated", id, service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>()));
     });

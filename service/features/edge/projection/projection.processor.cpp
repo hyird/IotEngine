@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <exception>
-#include <map>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -161,18 +160,18 @@ ruvia::task<void> ProjectorStreams::cleanupRegistry(const ruvia::redis_executor&
 
 // Streams of expired owners whose recovery lease this Worker now holds.
 ruvia::task<std::vector<ProjectorStreamOwner>> ProjectorStreams::discoverDeadStreams(const ruvia::redis_executor& redis, std::string_view currentStream, std::size_t workerIndex, std::string_view instance) {
-    std::map<std::string, ProjectorStreamOwner, std::less<>> dead;
+    std::vector<ProjectorStreamOwner> dead;
     const std::string_view keys[]{ service::edge::projector_stream::kRecoveryDeadlines };
     static const ruvia::redis_script script{ kDueRecoveryStreamsScript };
-    const auto due = co_await redis.eval_script(script, keys);
-    if (due.kind() != ruvia::redis_value::kind_type::array) {
+    auto due = co_await redis.eval_script(script, keys);
+    if (!due.is_array()) {
         service::infra::redis::throwReplyError("find due edge projector recovery", due);
     }
-    for (const auto& entry : due.array()) {
+    for (auto& entry : std::move(due).take_array()) {
         if (!entry.is_string()) {
             throw std::runtime_error("invalid edge projector recovery deadline");
         }
-        const std::string candidate(entry.string());
+        const auto candidate = entry.string();
         if (candidate == currentStream) {
             continue;
         }
@@ -180,8 +179,8 @@ ruvia::task<std::vector<ProjectorStreamOwner>> ProjectorStreams::discoverDeadStr
         if (!owner) {
             continue;
         }
-        const auto lease = service::edge::projector_stream::leaseKey(owner->second, owner->first);
-        const auto token = recoveryToken(workerIndex, instance, *owner);
+        auto lease = service::edge::projector_stream::leaseKey(owner->second, owner->first);
+        auto token = recoveryToken(workerIndex, instance, *owner);
         const auto current = co_await redis.get(lease);
         if (current) {
             // A non-expired owner or another recovery Worker still owns this
@@ -195,14 +194,11 @@ ruvia::task<std::vector<ProjectorStreamOwner>> ProjectorStreams::discoverDeadStr
         } else if (!co_await claimLease(redis, lease, token)) {
             continue;
         }
-        dead.emplace(candidate, ProjectorStreamOwner{ candidate, lease, token });
+        dead.push_back({ std::move(entry).take_string(), std::move(lease), std::move(token) });
     }
-    std::vector<ProjectorStreamOwner> result;
-    result.reserve(dead.size());
-    for (auto& [streamName, owner] : dead) {
-        result.push_back(std::move(owner));
-    }
-    co_return result;
+    // ZRANGEBYSCORE already guarantees unique stream names.
+    std::ranges::sort(dead, {}, &ProjectorStreamOwner::stream);
+    co_return dead;
 }
 
 ruvia::task<bool> ProjectorStreams::eraseDeadStream(const ruvia::redis_executor& redis, const ProjectorStreamOwner& deadStream) {

@@ -7,6 +7,7 @@
 
 #include <ruvia/db_pg_repository.h>
 #include <ruvia/db_repository.h>
+#include <ruvia/entity_interop.h>
 
 #include "service/common/database/advisory_lock.h"
 #include "service/common/database/expression.h"
@@ -30,19 +31,6 @@ Account accountOf(const User& row) {
 
 ruvia::db_predicate sessionOwner(std::string_view id, std::int64_t version) {
     return sql::activeId<User>(id) && User::column<"status">() == "enabled" && User::column<"token_version">() == version;
-}
-
-void fillBase(UserItemDto& item, const entities::UserDetails& row) {
-    item.set<"id">(row.get<"id">());
-    item.set<"username">(row.get<"username">());
-    item.set<"nickname">(row.get<"nickname">());
-    item.set<"phone">(row.get<"phone">());
-    item.set<"email">(row.get<"email">());
-    item.set<"status">(row.get<"status">());
-    item.set<"departmentId">(row.get<"department_id">());
-    item.set<"departmentName">(row.get<"department_name">());
-    item.set<"createdAt">(row.get<"created_at">());
-    item.set<"updatedAt">(row.get<"updated_at">());
 }
 
 } // namespace
@@ -183,8 +171,9 @@ ruvia::task<UserPage> userPage(ruvia::db_executor database, std::int64_t limit, 
     const auto [rows, count] = co_await query.get_many_and_count<entities::UserDetails>();
     UserPage page;
     page.total = static_cast<std::int64_t>(count);
+    page.users.reserve(rows.size());
     for (const auto& row : rows) {
-        fillBase(page.users.emplace_back(), row);
+        page.users.emplace_back(ruvia::from_entity<UserItemDto>(row));
     }
     co_return page;
 }
@@ -196,19 +185,16 @@ ruvia::task<ruvia::model_boxed_array<UserOptionDto>> enabledUsers(ruvia::db_exec
         const auto pattern = "%" + std::string(*keyword) + "%";
         where = std::move(where) && (ruvia::pg_column<User, "username">().ilike(pattern) || ruvia::pg_column<User, "nickname">().ilike(pattern));
     }
-    ruvia::db_find_options options;
-    options.where_ = std::move(where);
-
-    const std::array<ruvia::db_order_term, 1> findOrder1{ { { User::column<"username">() } } };
-    options.order_ = findOrder1;
-    options.limit_ = limit;
-    const auto rows = co_await database.repository<User>().find(options);
+    auto query = database.repository<User>().query_builder();
+    query.select({ { "id" }, { "username" }, User::column<"nickname">().coalesce_text() })
+        .where(std::move(where))
+        .order_by(User::column<"username">().asc())
+        .limit(limit);
+    const auto rows = co_await query.get_many();
     ruvia::model_boxed_array<UserOptionDto> result;
+    result.reserve(rows.size());
     for (const auto& row : rows) {
-        auto& item = result.emplace_back();
-        item.set<"id">(row.get<"id">())
-            .set<"username">(row.get<"username">())
-            .set<"nickname">(row.is_null<"nickname">() ? std::string_view{} : row.get<"nickname">());
+        result.emplace_back(ruvia::from_entity<UserOptionDto>(row));
     }
     co_return result;
 }
@@ -264,7 +250,7 @@ ruvia::task<void> updateAccount(ruvia::db_transaction& tx, std::string_view id, 
         update.set(User::column<"password_hash">().set(*changes.passwordHash));
     }
     if (changes.departmentId) {
-        update.set(User::column<"department_id">().set(sql::nullableUuid(*changes.departmentId)));
+        update.set(User::column<"department_id">().set_null_if_empty(*changes.departmentId));
     }
     if (changes.revokesSessions()) {
         update.set(User::column<"token_version">().increment());

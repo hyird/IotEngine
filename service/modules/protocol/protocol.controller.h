@@ -11,8 +11,8 @@
 #include "service/common/http/http.h"
 #include "service/common/worker/port.h"
 #include "service/middleware/auth.h"
-#include "service/middleware/live/live.channel.h"
 #include "service/middleware/permission.h"
+#include "service/middleware/request_context.h"
 #include "service/middleware/validation.h"
 #include "service/modules/protocol/config/config.service.h"
 #include "service/modules/protocol/expression/expression.service.h"
@@ -50,8 +50,7 @@ class ProtocolController final {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         const auto& protocolValue = query.get<"protocol">();
         const auto protocol = protocolValue ? std::optional<std::string_view>(protocolValue->view()) : std::nullopt;
-        const auto data = co_await ProtocolQueryService::list(request, query.get<"page">(), query.get<"pageSize">(), protocol);
-        co_return c.json_raw(service::middleware::dataJson(data));
+        co_return c.json(common::dataResponse(co_await ProtocolQueryService::list(request, query.get<"page">(), query.get<"pageSize">(), protocol)));
     }
 
     ruvia::task<ruvia::http_response> options(ruvia::context& c, const ProtocolListQuery& query) {
@@ -60,14 +59,12 @@ class ProtocolController final {
         if (!protocol) {
             service::common::fail(16003, "protocol 不能为空", 400);
         }
-        const auto data = co_await ProtocolQueryService::options(request, protocol->view(), query.get<"page">(), query.get<"pageSize">());
-        co_return c.json_raw(service::middleware::dataJson(data));
+        co_return c.json(common::dataResponse(co_await ProtocolQueryService::options(request, protocol->view(), query.get<"page">(), query.get<"pageSize">())));
     }
 
     ruvia::task<ruvia::http_response> detail(ruvia::context& c, const ProtocolIdParams& params) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        const auto data = co_await ProtocolQueryService::detail(request, params.get<"id">().view());
-        co_return c.json_raw(service::middleware::dataJson(data));
+        co_return c.json(common::dataResponse(co_await ProtocolQueryService::detail(request, params.get<"id">().view())));
     }
 
     ruvia::task<ruvia::http_response> testExpression(ruvia::context& c, const ExpressionTestBody& body) {

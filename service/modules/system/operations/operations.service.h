@@ -4,7 +4,6 @@
 #include <cstddef>
 #include <optional>
 #include <set>
-#include <span>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -13,6 +12,7 @@
 
 #include <ruvia/context.h>
 #include <ruvia/db_installer.h>
+#include <ruvia/model_json.h>
 #include <ruvia/redis_executor.h>
 #include <ruvia/redis_repository.h>
 
@@ -25,6 +25,8 @@
 namespace service::system {
 
 class OperationsService final {
+    using Snapshots = std::vector<std::optional<entities::WorkerSnapshotEntity>>;
+
   public:
     static ruvia::task<OperationsReadiness> readiness(ruvia::context& context) {
         const auto expectedWorkers = workerCount(context);
@@ -38,33 +40,47 @@ class OperationsService final {
         } catch (...) {
         }
 
-        std::vector<WorkerDiagnosticSnapshot> snapshots;
-        bool snapshotsAvailable = expectedWorkers != 0;
-        if (snapshotsAvailable) {
+        Snapshots snapshots;
+        if (expectedWorkers != 0) {
             try {
                 snapshots = co_await loadSnapshots(context, expectedWorkers);
             } catch (...) {
-                snapshotsAvailable = false;
+                // 无快照时仍返回可解析的 not_ready 响应。
             }
         }
 
-        bool workersReady = snapshotsAvailable && snapshots.size() == expectedWorkers;
+        bool ready = databaseReady && redisReady && !snapshots.empty();
         bool degraded = false;
-        for (const auto& snapshot : snapshots) {
-            if (!snapshot.metricsPresent || !snapshot.readinessPresent || !snapshot.ready ||
-                snapshot.healthJson.empty()) {
-                workersReady = false;
+        OperationsReadiness result;
+        auto& workers = result.ensure<"workers">();
+        workers.reserve(snapshots.size());
+        for (std::size_t index = 0; index < snapshots.size(); ++index) {
+            const auto& snapshot = snapshots[index];
+            auto& worker = workers.insert_or_assign(std::to_string(index));
+            if (snapshot) {
+                auto health = ruvia::parse_json<service::message::worker_metrics::WorkerHealth>(snapshot->get<"health">().view());
+                if (health && health->has_value<"alerts">()) {
+                    const auto status = health->get<"status">().view();
+                    ready = ready && snapshot->get<"ready">() && status != "not_ready";
+                    degraded = degraded || status == "degraded";
+                    // 顶层沿用首个有效 Worker 的明细，状态则覆盖全部 Worker。
+                    if (!result.has_value<"components">()) {
+                        result.set<"components">(health->get<"components">().clone())
+                            .set<"alerts">(health->get<"alerts">()->clone());
+                    }
+                    worker = std::move(*health);
+                    continue;
+                }
             }
-            if (snapshot.healthJson.find("\"status\":\"degraded\"") != std::string::npos) {
-                degraded = true;
-            }
+            ready = false;
+            worker.set<"status">("not_ready");
+            (void)worker.ensure<"components">();
         }
-
-        const bool ready = databaseReady && redisReady && workersReady;
-        const auto status = !ready ? std::string_view{ "not_ready" }
-            : degraded             ? std::string_view{ "degraded" }
-                                   : std::string_view{ "ready" };
-        co_return OperationsReadiness{ ready, aggregateHealthJson(snapshots, status) };
+        (void)result.ensure<"components">();
+        (void)result.ensure<"alerts">();
+        result.set<"status">(!ready ? "not_ready" : degraded ? "degraded"
+                                                             : "ready");
+        co_return result;
     }
 
     static ruvia::task<std::string> metrics(ruvia::context& context) {
@@ -73,14 +89,27 @@ class OperationsService final {
             co_return fallbackMetrics();
         }
         try {
-            const auto snapshots = co_await loadSnapshots(context, expectedWorkers);
+            auto snapshots = co_await loadSnapshots(context, expectedWorkers);
             std::set<std::string, std::less<>> typeLines;
             std::string output;
-            for (const auto& snapshot : snapshots) {
-                if (!snapshot.metricsPresent) {
+            for (auto& snapshot : snapshots) {
+                if (!snapshot) {
                     continue;
                 }
-                std::istringstream lines(snapshot.metrics);
+                const auto oldestAt = snapshot->get<"outbox_oldest_at_ms">();
+                auto metrics = std::move(*snapshot).take<"metrics">().take_string();
+                // Age advances at read time from the last real queue observation;
+                // health lease renewal never performs a business aggregate query.
+                constexpr std::string_view ageMetric{ "iot_engine_outbox_oldest_age_ms{" };
+                if (const auto start = metrics.find(ageMetric); start != std::string::npos) {
+                    const auto space = metrics.find(' ', start);
+                    const auto end = metrics.find('\n', space);
+                    if (space != std::string::npos && end != std::string::npos) {
+                        const auto age = oldestAt == 0 ? 0 : std::max<std::int64_t>(0, service::message::utcNowMilliseconds() - oldestAt);
+                        metrics.replace(space + 1, end - space - 1, std::to_string(age));
+                    }
+                }
+                std::istringstream lines(std::move(metrics));
                 for (std::string line; std::getline(lines, line);) {
                     if (line.starts_with("# TYPE ") && !typeLines.emplace(line).second) {
                         continue;
@@ -105,77 +134,16 @@ class OperationsService final {
         }
     }
 
-    static ruvia::task<std::vector<WorkerDiagnosticSnapshot>>
-    loadSnapshots(ruvia::context& context, std::size_t count) {
+    static ruvia::task<Snapshots> loadSnapshots(ruvia::context& context, std::size_t count) {
         const auto& identity = context.worker_state<std::optional<service::common::WorkerIdentity>>().value();
         auto snapshots = ruvia::redis(context).repository<entities::WorkerSnapshotEntity>();
-        std::vector<WorkerDiagnosticSnapshot> result(count);
+        Snapshots result;
+        result.reserve(count);
         for (std::size_t index = 0; index < count; ++index) {
             const auto snapshotId = service::message::worker_metrics::snapshotId(index, identity.instanceId);
-            const auto snapshot = co_await snapshots.find_by_id(snapshotId);
-            if (!snapshot) {
-                continue;
-            }
-            auto& value = result[index];
-            value.metrics.assign(snapshot->get<"metrics">().view());
-            // Age advances at read time from the last real queue observation;
-            // health lease renewal never performs a business aggregate query.
-            const auto oldestAt = snapshot->get<"outbox_oldest_at_ms">();
-            const auto age = oldestAt == 0 ? 0 : std::max<std::int64_t>(0, service::message::utcNowMilliseconds() - oldestAt);
-            constexpr std::string_view ageMetric{ "iot_engine_outbox_oldest_age_ms{" };
-            if (const auto start = value.metrics.find(ageMetric); start != std::string::npos) {
-                const auto space = value.metrics.find(' ', start);
-                const auto end = value.metrics.find('\n', space);
-                if (space != std::string::npos && end != std::string::npos) {
-                    value.metrics.replace(space + 1, end - space - 1, std::to_string(age));
-                }
-            }
-            value.healthJson.assign(snapshot->get<"health">().view());
-            value.metricsPresent = true;
-            value.readinessPresent = true;
-            value.ready = snapshot->get<"ready">();
+            result.emplace_back(co_await snapshots.find_by_id(snapshotId));
         }
         co_return result;
-    }
-
-    static std::string aggregateHealthJson(const std::vector<WorkerDiagnosticSnapshot>& snapshots, std::string_view status) {
-        std::string result;
-        for (const auto& snapshot : snapshots) {
-            if (!snapshot.healthJson.empty()) {
-                result = snapshot.healthJson;
-                break;
-            }
-        }
-        if (result.empty()) {
-            result = "{\"status\":\"not_ready\",\"components\":{},\"alerts\":{}}";
-        }
-
-        constexpr std::string_view prefix{ "\"status\":\"" };
-        if (const auto start = result.find(prefix); start != std::string::npos) {
-            const auto valueStart = start + prefix.size();
-            if (const auto valueEnd = result.find('"', valueStart);
-                valueEnd != std::string::npos) {
-                result.replace(valueStart, valueEnd - valueStart, status);
-            }
-        }
-
-        if (result.back() == '}') {
-            result.pop_back();
-        }
-        result += ",\"workers\":{";
-        for (std::size_t index = 0; index < snapshots.size(); ++index) {
-            if (index != 0) {
-                result.push_back(',');
-            }
-            result += '"' + std::to_string(index) + "\":";
-            if (snapshots[index].readinessPresent && !snapshots[index].healthJson.empty()) {
-                result += snapshots[index].healthJson;
-            } else {
-                result += "{\"status\":\"not_ready\",\"components\":{}}";
-            }
-        }
-        result += "}}";
-        return result;
     }
 
     static std::string fallbackMetrics() {

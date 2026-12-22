@@ -36,7 +36,7 @@ class EdgeInventoryService final {
         std::string_view nodeId
     );
 
-    static ruvia::task<std::string> vpnState(service::middleware::RequestContext& c, std::string_view nodeId);
+    static ruvia::task<EdgeVpnStateDto> vpnState(service::middleware::RequestContext& c, std::string_view nodeId);
 
     static ruvia::task<EdgePageDto> list(
         service::middleware::RequestContext& c,

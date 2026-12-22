@@ -99,10 +99,11 @@ void exchange(int scenario) {
     ruvia::worker_pool loops({ .loop_count_ = 1 });
     loops.start();
     const auto loop = loops.loop(0);
+    service::access::DeliveryResponse restricted;
     std::promise<service::access::DeliveryResponse> resultPromise;
     auto resultFuture = resultPromise.get_future();
     auto task = [&]() -> ruvia::task<void> {
-        service::access::OutboundTransport transport(loop.worker());
+        service::access::OutboundTransport transport(loop.worker(), true);
         service::access::MqttPublisher publisher(transport);
         service::access::delivery::Target target;
         target.id = "test-target";
@@ -113,7 +114,13 @@ void exchange(int scenario) {
         event.id = "test-event";
         event.deviceId = "test";
         event.body = R"({"value":42})";
-        resultPromise.set_value(co_await publisher.publish(target, event, stop.token()));
+        auto response = co_await publisher.publish(target, event, stop.token());
+        if (scenario == 0) {
+            service::access::OutboundTransport publicOnly(loop.worker(), false);
+            service::access::MqttPublisher restrictedPublisher(publicOnly);
+            restricted = co_await restrictedPublisher.publish(target, event, stop.token());
+        }
+        resultPromise.set_value(std::move(response));
     };
     auto submitted = loop.submit(task()).take_value();
     require(resultFuture.wait_for(4s) == std::future_status::ready, "MQTT operation did not respect its deadline");
@@ -126,7 +133,9 @@ void exchange(int scenario) {
         std::rethrow_exception(serverError);
     }
     require(response.error.empty() == (scenario == 0), "MQTT acceptance boundary is not PUBACK");
-    if (scenario == 3) {
+    if (scenario == 0) {
+        require(restricted.error == "Outbound address forbidden by SSRF policy", "public-only MQTT delivery attempted a loopback connection");
+    } else if (scenario == 3) {
         require(response.error == "MQTT publish timed out", "missing PUBACK was not classified as a timeout");
     } else if (scenario == 4) {
         require(response.error == "MQTT publish was cancelled", "off-Worker cancellation did not interrupt an in-flight publish");

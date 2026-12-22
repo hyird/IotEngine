@@ -10,6 +10,7 @@
 #include <ruvia/jwt.h>
 
 #include "service/common/http/http.h"
+#include "service/middleware/auth.h"
 #include "service/modules/system/operations/operations.service.h"
 
 namespace service::system {
@@ -26,9 +27,9 @@ class OperationsController final {
   private:
     static void requireInternalAccess(const ruvia::context& context) {
         const auto& metricsConfig = context.worker_state<service::common::InternalMetricsConfig>();
-        const auto authorization = context.request().header("Authorization");
-        if (authorization && !authorization->empty()) {
-            const auto token = ruvia::extract_bearer_token(*authorization);
+        const auto authorization = service::middleware::authorizationHeader(context);
+        if (!authorization.empty()) {
+            const auto token = ruvia::extract_bearer_token(authorization);
             if (!token || metricsConfig.token.empty() ||
                 !ruvia::constant_time_bytes_equal(*token, metricsConfig.token)) {
                 service::common::fail(service::common::kTokenInvalidErrorCode, "内部访问令牌无效", 401);
@@ -46,13 +47,16 @@ class OperationsController final {
 
     ruvia::task<ruvia::http_response> live(ruvia::context& context) {
         requireInternalAccess(context);
-        co_return context.json_raw(ruvia::static_text("{\"status\":\"alive\"}"));
+        OperationsLiveness result;
+        result.set<"status">("alive");
+        co_return context.json(result);
     }
 
     ruvia::task<ruvia::http_response> ready(ruvia::context& context) {
         requireInternalAccess(context);
-        auto result = co_await OperationsService::readiness(context);
-        co_return context.json_raw(std::move(result.json), { .status_ = result.ready ? ruvia::http_status::ok : ruvia::http_status::service_unavailable });
+        const auto result = co_await OperationsService::readiness(context);
+        const auto status = result.get<"status">().view() == "not_ready" ? ruvia::http_status::service_unavailable : ruvia::http_status::ok;
+        co_return context.json(result, { .status_ = status });
     }
 
     ruvia::task<ruvia::http_response> metrics(ruvia::context& context) {

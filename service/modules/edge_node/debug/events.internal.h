@@ -29,43 +29,39 @@ class EventError final : public std::runtime_error {
     const std::int64_t code;
 };
 
+RUVIA_MODEL(
+    RequestEnvelope,
+    RUVIA_REQUIRED_FIELD(id, ruvia::model_string, RUVIA_UUID("事件编号必须是 UUID")),
+    RUVIA_REQUIRED_FIELD(event, ruvia::model_string, RUVIA_MAX_BYTES(128, "事件名称过长"), RUVIA_PATTERN("^[a-z0-9._]+$", "事件名称无效")),
+    RUVIA_REQUIRED_FIELD(data, ruvia::json_value, RUVIA_NULLABLE)
+);
+
+RUVIA_MODEL(ReplyEnvelope, RUVIA_REQUIRED_FIELD(id, ruvia::model_string), RUVIA_REQUIRED_FIELD(data, ruvia::json_value, RUVIA_NULLABLE));
+RUVIA_MODEL(CancelSubscription, RUVIA_REQUIRED_FIELD(subscriptionId, ruvia::model_string, RUVIA_UUID("订阅编号无效")));
+
+inline bool matchesReply(const ReplyEnvelope& previous, const ruvia::json_value& data) {
+    if (const auto& payload = previous.get<"data">()) {
+        return *payload == data;
+    }
+    return previous.is_null<"data">() && data.is_null();
+}
+
 struct Request final {
     std::string id;
     std::string event;
-    std::string data;
+    ruvia::json_value data;
 
     static Request parse(std::string_view wire) {
-        if (wire.size() > 64U * 1024U) {
-            throw EventError(10002, "消息过大");
-        }
-        const auto value = std::move(ruvia::json_value::parse(wire)).value();
-        if (!value.is_object()) {
-            throw EventError(10002, "消息格式无效");
-        }
-        unsigned fields = 0;
-        const auto validFields = value.for_each_field([&](std::string_view key, const ruvia::json_value&) {
-            const unsigned bit = key == "id" ? 1U : key == "event" ? 2U
-                : key == "data"                                    ? 4U
-                                                                   : 0U;
-            if (!bit || (fields & bit)) {
-                return false;
-            }
-            fields |= bit;
-            return true;
-        });
-        const auto id = value.get<ruvia::model_string>("id").take_value();
-        const auto event = value.get<ruvia::model_string>("event").take_value();
-        const auto data = value.get<ruvia::json_value>("data").take_value();
-        if (!id || !ruvia::uuid::try_parse(id->view()) || !event || event->empty() ||
-            event->view().size() > 128 || !data || !validFields || fields != 7U) {
+        auto envelope = ruvia::parse_json<RequestEnvelope>(wire, { .reject_unknown_fields_ = true });
+        if (!envelope) {
             throw EventError(10002, "事件编号、名称或参数无效");
         }
-        for (const auto c : event->view()) {
-            if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_')) {
-                throw EventError(10002, "事件名称无效");
-            }
-        }
-        return { std::string(id->view()), std::string(event->view()), std::string(data->view()) };
+        // The next socket read can overwrite the entire frame while this operation is pending.
+        return {
+            std::move(*envelope).take<"id">().take_string(),
+            std::move(*envelope).take<"event">().take_string(),
+            std::move(*envelope).take<"data">().value_or(ruvia::json_value{})
+        };
     }
 };
 
@@ -88,7 +84,7 @@ class ConnectionResource {
 using ConnectionResources = std::unordered_map<std::string, std::shared_ptr<ConnectionResource>>;
 
 struct EventResult final {
-    std::string data{ "null" };
+    ruvia::json_value data;
     // Directed live topic that re-invokes a subscription (empty: one reply).
     std::string topic;
     bool identityChanged{};

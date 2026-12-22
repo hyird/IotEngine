@@ -225,13 +225,13 @@ ruvia::task<void> LiveChangeRuntime::relayRuntimeChanges(ruvia::web_worker_conte
         try {
             while (!stop.stop_requested()) {
                 const ruvia::redis_stream_read_view streams[]{ { .stream_ = service::message::live::kChanges, .id_ = cursor } };
-                const auto batches = co_await redis.xread(streams, { .count_ = 256 });
+                auto batches = co_await redis.xread(streams, { .count_ = 256 });
                 if (!batches || batches->empty()) {
                     break;
                 }
                 std::size_t drained = 0;
-                for (const auto& batch : *batches) {
-                    for (const auto& change : batch.entries()) {
+                for (auto& batch : *batches) {
+                    for (auto& change : std::move(batch).take_entries()) {
                         ++drained;
                         const auto fields = change.fields();
                         const auto topic = std::ranges::find_if(fields, [](const auto& field) {
@@ -240,7 +240,7 @@ ruvia::task<void> LiveChangeRuntime::relayRuntimeChanges(ruvia::web_worker_conte
                         if (topic != fields.end() && topic->value() == service::message::live::topic::kRuntimeConfig) {
                             co_await relayConfiguration(context, change.id(), collectorWorkerCount_);
                         }
-                        cursor.assign(change.id());
+                        cursor = std::move(change).take_id();
                     }
                 }
                 if (drained < 256) {

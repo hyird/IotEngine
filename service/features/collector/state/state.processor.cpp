@@ -1,5 +1,7 @@
 #include "service/features/collector/state/state.processor.h"
 
+#include <utility>
+
 #include "service/common/collector/collector.message.h"
 #include "service/common/live/live.message.h"
 #include "service/common/messaging/envelope.h"
@@ -84,19 +86,14 @@ ruvia::task<DeviceRouteOwner> CollectorStateProcessor::bindRoute(const ruvia::re
         ttl
     };
     static const ruvia::redis_script script{ CollectorDeviceRouteRecord::bindScript };
-    const auto reply = co_await redis.eval_script(script, keys, args);
+    auto reply = co_await redis.eval_script(script, keys, args);
     if (reply.kind() != ruvia::redis_value::kind_type::array || reply.array().size() != 3) {
         infra::redis::throwReplyError("bind device route", reply);
     }
-    const auto oldWorker = reply.array()[0].is_string()
-        ? std::string(reply.array()[0].string())
-        : std::string{};
-    const auto oldConnection = reply.array()[1].is_string()
-        ? std::string(reply.array()[1].string())
-        : std::string{};
-    const auto oldInstance = std::string(reply.array()[2].string());
+    auto previous = std::move(reply).take_array();
+    DeviceRouteOwner owner{ std::move(previous[0]).take_string(), std::move(previous[1]).take_string(), std::move(previous[2]).take_string() };
     co_await service::messaging::stream::publishWake(redis, scope, message::wake::kFreshness);
-    co_return DeviceRouteOwner{ oldWorker, oldConnection, oldInstance };
+    co_return owner;
 }
 
 ruvia::task<void> CollectorStateProcessor::markDeviceOffline(const ruvia::redis_executor& redis, const message::RedisChannelScope& scope, std::string_view deviceId, std::string_view connectionId, std::uint64_t sessionEpoch, std::size_t workerIndex, std::string_view workerInstanceId, std::string_view reason, std::string_view instanceId) {

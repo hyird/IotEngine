@@ -1,6 +1,7 @@
 #pragma once
 
 #include <any>
+#include <chrono>
 #include <cstdint>
 #include <initializer_list>
 #include <memory>
@@ -28,6 +29,15 @@
 #include "service/modules/edge_node/edge_node.types.h"
 
 namespace service::edge_node::debug {
+
+inline ruvia::websocket_route_config routeConfig() {
+    return {
+        .lifecycle_ = {
+            .heartbeat_ = { .ping_interval_ = std::chrono::seconds(30), .pong_timeout_ = std::chrono::seconds(15) },
+            .close_handshake_timeout_ = std::chrono::seconds(5) },
+        .max_message_bytes_ = ruvia::protocol_byte_limit::limited(64U * 1024U)
+    };
+}
 
 // Retain verified claims, not the bearer credential. Each operation owns its
 // check across I/O; reauthentication may replace this identity while it waits.
@@ -72,7 +82,7 @@ Body parseEventBody(EventContext& context) {
     if (context.stop.stop_requested()) {
         throw EventError(10002, "操作已取消");
     }
-    auto parsed = ruvia::parse_json<Body>(context.request.data);
+    auto parsed = ruvia::from_json<Body>(context.request.data);
     if (!parsed.has_value()) {
         throw EventError(10001, "事件参数格式无效");
     }
@@ -114,7 +124,7 @@ class DebugConnection final {
   private:
     ruvia::task<void> close(ruvia::websocket_close_options options);
 
-    ruvia::task<void> reply(std::string_view id, std::string_view data, ruvia::stop_token stop = {}, bool error = false);
+    ruvia::task<void> reply(std::string wire, ruvia::stop_token stop = {});
 
     ruvia::task<void> reject(std::string_view id, std::int64_t code, std::string_view message, ruvia::stop_token stop = {});
 

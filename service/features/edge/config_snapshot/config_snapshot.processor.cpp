@@ -517,11 +517,14 @@ ConfigSnapshotPublisher::loadItems(Database& database, std::string_view nodeId, 
     auto capabilityBuilder = database.template repository<Node>().query_builder();
     capabilityBuilder.select({ Node::column<"capability">().select() }).where(Node::column<"id">().to_expr() == service::common::database::uuid(nodeId));
     const auto supported = co_await capabilityBuilder.template get_scalar<std::string>();
-    const auto parsedCapability = ruvia::json_value::parse(supported ? std::string_view(*supported) : std::string_view("{}"));
-    if (!parsedCapability.has_value()) {
-        throw std::runtime_error("invalid edge capability");
+    ruvia::json_value capabilityJson;
+    if (supported) {
+        auto parsedCapability = ruvia::json_value::parse(*supported);
+        if (!parsedCapability) {
+            throw std::runtime_error("invalid edge capability");
+        }
+        capabilityJson = std::move(*parsedCapability);
     }
-    const auto& capabilityJson = parsedCapability.value();
     const auto dtuSupported = capabilityJson.template get<bool>("dtu").take_value();
     const unsigned derivedFunctionLevel = supported ? service::derived::derivedFunctionLevel(capabilityJson) : 0U;
     const bool derivedOutputTypes = capabilityJson.template get<bool>("derivedOutputTypes").take_value().value_or(false);

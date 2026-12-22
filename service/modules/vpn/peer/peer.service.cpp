@@ -28,34 +28,22 @@
 #include "service/modules/vpn/query.internal.h"
 #include "service/modules/vpn/vpn.entity.h"
 #include "service/modules/vpn/vpn.error.h"
-#include "service/utils/json.h"
 #include "service/utils/network.h"
 
 namespace service::vpn {
 
 namespace {
-std::string jsonArray(const std::vector<std::string>& values) {
-    std::string result{ "[" };
-    for (std::size_t index = 0; index < values.size(); ++index) {
-        if (index != 0) {
-            result.push_back(',');
-        }
-        result += service::utils::jsonQuoted(values[index]);
-    }
-    result.push_back(']');
-    return result;
-}
 
 ruvia::task<void> validateAllowedRoutes(
     service::middleware::RequestContext& c,
     std::string_view networkId,
-    const std::vector<std::string>& routes
+    const ruvia::model_array<ruvia::model_string>& routes
 ) {
     if (routes.empty()) {
         co_return;
     }
     for (const auto& route : routes) {
-        if (!service::utils::network::parseCidr(route, 1, 30)) {
+        if (!service::utils::network::parseCidr(route.view(), 1, 30)) {
             service::common::fail(kInvalidRequestErrorCode, "Peer 授权路由 CIDR 无效", 400);
         }
     }
@@ -65,13 +53,13 @@ ruvia::task<void> validateAllowedRoutes(
         .and_where(entities::VpnRouteEntity::column<"enabled">().is_true())
         .and_where(entities::VpnRouteEntity::column<"status">() == "active");
     auto permittedRoutes = co_await queryBuilder.get_scalars<std::string>();
-    std::unordered_set<std::string> allowed;
+    std::unordered_set<std::string_view> allowed;
     allowed.reserve(permittedRoutes.size());
-    for (auto& route : permittedRoutes) {
-        allowed.emplace(std::move(route));
+    for (const auto& route : permittedRoutes) {
+        allowed.emplace(route);
     }
     for (const auto& route : routes) {
-        if (!allowed.contains(route)) {
+        if (!allowed.contains(route.view())) {
             service::common::fail(kPermissionDeniedErrorCode, "Peer 授权路由不属于该 VPN 网络", 403);
         }
     }
@@ -98,7 +86,7 @@ ruvia::task<void> discardEdgePeer(service::middleware::RequestContext& c, std::s
 }
 } // namespace
 
-ruvia::task<std::string> VpnPeerService::list(
+ruvia::task<ruvia::model_array<ruvia::json_value>> VpnPeerService::list(
     service::middleware::RequestContext& c,
     std::optional<std::string_view> networkId,
     std::optional<std::string_view> edgeNodeId
@@ -180,19 +168,13 @@ ruvia::task<std::string> VpnPeerService::create(service::middleware::RequestCont
     if (!overlay) {
         service::common::fail(kConfigCorruptedErrorCode, "VPN 网络 Overlay 配置损坏", 500);
     }
-    std::vector<std::string> allowedRoutes;
-    if (const auto& routes = payload.get<"allowedRoutes">()) {
-        for (const auto& route : *routes) {
-            allowedRoutes.emplace_back(route.view());
-        }
+    const auto& routes = payload.get<"allowedRoutes">();
+    if (routes) {
+        co_await validateAllowedRoutes(c, networkId, *routes);
     }
-    if (allowedRoutes.size() > 64) {
-        service::common::fail(kInvalidRequestErrorCode, "Peer 最多授权 64 条路由", 400);
-    }
-    co_await validateAllowedRoutes(c, networkId, allowedRoutes);
     const bool edge = peerType == "edge";
     const auto status = publicKey.empty() ? "pending" : "active";
-    const auto allowedRoutesJson = jsonArray(allowedRoutes);
+    const auto allowedRoutesJson = routes ? ruvia::to_json(*routes) : ruvia::to_json(ruvia::model_array<ruvia::model_string>{});
     co_await reclaimBeforeAllocation(c, networkId);
 
     struct Allocation final {

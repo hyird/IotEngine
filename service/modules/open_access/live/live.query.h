@@ -5,6 +5,7 @@
 #include <ruvia/context.h>
 #include <ruvia/task.h>
 
+#include "service/common/http/http.h"
 #include "service/common/live/live.message.h"
 #include "service/modules/open_access/authorization/session.types.h"
 
@@ -20,10 +21,11 @@ class AccessLiveQuery final {
     static ruvia::task<void> serve(ruvia::context& context, View view);
 
   private:
-    explicit AccessLiveQuery(ruvia::context& context, View view);
+    explicit AccessLiveQuery(View view) : view_(view) {}
+
     [[nodiscard]] bool relevant(const service::message::live::ChangeSet& changes) const;
-    ruvia::task<std::string> read(ruvia::context& context) const;
-    ruvia::task<std::string> snapshot(ruvia::context& context, bool reauthorize);
+    ruvia::task<ruvia::json_value> read(ruvia::context& context) const;
+    ruvia::task<service::common::DataResponse<ruvia::json_value>> snapshot(ruvia::context& context, bool reauthorize);
 
     View view_;
     std::string deviceId_;

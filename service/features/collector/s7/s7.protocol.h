@@ -9,10 +9,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
-#include <iomanip>
 #include <map>
 #include <optional>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -22,7 +20,6 @@
 #include "service/features/collector/collector.protocol.h"
 #include "service/features/collector/register_value/register_value.protocol.h"
 #include "service/features/collector/scheduling/scheduling.protocol.h"
-#include "service/utils/json.h"
 
 namespace service::collector::s7 {
 
@@ -71,50 +68,43 @@ inline std::uint64_t be64(std::span<const std::uint8_t> bytes) {
     return register_value::readBe64(bytes);
 }
 
-inline std::string decimalJson(double value, const ElementDefinition& element) {
-    return register_value::decimalJson(value, element);
-}
-
 inline std::optional<std::string> decodeJson(std::span<const std::uint8_t> bytes, const ElementDefinition& element) {
     if (element.dataType == "BOOL") {
         if (bytes.empty()) {
             return std::nullopt;
         }
         const auto bit = static_cast<unsigned>(std::clamp<std::int64_t>(element.startBit, 0, 7));
-        return (bytes[0] & (1U << bit)) != 0 ? "1" : "0";
+        return ruvia::to_json((bytes[0] & (1U << bit)) != 0 ? 1 : 0);
     }
     if ((element.dataType == "BYTE" || element.dataType == "UINT8") && !bytes.empty()) {
-        return std::to_string(bytes[0]);
+        return ruvia::to_json(bytes[0]);
     }
     if (element.dataType == "INT8" && !bytes.empty()) {
-        return std::to_string(static_cast<std::int8_t>(bytes[0]));
+        return ruvia::to_json(static_cast<std::int8_t>(bytes[0]));
     }
     if ((element.dataType == "WORD" || element.dataType == "UINT16") && bytes.size() >= 2) {
-        return std::to_string(be16(bytes, 0));
+        return ruvia::to_json(be16(bytes, 0));
     }
     if (element.dataType == "INT16" && bytes.size() >= 2) {
-        return std::to_string(static_cast<std::int16_t>(be16(bytes, 0)));
+        return ruvia::to_json(static_cast<std::int16_t>(be16(bytes, 0)));
     }
     if ((element.dataType == "DWORD" || element.dataType == "UINT32") && bytes.size() >= 4) {
-        return std::to_string(be32(bytes));
+        return ruvia::to_json(be32(bytes));
     }
     if (element.dataType == "INT32" && bytes.size() >= 4) {
-        return std::to_string(static_cast<std::int32_t>(be32(bytes)));
+        return ruvia::to_json(static_cast<std::int32_t>(be32(bytes)));
     }
     if ((element.dataType == "REAL" || element.dataType == "FLOAT" ||
          element.dataType == "FLOAT32") &&
         bytes.size() >= 4) {
-        return decimalJson(std::bit_cast<float>(be32(bytes)), element);
+        return register_value::decimalJson(std::bit_cast<float>(be32(bytes)), element);
     }
     if (element.dataType == "LREAL" && bytes.size() >= 8) {
-        return decimalJson(std::bit_cast<double>(be64(bytes)), element);
+        return register_value::decimalJson(std::bit_cast<double>(be64(bytes)), element);
     }
     if (element.dataType == "STRING" && !bytes.empty()) {
-        std::string value(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-        if (const auto zero = value.find('\0'); zero != std::string::npos) {
-            value.resize(zero);
-        }
-        return service::utils::jsonQuoted(value);
+        const std::string_view value(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+        return ruvia::to_json(ruvia::model_string(value.substr(0, value.find('\0'))));
     }
     return std::nullopt;
 }

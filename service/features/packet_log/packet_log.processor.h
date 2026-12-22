@@ -2,6 +2,7 @@
 
 #include <tuple>
 
+#include <ruvia/model_json.h>
 #include <ruvia/redis_executor.h>
 
 #include "service/common/live/live.message.h"
@@ -13,7 +14,6 @@
 #include "service/features/packet_log/packet_log.entity.h"
 #include "service/infra/redis/commands.h"
 #include "service/infra/worker/uuid_v7.h"
-#include "service/utils/json.h"
 
 namespace service::packet_log {
 class DebugPacketProcessor {
@@ -100,29 +100,8 @@ local ranks={
     parse_status={pending=1,success=2,failed=2,not_applicable=2}
 }
 local changed=false
-if fields.parsed_json and fields.parsed_json~='' then
-    local valid,incoming=pcall(cjson.decode,fields.parsed_json)
-    if not valid or type(incoming)~='table' or type(incoming.values)~='table' then
-        return redis.error_reply('invalid debug parsed values')
-    end
-    local parsed={}
-    local stored=redis.call('HGETALL',packet)
-    for i=1,#stored,2 do
-        if string.sub(stored[i],1,13)=='parsed_value:' then parsed[string.sub(stored[i],14)]=stored[i+1] end
-    end
-    for name,value in pairs(fields) do
-        if string.sub(name,1,13)=='parsed_value:' then parsed[string.sub(name,14)]=value end
-    end
-    local names={}
-    for name,_ in pairs(parsed) do names[#names+1]=name end
-    table.sort(names)
-    local values={}
-    for _,name in ipairs(names) do values[#values+1]=cjson.encode(name)..':'..parsed[name] end
-    incoming.values=nil
-    local metadata=cjson.encode(incoming)
-    fields.parsed_json=string.sub(metadata,1,-2)..(metadata=='{}' and '' or ',')..'"values":{'..table.concat(values,',')..'}}'
-
-end
+-- Keep each point as its original JSON token. The reader combines the hash
+-- snapshot with the last report's metadata without Lua numeric conversions.
 local fragment='fragment:'..(fields.offset or '0')
 if hasPayload then
     local offset=tonumber(fields.offset)
@@ -239,7 +218,7 @@ return changed and 1 or 0
             }
             const bool valid = values->for_each_field(
                 [&](std::string_view name, const ruvia::json_value& value) {
-                    parsedFields.push_back("parsed_value:" + std::string(name));
+                    parsedFields.push_back(std::string(message::packet_log::kParsedValuePrefix).append(name));
                     parsedFields.emplace_back(value.view());
                     return true;
                 }

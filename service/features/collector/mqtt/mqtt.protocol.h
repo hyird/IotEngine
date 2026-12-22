@@ -93,13 +93,13 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
             node->value = std::move(jsonValue);
         }
 
-        std::string json(bool object = false) const {
+        std::string json(bool object = false) && {
             if (!value.empty()) {
-                return value;
+                return std::move(value);
             }
-            std::map<std::size_t, const PayloadObject*> indexes;
+            std::map<std::size_t, PayloadObject*> indexes;
             if (!object && !fields.empty()) {
-                for (const auto& [key, child] : fields) {
+                for (auto& [key, child] : fields) {
                     const auto index = ruvia::parse_integer<std::size_t>(key);
                     if (!index || (key.size() > 1 && key.front() == '0')) {
                         object = true;
@@ -112,24 +112,19 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
                 }
             }
             if (!object && !indexes.empty()) {
-                std::string result = "[";
-                for (std::size_t i = 0; i <= indexes.rbegin()->first; ++i) {
-                    if (i) {
-                        result += ',';
-                    }
-                    const auto child = indexes.find(i);
-                    result += child == indexes.end() ? "null" : child->second->json();
+                ruvia::model_array<ruvia::json_value> result;
+                result.resize(indexes.rbegin()->first + 1);
+                for (const auto& [index, child] : indexes) {
+                    result[index] = ruvia::json_value::parse(std::move(*child).json()).value();
                 }
-                return result + ']';
+                return ruvia::to_json(result);
             }
-            std::string result = "{";
-            for (const auto& [key, child] : fields) {
-                if (result.size() > 1) {
-                    result += ',';
-                }
-                result += service::utils::jsonQuoted(key) + ':' + child.json();
+            ruvia::model_map<ruvia::json_value> result;
+            result.reserve(fields.size());
+            for (auto& [key, child] : fields) {
+                result.insert_or_assign(key, ruvia::json_value::parse(std::move(child).json()).value());
             }
-            return result + '}';
+            return ruvia::to_json(result);
         }
     };
 

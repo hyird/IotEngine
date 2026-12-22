@@ -16,7 +16,7 @@ class ProtocolExternalIoService final {
   public:
     // Historical IO schemes were authored for the sole supported ECM30 layout.
     // Expose that model explicitly while retaining unknown JSON fields and point IDs.
-    static std::string externalIoConfigJson(std::string_view text);
+    static ruvia::json_value externalIoConfigJson(ruvia::json_value config);
 
     static ruvia::model_array<ExternalIoHardwareModel> externalIoModels();
 

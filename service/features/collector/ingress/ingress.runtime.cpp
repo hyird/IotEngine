@@ -24,13 +24,14 @@ void IngressQueue::push(ConnectionEvent event) {
 }
 
 void IngressQueue::startDrain() {
-    if (!draining_) {
-        draining_ = true;
-        scope_.spawn(drain());
+    if (ruvia::lane_lease lease{ draining_ }) {
+        scope_.spawn(drain(std::move(lease)));
     }
 }
 
-ruvia::task<void> IngressQueue::drain() {
+ruvia::task<void> IngressQueue::drain(ruvia::lane_lease lease) {
+    // 在 final_suspend 之前释放，避免等待任务组回收帧时漏掉新入队的事件。
+    const auto active = std::move(lease);
     while (!work_.empty()) {
         auto item = std::move(work_.front());
         work_.pop_front();
@@ -40,7 +41,6 @@ ruvia::task<void> IngressQueue::drain() {
             co_await event_(std::get<ConnectionEvent>(std::move(item)));
         }
     }
-    draining_ = false;
 }
 
 void IngressQueue::stop() noexcept {

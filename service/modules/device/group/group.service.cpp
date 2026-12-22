@@ -12,7 +12,7 @@
 #include <ruvia/db_pg_repository.h>
 #include <ruvia/db_query.h>
 #include <ruvia/db_repository.h>
-#include <ruvia/model_json.h>
+#include <ruvia/entity_interop.h>
 
 #include "service/common/database/expression.h"
 #include "service/common/http/http.h"
@@ -107,8 +107,10 @@ ruvia::task<ruvia::model_boxed_array<DeviceGroupItemDto>> DeviceGroupService::li
     queryBuilder.select({ { "id", sql::text(entities::DeviceGroupEntity::column<"id">("g").to_expr()) }, entities::DeviceGroupEntity::column<"name">("g").select(), { "parent_id", ruvia::db_expr::coalesce({ sql::text(entities::DeviceGroupEntity::column<"parent_id">("g").to_expr()), ruvia::db_expr::value("") }) }, entities::DeviceGroupEntity::column<"status">("g").select(), entities::DeviceGroupEntity::column<"sort_order">("g").select(), entities::DeviceGroupEntity::column<"remark">("g").coalesce(""), { "device_count", ruvia::db_expr::table_column("g", "device_count") }, { "created_at", ruvia::db_expr::call("iot_utc_timestamp", { entities::DeviceGroupEntity::column<"created_at">("g").to_expr() }) }, { "updated_at", ruvia::db_expr::call("iot_utc_timestamp", { entities::DeviceGroupEntity::column<"updated_at">("g").to_expr() }) }, { "created_by", sql::text(entities::DeviceGroupEntity::column<"created_by">("g").to_expr()) } }).order_by(entities::DeviceGroupEntity::column<"sort_order">("g").asc()).add_order_by(entities::DeviceGroupEntity::column<"id">("g").asc());
     const auto rows = co_await queryBuilder.get_many<entities::DeviceGroupDetails>();
     ruvia::model_boxed_array<DeviceGroupItemDto> result{};
+    result.reserve(rows.size());
     for (const auto& row : rows) {
-        result.emplace_back().set<"id">(row.get<"id">()).set<"name">(row.get<"name">()).set<"parentId">(row.get<"parent_id">()).set<"status">(row.get<"status">()).set<"sortOrder">(row.get<"sort_order">()).set<"remark">(row.get<"remark">()).set<"deviceCount">(row.get<"device_count">()).set<"createdAt">(row.get<"created_at">()).set<"updatedAt">(row.get<"updated_at">()).set<"canShare">(actor.canGroupShare && DeviceAccessPolicy::ownsGroup(actor, row.get<"created_by">()));
+        result.emplace_back(ruvia::from_entity<DeviceGroupItemDto>(row))
+            .set<"canShare">(actor.canGroupShare && DeviceAccessPolicy::ownsGroup(actor, row.get<"created_by">()));
     }
     co_return result;
 }
@@ -116,19 +118,20 @@ ruvia::task<ruvia::model_boxed_array<DeviceGroupItemDto>> DeviceGroupService::li
 ruvia::task<void> DeviceGroupService::create(service::middleware::RequestContext& c, const CreateDeviceGroupBody& body) {
     co_await validateParent(c, body.get<"parentId">(), std::nullopt);
     const auto id = service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>());
-    const std::string name(body.get<"name">().view());
-    const std::string parentId = body.get<"parentId">() ? std::string(body.get<"parentId">()->view()) : "";
-    const std::string status = body.get<"status">() ? std::string(body.get<"status">()->view()) : "enabled";
-    const std::int64_t sortOrder =
-        body.get<"sortOrder">() ? static_cast<std::int64_t>(*body.get<"sortOrder">()) : 0;
-    const std::string remark = body.get<"remark">() ? std::string(body.get<"remark">()->view()) : "";
-    co_await db(c).in_transaction([&c, &id, &name, &parentId, &status, sortOrder, &remark](ruvia::db_transaction& transaction) -> ruvia::task<void> {
-        const std::array<std::string_view, 7> insertColumns{ entities::DeviceGroupEntity::column_name<"id">(), entities::DeviceGroupEntity::column_name<"name">(), entities::DeviceGroupEntity::column_name<"parent_id">(), entities::DeviceGroupEntity::column_name<"status">(), entities::DeviceGroupEntity::column_name<"sort_order">(), entities::DeviceGroupEntity::column_name<"remark">(), entities::DeviceGroupEntity::column_name<"created_by">() };
-        auto insertBuilder = transaction.repository<entities::DeviceGroupEntity>().insert_builder();
-        ruvia::db_values_builder insertValues(insertColumns);
-        insertValues.row({ sql::uuid(id), ruvia::db_expr::value(name), sql::nullableUuid(parentId), ruvia::db_expr::value(status), ruvia::db_expr::value(sortOrder), ruvia::db_expr::null_if(sql::text(ruvia::db_expr::value(remark)), ruvia::db_expr::value("")), sql::uuid(c.userId) });
-        insertBuilder.insert_from(insertColumns, insertValues.query());
-        (void)co_await insertBuilder.execute();
+    co_await db(c).in_transaction([&c, &id, &body](ruvia::db_transaction& transaction) -> ruvia::task<void> {
+        entities::DeviceGroupEntity group;
+        ruvia::apply_model_patch(group, body);
+        group.set<"id">(id).set<"created_by">(c.userId);
+        if (const auto& parent = body.get<"parentId">(); parent && !parent->view().empty()) {
+            group.set<"parent_id">(*parent);
+        }
+        if (const auto sort = body.get<"sortOrder">()) {
+            group.set<"sort_order">(*sort);
+        }
+        if (group.has_value<"remark">() && group.get<"remark">().empty()) {
+            group.set_null<"remark">();
+        }
+        (void)co_await transaction.repository<entities::DeviceGroupEntity>().insert(group);
         co_await service::auth::ResourceAcl::grantCreatorManage(
             transaction,
             c.worker_state<service::common::UuidV7State>(),
@@ -144,32 +147,27 @@ ruvia::task<void> DeviceGroupService::update(service::middleware::RequestContext
     co_await requireGroupManageOwner(c, id);
     co_await validateParent(c, body.get<"parentId">(), id);
 
-    auto updateBuilder = db(c).repository<entities::DeviceGroupEntity>().update_builder();
-
-    bool changed = false;
-    const auto assign = [&](std::string_view column, const ruvia::db_expr& value) {
-        updateBuilder.set(ruvia::db_assignment{ column, value });
-        changed = true;
-    };
-    if (body.get<"name">()) {
-        assign("name", ruvia::db_expr::value(body.get<"name">()->view()));
+    using Group = entities::DeviceGroupEntity;
+    Group changes;
+    ruvia::apply_model_patch(changes, body);
+    if (const auto sort = body.get<"sortOrder">()) {
+        changes.set<"sort_order">(*sort);
     }
-    if (body.get<"parentId">()) {
-        assign("parent_id", sql::nullableUuid(body.get<"parentId">()->view()));
+    if (changes.has_value<"remark">() && changes.get<"remark">().empty()) {
+        changes.set_null<"remark">();
     }
-    if (body.get<"status">()) {
-        assign("status", ruvia::db_expr::value(body.get<"status">()->view()));
-    }
-    if (body.get<"sortOrder">()) {
-        assign("sort_order", ruvia::db_expr::value(static_cast<std::int64_t>(*body.get<"sortOrder">())));
-    }
-    if (body.get<"remark">()) {
-        assign("remark", ruvia::db_expr::null_if(sql::text(ruvia::db_expr::value(body.get<"remark">()->view())), ruvia::db_expr::value("")));
-    }
-    if (!changed) {
+    const auto& parent = body.get<"parentId">();
+    if (!changes.is_dirty() && !parent) {
         co_return;
     }
-    updateBuilder.set(entities::DeviceGroupEntity::column<"updated_at">().set_now()).where(ruvia::db_expr::column(entities::DeviceGroupEntity::column_name<"id">()) == sql::uuid(id));
+    auto updateBuilder = db(c).repository<Group>().update_builder();
+    if (changes.is_dirty()) {
+        updateBuilder.set(changes);
+    }
+    if (parent) {
+        updateBuilder.set(Group::column<"parent_id">().set_null_if_empty(parent->view()));
+    }
+    updateBuilder.set(Group::column<"updated_at">().set_now()).where(Group::column<"id">() == id);
     (void)co_await updateBuilder.execute();
     co_await service::system::OutboxService::notifyCommitted(c);
 }

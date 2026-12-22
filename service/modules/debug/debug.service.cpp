@@ -6,6 +6,8 @@
 #include <string_view>
 #include <utility>
 
+#include <ruvia/model_json.h>
+
 #include "service/common/collector/collector.message.h"
 #include "service/common/packet_log/packet_log.message.h"
 #include "service/infra/redis/commands.h"
@@ -73,6 +75,8 @@ ruvia::task<ruvia::model_boxed_array<DebugAcquisitionDto>> packets(ruvia::redis_
             std::string eventId(packetRow.array()[0].string());
             auto& packet = packets.emplace_back();
             packet.set<"id">(eventId);
+            std::string_view report;
+            ruvia::model_map<ruvia::json_value> points;
             for (std::size_t index = 0; index + 1 < fields.size(); index += 2) {
                 const auto name = fields[index].string();
                 const auto value = fields[index + 1].string();
@@ -107,8 +111,15 @@ ruvia::task<ruvia::model_boxed_array<DebugAcquisitionDto>> packets(ruvia::redis_
                 } else if (name == "reason") {
                     packet.set<"reason">(value);
                 } else if (name == "parsed_json") {
-                    packet.set<"parsedJson">(value);
+                    report = value;
+                } else if (name.starts_with(message::packet_log::kParsedValuePrefix)) {
+                    points.insert_or_assign(name.substr(message::packet_log::kParsedValuePrefix.size()), ruvia::json_value::parse(value).value());
                 }
+            }
+            if (!report.empty()) {
+                auto document = ruvia::parse_json<ruvia::model_map<ruvia::json_value>>(report).value();
+                document.insert_or_assign("values", ruvia::json_value::parse(ruvia::to_json(points)).value());
+                packet.set<"parsedJson">(ruvia::to_json(document));
             }
         }
         acquisition.set<"packets">(std::move(packets));

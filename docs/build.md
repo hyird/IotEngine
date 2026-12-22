@@ -168,7 +168,11 @@ SQL 实体使用 `column<"字段">()` 构造条件和赋值，纯列名通过 `c
 独立 PostgreSQL、Redis 和 HTTP 客户端统一通过 `executor()` 获取操作能力。应用通过 `app.install(ruvia::use_db(...))`、`app.install(ruvia::use_redis(...))` 和 `app.install(ruvia::use_http_client(...))` 注册，每个 Worker 持有独立客户端；请求与 Worker 上下文使用 `ruvia::db(host)`、`ruvia::redis(host)`。公网 IP 查询和媒体代理显式禁用默认重定向，分别保持拒绝 302 与原样透传 302 的契约。
 句柄及结果在所属客户端释放前销毁，客户端在所属 `event_loop_ref` 等待 `shutdown()` 后再关闭线程。Collector event loop 借用一个单线程阻塞池解析 `REDIS_HOST` 等 DNS 主机名，Ruvia 拒绝在无阻塞池的 loop 上为 DNS 主机构造客户端；该池在 loop 全部 join 后再 join。
 `event_loop_ref::submit()` 返回提交结果，接受后提取 `root_task`，完成或异常通过 `std::move(task).take_value()` 消费。应用通过 `set_workers(config)` 配置 Worker 数量，`worker_refs()` 取得 Worker 列表，并显式安装进程信号处理。Worker 内合并唤醒与单次完成通知通过 `service/infra/worker/` 的 `WakeLatch` / `makeWorkerCompletion`（基于公开 `ruvia::pool_lease_scheduler`）实现，不再使用已移除的 `channel` / `one_shot`。
-JWT 验证通过 `verify_jwt()` 的结果判断令牌错误，再读取已验证的 payload；失败保持既有认证错误契约。固件上传通过 `context::body_stream()` 分块读取；媒体 POST 用 `read_body()` 获取正文。HTTP 客户端通过 `send()`、`bytes()` 和 `body().pipe_to()` 的结果判断发送、缓冲读取和流式转发是否成功。WebSocket 升级后，处理器接收 `upgraded_context&` 与 `websocket&`，继续在接入 Worker 上复核权限。
+JWT 通过 `verify_jwt_claims` 校验签名和自定义字段；失败保持既有认证错误契约。固件上传通过 `context::body_stream()` 分块读取；媒体 POST 用 `read_body()` 获取正文。HTTP 客户端通过 `send()`、`bytes()` 和 `body().pipe_to()` 的结果判断发送、缓冲读取和流式转发是否成功。WebSocket 升级后，处理器接收 `upgraded_context&` 与 `websocket&`，继续在接入 Worker 上复核权限。
+
+`PUBLIC_IP_ENDPOINT`、开放接入 Webhook 与 MQTT 推送在连接前逐个校验 DNS 解析地址。默认禁止私网、回环、CGNAT 和 IPv6 ULA；内网部署须显式设置 `IOT_ALLOW_PRIVATE_OUTBOUND=true`。此开关不放行未指定地址、链路本地或组播地址。Webhook 不跟随重定向。自定义请求头不得重名（忽略大小写），值不得含制表符。
+
+认证入口拒绝重复凭证。Edge 调试 WebSocket 单条消息上限为 64 KiB，分片合并或解压后超限以 `1009` 断开。调试信封拒绝未知字段和重复字段。
 
 ### Worker 装配与启动认领
 

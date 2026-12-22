@@ -1,10 +1,8 @@
 #include "service/modules/edge_node/network/network.service.h"
 
-#include <array>
 #include <cstdint>
 #include <edge.pb.h>
 #include <optional>
-#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -18,7 +16,6 @@
 #include <ruvia/db_repository.h>
 #include <ruvia/decimal_text.h>
 
-#include "service/common/database/expression.h"
 #include "service/common/edge/edge.message.h"
 #include "service/common/http/http.h"
 #include "service/common/types/uuid.h"
@@ -37,6 +34,8 @@ namespace module_pb = ::iot::edge::v1;
 namespace {
 
 using Type = ruvia::db_data_type;
+
+RUVIA_MODEL(NetworkTaskRequest, RUVIA_REQUIRED_FIELD(interfaceCount, std::int64_t), RUVIA_OPTIONAL_FIELD(uplinkPreference, ruvia::model_string), RUVIA_OPTIONAL_FIELD(switchMode, bool));
 
 bool ipv4(std::string_view input, std::uint32_t& output) {
     output = 0;
@@ -214,28 +213,17 @@ ruvia::task<void> createNetworkTaskAndQueue(
     std::string_view uplinkPreference,
     const module_pb::NetworkConfigRequest& request
 ) {
-    using service::common::database::boolean;
-    using service::common::database::text;
-    std::array<ruvia::db_expr, 6> fields{
-        text("interfaceCount"),
-        ruvia::db_expr::value(request.interfaces_size()).cast(Type::big_int),
-    };
-    std::size_t fieldCount = 2;
+    NetworkTaskRequest metadata;
+    metadata.set<"interfaceCount">(request.interfaces_size());
     if (!uplinkPreference.empty()) {
-        fields[fieldCount++] = text("uplinkPreference");
-        fields[fieldCount++] = text(uplinkPreference);
+        metadata.set<"uplinkPreference">(uplinkPreference);
     }
     if (request.switch_mode()) {
-        fields[fieldCount++] = text("switchMode");
-        fields[fieldCount++] = boolean(true);
+        metadata.set<"switchMode">(true);
     }
-    const auto requestJson = ruvia::pg_expr::jsonb_build_object(std::span(fields).first(fieldCount));
-    const std::array<std::string_view, 5> queryColumns{ entities::EdgeTaskEntity::column_name<"id">(), entities::EdgeTaskEntity::column_name<"node_id">(), entities::EdgeTaskEntity::column_name<"task_type">(), entities::EdgeTaskEntity::column_name<"request">(), entities::EdgeTaskEntity::column_name<"created_by">() };
-    auto queryBuilder = db(c).repository<entities::EdgeTaskEntity>().insert_builder();
-    ruvia::db_values_builder queryValues(queryColumns);
-    queryValues.row({ ruvia::db_expr::value(taskId).cast(Type::uuid), ruvia::db_expr::value(nodeId).cast(Type::uuid), ruvia::db_expr::value("network"), requestJson, ruvia::db_expr::value(c.userId).cast(Type::uuid) });
-    queryBuilder.insert_from(queryColumns, queryValues.query());
-    (void)co_await queryBuilder.execute();
+    entities::EdgeTaskEntity task;
+    task.set<"id">(taskId).set<"node_id">(nodeId).set<"task_type">("network").set<"request">(ruvia::to_json(metadata)).set<"created_by">(c.userId);
+    (void)co_await db(c).repository<entities::EdgeTaskEntity>().insert(task);
     co_await service::system::OutboxService::notifyCommitted(c);
     co_await EdgeOperationService::queueControl(c, nodeId, service::message::edge::NodeOperation::QueueNetwork, request);
 }

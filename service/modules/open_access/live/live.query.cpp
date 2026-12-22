@@ -58,12 +58,6 @@ QuerySpec describe(AccessLiveQuery::View view) {
 
 } // namespace
 
-AccessLiveQuery::AccessLiveQuery(ruvia::context& context, View view) : view_(view) {
-    if (describe(view).byDevice) {
-        deviceId_ = service::utils::trim(context.request().query("deviceId").value_or(""));
-    }
-}
-
 bool AccessLiveQuery::relevant(const service::message::live::ChangeSet& changes) const {
     const auto spec = describe(view_);
     for (const auto name : spec.topics) {
@@ -84,21 +78,21 @@ bool AccessLiveQuery::relevant(const service::message::live::ChangeSet& changes)
     return false;
 }
 
-ruvia::task<std::string> AccessLiveQuery::read(ruvia::context& context) const {
+ruvia::task<ruvia::json_value> AccessLiveQuery::read(ruvia::context& context) const {
     switch (view_) {
         case View::Devices:
-            return ExternalQueryService::devices(context, session_);
+            co_return ruvia::json_value::parse(co_await ExternalQueryService::devices(context, session_)).value();
         case View::Realtime:
-            return ExternalQueryService::realtime(context, session_, deviceId_);
+            co_return co_await ExternalQueryService::realtime(context, session_, deviceId_);
         case View::History:
-            return ExternalHistoryService::history(context, session_, deviceId_);
+            co_return ruvia::json_value::parse(co_await ExternalHistoryService::history(context, session_, deviceId_)).value();
         case View::Alerts:
-            return ExternalQueryService::alerts(context, session_);
+            co_return ruvia::json_value::parse(co_await ExternalQueryService::alerts(context, session_)).value();
     }
     throw std::logic_error("invalid open access view");
 }
 
-ruvia::task<std::string> AccessLiveQuery::snapshot(ruvia::context& context, bool reauthorize) {
+ruvia::task<service::common::DataResponse<ruvia::json_value>> AccessLiveQuery::snapshot(ruvia::context& context, bool reauthorize) {
     const auto spec = describe(view_);
     if (reauthorize) {
         session_ = co_await AccessAuthorizationService::authenticate(context, spec.scope);
@@ -106,12 +100,15 @@ ruvia::task<std::string> AccessLiveQuery::snapshot(ruvia::context& context, bool
     if (session_.expiresAtMs > 0 && session_.expiresAtMs <= service::message::utcNowMilliseconds()) {
         service::common::fail(kUnauthorizedErrorCode, "AccessKey 已过期", 401);
     }
-    const auto data = co_await read(context);
+    if (!audited_ && spec.byDevice) {
+        deviceId_ = service::utils::trim(ExternalQueryService::parameter(context.request(), "deviceId"));
+    }
+    auto data = co_await read(context);
     if (!audited_) {
-        co_await AccessLogService::audit(context, spec.action, session_, deviceId_, data);
+        co_await AccessLogService::audit(context, spec.action, session_, deviceId_, data.view());
         audited_ = true;
     }
-    co_return service::middleware::dataJson(data);
+    co_return service::common::dataResponse(std::move(data));
 }
 
 // The coroutine frame owns one query and its authorization for the full request.
@@ -120,11 +117,11 @@ ruvia::task<void> AccessLiveQuery::serve(ruvia::context& context, View view) {
     if (!mediaType) {
         service::common::fail(service::common::kNotAcceptableErrorCode, "This query requires text/event-stream", 406);
     }
-    AccessLiveQuery query(context, view);
+    AccessLiveQuery query(view);
     if (*mediaType == "application/json") {
         auto body = co_await query.snapshot(context, true);
         const ruvia::http_header_view headers[]{ { "Cache-Control", "no-store" }, { "Vary", "Accept" }, { "X-Snapshot-Topic", topic::kAccess }, { "X-Snapshot-Coalesce-Ms", "0" } };
-        context.respond(context.json_raw(std::move(body), { .headers_ = headers }));
+        context.respond(context.json(body, { .headers_ = headers }));
         co_return;
     }
     const auto names = describe(view).topics;
@@ -133,15 +130,15 @@ ruvia::task<void> AccessLiveQuery::serve(ruvia::context& context, View view) {
     middleware::LiveChannel channel{
         "snapshot",
         std::move(topics),
-        [&query](middleware::RequestContext& request) {
-            return query.snapshot(request.connection(), true);
+        [&query](middleware::RequestContext& request) -> ruvia::task<std::string> {
+            co_return ruvia::to_json(co_await query.snapshot(request.connection(), true));
         },
         [&query](middleware::RequestContext& request, const message::live::ChangeSet& changes) -> ruvia::task<std::optional<std::string>> {
             const bool reauthorize = changes.find(topic::kAccess) != nullptr;
             if (!reauthorize && !query.relevant(changes)) {
                 co_return std::nullopt;
             }
-            co_return co_await query.snapshot(request.connection(), reauthorize);
+            co_return ruvia::to_json(co_await query.snapshot(request.connection(), reauthorize));
         }
     };
     middleware::SnapshotStream policy{

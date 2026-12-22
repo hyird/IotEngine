@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -12,8 +13,6 @@
 
 #include <ruvia/redis_executor.h>
 #include <ruvia/task.h>
-
-#include "service/common/messaging/stream.h"
 
 namespace service::infra::redis {
 
@@ -53,32 +52,6 @@ void requirePipelineSuccess(std::string_view operation, const Replies& replies) 
     }
 }
 
-// ---- Hash 状态 ----
-
-template <typename Redis>
-ruvia::task<void> writeHashFields(const Redis& redis, std::string_view key, const std::vector<service::message::StreamField>& fields) {
-    if (fields.empty()) {
-        co_return;
-    }
-    std::vector<std::pair<std::string_view, std::string_view>> entries;
-    entries.reserve(fields.size());
-    for (const auto& field : fields) {
-        entries.emplace_back(field.name, field.value);
-    }
-    (void)co_await redis.hset(key, entries);
-}
-
-template <typename Redis>
-ruvia::task<std::vector<service::message::StreamField>> hashEntries(const Redis& redis, std::string_view key) {
-    auto entries = co_await redis.hget_all(key);
-    std::vector<service::message::StreamField> result;
-    result.reserve(entries.size());
-    for (auto& entry : entries) {
-        result.push_back({ std::move(entry).take_key(), std::move(entry).take_value() });
-    }
-    co_return result;
-}
-
 // ---- SCAN ----
 
 template <typename Redis>
@@ -86,10 +59,14 @@ ruvia::task<std::vector<std::string>> scanMatchingKeys(const Redis& redis, std::
     std::vector<std::string> result;
     ruvia::redis_scan_options options{ .match_ = pattern, .count_ = 100 };
     do {
-        const auto page = co_await redis.scan(options);
-        const auto entries = page.entries();
-        result.insert(result.end(), entries.begin(), entries.end());
+        auto page = co_await redis.scan(options);
         options.cursor_ = page.next_cursor();
+        auto entries = std::move(page).take_entries();
+        if (result.empty()) {
+            result = std::move(entries);
+        } else {
+            result.insert(result.end(), std::make_move_iterator(entries.begin()), std::make_move_iterator(entries.end()));
+        }
     } while (options.cursor_);
     co_return result;
 }

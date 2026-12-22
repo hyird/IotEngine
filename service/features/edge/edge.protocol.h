@@ -2,16 +2,12 @@
 
 #include <array>
 #include <cctype>
-#include <charconv>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <edge.pb.h>
 #include <google/protobuf/descriptor.h>
 #include <google/protobuf/message.h>
-#include <locale>
 #include <nanopb.pb.h>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -21,7 +17,6 @@
 
 #include "service/common/edge/edge.message.h"
 #include "service/common/types/uuid.h"
-#include "service/utils/json.h"
 #include "service/utils/number.h"
 
 #ifdef GetMessage
@@ -37,8 +32,6 @@ namespace service::edge::protocol {
 class TelemetryValues final {
   public:
     static std::string protocolName(pb::Protocol value);
-
-    static std::string scalarJson(const pb::ScalarValue& value);
 
     static std::string scalarKind(const pb::ScalarValue& value);
 

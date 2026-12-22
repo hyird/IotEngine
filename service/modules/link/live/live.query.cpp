@@ -64,7 +64,7 @@ ruvia::task<std::optional<std::string>> LinkLiveQuery::update(service::middlewar
 ruvia::task<std::string> LinkLiveQuery::packets(service::middleware::RequestContext& request) {
     debugAuthorized_ = false;
     co_await service::middleware::requirePermission(request, "iot:link:edit");
-    auto payload = service::middleware::modelJson(service::common::ok<LinkDebugPacketsResponse>(co_await LinkDebugService::packets(request, debugLinkId_)));
+    auto payload = ruvia::to_json(service::common::ok<LinkDebugPacketsResponse>(co_await LinkDebugService::packets(request, debugLinkId_)));
     debugAuthorized_ = true;
     co_return payload;
 }

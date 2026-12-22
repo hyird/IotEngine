@@ -24,6 +24,11 @@
 #include "service/modules/edge_node/edge_node.tables.entity.h"
 
 namespace service::edge {
+namespace {
+
+RUVIA_MODEL(IoTimeoutResult, RUVIA_REQUIRED_FIELD(message, ruvia::model_string));
+
+} // namespace
 
 ruvia::task<std::optional<std::chrono::milliseconds>> NodeCommandDispatcher::expirePendingIo(ruvia::web_worker_context& context) {
     using Task = service::edge_node::entities::EdgeTaskEntity;
@@ -31,7 +36,14 @@ ruvia::task<std::optional<std::chrono::milliseconds>> NodeCommandDispatcher::exp
     const auto deadline = ruvia::pg_expr::json_get_text(Task::column<"request">().to_expr(), "startBeforeMs").cast(ruvia::db_data_type::big_int);
     const auto now = ruvia::pg_expr::extract(ruvia::pg_date_part::epoch, ruvia::pg_expr::clock_timestamp()) * ruvia::db_expr::value(std::int64_t{ 1000 });
     auto expired = ruvia::db(context).repository<Task>().update_builder();
-    expired.set(Task::column<"status">().set("failed")).set(Task::column<"result">().set((ruvia::db_expr::value(R"({"message":"控制发送期限已过，未执行"})")).cast(ruvia::db_data_type::jsonb))).set(Task::column<"updated_at">().set_now()).set(Task::column<"completed_at">().set_now()).where(pending).and_where(deadline <= now);
+    IoTimeoutResult result;
+    result.set<"message">("控制发送期限已过，未执行");
+    expired.set(Task::column<"status">().set("failed"))
+        .set(Task::column<"result">().set(ruvia::db_expr::value(ruvia::to_json(result)).cast(ruvia::db_data_type::jsonb)))
+        .set(Task::column<"updated_at">().set_now())
+        .set(Task::column<"completed_at">().set_now())
+        .where(pending)
+        .and_where(deadline <= now);
     if ((co_await expired.execute()).affected_rows() > 0) {
         co_await service::live::notifyOutboxIfWorker(context);
     }

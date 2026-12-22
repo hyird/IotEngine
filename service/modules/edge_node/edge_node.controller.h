@@ -1,6 +1,5 @@
 #pragma once
 
-#include <chrono>
 #include <exception>
 #include <optional>
 #include <string_view>
@@ -37,10 +36,7 @@ class EdgeController final {
   public:
     RUVIA_CONTROLLER_GROUP("/v1/edge-nodes")
     RUVIA_ROUTES_BEGIN(EdgeController)
-    auto options = ruvia::websocket_route_config{ .lifecycle_ = {
-                                                      .heartbeat_ = { .ping_interval_ = std::chrono::seconds(30), .pong_timeout_ = std::chrono::seconds(15) },
-                                                      .close_handshake_timeout_ = std::chrono::seconds(5) } };
-    RUVIA_GET_WS("/debug", debugConnection, std::move(options));
+    RUVIA_GET_WS("/debug", debugConnection, debug::routeConfig());
     RUVIA_ROUTES_END
 
   private:
@@ -245,7 +241,7 @@ class EdgeManagementController final {
 
     ruvia::task<ruvia::http_response> dtuChannels(ruvia::context& c, const EdgeIdParams& params) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_return c.json_raw(service::middleware::dataJson(co_await DtuService::dtuChannels(request, params.get<"id">().view())));
+        co_return c.json(service::common::dataResponse(co_await DtuService::dtuChannels(request, params.get<"id">().view())));
     }
 
     ruvia::task<ruvia::http_response> saveDtuChannel(ruvia::context& c, const EdgeIdParams& params, const DtuChannelBody& body) {

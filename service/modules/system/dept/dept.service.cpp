@@ -11,6 +11,7 @@
 #include <ruvia/db_installer.h>
 #include <ruvia/db_pg_query.h>
 #include <ruvia/db_query.h>
+#include <ruvia/entity_interop.h>
 
 #include "service/common/database/advisory_lock.h"
 #include "service/common/database/expression.h"
@@ -37,20 +38,6 @@ ruvia::db_query_builder<entities::DeptEntity> departmentSelect(ruvia::context& c
     return query;
 }
 
-void fill(DeptItemDto& item, const entities::DepartmentDetails& row) {
-    item.set<"id">(row.get<"id">());
-    item.set<"name">(row.get<"name">());
-    item.set<"code">(row.get<"code">());
-    item.set<"parentId">(row.get<"parent_id">());
-    item.set<"parentName">(row.get<"parent_name">());
-    item.set<"leaderId">(row.get<"leader_id">());
-    item.set<"leaderName">(row.get<"leader_name">());
-    item.set<"sortOrder">(row.get<"sort_order">());
-    item.set<"status">(row.get<"status">());
-    item.set<"createdAt">(row.get<"created_at">());
-    item.set<"updatedAt">(row.get<"updated_at">());
-}
-
 ruvia::task<std::string> validateRelations(
     ruvia::db_transaction& tx,
     std::string_view parentId,
@@ -62,9 +49,9 @@ ruvia::task<std::string> validateRelations(
     }
     std::string parentPath = "/";
     if (!parentId.empty()) {
-        ruvia::db_find_options parentOptions;
-        parentOptions.where_ = sql::activeId<entities::DeptEntity>(parentId);
-        const auto parent = co_await tx.repository<entities::DeptEntity>().find_first(parentOptions);
+        auto query = tx.repository<entities::DeptEntity>().query_builder();
+        query.select({ { "materialized_path" } }).where(sql::activeId<entities::DeptEntity>(parentId));
+        const auto parent = co_await query.get_first();
         if (!parent) {
             service::common::fail(14003, "上级部门不存在", 400);
         }
@@ -167,9 +154,9 @@ ruvia::task<DeptPageDataDto> DeptService::list(
     const auto [rows, count] = co_await query.get_many_and_count<entities::DepartmentDetails>();
     const auto total = static_cast<std::int64_t>(count);
     ruvia::model_boxed_array<DeptItemDto> departments;
+    departments.reserve(rows.size());
     for (const auto& row : rows) {
-        auto& item = departments.emplace_back();
-        fill(item, row);
+        departments.emplace_back(ruvia::from_entity<DeptItemDto>(row));
     }
     DeptPageDataDto result;
     result.set<"list">(std::move(departments))
@@ -181,60 +168,44 @@ ruvia::task<DeptPageDataDto> DeptService::list(
 }
 
 ruvia::task<ruvia::model_boxed_array<DeptOptionDto>> DeptService::options(ruvia::context& c) {
-    ruvia::db_find_options options;
-    options.where_ = entities::DeptEntity::column<"deleted_at">().is_null();
-
-    const std::array<ruvia::db_order_term, 2> findOrder1{ { { entities::DeptEntity::column<"sort_order">() }, { entities::DeptEntity::column<"id">() } } };
-    options.order_ = findOrder1;
-    const auto rows = co_await ruvia::db(c).repository<entities::DeptEntity>().find(options);
+    using entities::DeptEntity;
+    auto query = ruvia::db(c).repository<DeptEntity>().query_builder();
+    query.select({ { "id" }, { "name" }, DeptEntity::column<"parent_id">().coalesce_text() })
+        .where(DeptEntity::column<"deleted_at">().is_null())
+        .order_by(DeptEntity::column<"sort_order">().asc())
+        .add_order_by(DeptEntity::column<"id">().asc());
+    const auto rows = co_await query.get_many();
     ruvia::model_boxed_array<DeptOptionDto> result;
+    result.reserve(rows.size());
     for (const auto& row : rows) {
-        auto& item = result.emplace_back();
-        item.set<"id">(row.get<"id">())
-            .set<"name">(row.get<"name">())
-            .set<"parentId">(row.is_null<"parent_id">() ? std::string_view{} : std::string_view(row.get<"parent_id">()));
+        result.emplace_back(ruvia::from_entity<DeptOptionDto>(row));
     }
     co_return result;
 }
 
 ruvia::task<void> DeptService::create(ruvia::context& c, const CreateDeptBody& body) {
-    const auto name = body.get<"name">().view();
     const auto code = body.get<"code">() ? body.get<"code">()->view() : std::string_view{};
-    const auto parentId =
-        body.get<"parentId">() ? body.get<"parentId">()->view() : std::string_view{};
-    const auto leaderId =
-        body.get<"leaderId">() ? body.get<"leaderId">()->view() : std::string_view{};
-    const auto sortOrder =
-        body.get<"sortOrder">() ? static_cast<std::int32_t>(*body.get<"sortOrder">()) : 0;
-    const auto status =
-        body.get<"status">() ? body.get<"status">()->view() : std::string_view{ "enabled" };
+    const auto parentId = body.get<"parent_id">() ? body.get<"parent_id">()->view() : std::string_view{};
+    const auto leaderId = body.get<"leader_id">() ? body.get<"leader_id">()->view() : std::string_view{};
     const auto id = service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>());
-    co_await ruvia::db(c).in_transaction([&id, name, code, parentId, leaderId, sortOrder, status](ruvia::db_transaction& tx) -> ruvia::task<void> {
+    co_await ruvia::db(c).in_transaction([&id, &body, code, parentId, leaderId](ruvia::db_transaction& tx) -> ruvia::task<void> {
         co_await ruvia::pg_transaction(tx).advisory_lock(service::message::lock::kDepartmentHierarchy);
         auto materializedPath = co_await validateRelations(tx, parentId, leaderId, std::nullopt);
         co_await ensureCodeAvailable(tx, code, std::nullopt);
         materializedPath.append(id).push_back('/');
         entities::DeptEntity department;
+        ruvia::apply_model_patch(department, body);
         department.set<"id">(id);
-        department.set<"name">(name);
-        department.set<"materialized_path">(materializedPath);
+        department.set<"materialized_path">(std::move(materializedPath));
         if (code.empty()) {
             department.set_null<"code">();
-        } else {
-            department.set<"code">(code);
         }
         if (parentId.empty()) {
             department.set_null<"parent_id">();
-        } else {
-            department.set<"parent_id">(parentId);
         }
         if (leaderId.empty()) {
             department.set_null<"leader_id">();
-        } else {
-            department.set<"leader_id">(leaderId);
         }
-        department.set<"sort_order">(sortOrder);
-        department.set<"status">(status);
         (void)co_await tx.repository<entities::DeptEntity>().insert(department);
     });
     co_await service::system::OutboxService::notifyCommitted(c);
@@ -243,9 +214,10 @@ ruvia::task<void> DeptService::create(ruvia::context& c, const CreateDeptBody& b
 ruvia::task<void> DeptService::update(ruvia::context& c, std::string_view id, const UpdateDeptBody& body) {
     const bool updated = co_await ruvia::db(c).in_transaction([id, &body](ruvia::db_transaction& tx) -> ruvia::task<bool> {
         co_await ruvia::pg_transaction(tx).advisory_lock(service::message::lock::kDepartmentHierarchy);
-        ruvia::db_find_options existingOptions;
-        existingOptions.where_ = sql::activeId<entities::DeptEntity>(id);
-        const auto current = co_await tx.repository<entities::DeptEntity>().find_first(existingOptions);
+        using entities::DeptEntity;
+        auto query = tx.repository<DeptEntity>().query_builder();
+        query.select({ { "materialized_path" } }).where(sql::activeId<DeptEntity>(id));
+        const auto current = co_await query.get_first();
         if (!current) {
             service::common::fail(14001, "部门不存在", 404);
         }
@@ -254,12 +226,10 @@ ruvia::task<void> DeptService::update(ruvia::context& c, std::string_view id, co
             return raw.size() > 1 && raw.back() == '/' ? raw : "/" + std::string(id) + "/";
         }();
 
-        const auto parentId =
-            body.get<"parentId">() ? body.get<"parentId">()->view() : std::string_view{};
-        const auto leaderId =
-            body.get<"leaderId">() ? body.get<"leaderId">()->view() : std::string_view{};
+        const auto parentId = body.get<"parent_id">() ? body.get<"parent_id">()->view() : std::string_view{};
+        const auto leaderId = body.get<"leader_id">() ? body.get<"leader_id">()->view() : std::string_view{};
         std::string parentPath = "/";
-        if (body.get<"parentId">() || body.get<"leaderId">()) {
+        if (body.get<"parent_id">() || body.get<"leader_id">()) {
             parentPath = co_await validateRelations(tx, parentId, leaderId, id);
         }
         if (body.get<"code">()) {
@@ -267,51 +237,33 @@ ruvia::task<void> DeptService::update(ruvia::context& c, std::string_view id, co
         }
 
         std::vector<ruvia::db_assignment> changes;
-        auto append = [&changes](std::string_view column, const ruvia::db_expr& value) {
-            changes.push_back({ column, value });
-        };
         if (body.get<"name">()) {
-            append(entities::DeptEntity::column_name<"name">(), ruvia::db_expr::value(body.get<"name">()->view()));
+            changes.push_back(DeptEntity::column<"name">().set(body.get<"name">()->view()));
         }
         if (body.is_present<"code">()) {
-            append(
-                entities::DeptEntity::column_name<"code">(),
-                body.is_null<"code">()
-                    ? ruvia::db_expr::null()
-                    : ruvia::db_expr::null_if(ruvia::db_expr::value(body.get<"code">()->view()), ruvia::db_expr::value(""))
-            );
+            const auto& code = body.get<"code">();
+            changes.push_back(DeptEntity::column<"code">().set_null_if_empty(code ? code->view() : std::string_view{}));
         }
         std::optional<std::string> nextPath;
-        if (body.is_present<"parentId">()) {
-            const bool cleared = body.is_null<"parentId">() || parentId.empty();
-            append(
-                entities::DeptEntity::column_name<"parent_id">(),
-                cleared
-                    ? ruvia::db_expr::null()
-                    : ruvia::db_expr::null_if(ruvia::db_expr::value(parentId), ruvia::db_expr::value("")).cast(ruvia::db_data_type::uuid)
-            );
-            if (!cleared && parentPath.starts_with(oldPath)) {
+        if (body.is_present<"parent_id">()) {
+            changes.push_back(DeptEntity::column<"parent_id">().set_null_if_empty(parentId));
+            if (!parentId.empty() && parentPath.starts_with(oldPath)) {
                 service::common::fail(14003, "不能将部门移动到其子部门下", 400);
             }
             parentPath.append(id).push_back('/');
             if (parentPath != oldPath) {
                 nextPath = std::move(parentPath);
-                append(entities::DeptEntity::column_name<"materialized_path">(), ruvia::db_expr::value(*nextPath));
+                changes.push_back(DeptEntity::column<"materialized_path">().set(*nextPath));
             }
         }
-        if (body.is_present<"leaderId">()) {
-            append(
-                entities::DeptEntity::column_name<"leader_id">(),
-                body.is_null<"leaderId">()
-                    ? ruvia::db_expr::null()
-                    : ruvia::db_expr::null_if(ruvia::db_expr::value(leaderId), ruvia::db_expr::value("")).cast(ruvia::db_data_type::uuid)
-            );
+        if (body.is_present<"leader_id">()) {
+            changes.push_back(DeptEntity::column<"leader_id">().set_null_if_empty(leaderId));
         }
-        if (body.get<"sortOrder">()) {
-            append(entities::DeptEntity::column_name<"sort_order">(), ruvia::db_expr::value(static_cast<std::int32_t>(*body.get<"sortOrder">())));
+        if (body.get<"sort_order">()) {
+            changes.push_back(DeptEntity::column<"sort_order">().set(static_cast<std::int32_t>(*body.get<"sort_order">())));
         }
         if (body.get<"status">()) {
-            append(entities::DeptEntity::column_name<"status">(), ruvia::db_expr::value(body.get<"status">()->view()));
+            changes.push_back(DeptEntity::column<"status">().set(body.get<"status">()->view()));
         }
         if (changes.empty()) {
             co_return false;

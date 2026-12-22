@@ -26,15 +26,12 @@ ruvia::db_expr jsonKey(std::string_view key) {
     return ruvia::db_expr::value(key).cast(ruvia::db_data_type::text);
 }
 
-std::string jsonObjectList(const std::vector<std::string>& objects) {
-    std::string result{ "[" };
-    for (const auto& object : objects) {
-        if (result.size() > 1) {
-            result.push_back(',');
-        }
-        result += object;
+ruvia::model_array<ruvia::json_value> jsonObjectList(std::vector<std::string> objects) {
+    ruvia::model_array<ruvia::json_value> result;
+    result.reserve(objects.size());
+    for (auto& object : objects) {
+        result.push_back(ruvia::json_value::parse(std::move(object)).value());
     }
-    result.push_back(']');
     return result;
 }
 

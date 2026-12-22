@@ -8,11 +8,9 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
-#include <iomanip>
 #include <map>
 #include <optional>
 #include <set>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -22,7 +20,6 @@
 #include "service/features/collector/collector.protocol.h"
 #include "service/features/collector/register_value/register_value.protocol.h"
 #include "service/features/collector/scheduling/scheduling.protocol.h"
-#include "service/utils/json.h"
 
 namespace service::collector::modbus {
 

@@ -7,6 +7,9 @@
 
 namespace service::collector::sl651 {
 
+RUVIA_MODEL(Sl651Point, RUVIA_REQUIRED_FIELD(name, ruvia::model_string), RUVIA_REQUIRED_FIELD(value, ruvia::model_string), RUVIA_REQUIRED_FIELD(unit, ruvia::model_string), RUVIA_REQUIRED_FIELD(type, ruvia::model_string));
+RUVIA_MODEL(Sl651Values, RUVIA_REQUIRED_FIELD_NAME("function_code", functionCode, ruvia::model_string), RUVIA_REQUIRED_FIELD(direction, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("is_multi_packet", isMultiPacket, bool), RUVIA_OPTIONAL_FIELD_NAME("total_packets", totalPackets, std::uint16_t), RUVIA_REQUIRED_FIELD(values, ruvia::model_map<Sl651Point>));
+
 Session::Session(LinkDefinition link, std::string connectionId, std::shared_ptr<const RuntimeSnapshot> snapshot, std::vector<const DeviceDefinition*> devices)
     : link_(std::move(link)), connectionId_(std::move(connectionId)),
       snapshot_(std::move(snapshot)), devices_(std::move(devices)) {
@@ -794,13 +797,12 @@ auto Session::valuesJson(const DeviceDefinition& device, const ParsedFrame& fram
             return element.functionCode == functionCode && element.responseElement;
         });
     const auto useResponseElements = frame.upstream && downFunction && hasResponseElements;
-    std::ostringstream json;
-    json << "{\"function_code\":\"" << functionCode << "\",\"direction\":\""
-         << (frame.upstream ? "UP" : "DOWN") << '"';
+    Sl651Values report;
+    report.set<"functionCode">(functionCode).set<"direction">(frame.upstream ? "UP" : "DOWN");
     if (frame.totalPackets > 0) {
-        json << ",\"is_multi_packet\":true,\"total_packets\":" << frame.totalPackets;
+        report.set<"isMultiPacket">(true).set<"totalPackets">(frame.totalPackets);
     }
-    json << ",\"values\":{";
+    auto& values = report.ensure<"values">();
     // 从流水号、发报时间之后逐项读取；未知数值要素也按数据定义跳过。
     // 配置只决定名称和解释方式，不能把载荷内部的字节当成引导符。
     std::map<std::string, std::pair<std::size_t, std::size_t>, std::less<>> fields;
@@ -849,7 +851,6 @@ auto Session::valuesJson(const DeviceDefinition& device, const ParsedFrame& fram
         fields.emplace(ruvia::encode_upper_hex(std::as_bytes(guide)), std::pair{ offset + guideLength, length });
         offset += guideLength + length;
     }
-    bool first = true;
     for (const auto& element : device.elements) {
         if (element.functionCode != functionCode ||
             element.responseElement != useResponseElements) {
@@ -884,22 +885,13 @@ auto Session::valuesJson(const DeviceDefinition& device, const ParsedFrame& fram
                 continue;
             }
         }
-        const auto value = detail::elementValue(
-            std::span<const std::uint8_t>(frame.body).subspan(valueOffset, length),
-            element
-        );
-        if (!first) {
-            json << ',';
-        }
-        first = false;
-        json << '\"' << service::utils::jsonEscape(element.id) << "\":{\"name\":\""
-             << service::utils::jsonEscape(element.name) << "\",\"value\":\""
-             << service::utils::jsonEscape(value) << "\",\"unit\":\""
-             << service::utils::jsonEscape(element.unit) << "\",\"type\":\""
-             << service::utils::jsonEscape(element.encoding) << "\"}";
+        values.insert_or_assign(element.id)
+            .set<"name">(element.name)
+            .set<"value">(detail::elementValue(std::span<const std::uint8_t>(frame.body).subspan(valueOffset, length), element))
+            .set<"unit">(element.unit)
+            .set<"type">(element.encoding);
     }
-    json << "}}";
-    return json.str();
+    return ruvia::to_json(report);
 }
 
 auto Session::guideBytesFor(const ElementDefinition& element) const -> const std::vector<std::uint8_t>& {

@@ -18,9 +18,12 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 #include <ruvia/event_loop_ref.h>
+#include <ruvia/task.h>
 #include <ruvia/worker_pool.h>
 
 #include "service/common/types/timestamp.h"
@@ -51,6 +54,17 @@ void require(bool condition, std::string_view message) {
     if (!condition) {
         throw std::runtime_error(std::string(message));
     }
+}
+
+template <typename Work>
+ruvia::task<std::invoke_result_t<Work&>> sipWork(Work work) {
+    co_return work();
+}
+
+auto onSipWorker(const ruvia::event_loop_ref& loop, auto work) {
+    auto submitted = loop.submit(sipWork(std::move(work)));
+    require(submitted.accepted(), "SIP test worker rejected operation");
+    return std::move(submitted).take_value().take_value();
 }
 
 // SIP binds UDP and TCP on the same number.
@@ -117,7 +131,7 @@ std::string xmlValue(std::string_view body, std::string_view name) {
         : std::string(body.substr(value, end - value));
 }
 
-std::string sipRegister(std::uint16_t clientPort, unsigned int cseq, std::string_view nonce = {}, std::string_view fromDevice = "34020000001320000001", std::string_view authUsername = {}, std::string_view nonceCount = "00000001", std::string_view cnonce = "test-cnonce") {
+std::string sipRegister(std::uint16_t clientPort, unsigned int cseq, std::string_view nonce = {}, std::string_view fromDevice = "34020000001320000001", std::string_view authUsername = {}, std::string_view nonceCount = "00000001", std::string_view cnonce = "test-cnonce", int expires = 60) {
     constexpr std::string_view realm{ "3402000000" };
     constexpr std::string_view password{ "test" };
     constexpr std::string_view uri{ "sip:3402000000" };
@@ -155,7 +169,8 @@ std::string sipRegister(std::uint16_t clientPort, unsigned int cseq, std::string
         "CSeq: " +
         std::to_string(cseq) +
         " REGISTER\r\n"
-        "Expires: 60\r\n" +
+        "Expires: " +
+        std::to_string(expires) + "\r\n" +
         authorization + "Content-Length: 0\r\n\r\n";
 }
 
@@ -359,50 +374,68 @@ void verifySipRegistrationGeneration(
     );
 }
 
-void verifyKeepaliveExpiry(service::common::UuidV7State& uuidState, std::shared_ptr<SipServer>& server, SipConfig sip, const MediaConfig& media, DeviceRegistry& devices, const std::shared_ptr<ZlmSdk>& zlm, const ruvia::event_loop_ref& loop, asio::io_context& clientContext) {
-    server->stop();
-    server.reset();
+void verifySipDeadlines(service::common::UuidV7State& uuidState, SipConfig sip, const MediaConfig& media, const std::shared_ptr<ZlmSdk>& zlm, const ruvia::event_loop_ref& loop, asio::io_context& clientContext) {
+    const std::string restarted = "34020000001320000001";
+    const std::string replaced = "34020000001320000002";
+    const std::string refreshed = "34020000001320000003";
+    const std::string marker = "34020000001320000004";
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::vector<std::string> offline;
+    DeviceRegistry devices([&](const Device& device, DeviceChange change) {
+        if (change == DeviceChange::Status && !device.online) {
+            std::lock_guard lock(mutex);
+            offline.push_back(device.id);
+            changed.notify_one();
+        }
+    });
 
     sip.port = reserveLocalPort();
     sip.transport = "udp";
-    sip.registrationTimeoutSeconds = 1;
-    server = std::make_shared<SipServer>(uuidState, sip, media, devices, zlm, loop);
-    server->start();
-
+    sip.registrationTimeoutSeconds = 2;
+    auto server = std::make_shared<SipServer>(uuidState, sip, media, devices, zlm, loop);
     const asio::ip::udp::endpoint endpoint(asio::ip::address_v4::loopback(), sip.port);
-    asio::ip::udp::socket client(
-        clientContext,
-        asio::ip::udp::endpoint(asio::ip::udp::v4(), 0)
-    );
+    asio::ip::udp::socket client(clientContext, asio::ip::udp::endpoint(asio::ip::udp::v4(), 0));
     client.non_blocking(true);
+    const auto port = client.local_endpoint().port();
+    unsigned int cseq = 20;
+    server->start();
+    try {
+        const auto nonce = challengeNonce(exchangeUdp(client, endpoint, sipRegister(port, cseq++)));
+        require(!nonce.empty(), "expiry test REGISTER challenge was not received");
+        const auto registerDevice = [&](const std::string& id, int seconds, std::string_view nc = "00000001") {
+            const auto response = exchangeUdp(client, endpoint, sipRegister(port, cseq++, nonce, id, {}, nc, "test-cnonce", seconds));
+            require(response.starts_with("SIP/2.0 200 OK"), "expiry test REGISTER was rejected");
+        };
+        registerDevice(restarted, 1);
+        onSipWorker(loop, [&] {
+            server->stop();
+            server->start();
+        });
+        registerDevice(restarted, 2, "00000002");
+        registerDevice(replaced, 1);
+        onSipWorker(loop, [&] {
+            server->invalidateDevice(replaced);
+        });
+        registerDevice(replaced, 2, "00000002");
+        registerDevice(refreshed, 1);
+        const auto keepalive = exchangeUdp(client, endpoint, sipKeepalive(port, refreshed));
+        require(keepalive.starts_with("SIP/2.0 200 OK"), "expiry test keepalive was not acknowledged");
 
-    const auto challenge = exchangeUdp(
-        client,
-        endpoint,
-        sipRegister(client.local_endpoint().port(), 20)
-    );
-    const auto nonce = challengeNonce(challenge);
-    require(challenge.starts_with("SIP/2.0 401 Unauthorized") && !nonce.empty(), "expiry test REGISTER challenge was not received");
-
-    const auto registration = exchangeUdp(
-        client,
-        endpoint,
-        sipRegister(client.local_endpoint().port(), 21, nonce)
-    );
-    require(registration.starts_with("SIP/2.0 200 OK"), "expiry test REGISTER was rejected");
-
-    const auto keepalive = exchangeUdp(
-        client,
-        endpoint,
-        sipKeepalive(client.local_endpoint().port())
-    );
-    require(keepalive.starts_with("SIP/2.0 200 OK"), "expiry test keepalive was not acknowledged");
-
-    std::this_thread::sleep_for(std::chrono::milliseconds(1250));
+        // This one-second registration comes after all superseded one-second
+        // timers, but must expire before any of their two-second replacements.
+        registerDevice(marker, 1);
+        std::unique_lock lock(mutex);
+        require(changed.wait_for(lock, std::chrono::seconds(5), [&] {
+            return offline.size() >= 6;
+        }),
+                "a renewed SIP registration never expired");
+        require(offline == std::vector<std::string>{ restarted, replaced, marker, restarted, replaced, refreshed }, "stale, cancelled or stopped SIP timers expired a new registration");
+    } catch (...) {
+        server->stop();
+        throw;
+    }
     server->stop();
-    const auto registered = devices.findDevice("34020000001320000001");
-    require(registered.has_value(), "registered device was not retained");
-    require(!registered->online, "device did not expire after keepalive timeout");
 }
 
 void verifyDualUdpWorkerOwnership(const SipConfig& baseSip, const MediaConfig& media, const std::shared_ptr<ZlmSdk>& zlm) {
@@ -423,6 +456,15 @@ void verifyDualUdpWorkerOwnership(const SipConfig& baseSip, const MediaConfig& m
     try {
         first = std::make_shared<SipServer>(firstIds, sip, media, firstDevices, zlm, dualPool.loop(0), SipServer::ViewerCountObserver{}, 0);
         second = std::make_shared<SipServer>(secondIds, sip, media, secondDevices, zlm, dualPool.loop(1), SipServer::ViewerCountObserver{}, 1);
+        const auto wrongWorkerRejected = onSipWorker(dualPool.loop(1), [&] {
+            try {
+                first->start();
+            } catch (const std::logic_error&) {
+                return true;
+            }
+            return false;
+        });
+        require(wrongWorkerRejected, "SIP start blocked a different worker or left a launch pending");
         first->start();
         second->start();
 
@@ -520,12 +562,13 @@ void verifyDualUdpWorkerOwnership(const SipConfig& baseSip, const MediaConfig& m
         std::cout << "dual UDP worker flow distribution: worker0=" << firstFlowCount
                   << ", worker1=" << secondFlowCount << '\n';
 
-        first->stop();
-        second->stop();
-        first.reset();
-        second.reset();
         dualPool.request_stop();
         dualPool.join();
+        for (const auto* registry : { &firstDevices, &secondDevices }) {
+            for (const auto& device : registry->listDevices()) {
+                require(!device.online, "worker shutdown left a SIP registration online");
+            }
+        }
     } catch (...) {
         if (first) {
             first->stop();
@@ -1261,9 +1304,10 @@ int main() {
         asio::write(invalidLengthTcp, asio::buffer(invalidLengthRequest));
         require(socketClosesWithin(invalidLengthTcp, std::chrono::seconds(1)), "SIP TCP framing kept an invalid Content-Length connection open");
 
-        devices->updateCatalog("34020000001320000001", { Channel{ .id = "34020000001320000001", .name = "Main channel", .manufacturer = "test", .online = true, .ptzType = 1 } });
-        const auto preview =
-            server->startPreview("34020000001320000001", "34020000001320000001");
+        const auto preview = onSipWorker(loop, [&] {
+            devices->updateCatalog("34020000001320000001", { Channel{ .id = "34020000001320000001", .name = "Main channel", .manufacturer = "test", .online = true, .ptzType = 1 } });
+            return server->startPreview("34020000001320000001", "34020000001320000001");
+        });
         require(preview.has_value(), "GB28181 preview INVITE was not started");
         const auto invite =
             receiveSipMatching(
@@ -1290,7 +1334,10 @@ int main() {
                 std::chrono::milliseconds(300)
             );
         require(!badAck.has_value(), "SIP accepted a 200 OK whose CSeq method was not INVITE");
-        require(server->stopPreview(preview->sessionId).has_value(), "GB28181 pending preview session was not stopped");
+        require(onSipWorker(loop, [&] {
+                    return server->stopPreview(preview->sessionId).has_value();
+                }),
+                "GB28181 pending preview session was not stopped");
         {
             std::unique_lock lock(closedStreamsMutex);
             require(closedStreamsChanged.wait_for(lock, std::chrono::seconds(3), [&closedStreams] {
@@ -1305,8 +1352,9 @@ int main() {
             require(viewerCounts.size() >= 2 && viewerCounts[viewerCounts.size() - 2] == std::pair{ preview->streamId, 1U } && viewerCounts.back() == std::pair{ preview->streamId, 0U }, "GB28181 pending preview viewer count was not released");
             viewerCounts.clear();
         }
-        const auto sharedPreview =
-            server->startPreview("34020000001320000001", "34020000001320000001");
+        const auto sharedPreview = onSipWorker(loop, [&] {
+            return server->startPreview("34020000001320000001", "34020000001320000001");
+        });
         require(sharedPreview.has_value(), "GB28181 shared preview INVITE was not started");
         const auto sharedInvite =
             receiveSipMatching(
@@ -1332,10 +1380,22 @@ int main() {
                 std::chrono::seconds(3)
             );
         require(sharedAck.has_value(), "GB28181 shared preview INVITE was not acknowledged");
-        server->markStreamOnline(sharedPreview->streamId, true);
-
-        const auto secondViewer =
-            server->startPreview("34020000001320000001", "34020000001320000001");
+        const auto renewed = std::make_shared<bool>(false);
+        const auto secondViewer = onSipWorker(loop, [&] {
+            server->markStreamOnline(sharedPreview->streamId, true);
+            auto joined = server->startPreview("34020000001320000001", "34020000001320000001");
+            if (joined) {
+                server->setPreviewClosedHandler(
+                    [weak = std::weak_ptr(server), first = sharedPreview->sessionId, second = joined->sessionId, renewed](const std::string& id) {
+                        if (const auto owner = weak.lock(); owner && id == first) {
+                            owner->setPreviewClosedHandler({});
+                            *renewed = owner->renewPreview(second);
+                        }
+                    }
+                );
+            }
+            return joined;
+        });
         require(secondViewer.has_value() && secondViewer->streamId == sharedPreview->streamId && secondViewer->sessionId != sharedPreview->sessionId, "GB28181 concurrent preview did not reuse the camera stream");
         {
             std::unique_lock lock(viewerCountsMutex);
@@ -1345,7 +1405,10 @@ int main() {
                     "GB28181 expired viewer lease did not reduce the viewer count");
             require(viewerCounts.back() == std::pair{ sharedPreview->streamId, 1U }, "GB28181 viewer lease expiry did not release exactly one viewer");
         }
-        require(server->renewPreview(secondViewer->sessionId), "GB28181 active viewer lease could not be renewed");
+        require(onSipWorker(loop, [&] {
+                    return *renewed;
+                }),
+                "GB28181 expiry callback could not renew the other viewer on the same worker");
         {
             std::lock_guard lock(closedStreamsMutex);
             require(closedStreams.empty(), "GB28181 stream close callback fired while another viewer was active");
@@ -1361,7 +1424,10 @@ int main() {
                 std::chrono::milliseconds(300)
             );
         require(!prematureBye.has_value(), "GB28181 stream closed while another viewer was still active");
-        require(server->stopPreview(secondViewer->sessionId).has_value(), "GB28181 second preview viewer was not released");
+        require(onSipWorker(loop, [&] {
+                    return server->stopPreview(secondViewer->sessionId).has_value();
+                }),
+                "GB28181 second preview viewer was not released");
         const auto lastViewerBye =
             receiveSipMatching(
                 [&udp, &udpRemote](auto& buffer, std::error_code& error) {
@@ -1381,7 +1447,10 @@ int main() {
                     "GB28181 stream close callback was not delivered after the last viewer disappeared");
             require(closedStreams == std::vector<std::string>{ sharedPreview->streamId }, "GB28181 stream close callback fired more than once for a multi-viewer stream");
         }
-        require(!server->stopPreview(sharedPreview->sessionId).has_value(), "GB28181 preview session remained after its last viewer left");
+        require(onSipWorker(loop, [&] {
+                    return !server->stopPreview(sharedPreview->sessionId).has_value();
+                }),
+                "GB28181 preview session remained after its last viewer left");
         {
             std::lock_guard lock(viewerCountsMutex);
             require(viewerCounts == std::vector<std::pair<std::string, unsigned int>>{
@@ -1441,7 +1510,9 @@ int main() {
         }
 
         verifyDualUdpWorkerOwnership(sip, media, zlm);
-        verifyKeepaliveExpiry(uuidState, server, sip, media, *devices, zlm, loop, clientContext);
+        server->stop();
+        server.reset();
+        verifySipDeadlines(uuidState, sip, media, zlm, loop, clientContext);
 
         // Verify XML escaping on outgoing Catalog/PTZ requests.
         {
@@ -1492,7 +1563,9 @@ int main() {
             auto sharedServer = std::make_shared<SipServer>(uuidState, longLeaseSip, media, sharedDevices, zlm, loop);
             sharedServer->start();
             sharedDevices.upsertRegistration("34020000001320000002", "127.0.0.1:" + std::to_string(udp.local_endpoint().port()));
-            const auto viewer1 = sharedServer->startPreview("34020000001320000002", "34020000001320000002");
+            const auto viewer1 = onSipWorker(loop, [&] {
+                return sharedServer->startPreview("34020000001320000002", "34020000001320000002");
+            });
             require(viewer1.has_value(), "GB28181 first shared viewer failed to start");
             (void)receiveSipMatching(
                 [&udp, &udpRemote](auto& buffer, std::error_code& error) {
@@ -1504,7 +1577,9 @@ int main() {
                 std::chrono::seconds(3)
             );
             std::this_thread::sleep_for(std::chrono::milliseconds(1100));
-            const auto viewer2 = sharedServer->startPreview("34020000001320000002", "34020000001320000002");
+            const auto viewer2 = onSipWorker(loop, [&] {
+                return sharedServer->startPreview("34020000001320000002", "34020000001320000002");
+            });
             require(viewer2.has_value(), "GB28181 second shared viewer failed to join");
             require(viewer2->streamId == viewer1->streamId, "GB28181 second viewer did not share stream");
             require(viewer2->playUrls.httpFlv != viewer1->playUrls.httpFlv, "GB28181 reused preview did not refresh play token expiry");

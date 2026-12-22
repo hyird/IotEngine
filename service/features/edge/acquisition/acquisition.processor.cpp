@@ -237,7 +237,9 @@ ruvia::task<std::optional<std::int64_t>> appendDerivedExpiry(ruvia::web_worker_c
     parsed.rawPayloads.clear();
     parsed.rawPacketIds.clear();
     parsed.observedAtMs = parsed.occurredAtMs = service::message::utcNowMilliseconds();
-    parsed.valuesJson = "{\"values\":{}}";
+    AcquisitionValues empty;
+    empty.set<"values">(ruvia::model_map<ruvia::json_value>{});
+    parsed.valuesJson = ruvia::to_json(empty);
     if (!config.snapshotDigest.empty()) {
         ProjectionBatch history;
         history.telemetry.push_back(parsed);

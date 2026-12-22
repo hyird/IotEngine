@@ -6,10 +6,6 @@ namespace service::edge_node {
 
 using Type = ruvia::db_data_type;
 
-ruvia::db_expr nullableText(std::string_view value) {
-    return ruvia::db_expr::null_if(ruvia::db_expr::value(value).cast(Type::text), ruvia::db_expr::value("").cast(Type::text));
-}
-
 ruvia::db_expr textDefault(const ruvia::db_expr& value, std::string_view fallback) {
     return ruvia::db_expr::coalesce({ value, ruvia::db_expr::value(fallback).cast(Type::text) });
 }

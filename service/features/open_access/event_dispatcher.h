@@ -1,8 +1,6 @@
 #pragma once
 
-#include <string>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
 
 #include <ruvia/stop_token.h>
@@ -11,6 +9,7 @@
 
 #include "service/common/messaging/stream.h"
 #include "service/features/open_access/access.types.h"
+#include "service/features/open_access/delivery_payload.h"
 
 namespace service::access::delivery {
 
@@ -23,7 +22,7 @@ class EventDeliveryDispatcher final {
     ruvia::task<void> dispatch(ruvia::web_worker_context& context, std::string_view stream, std::string_view group, std::vector<message::StreamMessage>& messages, const BoundDevices& boundDevices, ruvia::stop_token stop);
 
   private:
-    ruvia::task<void> deliver(ruvia::web_worker_context& context, const message::StreamMessage& message, const Catalog& catalog, const std::unordered_map<std::string, std::string>& realtime, ruvia::stop_token stop);
+    ruvia::task<void> deliver(ruvia::web_worker_context& context, const message::StreamMessage& message, const Catalog& catalog, const RealtimeBatch& realtime, ruvia::stop_token stop);
     TargetDelivery& targets_;
 };
 

@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <stdexcept>
 
+#include <ruvia/model_json.h>
 #include <ruvia/redis_executor.h>
+#include <ruvia/utf8.h>
 
 #include "service/common/access/access.message.h"
 #include "service/common/messaging/envelope.h"
@@ -13,10 +15,22 @@
 #include "service/features/open_access/mqtt.transport.h"
 #include "service/infra/redis/commands.h"
 #include "service/infra/worker/uuid_v7.h"
-#include "service/utils/json.h"
 #include "service/utils/text.h"
 
 namespace service::access::delivery {
+
+namespace {
+
+RUVIA_MODEL(DeliveryLogResponse, RUVIA_OPTIONAL_FIELD(qos, std::int64_t), RUVIA_OPTIONAL_FIELD(acknowledged, bool), RUVIA_OPTIONAL_FIELD(httpStatus, std::int64_t), RUVIA_REQUIRED_FIELD(body, ruvia::model_string), RUVIA_OPTIONAL_FIELD(error, ruvia::model_string));
+
+std::string deliveryLogText(std::string_view text, std::size_t maxBytes) {
+    // HTTP 对端可能返回二进制内容；Postgres 文本及 JSONB 不能包含 NUL。
+    auto cleaned = service::utils::sanitize(ruvia::utf8_prefix(text, maxBytes), maxBytes);
+    std::ranges::replace(cleaned, '\0', ' ');
+    return cleaned;
+}
+
+} // namespace
 
 ruvia::task<std::vector<const Target*>> initialTargets(ruvia::web_worker_context& context, const Delivery& delivery, std::span<const Target> candidates) {
     const auto progress = deliveryProgressKey(delivery.eventType, delivery.id);
@@ -54,12 +68,20 @@ ruvia::task<void> enqueueResult(
     std::int64_t previousAttempts
 ) {
     const bool success = response.error.empty();
-    const auto error = service::utils::sanitize(response.error, 1000);
+    const auto error = deliveryLogText(response.error, 1000);
     const auto status = success ? std::string_view{ "success" } : std::string_view{ "failed" };
     const auto logId = service::infra::nextUuidV7(context.template worker_state<service::common::UuidV7State>());
-    const auto responseJson = (target.mqtt ? std::string("{\"qos\":1,\"acknowledged\":") + (success ? "true" : "false") : "{\"httpStatus\":" + std::to_string(response.status)) +
-        ",\"body\":" + service::utils::jsonQuoted(service::utils::sanitize(response.body, 2000)) +
-        (error.empty() ? "" : ",\"error\":" + service::utils::jsonQuoted(error)) + "}";
+    DeliveryLogResponse payload;
+    if (target.mqtt) {
+        payload.set<"qos">(1).set<"acknowledged">(success);
+    } else {
+        payload.set<"httpStatus">(response.status);
+    }
+    payload.set<"body">(deliveryLogText(response.body, 2000));
+    if (!error.empty()) {
+        payload.set<"error">(error);
+    }
+    const auto responseJson = ruvia::to_json(payload);
     const auto& identity = context.worker_state<std::optional<common::WorkerIdentity>>().value();
     const auto resultStream = service::message::access::stream::deliveryResult();
     const auto progressKey = deliveryProgressKey(delivery.eventType, delivery.id);

@@ -13,7 +13,6 @@
 #include <ruvia/redis_executor.h>
 #include <ruvia/redis_subscription.h>
 #include <ruvia/stop_token.h>
-#include <ruvia/task_group.h>
 #include <ruvia/worker_timer.h>
 
 #include "service/common/http/http.h"
@@ -32,19 +31,7 @@ namespace service::gb28181 {
 
 namespace {
 
-// The timer owns the absolute operation deadline, including subscribe,
-// command publication, Redis reads and reconnects.
-ruvia::task<void> cancelControlAtDeadline(
-    const ruvia::worker_ref& worker,
-    std::chrono::steady_clock::time_point deadline,
-    ruvia::stop_source& expired,
-    ruvia::stop_token stop
-) {
-    (void)co_await ruvia::sleep_until(worker, deadline, stop);
-    if (!stop.stop_requested()) {
-        expired.request_stop();
-    }
-}
+constexpr std::chrono::seconds kControlTimeout{ 15 };
 
 ruvia::task<std::optional<ControlResultRecord>> readControlReply(
     ruvia::context& context,
@@ -181,13 +168,9 @@ ruvia::task<std::string> dispatchToCollector(
     const auto replyTopic = control_protocol::stream::reply(context.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, requestId);
     const auto resultKey = control_protocol::stream::result(requestId);
     const auto cancelKey = control_protocol::stream::cancel(requestId);
-    const auto now = std::chrono::system_clock::now();
-    const auto deadline = now + std::chrono::seconds(15);
-    const auto monotonicDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
-    const auto deadlineMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                deadline.time_since_epoch()
-    )
-                                .count();
+    const auto deadline = std::chrono::system_clock::now() + kControlTimeout;
+    const auto monotonicDeadline = std::chrono::steady_clock::now() + kControlTimeout;
+    const auto deadlineMs = std::chrono::duration_cast<std::chrono::milliseconds>(deadline.time_since_epoch()).count();
     const auto controlKey = control_protocol::stream::control(*owner, *instance);
     const service::message::StreamField fields[]{
         { "request_id", requestId },
@@ -200,12 +183,16 @@ ruvia::task<std::string> dispatchToCollector(
         { "cancel_key", cancelKey },
         { "deadline_ms", std::to_string(deadlineMs) }
     };
+    // Subscribe, publish, reads and reconnects share one deadline. Worker
+    // shutdown also ends the wait; quiet cancellation never invokes this callback.
     ruvia::stop_source expired;
-    ruvia::task_group timer(context.worker());
-
     const ruvia::stop_group operationStop{ stop, expired.token() };
-    const ruvia::stop_group deadlineStop{ stop, timer.token() };
-    timer.spawn(cancelControlAtDeadline(context.worker(), monotonicDeadline, expired, deadlineStop.token()));
+    ruvia::worker_timer_registration timer;
+    if (!timer.schedule(context.worker(), monotonicDeadline, [&expired](ruvia::worker_timer_status) noexcept {
+            expired.request_stop();
+        })) {
+        throw std::runtime_error("GB28181 operation was cancelled");
+    }
     std::optional<ControlResultRecord> response;
     std::exception_ptr failure;
     try {
@@ -213,8 +200,7 @@ ruvia::task<std::string> dispatchToCollector(
     } catch (...) {
         failure = std::current_exception();
     }
-    timer.request_stop();
-    co_await timer.join();
+    timer.cancel();
     if (failure || !response) {
         // Publication may have reached Redis even if its reply was lost.
         // Fence uncertain delivery and already-claimed execution alike.

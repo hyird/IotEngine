@@ -7,7 +7,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstring>
-#include <future>
+#include <exception>
 #include <iostream>
 #include <locale>
 #include <pugixml.hpp>
@@ -20,6 +20,7 @@
 #include <ruvia/asio_bridge.h>
 #include <ruvia/binary_text_encoding.h>
 #include <ruvia/decimal_text.h>
+#include <ruvia/task.h>
 #include <ruvia/timeout_duration.h>
 
 #include "service/common/types/uuid.h"
@@ -392,7 +393,12 @@ std::string ptzCommand(const std::string& action, uint8_t speed) {
     return ruvia::encode_upper_hex(std::as_bytes(std::span(bytes)));
 }
 
-void runOnLoopAndWait(const ruvia::event_loop_ref& loop, std::function<void()> work) {
+ruvia::task<void> runLoopWork(auto work) {
+    work();
+    co_return;
+}
+
+void runOnLoopAndWait(const ruvia::event_loop_ref& loop, auto work) {
     // Supervisor-only lifecycle barrier used before HTTP serving starts and
     // after it stops. Request/Worker paths stay asynchronous on their Worker.
     if (!loop.valid()) {
@@ -402,20 +408,16 @@ void runOnLoopAndWait(const ruvia::event_loop_ref& loop, std::function<void()> w
         work();
         return;
     }
-    auto completion = std::make_shared<std::promise<void>>();
-    auto future = completion->get_future();
-    const auto posted = loop.worker().post([completion, work = std::move(work)]() mutable {
-        try {
-            work();
-            completion->set_value();
-        } catch (...) {
-            completion->set_exception(std::current_exception());
-        }
-    });
-    if (!posted.accepted()) {
+    // A different Ruvia worker cannot wait for a root task. Reject before
+    // admission so no work borrowing the caller's state is left behind.
+    if (ruvia::worker_ref::current().valid()) {
+        throw std::logic_error("GB28181 SIP lifecycle cannot block another worker");
+    }
+    auto submitted = loop.submit(runLoopWork(std::move(work)));
+    if (!submitted.accepted()) {
         throw std::runtime_error("GB28181 SIP worker rejected operation");
     }
-    future.get();
+    std::move(submitted).take_value().take_value();
 }
 
 template <typename Socket>
@@ -447,7 +449,7 @@ SipServer::SipServer(service::common::UuidV7State& uuidState, SipConfig sipConfi
 void SipServer::setAcknowledgementHandler(
     std::function<void(std::function<void(bool)>)> handler
 ) {
-    if (running_.load() && ioLoop_.valid() && !ioLoop_.worker().is_current()) {
+    if (state_.load() != State::Stopped && ioLoop_.valid() && !ioLoop_.worker().is_current()) {
         runOnLoopAndWait(ioLoop_, [this, handler = std::move(handler)]() mutable {
             acknowledgementHandler_ = std::move(handler);
         });
@@ -459,7 +461,7 @@ void SipServer::setAcknowledgementHandler(
 void SipServer::setPreviewClosedHandler(
     std::function<void(const std::string& sessionId)> handler
 ) {
-    if (running_.load() && ioLoop_.valid() && !ioLoop_.worker().is_current()) {
+    if (state_.load() != State::Stopped && ioLoop_.valid() && !ioLoop_.worker().is_current()) {
         runOnLoopAndWait(ioLoop_, [this, handler = std::move(handler)]() mutable {
             previewClosedHandler_ = std::move(handler);
         });
@@ -471,7 +473,7 @@ void SipServer::setPreviewClosedHandler(
 void SipServer::setStreamClosedHandler(
     std::function<void(const std::string& streamId)> handler
 ) {
-    if (running_.load() && ioLoop_.valid() && !ioLoop_.worker().is_current()) {
+    if (state_.load() != State::Stopped && ioLoop_.valid() && !ioLoop_.worker().is_current()) {
         runOnLoopAndWait(ioLoop_, [this, handler = std::move(handler)]() mutable {
             streamClosedHandler_ = std::move(handler);
         });
@@ -491,7 +493,7 @@ void SipServer::invalidateDevice(const std::string& deviceId, std::string reason
 
     auto operation = [weak = weak_from_this(), deviceId, reason = std::move(reason)]() mutable {
         const auto self = weak.lock();
-        if (!self || !self->running_.load()) {
+        if (!self || !self->running()) {
             return;
         }
         self->invalidateDeviceInLoop(deviceId, std::move(reason), true);
@@ -508,11 +510,10 @@ void SipServer::invalidateDevice(const std::string& deviceId, std::string reason
 }
 
 SipServer::~SipServer() {
-    if (!running_.load()) {
+    if (!running()) {
         return;
     }
     if (ioLoop_.valid() && ioLoop_.worker().is_current()) {
-        running_.store(false);
         stopInLoop();
     } else {
         LOG_WARN << "[GB28181][SIP] SipServer destroyed while running; call stop() before destruction";
@@ -525,8 +526,8 @@ void SipServer::start() {
             "SipServer must be owned by std::shared_ptr before start()"
         );
     }
-    if (running_.exchange(true)) {
-        LOG_DEBUG << "[GB28181][SIP] Start skipped: server already running";
+    if (state_.load() != State::Stopped) {
+        LOG_DEBUG << "[GB28181][SIP] Start skipped: server already running or stopping";
         return;
     }
 
@@ -539,12 +540,10 @@ void SipServer::start() {
               << ", zlm_media_workers=" << mediaConfig_.workerThreads;
 
     if (!ioLoop_.valid()) {
-        running_.store(false);
         throw std::runtime_error("GB28181 SIP IO loop is not configured");
     }
     const auto transport = lower(sipConfig_.transport);
     if (transport != "udp" && transport != "tcp" && transport != "both") {
-        running_.store(false);
         throw std::runtime_error(
             "GB28181 SIP transport must be udp, tcp or both"
         );
@@ -553,10 +552,13 @@ void SipServer::start() {
         sipConfig_.inviteTimeoutSeconds <= 0 ||
         sipConfig_.viewerLeaseTimeoutSeconds <= 0 ||
         sipConfig_.nonceTtlSeconds <= 0) {
-        running_.store(false);
         throw std::runtime_error("GB28181 SIP timeouts must be positive");
     }
-    auto startWork = [this]() {
+    runOnLoopAndWait(ioLoop_, [this] {
+        if (state_.load() != State::Stopped) {
+            return;
+        }
+        state_.store(State::Running);
         try {
             startInLoop();
         } catch (...) {
@@ -566,15 +568,13 @@ void SipServer::start() {
             // event_loop so a failed Collector initialization cannot leak a
             // listener into the next worker incarnation.
             stopInLoop();
-            running_.store(false);
             throw;
         }
-    };
-    runOnLoopAndWait(ioLoop_, std::move(startWork));
+    });
 }
 
 void SipServer::stop() {
-    if (!running_.load()) {
+    if (state_.load() == State::Stopped) {
         LOG_DEBUG << "[GB28181][SIP] Stop skipped: server is not running";
         return;
     }
@@ -584,9 +584,8 @@ void SipServer::stop() {
         return;
     }
     LOG_DEBUG << "[GB28181][SIP] Stopping";
-    runOnLoopAndWait(ioLoop_, [this]() {
+    runOnLoopAndWait(ioLoop_, [this] {
         stopInLoop();
-        running_.store(false);
     });
 }
 
@@ -594,6 +593,13 @@ void SipServer::startInLoop() {
     if (!ioLoop_.valid() || !ioLoop_.worker().is_current()) {
         throw std::runtime_error("GB28181 SIP IO loop is not available");
     }
+
+    stopRegistration_ = ioLoop_.on_stop([weak = weak_from_this()]() -> ruvia::task<void> {
+        if (const auto self = weak.lock()) {
+            self->stopInLoop();
+        }
+        co_return;
+    });
 
     std::error_code error;
     const auto address = asio::ip::make_address(sipConfig_.host, error);
@@ -654,15 +660,16 @@ void SipServer::startInLoop() {
         LOG_DEBUG << "[GB28181][SIP] TCP listening on " << sipConfig_.host << ":"
                   << sipConfig_.port << " via Ruvia core worker " << ioLoop_.worker().id();
     }
-    deadlineTimer_ =
-        std::make_unique<asio::steady_timer>(ruvia::asio_context(ioLoop_));
-    udpRetryTimer_ =
-        std::make_unique<asio::steady_timer>(ruvia::asio_context(ioLoop_));
-    tcpRetryTimer_ =
-        std::make_unique<asio::steady_timer>(ruvia::asio_context(ioLoop_));
 }
 
 void SipServer::stopInLoop() {
+    if (!running()) {
+        return;
+    }
+    // Close notifications can reenter start()/stop() on this same worker.
+    state_.store(State::Stopping);
+    stopRegistration_.reset();
+    deadlines_.clear();
     const auto sessionCount = previewSessions_.size();
     const auto viewerCount = previewViewers_.size();
     std::vector<std::string> sessions;
@@ -680,24 +687,9 @@ void SipServer::stopInLoop() {
         }
         invalidatedDevices_.insert(device.id);
         deviceRegistry_.markOffline(device.id);
-        cancelDeadline(DeadlineKind::Registration, device.id);
     }
 
     std::error_code error;
-    if (deadlineTimer_) {
-        deadlineTimer_->cancel();
-        deadlineTimer_.reset();
-    }
-    if (udpRetryTimer_) {
-        udpRetryTimer_->cancel();
-        udpRetryTimer_.reset();
-    }
-    if (tcpRetryTimer_) {
-        tcpRetryTimer_->cancel();
-        tcpRetryTimer_.reset();
-    }
-    deadlines_ = {};
-    deadlineGenerations_.clear();
     digestNonceCounts_.clear();
     invalidatedDevices_.clear();
     if (udpSocket_) {
@@ -722,6 +714,7 @@ void SipServer::stopInLoop() {
         connection->socket.close(error);
     }
     tcpConnections_.clear();
+    state_.store(State::Stopped);
 
     LOG_DEBUG << "[GB28181][SIP] Stopped, active_sessions=" << sessionCount
               << ", active_viewers=" << viewerCount
@@ -750,7 +743,8 @@ void SipServer::notifyPreviewClosed(const std::string& sessionId) noexcept {
         return;
     }
     try {
-        previewClosedHandler_(sessionId);
+        const auto handler = previewClosedHandler_;
+        handler(sessionId);
     } catch (const std::exception& error) {
         LOG_WARN << "[GB28181][Preview] Closed observer failed, session="
                  << sessionId << ", error=" << error.what();
@@ -765,7 +759,8 @@ void SipServer::notifyStreamClosed(const std::string& streamId) noexcept {
         return;
     }
     try {
-        streamClosedHandler_(streamId);
+        const auto handler = streamClosedHandler_;
+        handler(streamId);
     } catch (const std::exception& error) {
         LOG_WARN << "[GB28181][Preview] Stream closed observer failed, stream_id="
                  << streamId << ", error=" << error.what();
@@ -776,7 +771,7 @@ void SipServer::notifyStreamClosed(const std::string& streamId) noexcept {
 }
 
 void SipServer::receiveUdp() {
-    if (!running_.load() || !udpSocket_ || !udpSocket_->is_open()) {
+    if (!running() || !udpSocket_ || !udpSocket_->is_open()) {
         return;
     }
     const auto weak = weak_from_this();
@@ -785,7 +780,7 @@ void SipServer::receiveUdp() {
         udpRemote_,
         [weak](const std::error_code& error, std::size_t size) {
             const auto self = weak.lock();
-            if (!self || !self->running_.load()) {
+            if (!self || !self->running()) {
                 return;
             }
             if (error) {
@@ -793,16 +788,7 @@ void SipServer::receiveUdp() {
                     return;
                 }
                 LOG_WARN << "[GB28181][SIP] UDP receive failed: " << error.message();
-                if (self->udpRetryTimer_) {
-                    self->udpRetryTimer_->expires_after(std::chrono::milliseconds(50));
-                    self->udpRetryTimer_->async_wait([weak](const std::error_code& retryError) {
-                        if (!retryError) {
-                            if (const auto retrySelf = weak.lock()) {
-                                retrySelf->receiveUdp();
-                            }
-                        }
-                    });
-                }
+                self->scheduleDeadline(DeadlineKind::UdpRetry, {}, std::chrono::milliseconds(50));
                 return;
             }
             SipPeer peer;
@@ -821,13 +807,13 @@ void SipServer::receiveUdp() {
 }
 
 void SipServer::acceptTcp() {
-    if (!running_.load() || !tcpAcceptor_ || !tcpAcceptor_->is_open()) {
+    if (!running() || !tcpAcceptor_ || !tcpAcceptor_->is_open()) {
         return;
     }
     const auto weak = weak_from_this();
     tcpAcceptor_->async_accept([weak](const std::error_code& error, asio::ip::tcp::socket socket) {
         const auto self = weak.lock();
-        if (!self || !self->running_.load()) {
+        if (!self || !self->running()) {
             return;
         }
         if (error) {
@@ -835,16 +821,7 @@ void SipServer::acceptTcp() {
                 return;
             }
             LOG_WARN << "[GB28181][SIP] TCP accept failed: " << error.message();
-            if (self->tcpRetryTimer_) {
-                self->tcpRetryTimer_->expires_after(std::chrono::milliseconds(50));
-                self->tcpRetryTimer_->async_wait([weak](const std::error_code& retryError) {
-                    if (!retryError) {
-                        if (const auto retrySelf = weak.lock()) {
-                            retrySelf->acceptTcp();
-                        }
-                    }
-                });
-            }
+            self->scheduleDeadline(DeadlineKind::TcpRetry, {}, std::chrono::milliseconds(50));
             return;
         }
         std::error_code endpointError;
@@ -878,7 +855,7 @@ void SipServer::acceptTcp() {
 }
 
 void SipServer::readTcp(const TcpConnectionPtr& connection) {
-    if (!running_.load() || !connection || !connection->socket.is_open()) {
+    if (!running() || !connection || !connection->socket.is_open()) {
         return;
     }
     const auto weak = weak_from_this();
@@ -886,7 +863,7 @@ void SipServer::readTcp(const TcpConnectionPtr& connection) {
         asio::buffer(connection->readBuffer),
         [weak, connection](const std::error_code& error, std::size_t size) {
             const auto self = weak.lock();
-            if (!self) {
+            if (!self || !self->running() || !connection->socket.is_open()) {
                 return;
             }
             if (error) {
@@ -1666,6 +1643,9 @@ bool SipServer::sendPtzPreciseControl(
 
 std::optional<SipPreviewStartResult>
 SipServer::startPreview(const std::string& deviceId, const std::string& channelId) {
+    if (!running()) {
+        return std::nullopt;
+    }
     // Every SDK call made by this SIP actor is attributed to the Collector
     // that owns its listening socket.  The marker is thread-local and the
     // whole method runs on ioLoop_, so SDK callbacks can route back without
@@ -1726,14 +1706,13 @@ SipServer::startPreview(const std::string& deviceId, const std::string& channelI
                 viewerId,
                 std::chrono::seconds(sipConfig_.viewerLeaseTimeoutSeconds)
             );
-            notifyViewerCountChanged(session.streamId, session.viewerCount);
             LOG_DEBUG << "[GB28181][Preview] Stream reused, device=" << deviceId
                       << ", channel=" << channelId
                       << ", viewer_session=" << viewerId
                       << ", stream_session=" << session.sessionId
                       << ", stream_id=" << session.streamId
                       << ", viewers=" << session.viewerCount;
-            return SipPreviewStartResult{
+            SipPreviewStartResult result{
                 viewerId,
                 session.deviceId,
                 session.channelId,
@@ -1743,6 +1722,8 @@ SipServer::startPreview(const std::string& deviceId, const std::string& channelI
                 session.playUrls,
                 static_cast<unsigned int>(sipConfig_.viewerLeaseTimeoutSeconds),
             };
+            notifyViewerCountChanged(result.streamId, session.viewerCount);
+            return result;
         }
     }
 
@@ -1836,7 +1817,6 @@ SipServer::startPreview(const std::string& deviceId, const std::string& channelI
 
     previewSessions_.emplace(sessionId, session);
     previewViewers_.emplace(viewerId, sessionId);
-    notifyViewerCountChanged(session.streamId, session.viewerCount);
     scheduleDeadline(DeadlineKind::Invite, sessionId, std::chrono::seconds(sipConfig_.inviteTimeoutSeconds));
     scheduleDeadline(DeadlineKind::ViewerLease, viewerId, std::chrono::seconds(sipConfig_.viewerLeaseTimeoutSeconds));
     LOG_DEBUG << "[GB28181][Preview] Session stored, viewer_session=" << viewerId
@@ -1846,6 +1826,7 @@ SipServer::startPreview(const std::string& deviceId, const std::string& channelI
               << ", cseq=" << cseq;
 
     sendRequest(invite.serialize(bodyText), *remote);
+    notifyViewerCountChanged(session.streamId, session.viewerCount);
     LOG_DEBUG << "[GB28181][Preview] INVITE sent, device=" << deviceId
               << ", channel=" << channelId
               << ", viewer_session=" << viewerId
@@ -1920,25 +1901,19 @@ SipServer::stopPreview(const std::string& sessionId) {
 
     if (viewerRequest && iter->second.viewerCount > 0) {
         --iter->second.viewerCount;
-        notifyViewerCountChanged(iter->second.streamId, iter->second.viewerCount);
         if (iter->second.viewerCount > 0) {
             LOG_DEBUG << "[GB28181][Preview] Viewer released, viewer_session=" << sessionId
                       << ", stream_session=" << streamSessionId
                       << ", stream_id=" << iter->second.streamId
                       << ", viewers=" << iter->second.viewerCount;
-            for (const auto& closedSessionId : closedSessionIds) {
-                notifyPreviewClosed(closedSessionId);
-            }
-            return SipPreviewStopResult{
-                sessionId,
-                iter->second.streamId,
-                false,
-                false,
-            };
+            SipPreviewStopResult result{ sessionId, iter->second.streamId, false, false };
+            notifyViewerCountChanged(result.streamId, iter->second.viewerCount);
+            notifyPreviewClosed(result.sessionId);
+            return result;
         }
     }
 
-    session = iter->second;
+    session = std::move(iter->second);
     for (auto viewer = previewViewers_.begin(); viewer != previewViewers_.end();) {
         if (viewer->second == streamSessionId) {
             cancelDeadline(DeadlineKind::ViewerLease, viewer->first);
@@ -1951,10 +1926,13 @@ SipServer::stopPreview(const std::string& sessionId) {
         }
     }
     previewSessions_.erase(iter);
+    cancelDeadline(DeadlineKind::Invite, streamSessionId);
+    if (viewerRequest) {
+        notifyViewerCountChanged(session.streamId, 0);
+    }
     for (const auto& closedSessionId : closedSessionIds) {
         notifyPreviewClosed(closedSessionId);
     }
-    cancelDeadline(DeadlineKind::Invite, streamSessionId);
     if (!viewerRequest && session.viewerCount > 0) {
         notifyViewerCountChanged(session.streamId, 0);
     }
@@ -2141,7 +2119,7 @@ void SipServer::acknowledge(const SipMessage& request, const SipPeer& remote) {
         }
 
         const auto self = weak.lock();
-        if (!self || !self->ioLoop_.valid() || !self->running_.load()) {
+        if (!self || !self->ioLoop_.valid() || !self->running()) {
             return;
         }
 
@@ -2157,7 +2135,7 @@ void SipServer::acknowledge(const SipMessage& request, const SipPeer& remote) {
         const auto posted = self->ioLoop_.worker().post(
             [weak, request, remote, persisted]() mutable {
                 const auto self = weak.lock();
-                if (!self || !self->running_.load()) {
+                if (!self || !self->running()) {
                     return;
                 }
                 if (persisted) {
@@ -2179,14 +2157,14 @@ void SipServer::acknowledge(const SipMessage& request, const SipPeer& remote) {
         LOG_WARN << "[GB28181][SIP] Acknowledgement handler failed: "
                  << error.what();
         if (!completed->exchange(true)) {
-            if (running_.load()) {
+            if (running()) {
                 sendResponse(request, remote, 503, "Service Unavailable");
             }
         }
     } catch (...) {
         LOG_WARN << "[GB28181][SIP] Acknowledgement handler failed: unknown error";
         if (!completed->exchange(true)) {
-            if (running_.load()) {
+            if (running()) {
                 sendResponse(request, remote, 503, "Service Unavailable");
             }
         }
@@ -2229,7 +2207,7 @@ void SipServer::sendRequest(const std::string& request, const SipPeer& remote) {
 
     const auto posted = ioLoop_.worker().post([weak, data, remoteAddress = remote.udp]() {
         const auto self = weak.lock();
-        if (!self || !self->running_.load() || !self->udpSocket_ ||
+        if (!self || !self->running() || !self->udpSocket_ ||
             !self->udpSocket_->is_open()) {
             return;
         }
@@ -2259,7 +2237,7 @@ void SipServer::sendRequest(const std::string& request, const SipPeer& remote) {
 }
 
 void SipServer::writeTcp(const TcpConnectionPtr& connection, std::shared_ptr<std::string> data) {
-    if (!running_.load() || !connection || !connection->socket.is_open()) {
+    if (!running() || !connection || !connection->socket.is_open()) {
         return;
     }
     constexpr std::size_t kMaxTcpWriteQueueSize = 256;
@@ -2355,105 +2333,80 @@ void SipServer::scheduleCatalogQuery(const std::string& deviceId) {
     scheduleDeadline(DeadlineKind::Catalog, deviceId, std::chrono::milliseconds(500));
 }
 
-std::string SipServer::deadlineKey(DeadlineKind kind, const std::string& key) {
-    return std::to_string(static_cast<int>(kind)) + ":" + key;
-}
-
-void SipServer::scheduleDeadline(DeadlineKind kind, std::string key, std::chrono::milliseconds delay) {
-    if (!deadlineTimer_ || !ioLoop_.worker().is_current()) {
+void SipServer::scheduleDeadline(DeadlineKind kind, const std::string& key, std::chrono::milliseconds delay) {
+    if (!running() || !ioLoop_.worker().is_current()) {
         return;
     }
-    const auto composite = deadlineKey(kind, key);
-    const auto generation = ++deadlineGenerations_[composite];
-    deadlines_.push(Deadline{
-        .at = ruvia::deadline_after(delay),
-        .kind = kind,
-        .key = std::move(key),
-        .generation = generation,
-    });
-    armDeadlineTimer();
+    const DeadlineView lookup{ kind, key };
+    auto timer = deadlines_.lower_bound(lookup);
+    if (timer == deadlines_.end() || DeadlineLess{}(lookup, timer->first)) {
+        timer = deadlines_.try_emplace(timer, Deadline{ kind, key });
+    } else {
+        timer->second.cancel();
+    }
+
+    // Map iterators stay stable across insertions. Erasure quietly cancels on
+    // this worker; extract before dispatch so a callback may rearm or stop.
+    auto completion = [weak = weak_from_this(), timer](ruvia::worker_timer_status status) noexcept {
+        const auto self = weak.lock();
+        if (!self) {
+            return;
+        }
+        const auto retired = self->deadlines_.extract(timer);
+        if (status == ruvia::worker_timer_status::expired && self->running()) {
+            try {
+                self->expireDeadline(retired.key());
+            } catch (...) {
+                self->ioLoop_.report_failure(std::current_exception());
+            }
+        }
+    };
+    try {
+        if (!timer->second.schedule(ioLoop_.worker(), ruvia::deadline_after(delay), std::move(completion))) {
+            deadlines_.erase(timer);
+        }
+    } catch (...) {
+        deadlines_.erase(timer);
+        throw;
+    }
 }
 
 void SipServer::cancelDeadline(DeadlineKind kind, const std::string& key) {
-    deadlineGenerations_.erase(deadlineKey(kind, key));
-    armDeadlineTimer();
-}
-
-void SipServer::armDeadlineTimer() {
-    if (!deadlineTimer_ || !running_.load()) {
-        return;
+    const auto timer = deadlines_.find(DeadlineView{ kind, key });
+    if (timer != deadlines_.end()) {
+        deadlines_.erase(timer);
     }
-    while (!deadlines_.empty()) {
-        const auto& next = deadlines_.top();
-        const auto generation =
-            deadlineGenerations_.find(deadlineKey(next.kind, next.key));
-        if (generation != deadlineGenerations_.end() &&
-            generation->second == next.generation) {
-            break;
-        }
-        deadlines_.pop();
-    }
-    deadlineTimer_->cancel();
-    if (deadlines_.empty()) {
-        return;
-    }
-    deadlineTimer_->expires_at(deadlines_.top().at);
-    const auto weak = weak_from_this();
-    deadlineTimer_->async_wait([weak](const std::error_code& error) {
-        if (const auto self = weak.lock()) {
-            self->processDeadlines(error);
-        }
-    });
-}
-
-void SipServer::processDeadlines(const std::error_code& error) {
-    if (error || !running_.load()) {
-        return;
-    }
-    const auto now = std::chrono::steady_clock::now();
-    while (!deadlines_.empty() && deadlines_.top().at <= now) {
-        auto deadline = deadlines_.top();
-        deadlines_.pop();
-        const auto composite = deadlineKey(deadline.kind, deadline.key);
-        const auto generation = deadlineGenerations_.find(composite);
-        if (generation == deadlineGenerations_.end() ||
-            generation->second != deadline.generation) {
-            continue;
-        }
-        deadlineGenerations_.erase(generation);
-        expireDeadline(deadline);
-    }
-    armDeadlineTimer();
 }
 
 void SipServer::expireDeadline(const Deadline& deadline) {
-    switch (deadline.kind) {
+    const auto& [kind, key] = deadline;
+    switch (kind) {
         case DeadlineKind::Catalog:
-            if (queryCatalog(deadline.key)) {
+            if (queryCatalog(key)) {
                 LOG_DEBUG << "[GB28181][Catalog] Scheduled query sent, device="
-                          << deadline.key;
+                          << key;
             } else {
                 LOG_WARN << "[GB28181][Catalog] Scheduled query failed, device="
-                         << deadline.key;
+                         << key;
             }
             break;
         case DeadlineKind::Registration:
-            invalidateDeviceInLoop(deadline.key, "registration_expired", true);
-            LOG_WARN << "[GB28181][Register] Device expired, device=" << deadline.key;
+            invalidateDeviceInLoop(key, "registration_expired", true);
+            LOG_WARN << "[GB28181][Register] Device expired, device=" << key;
             break;
         case DeadlineKind::Invite:
             LOG_WARN << "[GB28181][Invite] Session timed out, session="
-                     << deadline.key;
-            (void)stopPreview(deadline.key);
+                     << key;
+            (void)stopPreview(key);
             break;
         case DeadlineKind::ViewerLease: {
-            const auto viewer = previewViewers_.find(deadline.key);
+            const auto viewer = previewViewers_.find(key);
             if (viewer == previewViewers_.end()) {
                 break;
             }
             const auto session = previewSessions_.find(viewer->second);
             LOG_INFO << "[GB28181][Preview] Viewer lease expired, viewer_session="
-                     << deadline.key << ", stream_session=" << viewer->second
+                     << key << ", stream_session=" << viewer->second
                      << ", stream_id="
                      << (session == previewSessions_.end()
                              ? std::string{ "unknown" }
@@ -2461,20 +2414,27 @@ void SipServer::expireDeadline(const Deadline& deadline) {
                      << ", viewers_before="
                      << (session == previewSessions_.end() ? 0U
                                                            : session->second.viewerCount);
-            (void)stopPreview(deadline.key);
+            (void)stopPreview(key);
             break;
         }
         case DeadlineKind::AuthNonce:
-            digestNonceCounts_.erase(deadline.key);
+            digestNonceCounts_.erase(key);
             break;
         case DeadlineKind::TcpIdle: {
-            const auto found = tcpConnections_.find(deadline.key);
+            const auto found = tcpConnections_.find(key);
             if (found != tcpConnections_.end() && found->second) {
-                LOG_DEBUG << "[GB28181][SIP] Closing idle TCP connection " << deadline.key;
-                removeTcpConnection(found->second);
+                LOG_DEBUG << "[GB28181][SIP] Closing idle TCP connection " << key;
+                const auto connection = found->second;
+                removeTcpConnection(connection);
             }
             break;
         }
+        case DeadlineKind::UdpRetry:
+            receiveUdp();
+            break;
+        case DeadlineKind::TcpRetry:
+            acceptTcp();
+            break;
     }
 }
 
@@ -2518,8 +2478,8 @@ void SipServer::invalidateDeviceInLoop(const std::string& deviceId, std::string 
     const auto device = deviceRegistry_.findDevice(deviceId);
     const auto remoteAddress = device ? device->remoteAddress : std::string{};
     invalidatedDevices_.insert(deviceId);
-    deviceRegistry_.markOffline(deviceId);
     cancelDeadline(DeadlineKind::Registration, deviceId);
+    deviceRegistry_.markOffline(deviceId);
     closeDeviceSessions(deviceId);
     if (closeTransport) {
         closeDeviceTransport(deviceId, remoteAddress);

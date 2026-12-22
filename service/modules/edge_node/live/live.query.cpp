@@ -15,10 +15,8 @@ namespace service::edge_node {
 
 namespace topic = service::message::live::topic;
 using service::message::live::ChangeSet;
-using service::middleware::dataJson;
 using service::middleware::LiveChannel;
 using service::middleware::LiveCollection;
-using service::middleware::modelJson;
 using service::middleware::RequestContext;
 
 namespace {
@@ -50,7 +48,7 @@ std::vector<LiveCollection::Row> nodeRows(const ruvia::model_boxed_array<EdgeNod
         if (cidrs && cidrs->begin() != cidrs->end()) {
             vpnNodes.insert(id);
         }
-        rows.push_back({ std::move(id), modelJson(node) });
+        rows.push_back({ std::move(id), ruvia::to_json(node) });
     }
     return rows;
 }
@@ -193,19 +191,10 @@ LiveChannel EdgeLiveQuery::nodeChannel(std::string event, std::string_view topic
 
 ruvia::task<std::string> EdgeLiveQuery::inventory(RequestContext& request) {
     co_await requireQuery(request);
-    const auto nodes = co_await EdgeInventoryService::inventory(request);
+    auto nodes = co_await EdgeInventoryService::inventory(request);
     vpnNodes_.clear();
-    const auto rows = nodeRows(nodes, vpnNodes_);
-    inventory_.assign(rows);
-    std::string array{ "[" };
-    for (const auto& row : rows) {
-        if (array.size() > 1) {
-            array.push_back(',');
-        }
-        array += row.json;
-    }
-    array.push_back(']');
-    co_return dataJson(array);
+    inventory_.assign(nodeRows(nodes, vpnNodes_));
+    co_return ruvia::to_json(service::common::dataResponse(std::move(nodes)));
 }
 
 ruvia::task<std::optional<std::string>> EdgeLiveQuery::updateInventory(RequestContext& request, const ChangeSet& changes) {
@@ -236,12 +225,12 @@ ruvia::task<std::optional<std::string>> EdgeLiveQuery::updateInventory(RequestCo
 
 ruvia::task<std::string> EdgeLiveQuery::detail(RequestContext& request) {
     co_await requireQuery(request);
-    co_return dataJson(modelJson(co_await EdgeInventoryService::detail(request, scope_.nodeId)));
+    co_return ruvia::to_json(service::common::dataResponse(co_await EdgeInventoryService::detail(request, scope_.nodeId)));
 }
 
 ruvia::task<std::string> EdgeLiveQuery::dtu(RequestContext& request) {
     co_await requireQuery(request);
-    co_return dataJson(co_await DtuService::dtuChannels(request, scope_.nodeId));
+    co_return ruvia::to_json(service::common::dataResponse(co_await DtuService::dtuChannels(request, scope_.nodeId)));
 }
 
 ruvia::task<std::string> EdgeLiveQuery::logs(RequestContext& request) {
@@ -254,19 +243,19 @@ ruvia::task<std::string> EdgeLiveQuery::logs(RequestContext& request) {
     if (scope_.source) {
         query.set<"source">(*scope_.source);
     }
-    co_return dataJson(modelJson(co_await LogService::logSnapshot(request, scope_.nodeId, query)));
+    co_return ruvia::to_json(service::common::dataResponse(co_await LogService::logSnapshot(request, scope_.nodeId, query)));
 }
 
 ruvia::task<std::string> EdgeLiveQuery::loadIo(RequestContext& request) {
     co_await requireQuery(request);
-    const auto state = co_await IoService::ioState(request, scope_.nodeId);
+    auto state = co_await IoService::ioState(request, scope_.nodeId);
     boundDevices_.clear();
     for (const auto& channel : state.get<"channels">()) {
         for (const auto& binding : channel.get<"bindings">()) {
             boundDevices_.emplace(binding.get<"deviceId">().view());
         }
     }
-    co_return dataJson(modelJson(state));
+    co_return ruvia::to_json(service::common::dataResponse(std::move(state)));
 }
 
 ruvia::task<std::string> EdgeLiveQuery::io(RequestContext& request) {
@@ -291,7 +280,7 @@ ruvia::task<std::optional<std::string>> EdgeLiveQuery::updateIo(RequestContext& 
 ruvia::task<std::string> EdgeLiveQuery::vpn(RequestContext& request) {
     co_await requireQuery(request);
     networks_ = co_await EdgeInventoryService::nodeNetworks(request, scope_.nodeId);
-    co_return dataJson(co_await EdgeInventoryService::vpnState(request, scope_.nodeId));
+    co_return ruvia::to_json(service::common::dataResponse(co_await EdgeInventoryService::vpnState(request, scope_.nodeId)));
 }
 
 ruvia::task<std::optional<std::string>> EdgeLiveQuery::updateVpn(RequestContext& request, const ChangeSet& changes) {
@@ -312,7 +301,7 @@ ruvia::task<std::optional<std::string>> EdgeLiveQuery::updateVpn(RequestContext&
     }
     co_await requireQuery(request);
     networks_ = std::move(current);
-    co_return dataJson(co_await EdgeInventoryService::vpnState(request, scope_.nodeId));
+    co_return ruvia::to_json(service::common::dataResponse(co_await EdgeInventoryService::vpnState(request, scope_.nodeId)));
 }
 
 } // namespace service::edge_node

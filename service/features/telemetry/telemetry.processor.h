@@ -43,7 +43,7 @@ std::string consumerStream(Consumer consumer);
 // KEYS[1..5]: history、latest、alerts、delivery、sync 消费者流；KEYS[6..10]: 对应流的输入通知频道；KEYS[11..]: 每条遥测的复制回执键。
 // ARGV: 按条目顺序依次为 <字段名值个数> <name> <value> ...
 // 回执已存在时不重复复制；若重复投递携带原始帧身份（raw_packet_ids 非空），只向 history 追加以补记原始帧关联。
-// 每条遥测只解析、规范化与修复 UTF-8 一次，整批一次 EVAL 复制到全部消费者流；每条受影响流在整批结束时至多 PUBLISH 一次最新条目 ID。
+// 每条遥测只规范化一次，整批一次 EVAL 复制到全部消费者流；每条受影响流在整批结束时至多 PUBLISH 一次最新条目 ID。
 inline constexpr std::string_view kFanoutScript = R"lua(
 for i=1,5 do
  local kind = redis.call('TYPE',KEYS[i]).ok
@@ -88,7 +88,6 @@ end
 return copied
 )lua";
 
-// 每条遥测只解析、规范化与修复 UTF-8 一次，整批一次 EVAL 复制到全部消费者流。
 template <class Redis>
 ruvia::task<void> fanout(const Redis& redis, const service::message::RedisChannelScope& scope, const std::vector<message::StreamMessage>& messages) {
     if (messages.empty()) {
@@ -106,7 +105,6 @@ ruvia::task<void> fanout(const Redis& redis, const service::message::RedisChanne
         // Dispatch 读取 parsedStream 时带条目 ID；边缘原始遥测直接扇出，没有发布顺序。
         parsed.sequence = input.id.empty() ? std::string{} : contract::streamSequence(input.id);
         contract::normalize(parsed);
-        contract::repairInvalidUtf8(parsed);
         receipts.push_back(std::string(message::telemetry::kFanoutReceiptPrefix) + parsed.messageId);
         auto fields = message::parsedFields(parsed);
         counts.push_back(std::to_string(fields.size() * 2));
@@ -198,7 +196,7 @@ class TelemetryProcessor {
 
     static ruvia::task<void> ingest(ruvia::web_worker_context& context, const std::vector<message::StreamMessage>& messages);
 
-    // 消费者副本已由 Dispatch 规范化并修复 UTF-8；这里只解码流字段，并对升级前未修复的副本按需修复（合法文本不复制）。
+    // 消费者副本已由 Dispatch 规范化；这里只解码流字段。
     static ruvia::task<void> apply(ruvia::web_worker_context& context, Consumer consumer, const std::vector<message::StreamMessage>& messages);
 
   protected:

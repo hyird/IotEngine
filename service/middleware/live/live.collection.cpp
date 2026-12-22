@@ -4,43 +4,18 @@
 
 #include <ruvia/model_json.h>
 
+#include "service/common/http/http.h"
 #include "service/middleware/live/live.channel.h"
-#include "service/utils/json.h"
 
 namespace service::middleware {
 
 namespace {
-constexpr std::string_view kDataPrefix = R"({"code":0,"message":"ok","data":)";
-}
+RUVIA_MODEL(CollectionDelta, RUVIA_REQUIRED_FIELD(upsert, ruvia::model_array<ruvia::json_value>), RUVIA_REQUIRED_FIELD(remove, ruvia::model_array<ruvia::model_string>));
+RUVIA_MODEL(DeltaResponse, RUVIA_REQUIRED_FIELD(code, std::int64_t), RUVIA_REQUIRED_FIELD(message, ruvia::model_string), RUVIA_REQUIRED_FIELD(delta, CollectionDelta));
+} // namespace
 
 std::string dataJson(std::string_view value) {
-    std::string result;
-    result.reserve(kDataPrefix.size() + value.size() + 1);
-    result.append(kDataPrefix).append(value).push_back('}');
-    return result;
-}
-
-std::string deltaJson(std::string_view upsertArray, std::string_view removeArray) {
-    constexpr std::string_view prefix = R"({"code":0,"message":"ok","delta":{"upsert":)";
-    constexpr std::string_view separator = R"(,"remove":)";
-    std::string result;
-    result.reserve(prefix.size() + upsertArray.size() + separator.size() + removeArray.size() + 2);
-    result.append(prefix).append(upsertArray).append(separator).append(removeArray).append("}}");
-    return result;
-}
-
-std::string idArrayJson(const std::vector<std::string>& ids) {
-    std::string result = "[";
-    for (const auto& id : ids) {
-        if (result.size() > 1) {
-            result.push_back(',');
-        }
-        result.push_back('"');
-        service::utils::appendJsonEscaped(result, id);
-        result.push_back('"');
-    }
-    result.push_back(']');
-    return result;
+    return ruvia::to_json(common::dataResponse(ruvia::json_value::parse(value).value()));
 }
 
 LiveCollection::LiveCollection(bool paginated) : paginated_(paginated) {}
@@ -53,33 +28,23 @@ void LiveCollection::assign(const std::vector<Row>& rows) {
 }
 
 std::string LiveCollection::assignPage(std::vector<Row> rows, std::int64_t total, std::optional<Pagination> pagination) {
-    std::size_t capacity = kDataPrefix.size() + 160;
-    for (const auto& row : rows) {
-        capacity += row.json.size() + 1;
-    }
-    std::string result;
-    result.reserve(capacity);
-    result.append(kDataPrefix).append(R"({"list":[)");
+    common::JsonPage data;
+    auto& list = data.ensure<"list">();
+    list.reserve(rows.size());
     decltype(visible_) next;
     for (auto& row : rows) {
-        if (!next.empty()) {
-            result.push_back(',');
+        auto [entry, inserted] = next.emplace(std::move(row.id), std::move(row.json));
+        if (!inserted) {
+            throw std::invalid_argument("duplicate live row id");
         }
-        result.append(row.json);
-        next.insert_or_assign(std::move(row.id), std::move(row.json));
+        list.push_back(ruvia::json_value::parse(entry->second).value());
     }
-    result.append(R"(],"total":)");
-    ruvia::append_json(result, total);
+    data.set<"total">(total);
     if (pagination) {
         const auto [page, pageSize] = *pagination;
-        result.append(R"(,"page":)");
-        ruvia::append_json(result, page);
-        result.append(R"(,"pageSize":)");
-        ruvia::append_json(result, pageSize);
-        result.append(R"(,"totalPages":)");
-        ruvia::append_json(result, total / pageSize + (total % pageSize != 0));
+        data.set<"page">(page).set<"pageSize">(pageSize).set<"totalPages">(total / pageSize + (total % pageSize != 0));
     }
-    result.append("}}");
+    auto result = ruvia::to_json(common::dataResponse(std::move(data)));
     visible_.swap(next);
     return result;
 }
@@ -97,35 +62,39 @@ LiveCollection::Answer LiveCollection::answer(const std::set<std::string, std::l
         }
         present.insert(row.id);
     }
-    std::vector<std::string> removed;
+    CollectionDelta delta;
+    auto& removed = delta.ensure<"remove">();
     for (const auto& id : requested) {
         if (!present.contains(id) && contains(id)) {
             if (paginated_) {
                 return { Outcome::Snapshot, {} };
             }
-            removed.push_back(id);
+            removed.emplace_back(id);
         }
     }
-    std::string upsert = "[";
+    auto& upsert = delta.ensure<"upsert">();
     for (const auto& row : rows) {
-        auto& current = visible_.find(row.id)->second;
-        if (current == row.json) {
-            continue;
+        if (visible_.find(row.id)->second != row.json) {
+            upsert.push_back(ruvia::json_value::parse(row.json).value());
         }
-        current = row.json;
-        if (upsert.size() > 1) {
-            upsert.push_back(',');
-        }
-        upsert += row.json;
     }
-    if (upsert.size() == 1 && removed.empty()) {
+    if (upsert.empty() && removed.empty()) {
         return {};
     }
-    upsert.push_back(']');
-    for (const auto& id : removed) {
-        visible_.erase(id);
+    DeltaResponse response;
+    response.set<"code">(0).set<"message">("ok").set<"delta">(std::move(delta));
+    auto payload = ruvia::to_json(response);
+    // Commit membership only after all rows and the envelope encoded successfully.
+    for (const auto& row : rows) {
+        auto& current = visible_.find(row.id)->second;
+        if (current != row.json) {
+            current = row.json;
+        }
     }
-    return { Outcome::Delta, deltaJson(upsert, idArrayJson(removed)) };
+    for (const auto& id : response.get<"delta">().get<"remove">()) {
+        visible_.erase(visible_.find(id.view()));
+    }
+    return { Outcome::Delta, std::move(payload) };
 }
 
 } // namespace service::middleware

@@ -30,7 +30,6 @@
 #include "service/modules/system/auth/auth.service.h"
 #include "service/modules/system/outbox/outbox.service.h"
 #include "service/utils/crypto.h"
-#include "service/utils/json.h"
 #include "service/utils/text.h"
 
 namespace service::open_access {
@@ -132,7 +131,7 @@ ruvia::task<std::string> AccessKeyService::deviceOptions(service::middleware::Re
     co_return (co_await queryBuilder.get_scalar<std::string>()).value_or("[]");
 }
 
-ruvia::task<std::string> AccessKeyService::create(service::middleware::RequestContext& c, const CreateAccessKeyBody& payload) {
+ruvia::task<CreatedAccessKey> AccessKeyService::create(service::middleware::RequestContext& c, const CreateAccessKeyBody& payload) {
     const auto name = service::utils::trim(payload.get<"name">().view());
     const auto status = payload.get<"status">().view();
     const auto scopes = accessStringSet(payload.get<"scopes">());
@@ -143,8 +142,9 @@ ruvia::task<std::string> AccessKeyService::create(service::middleware::RequestCo
     co_await ensureKeyNameAvailable(c, name, std::nullopt);
 
     const auto id = service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>());
-    const auto [rawKey, prefix, keyHash] = issue();
-    const auto scopeJson = stringArrayJson(scopes);
+    auto [rawKey, prefix, keyHash] = issue();
+    auto scopeValues = accessStrings(scopes);
+    const auto scopeJson = ruvia::to_json(scopeValues);
     const auto expiresAtValue = expiresAt.value_or("");
     const auto remarkValue = remark.value_or("");
     co_await db(c).in_transaction([&](ruvia::db_transaction& transaction) -> ruvia::task<void> {
@@ -166,11 +166,14 @@ ruvia::task<std::string> AccessKeyService::create(service::middleware::RequestCo
     });
     co_await notifyKeyCommitted(c);
 
-    co_return "{\"id\":" + service::utils::jsonQuoted(id) + ",\"name\":" + service::utils::jsonQuoted(name) +
-        ",\"status\":" + service::utils::jsonQuoted(status) + ",\"scopes\":" + scopeJson +
-        ",\"expiresAt\":" + (expiresAt ? service::utils::jsonQuoted(*expiresAt) : std::string("null")) +
-        ",\"deviceIds\":" + stringArrayJson(devices) + ",\"accessKey\":" + service::utils::jsonQuoted(rawKey) +
-        ",\"accessKeyPrefix\":" + service::utils::jsonQuoted(prefix) + "}";
+    CreatedAccessKey result;
+    result.set<"id">(id).set<"name">(name).set<"status">(status).set<"scopes">(std::move(scopeValues)).set<"deviceIds">(accessStrings(devices)).set<"accessKey">(std::move(rawKey)).set<"accessKeyPrefix">(std::move(prefix));
+    if (expiresAt) {
+        result.set<"expiresAt">(*expiresAt);
+    } else {
+        result.set_null<"expiresAt">();
+    }
+    co_return result;
 }
 
 ruvia::task<void> AccessKeyService::update(service::middleware::RequestContext& c, std::string_view id, const UpdateAccessKeyBody& payload) {
@@ -187,12 +190,16 @@ ruvia::task<void> AccessKeyService::update(service::middleware::RequestContext& 
     co_await ensureKeyNameAvailable(c, name, id);
     const auto expiresAt = payload.is_present<"expiresAt">() ? trimAccessText(payload.get<"expiresAt">()) : existing.expiresAt;
     const auto remark = payload.is_present<"remark">() ? trimAccessText(payload.get<"remark">()) : existing.remark;
-    const auto scopeJson = stringArrayJson(scopes);
-    const auto expiresAtValue = expiresAt.value_or("");
-    const auto remarkValue = remark.value_or("");
+    const auto scopeJson = ruvia::to_json(accessStrings(scopes));
     co_await db(c).in_transaction([&](ruvia::db_transaction& transaction) -> ruvia::task<void> {
         auto updateBuilder = transaction.repository<entities::OpenAccessKeyEntity>().update_builder();
-        updateBuilder.set(entities::OpenAccessKeyEntity::column<"name">().set(name)).set(entities::OpenAccessKeyEntity::column<"status">().set(status)).set(entities::OpenAccessKeyEntity::column<"scopes">().set(ruvia::db_expr::value(scopeJson).cast(ruvia::db_data_type::jsonb))).set(entities::OpenAccessKeyEntity::column<"expires_at">().set(ruvia::db_expr::null_if(ruvia::db_expr::value(expiresAtValue), ruvia::db_expr::value("")).cast(ruvia::db_data_type::timestamp_tz))).set(entities::OpenAccessKeyEntity::column<"remark">().set(ruvia::db_expr::null_if(ruvia::db_expr::value(remarkValue), ruvia::db_expr::value("")))).set(entities::OpenAccessKeyEntity::column<"updated_at">().set_now()).where((entities::OpenAccessKeyEntity::column<"id">().to_expr() == sql::uuid(id)) && entities::OpenAccessKeyEntity::column<"deleted_at">().is_null());
+        updateBuilder.set(entities::OpenAccessKeyEntity::column<"name">().set(name))
+            .set(entities::OpenAccessKeyEntity::column<"status">().set(status))
+            .set(entities::OpenAccessKeyEntity::column<"scopes">().set(ruvia::db_expr::value(scopeJson).cast(ruvia::db_data_type::jsonb)))
+            .set(entities::OpenAccessKeyEntity::column<"expires_at">().set_null_if_empty(expiresAt ? std::string_view(*expiresAt) : std::string_view{}))
+            .set(entities::OpenAccessKeyEntity::column<"remark">().set_null_if_empty(remark ? std::string_view(*remark) : std::string_view{}))
+            .set(entities::OpenAccessKeyEntity::column<"updated_at">().set_now())
+            .where((entities::OpenAccessKeyEntity::column<"id">().to_expr() == sql::uuid(id)) && entities::OpenAccessKeyEntity::column<"deleted_at">().is_null());
         (void)co_await updateBuilder.execute();
         if (payload.get<"deviceIds">()) {
             co_await replaceDevices(transaction, id, devices);
@@ -202,13 +209,13 @@ ruvia::task<void> AccessKeyService::update(service::middleware::RequestContext& 
     co_await notifyKeyCommitted(c);
 }
 
-ruvia::task<std::string> AccessKeyService::rotate(service::middleware::RequestContext& c, std::string_view id) {
+ruvia::task<RotatedAccessKey> AccessKeyService::rotate(service::middleware::RequestContext& c, std::string_view id) {
     service::common::requireUuid(kInvalidRequestErrorCode, id, "调用配置 ID 无效");
     const auto existing = co_await KeyAuthorization::loadKey(c, id, "manage");
     if (!existing.deviceIds.empty()) {
         co_await KeyAuthorization::ensureDevicesAccessible(c, existing.deviceIds, existing.scopes.contains(kScopeCommand));
     }
-    const auto [rawKey, prefix, keyHash] = issue();
+    auto [rawKey, prefix, keyHash] = issue();
     co_await db(c).in_transaction([&](ruvia::db_transaction& transaction) -> ruvia::task<void> {
         auto updateBuilder = transaction.repository<entities::OpenAccessKeyEntity>().update_builder();
         updateBuilder.set(entities::OpenAccessKeyEntity::column<"access_key_hash">().set(keyHash)).set(entities::OpenAccessKeyEntity::column<"access_key_prefix">().set(prefix)).set(entities::OpenAccessKeyEntity::column<"updated_at">().set_now()).where((entities::OpenAccessKeyEntity::column<"id">().to_expr() == sql::uuid(id)) && entities::OpenAccessKeyEntity::column<"deleted_at">().is_null());
@@ -216,9 +223,9 @@ ruvia::task<std::string> AccessKeyService::rotate(service::middleware::RequestCo
         co_await service::system::OutboxService::enqueueConfigEvent(transaction, "access_key", "rotated", id, service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>()));
     });
     co_await notifyKeyCommitted(c);
-    co_return "{\"id\":" + service::utils::jsonQuoted(id) + ",\"name\":" + service::utils::jsonQuoted(existing.name) +
-        ",\"accessKey\":" + service::utils::jsonQuoted(rawKey) + ",\"accessKeyPrefix\":" + service::utils::jsonQuoted(prefix) +
-        "}";
+    RotatedAccessKey result;
+    result.set<"id">(id).set<"name">(existing.name).set<"accessKey">(std::move(rawKey)).set<"accessKeyPrefix">(std::move(prefix));
+    co_return result;
 }
 
 ruvia::task<void> AccessKeyService::remove(service::middleware::RequestContext& c, std::string_view id) {

@@ -187,7 +187,7 @@ bool ProtocolDerivedService::validateDerivedPoints(const common::DerivedPointPor
         if (!objects) {
             fail(kDerivedPointsLimit);
         }
-        fail(internal::structureMessage<DerivedPointsConfig>(config, { { "pointVisibility", "点位显示设置必须是标识到布尔值的映射" } }, "派生点字段无效"));
+        fail(internal::structureMessage(parsed.error(), { { "pointVisibility", "点位显示设置必须是标识到布尔值的映射" } }, "派生点字段无效"));
     }
     const auto& points = parsed->get<"derivedPoints">();
     if (points) {

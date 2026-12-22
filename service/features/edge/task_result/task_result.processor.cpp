@@ -41,10 +41,25 @@
 #include "service/modules/protocol/protocol.tables.entity.h"
 #include "service/modules/system/outbox/outbox.tables.entity.h"
 #include "service/modules/vpn/vpn.tables.entity.h"
-#include "service/utils/json.h"
 
 namespace service::edge::projection {
 namespace {
+
+RUVIA_MODEL(
+    VpnTaskResult,
+    RUVIA_REQUIRED_FIELD(configVersion, std::uint64_t),
+    RUVIA_REQUIRED_FIELD(errorCode, ruvia::model_string),
+    RUVIA_REQUIRED_FIELD(errorMessage, ruvia::model_string)
+);
+
+RUVIA_MODEL(
+    FirmwareTaskResult,
+    RUVIA_REQUIRED_FIELD(state, ruvia::model_string),
+    RUVIA_REQUIRED_FIELD(message, ruvia::model_string),
+    RUVIA_REQUIRED_FIELD(progressPercent, std::uint32_t),
+    RUVIA_REQUIRED_FIELD(downloadedBytes, std::uint64_t),
+    RUVIA_REQUIRED_FIELD(totalBytes, std::uint64_t)
+);
 
 // A firmware task reached a terminal state: its image may expire in an hour.
 // The wakeup is recorded in this Worker's memory, so it cannot fail after the
@@ -244,10 +259,9 @@ ruvia::task<void> TaskResultProjection::saveVpnResult(
     const auto id = service::common::uuidText(result.request_id());
     const bool applied = result.applied();
     const std::string status = applied ? "succeeded" : "failed";
-    const std::string json = "{\"configVersion\":" +
-        std::to_string(result.config_version()) +
-        ",\"errorCode\":" + service::utils::jsonQuoted(result.error_code()) +
-        ",\"errorMessage\":" + service::utils::jsonQuoted(result.error_message()) + "}";
+    VpnTaskResult receipt;
+    receipt.set<"configVersion">(result.config_version()).set<"errorCode">(result.error_code()).set<"errorMessage">(result.error_message());
+    const auto json = ruvia::to_json(receipt);
     co_await ruvia::db(context).in_transaction([&context, nodeId, &id, &status, &json, applied, &result](ruvia::db_transaction& transaction) -> ruvia::task<void> {
         using Task = service::edge_node::entities::EdgeTaskEntity;
         using service::common::database::uuid;
@@ -317,12 +331,13 @@ ruvia::task<void> TaskResultProjection::saveFirmwareResult(
     } else if (result.state() == pb::FIRMWARE_UPDATE_FAILED) {
         state = "failed";
     }
-    const std::string json =
-        "{\"state\":\"" + state + "\",\"message\":\"" +
-        service::utils::jsonEscape(result.message()) +
-        "\",\"progressPercent\":" + std::to_string(result.progress_percent()) +
-        ",\"downloadedBytes\":" + std::to_string(result.downloaded_bytes()) +
-        ",\"totalBytes\":" + std::to_string(result.total_bytes()) + "}";
+    FirmwareTaskResult receipt;
+    receipt.set<"state">(std::move(state))
+        .set<"message">(result.message())
+        .set<"progressPercent">(result.progress_percent())
+        .set<"downloadedBytes">(result.downloaded_bytes())
+        .set<"totalBytes">(result.total_bytes());
+    const auto json = ruvia::to_json(receipt);
     auto queryBuilder = ruvia::db(context).template repository<service::edge_node::entities::EdgeTaskEntity>().update_builder();
     queryBuilder.set(service::edge_node::entities::EdgeTaskEntity::column<"status">().set(std::string_view(status))).set(service::edge_node::entities::EdgeTaskEntity::column<"result">().set((ruvia::db_expr::value(std::string_view(json))).cast(ruvia::db_data_type::jsonb))).set(service::edge_node::entities::EdgeTaskEntity::column<"updated_at">().set_now()).set(service::edge_node::entities::EdgeTaskEntity::column<"completed_at">().set(ruvia::db_expr::case_when({ { (ruvia::db_expr::value(completed)).cast(ruvia::db_data_type::boolean), ruvia::db_expr::now() } }, ruvia::db_expr::null()))).where(ruvia::db_expr::column(service::edge_node::entities::EdgeTaskEntity::column<"id">().name()) == ruvia::db_expr::value(id).cast(ruvia::db_data_type::uuid)).and_where(ruvia::db_expr::column(service::edge_node::entities::EdgeTaskEntity::column<"node_id">().name()) == ruvia::db_expr::value(nodeId).cast(ruvia::db_data_type::uuid)).and_where(ruvia::db_expr::column(service::edge_node::entities::EdgeTaskEntity::column<"task_type">().name()) == ruvia::db_expr::value(std::string_view{ "firmware" })).and_where(service::edge_node::entities::EdgeTaskEntity::column<"status">().not_in({ "succeeded", "failed" }));
     const auto updated = co_await queryBuilder.execute();

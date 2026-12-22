@@ -134,7 +134,7 @@ ruvia::task<std::string> SerialDebugProcessor::executeBrowserOperation(ruvia::up
     const auto binding = stored ? BrowserBindingRecord::decode(*stored) : std::nullopt;
     if (!stored && operation == "serial-close") {
         (void)co_await ruvia::redis(c).set(closedKey, "1", { .expiration_ = ruvia::redis_set_expiration::expires_after(std::chrono::seconds(120)) });
-        co_return "{}";
+        co_return ruvia::json_object{}.take_string();
     }
     if (!binding || binding->userId != user || binding->connectionId != connection || binding->ticket.nodeId != node) {
         service::common::fail(17028, "串口会话已结束或不属于当前连接", 409);
@@ -181,8 +181,10 @@ ruvia::task<std::string> SerialDebugProcessor::executeBrowserOperation(ruvia::up
         request.set_request_sequence(static_cast<std::uint64_t>(next));
         request.mutable_settings()->set_channel(ticket.path);
         if (!co_await enqueue(c, ticket, id, std::move(request))) {
-            const auto current = co_await ruvia::redis(c).get(service::message::edge::sessionKey(node));
-            const auto owner = co_await ruvia::redis(c).get(SessionRecord::key(node, id));
+            auto reads = ruvia::redis(c).pipeline();
+            reads.get(service::message::edge::sessionKey(node)).get(SessionRecord::key(node, id));
+            using Reply = std::optional<std::string>;
+            const auto [current, owner] = co_await std::move(reads).exec_as<Reply, Reply>();
             if (current && owner && std::string_view(*current) == ticket.nodeSession && std::string_view(*owner) == ticket.nodeSession) {
                 // Preserve the owner and binding so cleanup can retry after
                 // backpressure subsides. A ended node connection needs no command.
@@ -191,7 +193,7 @@ ruvia::task<std::string> SerialDebugProcessor::executeBrowserOperation(ruvia::up
         }
         co_await release(c, ticket, id);
         (void)co_await ruvia::redis(c).del(bindingKey, sequenceKey);
-        co_return "{}";
+        co_return ruvia::json_object{}.take_string();
     }
     if (operation != "serial-command") {
         service::common::fail(17021, "未知串口操作", 400);
@@ -213,7 +215,7 @@ ruvia::task<std::string> SerialDebugProcessor::executeBrowserOperation(ruvia::up
     if (!co_await enqueue(c, ticket, id, std::move(*request))) {
         service::common::fail(17028, "串口指令未入队，请检查节点连接", 409);
     }
-    co_return "{}";
+    co_return ruvia::json_object{}.take_string();
 }
 
 ruvia::task<void> SerialDebugProcessor::saveEvent(ruvia::upgraded_context& c, std::string_view nodeId, std::string_view nodeSession, const wire::SerialDebugEvent& event) {

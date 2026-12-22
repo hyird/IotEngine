@@ -1,4 +1,3 @@
-import { sharedChannel } from '../../fixtures/redis/redis_channel.fixture';
 import assert from 'node:assert/strict';
 import { apiBase, databaseUrl, redisUrl } from '../../fixtures/integration/architecture-fixture';
 import {
@@ -6,6 +5,7 @@ import {
     ensureAuthSession,
     signAccessToken,
 } from '../../fixtures/integration/integration-helpers-fixture';
+import { sharedChannel } from '../../fixtures/redis/redis_channel.fixture';
 
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
@@ -426,14 +426,17 @@ try {
         '{"X-Test":"ok","X-Test":42}',
         '{"X-Test":42,"X-Test":"ok"}',
         '{"X-Test":"ok","x-test":"also ok"}',
+        String.raw`{"X-Test":"ok","X-\u0054est":"again"}`,
+        String.raw`{"X-Test":"a\tb"}`,
         ...reserved.map((name) => JSON.stringify({ [name.toUpperCase()]: 'blocked' })),
     ];
     for (const headers of headerCases) {
         const pattern = "^[!#$%&'*+.^_`|~0-9A-Za-z-]+$";
-        const newline = '[\\r\\n]';
-        // 保留原始 JSON 的重复成员，避免后续合法值掩盖前面的非法 Header。
-        const oracle =
-            await db`SELECT NOT EXISTS (SELECT 1 FROM json_each(${headers}::text::json) AS header(key,value) WHERE key !~ ${pattern} OR json_typeof(value) <> 'string' OR (value #>> '{}') ~ ${newline} OR lower(key) IN (SELECT jsonb_array_elements_text(${JSON.stringify(reserved)}::text::jsonb))) AS valid`;
+        const control = '[[:cntrl:]]';
+        // json_each 保留重复成员；HTTP 字段名按解码后的 ASCII 小写值比较。
+        const oracle = await db`WITH fields AS (SELECT * FROM json_each(${headers}::text::json))
+                SELECT NOT EXISTS (SELECT 1 FROM fields WHERE key !~ ${pattern} OR json_typeof(value) <> 'string' OR (value #>> '{}') ~ ${control} OR lower(key) IN (SELECT jsonb_array_elements_text(${JSON.stringify(reserved)}::text::jsonb)))
+                AND NOT EXISTS (SELECT 1 FROM fields GROUP BY lower(key) HAVING count(*) > 1) AS valid`;
         const before = (await db`SELECT headers FROM open_webhook WHERE id=${webhook}`)[0].headers;
         await request(
             'PUT',

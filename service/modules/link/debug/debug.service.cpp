@@ -47,8 +47,8 @@ ruvia::task<void> requireEdgeDebugNode(service::middleware::RequestContext& c, s
 
 ruvia::task<LinkItemDto> requireDebugAccess(service::middleware::RequestContext& c, std::string_view id) {
     auto link = co_await LinkQueryService::detail(c, id);
-    const auto ownerId = link.get<"createdBy">() ? link.get<"createdBy">()->view() : std::string_view{};
-    const auto edgeNodeId = link.get<"edgeNodeId">() ? link.get<"edgeNodeId">()->view() : std::string_view{};
+    const auto ownerId = link.get<"created_by">() ? link.get<"created_by">()->view() : std::string_view{};
+    const auto edgeNodeId = link.get<"edge_node_id">() ? link.get<"edge_node_id">()->view() : std::string_view{};
     co_await requireLinkAccess(c, c.userId, id, ownerId, "control", edgeNodeId);
     co_return link;
 }
@@ -63,7 +63,7 @@ ruvia::task<ruvia::model_boxed_array<service::debug::DebugAcquisitionDto>> LinkD
 
 ruvia::task<void> LinkDebugService::setEnabled(service::middleware::RequestContext& c, std::string_view id, bool enabled) {
     const auto link = co_await requireDebugAccess(c, id);
-    const auto edgeNodeId = link.get<"edgeNodeId">() ? link.get<"edgeNodeId">()->view() : std::string_view{};
+    const auto edgeNodeId = link.get<"edge_node_id">() ? link.get<"edge_node_id">()->view() : std::string_view{};
     if (link.get<"execution">() && link.get<"execution">()->view() == "edge" && enabled) {
         co_await requireEdgeDebugNode(c, edgeNodeId);
     }

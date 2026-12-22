@@ -15,8 +15,8 @@
 #include "service/common/http/http.h"
 #include "service/modules/device/device.tables.entity.h"
 #include "service/modules/edge_node/edge_node.tables.entity.h"
+#include "service/modules/protocol/config/fields.internal.h"
 #include "service/modules/protocol/validation/model.internal.h"
-#include "service/utils/json.h"
 
 namespace service::protocol {
 
@@ -29,20 +29,17 @@ std::string_view externalIoModel(const ExternalIoConfig& config) {
 
 } // namespace
 
-std::string ProtocolExternalIoService::externalIoConfigJson(std::string_view text) {
-    const auto config = std::move(ruvia::json_value::parse(text)).value();
-    if (config.get<ruvia::model_string>("edgeNodeModel").take_value()) {
-        return std::string(text);
+ruvia::json_value ProtocolExternalIoService::externalIoConfigJson(ruvia::json_value config) {
+    if (const auto model = config.get<ruvia::json_value>("edgeNodeModel").take_value(); model && model->is_string()) {
+        return config;
     }
-    std::string result = "{\"edgeNodeModel\":" + service::utils::jsonQuoted(kLegacyExternalIoModel);
-    (void)config.for_each_field([&](std::string_view key, const ruvia::json_value& value) {
-        if (key == "edgeNodeModel") {
-            return true;
-        }
-        result += ',' + service::utils::jsonQuoted(key) + ':' + std::string(value.view());
-        return true;
-    });
-    return result + '}';
+    ruvia::model_map<ruvia::json_value> fields;
+    internal::overlayConfig(fields, config);
+    const auto* model = fields.find("edgeNodeModel");
+    if (!model || !model->is_string()) {
+        fields.insert_or_assign("edgeNodeModel", ruvia::json_value::parse(ruvia::to_json(ruvia::model_string(kLegacyExternalIoModel))).value());
+    }
+    return ruvia::json_value::parse(ruvia::to_json(fields)).value();
 }
 
 ruvia::model_array<ExternalIoHardwareModel> ProtocolExternalIoService::externalIoModels() {
@@ -137,7 +134,7 @@ ruvia::task<void> ProtocolExternalIoService::validateNodes(ruvia::db_transaction
     if (nodeIds.empty()) {
         co_return;
     }
-    const auto io = std::move(ruvia::parse_json<ExternalIoConfig>(config.view())).value();
+    const auto io = ruvia::from_json<ExternalIoConfig>(config).value();
     using Node = service::edge_node::entities::EdgeNodeEntity;
     auto query = transaction.repository<Node>().query_builder();
     query.select({ Node::column<"model">().select(), Node::column<"capability">().select() })

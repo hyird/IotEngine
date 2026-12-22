@@ -116,6 +116,9 @@ class Origin final {
                 const std::string body = selected == 0 ? "  203.0.113.7\r\n" : selected == 1 ? "203.0.113.8"
                     : selected == 2                                                          ? "<html>error</html>"
                     : selected == 3                                                          ? " \r\n"
+                    : selected == 8                                                          ? "999.10.0.1"
+                    : selected == 9                                                          ? "dead:beef"
+                    : selected == 10                                                         ? "fe80::1%0"
                                                                                              : std::string(65537, 'a');
                 const auto status = selected == 1 ? "503 Unavailable" : "200 OK";
                 (void)send(socket, std::string("HTTP/1.1 ") + status + "\r\nConnection: close\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body, stop);
@@ -164,7 +167,7 @@ ruvia::task<void> verifyPublicIp(ruvia::event_loop_ref loop, std::uint16_t port,
             auto body = co_await response->bytes();
             require(body && body->text().empty(), "disabled public IP lookup must return an empty address");
         }
-        for (int scenario = 0; origin && scenario != 8; ++scenario) {
+        for (int scenario = 0; origin && scenario != 11; ++scenario) {
             origin->scenario = scenario;
             const auto before = origin->requests.load();
             auto responseResult = co_await http.get("/test/ip").send();

@@ -38,10 +38,14 @@
 #include "service/modules/edge_node/edge_node.tables.entity.h"
 #include "service/modules/link/link.tables.entity.h"
 #include "service/utils/hex.h"
-#include "service/utils/json.h"
 
 namespace service::command {
 namespace {
+
+RUVIA_MODEL(StoredCommandElement, RUVIA_REQUIRED_FIELD(elementId, ruvia::model_string), RUVIA_REQUIRED_FIELD(value, ruvia::model_string));
+
+using ElementPairs = ruvia::model_array<ruvia::model_array<ruvia::model_string>>;
+RUVIA_MODEL(MqttRequestPayload, RUVIA_REQUIRED_FIELD(elements, ElementPairs), RUVIA_REQUIRED_FIELD(mqttMessageId, ruvia::model_string));
 
 struct Prepared {
     std::string queue;
@@ -133,43 +137,34 @@ ruvia::task<std::vector<std::string>> appendPrepared(service::common::UuidV7Stat
         if (!ruvia::uuid::try_parse(task.messageId) || task.deviceId != submission.deviceId) {
             common::fail(service::common::kBadGatewayErrorCode, "Invalid prepared command", 502);
         }
-        std::string elements = "[";
+        ruvia::model_array<StoredCommandElement> elements;
+        elements.reserve(task.elements.size());
         for (const auto& [elementId, value] : task.elements) {
-            if (elements.size() > 1) {
-                elements += ',';
-            }
-            elements += "{\"elementId\":" + service::utils::jsonQuoted(elementId) + ",\"value\":" + service::utils::jsonQuoted(value) + "}";
+            elements.emplace_back().set<"elementId">(elementId).set<"value">(value);
         }
-        elements += ']';
-        std::string payload = "[";
-        const auto appendPayload = [&payload](std::string_view value) {
-            if (payload.size() > 1) {
-                payload += ',';
-            }
-            payload += service::utils::jsonQuoted(value);
-        };
+        ruvia::model_array<ruvia::model_string> payload;
         if (prepared.kind == PendingQueueKind::List) {
-            appendPayload(ruvia::encode_upper_hex(dispatch.listPayload));
+            payload.emplace_back(ruvia::encode_upper_hex(dispatch.listPayload));
         } else {
+            payload.reserve(dispatch.streamFields.size() * 2);
             for (const auto& field : dispatch.streamFields) {
-                appendPayload(field.name);
-                appendPayload(field.value);
+                payload.emplace_back(field.name);
+                payload.emplace_back(field.value);
             }
         }
-        payload += ']';
 
         operationInput.values({
             (ruvia::db_expr::value(task.messageId)).cast(Type::uuid),
             (ruvia::db_expr::value(ordinal++)).cast(Type::integer),
             ruvia::db_expr::value(task.deviceCode),
             ruvia::db_expr::value(task.protocol),
-            (ruvia::db_expr::value(elements)).cast(Type::jsonb),
+            ruvia::db_expr::value(ruvia::to_json(elements)).cast(Type::jsonb),
         });
         attemptValues.row({
             (ruvia::db_expr::value(task.messageId)).cast(Type::uuid),
             ruvia::db_expr::value(prepared.queue),
             ruvia::db_expr::value(kind),
-            (ruvia::db_expr::value(payload)).cast(Type::jsonb),
+            ruvia::db_expr::value(ruvia::to_json(payload)).cast(Type::jsonb),
             ruvia::db_expr::value(submission.actor),
             ruvia::db_expr::value(prepared.nodeId),
             ruvia::db_expr::value(static_cast<std::int32_t>(prepared.maximum)),
@@ -481,18 +476,20 @@ ruvia::task<Prepared> compileEdgeDevice(service::common::UuidV7State& uuidState,
 }
 
 std::string requestPayloadJson(const CommandSubmission& submission) {
-    std::string pairs = "[";
+    ElementPairs pairs;
+    pairs.reserve(submission.elements.size());
     for (const auto& [elementId, value] : submission.elements) {
-        if (pairs.size() > 1) {
-            pairs += ',';
-        }
-        pairs += "[" + service::utils::jsonQuoted(elementId) + "," + service::utils::jsonQuoted(value) + "]";
+        auto& pair = pairs.emplace_back();
+        pair.reserve(2);
+        pair.emplace_back(elementId);
+        pair.emplace_back(value);
     }
-    pairs += ']';
     if (submission.mqttMessageId.empty()) {
-        return pairs;
+        return ruvia::to_json(pairs);
     }
-    return "{\"elements\":" + pairs + ",\"mqttMessageId\":" + service::utils::jsonQuoted(submission.mqttMessageId) + "}";
+    MqttRequestPayload payload;
+    payload.set<"elements">(std::move(pairs)).set<"mqttMessageId">(submission.mqttMessageId);
+    return ruvia::to_json(payload);
 }
 
 ruvia::task<message::command::SubmitResult> submitRequest(ruvia::context& context, const message::command::SubmitRequest& request) {

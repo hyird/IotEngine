@@ -72,6 +72,7 @@ struct ServiceWorkerComponents final {
         : vpnHub(std::make_shared<vpn::VpnHubProcessor>(vpnConfig.hub, instanceId, channels, vpnConfig.enabled)),
           liveChanges(budget.collector, liveHub),
           outboxRuntime(diagnostics, budget.collector, budget.service, process.database, policy),
+          openDeliveries(process.allowPrivateOutbound),
           firmwareCleanup(edgeConfig.firmwareDirectory), vpnHubRuntime(*vpnHub) {
         diagnostics.identifyWorker(index);
         diagnostics.setGauge("iot_engine_service_workers", budget.service);

@@ -14,6 +14,7 @@
 #include <string_view>
 #include <type_traits>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include <ruvia/app.h>
@@ -24,7 +25,7 @@
 #include <ruvia/db_installer.h>
 #include <ruvia/db_query.h>
 #include <ruvia/decimal_text.h>
-#include <ruvia/jwt.h>
+#include <ruvia/jwt_model.h>
 #include <ruvia/task.h>
 
 #include "service/common/http/http.h"
@@ -32,7 +33,6 @@
 #include "service/middleware/auth.h"
 #include "service/modules/system/auth/auth.error.h"
 #include "service/modules/system/auth/auth.types.h"
-#include "service/utils/json.h"
 #include "service/utils/text.h"
 
 namespace service::auth {
@@ -125,16 +125,13 @@ class AuthTokenService final {
             options.id_ = rotationId;
         }
         options.expires_in_ = duration(c.env().get(durationName).value_or(""), fallback, durationName);
-        const auto versionText = std::to_string(payload.tokenVersion);
-        const std::array<ruvia::jwt_claim_view, 5> claims{ {
-            { .name_ = "user_id", .value_ = payload.userId },
-            { .name_ = "username", .value_ = payload.username },
-            { .name_ = "token_type", .value_ = type },
-            { .name_ = "sid", .value_ = payload.sessionId },
-            { .name_ = "ver", .value_ = versionText },
-        } };
-        options.claims_ = claims;
-        return ruvia::sign_jwt(options).value();
+        JwtClaims claims;
+        claims.set<"user_id">(payload.userId)
+            .set<"username">(payload.username)
+            .set<"token_type">(type)
+            .set<"sid">(payload.sessionId)
+            .set<"ver">(std::to_string(payload.tokenVersion));
+        return ruvia::sign_jwt_claims(claims, options).value();
     }
 
     template <typename Context>
@@ -148,38 +145,32 @@ class AuthTokenService final {
             options.audience_ = "iot-engine-web";
             options.leeway_ = std::chrono::seconds(15);
 
-            const auto verified = ruvia::verify_jwt(options);
+            auto verified = ruvia::verify_jwt_claims<JwtClaims>(options);
             if (!verified.has_value()) {
                 if (verified.error() == ruvia::jwt_error_code::expired) {
                     throw JwtExpiredError("token expired");
                 }
                 throw JwtInvalidError("invalid token");
             }
-            const auto& decoded = verified.value();
-            const auto id = decoded.claim("user_id");
-            const auto username = decoded.claim("username");
-            const auto type = decoded.claim("token_type");
-            const auto sid = decoded.claim("sid");
-            const auto ver = decoded.claim("ver");
-            if (!id || !username || !type || *type != expectedType || !sid || !ver) {
+            const auto expiresAt = verified->payload().expires_at()->to_time_point();
+            if (!expiresAt) {
+                throw JwtInvalidError("invalid token expiration");
+            }
+            auto claims = std::move(*verified).take_claims();
+            if (claims.get<"token_type">().view() != expectedType) {
                 throw JwtInvalidError("invalid token payload");
             }
-            const auto tokenVersion = ruvia::parse_integer<std::int64_t>(*ver);
+            const auto tokenVersion = ruvia::parse_integer<std::int64_t>(claims.get<"ver">().view());
             if (!tokenVersion || *tokenVersion < 0) {
                 throw JwtInvalidError("invalid token version");
             }
-            JwtPayload result;
-            result.userId = std::string(*id);
-            result.username = std::string(*username);
-            result.sessionId = std::string(*sid);
-            result.tokenVersion = *tokenVersion;
-            if (const auto* exp = decoded.expires_at()) {
-                result.expiresAt = exp->to_time_point();
-            }
-            if (!ruvia::uuid::try_parse(result.userId) || result.username.empty() || !ruvia::uuid::try_parse(result.sessionId)) {
-                throw JwtInvalidError("invalid token payload");
-            }
-            return result;
+            return JwtPayload{
+                .userId = std::move(claims).take<"user_id">().take_string(),
+                .username = std::move(claims).take<"username">().take_string(),
+                .expiresAt = expiresAt,
+                .sessionId = std::move(claims).take<"sid">().take_string(),
+                .tokenVersion = *tokenVersion,
+            };
         } catch (const JwtExpiredError&) {
             throw;
         } catch (const JwtInvalidError&) {
@@ -252,7 +243,8 @@ class ResourceAcl final {
         if (actions.empty()) {
             service::common::fail(service::common::kValidationErrorCode, "授权动作不能为空", 400);
         }
-        std::vector<std::string> unique;
+        ruvia::model_array<ruvia::model_string> unique;
+        unique.reserve(std::min(actions.size(), kSupportedActions.size()));
         for (const auto& entry : actions) {
             const auto view = entry.view();
             if (!isSupportedAction(view)) {
@@ -262,15 +254,7 @@ class ResourceAcl final {
                 unique.emplace_back(view);
             }
         }
-        std::string json = "[";
-        for (std::size_t index = 0; index < unique.size(); ++index) {
-            if (index > 0) {
-                json.push_back(',');
-            }
-            json += service::utils::jsonQuoted(unique[index]);
-        }
-        json.push_back(']');
-        return json;
+        return ruvia::to_json(unique);
     }
 
     [[nodiscard]] static ruvia::db_predicate actionsMatchExpr(const ruvia::db_expr& actionsCol, std::string_view requiredAction);

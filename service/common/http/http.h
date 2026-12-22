@@ -14,10 +14,8 @@
 #include <ruvia/crypto.h>
 #include <ruvia/decimal_text.h>
 #include <ruvia/http_error.h>
+#include <ruvia/model_json.h>
 #include <ruvia/model_schema.h>
-
-#include "service/utils/number.h"
-#include "service/utils/text.h"
 
 namespace service::common {
 
@@ -39,6 +37,8 @@ inline constexpr std::int64_t kTokenInvalidErrorCode{ 11006 };
 inline constexpr std::int64_t kPermissionDeniedErrorCode{ 11007 };
 
 RUVIA_MODEL(ErrorResponse, RUVIA_OPTIONAL_FIELD(code, std::int64_t), RUVIA_OPTIONAL_FIELD(message, ruvia::model_string));
+
+RUVIA_MODEL(JsonPage, RUVIA_REQUIRED_FIELD(list, ruvia::model_array<ruvia::json_value>), RUVIA_REQUIRED_FIELD(total, std::int64_t), RUVIA_OPTIONAL_FIELD(page, std::int64_t), RUVIA_OPTIONAL_FIELD(pageSize, std::int64_t), RUVIA_OPTIONAL_FIELD(totalPages, std::int64_t));
 
 struct Page final {
     std::int64_t page{ 1 };
@@ -109,7 +109,16 @@ inline Page normalizePage(std::int64_t page, std::int64_t pageSize, std::int64_t
 
 inline Page page(const ruvia::context_request& request) {
     const auto integer = [&request](std::string_view name, std::int64_t fallback) {
-        return service::utils::parseInt64(request.query(name)).value_or(fallback);
+        const auto field = request.unique_query(name);
+        if (field.status_ == ruvia::unique_lookup_status::absent) {
+            return fallback;
+        }
+        if (field.status_ == ruvia::unique_lookup_status::found) {
+            if (const auto value = ruvia::parse_integer<std::int64_t>(field.value_)) {
+                return *value;
+            }
+        }
+        fail(kBadRequestErrorCode, "分页参数重复或格式无效", 400);
     };
     return normalizePage(integer("page", 1), integer("pageSize", 20));
 }
@@ -158,6 +167,19 @@ Response ok(Data&& data) {
         .template set<"message">("ok")
         .template set<"data">(std::forward<Data>(data));
     return response;
+}
+
+template <ruvia::model_field_type T>
+struct DataResponse final : ruvia::model_base<DataResponse<T>, RUVIA_REQUIRED_FIELD(code, std::int64_t), RUVIA_REQUIRED_FIELD(message, ruvia::model_string), RUVIA_OPTIONAL_FIELD(data, T, RUVIA_NULLABLE)> {};
+
+template <ruvia::model_field_type T>
+DataResponse<T> dataResponse(T data) {
+    return ok<DataResponse<T>>(std::move(data));
+}
+
+// PostgreSQL JSON projections are complete documents, never JSON string fields.
+inline DataResponse<ruvia::json_value> jsonResponse(std::string document) {
+    return dataResponse(ruvia::json_value::parse(std::move(document)).value());
 }
 
 inline OperationResponse operation(std::string_view message) {

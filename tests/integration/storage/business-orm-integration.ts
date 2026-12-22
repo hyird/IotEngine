@@ -640,22 +640,17 @@ try {
         String.raw`{"X-Test":"中文\tvalue"}`,
         ...reservedHeaders.map((name) => JSON.stringify({ [name.toUpperCase()]: 'blocked' })),
     ];
-    // 每次出现的 Header 都须有效，不能用后续同名键覆盖非法值来绕过校验。
-    const invalidDuplicateHeaders = new Set([
-        String.raw`{"X-Test":42,"X-\u0054est":"ok"}`,
-        '{"X-Test":"ok","X-Test":42}',
-        '{"X-Test":42,"X-Test":"ok"}',
-    ]);
+    // 用 json 而不是 jsonb 保留所有键，按解码后的 HTTP 字段名检测重复。
     for (const headersJson of headerCases) {
         const tokenPattern = "^[!#$%&'*+.^_`|~0-9A-Za-z-]+$";
-        const newlinePattern = '[\\r\\n]';
-        const oracle = await db`SELECT NOT EXISTS (
-            SELECT 1 FROM jsonb_each(${headersJson}::text::jsonb) AS header(key,value)
-            WHERE key !~ ${tokenPattern} OR jsonb_typeof(value) <> 'string'
-               OR (value #>> '{}') ~ ${newlinePattern}
+        const oracle = await db`WITH fields AS (SELECT * FROM json_each(${headersJson}::text::json))
+        SELECT NOT EXISTS (
+            SELECT 1 FROM fields
+            WHERE key !~ ${tokenPattern} OR json_typeof(value) <> 'string'
+               OR (value #>> '{}') ~ '[[:cntrl:]]'
                OR lower(key) IN (SELECT jsonb_array_elements_text(${JSON.stringify(reservedHeaders)}::text::jsonb))
-        ) AS valid`;
-        const expectedValid = oracle[0].valid && !invalidDuplicateHeaders.has(headersJson);
+        ) AND NOT EXISTS (SELECT 1 FROM fields GROUP BY lower(key) HAVING count(*) > 1) AS valid`;
+        const expectedValid = oracle[0].valid;
         const before = (await db`SELECT headers FROM open_webhook WHERE id=${webhookOne.id}`)[0]
             .headers;
         const response = await fetch(`${apiBase}/v1/open-access/webhooks/${webhookOne.id}`, {

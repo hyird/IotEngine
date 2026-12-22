@@ -7,7 +7,6 @@
 #include <ruvia/model_binding.h>
 
 #include "service/common/http/http.h"
-#include "service/middleware/live/live.channel.h"
 #include "service/middleware/permission.h"
 #include "service/middleware/request_context.h"
 #include "service/middleware/validation.h"
@@ -45,27 +44,27 @@ class AccessAdminController final {
   private:
     ruvia::task<ruvia::http_response> devices(ruvia::context& c) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_return c.json_raw(service::middleware::dataJson(co_await AccessKeyService::deviceOptions(request)));
+        co_return c.json(service::common::jsonResponse(co_await AccessKeyService::deviceOptions(request)));
     }
 
     ruvia::task<ruvia::http_response> keys(ruvia::context& c) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_return c.json_raw(service::middleware::dataJson(co_await AccessKeyService::list(request)));
+        co_return c.json(service::common::jsonResponse(co_await AccessKeyService::list(request)));
     }
 
     ruvia::task<ruvia::http_response> webhooks(ruvia::context& c, const WebhookQueryParams& query) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_return c.json_raw(service::middleware::dataJson(co_await WebhookService::list(request, query)));
+        co_return c.json(service::common::jsonResponse(co_await WebhookService::list(request, query)));
     }
 
     ruvia::task<ruvia::http_response> logs(ruvia::context& c, const AccessLogParams& query) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_return c.json_raw(service::middleware::dataJson(co_await AccessLogService::list(request, query)));
+        co_return c.json(service::common::jsonResponse(co_await AccessLogService::list(request, query)));
     }
 
     ruvia::task<ruvia::http_response> createKey(ruvia::context& c, const CreateAccessKeyBody& body) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_return c.json_raw(service::middleware::dataJson(co_await AccessKeyService::create(request, body)));
+        co_return c.json(service::common::dataResponse(co_await AccessKeyService::create(request, body)));
     }
 
     ruvia::task<ruvia::http_response> updateKey(ruvia::context& c, const AccessIdParams& params, const UpdateAccessKeyBody& body) {
@@ -76,7 +75,7 @@ class AccessAdminController final {
 
     ruvia::task<ruvia::http_response> rotateKey(ruvia::context& c, const AccessIdParams& params) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_return c.json_raw(service::middleware::dataJson(co_await AccessKeyService::rotate(request, params.get<"id">().view())));
+        co_return c.json(service::common::dataResponse(co_await AccessKeyService::rotate(request, params.get<"id">().view())));
     }
 
     ruvia::task<ruvia::http_response> removeKey(ruvia::context& c, const AccessIdParams& params) {
@@ -87,7 +86,7 @@ class AccessAdminController final {
 
     ruvia::task<ruvia::http_response> createWebhook(ruvia::context& c, const CreateWebhookBody& body) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_return c.json_raw(service::middleware::dataJson(co_await WebhookService::create(request, body)));
+        co_return c.json(service::common::dataResponse(co_await WebhookService::create(request, body)));
     }
 
     ruvia::task<ruvia::http_response> updateWebhook(ruvia::context& c, const AccessIdParams& params, const UpdateWebhookBody& body) {
@@ -98,8 +97,7 @@ class AccessAdminController final {
 
     ruvia::task<ruvia::http_response> mqtt(ruvia::context& c, const WebhookQueryParams& query) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        auto data = co_await MqttService::list(request, query);
-        co_return c.json(service::common::ok<MqttListResponse>(std::move(data)));
+        co_return c.json(service::common::dataResponse(co_await MqttService::list(request, query)));
     }
 
     ruvia::task<ruvia::http_response> createMqtt(ruvia::context& c, const MqttSaveBody& body) {
@@ -157,18 +155,11 @@ class AccessController final {
 
     ruvia::task<ruvia::http_response> command(ruvia::context& c) {
         const auto session = co_await AccessAuthorizationService::authenticate(c, kScopeCommand);
-        const auto parsedBody = co_await c.read_json_if<service::command::DeviceCommandBody>();
+        const auto parsedBody = co_await c.read_json<service::command::DeviceCommandBody>();
         if (!parsedBody) {
             co_return c.error_response(parsedBody.error().view());
         }
-        if (!parsedBody.value()) {
-            co_return c.error_response({
-                .status_ = ruvia::http_status::unsupported_media_type,
-                .code_ = "unsupported_media_type",
-                .message_ = "request body must be application/json",
-            });
-        }
-        auto result = co_await ExternalCommandService::create(c, session, *parsedBody.value());
+        auto result = co_await ExternalCommandService::create(c, session, *parsedBody);
         co_return c.json(service::common::ok<service::command::DeviceCommandCreateResponse>(std::move(result)));
     }
 };

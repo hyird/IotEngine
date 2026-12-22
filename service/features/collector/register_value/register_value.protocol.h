@@ -2,8 +2,6 @@
 
 #include <bit>
 #include <cmath>
-#include <iomanip>
-#include <locale>
 
 #include "service/features/collector/collector.protocol.h"
 
@@ -74,49 +72,41 @@ inline std::uint16_t crc16(std::span<const std::uint8_t> bytes) noexcept {
 }
 
 inline std::string decimalJson(double value, const ElementDefinition& element) {
-    if (!std::isfinite(value)) {
-        return "null";
-    }
-    if (element.decimals >= 0) {
+    if (element.decimals >= 0 && std::isfinite(value)) {
         const auto factor = std::pow(10.0, static_cast<double>(element.decimals));
-        value = std::round(value * factor) / factor;
+        const auto scaled = value * factor;
+        if (std::isfinite(scaled)) {
+            value = std::round(scaled) / factor;
+        }
     }
-    std::ostringstream output;
-    output.imbue(std::locale::classic());
-    if (element.decimals >= 0) {
-        output << std::fixed << std::setprecision(element.decimals) << value;
-    } else {
-        output << std::setprecision(17) << value;
-    }
-    return output.str();
+    return ruvia::to_json(value);
 }
 
 inline std::optional<std::string> numericJson(std::span<const std::uint8_t> source, const ElementDefinition& element) {
     const auto bytes = orderedBytes(source, element.byteOrder);
-    const auto rounded = element.decimals >= 0;
     if ((element.dataType == "UINT16" || element.dataType == "WORD") && bytes.size() >= 2) {
         const auto value = readBe16(bytes, 0);
-        return rounded ? decimalJson(static_cast<double>(value), element) : std::to_string(value);
+        return ruvia::to_json(value);
     }
     if (element.dataType == "INT16" && bytes.size() >= 2) {
         const auto value = static_cast<std::int16_t>(readBe16(bytes, 0));
-        return rounded ? decimalJson(static_cast<double>(value), element) : std::to_string(value);
+        return ruvia::to_json(value);
     }
     if ((element.dataType == "UINT32" || element.dataType == "DWORD") && bytes.size() >= 4) {
         const auto value = readBe32(bytes);
-        return rounded ? decimalJson(static_cast<double>(value), element) : std::to_string(value);
+        return ruvia::to_json(value);
     }
     if (element.dataType == "INT32" && bytes.size() >= 4) {
         const auto value = static_cast<std::int32_t>(readBe32(bytes));
-        return rounded ? decimalJson(static_cast<double>(value), element) : std::to_string(value);
+        return ruvia::to_json(value);
     }
     if (element.dataType == "UINT64" && bytes.size() >= 8) {
         const auto value = readBe64(bytes);
-        return rounded ? decimalJson(static_cast<double>(value), element) : std::to_string(value);
+        return ruvia::to_json(value);
     }
     if (element.dataType == "INT64" && bytes.size() >= 8) {
         const auto value = static_cast<std::int64_t>(readBe64(bytes));
-        return rounded ? decimalJson(static_cast<double>(value), element) : std::to_string(value);
+        return ruvia::to_json(value);
     }
     if ((element.dataType == "FLOAT" || element.dataType == "FLOAT32") && bytes.size() >= 4) {
         return decimalJson(std::bit_cast<float>(readBe32(bytes)), element);
@@ -125,7 +115,7 @@ inline std::optional<std::string> numericJson(std::span<const std::uint8_t> sour
         return decimalJson(std::bit_cast<double>(readBe64(bytes)), element);
     }
     if (element.dataType == "BOOL" && !bytes.empty()) {
-        return bytes[0] != 0 ? "1" : "0";
+        return ruvia::to_json(bytes[0] != 0 ? 1 : 0);
     }
     return std::nullopt;
 }

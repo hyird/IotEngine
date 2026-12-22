@@ -1319,9 +1319,9 @@ auto Session::parsedAction(const ProtocolInput& input, const DeviceDefinition& d
 }
 
 auto Session::valuesJson(const DeviceDefinition& device, const std::vector<std::vector<std::uint8_t>>& payloads, const RequestDescriptor& request, bool edgeValues) -> std::string {
-    std::ostringstream json;
-    json << "{\"function_code\":\"READ_VAR\",\"values\":{";
-    bool first = true;
+    SampleValues report;
+    report.set<"functionCode">("READ_VAR");
+    auto& values = report.ensure<"values">();
     for (std::size_t itemIndex = 0;
          itemIndex < request.items.size() && itemIndex < payloads.size();
          ++itemIndex) {
@@ -1350,7 +1350,7 @@ auto Session::valuesJson(const DeviceDefinition& device, const std::vector<std::
                 interpretation.startBit = (elementAddress - item.bitAddress) % 8;
             }
             const auto bytes = std::span<const std::uint8_t>(payload).subspan(byteOffset, width);
-            auto value = detail::decodeJson(bytes, interpretation);
+            std::optional<std::string> value;
             if (edgeValues && width >= 2 && interpretation.dataType != "BOOL" &&
                 interpretation.dataType != "STRING" && interpretation.dataType != "BYTE" &&
                 interpretation.dataType != "UINT8" && interpretation.dataType != "INT8") {
@@ -1361,26 +1361,20 @@ auto Session::valuesJson(const DeviceDefinition& device, const std::vector<std::
                     interpretation.dataType = "DOUBLE";
                 }
                 interpretation.byteOrder = "BIG_ENDIAN";
-                // 固件的 64 位整数保持原始精度，其余数值应用测点倍率与小数位。
-                if (interpretation.dataType == "INT64" || interpretation.dataType == "UINT64") {
-                    interpretation.decimals = -1;
-                }
                 value = register_value::numericJson(bytes, interpretation);
+            } else {
+                value = detail::decodeJson(bytes, interpretation);
             }
             if (!value) {
                 continue;
             }
-            if (!first) {
-                json << ',';
-            }
-            first = false;
-            json << '\"' << service::utils::jsonEscape(element.id) << "\":{\"name\":\""
-                 << service::utils::jsonEscape(element.name) << "\",\"value\":" << *value
-                 << ",\"unit\":\"" << service::utils::jsonEscape(element.unit) << "\"}";
+            values.insert_or_assign(element.id)
+                .set<"name">(element.name)
+                .set<"value">(ruvia::json_value::parse(std::move(*value)).value())
+                .set<"unit">(element.unit);
         }
     }
-    json << "}}";
-    return json.str();
+    return ruvia::to_json(report);
 }
 
 } // namespace service::collector::s7

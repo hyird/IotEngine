@@ -12,6 +12,7 @@
 #include <utility>
 
 #include <ruvia/event_loop_ref.h>
+#include <ruvia/lane_lease.h>
 #include <ruvia/redis_executor.h>
 #include <ruvia/stop_token.h>
 #include <ruvia/task.h>
@@ -110,7 +111,7 @@ class CollectorRuntime final {
     [[nodiscard]] ruvia::task<void> retainPreview(const sip::SipPreviewStartResult& preview);
     [[nodiscard]] ruvia::task<void> releasePreview(std::string sessionId);
     void startProjectionDrain();
-    [[nodiscard]] ruvia::task<void> drainProjection();
+    [[nodiscard]] ruvia::task<void> drainProjection(ruvia::lane_lease lease);
     [[nodiscard]] ruvia::task<void> controlLoop();
     [[nodiscard]] ruvia::task<void>
     handleControl(const service::message::StreamMessage& message);

@@ -20,6 +20,7 @@
 #include <ruvia/db_pg_repository.h>
 #include <ruvia/db_query.h>
 #include <ruvia/db_repository.h>
+#include <ruvia/entity_interop.h>
 #include <ruvia/model_json.h>
 #include <ruvia/redis_executor.h>
 
@@ -60,19 +61,13 @@ std::optional<double> parseDouble(std::string_view value) {
     return service::utils::decimal(service::utils::trim(value));
 }
 
-double toDouble(std::string_view value, double fallback = 0) {
-    return parseDouble(value).value_or(fallback);
-}
-
 ruvia::db_expr sortOrderExpression(const ruvia::db_expr& protocolParams) {
     const auto sortText = ruvia::pg_expr::json_get_text(protocolParams, "sort_order");
     const auto numericSortOrder = ruvia::db_expr::case_when({ { ruvia::pg_expr::regex(ruvia::db_expr::coalesce({ sortText, ruvia::db_expr::value("") }), "^-?[0-9]{1,9}$"), ruvia::db_expr(sortText).cast(ruvia::db_data_type::integer) } });
     return ruvia::db_expr::coalesce({ numericSortOrder, sql::integer(0) });
 }
 
-std::vector<std::string> mqttCardPointIds(std::string_view wire, MqttPointBindings* bindings, bool canCommand) {
-    const auto config = std::move(ruvia::parse_json<DeviceMqttCardConfiguration>(wire)).value();
-
+ruvia::model_array<ruvia::model_string> mqttCardPointIds(const DeviceMqttCardConfiguration& config, MqttPointBindings* bindings, bool canCommand) {
     std::set<std::string, std::less<>> reported;
     const auto& reports = config.get<"reports">();
     if (reports) {
@@ -117,7 +112,8 @@ std::vector<std::string> mqttCardPointIds(std::string_view wire, MqttPointBindin
         const auto& name = point.get<"name">();
         return name && legacyCommand->references("$point:" + std::string(name->view()));
     };
-    std::vector<std::string> result;
+    ruvia::model_array<ruvia::model_string> result;
+    result.reserve(config.get<"points">().size());
     for (const auto& point : config.get<"points">()) {
         const bool mapped = reports ? reported.contains(point.get<"id">().view())
                                     : point.get<"field">() && !point.get<"field">()->view().empty();
@@ -147,33 +143,6 @@ std::string_view redisArrayField(const ruvia::redis_value& value, std::size_t in
         return {};
     }
     return entries[index].string();
-}
-
-std::optional<std::string> jsonString(const ruvia::json_value& object, std::string_view field) {
-    const auto value = object.get<ruvia::model_string>(field).take_value();
-    if (!value) {
-        return std::nullopt;
-    }
-    return std::string(value->view());
-}
-
-std::int64_t jsonInt(const ruvia::json_value& object, std::string_view field, std::int64_t fallback) {
-    if (const auto value = object.get<std::int64_t>(field).take_value()) {
-        return static_cast<std::int64_t>(*value);
-    }
-    const auto raw = object.get<ruvia::json_value>(field).take_value();
-    if (!raw) {
-        return fallback;
-    }
-    return service::utils::parseInt64(std::optional<std::string_view>{ raw->view() }).value_or(fallback);
-}
-
-double jsonDouble(const ruvia::json_value& object, std::string_view field, double fallback) {
-    const auto raw = object.get<ruvia::json_value>(field).take_value();
-    if (!raw) {
-        return fallback;
-    }
-    return toDouble(raw->view(), fallback);
 }
 
 void selectItemColumns(ruvia::db_query_builder<entities::DeviceEntity>& target) {
@@ -209,17 +178,8 @@ void selectItemColumns(ruvia::db_query_builder<entities::DeviceEntity>& target) 
         .join<entities::DeviceModelEntity>(ruvia::db_join_type::inner, "p", entities::DeviceModelEntity::column<"device_id">("p") == entities::DeviceEntity::column<"id">("d"));
 }
 
-void fillItem(DeviceItemDto& item, const entities::DeviceDetails& row, const DeviceActor& actor, MqttPointBindings* bindings = nullptr) {
-    item.set<"parameters">(std::move(ruvia::json_object::parse(row.get<"parameters">())).value());
-    auto parameterConfig = std::move(ruvia::parse_json<service::protocol::DeviceParameterConfiguration>(row.get<"config">())).value();
-    if (parameterConfig.get<"identityProperty">()) {
-        item.set<"identityProperty">(*parameterConfig.get<"identityProperty">());
-    }
-    if (parameterConfig.get<"parameters">()) {
-        item.set<"parameterDefinitions">(*std::move(parameterConfig).take<"parameters">());
-    }
-    item.set<"id">(row.get<"id">());
-    item.set<"name">(row.get<"name">());
+DeviceItemDto deviceItem(const entities::DeviceDetails& row, const DeviceActor& actor, MqttPointBindings* bindings = nullptr) {
+    auto item = ruvia::from_entity<DeviceItemDto>(row);
     item.set<"debugEnabled">(row.get<"debug_enabled">());
     item.set<"linkDebugEnabled">(row.get<"link_debug_enabled">());
     item.set<"deviceCode">(row.get<"device_code">());
@@ -232,7 +192,6 @@ void fillItem(DeviceItemDto& item, const entities::DeviceDetails& row, const Dev
         item.set<"groupId">(row.get<"group_id">());
     }
     item.set<"sortOrder">(row.get<"sort_order">());
-    item.set<"status">(row.get<"status">());
     item.set<"onlineTimeout">(row.get<"online_timeout">());
     item.set<"remoteControl">(row.get<"remote_control">());
     if (!row.is_null<"modbus_mode">()) {
@@ -241,7 +200,6 @@ void fillItem(DeviceItemDto& item, const entities::DeviceDetails& row, const Dev
     if (!row.is_null<"slave_id">()) {
         item.set<"slaveId">(row.get<"slave_id">());
     }
-    item.set<"timezone">(row.get<"timezone">());
     {
         DevicePacketDto heartbeat{};
         if (!row.is_null<"heartbeat_mode">()) {
@@ -262,7 +220,6 @@ void fillItem(DeviceItemDto& item, const entities::DeviceDetails& row, const Dev
         }
         item.set<"registration">(std::move(registration));
     }
-    item.set<"remark">(row.get<"remark">());
     item.set<"createdBy">(row.get<"created_by">());
     item.set<"createdAt">(row.get<"created_at">());
     item.set<"updatedAt">(row.get<"updated_at">());
@@ -284,15 +241,23 @@ void fillItem(DeviceItemDto& item, const entities::DeviceDetails& row, const Dev
         DeviceAccessPolicy::rank(row.get<"access_rank">()),
         row.get<"remote_control">()
     );
-    item.set<"elementCount">(row.get<"element_count">());
-    if (row.get<"protocol_type">() == "MQTT") {
-        const auto points = mqttCardPointIds(row.get<"config">(), bindings, capabilities.canCommand);
-        ruvia::model_array<ruvia::model_string> ids{};
-        for (const auto& id : points) {
-            ids.emplace_back(id);
+    const auto setParameterDefinitions = [&item](auto& config) {
+        if (auto identity = std::move(config).template take<"identityProperty">()) {
+            item.set<"identityProperty">(std::move(*identity));
         }
-        item.set<"cardPointIds">(std::move(ids));
-        item.set<"elementCount">(static_cast<std::int64_t>(points.size()));
+        if (auto definitions = std::move(config).template take<"parameters">()) {
+            item.set<"parameterDefinitions">(std::move(*definitions));
+        }
+    };
+    if (row.get<"protocol_type">() == "MQTT") {
+        auto config = ruvia::parse_json<DeviceMqttCardConfiguration>(row.get<"config">()).value();
+        auto points = mqttCardPointIds(config, bindings, capabilities.canCommand);
+        item.set<"elementCount">(points.size()).set<"cardPointIds">(std::move(points));
+        setParameterDefinitions(config);
+    } else {
+        auto config = ruvia::parse_json<service::protocol::DeviceParameterConfiguration>(row.get<"config">()).value();
+        setParameterDefinitions(config);
+        item.set<"elementCount">(row.get<"element_count">());
     }
     item.set<"connected">(false);
     item.set<"connectionState">("disconnected");
@@ -335,23 +300,10 @@ void fillItem(DeviceItemDto& item, const entities::DeviceDetails& row, const Dev
     if (!row.is_null<"serial_parity">()) {
         item.set<"serialParity">(row.get<"serial_parity">());
     }
+    return item;
 }
 
-struct LatestElement final {
-    bool visible = true;
-    std::string quality;
-    std::int64_t sort = 0;
-    std::int64_t observedAt = 0;
-    double scale = 1.0;
-    std::int64_t decimals = -1;
-    std::string id;
-    std::string name;
-    std::string value{ "-" };
-    std::string unit;
-    std::string dataType;
-    std::string group;
-    std::string encode;
-};
+RUVIA_MODEL(LatestElement, RUVIA_OPTIONAL_FIELD(id, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(name, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(value, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(unit, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(dataType, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(visible, bool, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(quality, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(group, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(encode, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(scale, double, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(decimals, std::int64_t, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(sort, std::int64_t, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(observedAt, std::int64_t, RUVIA_NULLABLE));
 
 template <typename Item>
 void applyRuntime(Item& item, const ruvia::redis_value& reply) {
@@ -444,7 +396,7 @@ void applyLatestElements(Item& item, const ruvia::redis_value& reply) {
     std::set<std::string, std::less<>> elementIds;
     std::map<std::string, LatestElement, std::less<>> latest;
 
-    const auto& entries = reply.array();
+    const auto entries = reply.array();
     for (std::size_t index = 0; index + 1 < entries.size(); index += 2) {
         if (!entries[index].is_string() ||
             !entries[index + 1].is_string()) {
@@ -469,69 +421,56 @@ void applyLatestElements(Item& item, const ruvia::redis_value& reply) {
         if (field.empty() || field.front() == '_') {
             continue;
         }
-        const auto parsed = std::move(ruvia::json_value::parse(entries[index + 1].string())).value();
-        if (!parsed.is_object()) {
+        auto parsed = ruvia::parse_json<LatestElement>(entries[index + 1].string());
+        if (!parsed) {
             continue;
         }
-        LatestElement element;
-        element.id = jsonString(parsed, "id").value_or(std::string(field));
-        element.name = jsonString(parsed, "name").value_or(element.id);
-        element.dataType = jsonString(parsed, "dataType").value_or("");
-        element.value = service::message::telemetry::canonicalPointText(
-            jsonString(parsed, "value").value_or("-"),
-            element.dataType
-        );
-        element.unit = jsonString(parsed, "unit").value_or("");
-        if (const auto visible = parsed.get<bool>("visible").take_value()) {
-            element.visible = static_cast<bool>(*visible);
-        }
-        element.quality = jsonString(parsed, "quality").value_or("missing");
-        element.group = jsonString(parsed, "group").value_or("");
-        element.encode = jsonString(parsed, "encode").value_or("");
-        element.scale = jsonDouble(parsed, "scale", 1.0);
-        element.decimals = jsonInt(parsed, "decimals", -1);
-        element.sort = jsonInt(parsed, "sort", 0);
-        element.observedAt = jsonInt(parsed, "observedAt", 0);
-        const auto elementId = element.id;
-        latest.insert_or_assign(elementId, std::move(element));
+        auto id = std::move(*parsed).take<"id">();
+        latest.insert_or_assign(id ? std::move(*id).take_string() : std::string(field), std::move(*parsed));
     }
 
-    std::vector<LatestElement> elements;
+    std::vector<decltype(latest)::value_type*> elements;
     elements.reserve(latest.size());
-    for (auto& [id, element] : latest) {
-        if (hasElementIds && !elementIds.contains(id)) {
-            continue;
+    for (auto& entry : latest) {
+        if (!hasElementIds || elementIds.contains(entry.first)) {
+            elements.push_back(&entry);
         }
-        elements.push_back(std::move(element));
     }
-    std::sort(elements.begin(), elements.end(), [](const auto& left, const auto& right) {
-        if (left.sort != right.sort) {
-            return left.sort < right.sort;
-        }
-        return left.id < right.id;
+    std::sort(elements.begin(), elements.end(), [](const auto* left, const auto* right) {
+        const auto lhs = left->second.template get<"sort">().value_or(0);
+        const auto rhs = right->second.template get<"sort">().value_or(0);
+        return lhs != rhs ? lhs < rhs : left->first < right->first;
     });
     ruvia::model_boxed_array<DeviceElementDto> dtos{};
+    dtos.reserve(elements.size());
     std::int64_t reportTime = 0;
-    for (const auto& element : elements) {
+    for (auto* entry : elements) {
+        auto& [id, element] = *entry;
         auto& dto = dtos.emplace_back();
-        dto.set<"id">(element.id)
-            .set<"name">(element.name)
-            .set<"value">(element.value)
-            .set<"unit">(element.unit)
-            .set<"visible">(element.visible)
-            .set<"quality">(element.quality)
-            .set<"scale">(element.scale)
-            .set<"decimals">(element.decimals);
-        if (!element.dataType.empty()) {
-            dto.set<"dataType">(element.dataType);
+        const auto& dataType = element.get<"dataType">();
+        const auto& value = element.get<"value">();
+        dto.set<"id">(id)
+            .set<"value">(service::message::telemetry::canonicalPointText(
+                value ? value->view() : "-",
+                dataType ? dataType->view() : std::string_view{}
+            ))
+            .set<"visible">(element.get<"visible">().value_or(true))
+            .set<"scale">(element.get<"scale">().value_or(1.0))
+            .set<"decimals">(element.get<"decimals">().value_or(-1));
+        auto name = std::move(element).take<"name">();
+        dto.set<"name">(name ? std::move(*name) : ruvia::model_string(id))
+            .set<"unit">(std::move(element).take<"unit">().value_or(ruvia::model_string{}))
+            .set<"quality">(std::move(element).take<"quality">().value_or(ruvia::model_string("missing")));
+        if (dataType && !dataType->view().empty()) {
+            dto.set<"dataType">(*std::move(element).take<"dataType">());
         }
-        if (!element.group.empty()) {
-            dto.set<"group">(element.group);
+        if (auto group = std::move(element).take<"group">(); group && !group->view().empty()) {
+            dto.set<"group">(std::move(*group));
         }
-        if (!element.encode.empty()) {
-            dto.set<"encode">(element.encode);
+        if (auto encode = std::move(element).take<"encode">(); encode && !encode->view().empty()) {
+            dto.set<"encode">(std::move(*encode));
         }
-        reportTime = std::max(reportTime, element.observedAt);
+        reportTime = std::max(reportTime, element.get<"observedAt">().value_or(0));
     }
     item.template set<"elements">(std::move(dtos));
     if (reportTime > 0 && !item.template get<"reportTime">()) {
@@ -608,10 +547,10 @@ ruvia::task<DevicePageDataDto> DeviceQueryService::list(service::middleware::Req
     }
     const auto rows = co_await queryBuilder.get_many<entities::DeviceDetails>();
     ruvia::model_boxed_array<DeviceItemDto> items{};
+    items.reserve(rows.size());
     std::map<std::string, DeviceItemDto*, std::less<>> itemsById;
     for (const auto& row : rows) {
-        auto& item = items.emplace_back();
-        fillItem(item, row, actor);
+        auto& item = items.emplace_back(deviceItem(row, actor));
         itemsById.emplace(row.get<"id">(), &item);
     }
     co_await fillLatest(c, itemsById);
@@ -643,6 +582,7 @@ ruvia::task<DeviceRealtimePageDto> DeviceQueryService::realtime(service::middlew
     }
     const auto rows = co_await queryBuilder.get_many<entities::DeviceRealtime>();
     ruvia::model_boxed_array<DeviceRealtimeDto> items{};
+    items.reserve(rows.size());
     std::map<std::string, DeviceRealtimeDto*, std::less<>> itemsById;
     for (const auto& row : rows) {
         const auto capabilities = DeviceAccessPolicy::capabilities(
@@ -650,9 +590,8 @@ ruvia::task<DeviceRealtimePageDto> DeviceQueryService::realtime(service::middlew
             DeviceAccessPolicy::rank(row.get<"access_rank">()),
             row.get<"remote_control">()
         );
-        auto& item = items.emplace_back();
-        item.set<"id">(row.get<"id">())
-            .set<"deviceCode">(row.get<"device_code">())
+        auto& item = items.emplace_back(ruvia::from_entity<DeviceRealtimeDto>(row));
+        item.set<"deviceCode">(row.get<"device_code">())
             .set<"connected">(false)
             .set<"connectionState">("disconnected")
             .set<"runtimeState">("offline")
@@ -741,8 +680,7 @@ ruvia::task<DeviceItemDto> DeviceQueryService::load(service::middleware::Request
     if (!row) {
         service::common::fail(18001, "设备不存在", 404);
     }
-    DeviceItemDto item{};
-    fillItem(item, *row, actor, bindings);
+    auto item = deviceItem(*row, actor, bindings);
     std::map<std::string, DeviceItemDto*, std::less<>> itemById{ { std::string(id), &item } };
     if (auto io = co_await DeviceExternalIoService::load(db(c).repository<entities::ExternalIoSourceEntity>(), id)) {
         item.set<"externalIo">(std::move(*io));
@@ -762,16 +700,15 @@ ruvia::task<ruvia::model_boxed_array<DeviceOptionDto>> DeviceQueryService::optio
         .order_by(Device::column<"name">("d").asc());
     const auto rows = co_await queryBuilder.get_many<entities::DeviceOption>();
     ruvia::model_boxed_array<DeviceOptionDto> result{};
+    result.reserve(rows.size());
     for (const auto& row : rows) {
         const auto capabilities = DeviceAccessPolicy::capabilities(
             actor,
             DeviceAccessPolicy::rank(row.get<"access_rank">()),
             row.get<"remote_control">()
         );
-        auto& item = result.emplace_back();
-        item.set<"id">(row.get<"id">())
-            .set<"name">(row.get<"name">())
-            .set<"deviceCode">(row.get<"device_code">())
+        auto& item = result.emplace_back(ruvia::from_entity<DeviceOptionDto>(row));
+        item.set<"deviceCode">(row.get<"device_code">())
             .set<"canEdit">(capabilities.canEdit)
             .set<"canDelete">(capabilities.canDelete)
             .set<"canShare">(capabilities.canShare)

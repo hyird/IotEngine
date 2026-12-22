@@ -13,29 +13,30 @@ void require(bool value, const char* message) {
     }
 }
 
+using JsonFields = ruvia::model_map<ruvia::json_value>;
+
+RUVIA_MODEL(DeviceReplyResult, RUVIA_REQUIRED_FIELD(code, int), RUVIA_REQUIRED_FIELD(response_hex, ruvia::model_string, RUVIA_NULLABLE));
+RUVIA_MODEL(DeviceReply, RUVIA_REQUIRED_FIELD(id, ruvia::json_value), RUVIA_REQUIRED_FIELD(route, ruvia::model_string), RUVIA_REQUIRED_FIELD(operation, ruvia::model_string), RUVIA_REQUIRED_FIELD(result, DeviceReplyResult));
+
 std::unique_ptr<ProtocolSession> userSession(const std::shared_ptr<RuntimeSnapshot>& snapshot) {
     for (auto& device : snapshot->devices) {
-        const auto config = ruvia::json_value::parse(std::string_view(device.calculationConfig)).value();
-        if (!config.get<ruvia::model_string>("identityProperty").take_value()) {
-            device.calculationConfig.insert(1, "\"identityProperty\":\"serial\",");
+        auto config = ruvia::parse_json<JsonFields>(device.calculationConfig).value();
+        if (!config.contains("identityProperty")) {
+            config.insert_or_assign("identityProperty", ruvia::json_value::parse(R"("serial")").value());
         }
         if (device.calculationConfig.find("$point:请求编号") != std::string::npos && std::none_of(device.elements.begin(), device.elements.end(), [](const auto& point) {
                 return point.id == "request";
             })) {
             device.elements.push_back({ .id = "request", .name = "请求编号", .dataType = "DOUBLE", .writable = true });
-            const auto offset = device.calculationConfig.find("\"points\":[") + 10;
-            device.calculationConfig.insert(offset, R"({"id":"request","name":"请求编号","field":"","dataType":"DOUBLE","writable":true},)");
+            auto points = config.at("points").get<ruvia::model_array<mqtt::Point>>().value();
+            points.emplace_back().set<"id">("request").set<"name">("请求编号").set<"field">("").set<"dataType">("DOUBLE").set<"writable">(true);
+            config.insert_or_assign("points", ruvia::json_value::parse(ruvia::to_json(points)).value());
         }
-        const auto properties = ruvia::json_value::parse(std::string_view(device.parameters)).value();
-        std::string updated = "{";
-        (void)properties.for_each_field([&](std::string_view name, const ruvia::json_value& value) {
-            if (name != "serial" && name != "uuid") {
-                updated += service::utils::jsonQuoted(name) + ':' + std::string(value.view()) + ',';
-            }
-            return true;
-        });
-        updated += "\"serial\":" + service::utils::jsonQuoted(device.code) + ",\"uuid\":" + service::utils::jsonQuoted(device.id) + '}';
-        device.parameters = std::move(updated);
+        device.calculationConfig = ruvia::to_json(config);
+        auto properties = ruvia::parse_json<JsonFields>(device.parameters).value();
+        properties.insert_or_assign("serial", ruvia::json_value::parse(ruvia::to_json(ruvia::model_string(device.code))).value());
+        properties.insert_or_assign("uuid", ruvia::json_value::parse(ruvia::to_json(ruvia::model_string(device.id))).value());
+        device.parameters = ruvia::to_json(properties);
     }
     return mqtt::Factory{}.createSession(snapshot->links.front(), "connection", "broker", snapshot);
 }
@@ -143,7 +144,9 @@ void testDataTimeSelection() {
         Fixture fixture;
         auto& device = fixture.snapshot->devices.front();
         const auto report = payloadTime ? R"({"temperature":"$point:温度","clock":"$time"})" : R"({"temperature":"$point:温度","clock":0})";
-        device.calculationConfig = "{\"topic\":\"devices/0\",\"qos\":2,\"timeFormat\":\"unix_s\",\"timeSource\":" + service::utils::jsonQuoted(payloadTime ? "payload" : "received") + ",\"reportTemplate\":" + service::utils::jsonQuoted(report) + R"(,"points":[{"id":"temperature","name":"温度","field":"temperature","dataType":"DOUBLE"}]})";
+        auto config = ruvia::parse_json<mqtt::Config>(device.calculationConfig).value();
+        config.set<"timeFormat">("unix_s").set<"timeSource">(payloadTime ? "payload" : "received").set<"reportTemplate">(report);
+        device.calculationConfig = ruvia::to_json(config);
         fixture.session = userSession(fixture.snapshot);
         fixture.start();
         const auto actions = fixture.receive(publication("devices/0", R"({"temperature":8,"clock":1767225600})", 0));
@@ -171,8 +174,6 @@ void testFailuresAndKeepAlive() {
     require(mqtt::validText(std::string_view(longText).substr(0, 65535)) && !mqtt::validText(longText), "MQTT text limit must count encoded bytes");
     const std::string_view truncated = "中\xf0\x9f\x8c";
     require(!mqtt::validText(truncated), "MQTT accepted truncated UTF-8");
-    require(service::utils::jsonEscape(truncated) == R"(中\u00f0\u009f\u008c)", "escaped JSON lost bytes of a truncated UTF-8 sequence");
-    require(service::utils::sanitizeJsonUtf8("{\"x\":\"\xe2\x82中\"}") == R"({"x":"\u00e2\u0082中"})", "JSON repair lost invalid bytes or consumed the next character");
     require(mqtt::Factory{}.packetForLogging({ mqtt::Bytes{ 0x10, 3, 'x', 'y', 'z' } }) == mqtt::Bytes({ 0x10, 0 }), "CONNECT credentials leaked");
 }
 
@@ -280,13 +281,35 @@ std::string publishedPayload(const std::vector<ProtocolAction>& actions) {
     return std::string(bytes.begin() + static_cast<std::ptrdiff_t>(offset), bytes.end());
 }
 
-void configureNamed(Fixture& fixture, std::string_view commandTemplate, std::string_view temperatureOptions = "") {
+void testSparseCommandPaths() {
+    Fixture fixture;
+    auto& device = fixture.snapshot->devices.front();
+    device.elements.front().mqttField = "/values/2/a~1b";
+    auto config = ruvia::parse_json<mqtt::Config>(device.calculationConfig).value();
+    config.ensure<"points">().front().set<"field">(device.elements.front().mqttField);
+    device.calculationConfig = ruvia::to_json(config);
+    fixture.session = userSession(fixture.snapshot);
+    fixture.start();
+    const auto sent = fixture.execute({ .id = "sparse", .deviceId = "0", .elements = { { "temperature", "12.5" } } });
+    require(publishedPayload(sent) == R"({"values":[null,null,{"a/b":12.5}]})", "sparse MQTT command shifted an index or lost a JSON pointer escape");
+}
+
+void configureNamed(Fixture& fixture, std::string_view commandTemplate) {
     auto& device = fixture.snapshot->devices.front();
     device.code = "device\"\\code";
-    device.calculationConfig = R"({"topic":"devices/0","commandTopic":"commands/0","qos":2,"identitySource":"payload","deviceCodeField":"/report/code","commandTemplate":)" +
-        service::utils::jsonQuoted(commandTemplate) +
-        R"(,"points":[{"id":"temperature","name":"温度","field":"/report/temperature","dataType":"DOUBLE","writable":true)" + std::string(temperatureOptions) +
-        R"(},{"id":"enabled","name":"开关","field":"/report/enabled","dataType":"BOOL","writable":true},{"id":"label","name":"名称","field":"/report/label","dataType":"STRING","writable":true},{"id":"mode","name":"模式","field":"/report/mode","dataType":"BOOL","writable":true,"enumValues":[{"input":"ON","output":"true"},{"input":"OFF","output":"false"}]},{"id":"other","name":"其他","field":"/report/other","dataType":"DOUBLE","writable":true}]})";
+    auto config = ruvia::parse_json<mqtt::Config>(R"({
+        "identityProperty":"serial","topic":"devices/0","commandTopic":"commands/0","qos":2,"identitySource":"payload","deviceCodeField":"/report/code",
+        "points":[
+            {"id":"temperature","name":"温度","field":"/report/temperature","dataType":"DOUBLE","writable":true},
+            {"id":"enabled","name":"开关","field":"/report/enabled","dataType":"BOOL","writable":true},
+            {"id":"label","name":"名称","field":"/report/label","dataType":"STRING","writable":true},
+            {"id":"mode","name":"模式","field":"/report/mode","dataType":"BOOL","writable":true,"enumValues":[{"input":"ON","output":"true"},{"input":"OFF","output":"false"}]},
+            {"id":"other","name":"其他","field":"/report/other","dataType":"DOUBLE","writable":true}
+        ]
+    })")
+                      .value();
+    config.set<"commandTemplate">(commandTemplate);
+    device.calculationConfig = ruvia::to_json(config);
     device.elements = {
         { .id = "temperature", .name = "温度", .dataType = "DOUBLE", .mqttField = "/report/temperature", .writable = true },
         { .id = "enabled", .name = "开关", .dataType = "BOOL", .mqttField = "/report/enabled", .writable = true },
@@ -311,7 +334,7 @@ void testNamedTemplates() {
     const std::string label = "quote\" slash\\ line\nnext";
     const auto command = fixture.execute({ .id = "named", .deviceId = "0", .elements = { { "temperature", "15" }, { "enabled", "1" }, { "label", label }, { "mode", "1" } } });
     const auto payload = publishedPayload(command);
-    const auto expected = R"({"device":"device\"\\code","set":{"temperature":15,"enabled":true,"label":)" + service::utils::jsonQuoted(label) + R"(,"mode":"ON"},"again":15,"constant":[7,false,null,"prefix $point:温度"],"$param:serial":"literal"})";
+    constexpr std::string_view expected = R"({"device":"device\"\\code","set":{"temperature":15,"enabled":true,"label":"quote\" slash\\ line\nnext","mode":"ON"},"again":15,"constant":[7,false,null,"prefix $point:温度"],"$param:serial":"literal"})";
     require(payload == expected, "named template typed raw values, escaping or constants incorrect");
     require(payload.find("\"report\"") == std::string::npos && payload.find("\"other\"") == std::string::npos, "report paths leaked into command");
     const auto partial = publishedPayload(fixture.execute({ .id = "partial", .deviceId = "0", .elements = { { "enabled", "0" } } }));
@@ -406,7 +429,9 @@ void testConfiguredCommandResponses() {
     const std::string config = R"({"topic":"devices/{param:serial}/up","qos":1,"reportTemplate":"{\"value\":\"$point:温度\"}","points":[{"id":"temperature","name":"温度","field":"value","dataType":"DOUBLE","writable":true}],"commands":[{"id":"set","name":"设置","topic":"devices/{param:serial}/down","template":"{\"id\":\"$point:请求编号\",\"route\":\"$param:route\",\"uuid\":\"$param:uuid\",\"code\":\"$param:serial\",\"channel\":\"$param:channel\",\"enabled\":\"$param:enabled\",\"meta\":\"$param:meta\",\"operation\":\"set\",\"value\":\"$point:温度\"}","requiredPointIds":["temperature"],"response":{"topic":"devices/{param:serial}/result","matchFields":["/id","/route","/operation"],"codeField":"/result/code","successCode":0,"timeoutMs":10000}}]})";
     for (auto& device : fixture.snapshot->devices) {
         device.calculationConfig = config;
-        device.parameters = "{\"route\":\"A" + device.code + "\",\"channel\":2,\"enabled\":true,\"meta\":{\"type\":\"water\"}}";
+        auto parameters = ruvia::parse_json<JsonFields>(R"({"channel":2,"enabled":true,"meta":{"type":"water"}})").value();
+        parameters.insert_or_assign("route", ruvia::json_value::parse(ruvia::to_json(ruvia::model_string("A" + device.code))).value());
+        device.parameters = ruvia::to_json(parameters);
     }
     fixture.session = userSession(fixture.snapshot);
     (void)fixture.session->connected();
@@ -437,7 +462,10 @@ void testConfiguredCommandResponses() {
             }),
             "broker PUBACK reported device success");
     auto result = [&](const std::string& id, std::string route = "A0", std::string operation = "set", int code = 0) {
-        return "{\"id\":" + id + ",\"route\":\"" + route + "\",\"operation\":\"" + operation + "\",\"result\":{\"code\":" + std::to_string(code) + ",\"response_hex\":null}}";
+        DeviceReply reply;
+        reply.set<"id">(ruvia::json_value::parse(id).value()).set<"route">(std::move(route)).set<"operation">(std::move(operation));
+        reply.ensure<"result">().set<"code">(code).set_null<"response_hex">();
+        return ruvia::to_json(reply);
     };
     auto completed = [](const auto& actions) {
         return std::count_if(actions.begin(), actions.end(), [](const auto& action) {
@@ -481,8 +509,14 @@ void testConfiguredCommandResponses() {
 void testMultipleReports() {
     Fixture fixture;
     auto& device = fixture.snapshot->devices.front();
-    device.calculationConfig = R"json({"reports":[{"id":"00000000-0000-4000-8000-000000000001","name":"温度","topic":"devices/{param:serial}/temperature","qos":1,"reportTemplate":"{\"value\":\"$point:温度\"}","pointFields":[{"pointId":"temperature","field":"/value"}]},{"id":"00000000-0000-4000-8000-000000000002","name":"状态","topic":"devices/{param:serial}/state","qos":1,"reportTemplate":"{\"enabled\":\"$point:开关\"}","pointFields":[{"pointId":"enabled","field":"/enabled"}]}],"points":[{"id":"temperature","name":"温度","field":"","dataType":"DOUBLE"},{"id":"enabled","name":"开关","field":"","dataType":"BOOL"}]})json";
-    device.calculationConfig.insert(1, R"("topic":"ignored","payloadFormat":"binary","timeSource":"payload","timeField":"ignored-clock","qos":2,)");
+    device.calculationConfig = R"json({
+        "topic":"ignored","payloadFormat":"binary","timeSource":"payload","timeField":"ignored-clock","qos":2,
+        "reports":[
+            {"id":"00000000-0000-4000-8000-000000000001","name":"温度","topic":"devices/{param:serial}/temperature","qos":1,"reportTemplate":"{\"value\":\"$point:温度\"}","pointFields":[{"pointId":"temperature","field":"/value"}]},
+            {"id":"00000000-0000-4000-8000-000000000002","name":"状态","topic":"devices/{param:serial}/state","qos":1,"reportTemplate":"{\"enabled\":\"$point:开关\"}","pointFields":[{"pointId":"enabled","field":"/enabled"}]}
+        ],
+        "points":[{"id":"temperature","name":"温度","field":"","dataType":"DOUBLE"},{"id":"enabled","name":"开关","field":"","dataType":"BOOL"}]
+    })json";
     fixture.session = userSession(fixture.snapshot);
     (void)fixture.session->connected();
     const auto subscribe = fixture.receive({ 0x20, 2, 0, 0 });
@@ -493,7 +527,11 @@ void testMultipleReports() {
     require(temperature.size() == 2 && temperature.front().parsed.valuesJson.find("25") != std::string::npos && temperature.front().parsed.valuesJson.find("enabled") == std::string::npos, "first report used another message mapping");
     const auto state = fixture.receive(publication("devices/0/state", R"({"enabled":true,"value":100})", 0));
     require(state.size() == 2 && state.front().parsed.valuesJson.find("true") != std::string::npos && state.front().parsed.valuesJson.find("temperature") == std::string::npos, "second report used another message mapping");
-    device.calculationConfig.replace(device.calculationConfig.find("\"pointId\":\"enabled\""), std::string_view("\"pointId\":\"enabled\"").size(), "\"pointId\":\"unknown\"");
+    auto config = ruvia::parse_json<JsonFields>(device.calculationConfig).value();
+    auto reports = config.at("reports").get<ruvia::model_array<service::common::MqttReport>>().value();
+    reports.back().ensure<"pointFields">().front().set<"pointId">("unknown");
+    config.insert_or_assign("reports", ruvia::json_value::parse(ruvia::to_json(reports)).value());
+    device.calculationConfig = ruvia::to_json(config);
     bool rejected = false;
     try {
         (void)userSession(fixture.snapshot);
@@ -538,6 +576,7 @@ int main() {
         testDataTimeSelection();
         testFailuresAndKeepAlive();
         testBatchPathsAndRetries();
+        testSparseCommandPaths();
         testTextAndBinaryCommands();
         testNamedTemplates();
         testMultipleMessagesAndRequiredPoints();

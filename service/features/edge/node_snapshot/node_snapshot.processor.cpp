@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <array>
-#include <charconv>
 #include <cmath>
 #include <google/protobuf/util/json_util.h>
 #include <optional>
@@ -46,7 +45,6 @@
 #include "service/infra/worker/uuid_v7.h"
 #include "service/modules/edge_node/edge_node.tables.entity.h"
 #include "service/utils/expression.h"
-#include "service/utils/json.h"
 #include "service/utils/network.h"
 
 namespace service::edge::projection {
@@ -113,21 +111,19 @@ std::string mac(const pb::InterfaceCapability& item) {
     return output;
 }
 
-template <typename Strings>
-std::string jsonArray(const Strings& bridgePorts) {
-    std::string output{ "[" };
-    bool first = true;
-    for (const auto& port : bridgePorts) {
-        if (!first) {
-            output.push_back(',');
-        }
-        output.push_back('"');
-        output += service::utils::jsonEscape(port);
-        output.push_back('"');
-        first = false;
+ruvia::db_expr bridgePorts(const google::protobuf::RepeatedPtrField<std::string>& ports) {
+    ruvia::model_array<ruvia::model_string> names;
+    names.reserve(ports.size());
+    for (const auto& port : ports) {
+        names.emplace_back(port);
     }
-    output.push_back(']');
-    return output;
+    return ruvia::db_expr::value(ruvia::to_json(names)).cast(ruvia::db_data_type::jsonb);
+}
+
+ruvia::db_expr unsupportedExternalIo() {
+    ExternalIoCapability io;
+    io.set<"supported">(false).set<"channels">(ruvia::model_array<ExternalIoChannelCapability>{});
+    return ruvia::db_expr::value(ruvia::to_json(io)).cast(ruvia::db_data_type::jsonb);
 }
 
 ruvia::db_expr reportedPrefix(std::uint32_t prefix) {
@@ -260,7 +256,7 @@ ruvia::task<void> NodeSnapshotProjection::saveHello(ruvia::web_worker_context& c
         return ruvia::db_expr::value(static_cast<std::int64_t>(value)).cast(ruvia::db_data_type::big_int);
     };
     const auto vpn = ruvia::pg_expr::jsonb_build_object({ text("supportsVpn"), boolean(false), text("wireguardVersion"), text(std::string_view{}), text("agentVersion"), text(std::string_view{}), text("publicKey"), text(std::string_view{}) });
-    const auto capability = ruvia::pg_expr::jsonb_build_object({ text("derivedOutputTypes"), boolean(hello.supports_derived_output_types()), text("modbusGatewayConfig"), boolean(hello.supports_modbus_gateway_config()), text("modbusGatewayOrder"), boolean(hello.supports_modbus_gateway_order()), text("modbusGateway"), boolean(hello.supports_modbus_gateway()), text("nodeIoControl"), boolean(hello.supports_node_io() && hello.supports_external_io() && hello.supports_external_io_milliamps() && hello.supports_raw_telemetry()), text("networkConfig"), boolean(hello.supports_network_config()), text("firmwareUpdate"), boolean(hello.supports_firmware_update()), text("firmwareStream"), boolean(hello.supports_firmware_stream()), text("platformConfig"), boolean(hello.supports_platform_config()), text("deviceConfig"), boolean(hello.supports_device_config()), text("networkConfigVersion"), integer(hello.network_config_version()), text("modemControl"), boolean(hello.supports_modem_control()), text("commandStartBefore"), boolean(hello.supports_command_start_before()), text("supportsExternalIo"), boolean(hello.supports_external_io() && hello.supports_external_io_milliamps() && hello.supports_raw_telemetry()), text("externalIo"), ruvia::db_expr::value(R"({"supported":false,"channels":[]})").cast(ruvia::db_data_type::jsonb), text("logs"), boolean(hello.supports_logs()), text("terminal"), boolean(false), text("serialDebug"), boolean(false), text("vpn"), vpn });
+    const auto capability = ruvia::pg_expr::jsonb_build_object({ text("derivedOutputTypes"), boolean(hello.supports_derived_output_types()), text("modbusGatewayConfig"), boolean(hello.supports_modbus_gateway_config()), text("modbusGatewayOrder"), boolean(hello.supports_modbus_gateway_order()), text("modbusGateway"), boolean(hello.supports_modbus_gateway()), text("nodeIoControl"), boolean(hello.supports_node_io() && hello.supports_external_io() && hello.supports_external_io_milliamps() && hello.supports_raw_telemetry()), text("networkConfig"), boolean(hello.supports_network_config()), text("firmwareUpdate"), boolean(hello.supports_firmware_update()), text("firmwareStream"), boolean(hello.supports_firmware_stream()), text("platformConfig"), boolean(hello.supports_platform_config()), text("deviceConfig"), boolean(hello.supports_device_config()), text("networkConfigVersion"), integer(hello.network_config_version()), text("modemControl"), boolean(hello.supports_modem_control()), text("commandStartBefore"), boolean(hello.supports_command_start_before()), text("supportsExternalIo"), boolean(hello.supports_external_io() && hello.supports_external_io_milliamps() && hello.supports_raw_telemetry()), text("externalIo"), unsupportedExternalIo(), text("logs"), boolean(hello.supports_logs()), text("terminal"), boolean(false), text("serialDebug"), boolean(false), text("vpn"), vpn });
     const auto signal = ruvia::pg_expr::jsonb_build_object({ text("csq"), integer(hello.signal_csq()), text("rssiDbm"), integer(hello.signal_rssi_dbm()), text("percent"), integer(hello.signal_percent()) });
     const auto mobile = ruvia::pg_expr::jsonb_build_object({ text("available"), boolean(hello.modem_available()), text("simState"), text(simState(hello.sim_state())), text("iccid"), text(hello.iccid()), text("signal"), signal, text("registered"), boolean(hello.mobile_registered()), text("registrationStatus"), integer(hello.mobile_registration_status()), text("apn"), text(hello.apn()), text("operator"), text(hello.mobile_operator()), text("connected"), boolean(hello.mobile_connected()), text("ipv4"), text(hello.mobile_ipv4()) });
     const auto config = ruvia::pg_expr::jsonb_build_object({ text("activeVersion"), integer(hello.last_applied_config_version()), text("desiredVersion"), integer(0), text("state"), text("idle"), text("message"), text(std::string_view{}) });
@@ -289,7 +285,7 @@ ruvia::task<void> NodeSnapshotProjection::saveHello(ruvia::web_worker_context& c
         ? existingCapability
         : existingCapability - text("managedNetwork");
     const auto capabilityUpdate = ruvia::pg_expr::json_concat(currentCapabilities, reportedCapabilities);
-    const auto statusWithLog = ruvia::pg_expr::jsonb_set(existingStatus, { "log" }, ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get(existingStatus, "log"), ruvia::db_expr::value("{}").cast(ruvia::db_data_type::jsonb) }));
+    const auto statusWithLog = ruvia::pg_expr::jsonb_set(existingStatus, { "log" }, ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get(existingStatus, "log"), ruvia::db_expr::value(ruvia::json_object{}.take_string()).cast(ruvia::db_data_type::jsonb) }));
     const auto statusWithLevel = ruvia::pg_expr::jsonb_set(statusWithLog, { "log", "level" }, ruvia::db_expr::call("to_jsonb", { config::detail::textDefault(text(hello.log_level()), "info") }));
     const auto statusUpdate = ruvia::pg_expr::jsonb_set(statusWithLevel, { "config", "activeVersion" }, ruvia::db_expr::call("to_jsonb", { integer(hello.last_applied_config_version()) }));
     ruvia::db_conflict_options conflict;
@@ -440,14 +436,14 @@ ruvia::task<void> NodeSnapshotProjection::saveCapabilities(
         const auto capabilityColumn = Node::column<"capability">().to_expr();
         const auto epoch = std::to_string(envelope.session_epoch());
         const auto sequence = std::to_string(envelope.sequence());
-        std::vector<std::string> supported;
+        ruvia::model_array<ruvia::model_string> supported;
+        supported.reserve(report.supported_protocols_size());
         for (const auto protocol : report.supported_protocols()) {
-            const auto name = protocol::TelemetryValues::protocolName(static_cast<pb::Protocol>(protocol));
+            auto name = protocol::TelemetryValues::protocolName(static_cast<pb::Protocol>(protocol));
             if (!name.empty()) {
-                supported.push_back(name);
+                supported.emplace_back(std::move(name));
             }
         }
-        const auto protocols = jsonArray(supported);
         // Firmware without the level field reports 0: derived support means level 1.
         const std::int64_t derivedLevel = report.supports_derived_points() ? (std::max)(report.derived_function_level(), std::uint32_t{ service::utils::Expression::kBasicFunctionLevel }) : 0;
         ExternalIoCapability io;
@@ -473,13 +469,12 @@ ruvia::task<void> NodeSnapshotProjection::saveCapabilities(
             channel.set<"channel">(source.channel()).set<"kind">(kind).set<"available">(source.available()).set<"controllable">(source.controllable());
         }
         io.set<"supported">(report.supports_external_io()).set<"channels">(std::move(channels));
-        const auto ioJson = ruvia::to_json(io);
         using service::common::database::text;
         const auto negotiated = ruvia::pg_expr::json_text_equals(capabilityColumn, "supportsExternalIo", "true");
-        const auto ioValue = ruvia::db_expr::case_when({ { negotiated, (ruvia::db_expr::value(std::string_view(ioJson.data(), ioJson.size()))).cast(ruvia::db_data_type::jsonb) } }, (ruvia::db_expr::value("{\"supported\":false,\"channels\":[]}")).cast(ruvia::db_data_type::jsonb));
+        const auto ioValue = db_expr::case_when({ { negotiated, db_expr::value(ruvia::to_json(io)).cast(db_data_type::jsonb) } }, unsupportedExternalIo());
         std::vector<ruvia::db_expr> capabilityFields{
             text("protocols"),
-            (ruvia::db_expr::value(std::string_view(protocols))).cast(ruvia::db_data_type::jsonb),
+            db_expr::value(ruvia::to_json(supported)).cast(db_data_type::jsonb),
             text("terminal"),
             (ruvia::db_expr::value(report.ttyd_available())).cast(ruvia::db_data_type::boolean),
             text("serialDebug"),
@@ -556,7 +551,7 @@ ruvia::task<void> NodeSnapshotProjection::saveCapabilities(
                 nullable(item.ipv4()),
                 reportedPrefix(item.prefix_length()),
                 nullable(item.gateway()),
-                db_expr::value(jsonArray(item.bridge_ports())).cast(db_data_type::jsonb),
+                bridgePorts(item.bridge_ports()),
             });
             return item.name();
         });
@@ -575,7 +570,7 @@ ruvia::task<void> NodeSnapshotProjection::saveCapabilities(
                 nullable(item.ipv4()),
                 reportedPrefix(item.prefix_length()),
                 nullable(item.gateway()),
-                db_expr::value(jsonArray(item.bridge_ports())).cast(db_data_type::jsonb),
+                bridgePorts(item.bridge_ports()),
                 (item.has_dhcp_server() ? db_expr::value(item.dhcp_server()) : db_expr::null()).cast(db_data_type::boolean),
             });
             return item.name();
@@ -641,12 +636,7 @@ ruvia::task<void> NodeSnapshotProjection::saveIoState(ruvia::web_worker_context&
                 if (channel.value_case() != pb::ExternalIoChannel::kMilliamps || !std::isfinite(channel.milliamps())) {
                     throw std::runtime_error("invalid IO current");
                 }
-                char buffer[64];
-                const auto result = std::to_chars(buffer, buffer + sizeof(buffer), channel.milliamps());
-                if (result.ec != std::errc{}) {
-                    throw std::runtime_error("cannot encode IO current");
-                }
-                row.set<"value">(std::string_view(buffer, result.ptr - buffer));
+                row.set<"value">(ruvia::to_json(channel.milliamps()));
             } else {
                 if (channel.value_case() != pb::ExternalIoChannel::kDigitalValue) {
                     throw std::runtime_error("invalid IO digital state");
@@ -670,16 +660,21 @@ ruvia::task<void> NodeSnapshotProjection::saveIoState(ruvia::web_worker_context&
     const auto order = std::to_string(sequence);
     const std::string_view args[]{ nodeId, *lease, timestamp, std::string_view(json.data(), json.size()), std::string_view(document.data(), document.size()), order };
     static const ruvia::redis_script script{ persistence::kSaveIoStateScript };
-    (void)co_await ruvia::redis(context).eval_script(script, keys, args);
+    const auto saved = co_await ruvia::redis(context).eval_script(script, keys, args);
+    if (!saved.is_integer()) {
+        service::infra::redis::throwReplyError("save edge IO snapshot", saved);
+    }
 }
 
 ruvia::task<void> NodeSnapshotProjection::saveDeviceStatus(ruvia::web_worker_context& context, std::string_view nodeId, const pb::DeviceStatusReport& report) {
+    auto redis = ruvia::redis(context);
     std::vector<std::string> updated;
+    updated.reserve(report.devices_size());
     for (const auto& status : report.devices()) {
         if (status.device_id().size() != 16) {
             continue;
         }
-        const auto deviceId = service::common::uuidText(status.device_id());
+        auto deviceId = service::common::uuidText(status.device_id());
         std::string clients;
         for (const auto& client : status.clients()) {
             if (!clients.empty()) {
@@ -688,22 +683,30 @@ ruvia::task<void> NodeSnapshotProjection::saveDeviceStatus(ruvia::web_worker_con
             clients += client;
         }
         const auto key = service::message::edge::deviceStatusKey(nodeId, deviceId);
-        const std::vector<message::StreamField> fields{
-            { "node_id", std::string(nodeId) },
-            { "device_id", deviceId },
-            { "state", status.state() },
-            { "reason", status.reason() },
-            { "client_count", std::to_string(status.client_count()) },
-            { "clients", clients },
-            { "last_activity_at_ms", std::to_string(status.last_activity_at_ms()) },
-            { "updated_at_ms", std::to_string(service::message::utcNowMilliseconds()) }
-        };
-        co_await service::infra::redis::writeHashFields(ruvia::redis(context), key, fields);
-        (void)co_await ruvia::redis(context).persist(key);
-        updated.push_back(deviceId);
+        (void)co_await redis.hset(
+            key,
+            "node_id",
+            nodeId,
+            "device_id",
+            deviceId,
+            "state",
+            status.state(),
+            "reason",
+            status.reason(),
+            "client_count",
+            std::to_string(status.client_count()),
+            "clients",
+            clients,
+            "last_activity_at_ms",
+            std::to_string(status.last_activity_at_ms()),
+            "updated_at_ms",
+            std::to_string(service::message::utcNowMilliseconds())
+        );
+        (void)co_await redis.persist(key);
+        updated.push_back(std::move(deviceId));
     }
     if (!updated.empty()) {
-        co_await service::telemetry::latest::publishRealtimeChange(ruvia::redis(context), context.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, updated);
+        co_await service::telemetry::latest::publishRealtimeChange(redis, context.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, updated);
     }
 }
 

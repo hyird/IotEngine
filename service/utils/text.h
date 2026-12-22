@@ -36,18 +36,6 @@ inline std::string sanitize(std::string_view value, std::size_t maximum = 1000) 
     return trim(output);
 }
 
-[[nodiscard]] inline std::string escapeLikePattern(std::string_view value, char escapeChar = '\\') {
-    std::string output;
-    output.reserve(value.size());
-    for (const char ch : value) {
-        if (ch == escapeChar || ch == '%' || ch == '_') {
-            output.push_back(escapeChar);
-        }
-        output.push_back(ch);
-    }
-    return output;
-}
-
 [[nodiscard]] inline std::chrono::seconds parsePositiveDuration(std::string_view value, std::string_view name) {
     const auto invalid = [name]() -> std::invalid_argument {
         return std::invalid_argument(std::string(name) + " must be a positive duration");

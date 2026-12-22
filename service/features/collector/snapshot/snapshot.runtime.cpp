@@ -130,9 +130,8 @@ void SnapshotManager::update(LinkState state) {
     }
     dirtyLinkStates_.insert(state.linkId);
     linkStates_.insert_or_assign(state.linkId, std::move(state));
-    if (!flushingLinkStates_) {
-        flushingLinkStates_ = true;
-        scope_.spawn(flushLinkStates());
+    if (ruvia::lane_lease lease{ flushingLinkStates_ }) {
+        scope_.spawn(flushLinkStates(std::move(lease)));
     }
 }
 
@@ -186,7 +185,8 @@ auto SnapshotManager::linkStateFields(const LinkState& state) -> std::vector<mes
     return fields;
 }
 
-auto SnapshotManager::flushLinkStates() -> ruvia::task<void> {
+auto SnapshotManager::flushLinkStates(ruvia::lane_lease lease) -> ruvia::task<void> {
+    const auto active = std::move(lease);
     while (!stopping_ && !dirtyLinkStates_.empty()) {
         const auto next = dirtyLinkStates_.begin();
         const auto linkId = *next;
@@ -204,7 +204,6 @@ auto SnapshotManager::flushLinkStates() -> ruvia::task<void> {
             }
         }
     }
-    flushingLinkStates_ = false;
 }
 
 } // namespace service::collector

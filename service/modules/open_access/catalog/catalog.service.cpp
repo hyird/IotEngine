@@ -38,7 +38,7 @@ std::set<std::string, std::less<>> parseStringArray(std::string_view json) {
 ruvia::task<void> notifyCatalogCommitted(service::middleware::RequestContext& c) {
     co_await service::system::OutboxService::notifyCommitted(c);
     try {
-        (void)co_await redis(c).command("INCR", service::message::access::session::kCatalogRevisionKey);
+        (void)co_await redis(c).incr(service::message::access::session::kCatalogRevisionKey);
     } catch (const std::exception& error) {
         LOG_WARN << "open access catalog revision update failed: " << error.what();
     }

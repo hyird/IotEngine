@@ -89,7 +89,7 @@ struct CollectorLink final {
     std::string status;
 };
 
-ruvia::task<CollectorLink> prepareLink(service::middleware::RequestContext& c, const SaveLinkBody& body, const entities::LinkDetails* current = nullptr, std::optional<std::string> excludedId = std::nullopt) {
+ruvia::task<CollectorLink> prepareLink(service::middleware::RequestContext& c, const SaveLinkBody& body, const entities::EditableLink* current = nullptr, std::optional<std::string> excludedId = std::nullopt) {
     auto name = std::string(body.get<"name">().view());
     auto protocol = std::string(body.get<"protocol">().view());
     const auto& endpoint = body.get<"endpoint">();
@@ -144,7 +144,7 @@ ruvia::task<void> LinkService::update(service::middleware::RequestContext& c, st
     requireCollector(body);
     auto lookupBuilder = db(c).repository<entities::LinkEntity>().query_builder();
     lookupBuilder.select({ { "mode", ruvia::pg_expr::json_get_text(entities::LinkEntity::column<"endpoint">().to_expr(), "mode") }, entities::LinkEntity::column<"protocol">().select(), { "created_by", sql::text(entities::LinkEntity::column<"created_by">().to_expr()) }, { "endpoint", sql::text(entities::LinkEntity::column<"endpoint">().to_expr()) } }).where(sql::activeId<entities::LinkEntity>(id) && entities::LinkEntity::column<"execution">() == "collector");
-    const auto current = co_await lookupBuilder.get_first<entities::LinkDetails>();
+    const auto current = co_await lookupBuilder.get_first<entities::EditableLink>();
     if (!current) {
         service::common::fail(kNotFoundErrorCode, "链路不存在", 404);
     }

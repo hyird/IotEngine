@@ -71,7 +71,7 @@ ruvia::task<void> EventDeliveryDispatcher::dispatch(ruvia::web_worker_context& c
     }
 }
 
-ruvia::task<void> EventDeliveryDispatcher::deliver(ruvia::web_worker_context& context, const message::StreamMessage& message, const Catalog& catalog, const std::unordered_map<std::string, std::string>& realtime, ruvia::stop_token stop) {
+ruvia::task<void> EventDeliveryDispatcher::deliver(ruvia::web_worker_context& context, const message::StreamMessage& message, const Catalog& catalog, const RealtimeBatch& realtime, ruvia::stop_token stop) {
     const auto device = catalog.find(message.get("device_id"));
     if (device == catalog.end()) {
         co_return;

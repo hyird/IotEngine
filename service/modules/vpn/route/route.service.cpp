@@ -22,7 +22,7 @@
 
 namespace service::vpn {
 
-ruvia::task<std::string> VpnRouteService::list(
+ruvia::task<ruvia::model_array<ruvia::json_value>> VpnRouteService::list(
     service::middleware::RequestContext& c,
     std::optional<std::string_view> networkId,
     std::optional<std::string_view> edgeNodeId

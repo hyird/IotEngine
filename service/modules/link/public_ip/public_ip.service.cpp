@@ -1,11 +1,10 @@
 #include "service/modules/link/public_ip/public_ip.service.h"
 
-#include <algorithm>
-#include <cctype>
 #include <string_view>
 #include <utility>
 
 #include <ruvia/http_client.h>
+#include <ruvia/ip_address.h>
 
 namespace service::link {
 
@@ -19,10 +18,7 @@ std::string parsePublicIp(std::string_view body) {
     }
     const auto last = value.find_last_not_of(" \t\r\n");
     value = value.substr(first, last - first + 1);
-    if (value.size() > 64 ||
-        !std::all_of(value.begin(), value.end(), [](const unsigned char character) {
-            return std::isxdigit(character) || character == '.' || character == ':';
-        })) {
+    if (value.size() > 64 || value.find('%') != std::string_view::npos || !ruvia::ip_address::try_parse(value)) {
         return {};
     }
     return std::string(value);

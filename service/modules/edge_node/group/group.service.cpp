@@ -8,18 +8,14 @@
 #include <ruvia/db_query.h>
 #include <ruvia/db_repository.h>
 
-#include "service/common/database/expression.h"
 #include "service/common/http/http.h"
 #include "service/common/types/uuid.h"
 #include "service/infra/worker/uuid_v7.h"
 #include "service/modules/edge_node/access/access.service.h"
 #include "service/modules/edge_node/edge_node.entity.h"
-#include "service/modules/edge_node/expression.internal.h"
 #include "service/modules/system/outbox/outbox.service.h"
 
 namespace service::edge_node {
-
-namespace sql = service::common::database;
 
 namespace {
 
@@ -105,7 +101,7 @@ ruvia::task<void> EdgeGroupService::createGroup(service::middleware::RequestCont
     const std::array<std::string_view, 7> queryColumns{ entities::EdgeNodeGroupEntity::column_name<"id">(), entities::EdgeNodeGroupEntity::column_name<"name">(), entities::EdgeNodeGroupEntity::column_name<"parent_id">(), entities::EdgeNodeGroupEntity::column_name<"status">(), entities::EdgeNodeGroupEntity::column_name<"sort_order">(), entities::EdgeNodeGroupEntity::column_name<"remark">(), entities::EdgeNodeGroupEntity::column_name<"created_by">() };
     auto queryBuilder = db(c).repository<entities::EdgeNodeGroupEntity>().insert_builder();
     ruvia::db_values_builder queryValues(queryColumns);
-    queryValues.row({ ruvia::db_expr::value(groupId).cast(ruvia::db_data_type::uuid), ruvia::db_expr::value(name), sql::nullableUuid(parentId), ruvia::db_expr::value(status).cast({ .custom_name_ = "status_enum" }), ruvia::db_expr::value(sortOrder).cast(ruvia::db_data_type::integer), nullableText(remark), ruvia::db_expr::value(c.userId).cast(ruvia::db_data_type::uuid) });
+    queryValues.row({ ruvia::db_expr::value(groupId).cast(Type::uuid), ruvia::db_expr::value(name), entities::EdgeNodeGroupEntity::column<"parent_id">().set_null_if_empty(parentId).value_, ruvia::db_expr::value(status).cast({ .custom_name_ = "status_enum" }), ruvia::db_expr::value(sortOrder).cast(Type::integer), entities::EdgeNodeGroupEntity::column<"remark">().set_null_if_empty(remark).value_, ruvia::db_expr::value(c.userId).cast(Type::uuid) });
     queryBuilder.insert_from(queryColumns, queryValues.query());
     (void)co_await queryBuilder.execute();
     co_await service::system::OutboxService::notifyCommitted(c);
@@ -135,7 +131,7 @@ ruvia::task<void> EdgeGroupService::updateGroup(service::middleware::RequestCont
         ? std::string(body.get<"remark">()->view())
         : std::string{};
     auto queryBuilder = db(c).repository<entities::EdgeNodeGroupEntity>().update_builder();
-    queryBuilder.set(entities::EdgeNodeGroupEntity::column<"name">().set(name)).set(entities::EdgeNodeGroupEntity::column<"parent_id">().set(sql::nullableUuid(parentId))).set(entities::EdgeNodeGroupEntity::column<"status">().set(ruvia::db_expr::value(status).cast({ .custom_name_ = "status_enum" }))).set(entities::EdgeNodeGroupEntity::column<"sort_order">().set(ruvia::db_expr::value(sortOrder).cast(ruvia::db_data_type::integer))).set(entities::EdgeNodeGroupEntity::column<"remark">().set(nullableText(remark))).set(entities::EdgeNodeGroupEntity::column<"updated_at">().set_now()).where(ruvia::db_expr::column(entities::EdgeNodeGroupEntity::column_name<"id">()) == ruvia::db_expr::value(id).cast(ruvia::db_data_type::uuid)).and_where(ruvia::db_expr::column(entities::EdgeNodeGroupEntity::column_name<"deleted_at">()).is_null());
+    queryBuilder.set(entities::EdgeNodeGroupEntity::column<"name">().set(name)).set(entities::EdgeNodeGroupEntity::column<"parent_id">().set_null_if_empty(parentId)).set(entities::EdgeNodeGroupEntity::column<"status">().set(status)).set(entities::EdgeNodeGroupEntity::column<"sort_order">().set(sortOrder)).set(entities::EdgeNodeGroupEntity::column<"remark">().set_null_if_empty(remark)).set(entities::EdgeNodeGroupEntity::column<"updated_at">().set_now()).where(entities::EdgeNodeGroupEntity::column<"id">() == id).and_where(entities::EdgeNodeGroupEntity::column<"deleted_at">().is_null());
     (void)co_await queryBuilder.execute();
     co_await service::system::OutboxService::notifyCommitted(c);
 }
@@ -183,7 +179,7 @@ ruvia::task<void> EdgeGroupService::setNodeGroup(service::middleware::RequestCon
         }
     }
     auto updateBuilder = db(c).repository<entities::EdgeNodeEntity>().update_builder();
-    updateBuilder.set(entities::EdgeNodeEntity::column<"group_id">().set(sql::nullableUuid(groupId))).set(entities::EdgeNodeEntity::column<"updated_at">().set_now()).where(ruvia::db_expr::column(entities::EdgeNodeEntity::column_name<"id">()) == ruvia::db_expr::value(id).cast(ruvia::db_data_type::uuid));
+    updateBuilder.set(entities::EdgeNodeEntity::column<"group_id">().set_null_if_empty(groupId)).set(entities::EdgeNodeEntity::column<"updated_at">().set_now()).where(entities::EdgeNodeEntity::column<"id">() == id);
     if ((co_await updateBuilder.execute()).affected_rows() == 0) {
         service::common::fail(17001, "边缘节点不存在", 404);
     }

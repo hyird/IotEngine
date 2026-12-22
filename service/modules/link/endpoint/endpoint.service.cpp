@@ -1,7 +1,6 @@
 #include "service/modules/link/endpoint/endpoint.service.h"
 
 #include <algorithm>
-#include <array>
 #include <cstdint>
 #include <optional>
 #include <utility>
@@ -9,6 +8,7 @@
 #include <ruvia/db_pg_query.h>
 #include <ruvia/db_query.h>
 #include <ruvia/db_repository.h>
+#include <ruvia/model_json.h>
 
 #include "service/common/database/expression.h"
 #include "service/common/http/http.h"
@@ -19,7 +19,6 @@
 #include "service/modules/link/link.entity.h"
 #include "service/modules/link/link.error.h"
 #include "service/modules/link/link.internal.h"
-#include "service/utils/json.h"
 #include "service/utils/network.h"
 
 namespace service::link {
@@ -112,30 +111,23 @@ ruvia::task<void> EdgeEndpoint::requireNodeSupport(ruvia::db_transaction& tx) co
 }
 
 std::string EdgeEndpoint::serialize() const {
-    std::string endpointJson = "{\"transport\":\"";
-    service::utils::appendJsonEscaped(endpointJson, transport);
-    endpointJson += '"';
+    LinkEndpointBody stored{};
+    stored.set<"transport">(transport);
     if (transport != "io") {
-        endpointJson += ",\"interface\":\"";
-        service::utils::appendJsonEscaped(endpointJson, interfaceName);
-        endpointJson += '"';
+        stored.set<"interfaceName">(interfaceName);
     }
     if (transport == "serial") {
-        endpointJson += ",\"baud_rate\":" + std::to_string(endpoint.get<"baudRate">().value_or(9600));
-        endpointJson += ",\"data_bits\":" + std::to_string(endpoint.get<"dataBits">().value_or(8));
-        endpointJson += ",\"stop_bits\":" + std::to_string(endpoint.get<"stopBits">().value_or(1));
-        endpointJson += ",\"parity\":\"";
-        service::utils::appendJsonEscaped(endpointJson, endpoint.get<"parity">() ? endpoint.get<"parity">()->view() : std::string_view("none"));
-        endpointJson += endpoint.get<"rs485">().value_or(false) ? "\",\"rs485\":true" : "\",\"rs485\":false";
+        stored.set<"baudRate">(endpoint.get<"baudRate">().value_or(9600))
+            .set<"dataBits">(endpoint.get<"dataBits">().value_or(8))
+            .set<"stopBits">(endpoint.get<"stopBits">().value_or(1))
+            .set<"parity">(endpoint.get<"parity">() ? endpoint.get<"parity">()->view() : std::string_view("none"))
+            .set<"rs485">(endpoint.get<"rs485">().value_or(false));
     } else if (transport == "tcp") {
-        endpointJson += ",\"mode\":\"";
-        service::utils::appendJsonEscaped(endpointJson, endpoint.get<"mode">()->view());
-        endpointJson += "\",\"ip\":\"";
-        service::utils::appendJsonEscaped(endpointJson, endpoint.get<"ip">()->view());
-        endpointJson += "\",\"port\":" + std::to_string(*endpoint.get<"port">());
+        stored.set<"mode">(*endpoint.get<"mode">())
+            .set<"ip">(*endpoint.get<"ip">())
+            .set<"port">(*endpoint.get<"port">());
     }
-    endpointJson += '}';
-    return endpointJson;
+    return ruvia::to_json(stored);
 }
 
 ruvia::task<std::optional<entities::EndpointMatch>> EdgeEndpoint::find(ruvia::db_transaction& tx, std::string_view deviceId) const {
@@ -223,19 +215,21 @@ ruvia::task<std::string> LinkEndpointService::configure(
         co_return match->get<"id">();
     }
     const auto name = body.get<"name">().view();
-    const auto endpointJson = settings.serialize();
     const auto id = service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>());
     auto nameEnd = std::min<std::size_t>(name.size(), 60);
     while (nameEnd < name.size() && nameEnd > 0 && (static_cast<unsigned char>(name[nameEnd]) & 0xc0) == 0x80) {
         --nameEnd;
     }
-    const auto endpointName = std::string(name.substr(0, nameEnd)) + " [" + id + "]";
-    const std::array<std::string_view, 8> queryColumns{ entities::LinkEntity::column_name<"id">(), entities::LinkEntity::column_name<"name">(), entities::LinkEntity::column_name<"protocol">(), entities::LinkEntity::column_name<"endpoint">(), entities::LinkEntity::column_name<"status">(), entities::LinkEntity::column_name<"created_by">(), entities::LinkEntity::column_name<"execution">(), entities::LinkEntity::column_name<"edge_node_id">() };
-    auto queryBuilder = tx.repository<entities::LinkEntity>().insert_builder();
-    ruvia::db_values_builder queryValues(queryColumns);
-    queryValues.row({ sql::uuid(id), ruvia::db_expr::value(endpointName), ruvia::db_expr::value(settings.protocol), ruvia::db_expr::value(endpointJson).cast(ruvia::db_data_type::jsonb), ruvia::db_expr::value("enabled"), sql::uuid(c.userId), ruvia::db_expr::value("edge"), sql::uuid(settings.nodeId) });
-    queryBuilder.insert_from(queryColumns, queryValues.query());
-    (void)co_await queryBuilder.execute();
+    entities::LinkEntity link;
+    link.set<"id">(id)
+        .set<"name">(std::string(name.substr(0, nameEnd)) + " [" + id + "]")
+        .set<"protocol">(settings.protocol)
+        .set<"endpoint">(settings.serialize())
+        .set<"status">("enabled")
+        .set<"created_by">(c.userId)
+        .set<"execution">("edge")
+        .set<"edge_node_id">(settings.nodeId);
+    (void)co_await tx.repository<entities::LinkEntity>().insert(link);
     co_return id;
 }
 

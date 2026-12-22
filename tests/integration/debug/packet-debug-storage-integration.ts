@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { redisUrl } from '../../fixtures/integration/architecture-fixture';
+
 const redis = new Bun.RedisClient(redisUrl);
 const source = await Bun.file('service/features/packet_log/packet_log.processor.h').text();
 const start = source.indexOf('local fields={}');
@@ -66,9 +67,12 @@ try {
     });
     await write('round', 'one', { parsed_json: '{"values":{}}' });
     assert.deepEqual(
-        JSON.parse((await redis.send('HGET', [key('packet', 'one'), 'parsed_json'])) as string)
-            .values,
-        { level: 1, flow: 2 }
+        await redis.send('HMGET', [
+            key('packet', 'one'),
+            'parsed_value:level',
+            'parsed_value:flow',
+        ]),
+        ['1', '2']
     );
     await write('round', 'one', {
         payload_hex: '',
@@ -77,7 +81,7 @@ try {
         'parsed_value:total': '18446744073709551615',
     });
     assert.match(
-        (await redis.send('HGET', [key('packet', 'one'), 'parsed_json'])) as string,
+        (await redis.send('HGET', [key('packet', 'one'), 'parsed_value:total'])) as string,
         /18446744073709551615/
     );
     assert.equal(await redis.send('HGET', [key('acquisition', 'round'), 'parsed_json']), null);

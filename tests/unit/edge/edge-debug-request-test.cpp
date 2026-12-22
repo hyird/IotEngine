@@ -3,6 +3,8 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <utility>
 
 #include <ruvia/app.h>
 #include <ruvia/controller.h>
@@ -12,11 +14,12 @@
 #include "service/common/types/uuid.h"
 #include "service/infra/worker/uuid_v7.h"
 #include "service/modules/edge_node/debug/debug.service.h"
-#include "service/utils/json.h"
 
 #include "tests/fixtures/network/port_reservation.fixture.h"
 
 namespace test::debug_event {
+namespace debug = service::edge_node::debug;
+
 void require(bool condition, const char* reason) {
     if (!condition) {
         throw std::runtime_error(reason);
@@ -25,11 +28,29 @@ void require(bool condition, const char* reason) {
 
 RUVIA_MODEL(EchoBody, RUVIA_REQUIRED_FIELD(value, ruvia::model_string, RUVIA_MIN_BYTES(2, "short")));
 
+std::string echoRequest(std::string_view id, std::string_view value, std::string_view event = "echo.read") {
+    EchoBody body;
+    body.set<"value">(value);
+    debug::RequestEnvelope envelope;
+    envelope.set<"id">(id).set<"event">(event).set<"data">(ruvia::json_value(body));
+    return ruvia::to_json(envelope);
+}
+
+void requireRejected(std::string_view wire) {
+    try {
+        (void)debug::Request::parse(wire);
+    } catch (const debug::EventError& error) {
+        require(error.code == 10002, "malformed envelope did not produce a protocol error");
+        return;
+    }
+    throw std::runtime_error("invalid debug request accepted");
+}
+
 class EventProbe final {
   public:
     RUVIA_CONTROLLER_GROUP("/probe")
     RUVIA_ROUTES_BEGIN(EventProbe)
-    RUVIA_GET_WS("/events", probe, {});
+    RUVIA_GET_WS("/events", probe, debug::routeConfig());
 
     RUVIA_ROUTES_END
     void registerEvents(service::edge_node::debug::EventRegistry<service::edge_node::debug::EventContext>& registry) {
@@ -46,7 +67,7 @@ class EventProbe final {
         service::middleware::RequestContext nextRequest(c.connection, "another-actor");
         require(&nextRequest.worker_state<service::common::UuidV7State>() == &workerUuidState, "request scope replaced worker UUID state");
         require(firstId < service::infra::nextUuidV7(nextRequest.worker_state<service::common::UuidV7State>()), "UUID order was reset between request scopes");
-        co_return service::edge_node::debug::EventResult{ service::utils::jsonQuoted(body.get<"value">().view()) };
+        co_return debug::EventResult{ ruvia::json_value::parse(ruvia::to_json(body.get<"value">())).value() };
     }
 
     ruvia::task<void> probe(ruvia::upgraded_context& c, ruvia::websocket& socket) {
@@ -78,9 +99,12 @@ class EventProbe final {
             service::edge_node::debug::EventContext context(c, identity, request, c.stop_token(), resources, state);
             std::string response;
             try {
-                response = (co_await registry.invoke(context)).data;
+                auto result = co_await registry.invoke(context);
+                debug::ReplyEnvelope envelope;
+                envelope.set<"id">(request.id).set<"data">(std::move(result.data));
+                response = ruvia::to_json(envelope);
             } catch (const service::edge_node::debug::EventError& error) {
-                response = std::to_string(error.code);
+                response = ruvia::to_json(error.code);
             }
             co_await socket.text(std::move(response));
         }
@@ -90,12 +114,28 @@ class EventProbe final {
 ruvia::task<void> exerciseEvents(ruvia::web_worker_context& worker, const std::string& id) {
     auto peer = co_await worker.http_client("probe").websocket("/probe/events").connect();
     require(peer.has_value(), "debug event WebSocket upgrade failed");
-    for (const auto& [value, expected] : { std::pair{ "typed", "\"typed\"" }, std::pair{ "é", "\"é\"" }, std::pair{ "x", "10001" } }) {
-        co_await peer->text("{\"id\":\"" + id + "\",\"event\":\"echo.read\",\"data\":{\"value\":\"" + value + "\"}}");
+    for (const auto value : { "typed", "é", "escape\"\\\n" }) {
+        co_await peer->text(echoRequest(id, value));
         const auto reply = co_await peer->read({ .timeout_ = std::chrono::seconds(5) });
-        require(reply && reply->is_text() && reply->text() == expected, "typed event dispatch or UTF-8 byte validation failed");
+        require(reply && reply->is_text(), "missing typed event reply");
+        const auto envelope = ruvia::parse_json<debug::ReplyEnvelope>(reply->text());
+        require(envelope && envelope->get<"id">().view() == id && envelope->get<"data">(), "missing reply identity or data");
+        const auto echoed = envelope->get<"data">()->get<ruvia::model_string>();
+        require(echoed && echoed->view() == value, "event payload was quoted twice or changed");
     }
-    co_await peer->close({ .code_ = ruvia::websocket_close_status::normal_closure });
+    co_await peer->text(echoRequest(id, "x"));
+    const auto invalid = co_await peer->read({ .timeout_ = std::chrono::seconds(5) });
+    require(invalid && invalid->is_text() && invalid->text() == "10001", "event body validation did not run");
+
+    auto boundary = echoRequest(id, "limit");
+    boundary.resize(64U * 1024U, ' ');
+    co_await peer->text(boundary);
+    const auto accepted = co_await peer->read({ .timeout_ = std::chrono::seconds(5) });
+    require(accepted && accepted->is_text() && accepted->text().find("limit") != std::string_view::npos, "64 KiB debug request rejected");
+    boundary.push_back(' ');
+    co_await peer->text(std::move(boundary));
+    const auto oversized = co_await peer->read({ .timeout_ = std::chrono::seconds(5) });
+    require(!oversized && peer->peer_close_code() == ruvia::websocket_close_code(1009), "oversized debug request did not close with 1009");
 }
 } // namespace test::debug_event
 
@@ -118,33 +158,35 @@ int main() {
         require(service::common::uuidText(wireId) == "abcdef01-2345-6789-abcd-ef0123456789", "wire UUID did not format canonically");
         require(!service::common::uuidBytes("abcdef01_2345-6789-abcd-ef0123456789", octets) && service::common::uuidText(wireId.substr(1)).empty(), "invalid UUID accepted at wire boundary");
         const auto id = service::infra::nextUuidV7(uuidState);
-        const auto wire = "{\"id\":\"" + id + "\",\"event\":\"echo.read\",\"data\":{\"value\":\"typed\"}}";
-        const auto parsed = service::edge_node::debug::Request::parse(wire);
-        require(parsed.id == id && parsed.data == "{\"value\":\"typed\"}", "request ownership failed");
-        const auto lexical = "{\"id\":\"" + id + "\",\"event\":\"echo.read\",\"d\\u0061ta\":{\"value\":[1e3,{\"x\":\"a\\\"},b\"}]}}";
-        require(service::edge_node::debug::Request::parse(lexical).data == "{\"value\":[1e3,{\"x\":\"a\\\"},b\"}]}", "raw JSON or escaped field name changed");
-        for (const auto extra : { ",\"id\":\"other\"}", ",\"method\":\"GET\"}", ",\"unknown\":null}" }) {
-            auto malformed = wire.substr(0, wire.size() - 1) + extra;
-            bool rejected = false;
-            try {
-                (void)service::edge_node::debug::Request::parse(malformed);
-            } catch (const service::edge_node::debug::EventError&) {
-                rejected = true;
-            }
-            require(rejected, "duplicate or unknown envelope field accepted");
+        auto wire = echoRequest(id, "typed");
+        const auto parsed = debug::Request::parse(wire);
+        wire.assign(wire.size(), 'x');
+        require(parsed.id == id && parsed.event == "echo.read" && parsed.data.view() == R"({"value":"typed"})", "request borrowed a reused frame");
+        const auto lexical = debug::Request::parse(R"({"id":"00000000-0000-7000-8000-000000000001","event":"echo.read","d\u0061ta":{"value":[1e3,{"x":"a\"},b"}]}})");
+        require(lexical.data.view() == R"({"value":[1e3,{"x":"a\"},b"}]})", "raw JSON or escaped field name changed");
+        const auto nullData = debug::Request::parse(R"({"id":"00000000-0000-7000-8000-000000000001","event":"echo.read","data":null})");
+        require(nullData.data.is_null(), "explicit null data was lost");
+        const auto duplicate = debug::Request::parse(R"({"id":"00000000-0000-7000-8000-000000000001","event":"echo.read","data":{"value":"a1","v\u0061lue":"b2"}})");
+        const auto repeated = duplicate.data.get<ruvia::json_value>("value");
+        require(repeated.status() == ruvia::unique_lookup_status::repeated && !repeated.value(), "duplicate field resolved to a value");
+        require(!ruvia::from_json<EchoBody>(duplicate.data), "duplicate body field was accepted");
+        for (const auto bad : {
+                 "{}",
+                 "[]",
+                 "{",
+                 R"({"id":"1","event":"echo.read","data":{}})",
+                 R"({"id":"00000000-0000-7000-8000-000000000001","event":"echo.read"})",
+                 R"({"id":"00000000-0000-7000-8000-000000000001","event":"echo.read","data":{},"id":"00000000-0000-7000-8000-000000000001"})",
+                 R"({"id":"00000000-0000-7000-8000-000000000001","event":"echo.read","data":null,"d\u0061ta":{}})",
+                 R"({"id":"00000000-0000-7000-8000-000000000001","event":"echo.read","data":{},"method":"GET"})",
+                 R"({"id":"00000000-0000-7000-8000-000000000001","event":"echo.read","data":{},"unknown":null})" }) {
+            requireRejected(bad);
         }
-        const auto duplicates = ruvia::json_value::parse(R"({"x":1,"x":{"nested":["comma,brace}",2]}})").value();
-        const auto duplicate = duplicates.get<ruvia::json_value>("x");
-        require(duplicate.status() == ruvia::unique_lookup_status::repeated && !duplicate.value(), "duplicate field must not resolve to a value");
-        for (const auto bad : { "{}", "[]", "{\"id\":\"1\",\"event\":\"echo.read\",\"data\":{}}" }) {
-            bool rejected = false;
-            try {
-                (void)service::edge_node::debug::Request::parse(bad);
-            } catch (const service::edge_node::debug::EventError&) {
-                rejected = true;
-            }
-            require(rejected, "invalid request accepted");
+        for (const auto name : { "", "Echo.read", "echo-read", "echo/read", "echo.read\n" }) {
+            requireRejected(echoRequest(id, "typed", name));
         }
+        requireRejected(echoRequest(id, "typed", std::string(129, 'a')));
+        require(debug::Request::parse(echoRequest(id, "typed", std::string(128, 'a'))).event.size() == 128, "event name boundary rejected");
         const auto port = test::reservePort(asio::ip::address_v4::loopback(), true);
         const auto url = "http://127.0.0.1:" + std::to_string(port);
         auto& app = ruvia::app();

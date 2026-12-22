@@ -15,6 +15,7 @@
 #include <ruvia/model_json.h>
 #include <ruvia/redis_executor.h>
 
+#include "service/common/access/realtime.types.h"
 #include "service/common/configuration/configuration.message.h"
 #include "service/common/database/expression.h"
 #include "service/common/http/http.h"
@@ -25,7 +26,6 @@
 #include "service/modules/open_access/open_access.error.h"
 #include "service/modules/open_access/open_access.tables.entity.h"
 #include "service/modules/open_access/query/page.internal.h"
-#include "service/utils/json.h"
 #include "service/utils/text.h"
 
 namespace service::open_access {
@@ -74,9 +74,17 @@ ruvia::task<std::optional<service::message::realtime::Device>> loadRealtimeDevic
 
 } // namespace
 
+std::string_view ExternalQueryService::parameter(const ruvia::context_request& request, std::string_view name) {
+    const auto field = request.unique_query(name);
+    if (field.status_ == ruvia::unique_lookup_status::repeated) {
+        service::common::fail(kInvalidRequestErrorCode, "查询参数不能重复", 400);
+    }
+    return field.value_;
+}
+
 ruvia::task<std::string> ExternalQueryService::devices(ruvia::context& c, const AccessSession& session) {
     const auto pagination = service::common::page(c.request());
-    const auto keyword = service::utils::trim(c.request().query("keyword").value_or(""));
+    const auto keyword = service::utils::trim(parameter(c.request(), "keyword"));
     ruvia::db_query visible;
     const auto deviceId = service::device::entities::DeviceEntity::column<"id">("device").to_expr();
     const auto code = ruvia::pg_expr::json_get_text(service::device::entities::DeviceEntity::column<"protocol_params">("device").to_expr(), "device_code");
@@ -108,12 +116,12 @@ ruvia::task<std::string> ExternalQueryService::devices(ruvia::context& c, const 
     co_return (co_await queryBuilder.get_scalar<std::string>()).value_or("[]");
 }
 
-ruvia::task<std::string> ExternalQueryService::realtime(ruvia::context& c, const AccessSession& session, std::string_view deviceId) {
+ruvia::task<ruvia::json_value> ExternalQueryService::realtime(ruvia::context& c, const AccessSession& session, std::string_view deviceId) {
     service::common::requireUuid(kInvalidRequestErrorCode, deviceId, "设备 ID 无效");
     if (!session.allowsDevice(deviceId)) {
         service::common::fail(kForbiddenErrorCode, "AccessKey 无权访问该设备", 403);
     }
-    const auto device = co_await loadRealtimeDevice(c, deviceId);
+    auto device = co_await loadRealtimeDevice(c, deviceId);
     if (!device) {
         service::common::fail(kNotFoundErrorCode, "设备不存在", 404);
     }
@@ -122,60 +130,54 @@ ruvia::task<std::string> ExternalQueryService::realtime(ruvia::context& c, const
     for (const auto& entry : latest) {
         latestFields.emplace(entry.key(), entry.value());
     }
-    std::string body = "{\"device\":{\"id\":" + service::utils::jsonQuoted(deviceId) +
-        ",\"code\":" + service::utils::jsonQuoted(device->code) +
-        ",\"name\":" + service::utils::jsonQuoted(device->name) + "},\"points\":[";
-    for (std::size_t index = 0; index < device->points.size(); ++index) {
-        if (index != 0) {
-            body.push_back(',');
+    service::message::access::RealtimeData data;
+    data.set<"device">(service::message::access::deviceReference(deviceId, device->code, device->name));
+    auto& points = data.ensure<"points">();
+    points.reserve(device->points.size());
+    for (auto& point : device->points) {
+        auto& item = points.emplace_back();
+        const auto entry = latestFields.find(point.id);
+        item.set<"id">(std::move(point.id)).set<"name">(std::move(point.name)).set<"unit">(std::move(point.unit));
+        item.set_null<"value">().set_null<"time">();
+        if (entry == latestFields.end()) {
+            continue;
         }
-        std::string value = "null";
-        std::string time = "null";
-        if (const auto data = latestFields.find(device->points[index].id); data != latestFields.end()) {
-            const auto json = ruvia::json_value::parse(data->second).value();
+        const auto json = ruvia::json_value::parse(entry->second).value();
+        if (auto current = json.get<ruvia::json_value>("value").take_value()) {
             const auto dataType = json.get<ruvia::model_string>("dataType").take_value();
-            if (const auto current = json.get<ruvia::json_value>("value").take_value()) {
-                value = service::message::telemetry::canonicalPointJson(
-                    current->view(),
-                    dataType ? dataType->view() : std::string_view{}
-                );
-            }
-            if (const auto observed = json.get<std::int64_t>("observedAt").take_value()) {
-                time = service::utils::jsonQuoted(service::common::utcTimestampFromMilliseconds(static_cast<std::int64_t>(*observed)));
-            }
+            item.set<"value">(service::message::telemetry::canonicalPointValue(
+                std::move(*current),
+                dataType ? dataType->view() : std::string_view{}
+            ));
         }
-        body += "{\"id\":" + service::utils::jsonQuoted(device->points[index].id) +
-            ",\"name\":" + service::utils::jsonQuoted(device->points[index].name) +
-            ",\"value\":" + value +
-            ",\"unit\":" + service::utils::jsonQuoted(device->points[index].unit) +
-            ",\"time\":" + time + "}";
+        if (const auto observed = json.get<std::int64_t>("observedAt").take_value()) {
+            item.set<"time">(service::common::utcTimestampFromMilliseconds(*observed));
+        }
     }
-    body += "]}";
-    co_return body;
+    co_return ruvia::json_value(data);
 }
 
 ruvia::task<std::string> ExternalQueryService::alerts(ruvia::context& c, const AccessSession& session) {
     const auto pagination = service::common::page(c.request());
-    std::optional<std::string> deviceFilter;
-    if (const auto device = c.request().query("deviceId"); device && !device->empty()) {
-        service::common::requireUuid(kInvalidRequestErrorCode, *device, "设备 ID 无效");
-        if (!session.allowsDevice(*device)) {
+    const auto deviceFilter = parameter(c.request(), "deviceId");
+    if (!deviceFilter.empty()) {
+        service::common::requireUuid(kInvalidRequestErrorCode, deviceFilter, "设备 ID 无效");
+        if (!session.allowsDevice(deviceFilter)) {
             service::common::fail(kForbiddenErrorCode, "AccessKey 无权访问该设备", 403);
         }
-        deviceFilter = std::string(*device);
     }
-    const auto status = c.request().query("status");
-    const auto severity = c.request().query("severity");
+    const auto status = parameter(c.request(), "status");
+    const auto severity = parameter(c.request(), "severity");
     const auto applyFilters = [&](ruvia::db_query& query, std::string_view recordAlias, std::string_view bindingAlias) {
         auto predicate = ruvia::db_expr::table_column(bindingAlias, entities::OpenAccessKeyDeviceEntity::column_name<"access_key_id">()) == sql::uuid(session.id);
-        if (deviceFilter) {
-            predicate.and_where(ruvia::db_expr::table_column(recordAlias, service::alert::entities::OpenAlertRecordEntity::column_name<"device_id">()) == sql::uuid(*deviceFilter));
+        if (!deviceFilter.empty()) {
+            predicate.and_where(ruvia::db_expr::table_column(recordAlias, service::alert::entities::OpenAlertRecordEntity::column_name<"device_id">()) == sql::uuid(deviceFilter));
         }
-        if (status && !status->empty()) {
-            predicate.and_where(ruvia::db_expr::table_column(recordAlias, service::alert::entities::OpenAlertRecordEntity::column_name<"status">()) == *status);
+        if (!status.empty()) {
+            predicate.and_where(ruvia::db_expr::table_column(recordAlias, service::alert::entities::OpenAlertRecordEntity::column_name<"status">()) == status);
         }
-        if (severity && !severity->empty()) {
-            predicate.and_where(ruvia::db_expr::table_column(recordAlias, service::alert::entities::OpenAlertRecordEntity::column_name<"severity">()) == *severity);
+        if (!severity.empty()) {
+            predicate.and_where(ruvia::db_expr::table_column(recordAlias, service::alert::entities::OpenAlertRecordEntity::column_name<"severity">()) == severity);
         }
         query.where(predicate);
     };

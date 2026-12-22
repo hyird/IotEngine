@@ -121,7 +121,7 @@ LiveChannel commandChannel(const std::string& ids, bool dedicated) {
         if (dedicated) {
             co_await service::middleware::requirePermission(request, "iot:device:query");
         }
-        co_return service::middleware::modelJson(service::common::ok<service::command::DeviceCommandStatusesResponse>(co_await service::command::CommandService::statuses(request, ids)));
+        co_return ruvia::to_json(service::common::ok<service::command::DeviceCommandStatusesResponse>(co_await service::command::CommandService::statuses(request, ids)));
     };
     auto update = [snapshot, subscribed = service::message::live::splitIds(ids)](RequestContext& request, const ChangeSet& changes) -> ruvia::task<std::optional<std::string>> {
         const auto* changed = changes.find(topic::kCommand);
@@ -194,7 +194,7 @@ std::vector<LiveChannel> DeviceLiveQuery::channels(std::string_view debugDeviceI
     // 分组树的设备计数随设备增删、换组变化；设备主题只来自配置写入，不含遥测。
     channels.push_back({ "groups", { std::string(topic::kDeviceGroup), std::string(topic::kDevice) }, [](RequestContext& request) -> ruvia::task<std::string> {
                             co_await service::middleware::requirePermission(request, "iot:device-group:query");
-                            co_return service::middleware::modelJson(service::common::ok<DeviceGroupListResponse>(co_await DeviceGroupService::list(request)));
+                            co_return ruvia::to_json(service::common::ok<DeviceGroupListResponse>(co_await DeviceGroupService::list(request)));
                         },
                          {},
                          false,
@@ -212,7 +212,7 @@ std::vector<LiveChannel> DeviceLiveQuery::channels(std::string_view debugDeviceI
         auto snapshot = [this](RequestContext& request) -> ruvia::task<std::string> {
             debugAuthorized_ = false;
             co_await service::middleware::requirePermission(request, "iot:device:edit");
-            auto payload = service::middleware::modelJson(service::common::ok<DeviceDebugPacketsResponse>(co_await DeviceDebugService::packets(request, debugDeviceId_)));
+            auto payload = ruvia::to_json(service::common::ok<DeviceDebugPacketsResponse>(co_await DeviceDebugService::packets(request, debugDeviceId_)));
             debugAuthorized_ = true;
             co_return payload;
         };

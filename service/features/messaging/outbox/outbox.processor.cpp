@@ -21,6 +21,7 @@
 #include <ruvia/db_query.h>
 #include <ruvia/db_repository.h>
 #include <ruvia/model_scalars.h>
+#include <ruvia/operation_options.h>
 #include <ruvia/redis_executor.h>
 #include <ruvia/redis_repository.h>
 #include <ruvia/stop_token.h>
@@ -80,7 +81,7 @@ ruvia::task<void> publishConfigEnvelope(
     if (serviceWorkerCount == 0) {
         throw std::invalid_argument("invalid Service Worker count for config event");
     }
-    const std::vector<service::message::StreamField> fields{
+    const service::message::StreamField fields[]{
         { "message_id", std::string(eventId) },
         { "event_id", std::string(eventId) },
         { "event_type", std::string(eventType) },
@@ -117,7 +118,7 @@ ruvia::task<void> publishConfigEnvelope(
         }
     );
     if (webhookChange) {
-        (void)co_await redis.command("INCR", service::message::access::session::kCatalogRevisionKey);
+        (void)co_await redis.incr(service::message::access::session::kCatalogRevisionKey);
     }
 }
 
@@ -134,7 +135,7 @@ auto pendingOutboxQuery(ruvia::db_transaction& transaction, std::int32_t lane, i
         .add_select({ Outbox::column<"schema_version">().select() })
         .add_select({ { "occurred_at_ms", occurredAtMs.cast(ruvia::db_data_type::big_int) } })
         .add_select({ { "device_code", ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get_text(Outbox::column<"payload">().to_expr(), "device_code"), ruvia::db_expr::value("") }) } })
-        .add_select({ { "data", ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get(Outbox::column<"payload">().to_expr(), "data"), ruvia::db_expr::value("{}").cast(ruvia::db_data_type::jsonb) }).cast(ruvia::db_data_type::text) } })
+        .add_select({ { "data", ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get(Outbox::column<"payload">().to_expr(), "data"), ruvia::pg_expr::jsonb_build_object({}) }).cast(ruvia::db_data_type::text) } })
         .and_where(Outbox::column<"lane">() == lane)
         .and_where(Outbox::column<"published_at">().is_null())
         .and_where(Outbox::column<"dead_lettered_at">().is_null())
@@ -256,8 +257,8 @@ ruvia::task<std::optional<std::chrono::steady_clock::time_point>> OutboxProcesso
 ruvia::task<bool> OutboxProcessor::dispatch(ruvia::web_worker_context& context, Lane lane, ruvia::stop_token stop) {
     auto database = ruvia::db(context);
     const auto claimId = service::infra::nextUuidV7(context.worker_state<service::common::UuidV7State>());
-    const auto claimStart = Clock::now();
     const auto lease = std::chrono::seconds(60);
+    const ruvia::operation_deadline claimDeadline(lease);
     const auto rows = co_await database.in_transaction([lane, &claimId, lease](ruvia::db_transaction& transaction) -> ruvia::task<ruvia::entity_rows<persistence::PendingEvent>> {
         auto pending = pendingOutboxQuery(transaction, static_cast<std::int32_t>(lane), lane == Lane::Vpn ? 1 : 100);
         auto batch = co_await pending.get_many<persistence::PendingEvent>();
@@ -284,7 +285,7 @@ ruvia::task<bool> OutboxProcessor::dispatch(ruvia::web_worker_context& context, 
     std::vector<std::string_view> published;
     published.reserve(rows.size());
     for (const auto& row : rows) {
-        if (stop.stop_requested() || Clock::now() >= claimStart + lease) {
+        if (stop.stop_requested() || claimDeadline.expired()) {
             break;
         }
         std::optional<std::string> failure;
@@ -361,6 +362,8 @@ ruvia::task<void> OutboxProcessor::collectMetrics(ruvia::web_worker_context& con
     for (std::size_t index = 0; index < collectorWorkerCount_; ++index) {
         streams.push_back({ "dead_letter_" + std::to_string(index), message::deadLetterStream(index, identity.instanceId), {} });
     }
+    // Dynamic XLEN/XPENDING slots have different reply shapes. A missing
+    // group must not suppress the other streams' metrics.
     auto pipeline = ruvia::redis(context).pipeline();
     for (const auto& spec : streams) {
         pipeline.command("XLEN", spec.stream);
@@ -371,16 +374,14 @@ ruvia::task<void> OutboxProcessor::collectMetrics(ruvia::web_worker_context& con
     const auto replies = co_await std::move(pipeline).exec();
     std::size_t replyIndex = 0;
     for (const auto& spec : streams) {
-        if (replyIndex < replies.size() && replies[replyIndex].kind() == ruvia::redis_value::kind_type::integer) {
+        if (replyIndex < replies.size() && replies[replyIndex].is_integer()) {
             observability_.setGauge("iot_engine_stream_" + spec.suffix + "_entries", replies[replyIndex].integer());
         }
         ++replyIndex;
         if (!spec.group.empty()) {
             if (replyIndex < replies.size()) {
                 const auto& pending = replies[replyIndex];
-                if (pending.kind() == ruvia::redis_value::kind_type::array &&
-                    !pending.array().empty() &&
-                    pending.array().front().kind() == ruvia::redis_value::kind_type::integer) {
+                if (pending.is_array() && !pending.array().empty() && pending.array().front().is_integer()) {
                     observability_.setGauge("iot_engine_stream_" + spec.suffix + "_pending", pending.array().front().integer());
                 }
             }

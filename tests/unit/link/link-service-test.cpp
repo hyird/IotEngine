@@ -8,6 +8,8 @@
 #include <utility>
 #include <vector>
 
+#include <ruvia/model_json.h>
+
 #include "service/common/http/http.h"
 #include "service/common/security/secret_key.h"
 #include "service/modules/link/target/target.service.h"
@@ -18,6 +20,12 @@ void require(bool condition, std::string_view message) {
     if (!condition) {
         throw std::runtime_error(std::string(message));
     }
+}
+
+service::link::LinkEndpointDto readEndpoint(std::string endpoint, std::string_view execution = "collector") {
+    service::link::entities::LinkDetails row;
+    row.set<"execution">(execution).set<"endpoint">(std::move(endpoint));
+    return service::link::LinkTargetService::readEndpoint(row, {});
 }
 
 void verifyMqttTargetPasswordEncryptionAndMasking() {
@@ -41,8 +49,8 @@ void verifyMqttTargetPasswordEncryptionAndMasking() {
     require(storedIt != storedPasswords.end() && storedIt->second.starts_with("v1:"), "serialized endpoint did not encrypt MQTT password");
     require(service::common::decryptPersistedSecret(masterKey, LinkTargetService::mqttPasswordAad(linkId, "t1"), storedIt->second) == "broker-secret-password", "encrypted MQTT password failed round-trip decryption");
 
-    const auto parsedEndpoint = ruvia::json_value::parse(createdJson).value();
-    const auto dtoTargets = LinkTargetService::loadTargetsFromJson(parsedEndpoint, service::link::entities::LinkRuntimeRecord{});
+    const auto created = readEndpoint(createdJson);
+    const auto& dtoTargets = *created.get<"targets">();
     require(dtoTargets.size() == 1 && dtoTargets[0].get<"mqtt">().has_value(), "masked target DTO missing MQTT config");
     require(dtoTargets[0].get<"mqtt">()->get<"hasPassword">() == std::optional<bool>(true), "masked MQTT DTO must expose hasPassword=true");
     require(ruvia::to_json(dtoTargets[0]).find("v1:") == std::string::npos, "masked target DTO exposed encrypted secret");
@@ -59,8 +67,36 @@ void verifyMqttTargetPasswordEncryptionAndMasking() {
     );
     const auto clearedJson = LinkTargetService::serializeEndpoint("TCP Client", "", 0, clearedPasswordTargets, masterKey, linkId, &storedPasswords);
     require(LinkTargetService::extractStoredMqttPasswords(clearedJson).empty(), "null password must clear stored MQTT secret");
-    const auto clearedDtos = LinkTargetService::loadTargetsFromJson(ruvia::json_value::parse(clearedJson).value(), service::link::entities::LinkRuntimeRecord{});
+    const auto cleared = readEndpoint(clearedJson);
+    const auto& clearedDtos = *cleared.get<"targets">();
     require(clearedDtos[0].get<"mqtt">()->get<"hasPassword">() == std::optional<bool>(false), "cleared MQTT DTO must report hasPassword=false");
+
+    auto longPasswordTargets = omittedPasswordTargets.clone();
+    const std::string longPassword(1024, 'x');
+    longPasswordTargets[0].ensure<"mqtt">().set<"password">(longPassword);
+    const auto longJson = LinkTargetService::serializeEndpoint("TCP Client", "", 0, parseTargets(ruvia::to_json(longPasswordTargets)), masterKey, linkId);
+    const auto passwords = LinkTargetService::extractStoredMqttPasswords(longJson);
+    require(service::common::decryptPersistedSecret(masterKey, LinkTargetService::mqttPasswordAad(linkId, "t1"), passwords.at("t1")) == longPassword, "ciphertext must not be checked against the plaintext size limit");
+    const auto masked = readEndpoint(longJson);
+    require(masked.get<"targets">()->front().get<"mqtt">()->get<"hasPassword">() == true, "long MQTT passwords must remain visible only as presence flags");
+}
+
+void verifyEndpointShapes() {
+    using namespace service::link;
+    const auto submitted = ruvia::parse_json<ruvia::model_array<LinkTargetBody>>(
+                               R"([{"id":"a","name":"line\n\"1\"","ip":"192.0.2.1","port":502},{"id":"b","name":"line\\2","ip":"192.0.2.2","port":503,"status":"disabled"}])"
+    )
+                               .value();
+    const auto client = readEndpoint(LinkTargetService::serializeEndpoint("TCP Client", "", 0, submitted, {}, {}));
+    const auto& targets = client.get<"targets">().value();
+    require(targets.size() == 2 && targets[0].get<"status">()->view() == "enabled" && targets[1].get<"status">()->view() == "disabled", "target status defaults changed");
+    require(targets[0].get<"name">()->view() == "line\n\"1\"" && targets[1].get<"name">()->view() == "line\\2", "target names must round-trip escapes");
+    const auto outbound = readEndpoint(R"({"transport":"tcp","mode":"TCP Client","targets":[{"id":"a","name":"line","ip":"192.0.2.1","port":502,"status":"enabled"}]})");
+    require(outbound.get<"ip">()->view().empty() && outbound.get<"port">() == 0 && outbound.get<"targets">()->front().get<"port">() == 502, "client without listener fields must retain its target address");
+    const auto server = readEndpoint(LinkTargetService::serializeEndpoint("TCP Server", "0.0.0.0", 502, {}, {}, {}));
+    require(server.get<"targets">()->empty() && server.get<"port">() == 502 && server.get<"ip">()->view() == "0.0.0.0", "listener must include its address and an empty target array");
+    const auto serial = readEndpoint(R"({"transport":"serial","interface":"ttyS1","baud_rate":115200,"rs485":true})", "edge");
+    require(serial.get<"baudRate">() == 115200 && serial.get<"rs485">() == true && serial.get<"dataBits">() == 8 && serial.get<"parity">()->view() == "none", "serial settings or defaults changed");
 }
 
 } // namespace
@@ -68,6 +104,7 @@ void verifyMqttTargetPasswordEncryptionAndMasking() {
 int main() {
     try {
         verifyMqttTargetPasswordEncryptionAndMasking();
+        verifyEndpointShapes();
         std::cout << "link service tests passed\n";
         return 0;
     } catch (const std::exception& error) {

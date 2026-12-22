@@ -14,6 +14,7 @@
 #include "service/features/collector/mqtt/mqtt.protocol.h"
 #include "service/features/derived/derived.protocol.h"
 #include "service/modules/protocol/derived/derived.service.h"
+#include "service/modules/protocol/external_io/external_io.service.h"
 #include "service/modules/protocol/protocol.types.h"
 #include "service/modules/protocol/validation/validation.service.h"
 
@@ -474,6 +475,19 @@ void testMqtt() {
          }) {
         check(item);
     }
+
+    // 第二条消息未指定设备字段，不能继承第一条的字段，也不能使用根配置的旧路径。
+    const std::string reports = R"({
+        "identityProperty":"serial","parameters":[{"name":"serial","dataType":"STRING"}],"storagePolicy":"report",
+        "topic":"invalid/#/root","timeSource":"payload","points":[{"id":"00000000-0000-7000-8000-000000000003","name":"温度","dataType":"DOUBLE"}],
+        "reports":[
+            {"id":"00000000-0000-4000-8000-000000000001","name":"A","topic":"devices/a","identitySource":"payload","deviceCodeField":"/serial",
+             "reportTemplate":"{\"temp\":\"$point:温度\"}","pointFields":[{"pointId":"00000000-0000-7000-8000-000000000003","field":"/temp"}]},
+            {"id":"00000000-0000-4000-8000-000000000002","name":"B","topic":"devices/b","qos":1,
+             "reportTemplate":"{\"serial\":\"$point:温度\"}","pointFields":[{"pointId":"00000000-0000-7000-8000-000000000003","field":"/serial"}]}
+        ]})";
+    check({ "MQTT", reports, true, kAccepted });
+    check({ "MQTT", replaced(reports, R"("qos":1)", R"("qos":3)"), true, "MQTT QoS 必须是 0、1 或 2" });
 }
 
 // ---- 派生点 ----
@@ -602,6 +616,15 @@ void testDerivedPoints() {
 }
 
 void testExternalIo() {
+    const auto migrated = service::protocol::ProtocolExternalIoService::externalIoConfigJson(
+        ruvia::json_value::parse(R"({"points":[],"vendor\"key":[null,{"value":1.234567890123456789e+30}],"unused":null})").value()
+    );
+    const auto model = migrated.get<ruvia::model_string>("edgeNodeModel").take_value();
+    const auto vendor = migrated.get<ruvia::json_value>("vendor\"key").take_value();
+    const auto unused = migrated.get<ruvia::json_value>("unused").take_value();
+    require(model && model->view() == service::protocol::kLegacyExternalIoModel, "legacy IO model not exposed");
+    require(vendor && vendor->view() == R"([null,{"value":1.234567890123456789e+30}])" && unused && unused->is_null(), "legacy IO migration changed dynamic values");
+
     const std::string point = R"({"id":"00000000-0000-4000-8000-000000000001","name":"输入","kind":"DI","channel":"di0"})";
     check({ "ExternalIO", R"({"storagePolicy":"report","points":[]})", true, kAccepted });
     check({ "ExternalIO", R"({"storagePolicy":"report","points":[)" + point + "]}", true, kAccepted });

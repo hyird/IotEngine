@@ -3,7 +3,10 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
+
+#include <ruvia/model_json.h>
 
 namespace service::message::telemetry {
 
@@ -28,23 +31,23 @@ inline std::string canonicalPointText(std::string_view value, std::string_view d
     return std::string(value);
 }
 
+inline ruvia::json_value canonicalPointValue(ruvia::json_value value, std::string_view dataType) {
+    if (dataType == "BOOL") {
+        if (const auto boolean = value.get<bool>()) {
+            return ruvia::json_value::parse(ruvia::to_json(*boolean ? 1 : 0)).value();
+        }
+        if (const auto text = value.get<ruvia::model_string>(); text && (text->view() == "true" || text->view() == "false")) {
+            return ruvia::json_value::parse(ruvia::to_json(ruvia::model_string(text->view() == "true" ? "1" : "0"))).value();
+        }
+    }
+    return value;
+}
+
 inline std::string canonicalPointJson(std::string_view value, std::string_view dataType) {
     if (dataType != "BOOL") {
         return std::string(value);
     }
-    if (value == "true" || value == "1") {
-        return "1";
-    }
-    if (value == "false" || value == "0") {
-        return "0";
-    }
-    if (value == "\"true\"" || value == "\"1\"") {
-        return "\"1\"";
-    }
-    if (value == "\"false\"" || value == "\"0\"") {
-        return "\"0\"";
-    }
-    return std::string(value);
+    return canonicalPointValue(ruvia::json_value::parse(value).value(), dataType).take_string();
 }
 
 // Dispatch 把 parsedStream() 的每条规范化遥测复制到五个消费者流；各消费者独立 XACK+XDEL。

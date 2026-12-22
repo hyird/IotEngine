@@ -14,6 +14,7 @@
 
 #include <ruvia/controller.h>
 #include <ruvia/env.h>
+#include <ruvia/model_json.h>
 #include <ruvia/test_app.h>
 
 #include "service/common/http/http.h"
@@ -21,8 +22,10 @@
 #include "service/common/observability/observability.message.h"
 #include "service/config/process.h"
 #include "service/features/live/hub/hub.processor.h"
+#include "service/features/observability/runtime_diagnostics.h"
 #include "service/middleware/auth.h"
 #include "service/middleware/permission.h"
+#include "service/modules/system/auth/auth.controller.h"
 #include "service/modules/system/auth/auth.service.h"
 #include "service/modules/system/operations/operations.controller.h"
 #include "service/modules/system/role/role.types.h"
@@ -61,8 +64,12 @@ ruvia::task<void> requireProbePermission(service::middleware::RequestContext&, s
     co_return;
 }
 
+RUVIA_MODEL(ProbeSnapshot, RUVIA_REQUIRED_FIELD(user, ruvia::model_string));
+
 ruvia::task<std::string> probeUserSnapshot(service::middleware::RequestContext& request) {
-    co_return "{\"user\":\"" + request.userId + "\"}";
+    ProbeSnapshot snapshot;
+    snapshot.set<"user">(request.userId);
+    co_return ruvia::to_json(snapshot);
 }
 
 ruvia::task<ruvia::http_response> renderError(ruvia::context& c, ruvia::http_error_view info) {
@@ -116,7 +123,7 @@ void requireResponse(ruvia::test_app& app, const ruvia::test_request& request, s
 
 void requireInjectedAuthentication() {
     ruvia::test_app app;
-    app.controllers<AuthProbeController>();
+    app.controllers<AuthProbeController, service::auth::AuthController>();
     app.use_worker_state<service::middleware::AuthPort>([] {
         return service::middleware::AuthPort{
             .verifyAccessToken = &verifyProbeToken,
@@ -145,6 +152,13 @@ void requireInjectedAuthentication() {
     permissionChecks = 0;
     requireResponse(app, probe("/probe/denied", std::nullopt), 401, "11004:未登录", "authentication must run before permission");
     requireResponse(app, probe("/probe/allowed", "forged"), 401, "11006:Token 无效", "invalid token must not reach permission");
+    auto duplicate = probe("/probe/allowed", "valid");
+    duplicate.append_header("authorization", "Bearer valid");
+    // Ruvia rejects repeated singleton fields before dispatching to the middleware.
+    require(app.dispatch(duplicate).status().value() == 400, "duplicate credentials reached permission middleware");
+    auto logout = ruvia::test_request::post("/v1/auth/logout");
+    logout.set_header("Authorization", "Bearer expired").append_header("authorization", "Bearer valid");
+    require(app.dispatch(logout).status().value() == 400, "logout accepted ambiguous credentials");
     require(permissionChecks == 0, "permission ran for an unauthenticated request");
     requireResponse(app, probe("/probe/denied", "valid"), 403, "11007:无权限", "missing permission must be forbidden");
     requireResponse(app, probe("/probe/allowed", "valid"), 200, "user-1", "granted permission must reach the handler");
@@ -191,7 +205,8 @@ void requireRolePermissionValidation() {
     require(service::role::permissionsJson(std::nullopt) == "[]", "missing permissions must store an empty array");
     require(service::role::permissionsJson(permissionList({ "iot:device:query", "a\"b" })) == R"(["iot:device:query","a\"b"])", "role permissions are not encoded as a JSON string array");
     const std::string longest(128, 'p');
-    require(service::role::permissionsJson(permissionList({ longest })) == "[\"" + longest + "\"]", "128-character permission code rejected");
+    const auto roundtrip = service::role::parsePermissions(service::role::permissionsJson(permissionList({ longest })));
+    require(roundtrip.size() == 1 && roundtrip[0].view() == longest, "128-character permission code rejected");
     requirePermissionRejected({ "" }, "权限编码不能为空且不能超过 128 个字符");
     requirePermissionRejected({ std::string(129, 'p') }, "权限编码不能为空且不能超过 128 个字符");
     requirePermissionRejected({ "iot:device:query", "bad,permission" }, "权限编码不能包含逗号");
@@ -214,6 +229,22 @@ void requireWorkerMetricSnapshotContract() {
     require(worker0 != worker1, "worker snapshots share an identity");
     require(worker0 == "test:worker:0", "snapshot omits process and worker identity");
     require(worker0 != service::message::worker_metrics::snapshotId(0, "other"), "snapshots from different processes share an identity");
+
+    service::observability::RuntimeDiagnostics diagnostics;
+    const std::string component = "collector\t\"primary\"";
+    const std::string alert = "disk\\full\r";
+    std::string detail = "line\r\n\t\b\f";
+    detail.push_back('\0');
+    detail += "可用";
+    diagnostics.setComponentStatus(component, service::observability::ComponentState::Ready, detail);
+    diagnostics.setAlertState(alert, true, detail);
+    const auto snapshot = ruvia::parse_json<service::message::worker_metrics::WorkerHealth>(diagnostics.healthJson());
+    require(snapshot && snapshot->get<"status">().view() == "degraded", "active alert did not produce valid degraded health JSON");
+    const auto& entry = snapshot->get<"components">().at(component);
+    require(entry.get<"state">().view() == "ready" && entry.get<"detail">().view() == detail, "worker health lost component details");
+    require(snapshot->has_value<"alerts">(), "worker health omitted alerts");
+    const auto& issue = snapshot->get<"alerts">()->at(alert);
+    require(issue.get<"active">() && issue.get<"detail">().view() == detail, "worker health lost alert details");
 }
 
 void requireAeadEncryption() {
@@ -264,7 +295,6 @@ void requireOutboundSsrfPolicy() {
 }
 
 void requireTextAndProcessValidation() {
-    require(service::utils::escapeLikePattern(R"(a%b_c\d)") == R"(a\%b\_c\\d)", "LIKE pattern escaping failed");
     require(service::utils::parsePositiveDuration("30s", "TTL") == std::chrono::seconds(30), "30s failed");
     require(service::utils::parsePositiveDuration("5m", "TTL") == std::chrono::minutes(5), "5m failed");
     require(service::utils::parsePositiveDuration("2h", "TTL") == std::chrono::hours(2), "2h failed");
@@ -365,6 +395,13 @@ void requireInternalEndpointGuard() {
     auto validToken = ruvia::test_request::get("/internal/health/live").remote("203.0.113.9");
     validToken.set_header("Authorization", "Bearer metrics-token-123456");
     requireResponse(app, validToken, 200, "{\"status\":\"alive\"}", "valid internal bearer token must be permitted");
+
+    validToken.remote("127.0.0.1").append_header("authorization", "Bearer wrong-token");
+    require(app.dispatch(validToken).status().value() == 400, "duplicate internal credentials fell back to loopback access");
+
+    const auto unavailable = app.dispatch(ruvia::test_request::get("/internal/health/ready").remote("127.0.0.1"));
+    const auto health = ruvia::parse_json<service::system::OperationsReadiness>(unavailable.body());
+    require(unavailable.status().value() == 503 && health && health->get<"status">().view() == "not_ready" && health->get<"workers">().empty() && health->get<"components">().empty() && health->get<"alerts">().empty(), "missing worker snapshots must return a complete not_ready response");
 }
 
 void requireJwtSessionRoundtrip() {
@@ -387,7 +424,7 @@ void requireJwtSessionRoundtrip() {
 
     const service::auth::JwtPayload payload{
         .userId = "01950000-0000-7000-8000-000000000001",
-        .username = "alice",
+        .username = "ali\"ce\\测试",
         .sessionId = "01950000-0000-7000-8000-000000000002",
         .tokenVersion = 3,
     };
@@ -397,6 +434,7 @@ void requireJwtSessionRoundtrip() {
     require(verified.username == payload.username, "verified access token lost username");
     require(verified.sessionId == payload.sessionId, "verified access token lost sessionId");
     require(verified.tokenVersion == payload.tokenVersion, "verified access token lost tokenVersion");
+    require(verified.expiresAt.has_value(), "verified access token lost its expiration");
 
     auto tampered = accessToken;
     tampered.back() = tampered.back() == 'a' ? 'b' : 'a';
@@ -412,13 +450,20 @@ void requireJwtSessionRoundtrip() {
     const auto rotated = service::auth::AuthTokenService::signRefreshToken(ctx, payload);
     require(rotated != refreshToken, "refresh rotation must not reissue the same credential");
     require(service::auth::AuthTokenService::verifyRefreshToken(ctx, rotated).sessionId == payload.sessionId, "rotation changed the session identity");
-    bool rejectedWrongType = false;
-    try {
-        (void)service::auth::AuthTokenService::verifyAccessToken(ctx, refreshToken);
-    } catch (const service::auth::JwtInvalidError&) {
-        rejectedWrongType = true;
-    }
-    require(rejectedWrongType, "refresh token must not verify as access token");
+    const auto requireInvalidAccess = [&ctx](std::string_view token, const char* message) {
+        try {
+            (void)service::auth::AuthTokenService::verifyAccessToken(ctx, token);
+        } catch (const service::auth::JwtInvalidError&) {
+            return;
+        }
+        throw std::runtime_error(message);
+    };
+    requireInvalidAccess(refreshToken, "refresh token must not verify as access token");
+    const auto wrongType = service::auth::AuthTokenService::sign(ctx, payload, "JWT_SECRET", "refresh", "JWT_EXPIRES_IN", std::chrono::minutes(5));
+    requireInvalidAccess(wrongType, "correct signature cannot override the token type");
+    auto negative = payload;
+    negative.tokenVersion = -1;
+    requireInvalidAccess(service::auth::AuthTokenService::signAccessToken(ctx, negative), "negative token version was accepted");
 
     ruvia::jwt_sign_options missingSid;
     missingSid.key_ = ruvia::jwt_signing_key::hs256("01234567890123456789012345678901");
@@ -434,13 +479,7 @@ void requireJwtSessionRoundtrip() {
     } };
     missingSid.claims_ = noSidClaims;
     const auto withoutSid = ruvia::sign_jwt(missingSid).value();
-    bool rejectedMissingSid = false;
-    try {
-        (void)service::auth::AuthTokenService::verifyAccessToken(ctx, withoutSid);
-    } catch (const service::auth::JwtInvalidError&) {
-        rejectedMissingSid = true;
-    }
-    require(rejectedMissingSid, "access token without sid must fail verification");
+    requireInvalidAccess(withoutSid, "access token without sid must fail verification");
 }
 
 void requireAuthSessionCacheAndLiveHub() {

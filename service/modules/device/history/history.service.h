@@ -2,10 +2,10 @@
 
 #include <cstdint>
 #include <optional>
-#include <string>
 #include <string_view>
 
 #include <ruvia/db_query.h>
+#include <ruvia/json_value.h>
 #include <ruvia/task.h>
 
 #include "service/middleware/request_context.h"
@@ -20,7 +20,7 @@ class DeviceHistoryService final {
         std::int64_t pageSize;
     };
 
-    static ruvia::task<std::string> list(service::middleware::RequestContext& c, std::string_view id, const DeviceHistoryQuery& body);
+    static ruvia::task<ruvia::json_value> list(service::middleware::RequestContext& c, std::string_view id, const DeviceHistoryQuery& body);
 
     [[nodiscard]] static ruvia::db_query query(std::string_view deviceId, std::string_view start, std::string_view end, std::optional<Page> page);
 

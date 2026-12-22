@@ -210,11 +210,17 @@ ruvia::task<Operations> configuredOperations(ruvia::db_executor database, std::s
 
     ruvia::pg_query s7;
     const auto s7Element = ruvia::db_expr::table_column("elements", "element");
+    static const auto boolPresets = [] {
+        ruvia::model_array<DeviceCommandOptionDto> options;
+        options.reserve(2);
+        for (const auto value : { "1", "0" }) {
+            options.emplace_back().set<"label">(value).set<"value">(value);
+        }
+        return ruvia::to_json(options);
+    }();
     const auto s7Preset = ruvia::db_expr::case_when(
         { { ruvia::pg_expr::json_text_equals(s7Element, "dataType", "BOOL"),
-            ruvia::db_expr::value("[{\"label\":\"1\",\"value\":\"1\"},"
-                                  "{\"label\":\"0\",\"value\":\"0\"}]")
-                .cast(ruvia::db_data_type::jsonb) } },
+            ruvia::db_expr::value(boolPresets).cast(ruvia::db_data_type::jsonb) } },
         emptyArray()
     );
     const auto commandName = ruvia::db_expr::case_when(

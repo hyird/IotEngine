@@ -1,5 +1,9 @@
 #include "service/features/observability/runtime_diagnostics.h"
 
+#include <ruvia/model_json.h>
+
+#include "service/common/observability/observability.message.h"
+
 namespace service::observability {
 
 void RuntimeDiagnostics::identifyWorker(std::size_t index) {
@@ -85,37 +89,29 @@ bool RuntimeDiagnostics::areComponentsReady() const {
 }
 
 std::string RuntimeDiagnostics::healthJson() const {
-    std::lock_guard lock(mutex_);
-    std::ostringstream output;
-    output << "{\"status\":\""
-           << (!areAllComponentsReadyLocked() ? "not_ready" : hasActiveAlertLocked() ? "degraded"
-                                                                                     : "ready")
-           << "\",\"components\":{";
-    bool first = true;
-    for (const auto& [name, component] : components_) {
-        if (!first) {
-            output << ',';
+    service::message::worker_metrics::WorkerHealth health;
+    {
+        std::lock_guard lock(mutex_);
+        health.set<"status">(!areAllComponentsReadyLocked() ? "not_ready" : hasActiveAlertLocked() ? "degraded"
+                                                                                                   : "ready");
+        auto& components = health.ensure<"components">();
+        components.reserve(components_.size());
+        for (const auto& [name, component] : components_) {
+            components.insert_or_assign(name)
+                .set<"state">(stateName(component.state))
+                .set<"detail">(component.detail)
+                .set<"changed_at_ms">(component.changedAtMs);
         }
-        first = false;
-        output << '\"' << escape(name) << "\":{\"state\":\""
-               << stateName(component.state) << "\",\"detail\":\""
-               << escape(component.detail) << "\",\"changed_at_ms\":"
-               << component.changedAtMs << '}';
-    }
-    output << "},\"alerts\":{";
-    first = true;
-    for (const auto& [name, alert] : alerts_) {
-        if (!first) {
-            output << ',';
+        auto& alerts = health.ensure<"alerts">();
+        alerts.reserve(alerts_.size());
+        for (const auto& [name, alert] : alerts_) {
+            alerts.insert_or_assign(name)
+                .set<"active">(alert.active)
+                .set<"detail">(alert.detail)
+                .set<"changed_at_ms">(alert.changedAtMs);
         }
-        first = false;
-        output << '\"' << escape(name) << "\":{\"active\":"
-               << (alert.active ? "true" : "false") << ",\"detail\":\""
-               << escape(alert.detail) << "\",\"changed_at_ms\":"
-               << alert.changedAtMs << '}';
     }
-    output << "}}";
-    return output.str();
+    return ruvia::to_json(health);
 }
 
 std::string RuntimeDiagnostics::prometheus() const {
@@ -206,6 +202,7 @@ std::string_view RuntimeDiagnostics::stateName(ComponentState state) {
     return "unknown";
 }
 
+// Prometheus 文本格式的标签只转义反斜杠、双引号和换行。
 std::string RuntimeDiagnostics::escape(std::string_view input) {
     std::string output;
     output.reserve(input.size());

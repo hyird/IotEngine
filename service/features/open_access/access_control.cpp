@@ -51,7 +51,7 @@ static ruvia::task<void> refresh(Context& context, bool onlyIfMissing = false) {
         const auto version = service::infra::nextUuidV7(context.template worker_state<service::common::UuidV7State>());
         const auto versionKey = std::string(service::message::access::session::kVersionPrefix) + version;
         constexpr std::size_t chunkSize = 128;
-        for (std::size_t offset = 0; offset < rows.size(); offset += chunkSize) {
+        for (std::size_t offset = 0; offset < std::max<std::size_t>(rows.size(), 1); offset += chunkSize) {
             const auto end = std::min(rows.size(), offset + chunkSize);
             std::vector<std::string> encoded;
             std::vector<std::pair<std::string_view, std::string_view>> fields;
@@ -63,13 +63,13 @@ static ruvia::task<void> refresh(Context& context, bool onlyIfMissing = false) {
                 fields.emplace_back(row.template get<"access_key_hash">(), encoded.back());
             }
             auto batch = redis(context).pipeline();
-            batch.hset(versionKey, fields);
+            if (rows.empty()) {
+                batch.hset(versionKey, "__ready", "1");
+            } else {
+                batch.hset(versionKey, fields);
+            }
             batch.expire(versionKey, std::chrono::seconds(600));
-            service::infra::redis::requirePipelineSuccess("stage session projection", co_await std::move(batch).exec());
-        }
-        if (rows.empty()) {
-            (void)co_await redis(context).hset(versionKey, "__ready", "1");
-            (void)co_await redis(context).expire(versionKey, std::chrono::seconds(600));
+            (void)co_await std::move(batch).template exec_as<std::int64_t, bool>();
         }
         const auto count = std::to_string(rows.empty() ? 1 : rows.size());
         const std::string_view keys[]{ service::message::access::session::kActiveVersionKey, versionKey };

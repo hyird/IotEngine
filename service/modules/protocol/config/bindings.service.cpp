@@ -1,3 +1,6 @@
+#include <array>
+#include <optional>
+#include <span>
 #include <utility>
 
 #include <ruvia/db_executor.h>
@@ -19,7 +22,7 @@ namespace service::protocol::internal {
 
 namespace {
 
-ruvia::task<void> validateDeviceDerivedConfigurations(const common::DerivedPointPort& derived, ruvia::db_transaction& transaction, std::string_view configId, const ruvia::json_value& replacement) {
+ruvia::task<void> validateDeviceDerivedConfigurations(const common::DerivedPointPort& derived, ruvia::db_transaction& transaction, std::string_view configId, ruvia::json_value replacement) {
     using Device = service::device::entities::DeviceEntity;
     using Source = service::device::entities::ExternalIoSourceEntity;
     using Model = entities::ProtocolConfigEntity;
@@ -30,19 +33,25 @@ ruvia::task<void> validateDeviceDerivedConfigurations(const common::DerivedPoint
         .template join<Model>(ruvia::db_join_type::inner, "i", Model::column<"id">("i") == Source::column<"protocol_config_id">("s"))
         .where((Device::column<"protocol_config_id">("d").to_expr() == ruvia::db_expr::value(configId).cast(ruvia::db_data_type::uuid)) || (Source::column<"protocol_config_id">("s").to_expr() == ruvia::db_expr::value(configId).cast(ruvia::db_data_type::uuid)))
         .and_where(Device::column<"deleted_at">("d").to_expr().is_null());
+    std::optional<ExternalIoConfig> externalIo;
     for (const auto& row : co_await builder.get_many<entities::DeviceDerivedSources>()) {
         const bool primary = row.get<"primary_id">() == configId;
         const auto combined = std::move(ruvia::json_value::parse(row.get<"derived">())).value();
         const bool standalone = row.get<"primary_id">() == row.get<"io_id">();
-        std::vector<ruvia::json_value> sources;
-        sources.reserve(standalone ? 1 : 2);
-        sources.push_back(std::move(ruvia::json_value::parse(primary ? replacement.view() : std::string_view(row.get<"primary_config">()))).value());
+        // 按主协议、外部 IO 的顺序校验，在设备之间复用已解析的变更配置。
+        std::array<ruvia::json_value, 2> sources;
+        const auto changed = primary ? 0U : 1U;
+        sources[changed] = std::move(replacement);
         if (!standalone) {
-            sources.push_back(std::move(ruvia::json_value::parse(primary ? std::string_view(row.get<"io_config">()) : replacement.view())).value());
+            sources[primary ? 1U : 0U] = ruvia::json_value::parse(primary ? row.get<"io_config">() : row.get<"primary_config">()).value();
         }
-        (void)ProtocolDerivedService::validateDerivedPoints(derived, combined, sources);
+        (void)ProtocolDerivedService::validateDerivedPoints(derived, combined, std::span(sources).first(standalone ? 1U : 2U));
+        replacement = std::move(sources[changed]);
         if (!primary || standalone) {
-            co_await ProtocolExternalIoService::requireExternalIoOutputs(transaction, row.get<"node">(), row.get<"device">(), configId, std::move(ruvia::parse_json<ExternalIoConfig>(replacement.view())).value());
+            if (!externalIo) {
+                externalIo.emplace(ruvia::from_json<ExternalIoConfig>(replacement).value());
+            }
+            co_await ProtocolExternalIoService::requireExternalIoOutputs(transaction, row.get<"node">(), row.get<"device">(), configId, *externalIo);
         }
     }
 }
@@ -61,12 +70,12 @@ ruvia::task<void> validateConfigChange(
     const auto& mqtt = common::requirePort<common::MqttReportPort>(c, "MQTT report port is not registered");
     const auto& derived = common::requirePort<common::DerivedPointPort>(c, "Derived point port is not registered");
     ProtocolValidationService::validateConfig(mqtt, protocol, patch, false);
-    const auto previous = std::move(ruvia::json_value::parse(stored)).value();
-    ConfigFields fields;
-    fields.overlay(previous);
-    fields.overlay(patch);
-    const auto merged = fields.json();
-    const auto mergedConfig = std::move(ruvia::json_value::parse(merged)).value();
+    ruvia::json_value mergedConfig;
+    {
+        auto fields = ruvia::parse_json<ruvia::model_map<ruvia::json_value>>(stored).value();
+        overlayConfig(fields, patch);
+        mergedConfig = ruvia::json_value::parse(ruvia::to_json(fields)).value();
+    }
 
     if (protocol == "MQTT") {
         ProtocolValidationService::validateConfig(mqtt, protocol, mergedConfig, true);
@@ -79,7 +88,7 @@ ruvia::task<void> validateConfigChange(
         ProtocolValidationService::validateConfig(mqtt, protocol, mergedConfig, true);
         co_await ProtocolExternalIoService::validateNodes(transaction, nodeIds, mergedConfig);
     }
-    co_await validateDeviceDerivedConfigurations(derived, transaction, id, mergedConfig);
+    co_await validateDeviceDerivedConfigurations(derived, transaction, id, std::move(mergedConfig));
 }
 
 } // namespace service::protocol::internal

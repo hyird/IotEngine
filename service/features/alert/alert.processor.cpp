@@ -499,7 +499,6 @@ ruvia::task<void> AlertEvaluator::evaluateTelemetry(ruvia::web_worker_context& c
     messages.reserve(entries.size());
     for (const auto& entry : entries) {
         messages.push_back(service::message::parsedFrom(entry));
-        service::telemetry::contract::repairInvalidUtf8(messages.back());
     }
     co_await service::configuration::fenceAcquisition(context, messages);
     std::erase_if(messages, [](const auto& value) {

@@ -14,15 +14,8 @@
 
 namespace service::middleware {
 
-template <typename Model>
-std::string modelJson(const Model& model) {
-    return ruvia::to_json(model);
-}
-
-// Envelopes take already serialized JSON values, not strings to quote.
+// Wrap an already serialized database projection for SSE.
 std::string dataJson(std::string_view value);
-std::string deltaJson(std::string_view upsertArray, std::string_view removeArray);
-std::string idArrayJson(const std::vector<std::string>& ids);
 
 // One named event of a page connection. The owning module chooses which
 // changes matter and computes the authorized view for this connection only.

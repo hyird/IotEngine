@@ -10,6 +10,7 @@
 #include "service/features/edge/gateway/gateway.entity.h"
 #include "service/features/edge/gateway/gateway.processor.h"
 #include "service/features/edge/gateway/gateway.protocol.h"
+#include "service/modules/edge_node/debug/events.internal.h"
 #include "service/modules/edge_node/enrollment.internal.h"
 #include "service/modules/edge_node/logs/logs.service.h"
 
@@ -202,6 +203,25 @@ int main() {
             }
             if (sql.find("RETURNING") == std::string::npos) {
                 throw std::runtime_error("pending enrollment removal cannot detect a concurrent status change");
+            }
+        }
+        {
+            namespace debug = service::edge_node::debug;
+            debug::ReplyEnvelope previous;
+            previous.set<"id">("session");
+            const ruvia::json_value null;
+            if (debug::matchesReply(previous, null)) {
+                throw std::runtime_error("first null reply would be suppressed");
+            }
+            previous.set<"data">(ruvia::json_value{});
+            if (!debug::matchesReply(previous, null) || ruvia::to_json(previous) != R"({"id":"session","data":null})") {
+                throw std::runtime_error("empty debug result lost its explicit null");
+            }
+            previous.set<"data">(ruvia::json_value::parse(R"({"cursor":4,"events":[]})").value());
+            const auto same = ruvia::json_value::parse(R"({"cursor":4,"events":[]})").value();
+            const auto changed = ruvia::json_value::parse(R"({"cursor":5,"events":[]})").value();
+            if (!debug::matchesReply(previous, same) || debug::matchesReply(previous, changed) || debug::matchesReply(previous, null)) {
+                throw std::runtime_error("debug subscription failed to distinguish a changed cursor from a repeated snapshot");
             }
         }
         {

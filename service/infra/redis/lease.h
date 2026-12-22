@@ -59,7 +59,7 @@ return 0
         const std::string_view args[]{ ownerToken, ttlText };
         static const ruvia::redis_script script{ kRenewIfOwnedScript };
         const auto reply = co_await redis.eval_script(script, keys, args);
-        if (reply.kind() != ruvia::redis_value::kind_type::integer) {
+        if (!reply.is_integer()) {
             throwReplyError("lease renew", reply);
         }
         co_return reply.integer() != 0;
@@ -71,7 +71,7 @@ return 0
         const std::string_view args[]{ ownerToken };
         static const ruvia::redis_script script{ kReleaseIfOwnedScript };
         const auto reply = co_await redis.eval_script(script, keys, args);
-        if (reply.kind() != ruvia::redis_value::kind_type::integer) {
+        if (!reply.is_integer()) {
             throwReplyError("lease release", reply);
         }
         co_return reply.integer() != 0;

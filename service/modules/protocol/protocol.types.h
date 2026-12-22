@@ -451,6 +451,11 @@ RUVIA_MODEL(UpdateProtocolBody, RUVIA_OPTIONAL_FIELD(protocol, ruvia::model_stri
 RUVIA_MODEL(ProtocolListQuery, RUVIA_OPTIONAL_FIELD(page, std::int64_t, decltype(kDefaultPage), RUVIA_MIN(1, "page 必须大于 0")), RUVIA_OPTIONAL_FIELD(pageSize, std::int64_t, decltype(kDefaultPageSize), RUVIA_MIN(1, "pageSize 必须在 1 - 1000 之间"), RUVIA_MAX(1000, "pageSize 必须在 1 - 1000 之间")), RUVIA_OPTIONAL_FIELD(protocol, ruvia::model_string, RUVIA_ONE_OF("协议无效", "SL651", "Modbus", "S7", "MC", "FINS", "DLT645", "MQTT", "ExternalIO")));
 RUVIA_MODEL(ProtocolIdParams, RUVIA_REQUIRED_FIELD(id, ruvia::model_string, RUVIA_UUID("id 必须是 UUID")));
 
+RUVIA_MODEL(ProtocolItemDto, RUVIA_REQUIRED_FIELD(id, ruvia::model_string), RUVIA_REQUIRED_FIELD(protocol, ruvia::model_string), RUVIA_REQUIRED_FIELD(name, ruvia::model_string), RUVIA_REQUIRED_FIELD(enabled, bool), RUVIA_REQUIRED_FIELD(config, ruvia::json_value), RUVIA_REQUIRED_FIELD(remark, ruvia::model_string), RUVIA_REQUIRED_FIELD(created_at, ruvia::model_string), RUVIA_REQUIRED_FIELD(updated_at, ruvia::model_string));
+RUVIA_MODEL(ProtocolPageDto, RUVIA_REQUIRED_FIELD(list, ruvia::model_array<ProtocolItemDto>), RUVIA_REQUIRED_FIELD(total, std::uint64_t), RUVIA_REQUIRED_FIELD(page, std::int64_t), RUVIA_REQUIRED_FIELD(pageSize, std::int64_t), RUVIA_REQUIRED_FIELD(totalPages, std::uint64_t));
+RUVIA_MODEL(ProtocolOptionDto, RUVIA_REQUIRED_FIELD(id, ruvia::model_string), RUVIA_REQUIRED_FIELD(name, ruvia::model_string), RUVIA_OPTIONAL_FIELD(identityProperty, ruvia::model_string), RUVIA_REQUIRED_FIELD(parameters, ruvia::model_array<DeviceParameterDefinition>));
+RUVIA_MODEL(ProtocolOptionsDto, RUVIA_REQUIRED_FIELD(list, ruvia::model_array<ProtocolOptionDto>), RUVIA_REQUIRED_FIELD(total, std::uint64_t), RUVIA_REQUIRED_FIELD(page, std::int64_t), RUVIA_REQUIRED_FIELD(pageSize, std::int64_t));
+
 RUVIA_MODEL(ExternalIoModelsResponse, RUVIA_REQUIRED_FIELD(code, std::int64_t), RUVIA_REQUIRED_FIELD(message, ruvia::model_string), RUVIA_REQUIRED_FIELD(data, ruvia::model_array<ExternalIoHardwareModel>));
 
 } // namespace service::protocol

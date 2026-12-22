@@ -63,8 +63,16 @@ const AuthPort& authPort(Context& c) {
     return port;
 }
 
+inline std::string_view authorizationHeader(const ruvia::context& c) {
+    const auto header = c.request().unique_header("Authorization");
+    if (header.status_ == ruvia::unique_lookup_status::repeated) {
+        service::common::fail(service::common::kTokenInvalidErrorCode, "Authorization 请求头重复", 401);
+    }
+    return header.value_;
+}
+
 inline AuthenticatedUser verifyAuth(ruvia::context& c) {
-    const auto token = ruvia::extract_bearer_token(c.request().header("Authorization").value_or(""));
+    const auto token = ruvia::extract_bearer_token(authorizationHeader(c));
     if (!token) {
         service::common::fail(service::common::kUnauthorizedErrorCode, "未登录", 401);
     }

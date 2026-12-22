@@ -158,7 +158,7 @@ std::vector<message::StreamField> hashFields(std::vector<ruvia::redis_key_value>
     std::vector<message::StreamField> fields;
     fields.reserve(entries.size());
     for (auto& entry : entries) {
-        fields.push_back({ std::string(entry.key()), std::move(entry).take_value() });
+        fields.push_back({ std::move(entry).take_key(), std::move(entry).take_value() });
     }
     return fields;
 }

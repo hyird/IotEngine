@@ -8,6 +8,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include <ruvia/binary_text_encoding.h>
 #include <ruvia/db_executor.h>
@@ -31,7 +32,7 @@ namespace module_pb = ::iot::edge::v1;
 
 using Type = ruvia::db_data_type;
 
-ruvia::task<std::string> DtuService::dtuChannels(service::middleware::RequestContext& c, std::string_view nodeId) {
+ruvia::task<DtuChannelsDto> DtuService::dtuChannels(service::middleware::RequestContext& c, std::string_view nodeId) {
     co_await EdgeAccessService::requireNodeAccess(c, nodeId, "read");
     auto nodeBuilder = db(c).repository<entities::EdgeNodeEntity>().query_builder();
     nodeBuilder.select({ { "capability", booleanText(ruvia::pg_expr::json_get_text(ruvia::db_expr::column(entities::EdgeNodeEntity::column_name<"capability">()), "dtu")) } }).where(ruvia::db_expr::column(entities::EdgeNodeEntity::column_name<"id">()) == ruvia::db_expr::value(nodeId).cast(Type::uuid));
@@ -39,7 +40,6 @@ ruvia::task<std::string> DtuService::dtuChannels(service::middleware::RequestCon
     if (!supported) {
         service::common::fail(17001, "边缘节点不存在", 404);
     }
-    std::string result = *supported ? "{\"supported\":true,\"channels\":[" : "{\"supported\":false,\"channels\":[";
     auto queryBuilder = db(c).repository<entities::EdgeDtuEntity>().query_builder();
     const auto mergedChannel = ruvia::pg_expr::jsonb_set(
                                    ruvia::db_expr::column(entities::EdgeDtuEntity::column_name<"config">()),
@@ -48,15 +48,15 @@ ruvia::task<std::string> DtuService::dtuChannels(service::middleware::RequestCon
     )
                                    .cast(Type::text);
     queryBuilder.select({ { "channel", mergedChannel } }).where(ruvia::db_expr::column(entities::EdgeDtuEntity::column_name<"node_id">()) == ruvia::db_expr::value(nodeId).cast(Type::uuid)).order_by(ruvia::db_expr::column(entities::EdgeDtuEntity::column_name<"channel_id">()));
-    bool first = true;
-    for (const auto& channel : co_await queryBuilder.get_scalars<std::string>()) {
-        if (!first) {
-            result += ',';
-        }
-        first = false;
-        result += channel;
+    auto rows = co_await queryBuilder.get_scalars<std::string>();
+    ruvia::model_array<ruvia::json_value> channels;
+    channels.reserve(rows.size());
+    for (auto& channel : rows) {
+        channels.push_back(ruvia::json_value::parse(std::move(channel)).value());
     }
-    co_return result + "]}";
+    DtuChannelsDto result;
+    result.set<"supported">(*supported).set<"channels">(std::move(channels));
+    co_return result;
 }
 
 ruvia::task<void> DtuService::saveDtuChannel(service::middleware::RequestContext& c, std::string_view nodeId, const DtuChannelBody& body) {

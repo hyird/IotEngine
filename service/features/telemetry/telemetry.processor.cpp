@@ -346,7 +346,6 @@ ruvia::task<void> TelemetryProcessor::apply(ruvia::web_worker_context& context, 
     parsedMessages.reserve(messages.size());
     for (const auto& message : messages) {
         auto parsed = message::parsedFrom(message);
-        contract::repairInvalidUtf8(parsed);
         if (consumer != Consumer::Latest && contract::isSl651EmptyReport(parsed)) {
             continue;
         }

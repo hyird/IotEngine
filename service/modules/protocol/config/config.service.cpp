@@ -9,6 +9,7 @@
 #include <ruvia/db_pg_query.h>
 #include <ruvia/db_query.h>
 #include <ruvia/db_repository.h>
+#include <ruvia/entity_interop.h>
 
 #include "service/common/database/advisory_lock.h"
 #include "service/common/database/expression.h"
@@ -54,8 +55,8 @@ ruvia::task<void> ensureNameAvailable(service::middleware::RequestContext& c, st
 } // namespace
 
 ruvia::task<void> ProtocolConfigService::create(service::middleware::RequestContext& c, const CreateProtocolBody& body) {
-    const std::string protocol(body.get<"protocol">().view());
-    const std::string name(body.get<"name">().view());
+    const auto protocol = body.get<"protocol">().view();
+    const auto name = body.get<"name">().view();
     validateProtocol(protocol);
     validateName(name);
     if (body.is_null<"config">()) {
@@ -67,23 +68,25 @@ ruvia::task<void> ProtocolConfigService::create(service::middleware::RequestCont
     internal::validateNewConfig(c, protocol, *body.get<"config">());
     co_await ensureNameAvailable(c, name, std::nullopt);
     const auto id = service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>());
-    const auto& config = body.get<"config">();
-    const auto& remark = body.get<"remark">();
-    const bool enabled = body.get<"enabled">().value_or(true);
-    co_await db(c).in_transaction([&c, &id, &name, &protocol, &config, &remark, enabled](ruvia::db_transaction& transaction) -> ruvia::task<void> {
-        co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kAcquisitionConfiguration);
-        entities::ProtocolConfigEntity configuration;
-        configuration.set<"id">(id);
-        configuration.set<"protocol">(protocol);
-        configuration.set<"name">(name);
-        configuration.set<"enabled">(enabled);
-        configuration.set<"config">(protocol == "ExternalIO" ? ProtocolExternalIoService::externalIoConfigJson(config->view()) : std::string(config->view()));
-        configuration.set<"created_by">(c.userId);
-        if (remark && !remark->view().empty()) {
-            configuration.set<"remark">(remark->view());
-        } else {
-            configuration.set_null<"remark">();
+    entities::ProtocolConfigEntity configuration;
+    if (body.is_null<"enabled">() || protocol == "ExternalIO") {
+        auto normalized = body.clone();
+        if (body.is_null<"enabled">()) {
+            normalized.set<"enabled">(true);
         }
+        if (protocol == "ExternalIO") {
+            normalized.set<"config">(ProtocolExternalIoService::externalIoConfigJson(*std::move(normalized).take<"config">()));
+        }
+        ruvia::apply_model_patch(configuration, normalized);
+    } else {
+        ruvia::apply_model_patch(configuration, body);
+    }
+    configuration.set<"id">(id).set<"created_by">(c.userId);
+    if (!body.get<"remark">() || body.get<"remark">()->view().empty()) {
+        configuration.set_null<"remark">();
+    }
+    co_await db(c).in_transaction([&c, &id, &configuration](ruvia::db_transaction& transaction) -> ruvia::task<void> {
+        co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kAcquisitionConfiguration);
         (void)co_await transaction.repository<entities::ProtocolConfigEntity>().insert(configuration);
         co_await service::system::OutboxService::enqueueConfigEvent(transaction, "protocol", "created", id, service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>()));
     });

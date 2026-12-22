@@ -3,8 +3,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { createSocket } from 'node:dgram';
 import { apiBase, databaseUrl, redisUrl } from '../../fixtures/integration/architecture-fixture';
 import { issueAccessToken } from '../../fixtures/integration/integration-helpers-fixture';
-import { sharedChannel } from '../../fixtures/redis/redis_channel.fixture';
 import { openSnapshotSubscription } from '../../fixtures/live/sse-fixture';
+import { sharedChannel } from '../../fixtures/redis/redis_channel.fixture';
 
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
@@ -137,6 +137,9 @@ try {
 
     const health = await request('GET', '/v1/gb28181/health');
     assert.equal(health.enabled, true);
+    assert.equal(health.started, true);
+    assert.equal(typeof health.media_ports.http, 'number');
+    assert.equal(typeof health.media_capabilities.hls, 'boolean');
     const deviceSubscription = await subscribe('/v1/gb28181/devices/events');
     assert(
         (await snapshot(deviceSubscription)).items.some(
@@ -634,6 +637,11 @@ try {
         const delayed = await blockedRename(delayedName);
         // Cross the former 30-second producer timeout while DB commit is blocked.
         await Bun.sleep(31000);
+        assert.equal(
+            await redis.get(receipt.cancelKey),
+            null,
+            'a successfully completed control must remain uncancelled past its deadline'
+        );
         assert.equal(
             await redis.get(delayed.cancelKey),
             '1',

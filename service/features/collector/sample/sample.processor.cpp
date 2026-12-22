@@ -8,6 +8,7 @@
 #include "service/common/messaging/stream.h"
 #include "service/common/telemetry/parsed.message.h"
 #include "service/common/types/uuid.h"
+#include "service/features/collector/sample/sample.types.h"
 #include "service/features/derived/derived.processor.h"
 #include "service/infra/logging/log.h"
 #include "service/infra/redis/streams.h"
@@ -77,7 +78,9 @@ ruvia::task<CollectorDerivedProcessor::Outcome> CollectorDerivedProcessor::expir
     parsed.storageIntervalSeconds = device.storageIntervalSeconds;
     parsed.onlineWindowMs = std::clamp<std::int64_t>(device.onlineTimeout, 1, 86400) * 1000;
     parsed.source = "derived";
-    parsed.valuesJson = "{\"values\":{}}";
+    AcquisitionSummary summary;
+    summary.set<"values">(ruvia::model_map<ruvia::json_value>{});
+    parsed.valuesJson = ruvia::to_json(summary);
     Outcome outcome{ .revision = entry.revision };
     try {
         const auto result = co_await service::derived::DerivedPointProcessor::append(redis_, identity_.channels, *entry.calculation, parsed, true);

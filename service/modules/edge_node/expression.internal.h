@@ -7,8 +7,6 @@
 
 namespace service::edge_node {
 
-ruvia::db_expr nullableText(std::string_view value);
-
 ruvia::db_expr textDefault(const ruvia::db_expr& value, std::string_view fallback = {});
 
 ruvia::db_expr booleanText(const ruvia::db_expr& value);

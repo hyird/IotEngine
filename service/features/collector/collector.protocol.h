@@ -8,7 +8,6 @@
 #include <cstdint>
 #include <limits>
 #include <locale>
-#include <map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -25,6 +24,7 @@
 #include "service/features/collector/collector.config.h"
 #include "service/features/collector/collector.types.h"
 #include "service/features/collector/mqtt/mqtt.types.h"
+#include "service/features/collector/sample/sample.types.h"
 #include "service/utils/crypto.h"
 #include "service/utils/json.h"
 #include "service/utils/payload.h"
@@ -69,27 +69,17 @@ class AcquisitionCycle final {
         auto& combined = collected_->parsed;
         combined.rawPayloads.insert(combined.rawPayloads.end(), response.parsed.rawPayloads.begin(), response.parsed.rawPayloads.end());
         combined.rawPacketIds.insert(combined.rawPacketIds.end(), response.parsed.rawPacketIds.begin(), response.parsed.rawPacketIds.end());
-        const auto readFields = [](std::string_view json, auto visit) {
-            const auto parsedObject = ruvia::json_value::parse(json);
-            if (!parsedObject.has_value()) {
-                throw std::invalid_argument("invalid acquisition values");
-            }
-            const auto& object = parsedObject.value();
-            if (!object.for_each_field([&](std::string_view name, const ruvia::json_value& value) {
-                    return visit(name, value.view());
-                })) {
-                throw std::runtime_error("invalid acquisition values");
-            }
-        };
-        readFields(response.parsed.valuesJson, [&](std::string_view name, std::string_view value) {
-            if (name == "values") {
-                readFields(value, [&](std::string_view id, std::string_view point) {
-                    values_.insert_or_assign(std::string(id), std::string(point));
-                    return true;
-                });
-            }
-            return true;
-        });
+        const auto report = ruvia::json_value::parse(response.parsed.valuesJson);
+        if (!report) {
+            throw std::invalid_argument("invalid acquisition values");
+        }
+        const auto points = report->get<ruvia::json_value>("values").take_value();
+        if (!points || !points->for_each_field([&](std::string_view id, const ruvia::json_value& point) {
+                values_.insert_or_assign(id, point);
+                return true;
+            })) {
+            throw std::invalid_argument("invalid acquisition values");
+        }
         response.kind = ProtocolActionKind::ObserveParsed;
         actions.push_back(std::move(response));
     }
@@ -102,16 +92,9 @@ class AcquisitionCycle final {
             result.kind = failed_ ? ProtocolActionKind::DiscardCollection : ProtocolActionKind::PublishParsed;
             result.acquisitionSummary = true;
             result.reason = failed_ ? "acquisition_cycle_incomplete" : "";
-            result.parsed.valuesJson = "{\"function_code\":\"POLL\",\"values\":{";
-            bool first = true;
-            for (const auto& [id, point] : values_) {
-                if (!first) {
-                    result.parsed.valuesJson += ',';
-                }
-                first = false;
-                result.parsed.valuesJson += service::utils::jsonQuoted(id) + ":" + point;
-            }
-            result.parsed.valuesJson += "}}";
+            AcquisitionSummary summary;
+            summary.set<"functionCode">("POLL").set<"values">(std::move(values_));
+            result.parsed.valuesJson = ruvia::to_json(summary);
             actions.push_back(std::move(result));
         }
         if (started_ || collected_) {
@@ -119,7 +102,6 @@ class AcquisitionCycle final {
         }
         id_.clear();
         collected_.reset();
-        values_.clear();
         failed_ = false;
         started_ = false;
         ++generation_;
@@ -129,7 +111,7 @@ class AcquisitionCycle final {
     std::string id_;
     std::uint64_t generation_ = 0;
     std::optional<ProtocolAction> collected_;
-    std::map<std::string, std::string, std::less<>> values_;
+    ruvia::model_map<ruvia::json_value> values_;
     bool failed_ = false;
     bool started_ = false;
 };

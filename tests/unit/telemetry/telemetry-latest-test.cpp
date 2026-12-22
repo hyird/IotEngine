@@ -1,9 +1,7 @@
 #include <chrono>
 #include <cstdint>
 #include <exception>
-#include <initializer_list>
 #include <iostream>
-#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -32,10 +30,6 @@
 namespace {
 inline const service::message::RedisChannelScope kChannels{ 0 };
 
-ruvia::task<ruvia::redis_value> command(const ruvia::redis_executor& redis, std::initializer_list<std::string_view> arguments) {
-    co_return co_await redis.command(std::span(arguments.begin(), arguments.size()));
-}
-
 void require(bool condition, const char* message) {
     if (!condition) {
         throw std::runtime_error(message);
@@ -58,8 +52,7 @@ ruvia::task<void> expectQuiet(const ruvia::redis_executor& redis, ruvia::redis_s
 }
 
 ruvia::task<std::string> field(const ruvia::redis_executor& redis, std::string_view key, std::string_view name) {
-    const auto reply = co_await command(redis, { "HGET", key, name });
-    co_return reply.is_string() ? std::string(reply.string()) : std::string{};
+    co_return (co_await redis.hget(key, name)).value_or(std::string{});
 }
 
 service::message::ParsedDeviceMessage report(std::string deviceId, std::int64_t observedAtMs) {
@@ -124,6 +117,10 @@ ruvia::task<void> verifyLatest(const ruvia::redis_executor& redis) {
     co_await latest::initializeDevice(redis, kChannels, "device-a", "code-device-a");
     co_await expectMessage(subscription, channel, "device-a");
     require((co_await field(redis, service::message::telemetry::runtimeKey("device-a"), "state")) == "offline" && (co_await field(redis, service::message::telemetry::latestKey("device-a"), "_device_id")) == "device-a", "initialization published before persisting the device projection");
+    const auto initial = ruvia::json_value::parse(co_await field(redis, service::message::telemetry::latestKey("device-a"), "_state")).value();
+    const auto reportAt = initial.get<ruvia::json_value>("lastReportAt").take_value();
+    const auto until = initial.get<ruvia::json_value>("onlineUntil").take_value();
+    require(reportAt && reportAt->is_null() && until && until->is_null() && initial.get<std::int64_t>("updatedAt").take_value().has_value(), "new device must have nullable report deadlines and a numeric update time");
     co_await latest::initializeDevice(redis, kChannels, "device-b", "code-device-b");
     co_await expectMessage(subscription, channel, "device-b");
     require((co_await field(redis, service::message::telemetry::runtimeKey("device-b"), "device_code")) == "code-device-b", "initialization did not persist the second device");
@@ -143,7 +140,7 @@ ruvia::task<void> verifyLatest(const ruvia::redis_executor& redis) {
     require((co_await field(redis, service::message::telemetry::latestKey("device-a"), "pressure")) == pressure && (co_await field(redis, service::message::telemetry::runtimeKey("device-a"), "last_report_at_ms")) == std::to_string(now + 1), "older report changed persisted telemetry");
 
     // The cached SHA survives a flushed script cache: NOSCRIPT reloads and retries once.
-    (void)co_await command(redis, { "SCRIPT", "FLUSH" });
+    (void)co_await redis.command("SCRIPT", "FLUSH");
     co_await latest::update(redis, kChannels, { report("device-b", now + 2) });
     co_await expectMessage(subscription, channel, "device-b");
     require((co_await field(redis, service::message::telemetry::runtimeKey("device-b"), "last_report_at_ms")) == std::to_string(now + 2), "script-cache recovery did not persist the report");
@@ -157,7 +154,7 @@ ruvia::task<void> verifyLatest(const ruvia::redis_executor& redis) {
     // Lua cjson numbers are doubles: derived value_text must retain uint64 and
     // FLOAT32 quantization, while generic wire SIGNED/UNSIGNED must not replace
     // the configured physical output width.
-    (void)co_await command(redis, { "HSET", service::message::telemetry::latestKey("device-a"), "wide", R"({"dataType":"UINT64","access":"ro"})" });
+    (void)co_await redis.hset(service::message::telemetry::latestKey("device-a"), "wide", R"({"dataType":"UINT64","access":"ro"})");
     auto typed = report("device-a", now + 5);
     typed.source = "derived";
     typed.valuesJson = R"({"values":{"wide":{"value":18446744073709549568,"value_text":"18446744073709549568","dataType":"UNSIGNED","derived":true,"quality":"good"},"float":{"value":0.10000000149011612,"value_text":"0.10000000149011612","dataType":"FLOAT32","derived":true,"quality":"good"}}})";
@@ -195,8 +192,8 @@ ruvia::task<void> verifyLatest(const ruvia::redis_executor& redis) {
     require(replaced.get<ruvia::model_string>("value").take_value()->view() == "17", "a later publication at the same observation time did not replace the latest value");
 
     // Due online deadline: claim, mark stale and publish the expired id once.
-    (void)co_await command(redis, { "HSET", service::message::telemetry::runtimeKey("device-a"), "online_until_ms", "1" });
-    (void)co_await command(redis, { "ZADD", latest::onlineDeadlinesKey(), "1", "device-a" });
+    (void)co_await redis.hset(service::message::telemetry::runtimeKey("device-a"), "online_until_ms", "1");
+    (void)co_await redis.zadd(latest::onlineDeadlinesKey(), 1.0, "device-a");
     co_await latest::expireStale(redis, kChannels);
     co_await expectMessage(subscription, channel, "device-a");
     require((co_await field(redis, service::message::telemetry::runtimeKey("device-a"), "state")) == "offline" && (co_await field(redis, service::message::telemetry::runtimeKey("device-a"), "state_reason")) == "data_stale", "expiry notification preceded persisted stale state");
@@ -204,14 +201,14 @@ ruvia::task<void> verifyLatest(const ruvia::redis_executor& redis) {
     co_await expectQuiet(redis, subscription, channel);
 
     // A renewed deadline is re-armed instead of expired.
-    (void)co_await command(redis, { "ZADD", latest::onlineDeadlinesKey(), "1", "device-b" });
+    (void)co_await redis.zadd(latest::onlineDeadlinesKey(), 1.0, "device-b");
     co_await latest::expireStale(redis, kChannels);
     co_await expectQuiet(redis, subscription, channel);
     require((co_await field(redis, service::message::telemetry::runtimeKey("device-b"), "state")) == "online", "renewed device was incorrectly marked stale");
 
     co_await latest::eraseDevice(redis, kChannels, "device-b");
     co_await expectMessage(subscription, channel, "device-b");
-    require(!(co_await redis.exists(service::message::telemetry::runtimeKey("device-b"))) && !(co_await redis.exists(service::message::telemetry::latestKey("device-b"))) && (co_await command(redis, { "ZSCORE", latest::onlineDeadlinesKey(), "device-b" })).kind() == ruvia::redis_value::kind_type::null, "erase notification preceded removal of persisted device state");
+    require(!(co_await redis.exists(service::message::telemetry::runtimeKey("device-b"))) && !(co_await redis.exists(service::message::telemetry::latestKey("device-b"))) && !(co_await redis.zscore(latest::onlineDeadlinesKey(), "device-b")), "erase notification preceded removal of persisted device state");
     co_await expectQuiet(redis, subscription, channel);
 }
 

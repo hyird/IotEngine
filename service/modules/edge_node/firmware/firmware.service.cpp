@@ -46,6 +46,8 @@ namespace {
 
 using Type = ruvia::db_data_type;
 
+RUVIA_MODEL(FirmwareTaskRequest, RUVIA_REQUIRED_FIELD(firmware_id, ruvia::model_string));
+
 ruvia::task<module_pb::FirmwareUpdateRequest> createFirmwareTask(
     service::middleware::RequestContext& c,
     ruvia::db_transaction& transaction,
@@ -53,9 +55,8 @@ ruvia::task<module_pb::FirmwareUpdateRequest> createFirmwareTask(
     std::string_view firmwareId,
     bool keepSettings
 ) {
-    const std::string firmwareIdText(firmwareId);
     auto queryBuilder = transaction.repository<entities::EdgeFirmwareEntity>().query_builder("firmware");
-    queryBuilder.select({ entities::EdgeFirmwareEntity::column<"sha256">("firmware").select(), entities::EdgeFirmwareEntity::column<"size_bytes">("firmware").select() }).join<entities::EdgeNodeEntity>(ruvia::db_join_type::inner, "node", entities::EdgeNodeEntity::column<"id">("node").to_expr() == ruvia::db_expr::value(nodeId).cast(ruvia::db_data_type::uuid)).where(entities::EdgeFirmwareEntity::column<"id">("firmware").to_expr() == ruvia::db_expr::value(firmwareIdText).cast(ruvia::db_data_type::uuid));
+    queryBuilder.select({ entities::EdgeFirmwareEntity::column<"sha256">("firmware").select(), entities::EdgeFirmwareEntity::column<"size_bytes">("firmware").select() }).join<entities::EdgeNodeEntity>(ruvia::db_join_type::inner, "node", entities::EdgeNodeEntity::column<"id">("node").to_expr() == ruvia::db_expr::value(nodeId).cast(ruvia::db_data_type::uuid)).where(entities::EdgeFirmwareEntity::column<"id">("firmware").to_expr() == ruvia::db_expr::value(firmwareId).cast(ruvia::db_data_type::uuid));
     const auto firmware = co_await queryBuilder.get_first();
     if (!firmware) {
         service::common::fail(17001, "固件不存在", 404);
@@ -79,13 +80,11 @@ ruvia::task<module_pb::FirmwareUpdateRequest> createFirmwareTask(
     request.set_sha256(EdgeOperationService::binary(bytes, 32));
     request.set_size_bytes(static_cast<std::uint64_t>(size));
     request.set_keep_settings(keepSettings);
-    const std::string json = "{\"firmware_id\":\"" + firmwareIdText + "\"}";
-    const std::array<std::string_view, 5> taskColumns{ entities::EdgeTaskEntity::column_name<"id">(), entities::EdgeTaskEntity::column_name<"node_id">(), entities::EdgeTaskEntity::column_name<"task_type">(), entities::EdgeTaskEntity::column_name<"request">(), entities::EdgeTaskEntity::column_name<"created_by">() };
-    auto taskBuilder = transaction.repository<entities::EdgeTaskEntity>().insert_builder();
-    ruvia::db_values_builder taskValues(taskColumns);
-    taskValues.row({ ruvia::db_expr::value(taskId).cast(Type::uuid), ruvia::db_expr::value(nodeId).cast(Type::uuid), ruvia::db_expr::value("firmware"), ruvia::db_expr::value(json).cast(Type::jsonb), ruvia::db_expr::value(c.userId).cast(Type::uuid) });
-    taskBuilder.insert_from(taskColumns, taskValues.query());
-    (void)co_await taskBuilder.execute();
+    FirmwareTaskRequest metadata;
+    metadata.set<"firmware_id">(firmwareId);
+    entities::EdgeTaskEntity task;
+    task.set<"id">(taskId).set<"node_id">(nodeId).set<"task_type">("firmware").set<"request">(ruvia::to_json(metadata)).set<"created_by">(c.userId);
+    (void)co_await transaction.repository<entities::EdgeTaskEntity>().insert(task);
     co_return request;
 }
 

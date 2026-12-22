@@ -7,6 +7,7 @@
 #include <ruvia/db_pg_query.h>
 #include <ruvia/db_query.h>
 #include <ruvia/db_repository.h>
+#include <ruvia/json_value.h>
 
 #include "service/common/database/expression.h"
 #include "service/features/edge/config_snapshot/config_snapshot.entity.h"
@@ -40,7 +41,7 @@ auto queueSnapshotQuery(Database&& database, std::string_view nodeId, std::optio
         active + increment,
     });
 
-    const auto config = db_expr::coalesce({ ruvia::pg_expr::json_get(status, "config"), db_expr::value("{}").cast(db_data_type::jsonb) });
+    const auto config = db_expr::coalesce({ ruvia::pg_expr::json_get(status, "config"), db_expr::value(ruvia::json_object{}.take_string()).cast(db_data_type::jsonb) });
     const auto pending = ruvia::pg_expr::jsonb_build_object({
         text("desiredVersion"),
         revision,

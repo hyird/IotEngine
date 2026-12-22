@@ -22,6 +22,7 @@
 #include <ruvia/db_pg_repository.h>
 #include <ruvia/db_query.h>
 #include <ruvia/db_repository.h>
+#include <ruvia/entity_interop.h>
 #include <ruvia/model_json.h>
 
 #include "service/common/database/advisory_lock.h"
@@ -46,7 +47,6 @@
 #include "service/modules/protocol/protocol.types.h"
 #include "service/modules/system/auth/auth.service.h"
 #include "service/modules/system/outbox/outbox.service.h"
-#include "service/utils/json.h"
 
 namespace service::device {
 
@@ -64,18 +64,56 @@ std::string str(const std::optional<ruvia::model_string>& value) {
     return value ? std::string(value->view()) : std::string{};
 }
 
-std::string packetJson(const std::optional<DevicePacketBody>& packet) {
-    if (!packet) {
-        return "";
+RUVIA_MODEL(DeviceProtocolParameters, RUVIA_OPTIONAL_FIELD(device_code, ruvia::model_string), RUVIA_OPTIONAL_FIELD(target_id, ruvia::model_string), RUVIA_OPTIONAL_FIELD(online_timeout, std::int64_t), RUVIA_OPTIONAL_FIELD(remote_control, bool), RUVIA_OPTIONAL_FIELD(modbus_mode, ruvia::model_string), RUVIA_OPTIONAL_FIELD(slave_id, std::int64_t), RUVIA_OPTIONAL_FIELD(timezone, ruvia::model_string), RUVIA_OPTIONAL_FIELD(heartbeat, DevicePacketBody), RUVIA_OPTIONAL_FIELD(registration, DevicePacketBody), RUVIA_OPTIONAL_FIELD(parameters, ruvia::json_object), RUVIA_OPTIONAL_FIELD(sort_order, std::int64_t));
+
+DevicePacketBody storedPacket(const std::optional<DevicePacketBody>& packet = std::nullopt) {
+    auto stored = packet ? packet->clone() : DevicePacketBody{};
+    if (!stored.get<"mode">()) {
+        stored.set<"mode">("OFF");
     }
-    std::string out = "{\"mode\":";
-    out += service::utils::jsonQuoted(packet->get<"mode">() ? packet->get<"mode">()->view() : std::string_view("OFF"));
-    if (packet->get<"content">()) {
-        out += ",\"content\":";
-        out += service::utils::jsonQuoted(packet->get<"content">()->view());
+    return stored;
+}
+
+template <typename Body>
+DeviceProtocolParameters protocolParameters(const Body& body, bool edge) {
+    constexpr bool creating = std::is_same_v<Body, CreateDeviceBody>;
+    DeviceProtocolParameters params{};
+    if (const auto& code = body.template optional<"deviceCode">()) {
+        params.set<"device_code">(*code);
     }
-    out.push_back('}');
-    return out;
+    if (const auto& target = body.template get<"targetId">(); target && (!creating || !target->view().empty())) {
+        params.set<"target_id">(*target);
+    }
+    if (const auto timeout = body.template get<"onlineTimeout">(); creating || timeout) {
+        params.set<"online_timeout">(timeout.value_or(300));
+    }
+    if (const auto remote = body.template get<"remoteControl">(); creating || remote) {
+        params.set<"remote_control">(remote.value_or(true));
+    }
+    if (const auto& mode = body.template get<"modbusMode">()) {
+        params.set<"modbus_mode">(*mode);
+    }
+    if (const auto slave = body.template get<"slaveId">()) {
+        params.set<"slave_id">(*slave);
+    }
+    if (const auto& timezone = body.template get<"timezone">(); creating || timezone) {
+        params.set<"timezone">(timezone && (!creating || !timezone->view().empty()) ? timezone->view() : service::message::device::kDefaultTimezone);
+    }
+    if (const auto& heartbeat = body.template get<"heartbeat">(); creating || heartbeat) {
+        params.set<"heartbeat">(storedPacket(heartbeat));
+    }
+    if (const auto& registration = body.template get<"registration">(); creating || edge || registration) {
+        params.set<"registration">(edge ? storedPacket() : storedPacket(registration));
+    }
+    if (const auto& parameters = body.template get<"parameters">()) {
+        params.set<"parameters">(*parameters);
+    } else if constexpr (creating) {
+        params.set<"parameters">(ruvia::json_object{});
+    }
+    if (const auto sort = body.template get<"sortOrder">()) {
+        params.set<"sort_order">(*sort);
+    }
+    return params;
 }
 
 bool packetEnabled(const std::optional<DevicePacketBody>& packet) {
@@ -261,8 +299,14 @@ ruvia::task<void> validateRuntimeIdentity(ruvia::db_transaction& transaction, st
     const std::string inConfigId = str(body.template get<"protocolConfigId">());
     const std::string inSlaveId =
         body.template get<"slaveId">() ? std::to_string(static_cast<std::int64_t>(*body.template get<"slaveId">())) : "";
-    const std::string inRegistration = packetJson(body.template get<"registration">());
-    const std::string inHeartbeat = packetJson(body.template get<"heartbeat">());
+    const auto packetJson = [](const std::optional<DevicePacketBody>& packet) {
+        if (!packet) {
+            return std::string{};
+        }
+        return packet->get<"mode">() ? ruvia::to_json(*packet) : ruvia::to_json(storedPacket(packet));
+    };
+    const auto inRegistration = packetJson(body.template get<"registration">());
+    const auto inHeartbeat = packetJson(body.template get<"heartbeat">());
     ruvia::db_query currentDevice;
     currentDevice.select({ ruvia::db_expr::column(entities::DeviceEntity::column_name<"link_id">()), ruvia::db_expr::column(entities::DeviceEntity::column_name<"protocol_config_id">()), ruvia::db_expr::column(entities::DeviceEntity::column_name<"protocol_params">()) })
         .from(entities::DeviceEntity::table_name())
@@ -277,7 +321,8 @@ ruvia::task<void> validateRuntimeIdentity(ruvia::db_transaction& transaction, st
         return ruvia::db_expr::case_when({ { ruvia::pg_expr::regex(ruvia::db_expr::coalesce({ value, ruvia::db_expr::value("") }), "^-?[0-9]{1,18}$"), ruvia::db_expr(value).cast(ruvia::db_data_type::integer) } });
     };
     const auto candidateSlave = ruvia::db_expr::coalesce({ parseSlave(inputSlave), parseSlave(storedSlave), sql::integer(1) });
-    const auto defaultPacket = ruvia::db_expr::value(R"({"mode":"OFF"})").cast(ruvia::db_data_type::jsonb);
+    static const auto disabledPacket = ruvia::to_json(storedPacket());
+    const auto defaultPacket = ruvia::db_expr::value(disabledPacket).cast(ruvia::db_data_type::jsonb);
     const auto candidateRegistration = ruvia::db_expr::coalesce({ ruvia::db_expr::null_if(sql::text(ruvia::db_expr::value(inRegistration)), ruvia::db_expr::value("")).cast(ruvia::db_data_type::jsonb), ruvia::pg_expr::json_get(currentParams, "registration"), defaultPacket });
     const auto candidateHeartbeat = ruvia::db_expr::coalesce({ ruvia::db_expr::null_if(sql::text(ruvia::db_expr::value(inHeartbeat)), ruvia::db_expr::value("")).cast(ruvia::db_data_type::jsonb), ruvia::pg_expr::json_get(currentParams, "heartbeat"), defaultPacket });
     const auto [registrationModeExpr, registrationKeyExpr] = registrationIdentityExpr(candidateRegistration);
@@ -413,7 +458,7 @@ ruvia::task<void> ensureUnique(ruvia::db_transaction& transaction, std::string_v
 
 ruvia::task<void> DeviceService::create(service::middleware::RequestContext& c, const CreateDeviceBody& input) {
     const std::string deviceCode(input.get<"deviceCode">().view());
-    const auto [id, snapshotEvent] = co_await db(c).in_transaction([&c, &input, &deviceCode](ruvia::db_transaction& transaction) -> ruvia::task<std::pair<std::string, std::string>> {
+    const auto [id, snapshotEvent] = co_await db(c).in_transaction([&c, &input](ruvia::db_transaction& transaction) -> ruvia::task<std::pair<std::string, std::string>> {
         co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kAcquisitionConfiguration);
         const auto& body = input;
         std::string resolvedLinkId = str(body.get<"linkId">());
@@ -429,8 +474,7 @@ ruvia::task<void> DeviceService::create(service::middleware::RequestContext& c, 
         co_await ensureUnique(transaction, resolvedLinkId, body, std::nullopt);
         co_await validateRuntimeIdentity(transaction, resolvedLinkId, body, std::nullopt);
         auto id = service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>());
-        const std::string name(body.get<"name">().view());
-        const std::string linkId = resolvedLinkId;
+        const auto& linkId = resolvedLinkId;
         auto channelQueryBuilder = transaction.repository<service::link::entities::LinkEntity>().query_builder();
         channelQueryBuilder.select({ { "edge_node_id", ruvia::db_expr::coalesce({ sql::text(ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"edge_node_id">())), ruvia::db_expr::value("") }) }, service::link::entities::LinkEntity::column<"protocol">().select() }).where((ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"id">()) == sql::uuid(linkId)) && ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"deleted_at">()).is_null());
         const auto channel = co_await channelQueryBuilder.get_first();
@@ -438,40 +482,21 @@ ruvia::task<void> DeviceService::create(service::middleware::RequestContext& c, 
             service::common::fail(18003, "通道不存在", 400);
         }
         std::string edgeNodeId(channel->get<"edge_node_id">());
-        const std::string targetId = str(body.get<"targetId">());
-        const std::string protocolConfigId(body.get<"protocolConfigId">().view());
-        const std::string groupId = str(body.get<"groupId">());
-        const std::string status = body.get<"status">() ? std::string(body.get<"status">()->view()) : "enabled";
-        const std::int64_t onlineTimeout =
-            body.get<"onlineTimeout">() ? static_cast<std::int64_t>(*body.get<"onlineTimeout">()) : 300;
-        const std::string remoteControl =
-            (!body.get<"remoteControl">() || *body.get<"remoteControl">()) ? "true" : "false";
-        const std::string modbusMode = str(body.get<"modbusMode">());
-        const std::string slaveId =
-            body.get<"slaveId">() ? std::to_string(static_cast<std::int64_t>(*body.get<"slaveId">())) : "";
-        const std::string timezone = (body.get<"timezone">() && !body.get<"timezone">()->view().empty())
-            ? std::string(body.get<"timezone">()->view())
-            : std::string(service::message::device::kDefaultTimezone);
-        const std::string heartbeat = packetJson(body.get<"heartbeat">());
-        const std::string registration =
-            edgeNodeId.empty() ? packetJson(body.get<"registration">()) : R"({"mode":"OFF"})";
-        const std::string remark = str(body.get<"remark">());
-
-        const auto jsonb = [&](std::string_view value) {
-            return ruvia::db_expr::value(value).cast(ruvia::db_data_type::jsonb);
-        };
-        const auto emptyPacket = jsonb(R"({"mode":"OFF"})");
-        auto protocolParams = ruvia::pg_expr::jsonb_strip_nulls(ruvia::pg_expr::jsonb_build_object({ sql::text("device_code"), sql::text(ruvia::db_expr::value(deviceCode)), sql::text("target_id"), ruvia::db_expr::null_if(sql::text(ruvia::db_expr::value(targetId)), ruvia::db_expr::value("")), sql::text("online_timeout"), ruvia::db_expr::value(onlineTimeout).cast(ruvia::db_data_type::integer), sql::text("remote_control"), ruvia::db_expr::value(remoteControl == "true").cast(ruvia::db_data_type::boolean), sql::text("modbus_mode"), ruvia::db_expr::null_if(sql::text(ruvia::db_expr::value(modbusMode)), ruvia::db_expr::value("")), sql::text("slave_id"), ruvia::db_expr::null_if(sql::text(ruvia::db_expr::value(slaveId)), ruvia::db_expr::value("")).cast(ruvia::db_data_type::integer), sql::text("timezone"), sql::text(ruvia::db_expr::value(timezone)), sql::text("heartbeat"), ruvia::db_expr::coalesce({ ruvia::db_expr::null_if(sql::text(ruvia::db_expr::value(heartbeat)), ruvia::db_expr::value("")).cast(ruvia::db_data_type::jsonb), emptyPacket }), sql::text("registration"), ruvia::db_expr::coalesce({ ruvia::db_expr::null_if(sql::text(ruvia::db_expr::value(registration)), ruvia::db_expr::value("")).cast(ruvia::db_data_type::jsonb), emptyPacket }) }));
-        protocolParams = ruvia::pg_expr::json_concat(protocolParams, ruvia::pg_expr::jsonb_build_object({ sql::text("parameters"), jsonb(body.get<"parameters">() ? body.get<"parameters">()->view() : "{}") }));
-        if (body.get<"sortOrder">()) {
-            protocolParams = ruvia::pg_expr::json_concat(protocolParams, ruvia::pg_expr::jsonb_build_object({ sql::text("sort_order"), ruvia::db_expr::value(static_cast<std::int64_t>(*body.get<"sortOrder">())).cast(ruvia::db_data_type::integer) }));
+        const auto protocolConfigId = body.get<"protocolConfigId">().view();
+        entities::DeviceEntity device;
+        ruvia::apply_model_patch(device, body);
+        device.set<"id">(id)
+            .set<"link_id">(linkId)
+            .set<"protocol_config_id">(protocolConfigId)
+            .set<"protocol_params">(ruvia::to_json(protocolParameters(body, !edgeNodeId.empty())))
+            .set<"created_by">(c.userId);
+        if (const auto& group = body.get<"groupId">(); group && !group->view().empty()) {
+            device.set<"group_id">(*group);
         }
-        const std::array<std::string_view, 9> insertColumns{ entities::DeviceEntity::column_name<"id">(), entities::DeviceEntity::column_name<"name">(), entities::DeviceEntity::column_name<"link_id">(), entities::DeviceEntity::column_name<"protocol_config_id">(), entities::DeviceEntity::column_name<"group_id">(), entities::DeviceEntity::column_name<"status">(), entities::DeviceEntity::column_name<"protocol_params">(), entities::DeviceEntity::column_name<"remark">(), entities::DeviceEntity::column_name<"created_by">() };
-        auto insertBuilder = transaction.repository<entities::DeviceEntity>().insert_builder();
-        ruvia::db_values_builder insertValues(insertColumns);
-        insertValues.row({ sql::uuid(id), ruvia::db_expr::value(name), sql::uuid(linkId), sql::uuid(protocolConfigId), sql::nullableUuid(groupId), ruvia::db_expr::value(status), protocolParams, ruvia::db_expr::null_if(sql::text(ruvia::db_expr::value(remark)), ruvia::db_expr::value("")), sql::uuid(c.userId) });
-        insertBuilder.insert_from(insertColumns, insertValues.query());
-        (void)co_await insertBuilder.execute();
+        if (device.has_value<"remark">() && device.get<"remark">().empty()) {
+            device.set_null<"remark">();
+        }
+        (void)co_await transaction.repository<entities::DeviceEntity>().insert(device);
         const auto& derivedRules = common::requirePort<common::DerivedPointPort>(c, "Derived point port is not registered");
         if (channel->get<"protocol">() == "ExternalIO") {
             DeviceExternalIoBody io{};
@@ -544,7 +569,7 @@ ruvia::task<void> DeviceService::reorder(service::middleware::RequestContext& c,
             updateBuilder.set(entities::DeviceEntity::column<"protocol_params">().set(nextParams))
                 .set(entities::DeviceEntity::column<"updated_at">().set_now());
             if (updateGroup) {
-                updateBuilder.set(entities::DeviceEntity::column<"group_id">().set(sql::nullableUuid(groupId)));
+                updateBuilder.set(entities::DeviceEntity::column<"group_id">().set_null_if_empty(groupId));
             }
             updateBuilder.where(entities::DeviceEntity::column<"id">().in(ids) && entities::DeviceEntity::column<"deleted_at">().is_null());
             (void)co_await updateBuilder.execute();
@@ -603,90 +628,43 @@ ruvia::task<void> DeviceService::update(service::middleware::RequestContext& c, 
         co_await ensureUnique(transaction, resolvedLinkId, body, std::string(id));
         co_await validateRuntimeIdentity(transaction, resolvedLinkId, body, std::string(id));
 
-        auto updateBuilder = transaction.repository<entities::DeviceEntity>().update_builder();
-
-        bool changed = false;
-        const auto assign = [&](std::string_view column, const ruvia::db_expr& value) {
-            updateBuilder.set(ruvia::db_assignment{ column, value });
-            changed = true;
-        };
-        if (body.get<"name">()) {
-            assign("name", ruvia::db_expr::value(body.get<"name">()->view()));
-        }
+        using Device = entities::DeviceEntity;
+        Device changes;
+        ruvia::apply_model_patch(changes, body);
         if (targetLinkId != currentLinkId) {
-            assign("link_id", sql::uuid(targetLinkId));
+            changes.set<"link_id">(targetLinkId);
         }
         if (body.get<"protocolConfigId">()) {
-            assign("protocol_config_id", sql::uuid(targetProtocolConfigId));
+            changes.set<"protocol_config_id">(targetProtocolConfigId);
         }
-        if (body.get<"groupId">()) {
-            assign("group_id", sql::nullableUuid(body.get<"groupId">()->view()));
-        }
-        if (body.get<"status">()) {
-            assign("status", ruvia::db_expr::value(body.get<"status">()->view()));
-        }
-        auto protocolParams = ruvia::db_expr::column(entities::DeviceEntity::column_name<"protocol_params">());
-        const auto jsonValue = [&](std::string_view key, const ruvia::db_expr& value) {
-            protocolParams = ruvia::pg_expr::jsonb_set(protocolParams, { key }, ruvia::db_expr::call("to_jsonb", { value }));
-            changed = true;
-        };
-        const auto jsonDocument = [&](std::string_view key, std::string_view value) {
-            protocolParams = ruvia::pg_expr::jsonb_set(protocolParams, { key }, ruvia::db_expr::value(value).cast(ruvia::db_data_type::jsonb));
-            changed = true;
-        };
-        if (body.get<"parameters">()) {
-            jsonDocument("parameters", body.get<"parameters">()->view());
-        }
-        if (body.get<"deviceCode">()) {
-            jsonValue("device_code", sql::text(ruvia::db_expr::value(body.get<"deviceCode">()->view())));
-        }
-        if (body.get<"targetId">()) {
-            jsonValue("target_id", sql::text(ruvia::db_expr::value(body.get<"targetId">()->view())));
-        } else if (connectionChanged) {
-            protocolParams = ruvia::pg_expr::json_delete(protocolParams, "target_id");
-            changed = true;
-        }
-        if (body.get<"onlineTimeout">()) {
-            jsonValue("online_timeout", ruvia::db_expr::value(static_cast<std::int64_t>(*body.get<"onlineTimeout">())).cast(ruvia::db_data_type::big_int));
-        }
-        if (body.get<"remoteControl">()) {
-            jsonValue("remote_control", ruvia::db_expr::value(static_cast<bool>(*body.get<"remoteControl">())).cast(ruvia::db_data_type::boolean));
-        }
-        if (body.get<"modbusMode">()) {
-            jsonValue("modbus_mode", sql::text(ruvia::db_expr::value(body.get<"modbusMode">()->view())));
-        }
-        if (body.get<"slaveId">()) {
-            jsonValue("slave_id", ruvia::db_expr::value(static_cast<std::int64_t>(*body.get<"slaveId">())).cast(ruvia::db_data_type::big_int));
-        }
-        if (body.get<"timezone">()) {
-            jsonValue("timezone", sql::text(ruvia::db_expr::value(body.get<"timezone">()->view())));
-        }
-        if (body.get<"sortOrder">()) {
-            jsonValue("sort_order", ruvia::db_expr::value(static_cast<std::int64_t>(*body.get<"sortOrder">())).cast(ruvia::db_data_type::big_int));
-        }
-        std::string heartbeat;
-        if (body.get<"heartbeat">()) {
-            heartbeat = packetJson(body.get<"heartbeat">());
-            jsonDocument("heartbeat", heartbeat);
-        }
-        std::string registration;
-        if (targetEdge) {
-            registration = R"({"mode":"OFF"})";
-            jsonDocument("registration", registration);
-        } else if (body.get<"registration">()) {
-            registration = packetJson(body.get<"registration">());
-            jsonDocument("registration", registration);
-        }
-        if (changed) {
-            assign("protocol_params", protocolParams);
-        }
-        if (body.get<"remark">()) {
-            assign("remark", ruvia::db_expr::null_if(sql::text(ruvia::db_expr::value(body.get<"remark">()->view())), ruvia::db_expr::value("")));
+        if (changes.has_value<"remark">() && changes.get<"remark">().empty()) {
+            changes.set_null<"remark">();
         }
 
-        if (changed) {
-            assign("updated_at", ruvia::db_expr::now());
-            updateBuilder.where(ruvia::db_expr::column(entities::DeviceEntity::column_name<"id">()) == sql::uuid(id));
+        const auto& group = body.get<"groupId">();
+        const auto patch = ruvia::to_json(protocolParameters(body, targetEdge));
+        const bool hasPatch = patch != "{}";
+        const bool clearTarget = connectionChanged && !body.get<"targetId">();
+        if (changes.is_dirty() || group || hasPatch || clearTarget) {
+            auto updateBuilder = transaction.repository<Device>().update_builder();
+            if (changes.is_dirty()) {
+                updateBuilder.set(changes);
+            }
+            if (group) {
+                updateBuilder.set(Device::column<"group_id">().set_null_if_empty(group->view()));
+            }
+            if (clearTarget || hasPatch) {
+                // 只替换提交的顶层字段；parameters 内的 null 属于业务数据。
+                auto params = Device::column<"protocol_params">().to_expr();
+                if (clearTarget) {
+                    params = ruvia::pg_expr::json_delete(params, "target_id");
+                }
+                if (hasPatch) {
+                    params = ruvia::pg_expr::json_concat(params, ruvia::db_expr::value(patch).cast(ruvia::db_data_type::jsonb));
+                }
+                updateBuilder.set(Device::column<"protocol_params">().set(params));
+            }
+            updateBuilder.set(Device::column<"updated_at">().set_now()).where(Device::column<"id">() == id);
             (void)co_await updateBuilder.execute();
         }
         if (ioChanged) {

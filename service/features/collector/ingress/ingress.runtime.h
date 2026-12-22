@@ -6,6 +6,7 @@
 #include <string>
 #include <variant>
 
+#include <ruvia/lane_lease.h>
 #include <ruvia/task.h>
 #include <ruvia/task_group.h>
 
@@ -35,7 +36,7 @@ class IngressQueue final {
 
   private:
     void startDrain();
-    ruvia::task<void> drain();
+    ruvia::task<void> drain(ruvia::lane_lease lease);
 
     ruvia::task_group& scope_;
     PacketHandler consume_;

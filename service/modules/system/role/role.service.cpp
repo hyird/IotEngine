@@ -12,6 +12,7 @@
 #include <ruvia/db_installer.h>
 #include <ruvia/db_pg_repository.h>
 #include <ruvia/db_query.h>
+#include <ruvia/entity_interop.h>
 #include <ruvia/model_json.h>
 
 #include "service/common/database/expression.h"
@@ -36,21 +37,6 @@ ruvia::db_query_builder<entities::RoleEntity> roleSelect(ruvia::context& c) {
     return roles;
 }
 
-void fillBase(RoleItemDto& item, const entities::RoleEntity& row) {
-    item.set<"id">(row.get<"id">());
-    item.set<"name">(row.get<"name">());
-    item.set<"code">(row.get<"code">());
-    item.set<"description">(row.get<"description">());
-    item.set<"status">(row.get<"status">());
-    auto items = parsePermissions(row.get<"permissions">());
-    std::sort(items.begin(), items.end(), [](const ruvia::model_string& lhs, const ruvia::model_string& rhs) {
-        return lhs.view() < rhs.view();
-    });
-    item.set<"permissions">(std::move(items));
-    item.set<"createdAt">(row.get<"created_at">());
-    item.set<"updatedAt">(row.get<"updated_at">());
-}
-
 using Role = entities::RoleEntity;
 using Dept = dept::DeptService;
 
@@ -72,7 +58,7 @@ ruvia::task<Authority> loadAuthority(Database database, std::string_view userId,
     if (withDepartment) {
         query.left_join(Dept::directoryQuery(scope == Scope::Device ? Dept::Directory::Enabled : Dept::Directory::Existing), "d", ruvia::db_expr::table_column("d", "id") == departmentId);
     }
-    query.select({ Role::column<"code">("r").coalesce_text(), Role::column<"permissions">("r").coalesce_text("[]"), { "department_id", scope == Scope::Device ? sql::emptyText("id", "d") : sql::emptyText("department_id", "member") }, { "department_path", withDepartment ? sql::emptyText("materialized_path", "d") : sql::text("") }, { "id", roles ? sql::emptyText("id", "r") : sql::text("") }, { "name", roles ? sql::emptyText("name", "r") : sql::text("") } });
+    query.select({ Role::column<"code">("r").coalesce_text(), Role::column<"permissions">("r").coalesce_text(), { "department_id", scope == Scope::Device ? sql::emptyText("id", "d") : sql::emptyText("department_id", "member") }, { "department_path", withDepartment ? sql::emptyText("materialized_path", "d") : sql::text("") }, { "id", roles ? sql::emptyText("id", "r") : sql::text("") }, { "name", roles ? sql::emptyText("name", "r") : sql::text("") } });
     if (roles) {
         query.order_by(Role::column<"id">("r").asc());
     }
@@ -93,10 +79,7 @@ ruvia::task<Authority> loadAuthority(Database database, std::string_view userId,
         }
         collectAuthority(result, code, row.template get<"permissions">());
         if (roles) {
-            auto& item = roles->emplace_back();
-            item.set<"id">(row.template get<"id">());
-            item.set<"name">(row.template get<"name">());
-            item.set<"code">(code);
+            roles->emplace_back(ruvia::from_entity<identity::RoleOptionDto>(row));
         }
     }
     co_return result;
@@ -116,7 +99,9 @@ void ensurePermissionsGrantable(const Authority& held, const ruvia::model_array<
 
 ruvia::task<void> verifyRoleChange(ruvia::db_transaction& tx, std::string_view id, std::string_view operatorId, const UpdateRoleBody* body) {
     auto query = tx.repository<Role>().query_builder();
-    query.where(sql::activeId<Role>(id)).lock({ .mode_ = ruvia::db_row_lock::update });
+    query.select({ { "code" }, { "permissions" } })
+        .where(sql::activeId<Role>(id))
+        .lock({ .mode_ = ruvia::db_row_lock::update });
     const auto role = co_await query.get_first();
     if (!role) {
         service::common::fail(13001, "角色不存在", 404);
@@ -126,8 +111,8 @@ ruvia::task<void> verifyRoleChange(ruvia::db_transaction& tx, std::string_view i
     }
     const auto held = co_await RoleService::authority(tx, operatorId);
     ensurePermissionsGrantable(held, parsePermissions(role->get<"permissions">()));
-    if (body && body->get<"permissions">()) {
-        ensurePermissionsGrantable(held, *body->get<"permissions">());
+    if (body && body->get<"permissionCodes">()) {
+        ensurePermissionsGrantable(held, *body->get<"permissionCodes">());
     }
 }
 
@@ -213,10 +198,7 @@ ruvia::task<void> RoleService::fillAssignments(ruvia::db_executor database, ruvi
         .add_order_by(Role::column<"id">("r").asc());
     const auto rows = co_await query.get_many<entities::UserRoleRow>();
     for (const auto& row : rows) {
-        auto& role = byId.at(row.get<"user_id">())->ensure<"roles">().emplace_back();
-        role.set<"id">(row.get<"id">())
-            .set<"name">(row.get<"name">())
-            .set<"code">(row.get<"code">());
+        byId.at(row.get<"user_id">())->ensure<"roles">().emplace_back(ruvia::from_entity<identity::RoleOptionDto>(row));
     }
 }
 
@@ -247,9 +229,14 @@ ruvia::task<RolePageDataDto> RoleService::list(
     const auto total = static_cast<std::int64_t>(count);
 
     ruvia::model_boxed_array<RoleItemDto> roles;
+    roles.reserve(rows.size());
     for (const auto& row : rows) {
-        auto& role = roles.emplace_back();
-        fillBase(role, row);
+        auto& role = roles.emplace_back(ruvia::from_entity<RoleItemDto>(row));
+        auto permissions = parsePermissions(row.get<"permissions">());
+        std::sort(permissions.begin(), permissions.end(), [](const auto& lhs, const auto& rhs) {
+            return lhs.view() < rhs.view();
+        });
+        role.set<"permissionCodes">(std::move(permissions));
     }
     RolePageDataDto result;
     result.set<"list">(std::move(roles))
@@ -261,20 +248,15 @@ ruvia::task<RolePageDataDto> RoleService::list(
 }
 
 ruvia::task<ruvia::model_boxed_array<identity::RoleOptionDto>> RoleService::options(ruvia::context& c) {
-    ruvia::db_find_options options;
-
-    options.where_ = entities::RoleEntity::column<"status">() == "enabled" &&
-        entities::RoleEntity::column<"deleted_at">().is_null();
-
-    const std::array<ruvia::db_order_term, 1> findOrder1{ { { entities::RoleEntity::column<"id">() } } };
-    options.order_ = findOrder1;
-    const auto rows = co_await ruvia::db(c).repository<entities::RoleEntity>().find(options);
+    auto query = ruvia::db(c).repository<Role>().query_builder();
+    query.select({ { "id" }, { "name" }, { "code" } })
+        .where(Role::column<"status">() == "enabled" && Role::column<"deleted_at">().is_null())
+        .order_by(Role::column<"id">().asc());
+    const auto rows = co_await query.get_many();
     ruvia::model_boxed_array<identity::RoleOptionDto> result;
+    result.reserve(rows.size());
     for (const auto& row : rows) {
-        auto& item = result.emplace_back();
-        item.set<"id">(row.get<"id">())
-            .set<"name">(row.get<"name">())
-            .set<"code">(row.get<"code">());
+        result.emplace_back(ruvia::from_entity<identity::RoleOptionDto>(row));
     }
     co_return result;
 }
@@ -285,26 +267,16 @@ ruvia::task<void> RoleService::create(ruvia::context& c, const CreateRoleBody& b
         service::common::fail(13003, "不能创建内置超级管理员角色", 400);
     }
     co_await ensureCodeAvailable(c, code, std::nullopt);
-    if (body.get<"permissions">()) {
-        ensurePermissionsGrantable(co_await authority(ruvia::db(c), operatorId), *body.get<"permissions">());
+    const auto& permissions = body.get<"permissionCodes">();
+    if (permissions) {
+        ensurePermissionsGrantable(co_await authority(ruvia::db(c), operatorId), *permissions);
     }
-    const auto name = body.get<"name">().view();
-    const auto description =
-        body.get<"description">() ? body.get<"description">()->view() : std::string_view{};
-    const auto status =
-        body.get<"status">() ? body.get<"status">()->view() : std::string_view{ "enabled" };
-    const std::string permissions = permissionsJson(body.get<"permissions">());
-    const auto id = service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>());
     entities::RoleEntity role;
-    role.set<"id">(id);
-    role.set<"name">(name);
-    role.set<"code">(code);
-    role.set<"status">(status);
-    role.set<"permissions">(permissions);
-    if (description.empty()) {
+    ruvia::apply_model_patch(role, body);
+    role.set<"permissions">(permissionsJson(permissions));
+    role.set<"id">(service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>()));
+    if (body.get<"description">() && body.get<"description">()->empty()) {
         role.set_null<"description">();
-    } else {
-        role.set<"description">(description);
     }
     (void)co_await ruvia::db(c).repository<entities::RoleEntity>().insert(role);
     co_await service::system::OutboxService::notifyCommitted(c);
@@ -319,32 +291,23 @@ ruvia::task<void> RoleService::update(ruvia::context& c, std::string_view id, co
     }
 
     std::vector<ruvia::db_assignment> changes;
-    bool changed = false;
-    auto append = [&](std::string_view column, std::string_view value) {
-        changes.push_back({ column, ruvia::db_expr::value(value) });
-        changed = true;
-    };
     if (body.get<"name">()) {
-        append(entities::RoleEntity::column_name<"name">(), body.get<"name">()->view());
+        changes.push_back(Role::column<"name">().set(body.get<"name">()->view()));
     }
     if (body.get<"code">()) {
-        append(entities::RoleEntity::column_name<"code">(), body.get<"code">()->view());
+        changes.push_back(Role::column<"code">().set(body.get<"code">()->view()));
     }
     if (body.is_present<"description">()) {
-        if (body.is_null<"description">() || !body.get<"description">() || body.get<"description">()->view().empty()) {
-            changes.push_back(entities::RoleEntity::column<"description">().set_null());
-            changed = true;
-        } else {
-            append(entities::RoleEntity::column_name<"description">(), body.get<"description">()->view());
-        }
+        const auto& description = body.get<"description">();
+        changes.push_back(Role::column<"description">().set_null_if_empty(description ? description->view() : std::string_view{}));
     }
     if (body.get<"status">()) {
-        append(entities::RoleEntity::column_name<"status">(), body.get<"status">()->view());
+        changes.push_back(Role::column<"status">().set(body.get<"status">()->view()));
     }
-    if (body.get<"permissions">()) {
-        changes.push_back(entities::RoleEntity::column<"permissions">().set(ruvia::db_expr::value(permissionsJson(body.get<"permissions">())).cast(ruvia::db_data_type::jsonb)));
-        changed = true;
+    if (body.get<"permissionCodes">()) {
+        changes.push_back(Role::column<"permissions">().set(ruvia::db_expr::value(permissionsJson(body.get<"permissionCodes">())).cast(ruvia::db_data_type::jsonb)));
     }
+    const bool changed = !changes.empty();
     co_await ruvia::db(c).in_transaction([id, operatorId, &body, &changes, changed](ruvia::db_transaction& tx) -> ruvia::task<void> {
         co_await verifyRoleChange(tx, id, operatorId, &body);
         if (changed) {

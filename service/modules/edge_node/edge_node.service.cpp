@@ -28,7 +28,6 @@
 #include "service/modules/edge_node/access/access.service.h"
 #include "service/modules/edge_node/edge_node.tables.entity.h"
 #include "service/modules/edge_node/enrollment.internal.h"
-#include "service/modules/edge_node/expression.internal.h"
 #include "service/modules/edge_node/firmware/firmware.service.h"
 #include "service/modules/system/auth/auth.service.h"
 #include "service/modules/system/outbox/outbox.service.h"
@@ -132,7 +131,7 @@ ruvia::task<void> EdgeNodeService::setEnrollment(service::middleware::RequestCon
     try {
         const auto [key, eventId] = co_await db(c).in_transaction([&c, id, &status, &name](ruvia::db_transaction& transaction) -> ruvia::task<std::pair<std::string, std::string>> {
             auto updateBuilder = transaction.repository<entities::EdgeNodeEntity>().update_builder();
-            updateBuilder.set(entities::EdgeNodeEntity::column<"enrollment_status">().set(status)).set(entities::EdgeNodeEntity::column<"name">().set(nullableText(name))).set(entities::EdgeNodeEntity::column<"approved_by">().set(ruvia::db_expr::value(c.userId).cast(ruvia::db_data_type::uuid))).set(entities::EdgeNodeEntity::column<"approved_at">().set_now()).set(entities::EdgeNodeEntity::column<"updated_at">().set_now()).where(ruvia::db_expr::column(entities::EdgeNodeEntity::column_name<"id">()) == ruvia::db_expr::value(id).cast(ruvia::db_data_type::uuid)).returning({ entities::EdgeNodeEntity::column<"imei">().select() });
+            updateBuilder.set(entities::EdgeNodeEntity::column<"enrollment_status">().set(status)).set(entities::EdgeNodeEntity::column<"name">().set_null_if_empty(name)).set(entities::EdgeNodeEntity::column<"approved_by">().set(c.userId)).set(entities::EdgeNodeEntity::column<"approved_at">().set_now()).set(entities::EdgeNodeEntity::column<"updated_at">().set_now()).where(entities::EdgeNodeEntity::column<"id">() == id).returning({ entities::EdgeNodeEntity::column<"imei">().select() });
             const auto imei = co_await updateBuilder.get_scalar<std::string>();
             if (!imei) {
                 service::common::fail(17001, "边缘节点不存在", 404);

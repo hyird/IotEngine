@@ -9,6 +9,7 @@
 #include <ruvia/db_pg_query.h>
 #include <ruvia/db_query.h>
 #include <ruvia/db_repository.h>
+#include <ruvia/entity_interop.h>
 
 #include "service/common/database/expression.h"
 #include "service/common/http/http.h"
@@ -39,26 +40,11 @@ ruvia::task<ruvia::model_boxed_array<MqttItem>> MqttService::list(service::middl
     }
     const auto rows = co_await qBuilder.get_many<entities::MqttListRow>();
     ruvia::model_boxed_array<MqttItem> result;
+    result.reserve(rows.size());
     for (const auto& row : rows) {
-        auto& item = result.emplace_back();
-        item.set<"id">(row.get<"id">()).set<"accessKeyId">(row.get<"access_key_id">()).set<"accessKeyName">(row.get<"access_key_name">()).set<"name">(row.get<"name">()).set<"brokerUrl">(row.get<"broker_url">()).set<"status">(row.get<"status">()).set<"timeoutSeconds">(row.get<"timeout_seconds">()).set<"hasPassword">(row.get<"has_password">()).set<"createdAt">(row.get<"created_at">()).set<"updatedAt">(row.get<"updated_at">());
-        ruvia::model_array<ruvia::model_string> events;
-        for (const auto& event : parseStringArray(row.get<"event_types">())) {
-            events.push_back(ruvia::model_string(event));
-        }
-        item.set<"eventTypes">(std::move(events));
-        const auto nullable = [&]<ruvia::fixed_string Name, ruvia::fixed_string Column>() {
-            if (row.template has_value<Column>()) {
-                item.template set<Name>(row.template get<Column>());
-            } else {
-                item.template set<Name>(nullptr);
-            }
-        };
-        nullable.template operator()<"username", "username">();
-        nullable.template operator()<"lastTriggeredAt", "last_triggered_at">();
-        nullable.template operator()<"lastSuccessAt", "last_success_at">();
-        nullable.template operator()<"lastFailureAt", "last_failure_at">();
-        nullable.template operator()<"lastError", "last_error">();
+        auto item = ruvia::from_entity<MqttItem>(row);
+        item.set<"events">(accessStrings(parseStringArray(row.get<"event_types">())));
+        result.push_back(std::move(item));
     }
     co_return result;
 }
@@ -124,16 +110,25 @@ ruvia::task<void> MqttService::save(service::middleware::RequestContext& c, std:
                      "open_mqtt:password:" + targetId,
                      password
                  ));
-    const auto eventJson = stringArrayJson(events);
+    const auto eventJson = ruvia::to_json(accessStrings(events));
     co_await db(c).in_transaction([&](ruvia::db_transaction& transaction) -> ruvia::task<void> {
-        const auto userValue = ruvia::db_expr::null_if(ruvia::db_expr::value(username), ruvia::db_expr::value(""));
-        const auto passwordValue = ruvia::db_expr::null_if(ruvia::db_expr::value(encryptedPassword), ruvia::db_expr::value(""));
         const auto eventValue = ruvia::db_expr::value(eventJson).cast(ruvia::db_data_type::jsonb);
         if (id) {
             auto update = transaction.repository<entities::OpenMqttEntity>().update_builder();
-            update.set(entities::OpenMqttEntity::column<"access_key_id">().set(sql::uuid(keyId))).set(entities::OpenMqttEntity::column<"name">().set(name)).set(entities::OpenMqttEntity::column<"broker_url">().set(payload.get<"brokerUrl">().view())).set(entities::OpenMqttEntity::column<"username">().set(userValue)).set(entities::OpenMqttEntity::column<"password">().set(passwordValue)).set(entities::OpenMqttEntity::column<"status">().set(payload.get<"status">().view())).set(entities::OpenMqttEntity::column<"timeout_seconds">().set(payload.get<"timeoutSeconds">())).set(entities::OpenMqttEntity::column<"event_types">().set(eventValue)).set(entities::OpenMqttEntity::column<"updated_at">().set_now()).where(entities::OpenMqttEntity::column<"id">().to_expr() == sql::uuid(targetId));
+            update.set(entities::OpenMqttEntity::column<"access_key_id">().set(sql::uuid(keyId)))
+                .set(entities::OpenMqttEntity::column<"name">().set(name))
+                .set(entities::OpenMqttEntity::column<"broker_url">().set(payload.get<"brokerUrl">().view()))
+                .set(entities::OpenMqttEntity::column<"username">().set_null_if_empty(username))
+                .set(entities::OpenMqttEntity::column<"password">().set_null_if_empty(encryptedPassword))
+                .set(entities::OpenMqttEntity::column<"status">().set(payload.get<"status">().view()))
+                .set(entities::OpenMqttEntity::column<"timeout_seconds">().set(payload.get<"timeoutSeconds">()))
+                .set(entities::OpenMqttEntity::column<"event_types">().set(eventValue))
+                .set(entities::OpenMqttEntity::column<"updated_at">().set_now())
+                .where(entities::OpenMqttEntity::column<"id">().to_expr() == sql::uuid(targetId));
             (void)co_await update.execute();
         } else {
+            const auto userValue = ruvia::db_expr::null_if(ruvia::db_expr::value(username), ruvia::db_expr::value(""));
+            const auto passwordValue = ruvia::db_expr::null_if(ruvia::db_expr::value(encryptedPassword), ruvia::db_expr::value(""));
             const std::array<std::string_view, 9> qColumns{ entities::OpenMqttEntity::column_name<"id">(), entities::OpenMqttEntity::column_name<"access_key_id">(), entities::OpenMqttEntity::column_name<"name">(), entities::OpenMqttEntity::column_name<"broker_url">(), entities::OpenMqttEntity::column_name<"username">(), entities::OpenMqttEntity::column_name<"password">(), entities::OpenMqttEntity::column_name<"status">(), entities::OpenMqttEntity::column_name<"timeout_seconds">(), entities::OpenMqttEntity::column_name<"event_types">() };
             auto qBuilder = transaction.repository<entities::OpenMqttEntity>().insert_builder();
             ruvia::db_values_builder qValues(qColumns);

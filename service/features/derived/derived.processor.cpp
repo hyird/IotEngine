@@ -15,11 +15,13 @@
 #include "service/common/telemetry/telemetry.message.h"
 #include "service/features/derived/derived.entity.h"
 #include "service/infra/redis/commands.h"
-#include "service/utils/json.h"
 
 namespace service::derived {
 
 namespace {
+using PointValues = ruvia::model_map<ruvia::json_value>;
+RUVIA_MODEL(DerivedReport, RUVIA_REQUIRED_FIELD(values, PointValues));
+
 std::string derivedMessageId(std::string_view input, std::string_view stateKey) {
     const auto hash = utils::sha256Hex(std::string(input) + ':' + std::string(stateKey));
     return hash.substr(0, 8) + '-' + hash.substr(8, 4) + "-5" + hash.substr(13, 3) + "-8" + hash.substr(17, 3) + '-' + hash.substr(20, 12);
@@ -61,20 +63,17 @@ message::ParsedDeviceMessage derivedMessage(const DeviceCalculation& device, con
     result.occurredAtMs = (std::max)(input.occurredAtMs, at);
     result.rawPayloads.clear();
     result.rawPacketIds.clear();
-    result.valuesJson = "{\"values\":{";
-    bool first = true;
+    DerivedReport report;
+    auto& points = report.ensure<"values">();
+    points.reserve(outputs.size());
     for (const auto& definition : device.calculation.definitions()) {
         const auto output = outputs.find(definition.id);
         if (output == outputs.end()) {
             continue;
         }
-        if (!first) {
-            result.valuesJson += ',';
-        }
-        first = false;
-        result.valuesJson += utils::jsonQuoted(definition.id) + ':' + Calculation::pointJson(definition, output->second);
+        points.insert_or_assign(definition.id, Calculation::pointValue(definition, output->second));
     }
-    result.valuesJson += "}}";
+    result.valuesJson = ruvia::to_json(report);
     return result;
 }
 
@@ -210,18 +209,29 @@ ruvia::task<Result> DerivedPointProcessor::append(const ruvia::redis_executor& r
     }
     const auto& root = parsedRoot.value();
     const auto values = root.get<ruvia::json_value>("values").take_value();
-    if (!values) {
+    if (!values || !values->is_object()) {
         throw std::runtime_error("sample has no values");
     }
+    ruvia::model_map<ruvia::json_value> envelope;
+    (void)root.for_each_field([&](std::string_view name, const ruvia::json_value& raw) {
+        if (name != "values") {
+            envelope.insert_or_assign(name, raw.clone());
+        }
+        return true;
+    });
+    DerivedReport report;
+    auto& fields = report.ensure<"values">();
     if (!expiration) {
         (void)values->for_each_field([&](std::string_view id, const ruvia::json_value& wire) {
             if (device.inputIds.contains(id)) {
                 // 输入与本次计算使用同一设备事件时间，避免传输延迟使输入落在计算时间之后。
                 incoming[std::string(id)] = StateCodec::sample(wire, message.occurredAtMs);
             }
+            fields.insert_or_assign(id, wire.clone());
             return true;
         });
     }
+    fields.reserve(fields.size() + definitions.size());
     const auto stream = message::parsedStream();
     const auto receipt = message::telemetry::derivedReceiptKey(message.messageId);
     const auto inputChannel = message::consumer::inputChannel(scope, stream);
@@ -240,36 +250,23 @@ ruvia::task<Result> DerivedPointProcessor::append(const ruvia::redis_executor& r
         [&](std::string_view before, State& state, std::vector<std::string>& store) {
             const auto outputs = calculation.advance(state, incoming, message.occurredAtMs);
             const auto after = StateCodec::encode(state);
-            std::map<std::string, std::string> fields;
-            if (!expiration) {
-                (void)values->for_each_field([&](std::string_view id, const ruvia::json_value& raw) {
-                    fields[std::string(id)] = std::string(raw.view());
-                    return true;
-                });
-            }
             for (const auto& definition : definitions) {
                 const auto value = state.latest.find(definition.id);
                 if (value != state.latest.end() && (!expiration || outputs.contains(definition.id))) {
-                    fields[definition.id] = Calculation::pointJson(definition, value->second);
+                    fields.insert_or_assign(definition.id, Calculation::pointValue(definition, value->second));
+                } else {
+                    // CAS 冲突后上次尝试的结果不属于本次发布。
+                    fields.erase(definition.id);
                 }
             }
-            std::string valuesJson = "{";
-            (void)root.for_each_field([&](std::string_view name, const ruvia::json_value& raw) {
-                if (name != "values") {
-                    valuesJson += utils::jsonQuoted(name) + ':' + std::string(raw.view()) + ',';
-                }
-                return true;
-            });
-            valuesJson += "\"values\":{";
-            bool first = true;
-            for (const auto& [id, value] : fields) {
-                if (!first) {
-                    valuesJson += ',';
-                }
-                first = false;
-                valuesJson += utils::jsonQuoted(id) + ':' + value;
+            std::string valuesJson;
+            if (envelope.empty()) {
+                valuesJson = ruvia::to_json(report);
+            } else {
+                const ruvia::json_value derived(report);
+                envelope.insert_or_assign("values", derived.get<ruvia::json_value>("values").take_value().value());
+                valuesJson = ruvia::to_json(envelope);
             }
-            valuesJson += "}}";
             store.assign({ std::string(before), after, !expiration || !outputs.empty() ? "1" : "0" });
             // 只替换值字段编码派生样本，不复制原始报文。
             std::swap(message.valuesJson, valuesJson);

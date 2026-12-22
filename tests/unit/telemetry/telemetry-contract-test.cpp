@@ -1,5 +1,8 @@
+#include <cstdint>
 #include <iostream>
 #include <stdexcept>
+#include <string_view>
+#include <vector>
 
 #include "service/common/telemetry/parsed.message.h"
 #include "service/common/types/uuid.h"
@@ -34,6 +37,30 @@ int main() {
         const auto once = input.valuesJson;
         service::telemetry::contract::normalize(input);
         require(input.valuesJson == once, "normalization is not idempotent");
+        {
+            auto extended = input;
+            extended.rawPacketIds = { "quoted\"id", "line\nbreak" };
+            extended.valuesJson = R"({"extra":{"raw":1.2300e+20},"values":{"old":{"type":"JPEG","value":"INVALID_JPEG"}},"values":{"a\"b":{"type":"JPEG","value":"INVALID_JPEG"},"a\"b":{"derived":true,"value":null,"value":18446744073709551615,"sample_time_ms":-2,"quality":"stale","custom":[false,null]}}})";
+            service::telemetry::contract::normalize(extended);
+            const auto normalized = ruvia::json_value::parse(extended.valuesJson).value();
+            const auto points = normalized.get<ruvia::json_value>("values").take_value().value();
+            const auto point = points.get<ruvia::json_value>("a\"b").take_value().value();
+            const auto number = point.get<ruvia::json_value>("value").take_value().value();
+            const auto extra = normalized.get<ruvia::json_value>("extra").take_value().value();
+            const auto custom = point.get<ruvia::json_value>("custom").take_value().value();
+            const auto ids = normalized.get<ruvia::model_array<ruvia::model_string>>("raw_packet_ids").take_value().value();
+            require(extended.eventKind == "sample" && !points.get<ruvia::json_value>("old").take_value(), "superseded duplicate point affected history");
+            require(number.view() == "18446744073709551615" && extra.view() == R"({"raw":1.2300e+20})" && custom.view() == "[false,null]", "dynamic JSON changed type or precision");
+            const auto quality = point.get<ruvia::model_string>("quality").take_value();
+            require(point.get<std::int64_t>("sample_time_ms").take_value() == -2 && quality && quality->view() == "stale", "derived metadata was overwritten");
+            require(ids.size() == 2 && ids[0].view() == extended.rawPacketIds[0] && ids[1].view() == extended.rawPacketIds[1], "packet IDs were reordered or double escaped");
+        }
+        {
+            const std::vector<std::vector<std::uint8_t>> frames{ {}, { 0xab, 0x00 }, { 0x01 } };
+            require(service::message::rawPayloadsFromJson(service::message::rawPayloadsJson(frames)) == frames, "HEX payload order or empty frame changed");
+            require(service::message::rawPayloadsFromJson(R"(["01","FF",])").empty(), "trailing comma in HEX payload accepted");
+            require(service::message::rawPayloadsFromJson(R"(["01","AB","0G"])").empty(), "invalid HEX payload silently truncated");
+        }
         input.modelId = "00000000-0000-7000-8000-000000000002";
         input.valuesJson = R"({"values":{"image":{"type":"JPEG","value":"INVALID_JPEG"}}})";
         service::telemetry::contract::normalize(input);
@@ -68,6 +95,20 @@ int main() {
         input.valuesJson = R"({"values":{"flow":{"value":1}}})";
         service::telemetry::contract::normalize(input);
         const auto report = input;
+        {
+            auto malformed = report;
+            malformed.causationId = malformed.linkId = malformed.connectionId = malformed.messageId;
+            malformed.deviceCode = "device-code";
+            malformed.valuesJson = "{\"values\":{\"bad\":{\"value\":\"\xFF\"}}}";
+            service::message::StreamMessage entry{ .id = "1-0", .fields = service::message::parsedFields(malformed) };
+            bool invalidUtf8 = false;
+            try {
+                (void)service::message::parsedFrom(entry);
+            } catch (const std::runtime_error& error) {
+                invalidUtf8 = std::string_view(error.what()).find("UTF-8") != std::string_view::npos;
+            }
+            require(invalidUtf8, "invalid UTF-8 entered the telemetry stream");
+        }
         require(ruvia::uuid::try_parse(report.messageId).has_value(), "report identity is not a UUID");
         input.messageId = service::infra::nextUuidV7(uuidState);
         input.connectionId = service::infra::nextUuidV7(uuidState);

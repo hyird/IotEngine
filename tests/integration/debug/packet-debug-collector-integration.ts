@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
-import { databaseUrl, redisUrl, apiBase } from '../../fixtures/integration/architecture-fixture';
+import { apiBase, databaseUrl, redisUrl } from '../../fixtures/integration/architecture-fixture';
 import {
     ADMIN_USER_ID,
     issueAccessToken,
     until,
 } from '../../fixtures/integration/integration-helpers-fixture';
+
 const db = new Bun.SQL(databaseUrl),
     redis = new Bun.RedisClient(redisUrl);
 const admin = ADMIN_USER_ID;
@@ -241,10 +242,23 @@ try {
         assert.equal(response.storage_status, undefined);
         assert.equal(response.history_id, undefined);
     }
+    const pointKey = `iot:debug:v4:packet:${responses[0].event_id}`;
+    await redis.send('HSET', [pointKey, 'parsed_value:extra"point', '18446744073709551615']);
     const packets = await snapshot(`/v1/devices/events?debugDeviceId=${device1}`, 'packets');
     const round = packets.find((entry: { id: string }) => entry.id === parsed.acquisition_id);
     assert(round);
     assert.equal(round.state, 'success');
+    const merged = round.packets.find(
+        (packet: { id: string }) => packet.id === responses[0].event_id
+    );
+    assert.match(merged.parsed_json, /18446744073709551615/);
+    assert.deepEqual(JSON.parse(merged.parsed_json), {
+        ...JSON.parse(responses[0].parsed_json),
+        values: {
+            ...JSON.parse(responses[0].parsed_json).values,
+            'extra"point': Number(18446744073709551615n),
+        },
+    });
     for (const packet of round.packets) assert.equal(packet.address, `127.0.0.1:${server.port}`);
     assert.equal(
         round.packets.filter((packet: { direction: string }) => packet.direction === 'RX').length,

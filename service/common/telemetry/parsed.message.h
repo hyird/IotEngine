@@ -13,12 +13,12 @@
 #include <ruvia/binary_text_encoding.h>
 #include <ruvia/decimal_text.h>
 #include <ruvia/model_json.h>
+#include <ruvia/utf8.h>
 
 #include "service/common/messaging/envelope.h"
 #include "service/common/messaging/stream.h"
 #include "service/common/telemetry/defaults.h"
 #include "service/utils/hex.h"
-#include "service/utils/json.h"
 
 namespace service::message {
 
@@ -63,81 +63,44 @@ inline std::int64_t effectiveObservedAt(std::int64_t observedAtMs, std::int64_t 
 }
 
 inline std::string rawPayloadsJson(const std::vector<std::vector<std::uint8_t>>& payloads) {
-    std::string result{ "[" };
-    for (std::size_t index = 0; index < payloads.size(); ++index) {
-        if (index != 0) {
-            result.push_back(',');
-        }
-        result.push_back('"');
-        ruvia::append_upper_hex(result, std::as_bytes(std::span(payloads[index])));
-        result.push_back('"');
+    ruvia::model_array<ruvia::model_string> encoded;
+    encoded.reserve(payloads.size());
+    for (const auto& payload : payloads) {
+        encoded.emplace_back(ruvia::encode_upper_hex(std::as_bytes(std::span(payload))));
     }
-    result.push_back(']');
-    return result;
+    return ruvia::to_json(encoded);
 }
 
 inline std::vector<std::vector<std::uint8_t>> rawPayloadsFromJson(std::string_view value) {
-    std::vector<std::vector<std::uint8_t>> result;
-    std::size_t offset = 0;
-    const auto skipWhitespace = [&] {
-        while (offset < value.size() && (value[offset] == ' ' || value[offset] == '\n' || value[offset] == '\r' || value[offset] == '\t')) {
-            ++offset;
-        }
-    };
-    skipWhitespace();
-    if (offset == value.size() || value[offset++] != '[') {
+    const auto encoded = ruvia::parse_json<ruvia::model_array<ruvia::model_string>>(value);
+    if (!encoded) {
         return {};
     }
-    skipWhitespace();
-    if (offset < value.size() && value[offset] == ']') {
-        ++offset;
-        skipWhitespace();
-        return offset == value.size() ? result : std::vector<std::vector<std::uint8_t>>{};
-    }
-    while (offset < value.size()) {
-        if (value[offset++] != '"') {
-            return {};
-        }
-        const auto end = value.find('"', offset);
-        if (end == std::string_view::npos) {
-            return {};
-        }
-        const auto hex = value.substr(offset, end - offset);
-        auto payload = service::utils::fromHex(hex);
+    std::vector<std::vector<std::uint8_t>> result;
+    result.reserve(encoded->size());
+    for (const auto& hex : *encoded) {
+        auto payload = service::utils::fromHex(hex.view());
         if (payload.empty() && !hex.empty()) {
             return {};
         }
         result.push_back(std::move(payload));
-        offset = end + 1;
-        skipWhitespace();
-        if (offset == value.size()) {
-            return {};
-        }
-        if (value[offset] == ']') {
-            ++offset;
-            skipWhitespace();
-            return offset == value.size() ? result : std::vector<std::vector<std::uint8_t>>{};
-        }
-        if (value[offset++] != ',') {
-            return {};
-        }
-        skipWhitespace();
     }
-    return {};
+    return result;
+}
+
+inline ruvia::model_array<ruvia::model_string> rawPacketIds(const ParsedDeviceMessage& message) {
+    ruvia::model_array<ruvia::model_string> ids;
+    ids.reserve(message.rawPacketIds.size());
+    for (const auto& id : message.rawPacketIds) {
+        ids.emplace_back(id);
+    }
+    return ids;
 }
 
 inline std::vector<StreamField> parsedFields(const ParsedDeviceMessage& message) {
-    std::string packetIds = "[";
-    for (const auto& id : message.rawPacketIds) {
-        if (packetIds.size() > 1) {
-            packetIds += ',';
-        }
-        packetIds += service::utils::jsonQuoted(id);
-    }
-    packetIds += ']';
     return { { "event_id", message.messageId },
              { "acquisition_id", message.acquisitionId },
-             { "raw_packet_ids", packetIds },
+             { "raw_packet_ids", ruvia::to_json(rawPacketIds(message)) },
              { "event_type", "device.data.parsed" },
              { "schema_version", std::string(kMessageSchemaVersion) },
              { "aggregate_id", message.deviceId },
@@ -183,16 +146,13 @@ inline ParsedDeviceMessage parsedFrom(const StreamMessage& message) {
     parsed.acquisitionId = std::string(require("acquisition_id"));
     const auto packetIds = message.get("raw_packet_ids");
     if (!packetIds.empty()) {
-        const auto array = ruvia::json_value::parse(packetIds);
-        if (!array.has_value() || !array.value().is_array()) {
-            throw std::runtime_error("Invalid raw packet IDs");
-        }
-        const auto ids = array.value().get<ruvia::model_array<ruvia::model_string>>();
+        auto ids = ruvia::parse_json<ruvia::model_array<ruvia::model_string>>(packetIds);
         if (!ids) {
             throw std::runtime_error("Invalid raw packet IDs");
         }
-        for (const auto& id : *ids) {
-            parsed.rawPacketIds.emplace_back(id.view());
+        parsed.rawPacketIds.reserve(ids->size());
+        for (auto& id : *ids) {
+            parsed.rawPacketIds.push_back(std::move(id).take_string());
         }
     }
     parsed.eventKind = message.get("event_kind").empty() ? "sample" : std::string(message.get("event_kind"));
@@ -245,7 +205,11 @@ inline ParsedDeviceMessage parsedFrom(const StreamMessage& message) {
     }
     parsed.source = std::string(require("source"));
     parsed.sequence = std::string(message.get("sequence"));
-    parsed.valuesJson = std::string(require("values_json"));
+    const auto values = require("values_json");
+    if (!ruvia::is_valid_utf8(values)) {
+        throw std::runtime_error("Invalid telemetry UTF-8");
+    }
+    parsed.valuesJson = values;
     const auto payload = require("raw_payload_hex");
     parsed.rawPayloads = rawPayloadsFromJson(payload);
     if (parsed.rawPayloads.empty() && payload != "[]") {

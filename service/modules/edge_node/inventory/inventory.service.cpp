@@ -522,12 +522,13 @@ ruvia::task<service::message::live::ChangeSet::Ids> EdgeInventoryService::nodeNe
     co_return result;
 }
 
-ruvia::task<std::string> EdgeInventoryService::vpnState(service::middleware::RequestContext& c, std::string_view nodeId) {
+ruvia::task<EdgeVpnStateDto> EdgeInventoryService::vpnState(service::middleware::RequestContext& c, std::string_view nodeId) {
     co_await service::middleware::authPort(c).requirePermission(c, c.userId, "iot:vpn:query");
     co_await EdgeAccessService::requireNodeAccess(c, nodeId, "read");
-    const auto peers = co_await service::vpn::VpnPeerService::list(c, std::nullopt, nodeId);
-    const auto routes = co_await service::vpn::VpnRouteService::list(c, std::nullopt, nodeId);
-    co_return "{\"peers\":" + peers + ",\"routes\":" + routes + "}";
+    EdgeVpnStateDto state;
+    state.set<"peers">(co_await service::vpn::VpnPeerService::list(c, std::nullopt, nodeId));
+    state.set<"routes">(co_await service::vpn::VpnRouteService::list(c, std::nullopt, nodeId));
+    co_return state;
 }
 
 ruvia::task<EdgePageDto> EdgeInventoryService::list(
@@ -543,15 +544,11 @@ ruvia::task<EdgePageDto> EdgeInventoryService::list(
     if (page - 1 > std::numeric_limits<std::int64_t>::max() / pageSize) {
         service::common::fail(17003, "分页范围无效", 400);
     }
-    auto countBuilder = db(c).repository<entities::EdgeNodeEntity>().query_builder("node");
-    countBuilder.join<entities::EdgeNodeGroupEntity>(ruvia::db_join_type::left, "group_item", entities::EdgeNodeEntity::column<"group_id">("node") == entities::EdgeNodeGroupEntity::column<"id">("group_item"));
-    applyNodeFilters(countBuilder, keyword, status, groupId);
-    co_await EdgeAccessService::applyEdgeNodeScope(c, countBuilder);
-    const auto total = static_cast<std::int64_t>(co_await countBuilder.get_count());
-
     auto query = nodeSelect(db(c));
     applyNodeFilters(query, keyword, status, groupId);
     co_await EdgeAccessService::applyEdgeNodeScope(c, query);
+    // The wide projection uses raw rows. Reuse the same filters and ACL for the unpaged count.
+    const auto total = static_cast<std::int64_t>(co_await query.get_count());
     query.order_by(entities::EdgeNodeEntity::column<"sort_order">("node").asc())
         .add_order_by(entities::EdgeNodeEntity::column<"created_at">("node").desc())
         .add_order_by(entities::EdgeNodeEntity::column<"id">("node").asc())

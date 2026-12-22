@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include <ruvia/lane_lease.h>
 #include <ruvia/redis_executor.h>
 #include <ruvia/task.h>
 #include <ruvia/task_group.h>
@@ -48,7 +49,7 @@ class SnapshotManager final {
     ruvia::task<ownership::OwnedSnapshot> retainLinks();
     ruvia::task<void> renewWorkerState();
     [[nodiscard]] std::vector<message::StreamField> linkStateFields(const LinkState& state);
-    ruvia::task<void> flushLinkStates();
+    ruvia::task<void> flushLinkStates(ruvia::lane_lease lease);
 
     static constexpr auto kConfigRecoveryWindow = std::chrono::seconds(60);
     ruvia::redis_executor redis_;

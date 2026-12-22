@@ -1,4 +1,5 @@
 #include <array>
+#include <cstdint>
 #include <iostream>
 #include <limits>
 #include <optional>
@@ -67,18 +68,18 @@ int main() {
             value.messageId = value.acquisitionId = std::move(id);
             value.observedAtMs = at;
             value.occurredAtMs = 900000; // transport time must not expire historical inputs
-            value.valuesJson = "{\"values\":" + values + '}';
+            value.valuesJson = std::move(values);
             value.configurationDigest = "snapshot";
             return value;
         };
         std::vector<service::message::ParsedDeviceMessage> historical{
-            historicalInput("a", R"({"register":{"value":12}})", 1000),
-            historicalInput("c", R"({"input":{"value":1}})", 3000),
+            historicalInput("a", R"({"values":{"register":{"value":12}}})", 1000),
+            historicalInput("c", R"({"values":{"input":{"value":1}}})", 3000),
         };
         auto replayed = DerivedPointProcessor::replayHistory(*prepared, historical);
         require(replayed.back().observedAtMs == 3000 && replayed.back().valuesJson.find("\"value\":26") != std::string::npos, "historical calculation uses event time, not reception time");
         const auto stableId = replayed.back().messageId;
-        historical.insert(historical.begin() + 1, historicalInput("b", R"({"register":{"value":14}})", 2000));
+        historical.insert(historical.begin() + 1, historicalInput("b", R"({"values":{"register":{"value":14}}})", 2000));
         replayed = DerivedPointProcessor::replayHistory(*prepared, historical);
         require(replayed.back().messageId == stableId && replayed.back().valuesJson.find("\"value\":30") != std::string::npos, "late input must repair later chained cross-source results with stable identities");
         require(replayed.back().historyOnly, "historical recomputation cannot update current values or alerts");
@@ -156,6 +157,10 @@ int main() {
         require(expression.advance(state, { { "mode", { 0, "", 1000, "good" } } }, 2000).empty(), "late input must not regress result");
         values = expression.advance(state, {}, 6000);
         require(!values.at("derived").value && values.at("derived").unit.empty() && values.at("derived").quality == "stale", "stale unit must not be guessed");
+        const auto stale = Calculation::pointValue(point, values.at("derived"));
+        const auto staleValue = stale.get<ruvia::json_value>("value").take_value();
+        const auto staleText = stale.get<ruvia::model_string>("value_text").take_value();
+        require(staleValue && staleValue->is_null() && staleText && staleText->view() == "null", "stale results must retain null and its display text");
         point.kind = "average";
         point.sourceAlias = "p";
         point.windowSeconds = 10;
@@ -234,6 +239,16 @@ int main() {
             require(json.find("\"value\":18446744073709549568") != std::string::npos, "UINT64 JSON must be exact integer text");
             const auto restoredExact = StateCodec::decode(StateCodec::encode(exact));
             require(std::get<std::uint64_t>(*restoredExact.latest.at("typed").scalar) == 18446744073709549568ULL, "Redis state must preserve uint64 beyond INT64_MAX");
+            State boundary;
+            constexpr auto maximum = (std::numeric_limits<std::uint64_t>::max)();
+            boundary.latest["max"] = { static_cast<double>(maximum), "", 2, "good", maximum };
+            boundary.latest["small"] = { 1, "", 3, "good", std::uint64_t{ 1 } };
+            boundary.latest["boolean"] = { 0, "", 4, "good", false };
+            boundary.latest["double"] = { 1, "", 5, "good", 1.0 };
+            const auto roundTrip = StateCodec::decode(StateCodec::encode(boundary));
+            for (const auto& [key, expected] : boundary.latest) {
+                require(roundTrip.latest.at(key).scalar == expected.scalar, "checkpoint changed the scalar type or precision");
+            }
             typed.dataType = "INT16";
             typed.expression = "x / 2";
             downstream.inputs = { { "x", "typed" } };

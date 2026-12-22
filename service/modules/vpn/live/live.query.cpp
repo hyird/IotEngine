@@ -25,13 +25,13 @@ ruvia::task<std::string> VpnDesktopLiveQuery::snapshot(service::middleware::Requ
     // by this Peer. Refresh both from the same authorized database snapshot.
     networkId_ = std::move(config.networkId);
     edgeNodeIds_.clear();
-    const auto parsed = ruvia::json_value::parse(config.document).value();
+    auto parsed = ruvia::json_value::parse(std::move(config.document)).value();
     if (const auto ids = parsed.get<ruvia::model_array<ruvia::model_string>>("edgeNodeIds").take_value()) {
         for (const auto& id : *ids) {
             edgeNodeIds_.emplace(id.view());
         }
     }
-    co_return service::middleware::dataJson(config.document);
+    co_return ruvia::to_json(common::dataResponse(std::move(parsed)));
 }
 
 ruvia::task<std::optional<std::string>> VpnDesktopLiveQuery::update(service::middleware::RequestContext& request, const service::message::live::ChangeSet& changes) {

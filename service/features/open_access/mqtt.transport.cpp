@@ -5,8 +5,6 @@
 #include <asio/ssl.hpp>
 #include <chrono>
 #include <exception>
-#include <openssl/ssl.h>
-#include <stdexcept>
 #include <system_error>
 #include <utility>
 
@@ -20,58 +18,31 @@ namespace service::access {
 
 namespace {
 template <typename Stream>
-ruvia::task<void> connectMqtt(OutboundTransport& transport, Stream& stream, const service::utils::mqtt::BrokerAddress& address, const std::string& connectPacket, const std::string& publishPacket, std::chrono::seconds timeout, const ruvia::stop_token& stop) {
-    asio::ip::tcp::resolver resolver(transport.executor);
-    auto cancel = [&resolver, &stream]() noexcept {
-        resolver.cancel();
-        std::error_code ignored;
-        stream.lowest_layer().close(ignored);
-    };
-    OperationGuard guard(transport.worker, timeout, stop, cancel);
-    if (guard.cancelled) {
-        throw std::runtime_error("MQTT publish was cancelled");
-    }
-    const auto resolved = co_await ruvia::async_asio<asio::ip::tcp::resolver::results_type>([&](auto&& handler) {
-        resolver.async_resolve(address.host, address.port, std::forward<decltype(handler)>(handler));
-    });
-    checkCompletion(resolved.code(), guard.timedOut, guard.cancelled, "MQTT publish");
-    const auto connected = co_await ruvia::async_asio<asio::ip::tcp::endpoint>([&](auto&& handler) {
-        asio::async_connect(stream.lowest_layer(), resolved.value(), std::forward<decltype(handler)>(handler));
-    });
-    checkCompletion(connected.code(), guard.timedOut, guard.cancelled, "MQTT publish");
-    if constexpr (requires { stream.async_handshake(asio::ssl::stream_base::client, [](std::error_code) {
-                             }); }) {
-        const auto handshaked = co_await ruvia::async_asio<void>([&](auto&& handler) {
-            stream.async_handshake(asio::ssl::stream_base::client, std::forward<decltype(handler)>(handler));
-        });
-        checkCompletion(handshaked.code(), guard.timedOut, guard.cancelled, "MQTT publish");
-    }
+ruvia::task<void> publishMqtt(OutboundConnection& connection, Stream& stream, const std::string& connectPacket, const std::string& publishPacket) {
     const auto connectWritten = co_await ruvia::async_asio<std::size_t>([&](auto&& handler) {
         asio::async_write(stream, asio::buffer(connectPacket), std::forward<decltype(handler)>(handler));
     });
-    checkCompletion(connectWritten.code(), guard.timedOut, guard.cancelled, "MQTT publish");
+    connection.check(connectWritten.code());
     std::array<char, 4> acknowledgement{};
     const auto connackRead = co_await ruvia::async_asio<std::size_t>([&](auto&& handler) {
         asio::async_read(stream, asio::buffer(acknowledgement), std::forward<decltype(handler)>(handler));
     });
-    checkCompletion(connackRead.code(), guard.timedOut, guard.cancelled, "MQTT publish");
+    connection.check(connackRead.code());
     service::utils::mqtt::checkConnack({ acknowledgement.data(), acknowledgement.size() });
     const auto publishWritten = co_await ruvia::async_asio<std::size_t>([&](auto&& handler) {
         asio::async_write(stream, asio::buffer(publishPacket), std::forward<decltype(handler)>(handler));
     });
-    checkCompletion(publishWritten.code(), guard.timedOut, guard.cancelled, "MQTT publish");
+    connection.check(publishWritten.code());
     const auto pubackRead = co_await ruvia::async_asio<std::size_t>([&](auto&& handler) {
         asio::async_read(stream, asio::buffer(acknowledgement), std::forward<decltype(handler)>(handler));
     });
-    checkCompletion(pubackRead.code(), guard.timedOut, guard.cancelled, "MQTT publish");
+    connection.check(pubackRead.code());
     service::utils::mqtt::checkPuback({ acknowledgement.data(), acknowledgement.size() });
     // PUBACK is the delivery boundary; a failed best-effort DISCONNECT cannot undo it.
     const std::array<char, 2> disconnect{ static_cast<char>(0xe0), 0 };
     (void)co_await ruvia::async_asio<std::size_t>([&](auto&& handler) {
         asio::async_write(stream, asio::buffer(disconnect), std::forward<decltype(handler)>(handler));
     });
-    std::error_code ignored;
-    stream.lowest_layer().close(ignored);
 }
 } // namespace
 
@@ -87,20 +58,17 @@ ruvia::task<DeliveryResponse> MqttPublisher::publish(const delivery::Target& tar
         const auto& credentials = target.mqtt.value();
         const auto connectPacket = service::utils::mqtt::connect(clientId, credentials.username, credentials.password);
         const auto publishPacket = service::utils::mqtt::publish(topic(delivery.deviceId), delivery.body);
-        const auto timeout = std::chrono::seconds(target.timeout);
+        OutboundConnection connection(transport_, std::chrono::seconds(target.timeout), stop, "MQTT publish");
+        co_await connection.connect(address.host, address.port);
         if (address.tls) {
-            using Stream = asio::ssl::stream<asio::ip::tcp::socket>;
-            Stream stream(transport_.executor, transport_.tls);
-            stream.set_verify_mode(asio::ssl::verify_peer);
-            stream.set_verify_callback(asio::ssl::host_name_verification(address.host));
-            if (SSL_set_tlsext_host_name(stream.native_handle(), address.host.c_str()) != 1) {
-                throw std::runtime_error("MQTT TLS SNI setup failed");
-            }
-            co_await connectMqtt(transport_, stream, address, connectPacket, publishPacket, timeout, stop);
+            OutboundConnection::TlsStream stream(connection.socket, transport_.tls);
+            co_await connection.handshake(stream, address.host, asio::ssl::verify_peer);
+            co_await publishMqtt(connection, stream, connectPacket, publishPacket);
         } else {
-            asio::ip::tcp::socket stream(transport_.executor);
-            co_await connectMqtt(transport_, stream, address, connectPacket, publishPacket, timeout, stop);
+            co_await publishMqtt(connection, connection.socket, connectPacket, publishPacket);
         }
+    } catch (const std::system_error& error) {
+        response.error = outboundError(error, "MQTT publish");
     } catch (const std::exception& error) {
         response.error = error.what();
     }

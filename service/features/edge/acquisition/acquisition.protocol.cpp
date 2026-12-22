@@ -11,7 +11,7 @@
 #include <utility>
 
 #include <ruvia/binary_text_encoding.h>
-#include <ruvia/json_value.h>
+#include <ruvia/model_json.h>
 
 #include "service/common/telemetry/parsed.message.h"
 #include "service/common/types/uuid.h"
@@ -21,7 +21,7 @@
 #include "service/features/collector/modbus/modbus.protocol.h"
 #include "service/features/collector/s7/s7.protocol.h"
 #include "service/features/collector/sl651/sl651.protocol.h"
-#include "service/utils/json.h"
+#include "service/features/edge/acquisition/acquisition.types.h"
 
 namespace service::edge::acquisition {
 namespace {
@@ -38,9 +38,27 @@ std::uint16_t le16(std::span<const std::uint8_t> wire, std::size_t offset) {
     return static_cast<std::uint16_t>((wire[offset + 1] << 8U) | wire[offset]);
 }
 
-std::string pointJson(const collector::ElementDefinition& point, std::string_view value) {
-    return "{\"name\":" + utils::jsonQuoted(point.name) + ",\"unit\":" + utils::jsonQuoted(point.unit) +
-        ",\"value\":" + std::string(value) + '}';
+RUVIA_MODEL(
+    AcquisitionPoint,
+    RUVIA_REQUIRED_FIELD(name, ruvia::model_string),
+    RUVIA_REQUIRED_FIELD(unit, ruvia::model_string),
+    RUVIA_REQUIRED_FIELD(value, ruvia::json_value, RUVIA_NULLABLE)
+);
+
+// Modbus emits a numeric function_code, SL651 emits text. The journal takes it from the record.
+RUVIA_MODEL(DecodedPoints, RUVIA_REQUIRED_FIELD(values, ruvia::model_map<ruvia::json_value>));
+
+// Replays compare the journaled valuesJson byte-for-byte, including point order.
+using OrderedPoints = std::map<std::string, ruvia::json_value>;
+
+ruvia::json_value decodedPoint(const collector::ElementDefinition& point, std::string value) {
+    auto scalar = ruvia::json_value::parse(std::move(value));
+    if (!scalar) {
+        throw std::invalid_argument("invalid decoded acquisition value");
+    }
+    AcquisitionPoint decoded;
+    decoded.set<"name">(point.name).set<"unit">(point.unit).set<"value">(std::move(*scalar));
+    return ruvia::json_value(decoded);
 }
 
 std::span<const std::uint8_t> meterFrame(std::span<const std::uint8_t> frame) {
@@ -56,7 +74,7 @@ bool sameMeterRequest(std::span<const std::uint8_t> left, std::span<const std::u
     return std::equal(left.begin(), left.end(), right.begin(), right.end());
 }
 
-void decodeMc(const collector::DeviceDefinition& device, std::span<const std::uint8_t> request, std::span<const std::uint8_t> response, std::map<std::string, std::string>& values) {
+void decodeMc(const collector::DeviceDefinition& device, std::span<const std::uint8_t> request, std::span<const std::uint8_t> response, OrderedPoints& values) {
     if (request.size() != 21 && request.size() != 25) {
         throw std::invalid_argument("invalid MC read request");
     }
@@ -93,12 +111,12 @@ void decodeMc(const collector::DeviceDefinition& device, std::span<const std::ui
         const auto offsetBytes = static_cast<std::size_t>((point.address - address.number) / stride) * (bits ? 1 : 2);
         const auto width = collector::register_value::width(point.dataType);
         if (offsetBytes + width <= decoded.data.size()) {
-            values[point.id] = pointJson(point, exchange.decode(point, std::span(decoded.data).subspan(offsetBytes, width)));
+            values[point.id] = decodedPoint(point, exchange.decode(point, std::span(decoded.data).subspan(offsetBytes, width)));
         }
     }
 }
 
-void decodeFins(const collector::DeviceDefinition& device, std::span<const std::uint8_t> request, std::span<const std::uint8_t> response, std::map<std::string, std::string>& values) {
+void decodeFins(const collector::DeviceDefinition& device, std::span<const std::uint8_t> request, std::span<const std::uint8_t> response, OrderedPoints& values) {
     if (request.size() != 34) {
         throw std::invalid_argument("invalid FINS read request");
     }
@@ -126,7 +144,7 @@ void decodeFins(const collector::DeviceDefinition& device, std::span<const std::
         const auto offset = static_cast<std::size_t>(relative) * (bits ? 1 : 2);
         const auto width = collector::register_value::width(point.dataType);
         if (offset + width <= decoded.data.size()) {
-            values[point.id] = pointJson(point, exchange.decode(point, std::span(decoded.data).subspan(offset, width)));
+            values[point.id] = decodedPoint(point, exchange.decode(point, std::span(decoded.data).subspan(offset, width)));
         }
     }
 }
@@ -244,21 +262,16 @@ message::ParsedDeviceMessage RawAcquisition::decode(const pb::TelemetryRecord& r
     }
     message::ParsedDeviceMessage result;
     result.observedAtMs = record.observed_at_ms();
-    std::map<std::string, std::string> values;
+    OrderedPoints values;
     const auto merge = [&](std::string_view json) {
-        const auto parsedRoot = ruvia::json_value::parse(json);
-        if (!parsedRoot.has_value()) {
+        auto decoded = ruvia::parse_json<DecodedPoints>(json);
+        if (!decoded) {
             throw std::invalid_argument("invalid decoded acquisition values");
         }
-        const auto& root = parsedRoot.value();
-        const auto points = root.get<ruvia::json_value>("values").take_value();
-        if (!points || !points->is_object()) {
-            throw std::invalid_argument("invalid decoded acquisition values");
+        auto points = std::move(*decoded).take<"values">();
+        for (auto& [id, value] : points) {
+            values.insert_or_assign(std::string(id.view()), std::move(value));
         }
-        (void)points->for_each_field([&](std::string_view id, const ruvia::json_value& value) {
-            values[std::string(id)] = std::string(value.view());
-            return true;
-        });
     };
     if (device.protocol == "SL651") {
         collector::LinkDefinition link;
@@ -322,7 +335,7 @@ message::ParsedDeviceMessage RawAcquisition::decode(const pb::TelemetryRecord& r
                 if (reply.nextRequest.empty()) {
                     for (const auto& alias : device.elements) {
                         if (alias.guideHex == point->guideHex) {
-                            values[alias.id] = pointJson(alias, exchange.decode(alias, reply.data));
+                            values[alias.id] = decodedPoint(alias, exchange.decode(alias, reply.data));
                         }
                     }
                     break;
@@ -346,15 +359,14 @@ message::ParsedDeviceMessage RawAcquisition::decode(const pb::TelemetryRecord& r
             }
         }
     }
-    result.valuesJson = "{\"function_code\":" + utils::jsonQuoted(record.function_code()) +
-        ",\"direction\":\"UP\",\"values\":{";
-    for (const auto& [id, value] : values) {
-        if (result.valuesJson.back() != '{') {
-            result.valuesJson += ',';
-        }
-        result.valuesJson += utils::jsonQuoted(id) + ':' + value;
+    AcquisitionValues document;
+    document.set<"function_code">(record.function_code()).set<"direction">("UP");
+    auto& points = document.ensure<"values">();
+    points.reserve(values.size());
+    for (auto& [id, value] : values) {
+        points.insert_or_assign(id, std::move(value));
     }
-    result.valuesJson += "}}";
+    result.valuesJson = ruvia::to_json(document);
     return result;
 }
 

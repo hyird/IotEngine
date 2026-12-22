@@ -17,7 +17,7 @@ class AlertTemplateService final {
     static ruvia::task<void> create(service::middleware::RequestContext& c, const TemplateInput& input);
     static ruvia::task<void> update(service::middleware::RequestContext& c, std::string_view id, const TemplateInput& input);
     static ruvia::task<void> remove(service::middleware::RequestContext& c, std::string_view id);
-    static ruvia::task<std::string> apply(service::middleware::RequestContext& c, const ApplyTemplateInput& input);
+    static ruvia::task<ApplyTemplateResult> apply(service::middleware::RequestContext& c, const ApplyTemplateInput& input);
 };
 
 } // namespace service::alert

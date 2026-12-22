@@ -25,11 +25,12 @@
 #include "service/infra/worker/uuid_v7.h"
 #include "service/infra/worker/wake.h"
 #include "service/middleware/auth.h"
-#include "service/utils/json.h"
 
 namespace service::edge_node {
 
 namespace {
+
+RUVIA_MODEL(ErrorEnvelope, RUVIA_REQUIRED_FIELD(id, ruvia::model_string), RUVIA_REQUIRED_FIELD(error, service::common::ErrorResponse));
 
 const service::middleware::AuthPort& debugAuth(ruvia::upgraded_context& context) {
     const auto& auth = service::middleware::authPort(context);
@@ -67,7 +68,7 @@ ruvia::task<debug::EventResult> DebugService::authenticateDebugConnection(debug:
     }
     c.identity.principal = std::move(principal);
     ++c.identity.revision;
-    co_return debug::EventResult{ "null", {}, true };
+    co_return debug::EventResult{ .identityChanged = true };
 }
 
 DebugConnection::DebugConnection(ruvia::upgraded_context& context, ruvia::websocket& socket, const debug::EventRegistry<debug::EventContext>& registry)
@@ -152,6 +153,10 @@ ruvia::task<void> DebugConnection::close(ruvia::websocket_close_options options)
     while (writing_) {
         co_await writeFinished_.wait();
     }
+    // The protocol layer has already sent Close for rejected frames (including 1009).
+    if (socket_.termination() != ruvia::websocket_termination::none) {
+        co_return;
+    }
     try {
         co_await socket_.close(options);
     } catch (const std::exception& error) {
@@ -160,7 +165,7 @@ ruvia::task<void> DebugConnection::close(ruvia::websocket_close_options options)
     }
 }
 
-ruvia::task<void> DebugConnection::reply(std::string_view id, std::string_view data, ruvia::stop_token stop, bool error) {
+ruvia::task<void> DebugConnection::reply(std::string wire, ruvia::stop_token stop) {
     // Reauthentication can cancel a queued reply. Never interrupt a partial
     // frame: Ruvia shares one write lane between replies and the close handshake.
     while (writing_ && !closing_ && !stop.stop_requested()) {
@@ -169,9 +174,6 @@ ruvia::task<void> DebugConnection::reply(std::string_view id, std::string_view d
     if (closing_ || stop.stop_requested()) {
         co_return;
     }
-    auto wire = "{\"id\":" + service::utils::jsonQuoted(id);
-    wire += error ? ",\"error\":" : ",\"data\":";
-    wire.append(data).push_back('}');
     writing_ = true;
     try {
         co_await socket_.text(std::move(wire));
@@ -185,8 +187,9 @@ ruvia::task<void> DebugConnection::reply(std::string_view id, std::string_view d
 }
 
 ruvia::task<void> DebugConnection::reject(std::string_view id, std::int64_t code, std::string_view message, ruvia::stop_token stop) {
-    const auto data = "{\"code\":" + std::to_string(code) + ",\"message\":" + service::utils::jsonQuoted(message) + "}";
-    co_await reply(id, data, std::move(stop), true);
+    ErrorEnvelope response;
+    response.set<"id">(id).set<"error">(service::common::error(code, message));
+    return reply(ruvia::to_json(response), std::move(stop));
 }
 
 ruvia::task<void> DebugConnection::accept(debug::Request request) {
@@ -199,13 +202,12 @@ ruvia::task<void> DebugConnection::accept(debug::Request request) {
         co_return;
     }
     if (request.event == "subscription.cancel") {
-        const auto data = std::move(ruvia::json_value::parse(request.data)).value();
-        const auto target = data.get<ruvia::model_string>("subscriptionId").take_value();
-        if (!target || !ruvia::uuid::try_parse(target->view())) {
+        auto cancel = ruvia::from_json<debug::CancelSubscription>(request.data);
+        if (!cancel) {
             co_await reject(request.id, 10001, "订阅编号无效");
             co_return;
         }
-        const auto found = operations_.find(std::string(target->view()));
+        const auto found = operations_.find(std::move(*cancel).take<"subscriptionId">().take_string());
         if (found != operations_.end()) {
             const auto operation = found->second;
             if (!operation->request.event.ends_with(".subscribe")) {
@@ -217,7 +219,9 @@ ruvia::task<void> DebugConnection::accept(debug::Request request) {
             // notification receiver and finished any in-flight response.
             (void)co_await operation->completion.wait({ .stop_token_ = tasks_.token() });
         }
-        co_await reply(request.id, "null");
+        debug::ReplyEnvelope response;
+        response.set<"id">(request.id).set<"data">(nullptr);
+        co_await reply(ruvia::to_json(response));
         co_return;
     }
     if (operations_.size() >= 128) {
@@ -244,8 +248,8 @@ ruvia::task<void> DebugConnection::execute(std::shared_ptr<debug::Operation> ope
     const bool subscription = request.event.ends_with(".subscribe");
     std::int64_t code = 0;
     std::string message;
-    std::string previous;
-    bool first = true;
+    debug::ReplyEnvelope response;
+    response.set<"id">(request.id);
     try {
         std::string topic;
         if (subscription) {
@@ -253,14 +257,13 @@ ruvia::task<void> DebugConnection::execute(std::shared_ptr<debug::Operation> ope
             if (identity_.principal.sessionId.empty()) {
                 throw debug::EventError(11004, "未登录");
             }
-            const auto document = std::move(ruvia::json_value::parse(request.data)).value();
-            const auto body = document.get<TerminalSessionInput>();
+            const auto body = ruvia::from_json<TerminalSessionInput>(request.data);
             const auto& scope = context_.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels;
             const bool terminal = request.event == "edge.terminal.events.subscribe";
             if (!terminal && request.event != "edge.serial.events.subscribe") {
                 throw debug::EventError(10003, "未知调试订阅");
             }
-            if (!body || !ruvia::uuid::try_parse(body->get<"id">().view()) || !ruvia::uuid::try_parse(body->get<"sessionId">().view())) {
+            if (!body) {
                 throw debug::EventError(10001, "调试订阅参数无效");
             }
             const auto node = body->get<"id">().view();
@@ -355,14 +358,13 @@ ruvia::task<void> DebugConnection::execute(std::shared_ptr<debug::Operation> ope
                     co_await closeResources(previousSession == principal.sessionId ? std::string_view(principal.userId) : std::string_view{});
                     authWake_.notify();
                 }
-                if (first || result.incremental || previous != result.data) {
+                if (result.incremental || !debug::matchesReply(response, result.data)) {
                     if (policy.authenticated) {
                         requireDebugPrincipal(identity_.principal);
                     }
-                    co_await reply(request.id, result.data, stop);
+                    response.set<"data">(std::move(result.data));
+                    co_await reply(ruvia::to_json(response), stop);
                 }
-                first = false;
-                previous = std::move(result.data);
                 if (!subscription || result.topic.empty()) {
                     break;
                 }

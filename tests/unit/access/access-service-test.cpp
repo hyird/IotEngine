@@ -2,8 +2,11 @@
 #include <stdexcept>
 #include <string>
 
+#include <ruvia/test_app.h>
+
 #include "service/common/security/secret_key.h"
 #include "service/modules/open_access/external/history.service.h"
+#include "service/modules/open_access/open_access.controller.h"
 
 namespace {
 
@@ -11,6 +14,21 @@ void require(bool condition, const char* message) {
     if (!condition) {
         throw std::runtime_error(message);
     }
+}
+
+void requireCommandAuthenticationBeforeBinding() {
+    ruvia::test_app app;
+    app.controllers<service::open_access::AccessController>();
+    app.on_error([](ruvia::context& context, ruvia::http_error_view fallback) -> ruvia::task<ruvia::http_response> {
+        const auto error = service::common::resolveError(context, fallback);
+        co_return context.text(error.message(), { .status_ = error.status() });
+    });
+    auto request = ruvia::test_request::post("/open-api/device/command").json("{");
+    const auto missing = app.dispatch(request);
+    require(missing.status().value() == 401, "command body was parsed before authentication");
+    request.append_header("X-Access-Key", "first").append_header("x-access-key", "second");
+    const auto result = app.dispatch(request);
+    require(result.status().value() == 401 && result.body() == "X-Access-Key 不能重复", "command accepted an ambiguous access key");
 }
 
 void requirePublicHistoryQueryShape() {
@@ -61,6 +79,7 @@ void requirePersistedSecretAeadContracts() {
 
 int main() {
     try {
+        requireCommandAuthenticationBeforeBinding();
         requirePublicHistoryQueryShape();
         requirePersistedSecretAeadContracts();
         std::cout << "access service tests passed\n";

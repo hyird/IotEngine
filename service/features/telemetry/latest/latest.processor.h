@@ -65,21 +65,10 @@ ruvia::task<void> executeProjectionPipeline(Pipeline pipeline, std::string_view 
 template <typename Redis>
 ruvia::task<void> initializeDevice(const Redis& redis, const service::message::RedisChannelScope& scope, std::string_view deviceId, std::string_view deviceCode) {
     const auto now = std::to_string(co_await service::infra::redis::clockMilliseconds(redis));
-    const std::vector<message::StreamField> runtimeFields{
-        { "device_id", std::string(deviceId) },
-        { "device_code", std::string(deviceCode) },
-        { "state", "offline" },
-        { "state_reason", "no_connection" },
-        { "updated_at_ms", now }
-    };
-    co_await service::infra::redis::writeHashFields(redis, service::message::telemetry::runtimeKey(deviceId), runtimeFields);
-    const std::vector<message::StreamField> latestFields{
-        { "_device_id", std::string(deviceId) },
-        { "_device_code", std::string(deviceCode) },
-        { "_state", stateJson("offline", "no_connection", {}, {}, now) },
-        { "_updated_at_ms", now }
-    };
-    co_await service::infra::redis::writeHashFields(redis, service::message::telemetry::latestKey(deviceId), latestFields);
+    auto pipeline = redis.pipeline();
+    pipeline.hset(service::message::telemetry::runtimeKey(deviceId), "device_id", deviceId, "device_code", deviceCode, "state", "offline", "state_reason", "no_connection", "updated_at_ms", now);
+    pipeline.hset(service::message::telemetry::latestKey(deviceId), "_device_id", deviceId, "_device_code", deviceCode, "_state", stateJson("offline", "no_connection", {}, {}, now), "_updated_at_ms", now);
+    (void)co_await std::move(pipeline).template exec_as<std::int64_t, std::int64_t>();
     const std::string ids[]{ std::string(deviceId) };
     co_await publishRealtimeChange(redis, scope, ids);
 }

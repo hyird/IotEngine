@@ -1,6 +1,95 @@
 #include "service/features/edge/edge.protocol.h"
 
+#include <cmath>
+#include <utility>
+
+#include <ruvia/model_json.h>
+
 namespace service::edge::protocol {
+namespace {
+
+RUVIA_MODEL(
+    ProjectedPoint,
+    RUVIA_REQUIRED_FIELD(name, ruvia::model_string),
+    RUVIA_REQUIRED_FIELD(value, ruvia::json_value, RUVIA_NULLABLE),
+    RUVIA_REQUIRED_FIELD(dataType, ruvia::model_string),
+    RUVIA_REQUIRED_FIELD(unit, ruvia::model_string),
+    RUVIA_OPTIONAL_FIELD(derived, bool),
+    RUVIA_OPTIONAL_FIELD(visible, bool),
+    RUVIA_OPTIONAL_FIELD(value_text, ruvia::model_string),
+    RUVIA_OPTIONAL_FIELD(quality, ruvia::model_string),
+    RUVIA_OPTIONAL_FIELD(sample_time_ms, std::int64_t)
+);
+
+RUVIA_MODEL(
+    ProjectedTelemetry,
+    RUVIA_REQUIRED_FIELD(function_code, ruvia::model_string),
+    RUVIA_REQUIRED_FIELD(function_name, ruvia::model_string),
+    RUVIA_REQUIRED_FIELD(direction, ruvia::model_string),
+    RUVIA_REQUIRED_FIELD(values, ruvia::model_map<ProjectedPoint>)
+);
+
+// The meter sends fixed-point text. Preserve its scale and all significant digits.
+ruvia::json_value decimalValue(std::string_view text) {
+    if (text.size() > 32 || text.find_first_not_of("-0123456789.") != std::string_view::npos) {
+        throw std::invalid_argument("invalid decimal telemetry");
+    }
+    auto number = ruvia::json_value::parse(text);
+    if (!number || !number->is_number()) {
+        throw std::invalid_argument("invalid decimal telemetry");
+    }
+    return std::move(*number);
+}
+
+ruvia::json_value projectedScalar(const pb::ScalarValue& value, bool nativeBoolean) {
+    switch (value.value_case()) {
+        case pb::ScalarValue::kBoolValue:
+            return ruvia::json_value::parse(nativeBoolean ? ruvia::to_json(value.bool_value()) : ruvia::to_json(int(value.bool_value()))).value();
+        case pb::ScalarValue::kSignedValue:
+            return ruvia::json_value::parse(ruvia::to_json(value.signed_value())).value();
+        case pb::ScalarValue::kUnsignedValue:
+            return ruvia::json_value::parse(ruvia::to_json(value.unsigned_value())).value();
+        case pb::ScalarValue::kDoubleValue:
+            return ruvia::json_value::parse(ruvia::to_json(value.double_value())).value();
+        case pb::ScalarValue::kStringValue:
+            return ruvia::json_value::parse(ruvia::to_json(ruvia::model_string(value.string_value()))).value();
+        case pb::ScalarValue::kDecimalValue:
+            return decimalValue(value.decimal_value());
+        case pb::ScalarValue::kBytesValue:
+            return ruvia::json_value::parse(ruvia::to_json(ruvia::model_string(ruvia::encode_lower_hex(value.bytes_value())))).value();
+        default:
+            return {};
+    }
+}
+
+ruvia::json_value projectedValue(pb::Protocol protocol, const pb::TelemetryValue& item, bool readback) {
+    const auto& bytes = item.encoded_value();
+    if (item.encoding().empty()) {
+        if (!bytes.empty()) {
+            throw std::runtime_error("edge binary element has no encoding");
+        }
+        return projectedScalar(item.value(), readback || item.derived() || protocol == pb::PROTOCOL_EXTERNAL_IO);
+    }
+    if (protocol != pb::PROTOCOL_SL651 || item.has_value() || bytes.empty() || bytes.size() > 8192) {
+        throw std::runtime_error("invalid edge SL651 binary element");
+    }
+    std::string decoded;
+    if (item.encoding() == "HEX" || item.encoding() == "DICT") {
+        decoded = ruvia::encode_upper_hex(bytes);
+    } else if (item.encoding() == "JPEG") {
+        if (bytes.size() <= 2 || static_cast<unsigned char>(bytes[0]) != 0xFF ||
+            static_cast<unsigned char>(bytes[1]) != 0xD8) {
+            decoded = "INVALID_JPEG";
+        } else {
+            decoded = "data:image/jpeg;base64," + ruvia::base64_encode(bytes);
+        }
+    } else {
+        throw std::runtime_error("unsupported edge binary encoding");
+    }
+    return ruvia::json_value::parse(ruvia::to_json(ruvia::model_string(std::move(decoded)))).value();
+}
+
+} // namespace
 
 auto TelemetryValues::protocolName(pb::Protocol value) -> std::string {
     if (value == pb::PROTOCOL_MODBUS) {
@@ -25,60 +114,6 @@ auto TelemetryValues::protocolName(pb::Protocol value) -> std::string {
         return "ExternalIO";
     }
     return {};
-}
-
-auto TelemetryValues::scalarJson(const pb::ScalarValue& value) -> std::string {
-    switch (value.value_case()) {
-        case pb::ScalarValue::kBoolValue:
-            return value.bool_value() ? "1" : "0";
-        case pb::ScalarValue::kSignedValue:
-            return std::to_string(value.signed_value());
-        case pb::ScalarValue::kUnsignedValue:
-            return std::to_string(value.unsigned_value());
-        case pb::ScalarValue::kDoubleValue: {
-            if (!std::isfinite(value.double_value())) {
-                return "null";
-            }
-            std::ostringstream output;
-            output.imbue(std::locale::classic());
-            output.precision(15);
-            output << value.double_value();
-            return output.str();
-        }
-        case pb::ScalarValue::kStringValue:
-            return "\"" + service::utils::jsonEscape(value.string_value()) + "\"";
-        case pb::ScalarValue::kDecimalValue: {
-            const auto& text = value.decimal_value();
-            std::size_t index = !text.empty() && text[0] == '-' ? 1 : 0;
-            if (index == text.size() || text.size() > 32) {
-                throw std::invalid_argument("invalid decimal telemetry");
-            }
-            const auto start = index;
-            while (index < text.size() && text[index] >= '0' && text[index] <= '9') {
-                ++index;
-            }
-            if (index == start || (index - start > 1 && text[start] == '0')) {
-                throw std::invalid_argument("invalid decimal telemetry");
-            }
-            if (index < text.size() && text[index] == '.') {
-                const auto fraction = ++index;
-                while (index < text.size() && text[index] >= '0' && text[index] <= '9') {
-                    ++index;
-                }
-                if (fraction == index) {
-                    throw std::invalid_argument("invalid decimal telemetry");
-                }
-            }
-            if (index != text.size()) {
-                throw std::invalid_argument("invalid decimal telemetry");
-            }
-            return text;
-        }
-        case pb::ScalarValue::kBytesValue:
-            return "\"" + ruvia::encode_lower_hex(value.bytes_value()) + "\"";
-        default:
-            return "null";
-    }
 }
 
 auto TelemetryValues::scalarKind(const pb::ScalarValue& value) -> std::string {
@@ -110,20 +145,12 @@ auto TelemetryValues::scalarText(const pb::ScalarValue& value) -> std::string {
             return std::to_string(value.signed_value());
         case pb::ScalarValue::kUnsignedValue:
             return std::to_string(value.unsigned_value());
-        case pb::ScalarValue::kDoubleValue: {
-            if (!std::isfinite(value.double_value())) {
-                return {};
-            }
-            std::ostringstream output;
-            output.imbue(std::locale::classic());
-            output.precision(15);
-            output << value.double_value();
-            return output.str();
-        }
+        case pb::ScalarValue::kDoubleValue:
+            return std::isfinite(value.double_value()) ? ruvia::to_json(value.double_value()) : std::string{};
         case pb::ScalarValue::kStringValue:
             return value.string_value();
         case pb::ScalarValue::kDecimalValue:
-            return scalarJson(value);
+            return decimalValue(value.decimal_value()).take_string();
         case pb::ScalarValue::kBytesValue:
             return ruvia::encode_lower_hex(value.bytes_value());
         default:
@@ -139,88 +166,37 @@ auto TelemetryValues::commandReadbackJson(const pb::CommandResult& result, bool 
 }
 
 auto TelemetryValues::telemetryJson(pb::Protocol protocol, std::string_view functionCode, std::string_view functionName, std::string_view direction, const google::protobuf::RepeatedPtrField<pb::TelemetryValue>& values, bool readback) -> std::string {
-    std::string output = "{\"function_code\":\"" +
-        service::utils::jsonEscape(functionCode) +
-        "\",\"function_name\":\"" +
-        service::utils::jsonEscape(functionName) + "\",\"direction\":\"" +
-        service::utils::jsonEscape(direction) + "\",\"values\":{";
-    bool first = true;
+    ProjectedTelemetry telemetry;
+    auto& points = telemetry.ensure<"values">();
+    points.reserve(values.size());
     for (const auto& item : values) {
         if (readback && (item.element_id().empty() || !item.has_value() || item.value().value_case() == pb::ScalarValue::VALUE_NOT_SET)) {
             continue;
         }
-        std::string valueJson = item.has_value() ? scalarJson(item.value()) : "null";
-        std::string dataType = item.has_value() ? scalarKind(item.value()) : "UNSPECIFIED";
-        if (!item.encoding().empty()) {
-            if (protocol != pb::PROTOCOL_SL651 || item.has_value() ||
-                item.encoded_value().empty() || item.encoded_value().size() > 8192) {
-                throw std::runtime_error("invalid edge SL651 binary element");
-            }
-            const auto& bytes = item.encoded_value();
-            std::string decoded;
-            if (item.encoding() == "HEX" || item.encoding() == "DICT") {
-                decoded = ruvia::encode_lower_hex(bytes);
-                for (char& digit : decoded) {
-                    if (digit >= 'a' && digit <= 'f') {
-                        digit = static_cast<char>(digit - 'a' + 'A');
-                    }
-                }
-            } else if (item.encoding() == "JPEG") {
-                if (bytes.size() <= 2 || static_cast<unsigned char>(bytes[0]) != 0xFF ||
-                    static_cast<unsigned char>(bytes[1]) != 0xD8) {
-                    decoded = "INVALID_JPEG";
-                } else {
-                    decoded = "data:image/jpeg;base64," + ruvia::base64_encode(bytes);
-                }
-            } else {
-                throw std::runtime_error("unsupported edge binary encoding");
-            }
-            valueJson = "\"" + service::utils::jsonEscape(decoded) + "\"";
-            dataType = item.encoding();
-        } else if (!item.encoded_value().empty()) {
-            throw std::runtime_error("edge binary element has no encoding");
+        auto value = projectedValue(protocol, item, readback);
+        auto& point = points.insert_or_assign(item.element_id());
+        point.set<"name">(item.name()).set<"unit">(item.unit());
+        if (item.encoding().empty()) {
+            point.set<"dataType">(scalarKind(item.value()));
+        } else {
+            point.set<"dataType">(item.encoding());
         }
-        if ((readback || item.derived() || protocol == pb::PROTOCOL_EXTERNAL_IO) && item.has_value()) {
-            if (item.value().value_case() == pb::ScalarValue::kBoolValue) {
-                valueJson = item.value().bool_value() ? "true" : "false";
-            } else if (item.value().value_case() == pb::ScalarValue::kDoubleValue) {
-                if (!std::isfinite(item.value().double_value())) {
-                    valueJson = "null";
-                } else {
-                    char buffer[64];
-                    const auto result = std::to_chars(buffer, buffer + sizeof(buffer), item.value().double_value());
-                    if (result.ec != std::errc{}) {
-                        throw std::runtime_error("cannot serialize derived number");
-                    }
-                    valueJson.assign(buffer, result.ptr);
-                }
-            }
-        }
-        if (!first) {
-            output.push_back(',');
-        }
-        output += "\"" + service::utils::jsonEscape(item.element_id()) + "\":{\"name\":\"" +
-            service::utils::jsonEscape(item.name()) + "\",\"value\":" +
-            valueJson +
-            ",\"dataType\":\"" +
-            service::utils::jsonEscape(dataType) +
-            "\"" +
-            ",\"unit\":\"" + service::utils::jsonEscape(item.unit()) + "\"";
         if (item.derived()) {
-            output += ",\"derived\":true,\"visible\":" + std::string(item.hidden() ? "false" : "true") +
-                ",\"value_text\":" + service::utils::jsonQuoted(valueJson) +
-                ",\"quality\":" + service::utils::jsonQuoted(item.quality()) + ",\"sample_time_ms\":" + std::to_string(item.sample_time_ms());
+            point.set<"derived">(true)
+                .set<"visible">(!item.hidden())
+                .set<"value_text">(value.view())
+                .set<"quality">(item.quality())
+                .set<"sample_time_ms">(item.sample_time_ms());
         } else if (protocol == pb::PROTOCOL_EXTERNAL_IO) {
-            output += ",\"visible\":" + std::string(item.hidden() ? "false" : "true");
+            point.set<"visible">(!item.hidden());
         }
-        output += '}';
-        first = false;
+        point.set<"value">(std::move(value));
     }
-    if (readback && first) {
+    if (readback && points.empty()) {
         return {};
     }
-    output += "}}";
-    return output;
+    telemetry.set<"function_code">(functionCode).set<"function_name">(functionName).set<"direction">(direction);
+    return ruvia::to_json(telemetry);
 }
 
 } // namespace service::edge::protocol

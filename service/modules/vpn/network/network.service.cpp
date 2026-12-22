@@ -143,7 +143,7 @@ ruvia::task<std::uint32_t> allocateAddressFromDb(
     service::common::fail(kLeaseConflictErrorCode, "VPN Overlay 地址池已耗尽", 409);
 }
 
-ruvia::task<std::string> VpnNetworkService::list(
+ruvia::task<common::JsonPage> VpnNetworkService::list(
     service::middleware::RequestContext& c,
     std::int64_t page,
     std::int64_t pageSize,
@@ -185,19 +185,15 @@ ruvia::task<std::string> VpnNetworkService::list(
         .and_where(entities::VpnRouteEntity::column<"status">("r") == "active");
     listQueryBuilder.select({ { "document", ruvia::pg_expr::jsonb_build_object({ jsonKey("id"), entities::VpnNetworkEntity::column<"id">("n").to_expr(), jsonKey("name"), entities::VpnNetworkEntity::column<"name">("n").to_expr(), jsonKey("overlayCidr"), entities::VpnNetworkEntity::column<"overlay_cidr">("n").to_expr(), jsonKey("hubPublicKey"), entities::VpnNetworkEntity::column<"hub_public_key">("n").to_expr(), jsonKey("hubEndpoint"), entities::VpnNetworkEntity::column<"hub_endpoint">("n").to_expr(), jsonKey("hubListenPort"), entities::VpnNetworkEntity::column<"hub_listen_port">("n").to_expr(), jsonKey("status"), entities::VpnNetworkEntity::column<"status">("n").to_expr(), jsonKey("peerCount"), ruvia::db_expr::subquery(peerCount), jsonKey("routeCount"), ruvia::db_expr::subquery(routeCount), jsonKey("createdAt"), ruvia::db_expr::call("iot_utc_timestamp", { entities::VpnNetworkEntity::column<"created_at">("n").to_expr() }), jsonKey("updatedAt"), ruvia::db_expr::call("iot_utc_timestamp", { entities::VpnNetworkEntity::column<"updated_at">("n").to_expr() }) }) } });
     listQueryBuilder.order_by(entities::VpnNetworkEntity::column<"created_at">("n").desc()).add_order_by(entities::VpnNetworkEntity::column<"id">("n").desc()).limit(static_cast<std::uint64_t>(pageSize)).offset(static_cast<std::uint64_t>((page - 1) * pageSize));
-    const auto [rows, total] = co_await listQueryBuilder.get_many_and_count<entities::NetworkListItem>();
+    auto [rows, total] = co_await listQueryBuilder.get_many_and_count<entities::NetworkListItem>();
     const auto totalPages = total == 0 ? 0 : 1 + (total - 1) / static_cast<std::uint64_t>(pageSize);
-    std::string result{ "{\"list\":[" };
-    for (std::size_t index = 0; index < rows.size(); ++index) {
-        if (index) {
-            result += ',';
-        }
-        result += rows[index].get<"document">();
+    common::JsonPage result;
+    auto& list = result.ensure<"list">();
+    list.reserve(rows.size());
+    for (auto& row : rows) {
+        list.push_back(ruvia::json_value::parse(std::move(row).take<"document">()).value());
     }
-    result += "],\"total\":" + std::to_string(total) +
-        ",\"page\":" + std::to_string(page) + ",\"pageSize\":" +
-        std::to_string(pageSize) + ",\"totalPages\":" +
-        std::to_string(totalPages) + "}";
+    result.set<"total">(static_cast<std::int64_t>(total)).set<"page">(page).set<"pageSize">(pageSize).set<"totalPages">(static_cast<std::int64_t>(totalPages));
     co_return result;
 }
 

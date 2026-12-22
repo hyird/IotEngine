@@ -40,7 +40,11 @@ ruvia::task<std::optional<service::message::access::session::Entry>> loadSession
 } // namespace
 
 ruvia::task<AccessSession> AccessAuthorizationService::authenticate(ruvia::context& c, std::string_view requiredScope) {
-    const auto raw = service::utils::trim(c.request().header("X-Access-Key").value_or(""));
+    const auto key = c.request().unique_header("X-Access-Key");
+    if (key.status_ == ruvia::unique_lookup_status::repeated) {
+        service::common::fail(kUnauthorizedErrorCode, "X-Access-Key 不能重复", 401);
+    }
+    const auto raw = service::utils::trim(key.value_);
     if (raw.empty()) {
         service::common::fail(kUnauthorizedErrorCode, "缺少 X-Access-Key", 401);
     }

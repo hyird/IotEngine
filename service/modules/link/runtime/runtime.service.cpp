@@ -72,26 +72,25 @@ void normalizeStandbyState(entities::LinkRuntimeRecord& status, const std::strin
     status.fields[prefix + "error"].clear();
 }
 
-void aggregateWorkers(entities::LinkRuntimeRecord& status, const ruvia::redis_value& entryList) {
+void aggregateWorkers(entities::LinkRuntimeRecord& status, ruvia::redis_value entryList) {
     std::map<std::string, entities::LinkRuntimeRecord> orderedWorkers;
-    for (const auto& entry : entryList.array()) {
-        if (entry.kind() != ruvia::redis_value::kind_type::array || entry.array().size() != 2) {
+    for (auto& entry : std::move(entryList).take_array()) {
+        if (!entry.is_array() || entry.array().size() != 2) {
             service::common::fail(service::common::kServiceUnavailableErrorCode, "链路运行状态格式无效", 503);
         }
-        const auto& keyVal = entry.array()[0];
-        const auto& hashVal = entry.array()[1];
-        if (!keyVal.is_string() || hashVal.kind() != ruvia::redis_value::kind_type::array) {
+        auto pair = std::move(entry).take_array();
+        if (!pair[0].is_string() || !pair[1].is_array()) {
             service::common::fail(service::common::kServiceUnavailableErrorCode, "链路运行状态格式无效", 503);
         }
         entities::LinkRuntimeRecord worker;
-        const auto& values = hashVal.array();
+        auto values = std::move(pair[1]).take_array();
         for (std::size_t k = 0; k + 1 < values.size(); k += 2) {
             if (!values[k].is_string() || !values[k + 1].is_string()) {
                 service::common::fail(service::common::kServiceUnavailableErrorCode, "链路运行状态格式无效", 503);
             }
-            worker.fields.insert_or_assign(std::string(values[k].string()), std::string(values[k + 1].string()));
+            worker.fields.insert_or_assign(std::move(values[k]).take_string(), std::move(values[k + 1]).take_string());
         }
-        orderedWorkers.emplace(std::string(keyVal.string()), std::move(worker));
+        orderedWorkers.emplace(std::move(pair[0]).take_string(), std::move(worker));
     }
     if (orderedWorkers.empty()) {
         return;
@@ -173,12 +172,12 @@ ruvia::task<std::vector<entities::LinkRuntimeRecord>> LinkRuntimeService::load(s
     if (reply.kind() != ruvia::redis_value::kind_type::array || reply.array().size() != rows.size()) {
         service::common::fail(service::common::kServiceUnavailableErrorCode, "链路运行状态暂不可用", 503);
     }
-    const auto& perLink = reply.array();
+    auto perLink = std::move(reply).take_array();
     for (std::size_t index = 0; index < perLink.size(); ++index) {
-        if (perLink[index].kind() != ruvia::redis_value::kind_type::array) {
+        if (!perLink[index].is_array()) {
             service::common::fail(service::common::kServiceUnavailableErrorCode, "链路运行状态格式无效", 503);
         }
-        aggregateWorkers(statuses[index], perLink[index]);
+        aggregateWorkers(statuses[index], std::move(perLink[index]));
     }
     co_return statuses;
 }

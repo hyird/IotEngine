@@ -8,6 +8,7 @@
 #include <ruvia/db_pg_query.h>
 #include <ruvia/db_query.h>
 #include <ruvia/db_repository.h>
+#include <ruvia/entity_interop.h>
 
 #include "service/common/database/expression.h"
 #include "service/common/http/http.h"
@@ -42,9 +43,8 @@ ruvia::db_expr displayName() {
 
 auto linkSelect(ruvia::db_executor database) {
     const auto endpoint = entities::LinkEntity::column<"endpoint">().to_expr();
-    const auto endpointPort = ruvia::db_expr::coalesce({ ruvia::db_expr::null_if(ruvia::pg_expr::json_get_text(endpoint, "port"), ruvia::db_expr::value("")), ruvia::db_expr::value("0") });
     auto queryBuilder = database.repository<entities::LinkEntity>().query_builder();
-    queryBuilder.select({ { "id", sql::text(entities::LinkEntity::column<"id">().to_expr()) }, { "name", displayName() }, entities::LinkEntity::column<"protocol">().select(), { "mode", ruvia::pg_expr::json_get_text(endpoint, "mode") }, { "ip", ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get_text(endpoint, "ip"), ruvia::db_expr::value("") }) }, { "port", endpointPort }, entities::LinkEntity::column<"status">().select(), { "created_by", sql::text(entities::LinkEntity::column<"created_by">().to_expr()) }, { "created_at", ruvia::db_expr::call("iot_utc_timestamp", { entities::LinkEntity::column<"created_at">().to_expr() }) }, { "updated_at", ruvia::db_expr::call("iot_utc_timestamp", { entities::LinkEntity::column<"updated_at">().to_expr() }) }, entities::LinkEntity::column<"execution">().select(), entities::LinkEntity::column<"edge_node_id">().coalesce_text(), entities::LinkEntity::column<"debug_enabled">().select(), { "endpoint", endpoint.cast(ruvia::db_data_type::text) } });
+    queryBuilder.select({ { "id", sql::text(entities::LinkEntity::column<"id">().to_expr()) }, { "name", displayName() }, entities::LinkEntity::column<"protocol">().select(), entities::LinkEntity::column<"status">().select(), { "created_by", sql::text(entities::LinkEntity::column<"created_by">().to_expr()) }, { "created_at", ruvia::db_expr::call("iot_utc_timestamp", { entities::LinkEntity::column<"created_at">().to_expr() }) }, { "updated_at", ruvia::db_expr::call("iot_utc_timestamp", { entities::LinkEntity::column<"updated_at">().to_expr() }) }, entities::LinkEntity::column<"execution">().select(), entities::LinkEntity::column<"edge_node_id">().coalesce_text(), entities::LinkEntity::column<"debug_enabled">().select(), { "endpoint", endpoint.cast(ruvia::db_data_type::text) } });
     return queryBuilder;
 }
 
@@ -99,23 +99,13 @@ ruvia::task<void> fillMany(service::middleware::RequestContext& c, ruvia::model_
         co_return;
     }
     const auto runtimes = co_await LinkRuntimeService::load(c, rows);
+    out.reserve(rows.size());
     for (std::size_t rowIndex = 0; rowIndex < rows.size(); ++rowIndex) {
         const auto& row = rows[rowIndex];
         const auto& runtime = runtimes[rowIndex];
-        auto& item = out.emplace_back();
-
-        item.set<"id">(row.get<"id">());
-        item.set<"name">(row.get<"name">());
-        item.set<"protocol">(row.get<"protocol">());
-        item.set<"status">(row.get<"status">());
+        auto& item = out.emplace_back(ruvia::from_entity<LinkItemDto>(row));
         item.set<"runtime">(LinkRuntimeService::describe(runtime));
-        item.set<"createdBy">(row.get<"created_by">());
-        item.set<"createdAt">(row.get<"created_at">());
-        item.set<"updatedAt">(row.get<"updated_at">());
-        item.set<"debugEnabled">(row.get<"debug_enabled">());
-        item.set<"execution">(row.get<"execution">());
-        item.set<"edgeNodeId">(row.get<"edge_node_id">());
-        item.set<"endpoint">(LinkTargetService::readEndpoint(row, runtime));
+        item.set<"endpointConfig">(LinkTargetService::readEndpoint(row, runtime));
     }
 }
 
@@ -211,9 +201,7 @@ ruvia::task<LinkItemDto> LinkQueryService::detail(service::middleware::RequestCo
     ruvia::model_boxed_array<LinkItemDto> items{};
     co_await fillMany(c, items, std::span(&*row, 1));
     if (!c.userId.empty()) {
-        const auto ownerId = items.front().get<"createdBy">() ? items.front().get<"createdBy">()->view() : std::string_view{};
-        const auto edgeNodeId = items.front().get<"edgeNodeId">() ? items.front().get<"edgeNodeId">()->view() : std::string_view{};
-        co_await requireLinkAccess(c, c.userId, id, ownerId, "read", edgeNodeId);
+        co_await requireLinkAccess(c, c.userId, id, row->get<"created_by">(), "read", row->get<"edge_node_id">());
     }
     co_return std::move(items.front());
 }

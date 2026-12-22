@@ -34,7 +34,7 @@ class ModelMigrationRoutes final {
     RUVIA_POST("/key", accept, ruvia::json_body<service::open_access::CreateAccessKeyBody>);
     RUVIA_PUT("/key", updateKey, ruvia::json_body<service::open_access::UpdateAccessKeyBody>);
     RUVIA_POST("/webhook", webhook, ruvia::json_body<service::open_access::CreateWebhookBody>);
-    RUVIA_PUT("/webhook", updateWebhook, ruvia::json_body<service::open_access::UpdateWebhookBody>);
+    RUVIA_PUT("/webhook", accept, ruvia::json_body<service::open_access::UpdateWebhookBody>);
     RUVIA_POST("/vpn", vpn, ruvia::json_body<service::vpn::VpnDesktopSelectionBody>);
     RUVIA_POST("/link", accept, service::middleware::ValidationErrorCodeMiddleware<10001, "name", 15002, "too_small">, ruvia::json_body<service::link::SaveLinkBody>);
     RUVIA_ROUTES_END
@@ -106,20 +106,6 @@ class ModelMigrationRoutes final {
         if (body.get<"timeoutSeconds">() != 5 || body.get<"skipTlsVerify">()) {
             throw std::runtime_error("webhook defaults changed");
         }
-        const auto& headers = body.get<"headers">();
-        const bool validHeaders = !headers || service::open_access::isWebhookHeaders(*headers);
-        if (!validHeaders) {
-            service::common::fail(19002, "非法 Header", 400);
-        }
-        co_return c.text("accepted");
-    }
-
-    ruvia::task<ruvia::http_response> updateWebhook(ruvia::context& c, const service::open_access::UpdateWebhookBody& body) {
-        const auto& headers = body.get<"headers">();
-        const bool validHeaders = !headers || service::open_access::isWebhookHeaders(*headers);
-        if (!validHeaders) {
-            service::common::fail(19002, "非法 Header", 400);
-        }
         co_return c.text("accepted");
     }
 
@@ -188,7 +174,7 @@ void testAccess(ruvia::test_app& app) {
     expect(app, ruvia::test_request::post("/model-migration/key").json("{}"), 400);
     expect(app, ruvia::test_request::put("/model-migration/key").json("{}"), 200, "unchanged");
     expect(app, ruvia::test_request::put("/model-migration/key").json(R"({"remark":null})"), 200, "cleared");
-    for (const auto invalid : { R"({"name":" "})", R"({"scopes":["admin"]})", R"({"deviceIds":["bad"]})", R"({"remark":false})" }) {
+    for (const auto invalid : { R"({"name":" "})", R"({"scopes":["admin"]})", R"({"deviceIds":[]})", R"({"deviceIds":["00000000-0000-7000-8000-000000000001","bad"]})", R"({"remark":false})" }) {
         expect(app, ruvia::test_request::put("/model-migration/key").json(invalid), 400);
     }
     const std::string fields = R"("accessKeyId":"00000000-0000-7000-8000-000000000001","name":"sink","url":"https://example.test/hook")";
@@ -207,8 +193,7 @@ void testAccess(ruvia::test_app& app) {
              R"({"X-!#$%&'*+.^_`|~":"ok"})",
              R"({"X-Long":"a value longer than the small string buffer"})",
              R"({"X-Empty":""})",
-             R"({"X-\u0045xample":"line\tvalue"})",
-             R"({"X-Test":"ok","X-Test":"again"})" }) {
+             R"({"X-\u0045xample":"line value"})" }) {
         expect(app, ruvia::test_request::post("/model-migration/webhook").json("{" + fields + ",\"headers\":" + headers + "}"), 200, "accepted");
         expect(app, ruvia::test_request::put("/model-migration/webhook").json("{\"headers\":" + std::string(headers) + "}"), 200, "accepted");
     }
@@ -245,6 +230,9 @@ void testAccess(ruvia::test_app& app) {
              R"({"X-IoT-Event":"custom"})",
              R"({"Ho\u0073t":"attacker"})",
              R"({"X-Test":"x\r\ny"})",
+             R"({"X-\u0045xample":"line\tvalue"})",
+             R"({"X-Test":"ok","X-Test":"again"})",
+             R"({"X-Test":"ok","x-\u0054est":"again"})",
              R"({"X-Test":3})",
              R"({"bad name":"x"})",
              R"({"":"x"})",

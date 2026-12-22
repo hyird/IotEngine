@@ -1,12 +1,14 @@
 #pragma once
 
 #include <asio/ssl.hpp>
-#include <chrono>
-#include <string>
+#include <cstddef>
+#include <optional>
+#include <span>
 #include <string_view>
-#include <utility>
-#include <vector>
 
+#include <ruvia/http1_client_response.h>
+#include <ruvia/http1_message_body.h>
+#include <ruvia/http_io_buffer.h>
 #include <ruvia/stop_token.h>
 #include <ruvia/task.h>
 
@@ -16,9 +18,31 @@ namespace service::access {
 
 struct OutboundTransport;
 
-bool managedWebhookHeader(std::string_view name, bool includeApplicationHeaders);
-
 WebhookUrl parseWebhookUrl(std::string_view value);
+
+// One POST exchange. After the request head and original body are written,
+// prepareRead() reuses the head buffer for the incremental response parser.
+class WebhookExchange final {
+  public:
+    WebhookExchange(const delivery::Target& target, const delivery::Delivery& delivery);
+
+    [[nodiscard]] std::string_view requestHead() const& noexcept { return buffer_.view(); }
+
+    [[nodiscard]] std::span<char> prepareRead();
+    [[nodiscard]] std::optional<DeliveryResponse> commitRead(std::size_t size, bool eof);
+
+    const WebhookUrl url;
+
+  private:
+    ruvia::http_io_buffer buffer_;
+    ruvia::http1_client_response_parser parser_;
+    std::optional<ruvia::http1_body_decoder> decoder_;
+    std::optional<ruvia::http_content_coding_field_result> contentCoding_;
+    DeliveryResponse response_;
+    std::size_t received_{};
+    std::size_t bodyBudget_{};
+    unsigned informational_{};
+};
 
 class WebhookClient final {
   public:
@@ -26,16 +50,8 @@ class WebhookClient final {
 
     [[nodiscard]] ruvia::task<DeliveryResponse> post(const delivery::Target& target, const delivery::Delivery& delivery, ruvia::stop_token stop);
     static asio::ssl::verify_mode tlsVerifyMode(bool skipTlsVerify) noexcept;
-    static DeliveryResponse parseResponse(std::string response);
-    static std::string request(const WebhookUrl& url, std::string_view body, const std::vector<std::pair<std::string, std::string>>& headers);
 
   private:
-    static std::string hostHeader(const WebhookUrl& url);
-    ruvia::task<DeliveryResponse>
-    exchangePlain(const WebhookUrl& url, const std::string& request, std::chrono::seconds timeout, const ruvia::stop_token& stop);
-
-    ruvia::task<DeliveryResponse>
-    exchangeTls(const WebhookUrl& url, const std::string& request, std::chrono::seconds timeout, bool skipTlsVerify, const ruvia::stop_token& stop);
     OutboundTransport& transport_;
 };
 

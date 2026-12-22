@@ -8,6 +8,8 @@
 
 namespace service::protocol::internal {
 
+MqttConfig mqttReportDevice(const ruvia::json_value& config);
+
 std::optional<common::MqttReportLayout> validateMqtt(const common::MqttReportPort& mqtt, const ruvia::json_value& config, const MqttPreviewBody* preview = nullptr);
 
 std::string validateMqttMessage(const common::MqttReportPort& mqtt, const MqttConfig& typed);

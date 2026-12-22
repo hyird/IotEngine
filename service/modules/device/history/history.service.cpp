@@ -130,7 +130,7 @@ ruvia::db_query DeviceHistoryService::query(std::string_view deviceId, std::stri
     return result;
 }
 
-ruvia::task<std::string> DeviceHistoryService::list(service::middleware::RequestContext& c, std::string_view id, const DeviceHistoryQuery& body) {
+ruvia::task<ruvia::json_value> DeviceHistoryService::list(service::middleware::RequestContext& c, std::string_view id, const DeviceHistoryQuery& body) {
     const auto& requestedPage = body.get<"page">();
     const auto& requestedPageSize = body.get<"pageSize">();
     if (static_cast<bool>(requestedPage) != static_cast<bool>(requestedPageSize)) {
@@ -142,22 +142,29 @@ ruvia::task<std::string> DeviceHistoryService::list(service::middleware::Request
     const auto page = requestedPage ? std::optional<Page>(Page{ .page = static_cast<std::int64_t>(*requestedPage), .pageSize = static_cast<std::int64_t>(*requestedPageSize) })
                                     : std::nullopt;
 
-    std::string payload{ "{\"list\":[],\"total\":0}" };
-    std::int64_t total = 0;
+    entities::DeviceHistoryPage result;
     try {
+        // 无 GROUP BY 的聚合查询即使没有采集记录也返回一行（list 为 []）。
         const auto rows = co_await db(c).query(query(id, start, end, page));
-        if (!rows.empty()) {
-            auto row = ruvia::decode_db_row<entities::DeviceHistoryPage>(rows.front());
-            total = row.get<"total">();
-            payload = std::move(row).take<"payload">();
-        }
+        result = ruvia::decode_db_row<entities::DeviceHistoryPage>(rows.front());
     } catch (const std::exception&) {
         service::common::fail(18002, "时间范围格式错误", 400);
     }
-    if (!page && total > kHistoryRangeRecordLimit) {
+    if (!page && result.get<"total">() > kHistoryRangeRecordLimit) {
         service::common::fail(18002, "所选时间范围内历史记录超过 " + std::to_string(kHistoryRangeRecordLimit) + " 条，请缩小时间范围", 400);
     }
-    co_return payload;
+    // The 50,000-row DB projection includes a JSON index as well as the wire bytes.
+    // Keep this larger budget local to history; request bodies retain their normal limits.
+    constexpr ruvia::model_parse_options historyBudget{
+        .max_array_elements_ = 1024 * 1024,
+        .max_representation_bytes_ = 256 * 1024 * 1024,
+        .max_scanned_tokens_ = 4 * 1024 * 1024,
+    };
+    auto payload = ruvia::json_value::parse(std::move(result).take<"payload">(), historyBudget);
+    if (!payload) {
+        service::common::fail(18002, "历史数据过大，请缩小时间范围或分页查询", 400);
+    }
+    co_return std::move(*payload);
 }
 
 } // namespace service::device

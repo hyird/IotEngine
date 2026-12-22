@@ -64,6 +64,7 @@
 #include "service/features/collector/ownership/ownership.runtime.h"
 #include "service/features/collector/packet/packet.processor.h"
 #include "service/features/collector/s7/s7.protocol.h"
+#include "service/features/collector/sample/sample.types.h"
 #include "service/features/collector/scheduling/scheduling.protocol.h"
 #include "service/features/collector/scheduling/scheduling.runtime.h"
 #include "service/features/collector/sl651/sl651.protocol.h"
@@ -1493,21 +1494,24 @@ void testAcquisitionCycle() {
     collector::ProtocolAction response;
     response.parsed.rawPayloads = { { 1, 2 } };
     response.parsed.rawPacketIds = { "ingress-1:frame:0" };
-    response.parsed.valuesJson = R"({"values":{"a":{"value":1}}})";
+    response.parsed.valuesJson = R"({"values":{"a":{"value":1},"a\"b":{"value":1.00e-4,"unit":"m\\s"},"latest":{"value":0}}})";
     (void)cycle.id("test-connection");
     cycle.observe(response, actions);
     const auto firstId = actions.back().parsed.rawPacketIds.front();
     require(actions.back().kind == collector::ProtocolActionKind::ObserveParsed, "partial cycle published a history record");
     response.parsed.rawPayloads = { { 3, 4 } };
     response.parsed.rawPacketIds = { "ingress-2:frame:1" };
-    response.parsed.valuesJson = R"({"values":{"b":{"value":2}}})";
+    response.parsed.valuesJson = R"({"values":{"b":{"value":2},"latest":{"value":null}}})";
     (void)cycle.id("test-connection");
     cycle.observe(response, actions);
     const auto secondId = actions.back().parsed.rawPacketIds.front();
     cycle.finish(actions);
     const auto& record = first(actions, collector::ProtocolActionKind::PublishParsed);
     require(record.kind == collector::ProtocolActionKind::PublishParsed && record.parsed.rawPayloads == std::vector<std::vector<std::uint8_t>>{ { 1, 2 }, { 3, 4 } } && record.parsed.rawPacketIds == std::vector<std::string>{ firstId, secondId } && firstId != secondId, "cycle lost response ordering or physical packet identity");
-    require(record.parsed.valuesJson.find("\"a\"") != std::string::npos && record.parsed.valuesJson.find("\"b\"") != std::string::npos, "cycle did not merge all parsed points");
+    const auto summary = ruvia::json_value::parse(record.parsed.valuesJson).value();
+    const auto points = summary.get<ruvia::model_map<ruvia::json_value>>("values").take_value();
+    require(points && points->size() == 4 && points->at("a").view() == R"({"value":1})" && points->at("b").view() == R"({"value":2})", "cycle did not merge all parsed points");
+    require(points->at("a\"b").view() == R"({"value":1.00e-4,"unit":"m\\s"})" && points->at("latest").view() == R"({"value":null})", "cycle changed a point token or lost the latest value");
     actions.clear();
     (void)cycle.id("test-connection");
     cycle.observe(response, actions);
@@ -1533,6 +1537,9 @@ void testModbusTypesAndPriority() {
     element.byteOrder = "BIG_ENDIAN";
     const std::array<std::uint8_t, 8> maximum{ 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
     require(collector::register_value::numericJson(maximum, element) == "18446744073709551615", "Modbus UINT64 lost integer precision");
+    element.decimals = 2;
+    require(collector::register_value::numericJson(maximum, element) == "18446744073709551615", "Modbus rounded a 64-bit integer through floating point");
+    element.decimals = -1;
     element.dataType = "UINT32";
     element.byteOrder = "BIG_ENDIAN_BYTE_SWAP";
     const std::array<std::uint8_t, 4> bigSwap{ 0x34, 0x12, 0x78, 0x56 };
@@ -1623,7 +1630,8 @@ void testModbusAllDataTypesAndByteOrders() {
     scaled.byteOrder = "BIG_ENDIAN";
     scaled.decimals = 1;
     const std::array<std::uint8_t, 2> raw{ 0x04, 0xD2 };
-    require(collector::register_value::numericJson(raw, scaled) == "1234.0", "Modbus native numeric value must remain unscaled");
+    const auto numeric = collector::register_value::numericJson(raw, scaled);
+    require(numeric && ruvia::parse_json<double>(*numeric).value() == 1234.0, "Modbus native numeric value must remain unscaled");
 }
 
 void testModbusAllFunctionCodes(bool tcp) {
@@ -2107,12 +2115,13 @@ void testS7AllDataTypes() {
         const auto decoded = collector::s7::detail::decodeJson(current.bytes, element);
         require(decoded && *decoded == current.expected, "S7 data type matrix failed");
     }
-    // STRING 按 JSON 规范转义：控制字符短转义或 \u00xx，非法 UTF-8 字节 \u00xx 小写，合法 UTF-8 原样保留，NUL 截断。
+    // STRING 保留控制字符和合法 UTF-8，非法序列由 Ruvia 替换，NUL 截断。
     collector::ElementDefinition text;
     text.dataType = "STRING";
     const std::vector<std::uint8_t> textBytes{ 'A', 0x01, '\n', 0xC0, '"', '\\', 0xE4, 0xB8, 0xAD, 0x00, 'Z' };
     const auto escaped = collector::s7::detail::decodeJson(textBytes, text);
-    require(escaped && *escaped == "\"A\\u0001\\n\\u00c0\\\"\\\\中\"", "S7 string did not produce valid JSON escapes");
+    const auto decoded = ruvia::parse_json<ruvia::model_string>(escaped.value());
+    require(decoded && decoded->view() == "A\x01\n\uFFFD\"\\中", "S7 string did not produce valid JSON escapes");
 }
 
 void testProtocolJsonEscaping() {
@@ -2124,8 +2133,11 @@ void testProtocolJsonEscaping() {
     const std::array<std::uint8_t, 12> request{ 0, 1, 0, 0, 0, 6, 1, 3, 0, 0, 0, 1 };
     const std::array<std::uint8_t, 11> response{ 0, 1, 0, 0, 0, 5, 1, 3, 2, 0x12, 0x34 };
     const auto json = collector::modbus::Session::decodeRead(device, request, response);
-    require(ruvia::json_value::parse(json).value().is_object(), "Modbus values JSON is invalid");
-    require(json.find("\"name\":\"A\\u0001\\tB\\u00c0\\\"\"") != std::string::npos && json.find("\"unit\":\"\\u001f\"") != std::string::npos, "Modbus element text did not keep control characters and invalid UTF-8 as JSON escapes");
+    const auto report = ruvia::json_value::parse(json).value();
+    const auto points = report.get<ruvia::model_map<collector::SamplePoint>>("values").take_value();
+    require(points && points->contains("point"), "Modbus values JSON is invalid");
+    const auto& point = points->at("point");
+    require(point.get<"name">().view() == "A\x01\tB\uFFFD\"" && point.get<"unit">().view() == "\x1f", "Modbus must preserve control characters and replace invalid UTF-8");
 }
 
 struct CollectorTestWorker {
@@ -2245,6 +2257,39 @@ void testCollectorRuntimeOwners() {
             co_await scope.join();
             require(admitted && refused && events == std::vector<std::string>{ "open", "bytes", "close" }, "reentrant ingress bypassed backpressure, reordered close, or ran after stop");
             require(!queue.push(collector::IngressPacket{}), "stopped ingress admitted bytes");
+        }
+        {
+            ruvia::task_group scope(worker);
+            std::vector<std::string> consumed;
+            collector::IngressQueue queue(
+                scope,
+                [&](collector::IngressPacket packet) -> ruvia::task<void> {
+                    if (packet.messageId == "bad") {
+                        throw std::runtime_error("packet rejected");
+                    }
+                    consumed.push_back(std::move(packet.messageId));
+                    co_return;
+                },
+                {}
+            );
+            const auto firstAccepted = queue.push(collector::IngressPacket{ .messageId = "bad" });
+            const auto nextAccepted = queue.push(collector::IngressPacket{ .messageId = "next" });
+            bool failed = false;
+            try {
+                co_await scope.join();
+            } catch (const std::runtime_error& error) {
+                failed = std::string_view(error.what()) == "packet rejected";
+            }
+            require(firstAccepted && nextAccepted && failed && consumed == std::vector<std::string>{ "next" }, "failed ingress handler stranded the next packet or hid its error");
+            for (int i = 0; i < 2; ++i) {
+                bool rejected = false;
+                try {
+                    (void)queue.push(collector::IngressPacket{ .messageId = "closed" });
+                } catch (const std::logic_error&) {
+                    rejected = true;
+                }
+                require(rejected, "failed ingress spawn left the queue marked as running");
+            }
         }
         const service::common::WorkerIdentity identity{ "instance", 3, 4, kChannels };
         {

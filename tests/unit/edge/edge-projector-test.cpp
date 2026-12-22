@@ -1,8 +1,11 @@
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+
+#include <ruvia/model_json.h>
 
 #include "service/features/edge/edge.protocol.h"
 
@@ -24,7 +27,15 @@ void testBooleanProjection() {
     require(TelemetryValues::scalarText(value) == "1", "edge BOOL true is not projected as 1");
     value.set_bool_value(false);
     require(TelemetryValues::scalarText(value) == "0", "edge BOOL false is not projected as 0");
-    require(TelemetryValues::scalarJson(value) == "0", "edge BOOL JSON is not projected as 0");
+    pb::TelemetryRecord record;
+    auto* relay = record.add_values();
+    relay->set_element_id("relay");
+    *relay->mutable_value() = value;
+    const auto projected = ruvia::json_value::parse(TelemetryValues::telemetryJson(record));
+    require(projected && projected->visit_pointer("/values/relay/value", [](const ruvia::json_value& reading) {
+        require(reading.get<int>() == 0, "edge BOOL JSON is not projected as 0");
+    }),
+            "edge BOOL reading is missing");
 }
 
 // Projected telemetry retains each point's reported data type.
@@ -33,11 +44,65 @@ void testTelemetryDataType() {
     record.set_protocol(pb::PROTOCOL_MODBUS);
     auto* item = record.add_values();
     item->set_element_id("temperature");
+    item->mutable_value()->set_kind(pb::VALUE_DOUBLE);
     item->mutable_value()->set_double_value(21.5);
-    const auto json = TelemetryValues::telemetryJson(record);
-    const auto expected = ",\"dataType\":\"" + TelemetryValues::scalarKind(item->value()) + "\"";
-    require(json.find("\"temperature\"") != std::string::npos, "telemetry JSON omits the element");
-    require(json.find(expected) != std::string::npos, "edge telemetry does not retain point data types");
+    const auto projected = ruvia::json_value::parse(TelemetryValues::telemetryJson(record));
+    require(projected && projected->visit_pointer("/values/temperature", [](const ruvia::json_value& point) {
+        const auto type = point.get<ruvia::model_string>("dataType").take_value();
+        require(type && type->view() == "DOUBLE", "edge telemetry does not retain point data types");
+    }),
+            "telemetry JSON omits the element");
+}
+
+void testDerivedScalarTokens() {
+    pb::TelemetryRecord record;
+    auto* point = record.add_values();
+    point->set_element_id("point\"\\\n");
+    point->set_derived(true);
+    point->set_hidden(true);
+    point->mutable_value()->set_string_value("line\n\"quoted\"");
+    auto* missing = record.add_values();
+    missing->set_element_id("missing");
+    auto* invalid = record.add_values();
+    invalid->set_element_id("invalid");
+    invalid->mutable_value()->set_double_value(std::numeric_limits<double>::infinity());
+    const auto projected = ruvia::json_value::parse(TelemetryValues::telemetryJson(record));
+    require(projected && projected->visit_pointer("/values/point\"\\\n", [](const ruvia::json_value& reading) {
+        const auto value = reading.get<ruvia::model_string>("value").take_value();
+        const auto token = reading.get<ruvia::model_string>("value_text").take_value();
+        require(value && value->view() == "line\n\"quoted\"", "escaped reading changed");
+        require(token && token->view() == R"("line\n\"quoted\"")", "derived text must contain the original JSON token");
+        require(reading.get<bool>("visible").take_value() == false, "hidden derived reading was exposed");
+    }),
+            "escaped point ID changed");
+    for (const auto path : { "/values/missing/value", "/values/invalid/value" }) {
+        require(projected->visit_pointer(path, [](const ruvia::json_value& reading) {
+            require(reading.is_null(), "missing or non-finite readings must be JSON null");
+        }),
+                "missing or non-finite value field was omitted");
+    }
+}
+
+void testDecimalTokens() {
+    pb::TelemetryRecord record;
+    auto* point = record.add_values();
+    point->set_element_id("meter");
+    point->set_derived(true);
+    point->mutable_value()->set_decimal_value("-1234567890123456789.000");
+    const auto projected = ruvia::json_value::parse(TelemetryValues::telemetryJson(record));
+    require(projected && projected->visit_pointer("/values/meter/value", [](const ruvia::json_value& reading) {
+        require(reading.is_number() && reading.view() == "-1234567890123456789.000", "meter decimal lost precision or scale");
+    }),
+            "meter point is missing");
+    for (const auto invalid : { "01", "1.", "1e2", " 1", "0,null", "123456789012345678901234567890123" }) {
+        point->mutable_value()->set_decimal_value(invalid);
+        try {
+            (void)TelemetryValues::telemetryJson(record);
+        } catch (const std::invalid_argument&) {
+            continue;
+        }
+        throw std::runtime_error("invalid meter decimal accepted");
+    }
 }
 
 void testCommandReadbackProjection() {
@@ -81,6 +146,8 @@ int main() {
     try {
         testBooleanProjection();
         testTelemetryDataType();
+        testDerivedScalarTokens();
+        testDecimalTokens();
         testCommandReadbackProjection();
         testPacketBytes();
         std::cout << "edge projector tests passed\n";

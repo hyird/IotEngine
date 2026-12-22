@@ -21,9 +21,9 @@ class AccessKeyService final {
     [[nodiscard]] static Credential issue();
     static ruvia::task<std::string> list(service::middleware::RequestContext& c);
     static ruvia::task<std::string> deviceOptions(service::middleware::RequestContext& c);
-    static ruvia::task<std::string> create(service::middleware::RequestContext& c, const CreateAccessKeyBody& payload);
+    static ruvia::task<CreatedAccessKey> create(service::middleware::RequestContext& c, const CreateAccessKeyBody& payload);
     static ruvia::task<void> update(service::middleware::RequestContext& c, std::string_view id, const UpdateAccessKeyBody& payload);
-    static ruvia::task<std::string> rotate(service::middleware::RequestContext& c, std::string_view id);
+    static ruvia::task<RotatedAccessKey> rotate(service::middleware::RequestContext& c, std::string_view id);
     static ruvia::task<void> remove(service::middleware::RequestContext& c, std::string_view id);
 };
 

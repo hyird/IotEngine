@@ -16,6 +16,7 @@
 #include <ruvia/db_client.h>
 #include <ruvia/db_installer.h>
 #include <ruvia/db_migration.h>
+#include <ruvia/http_client_types.h>
 #include <ruvia/http_error.h>
 #include <ruvia/redis_executor.h>
 #include <ruvia/task.h>
@@ -42,6 +43,7 @@
 #include "service/middleware/validation.h"
 #include "service/modules/system/auth/auth.controller.h"
 #include "service/modules/system/identity/identity.service.h"
+#include "service/utils/network.h"
 
 namespace {
 
@@ -269,6 +271,9 @@ void configureServer(
         app.install(ruvia::use_http_client({
             .alias_ = "link-public-ip",
             .base_url_ = process.publicIpEndpoint,
+            .address_validator_ = std::make_shared<const ruvia::http_client_address_validator>([allowPrivate = process.allowPrivateOutbound](const ruvia::ip_address& address, ruvia::port_number) noexcept {
+                return service::utils::network::isAllowedOutboundAddress(address, allowPrivate);
+            }),
             .max_response_bytes_ = 64U * 1024U,
             .user_agent_ = "curl/8.0",
         }));

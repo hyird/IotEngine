@@ -10,6 +10,7 @@
 
 #include <ruvia/asio_bridge.h>
 #include <ruvia/blocking_pool.h>
+#include <ruvia/operation_abort.h>
 #include <ruvia/operation_options.h>
 #include <ruvia/worker_timer.h>
 
@@ -71,9 +72,15 @@ class SocketWatch final {
     }
 
     ruvia::task<void> wait(Interest interest, const ruvia::stop_token& stop, ruvia::operation_deadline deadline = {}) {
-        if (stop.stop_requested() || deadline.expired()) {
-            throw std::runtime_error("PostgreSQL wait cancelled or expired");
-        }
+        const auto guard = ruvia::operation_abort_guard::bind<&SocketWatch::cancel>(
+            aborts_,
+            worker_,
+            { .timeout_ = deadline.timeout(), .stop_token_ = stop },
+            *this,
+            "PostgreSQL socket wait"
+        );
+        // An already requested stop can be delivered inline while arming.
+        guard.throw_if_interrupted();
 #ifdef _WIN32
         const bool writing = interest == Interest::Write;
         const auto event = watch_.native_handle();
@@ -96,19 +103,6 @@ class SocketWatch final {
         if (count != 0 && !WSASetEvent(event)) {
             throw std::system_error(WSAGetLastError(), std::system_category());
         }
-#endif
-        ruvia::worker_timer_registration timeout;
-        if (const auto end = deadline.deadline(); end && !timeout.schedule(worker_, *end, [this](ruvia::worker_timer_status) noexcept {
-                cancel();
-            })) {
-            throw std::runtime_error("PostgreSQL wait stopped");
-        }
-        // Only the worker-local lease group requests this stop, never the
-        // process stop source. Join waits for Asio's cancellation completion.
-        const auto registration = stop.register_callback([this]() noexcept {
-            cancel();
-        });
-#ifdef _WIN32
         const auto completion = co_await ruvia::async_asio(worker_, [this](auto handler) {
             watch_.async_wait(std::move(handler));
         });
@@ -117,11 +111,16 @@ class SocketWatch final {
             watch_.async_wait(interest == Interest::Write ? watch_.wait_write : watch_.wait_read, std::move(handler));
         });
 #endif
+        guard.throw_if_interrupted();
         if (completion.failed()) {
             throw std::system_error(completion.code(), "PostgreSQL socket wait");
         }
-        if (stop.stop_requested() || deadline.expired()) {
-            throw std::runtime_error("PostgreSQL wait cancelled or expired");
+        // Readiness may be queued before the deadline callback but resume late.
+        if (deadline.expired()) {
+            ruvia::operation_abort_guard::throw_cause(ruvia::operation_abort_cause::timed_out, "PostgreSQL socket wait");
+        }
+        if (stop.stop_requested()) {
+            ruvia::operation_abort_guard::throw_cause(ruvia::operation_abort_cause::cancelled, "PostgreSQL socket wait");
         }
     }
 
@@ -132,6 +131,7 @@ class SocketWatch final {
     }
 
     const ruvia::worker_ref& worker_;
+    ruvia::operation_abort_source aborts_;
 #ifdef _WIN32
     asio::windows::object_handle watch_;
     SOCKET socket_{};

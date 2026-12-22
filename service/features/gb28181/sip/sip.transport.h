@@ -3,7 +3,6 @@
 #include <array>
 #include <asio/ip/tcp.hpp>
 #include <asio/ip/udp.hpp>
-#include <asio/steady_timer.hpp>
 #include <atomic>
 #include <chrono>
 #include <deque>
@@ -11,12 +10,14 @@
 #include <map>
 #include <memory>
 #include <optional>
-#include <queue>
+#include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
-#include <vector>
+#include <utility>
 
 #include <ruvia/event_loop_ref.h>
+#include <ruvia/worker_timer.h>
 
 #include "service/common/types/uuid.h"
 #include "service/features/gb28181/device/device.protocol.h"
@@ -120,18 +121,18 @@ class SipServer : public std::enable_shared_from_this<SipServer> {
         ViewerLease,
         AuthNonce,
         TcpIdle,
+        UdpRetry,
+        TcpRetry,
     };
 
-    struct Deadline {
-        std::chrono::steady_clock::time_point at;
-        DeadlineKind kind{ DeadlineKind::Catalog };
-        std::string key;
-        std::uint64_t generation{ 0 };
-    };
+    using Deadline = std::pair<DeadlineKind, std::string>;
+    using DeadlineView = std::pair<DeadlineKind, std::string_view>;
 
-    struct DeadlineLater {
-        bool operator()(const Deadline& left, const Deadline& right) const noexcept {
-            return left.at > right.at;
+    struct DeadlineLess {
+        using is_transparent = void;
+
+        bool operator()(DeadlineView left, DeadlineView right) const noexcept {
+            return left < right;
         }
     };
 
@@ -162,13 +163,17 @@ class SipServer : public std::enable_shared_from_this<SipServer> {
     std::shared_ptr<media::ZlmSdk> zlmSdk_;
     ViewerCountObserver viewerCountObserver_;
     media::ZlmSdk::OwnerIndex owner_{ media::ZlmSdk::kUnassignedOwner };
-    std::atomic_bool running_{ false };
+    enum class State { Stopped,
+                       Running,
+                       Stopping };
+    std::atomic<State> state_{ State::Stopped };
+
+    [[nodiscard]] bool running() const noexcept { return state_.load() == State::Running; }
+
     ruvia::event_loop_ref ioLoop_;
     std::unique_ptr<asio::ip::udp::socket> udpSocket_;
     std::unique_ptr<asio::ip::tcp::acceptor> tcpAcceptor_;
-    std::unique_ptr<asio::steady_timer> deadlineTimer_;
-    std::unique_ptr<asio::steady_timer> udpRetryTimer_;
-    std::unique_ptr<asio::steady_timer> tcpRetryTimer_;
+    ruvia::event_loop_stop_registration stopRegistration_;
     std::array<char, 8192> udpBuffer_{};
     asio::ip::udp::endpoint udpRemote_;
     SipUnsupportedRequestGuard unsupportedRequestGuard_;
@@ -178,8 +183,7 @@ class SipServer : public std::enable_shared_from_this<SipServer> {
     std::map<std::string, PreviewSession> previewSessions_;
     std::map<std::string, std::string> previewViewers_;
     std::unordered_map<std::string, std::uint32_t> digestNonceCounts_;
-    std::unordered_map<std::string, std::uint64_t> deadlineGenerations_;
-    std::priority_queue<Deadline, std::vector<Deadline>, DeadlineLater> deadlines_;
+    std::map<Deadline, ruvia::worker_timer_registration, DeadlineLess> deadlines_;
 
     void startInLoop();
     void stopInLoop();
@@ -203,12 +207,9 @@ class SipServer : public std::enable_shared_from_this<SipServer> {
     void sendRequest(const std::string& request, const SipPeer& remote);
     std::optional<SipPeer> peerFromAddress(const std::string& remoteAddress) const;
     void scheduleCatalogQuery(const std::string& deviceId);
-    void scheduleDeadline(DeadlineKind kind, std::string key, std::chrono::milliseconds delay);
+    void scheduleDeadline(DeadlineKind kind, const std::string& key, std::chrono::milliseconds delay);
     void cancelDeadline(DeadlineKind kind, const std::string& key);
-    void armDeadlineTimer();
-    void processDeadlines(const std::error_code& error);
     void expireDeadline(const Deadline& deadline);
-    [[nodiscard]] static std::string deadlineKey(DeadlineKind kind, const std::string& key);
     void closeDeviceSessions(const std::string& deviceId);
     void invalidateDeviceInLoop(const std::string& deviceId, std::string reason, bool closeTransport);
     void closeDeviceTransport(const std::string& deviceId, const std::string& remoteAddress);

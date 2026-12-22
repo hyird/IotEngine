@@ -3,16 +3,17 @@
 #include <asio/ip/address.hpp>
 #include <optional>
 #include <set>
+#include <stdexcept>
 #include <system_error>
 #include <utility>
+
+#include <ruvia/model_json.h>
 
 #include "service/common/http/http.h"
 #include "service/common/security/secret_key.h"
 #include "service/modules/link/link.error.h"
 #include "service/modules/link/runtime/runtime.service.h"
-#include "service/utils/json.h"
 #include "service/utils/network.h"
-#include "service/utils/number.h"
 #include "service/utils/payload.h"
 
 namespace service::link {
@@ -45,33 +46,48 @@ bool isBrokerHost(const std::string& targetIp) {
     return true;
 }
 
-std::string jsonFieldText(const ruvia::json_value& object, std::string_view key, std::string_view fallback = {}) {
-    if (const auto s = object.get<ruvia::model_string>(key).take_value()) {
-        return std::string(s->view());
+// 持久化的密码是密文，长度可以超过请求模型对明文的限制。
+RUVIA_MODEL(StoredMqttConnection, RUVIA_REQUIRED_FIELD(clientId, ruvia::model_string), RUVIA_OPTIONAL_FIELD(username, ruvia::model_string), RUVIA_OPTIONAL_FIELD(password, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(keepAliveSeconds, std::int64_t));
+
+RUVIA_MODEL(StoredTarget, RUVIA_REQUIRED_FIELD(id, ruvia::model_string), RUVIA_REQUIRED_FIELD(name, ruvia::model_string), RUVIA_REQUIRED_FIELD(ip, ruvia::model_string), RUVIA_REQUIRED_FIELD(port, std::int64_t), RUVIA_REQUIRED_FIELD(status, ruvia::model_string), RUVIA_OPTIONAL_FIELD(mqtt, StoredMqttConnection));
+
+// TCP Client 的地址在 targets 中，持久化时可以省略顶层监听地址。
+constexpr auto kDefaultListenIp = RUVIA_DEFAULT(""){};
+constexpr auto kDefaultListenPort = RUVIA_DEFAULT(0){};
+RUVIA_MODEL(CollectorEndpoint, RUVIA_OPTIONAL_FIELD(transport, ruvia::model_string), RUVIA_REQUIRED_FIELD(mode, ruvia::model_string), RUVIA_OPTIONAL_FIELD(ip, ruvia::model_string, decltype(kDefaultListenIp)), RUVIA_OPTIONAL_FIELD(port, std::int64_t, decltype(kDefaultListenPort)), RUVIA_OPTIONAL_FIELD(targets, ruvia::model_array<StoredTarget>));
+
+CollectorEndpoint parseCollectorEndpoint(std::string_view json) {
+    // 持久化目标包含嵌套 MQTT 配置和密文。万级目标的模型表示超过默认 16 MiB；
+    // 保留数组和扫描限制，不放宽 HTTP 请求的解析预算。
+    constexpr ruvia::model_parse_options options{ .max_representation_bytes_ = 64 * 1024 * 1024 };
+    auto endpoint = ruvia::parse_json<CollectorEndpoint>(json, options);
+    if (!endpoint) {
+        throw std::runtime_error("invalid stored collector endpoint or model budget exceeded");
     }
-    if (const auto i = object.get<std::int64_t>(key).take_value()) {
-        return std::to_string(*i);
-    }
-    if (const auto b = object.get<bool>(key).take_value()) {
-        return *b ? "true" : "false";
-    }
-    return std::string(fallback);
+    return std::move(*endpoint);
 }
 
-std::int64_t toInt(std::string_view value) {
-    return static_cast<std::int64_t>(
-        service::utils::parseInt64(std::optional<std::string_view>{ value }).value_or(0)
-    );
-}
-
-void fillEndpointFromJson(LinkEndpointDto& endpoint, const ruvia::json_value& parsed) {
-    endpoint.set<"transport">(jsonFieldText(parsed, "transport"));
-    endpoint.set<"interfaceName">(jsonFieldText(parsed, "interface"));
-    endpoint.set<"baudRate">(toInt(jsonFieldText(parsed, "baud_rate", "9600")));
-    endpoint.set<"dataBits">(toInt(jsonFieldText(parsed, "data_bits", "8")));
-    endpoint.set<"stopBits">(toInt(jsonFieldText(parsed, "stop_bits", "1")));
-    endpoint.set<"parity">(jsonFieldText(parsed, "parity", "none"));
-    endpoint.set<"rs485">(jsonFieldText(parsed, "rs485", "false") == "true");
+LinkTargetDto maskedTarget(StoredTarget& stored, const entities::LinkRuntimeRecord& runtime) {
+    LinkTargetDto target{};
+    target.set<"runtime">(LinkRuntimeService::describe(runtime, stored.get<"id">().view()))
+        .set<"id">(std::move(stored).take<"id">())
+        .set<"name">(std::move(stored).take<"name">())
+        .set<"ip">(std::move(stored).take<"ip">())
+        .set<"port">(stored.get<"port">())
+        .set<"status">(std::move(stored).take<"status">());
+    if (auto mqtt = std::move(stored).take<"mqtt">()) {
+        const auto& password = mqtt->get<"password">();
+        auto& masked = target.ensure<"mqtt">();
+        masked.set<"clientId">(std::move(*mqtt).take<"clientId">())
+            .set<"hasPassword">(password && !password->view().empty());
+        if (auto username = std::move(*mqtt).take<"username">()) {
+            masked.set<"username">(std::move(*username));
+        }
+        if (const auto keepAlive = mqtt->get<"keepAliveSeconds">()) {
+            masked.set<"keepAliveSeconds">(*keepAlive);
+        }
+    }
+    return target;
 }
 
 } // namespace
@@ -152,16 +168,30 @@ void LinkTargetService::validateConfiguration(
 
 LinkEndpointDto LinkTargetService::readEndpoint(const entities::LinkDetails& row, const entities::LinkRuntimeRecord& runtime) {
     LinkEndpointDto endpoint{};
-    endpoint.set<"mode">(row.is_null<"mode">() ? std::string_view{} : std::string_view(row.get<"mode">()));
-    endpoint.set<"ip">(row.get<"ip">());
-    endpoint.set<"port">(row.get<"port">());
-    if (const auto parsed = ruvia::json_value::parse(row.get<"endpoint">()); parsed.has_value() && parsed.value().is_object()) {
-        endpoint.set<"targets">(loadTargetsFromJson(parsed.value(), runtime));
-        if (row.get<"execution">() == "edge") {
-            fillEndpointFromJson(endpoint, parsed.value());
-        }
+    auto& targets = endpoint.ensure<"targets">();
+    if (row.get<"execution">() == "edge") {
+        const auto settings = ruvia::parse_json<LinkEndpointBody>(row.get<"endpoint">()).value();
+        endpoint.set<"mode">(settings.get<"mode">() ? settings.get<"mode">()->view() : std::string_view{})
+            .set<"ip">(settings.get<"ip">() ? settings.get<"ip">()->view() : std::string_view{})
+            .set<"port">(settings.get<"port">().value_or(0))
+            .set<"transport">(settings.get<"transport">() ? settings.get<"transport">()->view() : std::string_view{})
+            .set<"interfaceName">(settings.get<"interfaceName">() ? settings.get<"interfaceName">()->view() : std::string_view{})
+            .set<"baudRate">(settings.get<"baudRate">().value_or(9600))
+            .set<"dataBits">(settings.get<"dataBits">().value_or(8))
+            .set<"stopBits">(settings.get<"stopBits">().value_or(1))
+            .set<"parity">(settings.get<"parity">() ? settings.get<"parity">()->view() : std::string_view("none"))
+            .set<"rs485">(settings.get<"rs485">().value_or(false));
     } else {
-        endpoint.set<"targets">(ruvia::model_boxed_array<LinkTargetDto>{});
+        auto settings = parseCollectorEndpoint(row.get<"endpoint">());
+        endpoint.set<"mode">(std::move(settings).take<"mode">())
+            .set<"ip">(std::move(settings).take<"ip">())
+            .set<"port">(settings.get<"port">());
+        if (auto entries = std::move(settings).take<"targets">()) {
+            targets.reserve(entries->size());
+            for (auto& stored : *entries) {
+                targets.push_back(maskedTarget(stored, runtime));
+            }
+        }
     }
     return endpoint;
 }
@@ -172,93 +202,45 @@ std::string LinkTargetService::mqttPasswordAad(std::string_view linkId, std::str
 
 std::map<std::string, std::string, std::less<>> LinkTargetService::extractStoredMqttPasswords(std::string_view endpointJson) {
     std::map<std::string, std::string, std::less<>> result;
-    const auto parsed = ruvia::json_value::parse(endpointJson);
-    if (!parsed.has_value() || !parsed.value().is_object()) {
-        return result;
-    }
-    const auto targetsVal = parsed.value().get<ruvia::json_value>("targets").take_value();
-    if (!targetsVal || !targetsVal->is_array()) {
-        return result;
-    }
-    (void)targetsVal->for_each_element([&](const ruvia::json_value& entry) {
-        if (!entry.is_object()) {
-            return true;
-        }
-        const auto targetId = jsonFieldText(entry, "id");
-        if (targetId.empty()) {
-            return true;
-        }
-        if (const auto mqttVal = entry.get<ruvia::json_value>("mqtt").take_value(); mqttVal && mqttVal->is_object()) {
-            if (const auto p = mqttVal->get<ruvia::model_string>("password").take_value(); p && !p->view().empty()) {
-                result.insert_or_assign(targetId, std::string(p->view()));
+    auto endpoint = parseCollectorEndpoint(endpointJson);
+    if (auto targets = std::move(endpoint).take<"targets">()) {
+        for (auto& target : *targets) {
+            auto mqtt = std::move(target).take<"mqtt">();
+            if (!mqtt || target.get<"id">().view().empty()) {
+                continue;
+            }
+            if (auto password = std::move(*mqtt).take<"password">(); password && !password->view().empty()) {
+                result.insert_or_assign(std::move(target).take<"id">().take_string(), std::move(*password).take_string());
             }
         }
-        return true;
-    });
+    }
     return result;
 }
 
-ruvia::model_boxed_array<LinkTargetDto> LinkTargetService::loadTargetsFromJson(const ruvia::json_value& parsed, const entities::LinkRuntimeRecord& runtime) {
-    ruvia::model_boxed_array<LinkTargetDto> result{};
-    const auto targetsVal = parsed.get<ruvia::json_value>("targets").take_value();
-    if (!targetsVal || !targetsVal->is_array()) {
-        return result;
-    }
-    (void)targetsVal->for_each_element([&](const ruvia::json_value& entry) {
-        if (!entry.is_object()) {
-            return true;
-        }
-        const auto targetId = jsonFieldText(entry, "id");
-        auto& target = result.emplace_back();
-        if (const auto mqttVal = entry.get<ruvia::json_value>("mqtt").take_value(); mqttVal && mqttVal->is_object()) {
-            MqttConnectionDto mqtt{};
-            mqtt.set<"clientId">(jsonFieldText(*mqttVal, "clientId"));
-            if (const auto u = mqttVal->get<ruvia::model_string>("username").take_value()) {
-                mqtt.set<"username">(u->view());
-            }
-            const auto p = mqttVal->get<ruvia::model_string>("password").take_value();
-            mqtt.set<"hasPassword">(p && !p->view().empty());
-            if (const auto k = mqttVal->get<std::int64_t>("keepAliveSeconds").take_value()) {
-                mqtt.set<"keepAliveSeconds">(*k);
-            }
-            target.set<"mqtt">(std::move(mqtt));
-        }
-        target.set<"id">(targetId)
-            .set<"name">(jsonFieldText(entry, "name"))
-            .set<"ip">(jsonFieldText(entry, "ip"))
-            .set<"port">(toInt(jsonFieldText(entry, "port", "0")))
-            .set<"status">(jsonFieldText(entry, "status"))
-            .set<"runtime">(LinkRuntimeService::describe(runtime, targetId));
-        return true;
-    });
-    return result;
-}
-
-void LinkTargetService::appendTargets(
-    std::string& result,
+std::string LinkTargetService::serializeEndpoint(
+    std::string_view mode,
+    std::string_view ip,
+    std::int64_t port,
     const ruvia::model_array<LinkTargetBody>& targets,
     std::string_view masterKey,
     std::string_view linkId,
     const std::map<std::string, std::string, std::less<>>* existingPasswords
 ) {
-    result.push_back('[');
-    const auto start = result.size();
+    CollectorEndpoint endpoint{};
+    endpoint.set<"transport">("tcp").set<"mode">(mode).set<"ip">(mode == "TCP Server" ? ip : std::string_view{}).set<"port">(mode == "TCP Server" ? port : 0);
+    auto& entries = endpoint.ensure<"targets">();
+    if (mode != "TCP Client") {
+        return ruvia::to_json(endpoint);
+    }
+    entries.reserve(targets.size());
     for (const auto& target : targets) {
-        if (result.size() > start) {
-            result.push_back(',');
-        }
-        result += "{\"id\":\"";
-        service::utils::appendJsonEscaped(result, target.get<"id">().view());
-        result += "\",\"name\":\"";
-        service::utils::appendJsonEscaped(result, target.get<"name">().view());
-        result += "\",\"ip\":\"";
-        service::utils::appendJsonEscaped(result, target.get<"ip">().view());
-        result += "\",\"port\":" +
-            std::to_string(static_cast<std::int64_t>(target.get<"port">()));
-        result += ",\"status\":\"";
         const auto& status = target.get<"status">();
-        service::utils::appendJsonEscaped(result, status ? status->view() : "enabled");
-        result.push_back('"');
+        auto& entry = entries.emplace_back();
+        entry.set<"id">(target.get<"id">())
+            .set<"name">(target.get<"name">())
+            .set<"ip">(target.get<"ip">())
+            .set<"port">(target.get<"port">())
+            .set<"status">(status ? status->view() : "enabled");
         if (const auto& mqtt = target.get<"mqtt">()) {
             const auto targetId = target.get<"id">().view();
             std::string storedPassword;
@@ -273,46 +255,18 @@ void LinkTargetService::appendTargets(
                     storedPassword = existing->second;
                 }
             }
-            MqttConnectionBody stored{};
-            stored.set<"clientId">(mqtt->get<"clientId">().view());
+            auto& stored = entry.ensure<"mqtt">();
+            stored.set<"clientId">(mqtt->get<"clientId">())
+                .set<"keepAliveSeconds">(mqtt->get<"keepAliveSeconds">());
             if (const auto& username = mqtt->get<"username">()) {
-                stored.set<"username">(username->view());
+                stored.set<"username">(*username);
             }
             if (!storedPassword.empty()) {
-                stored.set<"password">(storedPassword);
+                stored.set<"password">(std::move(storedPassword));
             }
-            stored.set<"keepAliveSeconds">(mqtt->get<"keepAliveSeconds">());
-            result += ",\"mqtt\":";
-            const auto json = ruvia::to_json(stored);
-            result.append(json.data(), json.size());
         }
-        result.push_back('}');
     }
-    result.push_back(']');
-}
-
-std::string LinkTargetService::serializeEndpoint(
-    std::string_view mode,
-    std::string_view ip,
-    std::int64_t port,
-    const ruvia::model_array<LinkTargetBody>& targets,
-    std::string_view masterKey,
-    std::string_view linkId,
-    const std::map<std::string, std::string, std::less<>>* existingPasswords
-) {
-    std::string result = "{\"transport\":\"tcp\",\"mode\":\"";
-    service::utils::appendJsonEscaped(result, mode);
-    result += "\",\"ip\":\"";
-    service::utils::appendJsonEscaped(result, mode == "TCP Server" ? ip : "");
-    result += "\",\"port\":" + std::to_string(mode == "TCP Server" ? port : 0);
-    result += ",\"targets\":";
-    if (mode == "TCP Client") {
-        appendTargets(result, targets, masterKey, linkId, existingPasswords);
-    } else {
-        result += "[]";
-    }
-    result.push_back('}');
-    return result;
+    return ruvia::to_json(endpoint);
 }
 
 } // namespace service::link

@@ -1,6 +1,7 @@
 #include "service/modules/device/share/share.service.h"
 
 #include <array>
+#include <cstdint>
 #include <functional>
 #include <set>
 #include <string>
@@ -13,6 +14,7 @@
 #include <ruvia/db_pg_repository.h>
 #include <ruvia/db_query.h>
 #include <ruvia/db_repository.h>
+#include <ruvia/entity_interop.h>
 #include <ruvia/model_json.h>
 
 #include "service/common/database/advisory_lock.h"
@@ -32,6 +34,8 @@ namespace service::device {
 namespace {
 
 namespace sql = service::common::database;
+
+RUVIA_MODEL(ShareAuditDetails, RUVIA_REQUIRED_FIELD(share_count, std::uint64_t));
 
 constexpr std::string_view kSubjectTypeColumn = "subject_type";
 constexpr std::string_view kSubjectIdColumn = "subject_id";
@@ -60,8 +64,9 @@ void selectShares(auto& queryBuilder, const ruvia::db_query& shares) {
 
 ruvia::model_boxed_array<DeviceShareItemDto> shareItems(const ruvia::entity_rows<entities::DeviceShare>& rows) {
     ruvia::model_boxed_array<DeviceShareItemDto> result{};
+    result.reserve(rows.size());
     for (const auto& row : rows) {
-        result.emplace_back().set<"id">(row.get<"id">()).set<"subjectType">(row.get<"subject_type">()).set<"subjectId">(row.get<"subject_id">()).set<"subjectName">(row.get<"subject_name">()).set<"accessLevel">(row.get<"access_level">()).set<"sourceType">(row.get<"source_type">()).set<"sourceGroupId">(row.get<"source_group_id">()).set<"sourceGroupName">(row.get<"source_group_name">()).set<"inherited">(row.get<"inherited">()).set<"createdAt">(row.get<"created_at">()).set<"updatedAt">(row.get<"updated_at">());
+        result.push_back(ruvia::from_entity<DeviceShareItemDto>(row));
     }
     return result;
 }
@@ -78,8 +83,9 @@ ruvia::task<ruvia::model_boxed_array<DeviceShareTargetDto>> loadShareTargets(ser
         .add_order_by(ruvia::db_expr::table_column("share_target", kSubjectIdColumn));
     const auto rows = co_await queryBuilder.get_many<entities::DeviceShareTarget>();
     ruvia::model_boxed_array<DeviceShareTargetDto> result{};
+    result.reserve(rows.size());
     for (const auto& row : rows) {
-        result.emplace_back().set<"subjectType">(row.get<"subject_type">()).set<"subjectId">(row.get<"subject_id">()).set<"subjectName">(row.get<"subject_name">());
+        result.push_back(ruvia::from_entity<DeviceShareTargetDto>(row));
     }
     co_return result;
 }
@@ -139,7 +145,9 @@ ruvia::task<void> replaceResourceShares(
     const std::vector<auth::ResourceAcl::Share>& shares
 ) {
     co_await auth::ResourceAcl::replaceShares(transaction, uuidState, resourceType, resourceId, actorUserId, shares);
-    const auto details = "{\"share_count\":" + std::to_string(shares.size()) + "}";
+    ShareAuditDetails audit{};
+    audit.set<"share_count">(shares.size());
+    const auto details = ruvia::to_json(audit);
     co_await service::audit::recordSuccess(transaction, uuidState, actorUserId, auditAction, resourceType, resourceId, details);
 }
 

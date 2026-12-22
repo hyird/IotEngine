@@ -6,6 +6,8 @@
 
 namespace service::collector::modbus {
 
+RUVIA_MODEL(ModbusValues, RUVIA_REQUIRED_FIELD_NAME("function_code", functionCode, std::uint8_t), RUVIA_REQUIRED_FIELD(values, ruvia::model_map<SamplePoint>));
+
 auto Session::decodeRead(const DeviceDefinition& device, std::span<const std::uint8_t> requestWire, std::span<const std::uint8_t> responseWire) -> std::string {
     const bool tcp = device.modbusMode == "TCP";
     const auto request = requestDescriptor(requestWire, tcp);
@@ -952,12 +954,11 @@ auto Session::parsedAction(const ProtocolInput& input, const DeviceDefinition& d
 }
 
 auto Session::valuesJson(const DeviceDefinition& device, const ResponseFrame& frame, const RequestDescriptor& request) -> std::string {
-    std::ostringstream json;
-    json << "{\"function_code\":" << static_cast<unsigned>(frame.functionCode)
-         << ",\"values\":{";
+    ModbusValues report;
+    report.set<"functionCode">(frame.functionCode);
+    auto& values = report.ensure<"values">();
     const auto data = frame.data.empty() ? std::span<const std::uint8_t>{}
                                          : std::span<const std::uint8_t>(frame.data).subspan(1);
-    bool first = true;
     for (const auto& element : device.elements) {
         const bool sameType =
             (frame.functionCode == 1 && element.registerType == "COIL") ||
@@ -978,7 +979,7 @@ auto Session::valuesJson(const DeviceDefinition& device, const ResponseFrame& fr
             if (bitOffset / 8 >= data.size()) {
                 continue;
             }
-            numeric = (data[bitOffset / 8] & (1U << (bitOffset % 8))) != 0 ? "1" : "0";
+            numeric = ruvia::to_json((data[bitOffset / 8] & (1U << (bitOffset % 8))) != 0 ? 1 : 0);
         } else {
             const auto offset =
                 static_cast<std::size_t>(element.address - request.startAddress) * 2;
@@ -992,16 +993,12 @@ auto Session::valuesJson(const DeviceDefinition& device, const ResponseFrame& fr
         if (!numeric) {
             continue;
         }
-        if (!first) {
-            json << ',';
-        }
-        first = false;
-        json << '\"' << service::utils::jsonEscape(element.id) << "\":{\"name\":\""
-             << service::utils::jsonEscape(element.name) << "\",\"value\":" << *numeric
-             << ",\"unit\":\"" << service::utils::jsonEscape(element.unit) << "\"}";
+        values.insert_or_assign(element.id)
+            .set<"name">(element.name)
+            .set<"value">(ruvia::json_value::parse(std::move(*numeric)).value())
+            .set<"unit">(element.unit);
     }
-    json << "}}";
-    return json.str();
+    return ruvia::to_json(report);
 }
 
 } // namespace service::collector::modbus

@@ -4,6 +4,7 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <initializer_list>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -15,6 +16,7 @@
 #include <ruvia/db_installer.h>
 #include <ruvia/db_pg_repository.h>
 #include <ruvia/db_repository.h>
+#include <ruvia/entity_interop.h>
 #include <ruvia/model_json.h>
 #include <ruvia/redis_executor.h>
 
@@ -75,6 +77,15 @@ class LoginRateLimiter final {
     }
 };
 
+std::string fixedGrantActions(std::initializer_list<std::string_view> actions) {
+    ruvia::model_array<ruvia::model_string> list;
+    list.reserve(actions.size());
+    for (const auto action : actions) {
+        list.emplace_back(action);
+    }
+    return ruvia::to_json(list);
+}
+
 using Revocation = service::system::entities::OutboxEventEntity;
 
 Revocation sessionRevocation(service::common::UuidV7State& state, std::string_view id) {
@@ -85,7 +96,6 @@ Revocation sessionRevocation(service::common::UuidV7State& state, std::string_vi
     event.set<"aggregate_id">(id);
     event.set<"action">("revoke");
     event.set<"schema_version">(1);
-    event.set<"payload">("{}");
     event.set<"lane">(0);
     return event;
 }
@@ -392,8 +402,10 @@ ruvia::task<void> ResourceAcl::replaceShares(ruvia::db_transaction& tx, service:
         .and_where(Grant::column<"resource_id">() == resourceId)
         .and_where(ruvia::db_expr(ruvia::pg_column<Grant, "actions">().json_has_key("manage")).is_false());
     (void)co_await removeBuilder.execute();
+    static const auto viewActions = fixedGrantActions({ "read" });
+    static const auto operateActions = fixedGrantActions({ "read", "control" });
     for (const auto& share : shares) {
-        const std::string_view actions = share.accessLevel == "operate" ? R"(["read","control"])" : R"(["read"])";
+        const auto& actions = share.accessLevel == "operate" ? operateActions : viewActions;
         co_await upsertGrantRow<ruvia::db_transaction&>(tx, uuidState, share.subjectType == "user" ? "user" : "dept", share.subjectId, resourceType, resourceId, actions, actorUserId);
     }
 }
@@ -408,6 +420,7 @@ ruvia::task<void> ResourceAcl::grantCreatorManage(
     if (!ruvia::uuid::try_parse(actorUserId) || resourceId.empty() || !isSupportedResourceType(resourceType)) {
         co_return;
     }
+    static const auto creatorActions = fixedGrantActions({ "read", "write", "control", "share", "manage" });
     co_await upsertGrantRow<ruvia::db_transaction&>(
         tx,
         uuidState,
@@ -415,7 +428,7 @@ ruvia::task<void> ResourceAcl::grantCreatorManage(
         actorUserId,
         resourceType,
         resourceId,
-        R"(["read","write","control","share","manage"])",
+        creatorActions,
         actorUserId
     );
 }
@@ -452,23 +465,15 @@ ruvia::task<ruvia::model_array<ResourceGrantItemDto>> ResourceAcl::listGrants(
         .add_order_by(Grant::column<"id">("g").asc());
     const auto rows = co_await query.get_many<Grant>();
     ruvia::model_array<ResourceGrantItemDto> items;
+    items.reserve(rows.size());
     for (const auto& row : rows) {
-        ResourceGrantItemDto dto;
-        dto.set<"id">(row.get<"id">())
-            .set<"subjectType">(row.get<"subject_type">())
-            .set<"subjectId">(row.get<"subject_id">())
-            .set<"resourceType">(row.get<"resource_type">())
-            .set<"resourceId">(row.get<"resource_id">())
-            .set<"createdBy">(row.get<"created_by">())
-            .set<"createdAt">(row.get<"created_at">())
-            .set<"updatedAt">(row.get<"updated_at">());
+        auto& dto = items.emplace_back(ruvia::from_entity<ResourceGrantItemDto>(row));
         auto parsedActions = ruvia::parse_json<ruvia::model_array<ruvia::model_string>>(row.get<"actions">());
         if (parsedActions.has_value()) {
-            dto.set<"actions">(std::move(parsedActions).value());
+            dto.set<"actionList">(std::move(parsedActions).value());
         } else {
-            dto.set<"actions">(ruvia::model_array<ruvia::model_string>{});
+            dto.set<"actionList">(ruvia::model_array<ruvia::model_string>{});
         }
-        items.emplace_back(std::move(dto));
     }
     co_return items;
 }
@@ -797,7 +802,7 @@ ruvia::task<LoginResultDto> AuthService::refresh(ruvia::context& c, const Refres
 }
 
 ruvia::task<void> AuthService::logout(ruvia::context& c) {
-    const auto token = ruvia::extract_bearer_token(c.request().header("Authorization").value_or(""));
+    const auto token = ruvia::extract_bearer_token(service::middleware::authorizationHeader(c));
     if (!token) {
         co_return;
     }

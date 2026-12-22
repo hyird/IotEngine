@@ -12,7 +12,6 @@
 #include "service/modules/device/device.tables.entity.h"
 #include "service/modules/link/link.tables.entity.h"
 #include "service/utils/hex.h"
-#include "service/utils/json.h"
 
 namespace service::configuration {
 
@@ -250,36 +249,18 @@ std::string decryptTargetMqttConfig(
     if (rawMqttJson.empty() || rawMqttJson == "{}") {
         return std::string(rawMqttJson);
     }
-    const auto parsed = ruvia::json_value::parse(rawMqttJson);
-    if (!parsed.has_value() || !parsed.value().is_object()) {
-        return std::string(rawMqttJson);
-    }
-    const auto password = parsed.value().get<ruvia::model_string>("password").take_value();
+    auto config = ruvia::parse_json<ruvia::model_map<ruvia::json_value>>(rawMqttJson);
+    auto* field = config ? config->find("password") : nullptr;
+    const auto password = field ? field->get<ruvia::model_string>() : std::nullopt;
     if (!password || password->view().empty()) {
         return std::string(rawMqttJson);
     }
-    const auto decrypted = service::common::decryptPersistedSecret(
+    auto decrypted = service::common::decryptPersistedSecret(
         masterKey,
         "link:mqtt_password:" + std::string(linkId) + ":" + std::string(targetId),
         password->view()
     );
-    std::string out{ "{" };
-    bool first = true;
-    (void)parsed.value().for_each_field([&](std::string_view key, const ruvia::json_value& field) {
-        if (!first) {
-            out.push_back(',');
-        }
-        first = false;
-        out += service::utils::jsonQuoted(key);
-        out.push_back(':');
-        if (key == "password") {
-            out += service::utils::jsonQuoted(decrypted);
-        } else {
-            out.append(field.view());
-        }
-        return true;
-    });
-    out.push_back('}');
-    return out;
+    *field = ruvia::json_value::parse(ruvia::to_json(ruvia::model_string(std::move(decrypted)))).value();
+    return ruvia::to_json(*config);
 }
 } // namespace service::configuration

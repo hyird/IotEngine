@@ -1,8 +1,6 @@
 #include "service/modules/command/command.service.h"
 
 #include <algorithm>
-#include <array>
-#include <charconv>
 #include <cstdint>
 #include <map>
 #include <set>
@@ -202,22 +200,15 @@ ruvia::task<DeviceCommandStatusesDto> CommandService::statuses(
                     if (!entry.is_object()) {
                         return true;
                     }
-                    const auto fieldText = [&](std::string_view key) -> std::string {
-                        if (const auto v = entry.get<ruvia::model_string>(key).take_value()) {
-                            return std::string(v->view());
+                    const auto fieldText = [&](std::string_view key) -> ruvia::model_string {
+                        const auto value = entry.get<ruvia::json_value>(key).take_value();
+                        if (!value) {
+                            return {};
                         }
-                        if (const auto v = entry.get<std::int64_t>(key).take_value()) {
-                            return std::to_string(*v);
+                        if (value->is_number() || value->is_boolean()) {
+                            return ruvia::model_string(value->view());
                         }
-                        if (const auto v = entry.get<double>(key).take_value()) {
-                            std::array<char, 64> buffer{};
-                            const auto [ptr, ec] = std::to_chars(buffer.data(), buffer.data() + buffer.size(), *v);
-                            return ec == std::errc{} ? std::string(buffer.data(), ptr) : std::string{};
-                        }
-                        if (const auto v = entry.get<bool>(key).take_value()) {
-                            return *v ? "true" : "false";
-                        }
-                        return {};
+                        return value->get<ruvia::model_string>().value_or(ruvia::model_string{});
                     };
                     auto& actual = actualValues.emplace_back();
                     actual.set<"elementId">(fieldText("elementId"))

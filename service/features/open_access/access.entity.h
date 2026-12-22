@@ -10,12 +10,12 @@
 
 #include <ruvia/db_entity.h>
 #include <ruvia/db_query.h>
+#include <ruvia/model_json.h>
 #include <ruvia/redis_executor.h>
 
 #include "service/common/access/access.message.h"
 #include "service/common/telemetry/telemetry.message.h"
 #include "service/features/open_access/access.types.h"
-#include "service/utils/json.h"
 #include "service/utils/number.h"
 
 namespace service::access::persistence {
@@ -265,9 +265,8 @@ struct LatestValuesRecord final {
         std::int64_t observedAt{ 0 };
         std::string id;
         std::string name;
-        std::string value{ "null" };
+        ruvia::json_value value;
         std::string unit;
-        std::string dataType;
         std::string encode;
         std::string access{ "ro" };
     };
@@ -326,9 +325,6 @@ struct LatestValuesRecord final {
             if (const auto value = parsed.get<ruvia::model_string>("unit").take_value()) {
                 point.unit.assign(value->view());
             }
-            if (const auto value = parsed.get<ruvia::model_string>("dataType").take_value()) {
-                point.dataType.assign(value->view());
-            }
             if (const auto value = parsed.get<ruvia::model_string>("encode").take_value()) {
                 point.encode.assign(value->view());
             }
@@ -338,10 +334,11 @@ struct LatestValuesRecord final {
             if (const auto value = parsed.get<std::int64_t>("observedAt").take_value()) {
                 point.observedAt = *value;
             }
-            if (const auto value = parsed.get<ruvia::json_value>("value").take_value()) {
-                point.value = service::message::telemetry::canonicalPointJson(
-                    value->view(),
-                    point.dataType
+            if (auto value = parsed.get<ruvia::json_value>("value").take_value()) {
+                const auto dataType = parsed.get<ruvia::model_string>("dataType").take_value();
+                point.value = service::message::telemetry::canonicalPointValue(
+                    std::move(*value),
+                    dataType ? dataType->view() : std::string_view{}
                 );
             }
             if (const auto value = parsed.get<ruvia::model_string>("access").take_value(); value && value->view() == "rw") {

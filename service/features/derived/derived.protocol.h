@@ -1,7 +1,6 @@
 #pragma once
 
 #include <algorithm>
-#include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -13,14 +12,12 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
 
 #include "service/common/telemetry/derived_point.h"
 #include "service/utils/expression.h"
-#include "service/utils/json.h"
 
 namespace service::derived {
 
@@ -264,34 +261,10 @@ class Calculation final {
         return deadline;
     }
 
+    static ruvia::json_value pointValue(const common::DerivedPoint& definition, const Sample& sample);
+
     static std::string pointJson(const common::DerivedPoint& definition, const Sample& sample) {
-        std::string value = "null";
-        if (sample.scalar) {
-            value = std::visit([](auto number) -> std::string {
-                if constexpr (std::is_same_v<decltype(number), bool>) {
-                    return number ? "true" : "false";
-                } else {
-                    char buffer[64];
-                    const auto result = std::to_chars(buffer, buffer + sizeof(buffer), number);
-                    if (result.ec != std::errc{}) {
-                        throw std::runtime_error("cannot encode derived value");
-                    }
-                    return std::string(buffer, result.ptr);
-                }
-            },
-                               *sample.scalar);
-        } else if (sample.value) {
-            char buffer[64];
-            const auto result = std::to_chars(buffer, buffer + sizeof(buffer), *sample.value);
-            if (result.ec != std::errc{}) {
-                throw std::runtime_error("cannot encode derived value");
-            }
-            value.assign(buffer, result.ptr);
-        }
-        return "{\"name\":" + utils::jsonQuoted(definition.name) + ",\"value\":" + value +
-            ",\"value_text\":" + utils::jsonQuoted(value) +
-            ",\"unit\":" + utils::jsonQuoted(sample.unit) + ",\"quality\":" + utils::jsonQuoted(sample.quality) +
-            ",\"sample_time_ms\":" + std::to_string(sample.at) + ",\"derived\":true,\"visible\":" + (definition.visible ? "true" : "false") + "}";
+        return pointValue(definition, sample).take_string();
     }
 
   private:

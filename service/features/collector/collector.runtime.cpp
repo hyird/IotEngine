@@ -2,7 +2,6 @@
 
 #include <cstdint>
 #include <functional>
-#include <span>
 #include <utility>
 
 #include <ruvia/asio_bridge.h>
@@ -219,30 +218,23 @@ auto CollectorWorker::waitForWork() -> ruvia::task<void> {
     }
 }
 
-static auto appendStreamMessages(std::vector<message::StreamMessage>& messages, std::span<const ruvia::redis_stream_entry> entries) -> void {
-    if (messages.empty()) {
-        messages.reserve(entries.size());
-    }
-    for (const auto& entry : entries) {
-        // Deleted pending entries still need their ID so the consumer can finalize them.
-        message::StreamMessage message{ std::string(entry.id()), {} };
-        const auto fields = entry.fields();
-        message.fields.reserve(fields.size());
-        for (const auto& field : fields) {
-            auto& target = message.fields.emplace_back();
-            target.name.assign(field.key());
-            target.value.assign(field.value());
-        }
-        messages.push_back(std::move(message));
-    }
-}
-
 auto CollectorWorker::readAvailable(Input& input, std::size_t count) -> ruvia::task<std::vector<message::StreamMessage>> {
     const ruvia::redis_stream_read_view reads[]{ { .stream_ = input.stream, .id_ = input.recovering ? "0" : ">" } };
-    const auto batches = co_await redis_.xread_group(group_, consumer_, reads, { .count_ = count });
+    auto batches = co_await redis_.xread_group(group_, consumer_, reads, { .count_ = count });
     std::vector<message::StreamMessage> messages;
     if (batches && !batches->empty()) {
-        appendStreamMessages(messages, batches->front().entries());
+        auto entries = std::move(batches->front()).take_entries();
+        messages.reserve(entries.size());
+        for (auto& entry : entries) {
+            // Deleted pending entries still need their ID so the consumer can finalize them.
+            auto& item = messages.emplace_back();
+            item.id = std::move(entry).take_id();
+            auto fields = std::move(entry).take_fields();
+            item.fields.reserve(fields.size());
+            for (auto& field : fields) {
+                item.fields.push_back({ std::move(field).take_key(), std::move(field).take_value() });
+            }
+        }
     }
     if (messages.empty()) {
         input.recovering = false;

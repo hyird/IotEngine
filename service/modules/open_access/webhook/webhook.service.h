@@ -13,7 +13,7 @@ namespace service::open_access {
 class WebhookService final {
   public:
     static ruvia::task<std::string> list(service::middleware::RequestContext& c, const WebhookQueryParams& filters);
-    static ruvia::task<std::string> create(service::middleware::RequestContext& c, const CreateWebhookBody& payload);
+    static ruvia::task<CreatedWebhook> create(service::middleware::RequestContext& c, const CreateWebhookBody& payload);
     static ruvia::task<void> update(service::middleware::RequestContext& c, std::string_view id, const UpdateWebhookBody& payload);
     static ruvia::task<void> remove(service::middleware::RequestContext& c, std::string_view id);
 };

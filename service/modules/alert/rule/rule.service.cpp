@@ -194,7 +194,7 @@ ruvia::task<void> AlertRuleService::update(service::middleware::RequestContext& 
         .set(Rule::column<"recovery_condition">().set(service::utils::trim(input.get<"recoveryCondition">().view())))
         .set(Rule::column<"recovery_wait_seconds">().set(ruvia::db_expr::value(input.get<"recoveryWaitSeconds">()).cast(Type::integer)))
         .set(Rule::column<"status">().set(ruvia::db_expr::value(input.get<"status">().view()).cast({ .custom_name_ = "status_enum" })))
-        .set(Rule::column<"remark">().set(ruvia::db_expr::null_if(ruvia::db_expr::value(service::utils::trim(input.get<"remark">().view())), ruvia::db_expr::value(""))))
+        .set(Rule::column<"remark">().set_null_if_empty(service::utils::trim(input.get<"remark">().view())))
         .set(Rule::column<"updated_at">().set_now())
         .and_where(ruvia::db_expr::column(Rule::column_name<"id">()) == ruvia::db_expr::value(id).cast(Type::uuid))
         .and_where(ruvia::db_expr::column(Rule::column_name<"deleted_at">()).is_null());

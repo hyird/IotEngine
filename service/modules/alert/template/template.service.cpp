@@ -188,8 +188,8 @@ ruvia::task<void> AlertTemplateService::update(service::middleware::RequestConte
     }
     auto queryBuilder = db(c).repository<Template>().update_builder();
     queryBuilder.set(Template::column<"name">().set(name))
-        .set(Template::column<"category">().set(ruvia::db_expr::null_if(ruvia::db_expr::value(service::utils::trim(input.get<"category">().view())), ruvia::db_expr::value(""))))
-        .set(Template::column<"description">().set(ruvia::db_expr::null_if(ruvia::db_expr::value(service::utils::trim(input.get<"description">().view())), ruvia::db_expr::value(""))))
+        .set(Template::column<"category">().set_null_if_empty(service::utils::trim(input.get<"category">().view())))
+        .set(Template::column<"description">().set_null_if_empty(service::utils::trim(input.get<"description">().view())))
         .set(Template::column<"severity">().set(input.get<"severity">().view()))
         .set(Template::column<"conditions">().set(ruvia::db_expr::value(input.get<"conditions">().view()).cast(Type::jsonb)))
         .set(Template::column<"logic">().set(input.get<"logic">().view()))
@@ -197,7 +197,7 @@ ruvia::task<void> AlertTemplateService::update(service::middleware::RequestConte
         .set(Template::column<"recovery_condition">().set(service::utils::trim(input.get<"recoveryCondition">().view())))
         .set(Template::column<"recovery_wait_seconds">().set(ruvia::db_expr::value(input.get<"recoveryWaitSeconds">()).cast(Type::integer)))
         .set(Template::column<"applicable_protocols">().set(ruvia::db_expr::value(input.get<"applicableProtocols">() ? input.get<"applicableProtocols">()->view() : "[]").cast(Type::jsonb)))
-        .set(Template::column<"protocol_config_id">().set(ruvia::db_expr::null_if(ruvia::db_expr::value(input.get<"protocolConfigId">().view()), ruvia::db_expr::value("")).cast(Type::uuid)))
+        .set(Template::column<"protocol_config_id">().set_null_if_empty(input.get<"protocolConfigId">().view()))
         .set(Template::column<"updated_at">().set_now())
         .and_where(ruvia::db_expr::column(Template::column_name<"id">()) == ruvia::db_expr::value(id).cast(Type::uuid))
         .and_where(ruvia::db_expr::column(Template::column_name<"deleted_at">()).is_null());
@@ -217,7 +217,7 @@ ruvia::task<void> AlertTemplateService::remove(service::middleware::RequestConte
     co_await service::system::OutboxService::notifyCommitted(c);
 }
 
-ruvia::task<std::string> AlertTemplateService::apply(service::middleware::RequestContext& c, const ApplyTemplateInput& input) {
+ruvia::task<ApplyTemplateResult> AlertTemplateService::apply(service::middleware::RequestContext& c, const ApplyTemplateInput& input) {
     const auto templateId = input.get<"templateId">().view();
     const auto deviceIds = uniqueAlertIds(input.get<"deviceIds">());
     co_await requireTemplate(c, templateId);
@@ -252,7 +252,7 @@ ruvia::task<std::string> AlertTemplateService::apply(service::middleware::Reques
         .join(ruvia::db_join_type::inner, Device::table_name(), Device::column<"id">("device").to_expr() == ruvia::db_expr::table_column("requested", "device_id"))
         .and_where(Device::column<"deleted_at">("device").is_null())
         .and_where(!ruvia::db_predicate::exists(existing));
-    auto json = co_await db(c).in_transaction([&c, &source, &selected, &requested, &deviceIds](ruvia::db_transaction& transaction) -> ruvia::task<std::string> {
+    auto result = co_await db(c).in_transaction([&c, &source, &selected, &requested, &deviceIds](ruvia::db_transaction& transaction) -> ruvia::task<ApplyTemplateResult> {
         auto createdBuilder = transaction.repository<Rule>().insert_builder();
         createdBuilder.insert_from(rule::kInsertColumns, source)
             .with("selected", selected)
@@ -277,10 +277,10 @@ ruvia::task<std::string> AlertTemplateService::apply(service::middleware::Reques
         response.set<"success">(static_cast<std::int64_t>(ids.size()))
             .set<"total">(static_cast<std::int64_t>(deviceIds.size()))
             .set<"createdIds">(std::move(createdIds));
-        co_return ruvia::to_json(response);
+        co_return response;
     });
     co_await rule::notifyCommitted(c);
-    co_return json;
+    co_return result;
 }
 
 } // namespace service::alert

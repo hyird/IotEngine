@@ -37,7 +37,7 @@ namespace {
 constexpr std::string_view kGroup = "iot-engine:open-webhook";
 constexpr std::size_t kBatchSize = 100;
 
-ruvia::task<void> consume(ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop, std::size_t) {
+ruvia::task<void> consume(ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop, bool allowPrivateOutbound) {
     const auto& identity = context.worker_state<std::optional<common::WorkerIdentity>>().value();
     const auto redis = ruvia::redis(context).with_options({ .stop_token_ = stop });
     namespace stream = message::access::stream;
@@ -50,7 +50,7 @@ ruvia::task<void> consume(ruvia::web_worker_context& context, infra::StartupSign
     const std::array retryChannels{ message::access::retryDeadlineChannel(identity.channels) };
     bool retryChanged = false;
     co_await infra::withConsumerNotifications(redis, identity.channels, context.worker(), hub, streams, kGroup, stop, [&](infra::WakeLatch& notifications) -> ruvia::task<void> {
-        OutboundTransport transport(context.worker());
+        OutboundTransport transport(context.worker(), allowPrivateOutbound);
         delivery::TargetDelivery targets(transport);
         delivery::EventDeliveryDispatcher events(targets);
         delivery::DeliveryRetryScheduler retries(targets);
@@ -163,7 +163,9 @@ ruvia::task<void> consume(ruvia::web_worker_context& context, infra::StartupSign
 } // namespace
 
 void AccessDeliveryRuntime::start(const infra::WorkerLaunch& launch) {
-    tasks_.start(launch, consume);
+    tasks_.start(launch, [allowPrivate = allowPrivateOutbound_](ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop, std::size_t) {
+        return consume(context, ready, std::move(stop), allowPrivate);
+    });
 }
 
 } // namespace service::access

@@ -15,6 +15,7 @@
 #include "service/common/types/timestamp.h"
 #include "service/modules/device/device.tables.entity.h"
 #include "service/modules/device/history/history.service.h"
+#include "service/modules/open_access/external/query.service.h"
 #include "service/modules/open_access/open_access.entity.h"
 #include "service/modules/open_access/open_access.error.h"
 #include "service/modules/open_access/query/page.internal.h"
@@ -116,11 +117,13 @@ ruvia::task<std::string> ExternalHistoryService::history(ruvia::context& c, cons
     if (!session.allowsDevice(deviceId)) {
         service::common::fail(kForbiddenErrorCode, "AccessKey 无权访问该设备", 403);
     }
-    const auto start = service::utils::trim(c.request().query("startTime").value_or(""));
-    const auto end = service::utils::trim(c.request().query("endTime").value_or(""));
+    std::string start;
+    std::string end;
     service::common::Page pagination;
     std::exception_ptr invalidParameters;
     try {
+        start = service::utils::trim(ExternalQueryService::parameter(c.request(), "startTime"));
+        end = service::utils::trim(ExternalQueryService::parameter(c.request(), "endTime"));
         if (start.empty() || end.empty()) {
             service::common::fail(kInvalidRequestErrorCode, "startTime 和 endTime 不能为空", 400);
         }

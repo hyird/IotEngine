@@ -58,7 +58,7 @@ ruvia::task<void> publishScope(ruvia::context& context, service::common::LiveSes
 
 template <typename Model>
 ruvia::task<void> updateLiveScope(ruvia::context& context, service::common::LiveSessionRef session, const Model& scope) {
-    return live_detail::publishScope(context, session, modelJson(scope));
+    return live_detail::publishScope(context, session, ruvia::to_json(scope));
 }
 
 template <typename CheckToken, typename OnKeepalive, typename ResolveChannels>

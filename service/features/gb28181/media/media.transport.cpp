@@ -25,6 +25,12 @@ namespace service::gb28181::media {
 
 namespace {
 
+const auto kWebRtcInternalError = [] {
+    WebRtcResponseModel body;
+    body.set<"code">(-1).set<"msg">("internal WebRTC error");
+    return ruvia::to_json(body);
+}();
+
 constexpr std::string_view kDefaultVhost{ "__defaultVhost__" };
 constexpr std::string_view kRtpApp{ "rtp" };
 constexpr std::string_view kWebRtcPath{ "/index/api/webrtc" };
@@ -994,13 +1000,13 @@ void API_CALL ZlmSdk::NativeCallbacks::handleHttpRequest(const mk_parser parser,
         LOG_ERROR << "[GB28181][ZLM SDK] handleHttpRequest exception: " << error.what();
         if (*consumed != 0) {
             const char* headers[] = { "Content-Type", "application/json", nullptr };
-            mk_http_response_invoker_do_string(invoker, 500, headers, R"({"code":-1,"msg":"internal WebRTC error"})");
+            mk_http_response_invoker_do_string(invoker, 500, headers, kWebRtcInternalError.c_str());
         }
     } catch (...) {
         LOG_ERROR << "[GB28181][ZLM SDK] handleHttpRequest unknown exception";
         if (*consumed != 0) {
             const char* headers[] = { "Content-Type", "application/json", nullptr };
-            mk_http_response_invoker_do_string(invoker, 500, headers, R"({"code":-1,"msg":"internal WebRTC error"})");
+            mk_http_response_invoker_do_string(invoker, 500, headers, kWebRtcInternalError.c_str());
         }
     }
 }
@@ -1025,11 +1031,11 @@ void API_CALL ZlmSdk::NativeCallbacks::handleWebRtcAnswer(void* userData, const 
     } catch (const std::exception& failure) {
         LOG_ERROR << "[GB28181][ZLM SDK] handleWebRtcAnswer exception: " << failure.what();
         const char* headers[] = { "Content-Type", "application/json", nullptr };
-        mk_http_response_invoker_do_string(invoker, 500, headers, R"({"code":-1,"msg":"internal WebRTC error"})");
+        mk_http_response_invoker_do_string(invoker, 500, headers, kWebRtcInternalError.c_str());
     } catch (...) {
         LOG_ERROR << "[GB28181][ZLM SDK] handleWebRtcAnswer unknown exception";
         const char* headers[] = { "Content-Type", "application/json", nullptr };
-        mk_http_response_invoker_do_string(invoker, 500, headers, R"({"code":-1,"msg":"internal WebRTC error"})");
+        mk_http_response_invoker_do_string(invoker, 500, headers, kWebRtcInternalError.c_str());
     }
 }
 

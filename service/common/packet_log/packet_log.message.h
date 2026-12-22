@@ -6,6 +6,7 @@
 
 namespace service::message::packet_log {
 
+inline constexpr std::string_view kParsedValuePrefix = "parsed_value:";
 inline constexpr auto kIdle = std::chrono::minutes(5);
 inline constexpr std::string_view kExpireEvent = "debug.expire";
 

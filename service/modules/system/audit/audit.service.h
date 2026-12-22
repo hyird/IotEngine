@@ -1,5 +1,6 @@
 #pragma once
 
+#include <optional>
 #include <string_view>
 
 #include <ruvia/db_executor.h>
@@ -12,7 +13,7 @@
 namespace service::audit {
 
 template <typename Database>
-ruvia::task<void> recordSuccess(Database&& database, common::UuidV7State& state, std::string_view actor, std::string_view action, std::string_view resource, std::string_view id, std::string_view details = "{}") {
+ruvia::task<void> recordSuccess(Database&& database, common::UuidV7State& state, std::string_view actor, std::string_view action, std::string_view resource, std::string_view id, std::optional<std::string_view> details = std::nullopt) {
     entities::SecurityAuditLogEntity event;
     event.set<"id">(infra::nextUuidV7(state));
     event.set<"actor_user_id">(actor);
@@ -22,7 +23,9 @@ ruvia::task<void> recordSuccess(Database&& database, common::UuidV7State& state,
         event.set<"resource_id">(id);
     }
     event.set<"outcome">("success");
-    event.set<"details">(details);
+    if (details) {
+        event.set<"details">(*details);
+    }
     (void)co_await database.template repository<entities::SecurityAuditLogEntity>().insert(event);
 }
 

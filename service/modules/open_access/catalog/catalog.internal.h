@@ -10,7 +10,6 @@
 #include <ruvia/task.h>
 
 #include "service/middleware/request_context.h"
-#include "service/utils/json.h"
 
 namespace service::open_access {
 
@@ -19,17 +18,12 @@ std::set<std::string, std::less<>> accessStringSet(const ruvia::model_array<ruvi
 std::set<std::string, std::less<>> parseStringArray(std::string_view json);
 
 template <typename Range>
-std::string stringArrayJson(const Range& values) {
-    std::string result{ "[" };
-    bool first = true;
+ruvia::model_array<ruvia::model_string> accessStrings(const Range& values) {
+    ruvia::model_array<ruvia::model_string> result;
+    result.reserve(values.size());
     for (const auto& value : values) {
-        if (!first) {
-            result.push_back(',');
-        }
-        first = false;
-        result += service::utils::jsonQuoted(value);
+        result.emplace_back(value);
     }
-    result.push_back(']');
     return result;
 }
 

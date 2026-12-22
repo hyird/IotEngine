@@ -46,7 +46,6 @@ class OutboxService final {
         event.set<"aggregate_id">(aggregateId);
         event.set<"action">(action);
         event.set<"schema_version">(1);
-        event.set<"payload">("{}");
         (void)co_await database.template repository<OutboxEventEntity>().insert(event);
     }
 };

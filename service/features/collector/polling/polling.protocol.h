@@ -428,9 +428,10 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
         message.source = "query";
         message.rawPayloads = { frame };
         message.rawPacketIds = { std::string(input.messageId) + ":frame:" + std::to_string(nextPacket_++) };
-        message.valuesJson = "{\"function_code\":\"POLL\",\"values\":{" + service::utils::jsonQuoted(element.id) +
-            ":{\"name\":" + service::utils::jsonQuoted(element.name) + ",\"value\":" + state.exchange.decode(element, data) +
-            ",\"unit\":" + service::utils::jsonQuoted(element.unit) + "}}}";
+        SampleValues report;
+        report.set<"functionCode">("POLL");
+        report.ensure<"values">().insert_or_assign(element.id).set<"name">(element.name).set<"unit">(element.unit).set<"value">(ruvia::json_value::parse(state.exchange.decode(element, data)).value());
+        message.valuesJson = ruvia::to_json(report);
         return { .kind = ProtocolActionKind::PublishParsed, .connectionId = connectionId_, .deviceId = device.id, .deviceCode = device.code, .parsed = std::move(message), .responseSuccess = true };
     }
 

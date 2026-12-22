@@ -13,7 +13,7 @@ namespace service::vpn {
 
 class VpnRouteService final {
   public:
-    static ruvia::task<std::string> list(service::middleware::RequestContext& c, std::optional<std::string_view> networkId, std::optional<std::string_view> edgeNodeId = std::nullopt);
+    static ruvia::task<ruvia::model_array<ruvia::json_value>> list(service::middleware::RequestContext& c, std::optional<std::string_view> networkId, std::optional<std::string_view> edgeNodeId = std::nullopt);
     static ruvia::task<void> update(service::middleware::RequestContext& c, std::string_view id, const VpnRoutePatchBody& payload);
 };
 

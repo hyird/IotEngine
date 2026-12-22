@@ -3,40 +3,42 @@
 #include <tuple>
 
 #include <ruvia/db_installer.h>
+#include <ruvia/decimal_text.h>
+#include <ruvia/model_json.h>
 
 #include "service/common/telemetry/telemetry.message.h"
 #include "service/infra/redis/startup_barrier.h"
 #include "service/modules/device/device.tables.entity.h"
 #include "service/modules/protocol/protocol.tables.entity.h"
-#include "service/utils/json.h"
 
 namespace service::telemetry::latest {
 
+namespace {
+RUVIA_MODEL(DeviceState, RUVIA_REQUIRED_FIELD(state, ruvia::model_string), RUVIA_REQUIRED_FIELD(reason, ruvia::model_string), RUVIA_OPTIONAL_FIELD(lastReportAt, std::int64_t, RUVIA_NULLABLE, RUVIA_EMIT_NULL), RUVIA_OPTIONAL_FIELD(onlineUntil, std::int64_t, RUVIA_NULLABLE, RUVIA_EMIT_NULL), RUVIA_OPTIONAL_FIELD(updatedAt, std::int64_t, RUVIA_NULLABLE, RUVIA_EMIT_NULL));
+}
+
 std::string jsonKeySet(const std::vector<std::string>& keys) {
-    std::string result = "{";
-    bool first = true;
+    ruvia::model_map<bool> result;
+    result.reserve(keys.size());
     for (const auto& key : keys) {
-        if (!first) {
-            result.push_back(',');
-        }
-        first = false;
-        result += service::utils::jsonQuoted(key);
-        result += ":true";
+        result.insert_or_assign(key, true);
     }
-    result.push_back('}');
-    return result;
+    return ruvia::to_json(result);
 }
 
 std::string stateJson(std::string_view state, std::string_view reason, std::string_view lastReport, std::string_view onlineUntil, std::string_view updatedAt) {
-    std::string result = "{\"state\":" + service::utils::jsonQuoted(state) +
-        ",\"reason\":" + service::utils::jsonQuoted(reason) + ",\"lastReportAt\":";
-    result += lastReport.empty() ? "null" : std::string(lastReport);
-    result += ",\"onlineUntil\":";
-    result += onlineUntil.empty() ? "null" : std::string(onlineUntil);
-    result += ",\"updatedAt\":";
-    result += updatedAt.empty() ? "null" : std::string(updatedAt);
-    result.push_back('}');
-    return result;
+    DeviceState result;
+    result.set<"state">(state).set<"reason">(reason);
+    if (!lastReport.empty()) {
+        result.set<"lastReportAt">(ruvia::parse_integer<std::int64_t>(lastReport).value());
+    }
+    if (!onlineUntil.empty()) {
+        result.set<"onlineUntil">(ruvia::parse_integer<std::int64_t>(onlineUntil).value());
+    }
+    if (!updatedAt.empty()) {
+        result.set<"updatedAt">(ruvia::parse_integer<std::int64_t>(updatedAt).value());
+    }
+    return ruvia::to_json(result);
 }
 
 namespace detail {

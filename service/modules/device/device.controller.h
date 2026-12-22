@@ -5,7 +5,6 @@
 
 #include "service/common/http/http.h"
 #include "service/middleware/auth.h"
-#include "service/middleware/live/live.channel.h"
 #include "service/middleware/permission.h"
 #include "service/middleware/request_context.h"
 #include "service/modules/device/debug/debug.service.h"
@@ -91,7 +90,7 @@ class DeviceController final {
 
     ruvia::task<ruvia::http_response> history(ruvia::context& c, const DeviceIdParams& params, const DeviceHistoryQuery& query) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_return c.json_raw(service::middleware::dataJson(co_await DeviceHistoryService::list(request, params.get<"id">().view(), query)));
+        co_return c.json(service::common::dataResponse(co_await DeviceHistoryService::list(request, params.get<"id">().view(), query)));
     }
 
     ruvia::task<ruvia::http_response> create(ruvia::context& c, const CreateDeviceBody& body) {

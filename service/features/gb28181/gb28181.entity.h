@@ -2,12 +2,9 @@
 
 #include <cstdint>
 #include <string>
-#include <vector>
+#include <string_view>
 
 #include <ruvia/db_entity.h>
-
-#include "service/common/gb28181/gb28181.message.h"
-#include "service/common/messaging/stream.h"
 
 namespace service::gb28181::persistence {
 
@@ -51,33 +48,6 @@ struct ConfigProjectionRecord final {
 
     static bool flag(std::string_view value) {
         return value == "t" || value == "true" || value == "1";
-    }
-
-    static ConfigProjectionRecord decode(const std::vector<service::message::StreamField>& fields) {
-        namespace state = service::message::gb28181;
-        ConfigProjectionRecord record;
-        for (const auto& field : fields) {
-            if (field.name == state::kStateEnabledField) {
-                record.enabled = flag(field.value);
-            } else if (field.name == state::kStateMediaStartedField) {
-                record.mediaStarted = flag(field.value);
-            } else if (field.name == state::kStateMediaPortsField) {
-                record.mediaPorts = field.value;
-            } else if (field.name == state::kStateMediaCapabilitiesField) {
-                record.mediaCapabilities = field.value;
-            }
-        }
-        return record;
-    }
-
-    std::vector<service::message::StreamField> encode() const {
-        namespace state = service::message::gb28181;
-        return {
-            { std::string(state::kStateEnabledField), enabled ? "1" : "0" },
-            { std::string(state::kStateMediaStartedField), mediaStarted ? "1" : "0" },
-            { std::string(state::kStateMediaPortsField), mediaPorts },
-            { std::string(state::kStateMediaCapabilitiesField), mediaCapabilities },
-        };
     }
 };
 

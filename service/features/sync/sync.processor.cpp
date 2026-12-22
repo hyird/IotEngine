@@ -297,7 +297,6 @@ ruvia::task<void> SynchronizationProcessor::synchronize(ruvia::web_worker_contex
     messages.reserve(entries.size());
     for (const auto& entry : entries) {
         messages.push_back(service::message::parsedFrom(entry));
-        service::telemetry::contract::repairInvalidUtf8(messages.back());
     }
     // 只用采集配置栅栏判定样本是否属于当前配置，随后立即释放共享锁：
     // 写指令提交会锁定目标设备行，持有栅栏会与配置写入方互相等待。

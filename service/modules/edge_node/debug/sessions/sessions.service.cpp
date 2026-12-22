@@ -36,7 +36,6 @@
 #include "service/modules/edge_node/edge_node.error.h"
 #include "service/modules/edge_node/expression.internal.h"
 #include "service/utils/base64.h"
-#include "service/utils/json.h"
 
 namespace service::edge_node::debug {
 
@@ -161,14 +160,11 @@ ruvia::task<bool> terminalInputAcknowledged(debug::EventContext& c, const debug:
     const auto reply = co_await terminalOperation(c, session.node, session.id, session.connection, "terminal-input-status", [sequence](service::message::terminal::Request& request) {
         request.set<"sequence">(static_cast<std::int64_t>(sequence));
     });
-    const auto status = [&reply] {
-        try {
-            return std::move(ruvia::parse_json<service::message::terminal::InputStatusReply>(reply)).value();
-        } catch (const std::invalid_argument&) {
-            service::common::fail(17023, "终端确认格式无效", 502);
-        }
-    }();
-    co_return status.get<"acknowledged">();
+    const auto status = ruvia::parse_json<service::message::terminal::InputStatusReply>(reply);
+    if (!status) {
+        service::common::fail(17023, "终端确认格式无效", 502);
+    }
+    co_return status->get<"acknowledged">();
 }
 
 ruvia::task<void> writeTerminalChunk(debug::EventContext& c, debug::TerminalSession& session, const std::string& content, std::uint64_t next) {
@@ -304,20 +300,14 @@ ruvia::task<debug::EventResult> DebugSessionService::openSerial(debug::EventCont
         const auto result = co_await serialOperation(c, session->node, session->id, session->connection, "serial-open", [&path](service::message::serial_debug::Request& request) {
             request.set<"path">(path);
         });
-        const auto parsed = [&result] {
-            try {
-                return std::move(ruvia::parse_json<service::message::serial_debug::OpenReply>(result)).value();
-            } catch (const std::invalid_argument&) {
-                service::common::fail(17029, "串口会话响应无效", 502);
-            }
-        }();
-        if (parsed.get<"id">().view() != session->id) {
+        const auto parsed = ruvia::parse_json<service::message::serial_debug::OpenReply>(result);
+        if (!parsed || parsed->get<"id">().view() != session->id) {
             service::common::fail(17029, "串口会话响应无效", 502);
         }
         if (c.stop.stop_requested()) {
             throw debug::EventError(17021, "串口打开已取消");
         }
-        co_return debug::EventResult{ result };
+        co_return debug::EventResult{ ruvia::json_value(*parsed) };
     } catch (...) {
         failure = std::current_exception();
     }
@@ -328,15 +318,14 @@ ruvia::task<debug::EventResult> DebugSessionService::openSerial(debug::EventCont
 }
 
 ruvia::task<debug::EventResult> DebugSessionService::sendSerialCommand(debug::EventContext& c, const NodeSerialCommandInput& body) {
-    const auto payload = std::move(ruvia::json_value::parse(c.request.data)).value();
-    const auto command = payload.get<ruvia::json_value>("command").take_value();
+    auto command = c.request.data.get<ruvia::json_value>("command").take_value();
     if (!command || command->view().size() > 4096) {
         throw debug::EventError(10001, "串口指令过大");
     }
     const auto session = serialSession(c, body.get<"id">().view(), body.get<"sessionId">().view());
     c.bindLifetime(session->lifetime);
     (void)co_await serialOperation(c, session->node, session->id, session->connection, "serial-command", [&command](service::message::serial_debug::Request& request) {
-        request.set<"command">(*command);
+        request.set<"command">(std::move(*command));
     });
     co_return debug::EventResult{};
 }
@@ -349,21 +338,15 @@ ruvia::task<debug::EventResult> DebugSessionService::serialEvents(debug::EventCo
     }
     auto& cursor = std::any_cast<std::int64_t&>(c.state);
     const auto after = cursor;
-    const auto result = co_await serialOperation(c, session->node, session->id, session->connection, "serial-events", [after](service::message::serial_debug::Request& request) {
+    auto result = ruvia::json_value::parse(co_await serialOperation(c, session->node, session->id, session->connection, "serial-events", [after](service::message::serial_debug::Request& request) {
         request.set<"after">(after);
-    });
-    const auto parsed = [&result] {
-        try {
-            return std::move(ruvia::parse_json<service::message::serial_debug::EventsReply>(result)).value();
-        } catch (const std::invalid_argument&) {
-            service::common::fail(17029, "串口事件响应无效", 502);
-        }
-    }();
-    if (parsed.get<"cursor">() < cursor) {
+    }));
+    const auto parsed = result ? result->get<service::message::serial_debug::EventsReply>() : std::nullopt;
+    if (!parsed || parsed->get<"cursor">() < cursor) {
         service::common::fail(17029, "串口事件响应无效", 502);
     }
-    cursor = parsed.get<"cursor">();
-    co_return debug::EventResult{ result, service::message::serial_debug::eventTopic(c.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, session->node, session->id), false, session->lifetime.token() };
+    cursor = parsed->get<"cursor">();
+    co_return debug::EventResult{ std::move(*result), service::message::serial_debug::eventTopic(c.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, session->node, session->id), false, session->lifetime.token() };
 }
 
 ruvia::task<debug::EventResult> DebugSessionService::closeSerial(debug::EventContext& c, const NodeSerialSessionInput& body) {
@@ -404,17 +387,11 @@ ruvia::task<debug::EventResult> DebugSessionService::openTerminal(debug::EventCo
         const auto reply = co_await terminalOperation(c, session->node, session->id, session->connection, "terminal-open", [&session](service::message::terminal::Request& request) {
             request.set<"columns">(session->columns).set<"rows">(session->rows);
         });
-        const auto parsed = [&reply] {
-            try {
-                return std::move(ruvia::parse_json<service::message::terminal::OpenReply>(reply)).value();
-            } catch (const std::invalid_argument&) {
-                throw debug::EventError(17018, "终端打开已取消或响应无效");
-            }
-        }();
-        if (c.stop.stop_requested() || parsed.get<"id">().view() != session->id) {
+        const auto parsed = ruvia::parse_json<service::message::terminal::OpenReply>(reply);
+        if (c.stop.stop_requested() || !parsed || parsed->get<"id">().view() != session->id) {
             throw debug::EventError(17018, "终端打开已取消或响应无效");
         }
-        co_return debug::EventResult{ "{\"id\":" + service::utils::jsonQuoted(session->id) + "}" };
+        co_return debug::EventResult{ ruvia::json_value(*parsed) };
     } catch (...) {
         failure = std::current_exception();
     }
@@ -435,18 +412,15 @@ ruvia::task<debug::EventResult> DebugSessionService::terminalEvents(debug::Event
         c.state = debug::TerminalOutputCursor{ subscription };
     }
     auto& cursor = std::any_cast<debug::TerminalOutputCursor&>(c.state);
-    const auto reply = co_await terminalOperation(c, session->node, session->id, session->connection, "terminal-events", [&cursor](service::message::terminal::Request& request) {
+    auto reply = ruvia::json_value::parse(co_await terminalOperation(c, session->node, session->id, session->connection, "terminal-events", [&cursor](service::message::terminal::Request& request) {
         request.set<"after">(cursor.sequence).set<"ready">(cursor.ready).set<"closed">(cursor.closed);
-    });
-    const auto parsed = [&reply] {
-        try {
-            return std::move(ruvia::parse_json<service::message::terminal::EventsReply>(reply)).value();
-        } catch (const std::invalid_argument&) {
-            throw debug::EventError(17018, "终端输出响应无效");
-        }
-    }();
+    }));
+    const auto parsed = reply ? reply->get<service::message::terminal::EventsReply>() : std::nullopt;
+    if (!parsed) {
+        throw debug::EventError(17018, "终端输出响应无效");
+    }
 
-    for (const auto& event : parsed.get<"events">()) {
+    for (const auto& event : parsed->get<"events">()) {
         const auto kind = event.get<"kind">().view();
         if (kind == "ready") {
             cursor.ready = true;
@@ -456,7 +430,7 @@ ruvia::task<debug::EventResult> DebugSessionService::terminalEvents(debug::Event
             cursor.sequence = std::max(cursor.sequence, *event.get<"sequence">());
         }
     }
-    co_return debug::EventResult{ reply, service::message::terminal::terminalEventTopic(c.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, session->node, session->id), false, session->lifetime.token(), parsed.get<"more">(), true };
+    co_return debug::EventResult{ std::move(*reply), service::message::terminal::terminalEventTopic(c.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, session->node, session->id), false, session->lifetime.token(), parsed->get<"more">(), true };
 }
 
 ruvia::task<debug::EventResult> DebugSessionService::writeTerminal(debug::EventContext& c, const TerminalWriteInput& body) {

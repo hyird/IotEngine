@@ -1,3 +1,4 @@
+#include <initializer_list>
 #include <iostream>
 #include <utility>
 
@@ -16,56 +17,84 @@ void require(bool value, const char* reason) {
 
 constexpr std::string_view kPoint = "00000000-0000-7000-8000-000000000001";
 
-service::protocol::MqttPreviewResult preview(std::string_view config, std::string_view topic, std::string_view payload, std::string_view code = "") {
-    const auto raw = "{\"config\":" + std::string(config) + ",\"topic\":" + service::utils::jsonQuoted(topic) + ",\"payload\":" + service::utils::jsonQuoted(payload) + ",\"deviceCode\":" + service::utils::jsonQuoted(code) + ",\"timezone\":\"+08:00\"}";
-    const auto token = ruvia::json_value::parse(raw).value();
-    auto parsed = ruvia::from_json<service::protocol::MqttPreviewBody>(token);
-    require(parsed.has_value(), "MQTT preview fixture must parse");
-    const auto body = std::move(parsed).value();
+using service::protocol::MqttCommandMessage;
+using service::protocol::MqttConfig;
+
+service::protocol::MqttPreviewResult preview(ruvia::json_value config, std::string_view topic, std::string_view payload, std::string_view code = "") {
+    service::protocol::MqttPreviewBody body;
+    body.set<"config">(std::move(config)).set<"topic">(topic).set<"payload">(payload).set<"deviceCode">(code).set<"timezone">("+08:00");
     return service::protocol::MqttPreviewService::previewMqtt(service::collector::mqtt::reportPort(), service::derived::pointPort(), body);
 }
 
-std::string configuration(std::string_view options, std::string_view pointOptions, std::string_view field = "temperature", std::string_view type = "DOUBLE") {
-    return "{\"identityProperty\":\"serial\",\"parameters\":[{\"name\":\"serial\",\"dataType\":\"STRING\"},{\"name\":\"uuid\",\"dataType\":\"STRING\"},{\"name\":\"route\",\"dataType\":\"STRING\"}],\"storagePolicy\":\"report\",\"topic\":\"devices\",\"qos\":1," + std::string(options) + "\"points\":[{\"id\":\"" + std::string(kPoint) + "\",\"name\":\"温度\",\"field\":" + service::utils::jsonQuoted(field) + ",\"dataType\":" + service::utils::jsonQuoted(type) + std::string(pointOptions) + "}]}";
+service::protocol::MqttPreviewResult preview(const MqttConfig& config, std::string_view topic, std::string_view payload, std::string_view code = "") {
+    return preview(ruvia::json_value(config), topic, payload, code);
+}
+
+MqttConfig configuration(std::string_view field = "temperature", std::string_view type = "DOUBLE") {
+    auto config = ruvia::parse_json<MqttConfig>(R"({
+        "identityProperty":"serial","parameters":[{"name":"serial","dataType":"STRING"},{"name":"uuid","dataType":"STRING"},{"name":"route","dataType":"STRING"}],
+        "storagePolicy":"report","topic":"devices","qos":1
+    })")
+                      .value();
+    config.ensure<"points">().emplace_back().set<"id">(kPoint).set<"name">("温度").set<"field">(field).set<"dataType">(type);
+    return config;
 }
 
 void testFormatsAndTime() {
-    const auto json = configuration(R"("recordsPath":"/devices","identitySource":"payload","deviceCodeField":"/code","timeField":"/time","timeFormat":"iso8601",)", "");
+    auto json = configuration();
+    json.set<"recordsPath">("/devices").set<"identitySource">("payload").set<"deviceCodeField">("/code").set<"timeField">("/time").set<"timeFormat">("iso8601");
     const auto result = preview(json, "devices", R"({"devices":[{"code":"D001","temperature":256,"time":"2026-01-01T08:00:00.123"},{"code":"D002","temperature":"bad"}]})");
     require(result.get<"records">().size() == 2, "nested records lost");
     const auto& record = result.get<"records">()[0];
     require(record.get<"deviceCode">().view() == "D001" && record.get<"time">().view() == "2026-01-01T00:00:00Z", "identity or timezone incorrect");
     require(std::abs(std::stod(std::string(record.get<"points">()[0].get<"value">().view())) - 256.0) < 0.00001, "native MQTT value must remain unscaled");
     require(result.get<"records">()[1].get<"errors">().size() == 1, "missing point diagnostic");
-    const auto text = configuration(R"("payloadFormat":"text","identitySource":"payload","deviceCodeField":"0","delimiter":",","recordDelimiter":";",)", "", "1");
+    auto text = configuration("1");
+    text.set<"payloadFormat">("text").set<"identitySource">("payload").set<"deviceCodeField">("0").set<"delimiter">(",").set<"recordDelimiter">(";");
     const auto rows = preview(text, "devices", "D001,12.5;D002,18");
     require(rows.get<"records">().size() == 2 && rows.get<"records">()[1].get<"points">()[0].get<"value">().view() == "18", "text records or conversion failed");
-    const auto binary = configuration(R"("payloadFormat":"binary","identitySource":"payload","deviceCodeField":"0:4:UTF8","recordLength":6,)", "", "4:2:UINT:LE");
+    auto binary = configuration("4:2:UINT:LE");
+    binary.set<"payloadFormat">("binary").set<"identitySource">("payload").set<"deviceCodeField">("0:4:UTF8").set<"recordLength">(6);
     const auto bytes = preview(binary, "devices", "44 30 30 31 00 01 44 30 30 32 10 00");
     require(bytes.get<"records">().size() == 2 && bytes.get<"records">()[0].get<"points">()[0].get<"value">().view() == "256", "binary batch or byte order failed");
-    const auto enums = configuration("", R"(,"enumValues":[{"input":"on","output":"true"},{"input":"off","output":"false"}])", "temperature", "BOOL");
+    auto enums = configuration("temperature", "BOOL");
+    auto& mappings = enums.ensure<"points">().front().ensure<"enumValues">();
+    mappings.emplace_back().set<"input">("on").set<"output">("true");
+    mappings.emplace_back().set<"input">("off").set<"output">("false");
     const auto enumResult = preview(enums, "devices", R"({"temperature":"on"})", "D001");
     require(enumResult.get<"records">()[0].get<"points">()[0].get<"value">().view() == "true", "enum conversion failed");
-    auto topic = configuration(R"("identitySource":"topic","topicDeviceSegment":1,)", "");
-    topic.replace(topic.find("\"topic\":\"devices\""), 17, "\"topic\":\"devices/+/telemetry\"");
+    auto topic = configuration();
+    topic.set<"identitySource">("topic").set<"topicDeviceSegment">(1).set<"topic">("devices/+/telemetry");
     const auto topicResult = preview(topic, "devices/D002/telemetry", R"({"temperature":8})");
     require(topicResult.get<"records">()[0].get<"deviceCode">().view() == "D002", "topic identity failed");
 }
 
 void testDataTimeSelection() {
-    const auto templ = service::utils::jsonQuoted(R"({"temperature":"$point:温度","a/b":{"~clock":["$time"]}})");
-    const auto timed = configuration("\"timeSource\":\"payload\",\"timeFormat\":\"unix_s\",\"reportTemplate\":" + templ + ",", "");
+    const auto timeConfig = [](std::string_view source, std::string_view field = {}, std::string_view report = {}) {
+        auto result = configuration();
+        result.set<"timeSource">(source);
+        if (!field.empty()) {
+            result.set<"timeField">(field);
+        }
+        if (!report.empty()) {
+            result.set<"reportTemplate">(report);
+        }
+        return result;
+    };
+    constexpr std::string_view templ = R"({"temperature":"$point:温度","a/b":{"~clock":["$time"]}})";
+    auto timed = timeConfig("payload", "", templ);
+    timed.set<"timeFormat">("unix_s");
     const auto result = preview(timed, "devices", R"({"temperature":8,"a/b":{"~clock":[1767225600]}})", "D001");
     require(result.get<"records">().front().get<"time">().view() == "2026-01-01T00:00:00Z", "$time path was not derived for preview");
-    const auto bare = configuration("\"timeSource\":\"payload\",\"timeField\":\"clock\",\"reportTemplate\":" + service::utils::jsonQuoted(R"({"temperature":"$point:温度","clock":"$time"})") + ",", "");
+    const auto bare = timeConfig("payload", "clock", R"({"temperature":"$point:温度","clock":"$time"})");
     (void)preview(bare, "devices", R"({"temperature":8,"clock":1767225600000})", "D001");
     for (const auto& invalid : {
-             configuration(R"("timeSource":"payload","timeField":"clock",)", ""),
-             configuration(R"("timeSource":"received","timeField":"clock",)", ""),
-             configuration("\"timeSource\":\"received\",\"reportTemplate\":" + templ + ",", ""),
-             configuration("\"timeSource\":\"payload\",\"timeField\":\"wrong\",\"reportTemplate\":" + templ + ",", ""),
-             configuration("\"timeSource\":\"payload\",\"reportTemplate\":" + service::utils::jsonQuoted(R"({"temperature":"$point:温度"})") + ",", ""),
-             configuration(R"("timeSource":"invalid",)", "") }) {
+             timeConfig("payload", "clock"),
+             timeConfig("received", "clock"),
+             timeConfig("received", "", templ),
+             timeConfig("payload", "wrong", templ),
+             timeConfig("payload", "", R"({"temperature":"$point:温度"})"),
+             timeConfig("invalid") }) {
         bool rejected = false;
         try {
             (void)preview(invalid, "devices", R"({"temperature":8})", "D001");
@@ -77,15 +106,27 @@ void testDataTimeSelection() {
 }
 
 void testRejectedConfiguration() {
-    for (const auto config : {
-             configuration(R"("identitySource":"payload",)", ""),
-             configuration(R"("payloadFormat":"binary",)", "", "0:8:UINT"),
-             configuration(R"("payloadFormat":"text",)", "", "-1"),
-             configuration(R"("commandTopic":"commands",)", R"(,"writable":true,"scale":0)"),
-             configuration("", R"(,"enumValues":[{"input":"a","output":"1"},{"input":"b","output":"1.0"}])") }) {
+    auto identity = configuration();
+    identity.set<"identitySource">("payload");
+    auto binary = configuration("0:8:UINT");
+    binary.set<"payloadFormat">("binary");
+    auto text = configuration("-1");
+    text.set<"payloadFormat">("text");
+    auto enums = configuration();
+    auto& mappings = enums.ensure<"points">().front().ensure<"enumValues">();
+    mappings.emplace_back().set<"input">("a").set<"output">("1");
+    mappings.emplace_back().set<"input">("b").set<"output">("1.0");
+    // scale 不是模型字段，保留原始输入以检测废弃配置是否仍被拒绝。
+    auto scale = ruvia::json_value::parse(R"({
+        "identityProperty":"serial","parameters":[{"name":"serial","dataType":"STRING"},{"name":"uuid","dataType":"STRING"},{"name":"route","dataType":"STRING"}],
+        "storagePolicy":"report","topic":"devices","qos":1,"commandTopic":"commands",
+        "points":[{"id":"00000000-0000-7000-8000-000000000001","name":"温度","field":"temperature","dataType":"DOUBLE","writable":true,"scale":0}]
+    })")
+                     .value();
+    for (const auto& config : { ruvia::json_value(identity), ruvia::json_value(binary), ruvia::json_value(text), std::move(scale), ruvia::json_value(enums) }) {
         bool rejected = false;
         try {
-            (void)preview(config, "devices", "{}");
+            (void)preview(config.clone(), "devices", "{}");
         } catch (const std::exception&) {
             rejected = true;
         }
@@ -93,13 +134,13 @@ void testRejectedConfiguration() {
     }
     bool rejected = false;
     try {
-        (void)preview(configuration("", ""), "different", "{}");
+        (void)preview(configuration(), "different", "{}");
     } catch (const std::exception&) {
         rejected = true;
     }
     require(rejected, "unmatched sample topic accepted");
-    auto wildcard = configuration(R"("identitySource":"topic","topicDeviceSegment":1,)", "");
-    wildcard.replace(wildcard.find("\"topic\":\"devices\""), 17, "\"topic\":\"devices/+\"");
+    auto wildcard = configuration();
+    wildcard.set<"identitySource">("topic").set<"topicDeviceSegment">(1).set<"topic">("devices/+");
     rejected = false;
     try {
         (void)preview(wildcard, "devices/+", R"({"temperature":1})");
@@ -108,11 +149,11 @@ void testRejectedConfiguration() {
     }
     require(rejected, "wildcard sample topic accepted as a concrete publication topic");
 
-    auto tree = configuration(R"("identitySource":"payload","deviceCodeField":"serial",)", "");
-    tree.replace(tree.find("\"topic\":\"devices\""), 17, "\"topic\":\"devices/#\"");
+    auto tree = configuration();
+    tree.set<"identitySource">("payload").set<"deviceCodeField">("serial").set<"topic">("devices/#");
     const auto parent = preview(tree, "devices", R"({"serial":"D001","temperature":1})");
     require(parent.get<"records">().front().get<"deviceCode">().view() == "D001", "trailing # must also match the parent topic");
-    tree.replace(tree.find("devices/#"), 9, "#");
+    tree.set<"topic">("#");
     rejected = false;
     try {
         (void)preview(tree, "$SYS/metrics", R"({"serial":"D001","temperature":1})");
@@ -124,7 +165,15 @@ void testRejectedConfiguration() {
 
 void testTemplates() {
     const auto withTemplate = [](std::string_view value, bool writable = true) {
-        return configuration("\"commandTopic\":\"commands\",\"commandTemplate\":" + service::utils::jsonQuoted(value) + ",", writable ? R"(,"writable":true)" : "");
+        auto config = configuration();
+        config.set<"commandTopic">("commands").set<"commandTemplate">(value);
+        config.ensure<"points">().front().set<"writable">(writable);
+        return config;
+    };
+    const auto withReport = [](std::string_view value) {
+        auto config = configuration();
+        config.set<"reportTemplate">(value);
+        return config;
     };
     const auto valid = withTemplate(R"({"device":"$param:serial","set":{"target":"$point:温度"},"again":"$point:温度","constant":false,"$point:温度":"key remains literal"})");
     const auto namedResult = preview(valid, "devices", R"({"temperature":8})", "D001");
@@ -133,8 +182,8 @@ void testTemplates() {
     require(legacyResult.get<"records">()[0].get<"points">()[0].get<"value">().view() == "8", "legacy values template altered report value");
 
     const std::string report = " {\"code\":\"$param:serial\",\"temperature\":\"$point:温度\",\"at\":0,\"constant\":42} ";
-    const auto metadata = configuration("\"reportTemplate\":" + service::utils::jsonQuoted(report) + ",", "");
-    const auto metadataToken = ruvia::json_value::parse(metadata).value();
+    const auto metadata = withReport(report);
+    const ruvia::json_value metadataToken(metadata);
     auto parsedMetadata = ruvia::from_json<service::protocol::MqttConfig>(metadataToken);
     require(parsedMetadata.has_value(), "MQTT metadata fixture must parse");
     const auto typed = std::move(parsedMetadata).value();
@@ -146,32 +195,34 @@ void testTemplates() {
     const auto metadataResult = preview(metadata, "devices", R"({"temperature":8})", "D001");
     require(metadataResult.get<"records">()[0].get<"points">()[0].get<"value">().view() == "8", "report metadata altered canonical preview");
 
-    std::string deep = "\"$point:温度\"";
+    ruvia::model_map<ruvia::json_value> nested;
+    auto value = ruvia::json_value::parse(R"("$point:温度")").value();
     for (int i = 0; i < 33; ++i) {
-        deep = "{\"nested\":" + deep + "}";
+        nested.insert_or_assign("nested", std::move(value));
+        value = ruvia::json_value::parse(ruvia::to_json(nested)).value();
     }
-    std::vector<std::string> invalid{
-        withTemplate(R"({"target":"$point:不存在"})"),
-        withTemplate(R"({"target":"$unknown"})"),
-        withTemplate(R"({"target":"$time"})"),
-        withTemplate(R"({"target":"$point:"})"),
-        withTemplate(R"({"target":"$point:温度"})", false),
-        withTemplate(R"({"target":1,"target":"$point:温度"})"),
-        withTemplate(R"(["$point:温度"])"),
-        withTemplate(deep),
-        withTemplate("{\"constant\":" + service::utils::jsonQuoted(std::string(16384, 'x')) + "}"),
-        configuration("\"reportTemplate\":" + service::utils::jsonQuoted(R"({"a":"$point:温度","b":"$point:温度"})") + ",", ""),
-        configuration("\"reportTemplate\":" + service::utils::jsonQuoted(R"({"a":"$values"})") + ",", ""),
-        configuration("\"reportTemplate\":" + service::utils::jsonQuoted(R"({"a":"$point:不存在"})") + ",", ""),
-        configuration("\"reportTemplate\":" + service::utils::jsonQuoted(R"({"a":"$point:温度","b":"$param:serial","c":"$param:serial"})") + ",", ""),
-        configuration("\"reportTemplate\":" + service::utils::jsonQuoted(R"({"a":"$point:温度","b":"$time","c":"$time"})") + ",", ""),
-        configuration("\"reportTemplate\":" + service::utils::jsonQuoted(deep) + ",", ""),
-        configuration("\"reportTemplate\":" + service::utils::jsonQuoted("[]") + ",", "")
-    };
-    auto duplicateName = configuration("", "");
-    duplicateName.replace(duplicateName.size() - 2, 1, ",{\"id\":\"00000000-0000-7000-8000-000000000002\",\"name\":\"温度\",\"field\":\"other\",\"dataType\":\"DOUBLE\"}]");
-    invalid.push_back(std::move(duplicateName));
-    for (const auto& config : invalid) {
+    ruvia::model_map<ruvia::model_string> oversized;
+    oversized.insert_or_assign("constant", std::string(16384, 'x'));
+    auto duplicateName = configuration();
+    duplicateName.ensure<"points">().emplace_back().set<"id">("00000000-0000-7000-8000-000000000002").set<"name">("温度").set<"field">("other").set<"dataType">("DOUBLE");
+    for (const auto& config : {
+             withTemplate(R"({"target":"$point:不存在"})"),
+             withTemplate(R"({"target":"$unknown"})"),
+             withTemplate(R"({"target":"$time"})"),
+             withTemplate(R"({"target":"$point:"})"),
+             withTemplate(R"({"target":"$point:温度"})", false),
+             withTemplate(R"({"target":1,"target":"$point:温度"})"),
+             withTemplate(R"(["$point:温度"])"),
+             withTemplate(value.view()),
+             withTemplate(ruvia::to_json(oversized)),
+             withReport(R"({"a":"$point:温度","b":"$point:温度"})"),
+             withReport(R"({"a":"$values"})"),
+             withReport(R"({"a":"$point:不存在"})"),
+             withReport(R"({"a":"$point:温度","b":"$param:serial","c":"$param:serial"})"),
+             withReport(R"({"a":"$point:温度","b":"$time","c":"$time"})"),
+             withReport(value.view()),
+             withReport("[]"),
+             std::move(duplicateName) }) {
         bool rejected = false;
         try {
             (void)preview(config, "devices", R"({"temperature":8})", "D001");
@@ -183,18 +234,31 @@ void testTemplates() {
 }
 
 void testMultipleControlMessages() {
-    const auto command = [](std::string_view id, std::string_view name, std::string_view topic, std::string_view payload, std::string_view required) {
-        return "{\"id\":" + service::utils::jsonQuoted(id) + ",\"name\":" + service::utils::jsonQuoted(name) +
-            ",\"topic\":" + service::utils::jsonQuoted(topic) + ",\"template\":" + service::utils::jsonQuoted(payload) +
-            ",\"requiredPointIds\":" + std::string(required) + "}";
+    const auto command = [](std::string_view id, std::string_view name, std::string_view topic, std::string_view payload, std::initializer_list<std::string_view> required) {
+        MqttCommandMessage message;
+        message.set<"id">(id).set<"name">(name).set<"topic">(topic).set<"templateText">(payload);
+        auto& ids = message.ensure<"requiredPointIds">();
+        for (const auto point : required) {
+            ids.emplace_back(point);
+        }
+        return message;
+    };
+    const auto withCommands = [](const MqttCommandMessage& message, const MqttCommandMessage* other = nullptr) {
+        auto config = configuration();
+        config.ensure<"points">().front().set<"writable">(true);
+        auto& commands = config.ensure<"commands">();
+        commands.push_back(message);
+        if (other) {
+            commands.push_back(*other);
+        }
+        return config;
     };
     constexpr std::string_view firstId = "00000000-0000-7000-8000-000000000010";
     constexpr std::string_view secondId = "00000000-0000-7000-8000-000000000011";
-    const auto required = "[" + service::utils::jsonQuoted(kPoint) + "]";
-    const auto first = command(firstId, "设置温度", "commands/{param:serial}", R"({"set":"$point:温度"})", required);
-    const auto second = command(secondId, "温度校准", "calibrate/{param:serial}", R"({"calibrate":"$point:温度"})", "[]");
-    const auto valid = configuration("\"commands\":[" + first + "," + second + "],", R"(,"writable":true)");
-    const auto configToken = ruvia::json_value::parse(valid).value();
+    const auto first = command(firstId, "设置温度", "commands/{param:serial}", R"({"set":"$point:温度"})", { kPoint });
+    const auto second = command(secondId, "温度校准", "calibrate/{param:serial}", R"({"calibrate":"$point:温度"})", {});
+    const auto valid = withCommands(first, &second);
+    const ruvia::json_value configToken(valid);
     auto parsedConfig = ruvia::from_json<service::protocol::MqttConfig>(configToken);
     require(parsedConfig.has_value(), "MQTT commands fixture must parse");
     const auto parsed = std::move(parsedConfig).value();
@@ -203,27 +267,28 @@ void testMultipleControlMessages() {
     require(encoded.find("requiredPointIds") != std::string::npos && encoded.find("templateText") == std::string::npos, "command wire field names changed");
     const auto previewed = preview(valid, "devices", R"({"temperature":8})", "D001");
     require(previewed.get<"records">()[0].get<"points">().size() == 1, "multiple commands changed reports");
-    const auto onlyControl = configuration("\"reportTemplate\":\"{}\",\"commands\":[" + first + "],", R"(,"writable":true)", "");
+    auto onlyControl = withCommands(first);
+    onlyControl.set<"reportTemplate">("{}");
+    onlyControl.ensure<"points">().front().set<"field">("");
     const auto report = preview(onlyControl, "devices", "{}", "D001");
     require(report.get<"records">()[0].get<"points">().empty() && report.get<"records">()[0].get<"errors">().empty(), "control-only attribute was parsed as a report field");
-    const auto topic = command(firstId, "Topic", "commands/{point:温度}", "{}", required);
-    (void)preview(configuration("\"commands\":[" + topic + "],", R"(,"writable":true)"), "devices", "{}", "D001");
-    const std::vector<std::string> invalidLists{
-        first + "," + first,
-        first + "," + command(secondId, "设置温度", "commands", R"({"set":"$point:温度"})", "[]"),
-        command(firstId, "设置", "commands", R"({"set":"$point:温度"})", "[\"missing\"]"),
-        command(firstId, "设置", "commands", R"({"set":"$point:温度"})", "[" + service::utils::jsonQuoted(kPoint) + "," + service::utils::jsonQuoted(kPoint) + "]"),
-        command(firstId, "设置", "commands/+", R"({"set":"$point:温度"})", required),
-        command(firstId, "设置", "commands", R"({"set":"$point:不存在"})", "[]"),
-        command(firstId, "设置", "commands", R"({"set":["$point:温度"]})", "[]"),
-        command(firstId, "设置", "commands/{point:温度}", "{}", "[]"),
-        command(firstId, "设置", "commands/prefix{param:serial}", R"({"set":"$point:温度"})", required),
-        command(firstId, "设置", "commands", R"({"set":"$values"})", required),
-    };
-    for (const auto& list : invalidLists) {
+    const auto topic = command(firstId, "Topic", "commands/{point:温度}", "{}", { kPoint });
+    (void)preview(withCommands(topic), "devices", "{}", "D001");
+    const auto duplicate = command(secondId, "设置温度", "commands", R"({"set":"$point:温度"})", {});
+    for (const auto& config : {
+             withCommands(first, &first),
+             withCommands(first, &duplicate),
+             withCommands(command(firstId, "设置", "commands", R"({"set":"$point:温度"})", { "missing" })),
+             withCommands(command(firstId, "设置", "commands", R"({"set":"$point:温度"})", { kPoint, kPoint })),
+             withCommands(command(firstId, "设置", "commands/+", R"({"set":"$point:温度"})", { kPoint })),
+             withCommands(command(firstId, "设置", "commands", R"({"set":"$point:不存在"})", {})),
+             withCommands(command(firstId, "设置", "commands", R"({"set":["$point:温度"]})", {})),
+             withCommands(command(firstId, "设置", "commands/{point:温度}", "{}", {})),
+             withCommands(command(firstId, "设置", "commands/prefix{param:serial}", R"({"set":"$point:温度"})", { kPoint })),
+             withCommands(command(firstId, "设置", "commands", R"({"set":"$values"})", { kPoint })) }) {
         bool rejected = false;
         try {
-            (void)preview(configuration("\"commands\":[" + list + "],", R"(,"writable":true)"), "devices", "{}", "D001");
+            (void)preview(config, "devices", "{}", "D001");
         } catch (const std::exception&) {
             rejected = true;
         }
@@ -259,13 +324,17 @@ void testTemplateValueSemantics() {
 
 void testCommandResponseConfiguration() {
     const auto make = [](std::string_view fields, std::string_view topic = "devices/{param:serial}/result", int timeout = 10000) {
-        const auto command = "{\"id\":\"00000000-0000-7000-8000-000000000010\",\"name\":\"设置\",\"topic\":\"devices/{param:serial}/down\",\"template\":" + service::utils::jsonQuoted(R"({"id":"$point:温度","route":"$param:route","uuid":"$param:uuid","value":"$point:温度"})") +
-            ",\"requiredPointIds\":[" + service::utils::jsonQuoted(kPoint) + "],\"response\":{\"topic\":" + service::utils::jsonQuoted(topic) + ",\"matchFields\":" + std::string(fields) + ",\"codeField\":\"/code\",\"successCode\":0,\"timeoutMs\":" + std::to_string(timeout) + "}}";
-        return configuration("\"commands\":[" + command + "],", R"(,"writable":true)");
+        auto config = configuration();
+        config.ensure<"points">().front().set<"writable">(true);
+        auto& command = config.ensure<"commands">().emplace_back();
+        command.set<"id">("00000000-0000-7000-8000-000000000010").set<"name">("设置").set<"topic">("devices/{param:serial}/down").set<"templateText">(R"({"id":"$point:温度","route":"$param:route","uuid":"$param:uuid","value":"$point:温度"})");
+        command.ensure<"requiredPointIds">().emplace_back(kPoint);
+        command.ensure<"response">().set<"topic">(topic).set<"matchFields">(ruvia::parse_json<ruvia::model_array<ruvia::model_string>>(fields).value()).set<"codeField">("/code").set<"successCode">(0).set<"timeoutMs">(timeout);
+        return config;
     };
     const auto valid = make(R"(["/id","/route"])");
     (void)preview(valid, "devices", R"({"temperature":8})", "D001");
-    const auto configToken = ruvia::json_value::parse(valid).value();
+    const ruvia::json_value configToken(valid);
     auto parsedConfig = ruvia::from_json<service::protocol::MqttConfig>(configToken);
     require(parsedConfig.has_value(), "MQTT command response fixture must parse");
     const auto parsed = std::move(parsedConfig).value();
@@ -283,7 +352,10 @@ void testCommandResponseConfiguration() {
 
 void testDevicePropertyBinding() {
     const auto mqtt = service::collector::mqtt::reportPort();
-    const auto config = ruvia::json_value::parse(configuration(R"("commandTopic":"commands/{param:route}",)", R"(,"writable":true)")).value();
+    auto properties = configuration();
+    properties.set<"commandTopic">("commands/{param:route}");
+    properties.ensure<"points">().front().set<"writable">(true);
+    const ruvia::json_value config(properties);
     const auto check = [&](std::string_view values) {
         try {
             service::protocol::ProtocolMqttService::validateMqttDeviceValues(mqtt, config, ruvia::json_value::parse(values).value());
@@ -301,27 +373,39 @@ void testDevicePropertyBinding() {
 
 void testMultipleReports() {
     const auto report = [](std::string_view id, std::string_view name, std::string_view topic, std::string_view field) {
-        return "{\"id\":" + service::utils::jsonQuoted(id) + ",\"name\":" + service::utils::jsonQuoted(name) + ",\"topic\":" + service::utils::jsonQuoted(topic) +
-            ",\"qos\":1,\"reportTemplate\":\"{\\\"value\\\":\\\"$point:温度\\\"}\",\"pointFields\":[{\"pointId\":" + service::utils::jsonQuoted(kPoint) + ",\"field\":" + service::utils::jsonQuoted(field) + "}]}";
+        service::common::MqttReport result;
+        result.set<"id">(id).set<"name">(name).set<"topic">(topic).set<"qos">(1).set<"reportTemplate">(R"({"value":"$point:温度"})");
+        result.ensure<"pointFields">().emplace_back().set<"pointId">(kPoint).set<"field">(field);
+        return result;
+    };
+    const auto withReports = [](const auto&... reports) {
+        auto base = configuration();
+        base.set<"timeSource">("payload").set<"timeField">("ignored-root-clock");
+        const ruvia::json_value root(base);
+        auto fields = root.get<ruvia::model_map<ruvia::json_value>>().value();
+        ruvia::model_array<service::common::MqttReport> messages;
+        (messages.push_back(reports), ...);
+        fields.insert_or_assign("reports", ruvia::json_value::parse(ruvia::to_json(messages)).value());
+        return ruvia::json_value::parse(ruvia::to_json(fields)).value();
     };
     const auto first = report("00000000-0000-4000-8000-000000000002", "温度", "devices/{param:serial}/temperature", "/value");
     const auto second = report("00000000-0000-4000-8000-000000000003", "另一映射", "devices/{param:serial}/alternate", "/value");
-    const auto config = configuration("\"timeSource\":\"payload\",\"timeField\":\"ignored-root-clock\",\"reports\":[" + first + ',' + second + "],", "");
-    const auto value = preview(config, "devices/D001/alternate", R"({"value":42})", "D001");
+    auto config = withReports(first, second);
+    const auto value = preview(std::move(config), "devices/D001/alternate", R"({"value":42})", "D001");
     require(value.get<"records">().size() == 1 && value.get<"records">()[0].get<"points">()[0].get<"value">().view() == "42", "preview did not select second report");
     auto unknown = report("00000000-0000-4000-8000-000000000004", "未知点位", "devices/{param:serial}/other", "/value");
-    unknown.replace(unknown.find(kPoint), kPoint.size(), "00000000-0000-7000-8000-000000000099");
+    unknown.ensure<"pointFields">().front().set<"pointId">("00000000-0000-7000-8000-000000000099");
     try {
-        (void)preview(configuration("\"reports\":[" + first + ',' + unknown + "],", ""), "devices/D001/temperature", "{}", "D001");
+        (void)preview(withReports(first, unknown), "devices/D001/temperature", "{}", "D001");
         throw std::runtime_error("an unmatched message with an unknown binding was accepted");
     } catch (const service::common::HttpError& error) {
         require(error.view().code() == "16004" && error.view().message() == "上报消息引用了未知或重复属性", "binding error must retain the protocol rejection");
     }
     const auto invalidSelector = report("00000000-0000-4000-8000-000000000003", "无效路径", "devices/{param:serial}/other", "/~2");
-    for (const auto& bad : { configuration("\"reports\":[],", ""), configuration("\"reports\":[" + first + ',' + first + "],", ""), configuration("\"reports\":[" + first + ',' + invalidSelector + "],", ""), configuration("\"reports\":[" + first + ',' + report("00000000-0000-4000-8000-000000000003", "重叠", "devices/+/temperature", "/value") + "],", "") }) {
+    for (const auto& bad : { withReports(), withReports(first, first), withReports(first, invalidSelector), withReports(first, report("00000000-0000-4000-8000-000000000003", "重叠", "devices/+/temperature", "/value")) }) {
         bool rejected = false;
         try {
-            (void)preview(bad, "devices/D001/temperature", "{}", "D001");
+            (void)preview(bad.clone(), "devices/D001/temperature", "{}", "D001");
         } catch (const std::exception&) {
             rejected = true;
         }

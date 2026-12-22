@@ -82,7 +82,13 @@ inline std::string payloadScalarText(const PayloadScalar& value) {
 }
 
 inline std::string payloadScalarJson(const PayloadScalar& value) {
-    return std::holds_alternative<std::string>(value) ? jsonQuoted(std::get<std::string>(value)) : payloadScalarText(value);
+    if (const auto* text = std::get_if<std::string>(&value)) {
+        return ruvia::to_json(ruvia::model_string(*text));
+    }
+    if (const auto* flag = std::get_if<bool>(&value)) {
+        return ruvia::to_json(*flag);
+    }
+    return ruvia::to_json(std::get<double>(value));
 }
 
 inline std::optional<double> payloadNumber(const PayloadScalar& value) {

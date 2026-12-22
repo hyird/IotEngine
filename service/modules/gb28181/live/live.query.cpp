@@ -17,7 +17,7 @@ std::vector<middleware::LiveChannel> GbDeviceLiveQuery::channels() {
     channels.push_back({ "snapshot", { std::string(message::live::topic::kGb28181) }, [](middleware::RequestContext& request) -> ruvia::task<std::string> {
                             co_await middleware::requirePermission(request, "iot:gb28181:query");
                             auto devices = co_await Gb28181Service::devices(request);
-                            co_return middleware::modelJson(common::ok<GbDeviceListResponse>(std::move(devices)));
+                            co_return ruvia::to_json(common::ok<GbDeviceListResponse>(std::move(devices)));
                         },
                          {} });
     return channels;

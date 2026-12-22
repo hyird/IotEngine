@@ -6,13 +6,12 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include <ruvia/decimal_text.h>
-#include <ruvia/json_value.h>
-#include <ruvia/utf8.h>
+#include <ruvia/model_json.h>
 
 #include "service/common/telemetry/parsed.message.h"
-#include "service/utils/json.h"
 
 namespace service::telemetry::contract {
 
@@ -36,14 +35,6 @@ inline std::string streamSequence(std::string_view entryId) {
     place(entryId.substr(0, dash), 20);
     place(entryId.substr(dash + 1), 41);
     return result;
-}
-
-// 只在 valuesJson 含非法 UTF-8 字节时复制修复（sanitizeJsonUtf8）；合法文本只扫描、不复制。
-// Dispatch 复制前调用；消费者对升级前写入、未经修复的副本再调用一次，避免毒消息无限重试。
-inline void repairInvalidUtf8(message::ParsedDeviceMessage& input) {
-    if (!ruvia::is_valid_utf8(input.valuesJson)) {
-        input.valuesJson = service::utils::sanitizeJsonUtf8(input.valuesJson);
-    }
 }
 
 // 无要素的 SL651 报文只表示设备活动，不能作为指标样本。
@@ -79,117 +70,105 @@ inline bool isSl651EmptyReport(const message::ParsedDeviceMessage& input) {
     return *empty;
 }
 
-// 将采集结果规范化为统一的历史值结构，保留采集端创建的轮次身份。
-// 整个文档只解析一次：根、values 与每个点都在同一次遍历中借用根文档的切片。
-inline void normalize(message::ParsedDeviceMessage& input) {
-    const auto parsedRoot = ruvia::json_value::parse(input.valuesJson);
-    if (!parsedRoot.has_value()) {
-        throw std::runtime_error("Telemetry must be a JSON object");
-    }
-    const auto& root = parsedRoot.value();
-    if (!root.is_object()) {
-        throw std::runtime_error("Telemetry must be a JSON object");
-    }
-    std::string out = "{";
-    std::string points;
-    bool valuesFound = false;
-    bool media = false;
-    const auto appendPoint = [&](std::string_view id, const ruvia::json_value& point) {
-        if (!point.is_object()) {
-            throw std::runtime_error("Telemetry point must be an object");
-        }
-        std::optional<ruvia::json_value::kind_type> valueKind;
-        bool invalidText = false;
-        bool image = false;
-        std::optional<bool> derived;
-        std::optional<std::string> reportedQuality;
-        std::optional<std::int64_t> reportedSampleTime;
-        std::string body = service::utils::jsonQuoted(id) + ":{";
-        (void)point.for_each_field([&](std::string_view key, const ruvia::json_value& field) {
-            if (key == "value") {
-                valueKind = field.kind();
-                const auto text = field.get<ruvia::model_string>();
-                invalidText = text && text->view() == "INVALID_JPEG";
-            } else if (key == "type") {
-                const auto text = field.get<ruvia::model_string>();
-                image = text && text->view() == "JPEG";
-            } else if (key == "derived") {
-                derived = field.get<bool>();
-            } else if (key == "quality") {
-                const auto text = field.get<ruvia::model_string>();
-                reportedQuality = text ? std::optional<std::string>(text->view()) : std::nullopt;
-            } else if (key == "sample_time_ms") {
-                reportedSampleTime = field.get<std::int64_t>();
-            }
-            if (key != "value_type" && key != "quality" && key != "sample_time_ms" && key != "received_time_ms") {
-                body += service::utils::jsonQuoted(key);
-                body += ':';
-                body += field.view();
-                body += ',';
-            }
-            return true;
-        });
-        if (!valueKind) {
-            throw std::runtime_error("Telemetry point has no value");
-        }
-        using Kind = ruvia::json_value::kind_type;
-        const bool isNull = *valueKind == Kind::null;
-        const bool derivedPoint = derived && *derived;
-        media = media || image;
-        const std::string_view kind = image ? "media"
-            : *valueKind == Kind::number    ? "number"
-            : *valueKind == Kind::boolean   ? "boolean"
-            : *valueKind == Kind::string    ? "string"
-            : isNull                        ? "null"
-                                            : "json";
-        const bool invalid = image && invalidText;
-        const auto quality = derivedPoint && reportedQuality ? *reportedQuality
-                                                             : std::string(invalid ? "invalid" : isNull ? "missing"
-                                                                                                        : "good");
-        const auto sampleTime = derivedPoint && reportedSampleTime ? *reportedSampleTime : input.observedAtMs;
-        body += "\"value_type\":" + service::utils::jsonQuoted(kind) + ",\"quality\":" + service::utils::jsonQuoted(quality) +
-            ",\"sample_time_ms\":" + std::to_string(sampleTime) + ",\"received_time_ms\":" + std::to_string(input.occurredAtMs) + "}";
-        if (!points.empty()) {
-            points += ',';
-        }
-        points += body;
+namespace detail {
+using Fields = ruvia::model_map<ruvia::json_value>;
+RUVIA_MODEL(ModelIdentity, RUVIA_REQUIRED_FIELD(id, ruvia::model_string));
+RUVIA_MODEL(HistoryReport, RUVIA_REQUIRED_FIELD(raw_packet_ids, ruvia::model_array<ruvia::model_string>), RUVIA_REQUIRED_FIELD(schema_version, std::int32_t), RUVIA_REQUIRED_FIELD(event_kind, ruvia::model_string), RUVIA_REQUIRED_FIELD(values, ruvia::model_map<Fields>), RUVIA_OPTIONAL_FIELD(model, ModelIdentity, RUVIA_NULLABLE, RUVIA_EMIT_NULL));
+
+RUVIA_MODEL(SampleMetadata, RUVIA_REQUIRED_FIELD(value_type, ruvia::model_string), RUVIA_REQUIRED_FIELD(quality, ruvia::model_string), RUVIA_REQUIRED_FIELD(sample_time_ms, std::int64_t), RUVIA_REQUIRED_FIELD(received_time_ms, std::int64_t));
+
+// 协议自定义字段与历史字段同级。直接借用 Ruvia 建立的索引，不再解析生成的 JSON。
+inline void mergeMetadata(Fields& fields, const ruvia::json_value& metadata) {
+    (void)metadata.for_each_field([&](std::string_view key, const ruvia::json_value&) {
+        fields.insert_or_assign(key, metadata.get<ruvia::json_value>(key).take_value().value());
         return true;
-    };
-    (void)root.for_each_field([&](std::string_view key, const ruvia::json_value& value) {
+    });
+}
+
+inline bool normalizePoint(Fields& point, const message::ParsedDeviceMessage& input) {
+    const auto* value = point.find("value");
+    if (!value) {
+        throw std::runtime_error("Telemetry point has no value");
+    }
+    const auto* type = point.find("type");
+    const auto encoding = type ? type->get<ruvia::model_string>() : std::nullopt;
+    const bool image = encoding && encoding->view() == "JPEG";
+    const auto text = image ? value->get<ruvia::model_string>() : std::nullopt;
+    const bool invalid = text && text->view() == "INVALID_JPEG";
+    const std::string_view kind = image ? "media"
+        : value->is_number()            ? "number"
+        : value->is_boolean()           ? "boolean"
+        : value->is_string()            ? "string"
+        : value->is_null()              ? "null"
+                                        : "json";
+    const auto* flag = point.find("derived");
+    const bool derived = flag && flag->get<bool>().value_or(false);
+    const auto* quality = derived ? point.find("quality") : nullptr;
+    const auto* time = derived ? point.find("sample_time_ms") : nullptr;
+    auto reported = quality ? quality->get<ruvia::model_string>() : std::nullopt;
+    SampleMetadata metadata;
+    metadata.set<"value_type">(kind)
+        .set<"quality">(reported ? std::move(*reported) : ruvia::model_string(invalid ? "invalid" : value->is_null() ? "missing"
+                                                                                                                     : "good"))
+        .set<"sample_time_ms">(time ? time->get<std::int64_t>().value_or(input.observedAtMs) : input.observedAtMs)
+        .set<"received_time_ms">(input.occurredAtMs);
+    mergeMetadata(point, ruvia::json_value(metadata));
+    return image;
+}
+} // namespace detail
+
+// 采集结果中的动态值始终作为原始 JSON 保留，避免数值经 double 往返。
+inline void normalize(message::ParsedDeviceMessage& input) {
+    const auto root = ruvia::json_value::parse(input.valuesJson);
+    if (!root || !root->is_object()) {
+        throw std::runtime_error("Telemetry must be a JSON object");
+    }
+    detail::Fields extras;
+    ruvia::model_map<detail::Fields> points;
+    bool valuesFound = false;
+    (void)root->for_each_field([&](std::string_view key, const ruvia::json_value& value) {
         if (key == "values") {
-            // 重复键以最后一次出现为准，与按键取值的语义一致。
-            if (!value.is_object()) {
-                valuesFound = false;
-                return true;
-            }
-            valuesFound = true;
+            // 重复键以最后一次出现为准；覆盖旧点后再判定是否含图片。
             points.clear();
-            media = false;
-            (void)value.for_each_field(appendPoint);
+            valuesFound = value.for_each_field([&](std::string_view id, const ruvia::json_value& point) {
+                detail::Fields fields;
+                if (!point.for_each_field([&](std::string_view name, const ruvia::json_value& field) {
+                        fields.insert_or_assign(name, field.clone());
+                        return true;
+                    })) {
+                    throw std::runtime_error("Telemetry point must be an object");
+                }
+                points.insert_or_assign(id, std::move(fields));
+                return true;
+            });
         } else if (key != "model" && key != "event_kind" && key != "schema_version" && key != "raw_packet_ids") {
-            out += service::utils::jsonQuoted(key);
-            out += ':';
-            out += value.view();
-            out += ',';
+            extras.insert_or_assign(key, value.clone());
         }
         return true;
     });
     if (!valuesFound) {
         throw std::runtime_error("Telemetry values must be an object");
     }
-    input.eventKind = media ? "image" : "sample";
-    out += "\"raw_packet_ids\":[";
-    for (std::size_t index = 0; index < input.rawPacketIds.size(); ++index) {
-        if (index) {
-            out += ',';
-        }
-        out += service::utils::jsonQuoted(input.rawPacketIds[index]);
+    bool media = false;
+    for (auto& point : points) {
+        media |= detail::normalizePoint(point.value_, input);
     }
-    out += "],\"schema_version\":1,\"event_kind\":" + service::utils::jsonQuoted(input.eventKind) + ",\"values\":{" + points + "},\"model\":";
-    out += input.modelId.empty() ? "null" : "{\"id\":" + service::utils::jsonQuoted(input.modelId) + "}";
-    out += '}';
+    input.eventKind = media ? "image" : "sample";
+    detail::HistoryReport report;
+    report.set<"raw_packet_ids">(message::rawPacketIds(input))
+        .set<"schema_version">(1)
+        .set<"event_kind">(input.eventKind)
+        .set<"values">(std::move(points));
+    if (!input.modelId.empty()) {
+        report.ensure<"model">().set<"id">(input.modelId);
+    }
+    if (extras.empty()) {
+        input.valuesJson = ruvia::to_json(report);
+    } else {
+        detail::mergeMetadata(extras, ruvia::json_value(report));
+        input.valuesJson = ruvia::to_json(extras);
+    }
     // 历史身份由采集端创建；接收时间和内容不能重写轮次身份。
-    input.valuesJson = std::move(out);
     if (input.acquisitionId.empty()) {
         throw std::invalid_argument("telemetry acquisition ID is required");
     }

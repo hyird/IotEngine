@@ -40,12 +40,12 @@ const service::common::LiveSessionPort& sessionPort(ruvia::context& context) {
 
 std::string failurePayload(const service::common::HttpError& failure) {
     const auto info = failure.view();
-    return modelJson(service::common::error(service::common::errorCode(info.code(), info.status().value()), info.message()));
+    return ruvia::to_json(service::common::error(service::common::errorCode(info.code(), info.status().value()), info.message()));
 }
 
 std::string interrupted(std::string_view operation, const std::exception& error) {
     LOG_WARN << "SSE " << operation << " failed: " << error.what();
-    return R"({"code":10004,"message":"实时订阅已中断"})";
+    return ruvia::to_json(service::common::error(service::common::kServerErrorCode, "实时订阅已中断"));
 }
 
 // Both Ruvia database and Redis failures derive from std::system_error.
@@ -133,7 +133,7 @@ ruvia::task<void> StreamLoop::writeNumbered(const PendingEvent& event) {
 ChannelResult StreamLoop::queryFailure(std::string_view operation, const std::exception& error) const {
     if (options.numbered) {
         LOG_WARN << "Public SSE query failed: " << error.what();
-        return { R"({"code":10004,"message":"Subscription interrupted"})", true };
+        return { ruvia::to_json(service::common::error(service::common::kServerErrorCode, "Subscription interrupted")), true };
     }
     return { interrupted(operation, error) };
 }

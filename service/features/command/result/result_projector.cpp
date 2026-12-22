@@ -12,13 +12,13 @@
 #include <ruvia/db_installer.h>
 #include <ruvia/db_pg_repository.h>
 #include <ruvia/db_repository.h>
+#include <ruvia/model_json.h>
 
 #include "service/common/command/command.message.h"
 #include "service/common/types/uuid.h"
 #include "service/features/command/command_events.h"
 #include "service/features/live/live.processor.h"
 #include "service/modules/command/command.tables.entity.h"
-#include "service/utils/json.h"
 
 namespace service::command {
 namespace {
@@ -41,21 +41,21 @@ std::string actualValueField(std::size_t index, std::string_view name) {
     return "actual_value_" + std::to_string(index) + "_" + std::string(name);
 }
 
+RUVIA_MODEL(StoredActualValue, RUVIA_REQUIRED_FIELD(elementId, ruvia::model_string), RUVIA_REQUIRED_FIELD(name, ruvia::model_string), RUVIA_REQUIRED_FIELD(kind, ruvia::model_string), RUVIA_REQUIRED_FIELD(value, ruvia::model_string), RUVIA_REQUIRED_FIELD(unit, ruvia::model_string));
+
 std::string actualValuesJson(const message::StreamMessage& message) {
-    std::string output{ "[" };
+    ruvia::model_array<StoredActualValue> output;
     const auto count = actualValueCount(message);
+    output.reserve(count);
     for (std::size_t index = 0; index < count; ++index) {
-        if (index != 0) {
-            output.push_back(',');
-        }
-        output += "{\"elementId\":" + service::utils::jsonQuoted(message.get(actualValueField(index, "element_id"))) +
-            ",\"name\":" + service::utils::jsonQuoted(message.get(actualValueField(index, "name"))) +
-            ",\"kind\":" + service::utils::jsonQuoted(message.get(actualValueField(index, "kind"))) +
-            ",\"value\":" + service::utils::jsonQuoted(message.get(actualValueField(index, "value"))) +
-            ",\"unit\":" + service::utils::jsonQuoted(message.get(actualValueField(index, "unit"))) + "}";
+        output.emplace_back()
+            .set<"elementId">(message.get(actualValueField(index, "element_id")))
+            .set<"name">(message.get(actualValueField(index, "name")))
+            .set<"kind">(message.get(actualValueField(index, "kind")))
+            .set<"value">(message.get(actualValueField(index, "value")))
+            .set<"unit">(message.get(actualValueField(index, "unit")));
     }
-    output.push_back(']');
-    return output;
+    return ruvia::to_json(output);
 }
 
 struct ProjectItem final {

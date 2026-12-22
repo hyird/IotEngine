@@ -732,7 +732,7 @@ auto Session::execute(ProtocolCommand request) -> std::vector<ProtocolAction> {
             if (commandTemplate) {
                 payload = commandTemplate->render(namedValues);
             } else {
-                payload = payloadObject.json(true);
+                payload = std::move(payloadObject).json(true);
             }
         } else if (layout.format == "text" && !columns.empty()) {
             if (columns.rbegin()->first > 4096) {
@@ -1081,7 +1081,8 @@ auto Session::publishRecord(const Report& item, const service::common::MqttRepor
         return;
     }
     const auto occurredAt = record.occurredAtMs;
-    std::string values = "{";
+    SampleValues report;
+    auto& values = report.ensure<"values">();
     for (std::size_t index = 0; index < item.layout.points.size(); ++index) {
         const auto& value = record.values[index];
         if (!value) {
@@ -1090,19 +1091,18 @@ auto Session::publishRecord(const Report& item, const service::common::MqttRepor
         if ((actions.size() / 2 + 1) * message.frame.size() > 16 * kMaxPacket) {
             throw std::length_error("MQTT batch exceeds receive budget");
         }
-        if (values.size() > 1) {
-            values += ',';
-        }
         const auto& point = item.layout.points[index];
-        values += service::utils::jsonQuoted(point.id) + ":{\"name\":" + service::utils::jsonQuoted(point.name) +
-            ",\"unit\":" + service::utils::jsonQuoted(point.unit) + ",\"value\":" + service::utils::payloadScalarJson(*value) + '}';
+        values.insert_or_assign(point.id)
+            .set<"name">(point.name)
+            .set<"value">(ruvia::json_value::parse(service::utils::payloadScalarJson(*value)).value())
+            .set<"unit">(point.unit);
     }
-    values += '}';
-    if (values == "{}") {
+    if (values.empty()) {
         return;
     }
+    report.set<"functionCode">("PUBLISH");
     ProtocolAction action{ .kind = ProtocolActionKind::PublishParsed, .connectionId = connectionId_, .deviceId = item.device->id, .deviceCode = item.device->code, .publicationToken = id ? ++publicationId_ : 0 };
-    action.parsed = { .rawPacketIds = { message.messageId }, .causationId = message.messageId, .linkId = linkId_, .deviceId = item.device->id, .modelId = item.device->modelId, .deviceCode = item.device->code, .protocol = "MQTT", .connectionId = connectionId_, .occurredAtMs = occurredAt, .observedAtMs = message.time, .storagePolicy = item.device->storagePolicy, .storageIntervalSeconds = item.device->storageIntervalSeconds, .onlineWindowMs = item.device->onlineTimeout * 1000, .valuesJson = "{\"function_code\":\"PUBLISH\",\"values\":" + values + '}', .rawPayloads = { message.frame } };
+    action.parsed = { .rawPacketIds = { message.messageId }, .causationId = message.messageId, .linkId = linkId_, .deviceId = item.device->id, .modelId = item.device->modelId, .deviceCode = item.device->code, .protocol = "MQTT", .connectionId = connectionId_, .occurredAtMs = occurredAt, .observedAtMs = message.time, .storagePolicy = item.device->storagePolicy, .storageIntervalSeconds = item.device->storageIntervalSeconds, .onlineWindowMs = item.device->onlineTimeout * 1000, .valuesJson = ruvia::to_json(report), .rawPayloads = { message.frame } };
     action.parsed.acquisitionId = acquisitionIdentity(connectionId_, ++acquisitionSequence_);
     if (id) {
         publications_.emplace(action.publicationToken, id);

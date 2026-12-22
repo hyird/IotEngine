@@ -24,7 +24,6 @@
 #include "service/features/collector/collector.protocol.h"
 #include "service/features/collector/register_value/register_value.protocol.h"
 #include "service/utils/hex.h"
-#include "service/utils/json.h"
 
 namespace service::collector::sl651 {
 

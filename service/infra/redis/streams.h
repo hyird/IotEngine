@@ -61,7 +61,7 @@ ruvia::task<void> ensureGroup(const Redis& redis, std::string_view stream, std::
     const std::string_view arguments[]{ group, ttl };
     static const ruvia::redis_script script{ kEnsureGroupScript };
     const auto reply = co_await redis.eval_script(script, keys, arguments);
-    if (reply.kind() != ruvia::redis_value::kind_type::integer) {
+    if (!reply.is_integer()) {
         throwReplyError("XGROUP CREATE", reply);
     }
 }
@@ -75,7 +75,7 @@ ruvia::task<bool> ensureGroupIfPresent(const Redis& redis, std::string_view stre
     const std::string_view arguments[]{ group };
     static const ruvia::redis_script script{ kEnsurePresentGroupScript };
     const auto reply = co_await redis.eval_script(script, keys, arguments);
-    if (reply.kind() != ruvia::redis_value::kind_type::integer) {
+    if (!reply.is_integer()) {
         throwReplyError("XGROUP CREATE discovered stream", reply);
     }
     co_return reply.integer() != 0;
@@ -86,54 +86,48 @@ struct StreamBatch final {
     std::vector<service::message::StreamMessage> messages;
 };
 
-// Parses an XREAD/XREADGROUP array reply; a null reply is an empty batch list.
-inline std::vector<StreamBatch> parseStreamBatches(std::string_view operation, const ruvia::redis_value& reply) {
+// The atomic claim script embeds XREADGROUP entries in a raw Lua reply.
+inline std::vector<StreamBatch> parseStreamBatches(std::string_view operation, ruvia::redis_value&& reply) {
     std::vector<StreamBatch> batches;
     if (reply.is_null()) {
         return batches;
     }
-    if (reply.kind() != ruvia::redis_value::kind_type::array) {
+    if (!reply.is_array()) {
         throwReplyError(operation, reply);
     }
-    for (const auto& streamReply : reply.array()) {
-        if (streamReply.kind() != ruvia::redis_value::kind_type::array ||
-            streamReply.array().size() != 2) {
+    auto streams = std::move(reply).take_array();
+    batches.reserve(streams.size());
+    for (auto& stream : streams) {
+        if (!stream.is_array() || stream.array().size() != 2) {
             continue;
         }
-        const auto& streamName = streamReply.array()[0];
-        const auto& entries = streamReply.array()[1];
-        if (!streamName.is_string() ||
-            entries.kind() != ruvia::redis_value::kind_type::array) {
+        auto pair = std::move(stream).take_array();
+        if (!pair[0].is_string() || !pair[1].is_array()) {
             continue;
         }
         StreamBatch batch;
-        batch.stream.assign(streamName.string());
-        batch.messages.reserve(entries.array().size());
-        for (const auto& entry : entries.array()) {
-            if (entry.kind() != ruvia::redis_value::kind_type::array || entry.array().size() != 2) {
+        batch.stream = std::move(pair[0]).take_string();
+        auto entries = std::move(pair[1]).take_array();
+        batch.messages.reserve(entries.size());
+        for (auto& entry : entries) {
+            if (!entry.is_array() || entry.array().size() != 2) {
                 continue;
             }
-            const auto& entryId = entry.array()[0];
-            const auto& fieldArray = entry.array()[1];
-            if (!entryId.is_string() ||
-                fieldArray.kind() != ruvia::redis_value::kind_type::array) {
+            auto parts = std::move(entry).take_array();
+            if (!parts[0].is_string() || !parts[1].is_array()) {
                 continue;
             }
-            service::message::StreamMessage message;
-            message.id.assign(entryId.string());
-            const auto fieldValues = fieldArray.array();
-            for (std::size_t index = 0; index + 1 < fieldValues.size(); index += 2) {
-                const auto& name = fieldValues[index];
-                const auto& value = fieldValues[index + 1];
-                if (!name.is_string() ||
-                    !value.is_string()) {
-                    continue;
+            auto& message = batch.messages.emplace_back();
+            message.id = std::move(parts[0]).take_string();
+            auto fields = std::move(parts[1]).take_array();
+            message.fields.reserve(fields.size() / 2);
+            for (std::size_t index = 0; index + 1 < fields.size(); index += 2) {
+                auto& name = fields[index];
+                auto& value = fields[index + 1];
+                if (name.is_string() && value.is_string()) {
+                    message.fields.emplace_back(std::move(name).take_string(), std::move(value).take_string());
                 }
-                message.fields.push_back(
-                    { std::string(name.string()), std::string(value.string()) }
-                );
             }
-            batch.messages.push_back(std::move(message));
         }
         if (!batch.messages.empty()) {
             batches.push_back(std::move(batch));
@@ -145,19 +139,20 @@ inline std::vector<StreamBatch> parseStreamBatches(std::string_view operation, c
 // Id of the newest entry of a stream, or "0-0" when it is empty or absent.
 template <typename Redis>
 ruvia::task<std::string> lastEntryId(const Redis& redis, std::string_view stream) {
-    const auto reply = co_await redis.command("XREVRANGE", stream, "+", "-", "COUNT", "1");
-    if (reply.kind() != ruvia::redis_value::kind_type::array) {
+    auto reply = co_await redis.command("XREVRANGE", stream, "+", "-", "COUNT", "1");
+    if (!reply.is_array()) {
         throwReplyError("XREVRANGE", reply);
     }
-    if (reply.array().empty()) {
+    auto entries = std::move(reply).take_array();
+    if (entries.empty()) {
         co_return "0-0";
     }
-    const auto& entry = reply.array().front();
-    if (entry.kind() != ruvia::redis_value::kind_type::array || entry.array().empty() ||
-        !entry.array().front().is_string()) {
-        throwReplyError("XREVRANGE", reply);
+    auto& entry = entries.front();
+    if (!entry.is_array() || entry.array().empty() || !entry.array().front().is_string()) {
+        throwReplyError("XREVRANGE", entry);
     }
-    co_return std::string(entry.array().front().string());
+    auto parts = std::move(entry).take_array();
+    co_return std::move(parts.front()).take_string();
 }
 
 inline constexpr std::string_view kConsumeGroupScript = R"lua(
@@ -282,22 +277,22 @@ ruvia::task<std::vector<StreamBatch>> consumeGroup(
         try {
             const std::string_view arguments[]{ group, consumer, countText, idleText, recovering ? "1" : "0", newOnly ? "1" : "0" };
             static const ruvia::redis_script script{ kConsumeGroupScript };
-            const auto reply = co_await redis.eval_script(script, keys, arguments);
-            if (reply.kind() != ruvia::redis_value::kind_type::array || reply.array().size() != 3) {
+            auto reply = co_await redis.eval_script(script, keys, arguments);
+            if (!reply.is_array() || reply.array().size() != 3) {
                 throwReplyError("consumer claim/read", reply);
             }
-            auto batches = parseStreamBatches("consumer claim/read entries", reply.array()[0]);
+            auto result = std::move(reply).take_array();
+            auto batches = parseStreamBatches("consumer claim/read entries", std::move(result[0]));
             recovering = false;
             if (!batches.empty()) {
                 co_return batches;
             }
             std::optional<std::chrono::milliseconds> wait;
-            if (!newOnly && !reply.array()[1].is_null()) {
-                if (reply.array()[1].kind() != ruvia::redis_value::kind_type::integer ||
-                    reply.array()[2].kind() != ruvia::redis_value::kind_type::integer) {
-                    throwReplyError("consumer pending deadline", reply);
+            if (!newOnly && !result[1].is_null()) {
+                if (!result[1].is_integer() || !result[2].is_integer()) {
+                    throw std::runtime_error("consumer pending deadline failed");
                 }
-                wait = std::chrono::milliseconds(std::max<std::int64_t>(0, reply.array()[1].integer() - reply.array()[2].integer()));
+                wait = std::chrono::milliseconds(std::max<std::int64_t>(0, result[1].integer() - result[2].integer()));
             }
             if (businessDeadline.expired() || (externalWake && *externalWake)) {
                 co_return batches;
@@ -360,7 +355,7 @@ ruvia::task<void> acknowledge(const Redis& redis, const service::message::RedisC
     const std::string_view arguments[]{ group, id };
     static const ruvia::redis_script script{ kAcknowledgeScript };
     const auto reply = co_await redis.eval_script(script, keys, arguments);
-    if (reply.kind() != ruvia::redis_value::kind_type::integer) {
+    if (!reply.is_integer()) {
         throwReplyError("XACK", reply);
     }
 }
@@ -381,18 +376,19 @@ ruvia::task<std::string> appendStreamEntry(const Redis& redis, const service::me
     const auto length = std::to_string(maxLength);
     const auto channel = service::message::consumer::inputChannel(scope, stream);
     const std::string_view keys[]{ stream, channel };
-    std::vector<std::string_view> arguments{ length };
+    std::vector<std::string_view> arguments;
     arguments.reserve(1 + fields.size() * 2);
+    arguments.push_back(length);
     for (const auto& field : fields) {
         arguments.push_back(field.name);
         arguments.push_back(field.value);
     }
     static const ruvia::redis_script script{ kAddStreamScript };
-    const auto reply = co_await redis.eval_script(script, keys, arguments);
+    auto reply = co_await redis.eval_script(script, keys, arguments);
     if (!reply.is_string()) {
         throwReplyError("XADD", reply);
     }
-    co_return std::string(reply.string());
+    co_return std::move(reply).take_string();
 }
 
 inline constexpr std::string_view kAcknowledgeDeleteScript = R"lua(
@@ -416,7 +412,7 @@ ruvia::task<void> acknowledgeAndDelete(const Redis& redis, const service::messag
     const std::string_view arguments[]{ group, id };
     static const ruvia::redis_script script{ kAcknowledgeDeleteScript };
     const auto reply = co_await redis.eval_script(script, keys, arguments);
-    if (reply.kind() != ruvia::redis_value::kind_type::integer) {
+    if (!reply.is_integer()) {
         throwReplyError("XACK/XDEL", reply);
     }
 }
@@ -458,7 +454,7 @@ ruvia::task<void> acknowledgeAndDeleteMany(
     }
     static const ruvia::redis_script script{ kAcknowledgeDeleteManyScript };
     const auto reply = co_await redis.eval_script(script, keys, arguments);
-    if (reply.kind() != ruvia::redis_value::kind_type::integer) {
+    if (!reply.is_integer()) {
         throwReplyError("batch XACK/XDEL", reply);
     }
 }

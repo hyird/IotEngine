@@ -290,7 +290,7 @@ class Exchange final {
 
     std::string decode(const ElementDefinition& element, std::span<const std::uint8_t> data) const {
         if (element.dataType == "HEX") {
-            return service::utils::jsonQuoted(ruvia::encode_upper_hex(std::as_bytes(data)));
+            return ruvia::to_json(ruvia::model_string(ruvia::encode_upper_hex(std::as_bytes(data))));
         }
         if (element.digits < 0 || element.digits > 8) {
             throw std::invalid_argument("dlt645_point_digits_invalid");
