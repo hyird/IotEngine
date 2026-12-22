@@ -1,17 +1,17 @@
 import { expect, spyOn, test } from 'bun:test';
 import * as React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import type { DebugSubscriptionObserver } from '@/lib/edge_debug_connection';
-import { useTerminalSession } from '@/pages/edge_node/debug/terminal.service';
+import type { DebugSubscriptionObserver } from '../../../web/lib/edge_debug_connection';
+import { useTerminalSession } from '../../../web/pages/edge_node/debug/terminal.service';
 import {
     acknowledgeTerminalOutput,
     closeTerminal,
     edgeDebugConnection,
     openTerminal,
     writeTerminal,
-} from '@/pages/edge_node/edge_node.api';
-import type { Edge } from '@/pages/edge_node/edge_node.types';
-import { useAuthStore } from '@/store/auth_store';
+} from '../../../web/pages/edge_node/edge_node.api';
+import type { Edge } from '../../../web/pages/edge_node/edge_node.types';
+import { useAuthStore } from '../../../web/store/auth_store';
 
 test('terminal control and output use the dedicated debug connection', async () => {
     const previousWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');

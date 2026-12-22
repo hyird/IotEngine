@@ -1,10 +1,5 @@
-import { Button } from '@heroui/react/button';
+import { Button, Divider, Form, Input, Select, Table } from 'antd';
 import { HelpTip } from '@/components/help_tip';
-import { DataTable } from '@/components/ui/data_table';
-import { Field, FieldList } from '@/components/ui/form';
-import { Input } from '@/components/ui/input';
-import { SectionDivider } from '@/components/ui/panel';
-import { Select } from '@/components/ui/select';
 import type { MqttTemplateDraft } from './editor.types';
 import { MQTT_POINT_TYPES } from './point';
 
@@ -15,13 +10,13 @@ export function PropertyFields({
 }) {
     return (
         <>
-            <SectionDivider>
+            <Divider titlePlacement="start">
                 <span className="inline-flex items-center gap-1.5">
                     固有属性
                     <HelpTip title='在这里定义固有属性名称和类型，具体值在设备管理中逐项填写。控制消息用 "$param:固有属性名" 引用。' />
                 </span>
-            </SectionDivider>
-            <Field
+            </Divider>
+            <Form.Item
                 name="identityProperty"
                 label="设备标识符"
                 rules={[
@@ -43,11 +38,11 @@ export function PropertyFields({
                             label: property.name,
                         }))}
                 />
-            </Field>
-            <FieldList name="parameters">
+            </Form.Item>
+            <Form.List name="parameters">
                 {(fields, { add, remove }) => (
                     <>
-                        <DataTable
+                        <Table
                             rowKey="key"
                             size="small"
                             pagination={false}
@@ -57,7 +52,7 @@ export function PropertyFields({
                                 {
                                     title: '固有属性名称',
                                     render: (_, field) => (
-                                        <Field
+                                        <Form.Item
                                             name={[field.name, 'name']}
                                             className="mb-0"
                                             rules={[
@@ -73,14 +68,14 @@ export function PropertyFields({
                                                 maxLength={100}
                                                 placeholder="例如 stationAddress"
                                             />
-                                        </Field>
+                                        </Form.Item>
                                     ),
                                 },
                                 {
                                     title: '类型',
                                     width: 130,
                                     render: (_, field) => (
-                                        <Field
+                                        <Form.Item
                                             name={[field.name, 'dataType']}
                                             className="mb-0"
                                             rules={[{ required: true }]}
@@ -95,7 +90,7 @@ export function PropertyFields({
                                                     },
                                                 ]}
                                             />
-                                        </Field>
+                                        </Form.Item>
                                     ),
                                 },
                                 {
@@ -103,8 +98,9 @@ export function PropertyFields({
                                     width: 80,
                                     render: (_, field) => (
                                         <Button
-                                            variant="danger-soft"
-                                            onPress={() => remove(field.name)}
+                                            type="link"
+                                            danger
+                                            onClick={() => remove(field.name)}
                                         >
                                             删除
                                         </Button>
@@ -113,10 +109,9 @@ export function PropertyFields({
                             ]}
                         />
                         <Button
-                            variant="outline"
                             className="mt-3"
-                            isDisabled={fields.length >= 256}
-                            onPress={() =>
+                            disabled={fields.length >= 256}
+                            onClick={() =>
                                 add({
                                     name: '',
                                     dataType: 'STRING',
@@ -127,7 +122,7 @@ export function PropertyFields({
                         </Button>
                     </>
                 )}
-            </FieldList>
+            </Form.List>
         </>
     );
 }

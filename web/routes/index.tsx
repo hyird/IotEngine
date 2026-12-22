@@ -1,10 +1,9 @@
-import { Button } from '@heroui/react/button';
+import { Button, Result, Spin } from 'antd';
 import { lazy, Suspense } from 'react';
 import { createHashRouter, Navigate, Outlet, RouterProvider, useLocation } from 'react-router-dom';
-import { Loading, Result } from '@/components/ui/feedback';
 import { getAppTitle } from '@/config/app';
-import LoginPage from '@/pages/login';
 import { useAuthStore } from '@/store/auth_store';
+import LoginPage from '@/pages/login';
 
 const ManagementRoutes = lazy(() => import('./management_routes'));
 
@@ -14,7 +13,11 @@ const routeErrorElement = (
             status="error"
             title="页面加载失败"
             subTitle="页面运行时出现异常，请刷新后重试。"
-            extra={<Button onPress={() => window.location.reload()}>刷新页面</Button>}
+            extra={
+                <Button type="primary" onClick={() => window.location.reload()}>
+                    刷新页面
+                </Button>
+            }
         />
     </div>
 );
@@ -51,7 +54,7 @@ export function AppRoutes() {
         <Suspense
             fallback={
                 <div className="flex h-screen items-center justify-center">
-                    <Loading size="large" />
+                    <Spin size="large" />
                 </div>
             }
         >

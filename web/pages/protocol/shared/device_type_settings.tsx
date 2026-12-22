@@ -1,8 +1,4 @@
-import { Switch } from '@/components/ui/choice';
-import { Field } from '@/components/ui/form';
-import { Input, NumberInput, TextArea } from '@/components/ui/input';
-import { SectionDivider } from '@/components/ui/panel';
-import { Select } from '@/components/ui/select';
+import { Divider, Form, Input, InputNumber, Select, Switch } from 'antd';
 import { DEVICE_TYPE_BASIC_LIMITS } from './device_type.defaults';
 import type { DeviceTypeBasicCapabilities, StoragePolicy } from './device_type.types';
 
@@ -28,15 +24,15 @@ function DeviceTypeSecondsItem({
 }) {
     const { min, max } = DEVICE_TYPE_BASIC_LIMITS[field];
     return (
-        <Field
+        <Form.Item
             name={field}
             label={label}
             tooltip={tooltip}
             className={className}
             rules={[{ required: true, message: `请输入 ${min}–${max} 的整数秒` }]}
         >
-            <NumberInput className="w-full" precision={0} min={min} max={max} suffix="秒" />
-        </Field>
+            <InputNumber className="w-full" precision={0} min={min} max={max} suffix="秒" />
+        </Form.Item>
     );
 }
 
@@ -54,11 +50,11 @@ export function DeviceTypeBasicSettings({
 }: DeviceTypeBasicCapabilities) {
     return (
         <>
-            <SectionDivider plain className="!my-4">
+            <Divider titlePlacement="start" plain className="!my-4">
                 基础设置
-            </SectionDivider>
+            </Divider>
             <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
-                <Field
+                <Form.Item
                     name="name"
                     label="名称"
                     rules={[
@@ -70,23 +66,23 @@ export function DeviceTypeBasicSettings({
                         placeholder="例如：温湿度传感器"
                         maxLength={DEVICE_TYPE_NAME_MAX_LENGTH}
                     />
-                </Field>
-                <Field name="enabled" label="启用" valuePropName="checked">
+                </Form.Item>
+                <Form.Item name="enabled" label="启用" valuePropName="checked">
                     <Switch />
-                </Field>
-                <Field
+                </Form.Item>
+                <Form.Item
                     name="remark"
                     label="备注"
                     className="sm:col-span-2"
                     rules={[{ max: DEVICE_TYPE_REMARK_MAX_LENGTH }]}
                 >
-                    <TextArea
+                    <Input.TextArea
                         rows={2}
                         maxLength={DEVICE_TYPE_REMARK_MAX_LENGTH}
                         showCount
                         placeholder="选填，说明设备类型的用途"
                     />
-                </Field>
+                </Form.Item>
                 {readInterval && (
                     <DeviceTypeSecondsItem
                         field="readInterval"
@@ -109,14 +105,14 @@ export function DeviceTypeBasicSettings({
                         />
                     </>
                 )}
-                <Field
+                <Form.Item
                     name="storagePolicy"
                     label="存储策略"
                     tooltip="每次上报：每条上报都写入历史；数据变化时：仅点位值变化时写入历史"
                     rules={[{ required: true, message: '请选择存储策略' }]}
                 >
                     <Select options={STORAGE_POLICY_OPTIONS} />
-                </Field>
+                </Form.Item>
                 <DeviceTypeSecondsItem
                     field="storageIntervalSeconds"
                     label="存储间隔（0 不限）"

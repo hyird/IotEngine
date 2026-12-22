@@ -1,9 +1,4 @@
-import { DataTable } from '@/components/ui/data_table';
-import { Notice } from '@/components/ui/feedback';
-import { Field, useFormInstance } from '@/components/ui/form';
-import { NumberInput } from '@/components/ui/input';
-import { SectionDivider } from '@/components/ui/panel';
-import { Select } from '@/components/ui/select';
+import { Alert, Divider, Form, InputNumber, Select, Table } from 'antd';
 import { externalIoCompatible } from '../../protocol/protocol.service';
 import type { DeviceFormValues } from './device_form';
 import type { useDeviceForm } from './use_device_form';
@@ -19,14 +14,18 @@ export function AcquisitionFields({
     ioModel,
     node,
 }: ReturnType<typeof useDeviceForm>['acquisition']) {
-    const form = useFormInstance<DeviceFormValues>();
+    const form = Form.useFormInstance<DeviceFormValues>();
     const ioPoints = ioModel?.config.points ?? [];
     return (
         <>
-            <SectionDivider className="col-span-full" style={{ margin: '8px 0 12px' }}>
+            <Divider
+                className="col-span-full"
+                style={{ margin: '8px 0 12px' }}
+                titlePlacement="start"
+            >
                 采集配置
-            </SectionDivider>
-            <Field
+            </Divider>
+            <Form.Item
                 name="protocol_config_id"
                 label={source === 'io' ? '外部 IO 方案' : '设备类型'}
                 rules={[{ required: true }]}
@@ -35,12 +34,14 @@ export function AcquisitionFields({
                     disabled={!protocol || (source === 'io' && !ioSupported)}
                     options={source === 'io' ? ioOptions : modelOptions}
                 />
-            </Field>
+            </Form.Item>
             {source !== 'collector' && nodeId && (
                 <div className="col-span-full">
-                    <SectionDivider style={{ margin: '8px 0 12px' }}>外部 IO</SectionDivider>
+                    <Divider style={{ margin: '8px 0 12px' }} titlePlacement="start">
+                        外部 IO
+                    </Divider>
                     {!ioSupported && (
-                        <Notice
+                        <Alert
                             className="mb-3"
                             type="info"
                             showIcon
@@ -52,7 +53,7 @@ export function AcquisitionFields({
                         />
                     )}
                     {source === 'edge' && (
-                        <Field label="外部 IO 方案">
+                        <Form.Item label="外部 IO 方案">
                             <Select
                                 allowClear
                                 disabled={!ioSupported}
@@ -65,12 +66,12 @@ export function AcquisitionFields({
                                     )
                                 }
                             />
-                        </Field>
+                        </Form.Item>
                     )}
                     {selectedIoModelId &&
                         ioModel &&
                         !externalIoCompatible(ioModel.config, node) && (
-                            <Notice
+                            <Alert
                                 className="mb-3"
                                 type="error"
                                 showIcon
@@ -78,7 +79,7 @@ export function AcquisitionFields({
                             />
                         )}
                     {selectedIoModelId && ioPoints.length > 0 && (
-                        <DataTable
+                        <Table
                             className="mt-2 mb-3"
                             size="small"
                             rowKey="id"
@@ -100,18 +101,22 @@ export function AcquisitionFields({
             )}
             {protocol === 'Modbus' && (
                 <>
-                    <Field name="slave_id" label="从站地址" rules={[{ required: true }]}>
-                        <NumberInput className="w-full" min={1} max={247} />
-                    </Field>
+                    <Form.Item name="slave_id" label="从站地址" rules={[{ required: true }]}>
+                        <InputNumber className="w-full" min={1} max={247} />
+                    </Form.Item>
                     {source === 'collector' && (
-                        <Field name="modbus_mode" label="Modbus 模式" rules={[{ required: true }]}>
+                        <Form.Item
+                            name="modbus_mode"
+                            label="Modbus 模式"
+                            rules={[{ required: true }]}
+                        >
                             <Select
                                 options={['TCP', 'RTU'].map((value) => ({
                                     value,
                                     label: value,
                                 }))}
                             />
-                        </Field>
+                        </Form.Item>
                     )}
                 </>
             )}

@@ -1,4 +1,4 @@
-import { toast } from '@heroui/react/toast';
+import { App } from 'antd';
 import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import { saveDeviceSchema } from '../device.schema';
 import { useDeviceSave } from '../device.service';
@@ -8,6 +8,7 @@ export function useDeviceEditor(
     canQuery: boolean,
     loadDeviceDetail: (id: string) => Promise<Device.Overview>
 ) {
+    const { message } = App.useApp();
     const formVersion = useRef(0);
     const [form, setForm] = useState<{
         version: number;
@@ -31,16 +32,16 @@ export function useDeviceEditor(
                 const detail = await loadDeviceDetail(device.id);
                 if (version !== formVersion.current) return;
                 if (detail.id !== device.id || detail.can_edit === false) {
-                    toast.danger('设备信息或编辑权限已变更，请刷新后重试');
+                    message.error('设备信息或编辑权限已变更，请刷新后重试');
                     return;
                 }
                 setForm({ version, open: true, editing: { ...device, ...detail } });
             } catch (error) {
                 if (version !== formVersion.current) return;
-                toast.danger((error as Error).message || '加载设备配置失败');
+                message.error((error as Error).message || '加载设备配置失败');
             }
         },
-        [loadDeviceDetail]
+        [loadDeviceDetail, message]
     );
     const closeForm = () => {
         if (!form || form.version !== formVersion.current) return;
@@ -51,7 +52,7 @@ export function useDeviceEditor(
         if (!form?.open || form.version !== formVersion.current) return;
         const parsed = saveDeviceSchema.safeParse(values);
         if (!parsed.success) {
-            toast.danger(parsed.error.issues[0]?.message ?? '固有属性无效');
+            message.error(parsed.error.issues[0]?.message ?? '固有属性无效');
             return;
         }
         saveMutation.mutate(

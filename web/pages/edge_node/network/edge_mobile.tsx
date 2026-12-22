@@ -1,4 +1,4 @@
-import { DetailsList } from '@/components/ui/panel';
+import { Descriptions } from 'antd';
 import type { Edge } from '../edge_node.types';
 import { mobileSignal, mobileState, simStateText } from '../logic/node_format';
 
@@ -10,8 +10,9 @@ export function EdgeMobile({
     operatorName: (value: string) => string;
 }) {
     return (
-        <DetailsList
+        <Descriptions
             bordered
+            size="small"
             column={{ xs: 1, sm: 2 }}
             items={[
                 {

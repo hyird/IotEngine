@@ -1,7 +1,6 @@
+import type { FormInstance } from 'antd';
+import { Form, Select, Tag } from 'antd';
 import { FormulaEditor } from '@/components/formula_editor';
-import { Field, type FormInstance, useWatch } from '@/components/ui/form';
-import { Select } from '@/components/ui/select';
-import { StatusChip } from '@/components/ui/status';
 import { useDeviceOptions } from '@/pages/device/device.service';
 import { useProtocolExpressionTest } from '@/pages/protocol/protocol.service';
 import { SYNC_FORMULA_VARIABLES } from '../sync.schema';
@@ -19,16 +18,16 @@ function toPointOptions(points: Sync.Point[], saved?: { id: string; name: string
         options.unshift({ value: saved.id, label: saved.name });
     return options;
 }
-function renderPointOption(option: { label: string; data: { value: string; point?: Sync.Point } }) {
+function renderPointOption(option: { label?: unknown; data: { point?: Sync.Point } }) {
     const point = option.data.point;
     return (
         <div className="flex items-center justify-between gap-2">
             <span className="truncate">{String(option.label ?? '')}</span>
             {point && (
-                <span className="flex shrink-0 items-center gap-1 text-xs text-muted">
+                <span className="flex shrink-0 items-center gap-1 text-xs text-slate-500">
                     {point.data_type}
                     {point.unit ? ` · ${point.unit}` : ''}
-                    {point.kind === 'derived' && <StatusChip className="m-0">派生</StatusChip>}
+                    {point.kind === 'derived' && <Tag className="m-0">派生</Tag>}
                 </span>
             )}
         </div>
@@ -44,10 +43,10 @@ export function PointFields({
     open: boolean;
     editing: Sync.RuleItem | null;
 }) {
-    const sourceDeviceId = useWatch('source_device_id', form);
-    const targetDeviceId = useWatch('target_device_id', form);
-    const sourcePointId = useWatch('source_point_id', form);
-    const targetPointId = useWatch('target_point_id', form);
+    const sourceDeviceId = Form.useWatch('source_device_id', form);
+    const targetDeviceId = Form.useWatch('target_device_id', form);
+    const sourcePointId = Form.useWatch('source_point_id', form);
+    const targetPointId = Form.useWatch('target_point_id', form);
     const expressionTest = useProtocolExpressionTest();
     const { data: devices = [], isLoading: devicesLoading } = useDeviceOptions({ enabled: open });
     const { data: sourcePoints = [], isFetching: sourcePointsLoading } = useSyncPoints(
@@ -102,33 +101,36 @@ export function PointFields({
     return (
         <>
             <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
-                <Field label="源设备" name="source_device_id" required>
+                <Form.Item label="源设备" name="source_device_id" required>
                     <Select
                         showSearch
+                        optionFilterProp="label"
                         options={sourceDeviceOptions}
                         loading={devicesLoading}
                         placeholder="选择源设备"
                     />
-                </Field>
-                <Field label="源点位" name="source_point_id" required>
+                </Form.Item>
+                <Form.Item label="源点位" name="source_point_id" required>
                     <Select
                         showSearch
+                        optionFilterProp="label"
                         options={sourcePointOptions}
                         optionRender={renderPointOption}
                         loading={sourcePointsLoading}
                         disabled={!sourceDeviceId}
                         placeholder={sourceDeviceId ? '选择源点位' : '请先选择源设备'}
                     />
-                </Field>
-                <Field label="目标设备" name="target_device_id" required>
+                </Form.Item>
+                <Form.Item label="目标设备" name="target_device_id" required>
                     <Select
                         showSearch
+                        optionFilterProp="label"
                         options={targetDeviceOptions}
                         loading={devicesLoading}
                         placeholder="选择目标设备"
                     />
-                </Field>
-                <Field
+                </Form.Item>
+                <Form.Item
                     label="目标点位"
                     name="target_point_id"
                     required
@@ -136,15 +138,16 @@ export function PointFields({
                 >
                     <Select
                         showSearch
+                        optionFilterProp="label"
                         options={targetPointOptions}
                         optionRender={renderPointOption}
                         loading={targetPointsLoading}
                         disabled={!targetDeviceId}
                         placeholder={targetDeviceId ? '选择目标点位' : '请先选择目标设备'}
                     />
-                </Field>
+                </Form.Item>
             </div>
-            <Field
+            <Form.Item
                 label="公式"
                 name="expression"
                 rules={[
@@ -163,7 +166,7 @@ export function PointFields({
                     validate={validateSyncFormula}
                     test={testFormula}
                 />
-            </Field>
+            </Form.Item>
         </>
     );
 }

@@ -26,9 +26,9 @@ import CodeMirror, {
     tooltips,
     type ViewUpdate,
 } from '@uiw/react-codemirror';
+import { Typography, theme } from 'antd';
 import type { ReactNode } from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { editorThemeTokens } from '@/config/theme';
 import {
     FORMULA_CONSTANTS,
     FORMULA_EDGE_FIRMWARE_NOTICE,
@@ -253,7 +253,7 @@ interface FormulaCodeEditorProps {
     /** 单行输入（条件表达式）：无行号槽，Tab 移动焦点。 */
     singleLine?: boolean;
     validate?: FormulaValidate;
-    /** 表单字段 id，供标签关联。 */
+    /** Form.Item 注入的字段 id，供标签关联。 */
     id?: string;
     invalid?: boolean;
     /** 多行时的最少可见行数；编辑器随内容增高，不产生内部滚动（公式最长 512 字符）。 */
@@ -289,7 +289,7 @@ export function FormulaCodeEditor({
     actions,
     edgeFirmwareNotice = false,
 }: FormulaCodeEditorProps) {
-    const token = editorThemeTokens;
+    const { token } = theme.useToken();
     const [focused, setFocused] = useState(false);
     const [validation, setValidation] = useState<ValidationState>({ status: 'empty' });
     const validateRef = useRef(validate);
@@ -519,7 +519,7 @@ export function FormulaCodeEditor({
                 ])
             ),
         ];
-    }, [disabled, singleLine, lineHeight, minLines]);
+    }, [disabled, singleLine, token, lineHeight, minLines]);
     const borderColor = invalid
         ? token.colorError
         : focused
@@ -535,24 +535,26 @@ export function FormulaCodeEditor({
     }, []);
     const status =
         validation.status === 'invalid' ? (
-            <span className="truncate text-danger" title={validation.message}>
+            <Typography.Text type="danger" ellipsis={{ tooltip: validation.message }}>
                 第 {validation.line} 行：{validation.message}
-            </span>
+            </Typography.Text>
         ) : validation.status === 'checking' ? (
-            <span className="text-muted">校验中…</span>
+            <Typography.Text type="secondary">校验中…</Typography.Text>
         ) : validation.status === 'valid' ? (
             edgeFirmwareNotice && validation.extended.length > 0 ? (
-                <span
-                    className="truncate text-warning"
-                    title={`边缘节点计算时需固件支持公式函数级别 2：${validation.extended.join('、')}`}
+                <Typography.Text
+                    type="warning"
+                    ellipsis={{
+                        tooltip: `边缘节点计算时需固件支持公式函数级别 2：${validation.extended.join('、')}`,
+                    }}
                 >
                     校验通过 · {FORMULA_EDGE_FIRMWARE_NOTICE}（{validation.extended.join('、')}）
-                </span>
+                </Typography.Text>
             ) : (
-                <span className="text-success">校验通过</span>
+                <Typography.Text type="success">校验通过</Typography.Text>
             )
         ) : (
-            <span className="text-muted">未输入</span>
+            <Typography.Text type="secondary">未输入</Typography.Text>
         );
     return (
         <div
@@ -591,13 +593,12 @@ export function FormulaCodeEditor({
             >
                 <span className="min-w-0 flex-1 truncate">{status}</span>
                 <span className="flex shrink-0 items-center gap-2">
-                    <span
-                        className={
-                            value.length >= FORMULA_MAX_LENGTH ? 'text-warning' : 'text-muted'
-                        }
+                    <Typography.Text
+                        type={value.length >= FORMULA_MAX_LENGTH ? 'warning' : 'secondary'}
+                        style={{ fontSize: token.fontSizeSM }}
                     >
                         {value.length}/{FORMULA_MAX_LENGTH}
-                    </span>
+                    </Typography.Text>
                     {actions}
                 </span>
             </div>

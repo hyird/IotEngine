@@ -1,10 +1,8 @@
-import { Button } from '@heroui/react/button';
-import { Globe } from 'lucide-react';
+import { GlobalOutlined } from '@ant-design/icons';
+import { Button, Flex, Table, Tag, Tooltip } from 'antd';
+import type { ColumnsType } from 'antd/es/table';
 import { useContext } from 'react';
 import { HelpTip } from '@/components/help_tip';
-import { type ColumnsType, DataTable } from '@/components/ui/data_table';
-import { Tooltip } from '@/components/ui/popover';
-import { StatusChip } from '@/components/ui/status';
 import { EdgeDetailTableStickyContext } from '../detail/edge_detail_context';
 import type { Edge } from '../edge_node.types';
 import { dhcpServerColumn, normalizeReportedNetwork } from './interfaces';
@@ -19,9 +17,7 @@ const interfaceColumns: ColumnsType<Edge.NetworkInterface> = [
     {
         title: '状态',
         dataIndex: 'up',
-        render: (value) => (
-            <StatusChip color={value ? 'success' : 'default'}>{value ? 'UP' : 'DOWN'}</StatusChip>
-        ),
+        render: (value) => <Tag color={value ? 'success' : 'default'}>{value ? 'UP' : 'DOWN'}</Tag>,
     },
     {
         title: '类型',
@@ -32,7 +28,7 @@ const interfaceColumns: ColumnsType<Edge.NetworkInterface> = [
 export function PhysicalInterfaces({ interfaces }: { interfaces: Edge.NetworkInterface[] }) {
     const sticky = useContext(EdgeDetailTableStickyContext);
     return (
-        <DataTable
+        <Table
             rowKey="name"
             size="small"
             pagination={false}
@@ -84,15 +80,13 @@ export function EdgeNetworks({
             dataIndex: 'up',
             width: 80,
             render: (value) => (
-                <StatusChip color={value ? 'success' : 'default'}>
-                    {value ? 'UP' : 'DOWN'}
-                </StatusChip>
+                <Tag color={value ? 'success' : 'default'}>{value ? 'UP' : 'DOWN'}</Tag>
             ),
         },
     ];
     return (
         <>
-            <div className="flex items-center justify-between gap-3 mb-3">
+            <Flex justify="space-between" align="center" gap={12} className="mb-3">
                 <HelpTip title="查看逻辑接口及其物理网卡绑定关系" />
                 {detail.enrollmentStatus === 'approved' && canConfig && (
                     <Tooltip
@@ -104,18 +98,17 @@ export function EdgeNetworks({
                     >
                         <span>
                             <Button
-                                variant="outline"
-                                isDisabled={!supported}
-                                onPress={() => onNetworkManager(detail)}
+                                icon={<GlobalOutlined />}
+                                disabled={!supported}
+                                onClick={() => onNetworkManager(detail)}
                             >
-                                <Globe size="1em" />
                                 管理网络接口
                             </Button>
                         </span>
                     </Tooltip>
                 )}
-            </div>
-            <DataTable
+            </Flex>
+            <Table
                 rowKey="name"
                 size="small"
                 pagination={false}

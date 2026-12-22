@@ -1,7 +1,7 @@
+import { Spin } from 'antd';
 import type { ReactElement } from 'react';
 import { lazy, Suspense } from 'react';
 import { Navigate, useRoutes } from 'react-router-dom';
-import { Loading } from '@/components/ui/feedback';
 import { getAppTitle } from '@/config/app';
 import { usePermission } from '@/hooks/use_permission';
 import AdminLayout from '@/layouts/admin_layout';
@@ -23,7 +23,7 @@ const UserPage = lazy(() => import('@/pages/user'));
 
 const pageFallback = (
     <div className="flex h-full min-h-60 items-center justify-center">
-        <Loading />
+        <Spin />
     </div>
 );
 

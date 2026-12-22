@@ -1,7 +1,5 @@
+import { Alert, Tabs, Typography } from 'antd';
 import { FormModal } from '@/components/form_modal';
-import { CopyText } from '@/components/ui/copy_text';
-import { Notice } from '@/components/ui/feedback';
-import { PageTabs } from '@/components/ui/tabs';
 import { EVENT_TYPE_OPTIONS, renderEventTypes } from '../delivery/events';
 
 const EXAMPLE_DEVICE_ID = '018f8ad8-7b9a-7ef1-bd92-6a90127d5d44';
@@ -87,16 +85,15 @@ function UsageCodeBlock({
     code: string;
 }) {
     return (
-        <div className="rounded-xl border border-separator bg-surface-secondary p-4">
-            <div className="mb-2 text-sm font-medium text-foreground">{title}</div>
-            <div className="mb-3 text-xs leading-5 text-muted">{description}</div>
-            <CopyText
-                text={code}
-                label="复制示例"
-                className="!mb-0 whitespace-pre-wrap rounded-lg bg-console p-3 font-mono text-xs !text-inverse"
+        <div className="rounded-xl border border-slate-200 bg-slate-50 p-4">
+            <div className="mb-2 text-sm font-medium text-slate-800">{title}</div>
+            <div className="mb-3 text-xs leading-5 text-slate-500">{description}</div>
+            <Typography.Paragraph
+                copyable={{ text: code, tooltips: ['复制示例', '已复制'] }}
+                className="!mb-0 whitespace-pre-wrap rounded-lg bg-slate-950 p-3 font-mono text-xs !text-slate-100"
             >
                 {code}
-            </CopyText>
+            </Typography.Paragraph>
         </div>
     );
 }
@@ -112,7 +109,7 @@ export function AccessUsageModal({ open, onCancel }: { open: boolean; onCancel: 
             destroyOnHidden
             onCancel={onCancel}
         >
-            <PageTabs
+            <Tabs
                 size="small"
                 items={[
                     {
@@ -120,7 +117,7 @@ export function AccessUsageModal({ open, onCancel }: { open: boolean; onCancel: 
                         label: '数据查询与控制',
                         children: (
                             <div className="space-y-4">
-                                <Notice
+                                <Alert
                                     type="info"
                                     showIcon
                                     title="主动调用说明"
@@ -166,7 +163,7 @@ export function AccessUsageModal({ open, onCancel }: { open: boolean; onCancel: 
                         label: 'MQTT 推送',
                         children: (
                             <div className="space-y-4">
-                                <Notice
+                                <Alert
                                     type="info"
                                     showIcon
                                     title="接收 MQTT 事件"
@@ -192,7 +189,7 @@ export function AccessUsageModal({ open, onCancel }: { open: boolean; onCancel: 
                         label: 'Webhook 推送',
                         children: (
                             <div className="space-y-4">
-                                <Notice
+                                <Alert
                                     type="info"
                                     showIcon
                                     title="推送说明"

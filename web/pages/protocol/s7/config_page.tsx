@@ -1,9 +1,5 @@
-import { Button } from '@heroui/react/button';
+import { Button, Card, Empty, Flex, Popconfirm, Space, Tag } from 'antd';
 import { type ReactNode, useMemo, useState } from 'react';
-import { EmptyState } from '@/components/ui/feedback';
-import { Panel } from '@/components/ui/panel';
-import { ConfirmAction } from '@/components/ui/popover';
-import { StatusChip } from '@/components/ui/status';
 import { normalizeGroupName } from '@/utils/group_key';
 import type { ProtocolConfigItem } from '../protocol.types';
 import { ProtocolConfigLayout } from '../shared/config_layout';
@@ -69,29 +65,28 @@ const S7ConfigPage = () => {
                   ? 'V 区'
                   : `${displayArea} 区`;
         return (
-            <Panel
+            <Card
                 size="small"
                 hoverable
-                className="h-full border-separator shadow-[0_1px_4px_rgba(15,23,42,0.06)]"
+                className="h-full border-slate-200 shadow-[0_1px_4px_rgba(15,23,42,0.06)]"
                 styles={{ body: { padding: 12 } }}
             >
-                <div className="flex items-start justify-between gap-3 mb-2">
+                <Flex justify="space-between" gap={12} align="start" className="mb-2">
                     <div className="min-w-0 flex-1">
-                        <div className="truncate text-sm font-semibold text-foreground">
+                        <div className="truncate text-sm font-semibold text-slate-800">
                             {area.name}
                         </div>
-                        <div className="mt-0.5 text-[12px] text-muted">
+                        <div className="mt-0.5 text-[12px] text-slate-400">
                             起始 {addressRange.start} · 结束 {addressRange.end}
                         </div>
                     </div>
-                    <div className="inline-flex items-center gap-1 shrink-0">
+                    <Space size={4} className="shrink-0">
                         {dragHandle}
                         {canEdit && (
                             <Button
-                                className="text-accent"
-                                size="sm"
-                                variant="ghost"
-                                onPress={() => {
+                                size="small"
+                                type="link"
+                                onClick={() => {
                                     setEditingAreaId(area.id);
                                     setAreaModalOpen(true);
                                 }}
@@ -100,7 +95,7 @@ const S7ConfigPage = () => {
                             </Button>
                         )}
                         {canDelete && (
-                            <ConfirmAction
+                            <Popconfirm
                                 title="确认删除该数据区？"
                                 onConfirm={async () => {
                                     if (!activeTypeId || !activeConfig) return;
@@ -116,39 +111,35 @@ const S7ConfigPage = () => {
                                     });
                                 }}
                             >
-                                <Button size="sm" variant="danger-soft">
+                                <Button size="small" danger type="link">
                                     删除
                                 </Button>
-                            </ConfirmAction>
+                            </Popconfirm>
                         )}
-                    </div>
-                </div>
+                    </Space>
+                </Flex>
 
-                <div className="inline-flex flex-wrap items-center gap-1.5 mb-2">
-                    <StatusChip color="blue">{displayArea}</StatusChip>
-                    <StatusChip color="geekblue">{displayDataType}</StatusChip>
-                    <StatusChip>{areaLocationLabel}</StatusChip>
-                    <StatusChip>{area.size} 字节</StatusChip>
-                    {area.writable ? (
-                        <StatusChip color="orange">可写</StatusChip>
-                    ) : (
-                        <StatusChip>只读</StatusChip>
-                    )}
-                    {area.unit ? <StatusChip>{area.unit}</StatusChip> : null}
+                <Space size={6} wrap className="mb-2">
+                    <Tag color="blue">{displayArea}</Tag>
+                    <Tag color="geekblue">{displayDataType}</Tag>
+                    <Tag>{areaLocationLabel}</Tag>
+                    <Tag>{area.size} 字节</Tag>
+                    {area.writable ? <Tag color="orange">可写</Tag> : <Tag>只读</Tag>}
+                    {area.unit ? <Tag>{area.unit}</Tag> : null}
                     {canShowDecimals && typeof area.decimals === 'number' ? (
-                        <StatusChip>小数位数 {area.decimals}</StatusChip>
+                        <Tag>小数位数 {area.decimals}</Tag>
                     ) : null}
                     {displayDataType === 'BOOL' && typeof area.startBit === 'number' ? (
-                        <StatusChip>位 {area.startBit}</StatusChip>
+                        <Tag>位 {area.startBit}</Tag>
                     ) : null}
-                </div>
+                </Space>
 
                 {area.remark ? (
-                    <div className="text-xs leading-5 text-muted">{area.remark}</div>
+                    <div className="text-xs leading-5 text-slate-500">{area.remark}</div>
                 ) : (
-                    <div className="text-xs leading-5 text-muted">暂无备注</div>
+                    <div className="text-xs leading-5 text-slate-400">暂无备注</div>
                 )}
-            </Panel>
+            </Card>
         );
     };
     const openDeviceTypeModal = (item?: ProtocolConfigItem<'S7'>) => {
@@ -192,44 +183,45 @@ const S7ConfigPage = () => {
             onCreateType={() => openDeviceTypeModal()}
             onEditType={openDeviceTypeModal}
             heading={
-                <div className="inline-flex flex-wrap items-center gap-2">
+                <Space wrap>
                     <span>数据区配置</span>
                     {activeType?.enabled ? (
-                        <StatusChip color="green">启用</StatusChip>
+                        <Tag color="green">启用</Tag>
                     ) : (
-                        <StatusChip color="red">禁用</StatusChip>
+                        <Tag color="red">禁用</Tag>
                     )}
-                    <StatusChip color={activeConnectionMode === 'TSAP' ? 'cyan' : 'blue'}>
+                    <Tag color={activeConnectionMode === 'TSAP' ? 'cyan' : 'blue'}>
                         {getConnectionModeLabel(activeConnectionMode)}
-                    </StatusChip>
-                    <StatusChip color="geekblue">{activeAreas.length} 个数据区</StatusChip>
-                    <StatusChip color="purple">{areaGroupCount} 个分组</StatusChip>
+                    </Tag>
+                    <Tag color="geekblue">{activeAreas.length} 个数据区</Tag>
+                    <Tag color="purple">{areaGroupCount} 个分组</Tag>
                     {activeConnectionMode === 'TSAP' ? (
-                        <StatusChip>
+                        <Tag>
                             TSAP {activeConnectionPreset?.localTSAP ?? '0100'} /{' '}
                             {activeConnectionPreset?.remoteTSAP ?? '0100'}
-                        </StatusChip>
+                        </Tag>
                     ) : (
                         <>
-                            <StatusChip color="blue">
+                            <Tag color="blue">
                                 {getConnectionTypeLabel(activeConfig?.connection?.connectionType)}
-                            </StatusChip>
-                            <StatusChip>
+                            </Tag>
+                            <Tag>
                                 Rack {activeConnectionPreset?.rack ?? 0} / Slot{' '}
                                 {activeConnectionPreset?.slot ?? 1}
-                            </StatusChip>
+                            </Tag>
                         </>
                     )}
-                    <StatusChip>
+                    <Tag>
                         读取间隔{' '}
                         {activeConfig?.readInterval ?? DEVICE_TYPE_BASIC_DEFAULTS.readInterval}s
-                    </StatusChip>
-                </div>
+                    </Tag>
+                </Space>
             }
             actions={
                 canAdd && (
                     <Button
-                        onPress={() => {
+                        type="primary"
+                        onClick={() => {
                             setEditingAreaId(null);
                             setAreaModalOpen(true);
                         }}
@@ -246,7 +238,7 @@ const S7ConfigPage = () => {
                     renderNative={renderAreaCard}
                     editDerived={editDerived}
                     minItemWidth={320}
-                    empty={<EmptyState description="暂无数据区，点击右上角新增数据区" />}
+                    empty={<Empty description="暂无数据区，点击右上角新增数据区" />}
                 />
             )}
         >

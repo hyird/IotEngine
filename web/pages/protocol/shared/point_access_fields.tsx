@@ -1,12 +1,11 @@
-import { Switch } from '@/components/ui/choice';
-import { Field } from '@/components/ui/form';
+import { Form, Switch } from 'antd';
 
 interface PointAccessFieldsProps {
     showWritable?: boolean;
     initialVisible?: boolean;
 }
 
-/** 点位表单的“可写”“显示”开关。 */
+/** 点位表单的“可写”“显示”开关，须放在 antd Form 内。 */
 export function PointAccessFields({
     showWritable = false,
     initialVisible,
@@ -14,16 +13,16 @@ export function PointAccessFields({
     return (
         <div className={showWritable ? 'grid grid-cols-1 gap-x-4 sm:grid-cols-2' : undefined}>
             {showWritable && (
-                <Field
+                <Form.Item
                     name="writable"
                     label="可写"
                     valuePropName="checked"
                     tooltip="开启后该点位可用于写操作下发。"
                 >
                     <Switch />
-                </Field>
+                </Form.Item>
             )}
-            <Field
+            <Form.Item
                 name="visible"
                 label="显示"
                 valuePropName="checked"
@@ -31,7 +30,7 @@ export function PointAccessFields({
                 tooltip="关闭后仅隐藏展示，仍继续采集、计算、存储和告警。"
             >
                 <Switch />
-            </Field>
+            </Form.Item>
         </div>
     );
 }

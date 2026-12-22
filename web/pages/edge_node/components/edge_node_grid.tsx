@@ -1,3 +1,4 @@
+import { EyeOutlined, HolderOutlined } from '@ant-design/icons';
 import {
     closestCenter,
     DndContext,
@@ -16,15 +17,11 @@ import {
     useSortable,
 } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
-import { Eye, GripVertical } from 'lucide-react';
+import { Button, Dropdown, Flex, Progress, Tag, Tooltip } from 'antd';
 import type { ReactNode } from 'react';
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { DeviceCardItem } from '@/components/device_card';
 import DeviceCard from '@/components/device_card';
-import { Dropdown } from '@/components/ui/dropdown';
-import { Progress } from '@/components/ui/feedback';
-import { Tooltip } from '@/components/ui/popover';
-import { StatusChip } from '@/components/ui/status';
 import { VirtualGrid } from '@/components/virtual_grid';
 import { formatDateTime } from '@/utils/date_time';
 import type { Edge } from '../edge_node.types';
@@ -123,25 +120,30 @@ export const EdgeNodeCard = memo(
                     ariaLabel={`查看边缘节点 ${node.name || node.hostname || node.imei}`}
                     title={
                         <div className="flex w-full min-w-0 flex-col gap-0.5">
-                            <div className="flex items-start justify-between gap-1.5 w-full min-w-0">
+                            <Flex
+                                justify="space-between"
+                                align="start"
+                                gap={6}
+                                className="w-full min-w-0"
+                            >
                                 {dragHandle}
                                 <Tooltip title={nodeTitle}>
                                     <span className="min-w-0 flex-1 truncate whitespace-nowrap pr-1 text-left text-[13px] leading-4">
                                         {nodeTitle}
                                     </span>
                                 </Tooltip>
-                                <span className="flex shrink-0 items-center gap-1">
+                                <span className="flex shrink-0 items-center gap-1 [&_.ant-tag]:!m-0 [&_.ant-tag]:!rounded [&_.ant-tag]:!px-1.5 [&_.ant-tag]:!py-0 [&_.ant-tag]:!text-[11px] [&_.ant-tag]:!leading-[18px]">
                                     {statusTag(node.enrollmentStatus)}
-                                    <StatusChip
+                                    <Tag
                                         color={status.online ? 'success' : 'default'}
                                         className="!m-0 shrink-0 !rounded !px-1.5 !py-0 !text-[11px] !leading-[18px]"
                                     >
                                         {status.online ? '在线' : '离线'}
-                                    </StatusChip>
+                                    </Tag>
                                 </span>
-                            </div>
+                            </Flex>
                             <div
-                                className="truncate text-left text-[11px] font-normal leading-3.5 text-muted"
+                                className="truncate text-left text-[11px] font-normal leading-3.5 text-slate-400"
                                 title={`IMEI：${node.imei}`}
                             >
                                 IMEI：{node.imei}
@@ -151,21 +153,21 @@ export const EdgeNodeCard = memo(
                     subtitle={
                         <div className="flex w-full min-w-0 flex-col gap-0.5">
                             <div className="flex min-w-0 flex-wrap items-center gap-1">
-                                <StatusChip
+                                <Tag
                                     color="blue"
                                     className="!mr-0 !rounded !px-1.5 !py-0 !text-[11px] !leading-[18px]"
                                 >
                                     {node.model || '未知型号'}
-                                </StatusChip>
-                                <StatusChip
+                                </Tag>
+                                <Tag
                                     color="purple"
                                     className="!mr-0 !rounded !px-1.5 !py-0 !text-[11px] !leading-[18px]"
                                 >
                                     {node.softwareVersion || '未知版本'}
-                                </StatusChip>
+                                </Tag>
                             </div>
                             <div
-                                className="truncate text-left text-[11px] leading-3.5 text-muted"
+                                className="truncate text-left text-[11px] leading-3.5 text-slate-400"
                                 title={`上报时间：${formatDateTime(status.lastSeenAt)}`}
                             >
                                 上报时间：{formatDateTime(status.lastSeenAt)}
@@ -179,16 +181,22 @@ export const EdgeNodeCard = memo(
                             {firmwareActive && (
                                 <Progress
                                     percent={node.firmware.progressPercent}
+                                    size="small"
                                     status="active"
                                     format={() =>
                                         `${formatBytes(node.firmware.downloadedBytes)} / ${formatBytes(node.firmware.totalBytes)}`
                                     }
                                 />
                             )}
-                            <div className="flex items-center justify-center gap-1.5 w-full text-[11px] leading-4 text-muted">
-                                <Eye size="1em" />
+                            <Flex
+                                align="center"
+                                justify="center"
+                                gap={6}
+                                className="w-full text-[11px] leading-4 text-slate-500"
+                            >
+                                <EyeOutlined />
                                 <span>查看详情</span>
-                            </div>
+                            </Flex>
                         </div>
                     }
                 />
@@ -246,7 +254,7 @@ function SortableNode({
     return (
         <div
             ref={sortable.setNodeRef}
-            className="relative min-w-0 scroll-m-2 rounded-lg focus-within:ring-1 focus-within:ring-focus motion-reduce:!transition-none"
+            className="relative min-w-0 scroll-m-2 rounded-lg focus-within:ring-1 focus-within:ring-blue-400 motion-reduce:!transition-none"
             style={{
                 transform: CSS.Translate.toString(sortable.transform),
                 transition: sortable.transition,
@@ -257,6 +265,7 @@ function SortableNode({
                 node,
                 <Dropdown
                     disabled={disabled}
+                    trigger={['click']}
                     menu={{
                         items: [
                             { key: 'first', label: '移到分区首位', disabled: index === 0 },
@@ -268,7 +277,8 @@ function SortableNode({
                                 disabled: index === ids.length - 1,
                             },
                         ],
-                        onClick: ({ key }) => {
+                        onClick: ({ key, domEvent }) => {
+                            domEvent.stopPropagation();
                             const target =
                                 key === 'first'
                                     ? 0
@@ -279,9 +289,11 @@ function SortableNode({
                         },
                     }}
                 >
-                    <button
+                    <Button
                         ref={registerHandle}
-                        type="button"
+                        type="text"
+                        size="small"
+                        icon={<HolderOutlined />}
                         disabled={disabled}
                         aria-label={`排序节点 ${node.name || node.imei}`}
                         data-node-sort-id={node.id}
@@ -290,7 +302,7 @@ function SortableNode({
                                 ? '搜索筛选中或保存期间暂不可排序'
                                 : '拖动排序；空格抓取、方向键移动；点击选择移动位置'
                         }
-                        className="inline-flex items-center justify-center gap-2 rounded-md px-2 py-1.5 text-sm font-medium focus-visible:outline-2 focus-visible:outline-focus disabled:opacity-50 !h-6 !w-6 shrink-0 !cursor-grab !p-0 active:!cursor-grabbing"
+                        className="!h-6 !w-6 shrink-0 !cursor-grab !p-0 active:!cursor-grabbing"
                         style={{
                             touchAction: 'none',
                             userSelect: 'none',
@@ -299,9 +311,7 @@ function SortableNode({
                         {...sortable.attributes}
                         {...sortable.listeners}
                         onClick={(event) => event.stopPropagation()}
-                    >
-                        <GripVertical size="1em" />
-                    </button>
+                    />
                 </Dropdown>
             )}
         </div>

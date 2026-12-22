@@ -1,6 +1,6 @@
+import { Tabs } from 'antd';
 import { useMemo, useRef, useState } from 'react';
 import { LiveQueryError } from '@/components/live_query_error';
-import { PageTabs } from '@/components/ui/tabs';
 import { usePermissions } from '@/hooks/use_permission';
 import { SerialPorts, type SerialTarget } from '../debug/serial_ports';
 import { DtuPanel } from '../dtu/dtu_panel';
@@ -71,8 +71,8 @@ export function EdgeDetailTabs({
             <EdgeDetailTableStickyContext value={detailTableSticky}>
                 <div ref={detailContentRef} className="flex min-h-0 min-w-0 flex-1 flex-col">
                     <EdgeOverview detail={detail} />
-                    <PageTabs
-                        className="mt-3 min-h-0 min-w-0 flex-1"
+                    <Tabs
+                        className="mt-3 min-h-0 min-w-0 flex-1 [&>.ant-tabs-body-holder]:flex [&>.ant-tabs-body-holder]:min-h-0 [&>.ant-tabs-body-holder]:flex-col [&_.ant-table-sticky-scroll]:hidden"
                         classNames={{ body: 'edge-node-detail-tab-scroll' }}
                         styles={{
                             header: { flexShrink: 0 },

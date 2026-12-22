@@ -1,8 +1,5 @@
+import { Empty, Flex, Skeleton, Space, Tag, Tooltip, Tree } from 'antd';
 import type { ReactNode } from 'react';
-import { EmptyState, Skeleton } from '@/components/ui/feedback';
-import { Tooltip } from '@/components/ui/popover';
-import { StatusChip } from '@/components/ui/status';
-import { Tree } from '@/components/ui/tree';
 
 import type { ProtocolConfigItem, ProtocolType } from '../protocol.types';
 
@@ -23,34 +20,36 @@ export function DeviceTypeTree<P extends ProtocolType>({
     onSelect,
     summary,
 }: DeviceTypeTreeProps<P>) {
-    if (loading) return <Skeleton paragraph={{ rows: 6 }} />;
-    if (items.length === 0) return <EmptyState description="暂无设备类型" />;
+    if (loading) return <Skeleton active paragraph={{ rows: 6 }} />;
+    if (items.length === 0) return <Empty description="暂无设备类型" />;
     return (
         <Tree
-            aria-label="设备类型"
+            blockNode
+            className="[&_.ant-tree-switcher]:hidden"
             selectedKeys={selectedId ? [selectedId] : []}
             onSelect={(keys) => {
                 if (keys.length > 0) onSelect(String(keys[0]));
             }}
             treeData={items.map((item) => ({
                 key: item.id,
-                textValue: item.name,
                 title: (
                     <Tooltip title={item.remark || '暂无备注'} placement="right">
-                        <div className="flex items-center justify-between gap-1 h-8 min-w-0 p-1">
+                        <Flex
+                            justify="space-between"
+                            align="center"
+                            gap={4}
+                            className="h-8 min-w-0 p-1"
+                        >
                             <span className="min-w-0 truncate">{item.name}</span>
-                            <div className="inline-flex items-center gap-1 shrink-0">
-                                <StatusChip color="blue" className="!me-0">
+                            <Space size={4} className="shrink-0">
+                                <Tag color="blue" className="!me-0">
                                     {summary(item)}
-                                </StatusChip>
-                                <StatusChip
-                                    color={item.enabled ? 'green' : 'red'}
-                                    className="!me-0"
-                                >
+                                </Tag>
+                                <Tag color={item.enabled ? 'green' : 'red'} className="!me-0">
                                     {item.enabled ? '启用' : '禁用'}
-                                </StatusChip>
-                            </div>
-                        </div>
+                                </Tag>
+                            </Space>
+                        </Flex>
                     </Tooltip>
                 ),
             }))}

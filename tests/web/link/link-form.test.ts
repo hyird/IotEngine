@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test';
-import { linkFormValues, linkSavePayload } from '@/pages/link/form/link_form';
-import { saveLinkSchema } from '@/pages/link/link.schema';
-import type { Link } from '@/pages/link/link.types';
+import { linkFormValues, linkSavePayload } from '../../../web/pages/link/form/link_form';
+import { saveLinkSchema } from '../../../web/pages/link/link.schema';
+import type { Link } from '../../../web/pages/link/link.types';
 
 const broker: Link.Item = {
     id: 'broker-link',

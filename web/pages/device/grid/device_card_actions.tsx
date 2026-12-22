@@ -1,17 +1,22 @@
-import { Button } from '@heroui/react/button';
-import { History, Pencil, Send, Share2, Trash2 } from 'lucide-react';
+import {
+    DeleteOutlined,
+    EditOutlined,
+    HistoryOutlined,
+    SendOutlined,
+    ShareAltOutlined,
+} from '@ant-design/icons';
+import { Button, Flex, Popover, Space, Tooltip } from 'antd';
 import { useCallback, useEffect, useRef } from 'react';
 import { PacketDebugPanel } from '@/components/packet_debug_panel';
-import { Popover, Tooltip } from '@/components/ui/popover';
 import { CommandPopover } from '../command/command_popover';
 import type { Device } from '../device.types';
 import { useDeviceDebug } from './grid.service';
 
 const EMPTY_COMMAND_OPERATIONS: Device.CommandOperation[] = [];
 const DEVICE_CARD_ACTION_BUTTON_CLASS =
-    '!flex !h-6 !w-6 items-center justify-center !rounded text-muted hover:!bg-default hover:!text-foreground';
+    '!flex !h-6 !w-6 items-center justify-center !rounded text-slate-500 hover:!bg-slate-100 hover:!text-slate-900';
 const DEVICE_CARD_DANGER_BUTTON_CLASS =
-    '!flex !h-6 !w-6 items-center justify-center !rounded hover:!bg-danger-soft';
+    '!flex !h-6 !w-6 items-center justify-center !rounded hover:!bg-red-50';
 
 function DeviceDebug({
     item,
@@ -100,7 +105,7 @@ export function DeviceCardActions({
     const openDebug = useCallback(() => onOpenDebug(device.id), [device.id, onOpenDebug]);
     const closeDebug = useCallback(() => onCloseDebug(device.id), [device.id, onCloseDebug]);
     return (
-        <div className="flex items-center justify-center gap-1.5 w-full min-w-0">
+        <Flex align="center" justify="center" gap={6} className="w-full min-w-0">
             <Popover
                 open={isCommandPopoverOpen}
                 trigger="click"
@@ -117,18 +122,18 @@ export function DeviceCardActions({
                             onClose={onCloseCommandPopover}
                         />
                     ) : isCommandPopoverOpen && commandOperations.length ? (
-                        <div className="flex flex-col gap-1">
+                        <Space orientation="vertical" size={4}>
                             {commandOperations.map((operation) => (
                                 <Button
                                     key={operation.name}
-                                    variant="ghost"
+                                    type="text"
                                     className="!h-8 !px-3"
-                                    onPress={() => onSelectCommandOperation(operation)}
+                                    onClick={() => onSelectCommandOperation(operation)}
                                 >
                                     {operation.name}
                                 </Button>
                             ))}
-                        </div>
+                        </Space>
                     ) : null
                 }
                 onOpenChange={(open) => {
@@ -147,16 +152,14 @@ export function DeviceCardActions({
                     }
                 >
                     <Button
-                        isIconOnly
-                        variant="ghost"
-                        size="sm"
+                        type="text"
+                        size="small"
                         className={DEVICE_CARD_ACTION_BUTTON_CLASS}
-                        isDisabled={!device.can_command || !canRemoteControl}
-                        isPending={isCommandLoading}
-                        onPress={() => onOpenCommandPopover(device)}
-                    >
-                        <Send size="1em" />
-                    </Button>
+                        icon={<SendOutlined />}
+                        disabled={!device.can_command || !canRemoteControl}
+                        loading={isCommandLoading}
+                        onClick={() => onOpenCommandPopover(device)}
+                    />
                 </Tooltip>
             </Popover>
             {device.can_edit && (
@@ -169,54 +172,47 @@ export function DeviceCardActions({
             )}
             <Tooltip title="历史数据">
                 <Button
-                    isIconOnly
-                    variant="ghost"
-                    size="sm"
+                    type="text"
+                    size="small"
                     className={DEVICE_CARD_ACTION_BUTTON_CLASS}
-                    onPress={() => onHistory(device)}
-                >
-                    <History size="1em" />
-                </Button>
+                    icon={<HistoryOutlined />}
+                    onClick={() => onHistory(device)}
+                />
             </Tooltip>
             {device.can_share && (
                 <Tooltip title="分享设备">
                     <Button
-                        isIconOnly
-                        variant="ghost"
-                        size="sm"
+                        type="text"
+                        size="small"
                         className={DEVICE_CARD_ACTION_BUTTON_CLASS}
-                        onPress={() => onShare(device)}
-                    >
-                        <Share2 size="1em" />
-                    </Button>
+                        icon={<ShareAltOutlined />}
+                        onClick={() => onShare(device)}
+                    />
                 </Tooltip>
             )}
             {device.can_edit && (
                 <Tooltip title="编辑设备">
                     <Button
-                        isIconOnly
-                        variant="ghost"
-                        size="sm"
+                        type="text"
+                        size="small"
                         className={DEVICE_CARD_ACTION_BUTTON_CLASS}
-                        onPress={() => onEdit(device)}
-                    >
-                        <Pencil size="1em" />
-                    </Button>
+                        icon={<EditOutlined />}
+                        onClick={() => onEdit(device)}
+                    />
                 </Tooltip>
             )}
             {device.can_delete && (
                 <Tooltip title="删除设备">
                     <Button
-                        isIconOnly
-                        variant="danger-soft"
-                        size="sm"
+                        type="text"
+                        danger
+                        size="small"
                         className={DEVICE_CARD_DANGER_BUTTON_CLASS}
-                        onPress={() => onRemove(device)}
-                    >
-                        <Trash2 size="1em" />
-                    </Button>
+                        icon={<DeleteOutlined />}
+                        onClick={() => onRemove(device)}
+                    />
                 </Tooltip>
             )}
-        </div>
+        </Flex>
     );
 }

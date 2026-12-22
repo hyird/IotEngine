@@ -1,7 +1,11 @@
 import { expect, test } from 'bun:test';
-import { DebugTransport, debugTarget, EdgeDebugConnection } from '@/lib/edge_debug_connection';
-import { LiveSubscriptions } from '@/lib/live_subscriptions';
-import { SnapshotStream } from '@/lib/snapshot_stream';
+import {
+    DebugTransport,
+    EdgeDebugConnection,
+    debugTarget,
+} from '../../../web/lib/edge_debug_connection';
+import { LiveSubscriptions } from '../../../web/lib/live_subscriptions';
+import { SnapshotStream } from '../../../web/lib/snapshot_stream';
 
 test('fresh readers of a failed subscription coalesce into one resubscription and ignore retired replies', async () => {
     const { channel, sockets, stream } = fixture();

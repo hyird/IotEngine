@@ -1,16 +1,23 @@
-import { Button } from '@heroui/react/button';
-import { RefreshCw, Server } from 'lucide-react';
+import { CloudServerOutlined, ReloadOutlined, SyncOutlined } from '@ant-design/icons';
+import {
+    Alert,
+    Button,
+    Descriptions,
+    Empty,
+    Flex,
+    Form,
+    Input,
+    Popconfirm,
+    Skeleton,
+    Space,
+    Table,
+    Tag,
+} from 'antd';
+import type { ColumnsType } from 'antd/es/table';
 import { useContext, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { FormModal } from '@/components/form_modal';
 import { HelpTip } from '@/components/help_tip';
 import { LiveQueryError } from '@/components/live_query_error';
-import { type ColumnsType, DataTable } from '@/components/ui/data_table';
-import { EmptyState, Notice, Skeleton } from '@/components/ui/feedback';
-import { Field, Form, useForm } from '@/components/ui/form';
-import { Input } from '@/components/ui/input';
-import { DetailsList } from '@/components/ui/panel';
-import { ConfirmAction } from '@/components/ui/popover';
-import { StatusChip } from '@/components/ui/status';
 import { usePermissions } from '@/hooks/use_permission';
 import { EdgeDetailTableStickyContext } from '../detail/edge_detail_context';
 import type { Edge, EdgeVpn } from '../edge_node.types';
@@ -32,7 +39,7 @@ const statusLabels: Record<string, { color: string; text: string }> = {
 
 function vpnStatusTag(status: string) {
     const item = statusLabels[status] ?? { color: 'default', text: status || '-' };
-    return <StatusChip color={item.color}>{item.text}</StatusChip>;
+    return <Tag color={item.color}>{item.text}</Tag>;
 }
 
 function peerName(node: Edge.Node) {
@@ -55,7 +62,7 @@ export function EdgeVpnPanel({ node, enabled = true }: { node: Edge.Node; enable
     const network = data?.networks[0];
     const [routeOpen, setRouteOpen] = useState(false);
     const [editingRoute, setEditingRoute] = useState<EdgeVpn.Route | undefined>();
-    const [routeForm] = useForm<RouteFormValues>();
+    const [routeForm] = Form.useForm<RouteFormValues>();
     const peerCreate = useEdgeVpnPeerCreate();
     const peerSync = useEdgeVpnPeerSync();
     const peerRevoke = useEdgeVpnPeerRevoke();
@@ -98,13 +105,12 @@ export function EdgeVpnPanel({ node, enabled = true }: { node: Edge.Node; enable
                 key: 'actions',
                 width: 130,
                 render: (_, item) => (
-                    <div className="inline-flex items-center">
+                    <Space size={0}>
                         {canEdit && (
                             <Button
-                                className="text-accent"
-                                variant="ghost"
-                                size="sm"
-                                onPress={() => {
+                                type="link"
+                                size="small"
+                                onClick={() => {
                                     setEditingRoute(item);
                                     setRouteOpen(true);
                                 }}
@@ -112,14 +118,14 @@ export function EdgeVpnPanel({ node, enabled = true }: { node: Edge.Node; enable
                                 编辑
                             </Button>
                         )}
-                    </div>
+                    </Space>
                 ),
             },
         ],
         [canEdit]
     );
     if (!canQuery) {
-        return <Notice type="warning" showIcon title="您没有 VPN 查询权限" />;
+        return <Alert type="warning" showIcon title="您没有 VPN 查询权限" />;
     }
     const supportsVpn = node.capability.vpn?.supportsVpn === true;
     const hasBridgeNetwork = Boolean(bridgeNetworks?.length);
@@ -131,7 +137,7 @@ export function EdgeVpnPanel({ node, enabled = true }: { node: Edge.Node; enable
     return (
         <div className="space-y-4">
             {!supportsVpn && (
-                <Notice
+                <Alert
                     type="warning"
                     showIcon
                     title="当前节点未上报 WireGuard 能力"
@@ -139,7 +145,7 @@ export function EdgeVpnPanel({ node, enabled = true }: { node: Edge.Node; enable
                 />
             )}
             {supportsVpn && !hasBridgeNetwork && (
-                <Notice
+                <Alert
                     type="warning"
                     showIcon
                     title="当前节点没有可映射的桥接 LAN"
@@ -151,25 +157,26 @@ export function EdgeVpnPanel({ node, enabled = true }: { node: Edge.Node; enable
                 retry={dataQuery.refetch}
                 loading={dataQuery.isFetching}
             />
-            <div className="flex flex-wrap items-center justify-between gap-3">
+            <Flex justify="space-between" align="center" gap={12} wrap>
                 <div className="flex items-center gap-1.5">
-                    <div className="font-medium text-foreground">节点 VPN 能力 · iot-server</div>
+                    <div className="font-medium text-slate-800">节点 VPN 能力 · iot-server</div>
                     <HelpTip title="使用 iot-server 的 WireGuard Server。真实 LAN、桥接接口和掩码由节点上报；开启能力后预先分配节点地址和虚拟网段；客户端开启 VPN 并选中该节点时才启动隧道，最后一个客户端停止使用后关闭隧道并保留分配结果。" />
                 </div>
-                <div className="inline-flex flex-wrap items-center gap-2">
+                <Space wrap>
                     <Button
-                        variant="outline"
-                        isPending={dataQuery.isFetching}
-                        onPress={() => void dataQuery.refetch()}
+                        icon={<ReloadOutlined />}
+                        loading={dataQuery.isFetching}
+                        onClick={() => void dataQuery.refetch()}
                     >
-                        <RefreshCw size="1em" />
                         刷新
                     </Button>
                     {!peer && canAdd && (
                         <Button
-                            isPending={peerCreate.isPending}
-                            isDisabled={!supportsVpn || !data?.networks.length || !hasBridgeNetwork}
-                            onPress={() =>
+                            type="primary"
+                            icon={<CloudServerOutlined />}
+                            loading={peerCreate.isPending}
+                            disabled={!supportsVpn || !data?.networks.length || !hasBridgeNetwork}
+                            onClick={() =>
                                 peerCreate.mutate({
                                     peerType: 'edge',
                                     edgeNodeId: node.id,
@@ -177,21 +184,21 @@ export function EdgeVpnPanel({ node, enabled = true }: { node: Edge.Node; enable
                                 })
                             }
                         >
-                            <Server size="1em" />
                             开启 VPN 能力
                         </Button>
                     )}
-                </div>
-            </div>
+                </Space>
+            </Flex>
 
             {dataQuery.isLoading ? (
-                <Skeleton paragraph={{ rows: 4 }} />
+                <Skeleton active paragraph={{ rows: 4 }} />
             ) : !data?.networks.length ? (
-                <EmptyState description="默认 iot-server VPN 网络尚未就绪" />
+                <Empty description="默认 iot-server VPN 网络尚未就绪" />
             ) : (
                 <>
-                    <DetailsList
+                    <Descriptions
                         bordered
+                        size="small"
                         column={{ xs: 1, sm: 2, lg: 4 }}
                         items={[
                             { key: 'network', label: 'VPN 网络', children: network?.name ?? '-' },
@@ -217,9 +224,9 @@ export function EdgeVpnPanel({ node, enabled = true }: { node: Edge.Node; enable
                                 key: 'capability',
                                 label: 'VPN 能力',
                                 children: peer ? (
-                                    <StatusChip color="green">已开启</StatusChip>
+                                    <Tag color="green">已开启</Tag>
                                 ) : (
-                                    <StatusChip>未开启</StatusChip>
+                                    <Tag>未开启</Tag>
                                 ),
                             },
                             {
@@ -255,35 +262,34 @@ export function EdgeVpnPanel({ node, enabled = true }: { node: Edge.Node; enable
                     />
 
                     {peer && (
-                        <div className="flex flex-wrap justify-end gap-2">
+                        <Flex justify="end" gap={8} wrap>
                             {canEdit && (
                                 <Button
-                                    variant="outline"
-                                    isPending={peerSync.isPending}
-                                    onPress={() => peerSync.mutate(peer.id)}
+                                    icon={<SyncOutlined />}
+                                    loading={peerSync.isPending}
+                                    onClick={() => peerSync.mutate(peer.id)}
                                 >
-                                    <RefreshCw size="1em" />
                                     重新下发配置
                                 </Button>
                             )}
                             {canRevoke && peer.status !== 'revoked' && (
-                                <ConfirmAction
+                                <Popconfirm
                                     title="确认关闭当前节点的 VPN 能力吗？"
                                     description="关闭后客户端无法使用该节点，当前 Peer 和地址分配将被撤销。"
                                     onConfirm={() => peerRevoke.mutate(peer.id)}
                                 >
-                                    <Button variant="danger-soft" isPending={peerRevoke.isPending}>
+                                    <Button danger loading={peerRevoke.isPending}>
                                         关闭 VPN 能力
                                     </Button>
-                                </ConfirmAction>
+                                </Popconfirm>
                             )}
-                        </div>
+                        </Flex>
                     )}
 
-                    <div className="flex items-center justify-between gap-3">
-                        <span className="text-sm font-medium text-foreground">LAN 路由映射</span>
-                    </div>
-                    <DataTable
+                    <Flex justify="space-between" align="center" gap={12}>
+                        <span className="text-sm font-medium text-slate-800">LAN 路由映射</span>
+                    </Flex>
+                    <Table
                         rowKey="id"
                         size="small"
                         pagination={false}
@@ -311,6 +317,7 @@ export function EdgeVpnPanel({ node, enabled = true }: { node: Edge.Node; enable
             >
                 <Form
                     form={routeForm}
+                    layout="vertical"
                     onFinish={(values) => {
                         if (!editingRoute) return;
                         routeUpdate.mutate(
@@ -319,8 +326,9 @@ export function EdgeVpnPanel({ node, enabled = true }: { node: Edge.Node; enable
                         );
                     }}
                 >
-                    <DetailsList
+                    <Descriptions
                         bordered
+                        size="small"
                         column={1}
                         className="mb-4"
                         items={[
@@ -341,7 +349,7 @@ export function EdgeVpnPanel({ node, enabled = true }: { node: Edge.Node; enable
                             { key: 'mode', label: '模式', children: 'NAT（自动）' },
                         ]}
                     />
-                    <Field
+                    <Form.Item
                         name="virtualCidr"
                         label="虚拟 LAN 网段"
                         tooltip="真实 LAN、桥接接口、掩码和 NAT 模式由 EdgeNode 自动确定；只允许修改虚拟网段网络号，且必须与真实 LAN 使用相同掩码并保持全局唯一。"
@@ -354,7 +362,7 @@ export function EdgeVpnPanel({ node, enabled = true }: { node: Edge.Node; enable
                         ]}
                     >
                         <Input placeholder="172.168.1.0/24" />
-                    </Field>
+                    </Form.Item>
                 </Form>
             </FormModal>
         </div>

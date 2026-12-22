@@ -1,9 +1,5 @@
-import { Button } from '@heroui/react/button';
-import { toast } from '@heroui/react/toast';
+import { App, Button, Checkbox, Flex, Input, Space, Tooltip } from 'antd';
 import { useCallback, useState } from 'react';
-import { Checkbox } from '@/components/ui/choice';
-import { Input } from '@/components/ui/input';
-import { Tooltip } from '@/components/ui/popover';
 import type { Device } from '../device.types';
 import { type CommandElement, validateValue } from './command_value';
 
@@ -25,6 +21,7 @@ export const CommandPopover = ({
     pending,
     onSubmit,
 }: CommandPopoverProps) => {
+    const { message } = App.useApp();
     const isSl651CompleteCommand = device.protocol_type === 'SL651';
     const isMqttCommand = device.protocol_type === 'MQTT';
     const [elements, setElements] = useState<CommandElement[]>(() =>
@@ -41,9 +38,9 @@ export const CommandPopover = ({
     );
     const checkOnline = useCallback(() => {
         if (online) return true;
-        toast.warning('设备离线');
+        message.warning('设备离线');
         return false;
-    }, [online]);
+    }, [online, message]);
     const handleSend = useCallback(() => {
         const selected = elements.filter((element) =>
             isMqttCommand
@@ -51,13 +48,13 @@ export const CommandPopover = ({
                 : selectedKeys.includes(element._key)
         );
         if (!selected.length) {
-            toast.warning('请至少选择一个要素');
+            message.warning('请至少选择一个要素');
             return;
         }
         for (const element of selected) {
             const error = validateValue(element);
             if (error) {
-                toast.danger(error);
+                message.error(error);
                 return;
             }
         }
@@ -76,6 +73,7 @@ export const CommandPopover = ({
         onSubmit,
         device.id,
         elements,
+        message,
         selectedKeys,
         isMqttCommand,
         func.mqttMessageId,
@@ -95,7 +93,7 @@ export const CommandPopover = ({
         },
         [checkOnline, pending, onSubmit, device.id, elements, isSl651CompleteCommand, isMqttCommand]
     );
-    if (!elements.length) return <div className="p-2 text-xs text-muted">暂无可下发要素</div>;
+    if (!elements.length) return <div className="p-2 text-xs text-slate-500">暂无可下发要素</div>;
     const selectable = !isMqttCommand && !isSl651CompleteCommand;
     const allSelected = selectable && selectedKeys.length === elements.length;
     const someSelected = selectable && selectedKeys.length > 0 && !allSelected;
@@ -111,11 +109,16 @@ export const CommandPopover = ({
                       : 'w-[320px] max-w-[calc(100vw-32px)]'
             }
         >
-            <div className="flex items-center justify-between gap-2 mb-1.5 border-b border-separator pb-1.5">
-                <div className="min-w-0 truncate text-xs text-secondary">
-                    <span className="font-medium text-foreground">{device.name}</span>
-                    <span className="mx-1 text-border">/</span>
-                    <span className="text-muted">{func.name}</span>
+            <Flex
+                align="center"
+                justify="space-between"
+                gap={8}
+                className="mb-1.5 border-b border-slate-100 pb-1.5"
+            >
+                <div className="min-w-0 truncate text-xs text-slate-700">
+                    <span className="font-medium text-slate-900">{device.name}</span>
+                    <span className="mx-1 text-slate-300">/</span>
+                    <span className="text-slate-500">{func.name}</span>
                 </div>
                 {selectable && elements.length > 1 && (
                     <Checkbox
@@ -131,7 +134,7 @@ export const CommandPopover = ({
                         全选
                     </Checkbox>
                 )}
-            </div>
+            </Flex>
             <div
                 className={`mb-2 max-h-[320px] overflow-y-auto pr-0.5 ${
                     useTwoColumns ? 'grid grid-cols-1 gap-x-3 gap-y-1 sm:grid-cols-2' : 'space-y-1'
@@ -144,12 +147,11 @@ export const CommandPopover = ({
                     return (
                         <div
                             key={element._key}
-                            className="rounded px-1 py-0.5 transition-colors hover:bg-surface-secondary"
+                            className="rounded px-1 py-0.5 transition-colors hover:bg-slate-50"
                         >
-                            <div className="flex items-center gap-1.5">
+                            <Flex align="center" gap={6}>
                                 {!isMqttCommand && (
                                     <Checkbox
-                                        aria-label={labelText}
                                         checked={checked}
                                         disabled={isSl651CompleteCommand}
                                         onChange={(event) =>
@@ -162,43 +164,44 @@ export const CommandPopover = ({
                                     />
                                 )}
                                 <Tooltip title={labelText}>
-                                    <span className="min-w-0 flex-1 truncate text-xs text-secondary">
+                                    <span className="min-w-0 flex-1 truncate text-xs text-slate-700">
                                         {element.name}
                                         {isMqttCommand && (
                                             <span
                                                 className={
                                                     element.required
-                                                        ? 'ml-1 text-[11px] text-danger'
-                                                        : 'ml-1 text-[11px] text-muted'
+                                                        ? 'ml-1 text-[11px] text-red-500'
+                                                        : 'ml-1 text-[11px] text-slate-400'
                                                 }
                                             >
                                                 {element.required ? '*' : '选'}
                                             </span>
                                         )}
                                         {element.unit ? (
-                                            <span className="ml-0.5 text-[11px] text-muted">
+                                            <span className="ml-0.5 text-[11px] text-slate-400">
                                                 ({element.unit})
                                             </span>
                                         ) : null}
                                     </span>
                                 </Tooltip>
                                 {hasOptions && (
-                                    <div className="flex flex-wrap justify-end gap-1 shrink-0">
+                                    <Flex wrap justify="end" gap={4} className="shrink-0">
                                         {element.options?.map((option) => (
                                             <Button
                                                 key={option.value}
-                                                size="sm"
-                                                variant="outline"
-                                                className="text-accent border-accent !h-6 !px-1.5 !text-xs"
-                                                isPending={pending}
-                                                onPress={() =>
+                                                size="small"
+                                                type="primary"
+                                                ghost
+                                                className="!h-6 !px-1.5 !text-xs"
+                                                loading={pending}
+                                                onClick={() =>
                                                     handlePresetClick(element, option.value)
                                                 }
                                             >
                                                 {option.label}
                                             </Button>
                                         ))}
-                                    </div>
+                                    </Flex>
                                 )}
                                 <Input
                                     size="small"
@@ -229,29 +232,35 @@ export const CommandPopover = ({
                                         }
                                     }}
                                 />
-                            </div>
+                            </Flex>
                         </div>
                     );
                 })}
             </div>
-            <div className="flex items-center justify-between gap-2 border-t border-separator pt-1.5">
-                <span className="text-xs text-muted">
+            <Flex
+                justify="space-between"
+                align="center"
+                gap={8}
+                className="border-t border-slate-100 pt-1.5"
+            >
+                <span className="text-xs text-slate-400">
                     {selectable ? `已选 ${selectedKeys.length}/${elements.length}` : ''}
                 </span>
-                <div className="inline-flex items-center gap-1.5">
-                    <Button variant="outline" size="sm" onPress={onClose}>
+                <Space size={6}>
+                    <Button size="small" onClick={onClose}>
                         取消
                     </Button>
                     <Button
-                        size="sm"
-                        isPending={pending}
-                        isDisabled={!isMqttCommand && !selectedKeys.length}
-                        onPress={handleSend}
+                        size="small"
+                        type="primary"
+                        loading={pending}
+                        disabled={!isMqttCommand && !selectedKeys.length}
+                        onClick={handleSend}
                     >
                         下发
                     </Button>
-                </div>
-            </div>
+                </Space>
+            </Flex>
         </div>
     );
 };

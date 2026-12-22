@@ -1,6 +1,4 @@
-import { Field, useFormInstance } from '@/components/ui/form';
-import { Input, NumberInput } from '@/components/ui/input';
-import { Select } from '@/components/ui/select';
+import { Form, Input, InputNumber, Select } from 'antd';
 import type { Link } from '../../link/link.types';
 import type { DeviceFormValues } from './device_form';
 import type { useDeviceForm } from './use_device_form';
@@ -23,7 +21,7 @@ export function EdgeFields({
     node,
     clearChannel,
 }: EdgeFieldsProps) {
-    const form = useFormInstance<DeviceFormValues>();
+    const form = Form.useFormInstance<DeviceFormValues>();
     const changeConnection = (values: Partial<DeviceFormValues>) => {
         form.setFieldsValue(values);
         const transport = values.edge_transport ?? edgeTransport;
@@ -34,7 +32,7 @@ export function EdgeFields({
         }
     };
     const protocolField = (
-        <Field name="edge_protocol" label="协议" rules={[{ required: true }]}>
+        <Form.Item name="edge_protocol" label="协议" rules={[{ required: true }]}>
             <Select
                 placeholder="请选择协议"
                 disabled={!edgeTransport || (edgeTransport === 'tcp' && !edgeMode)}
@@ -44,13 +42,13 @@ export function EdgeFields({
                 }))}
                 onChange={clearChannel}
             />
-        </Field>
+        </Form.Item>
     );
     return (
         <>
-            <Field name="edge_transport" label="传输方式" rules={[{ required: true }]}>
+            <Form.Item name="edge_transport" label="传输方式" rules={[{ required: true }]}>
                 <Select
-                    options={(['tcp', 'serial'] as const).map((value) => ({
+                    options={['tcp', 'serial'].map((value) => ({
                         value,
                         label: value === 'tcp' ? 'TCP' : '串口',
                     }))}
@@ -66,8 +64,8 @@ export function EdgeFields({
                         })
                     }
                 />
-            </Field>
-            <Field
+            </Form.Item>
+            <Form.Item
                 name="edge_interface"
                 label={edgeTransport === 'serial' ? '串口' : '网口'}
                 rules={[{ required: true }]}
@@ -95,44 +93,44 @@ export function EdgeFields({
                             );
                     }}
                 />
-            </Field>
+            </Form.Item>
             {edgeTransport === 'tcp' ? (
                 <>
-                    <Field name="edge_mode" label="TCP 模式" rules={[{ required: true }]}>
+                    <Form.Item name="edge_mode" label="TCP 模式" rules={[{ required: true }]}>
                         <Select
-                            options={(['TCP Client', 'TCP Server'] as const).map((value) => ({
+                            options={['TCP Client', 'TCP Server'].map((value) => ({
                                 value,
                                 label: value,
                             }))}
                             onChange={(value) => changeConnection({ edge_mode: value })}
                         />
-                    </Field>
+                    </Form.Item>
                     {protocolField}
-                    <Field
+                    <Form.Item
                         name="edge_ip"
                         label={edgeMode === 'TCP Server' ? '监听 IP' : '目标 IP'}
                         rules={[{ required: true }]}
                     >
                         <Input />
-                    </Field>
-                    <Field
+                    </Form.Item>
+                    <Form.Item
                         name="edge_port"
                         label={edgeMode === 'TCP Server' ? '监听端口' : '目标端口'}
                         rules={[{ required: true }]}
                     >
-                        <NumberInput className="w-full" min={1} max={65535} />
-                    </Field>
+                        <InputNumber className="w-full" min={1} max={65535} />
+                    </Form.Item>
                 </>
             ) : (
                 <>
                     {protocolField}
-                    <Field name="serial_baud_rate" label="波特率" rules={[{ required: true }]}>
-                        <NumberInput className="w-full" min={300} max={4000000} />
-                    </Field>
-                    <Field name="serial_data_bits" label="数据位">
+                    <Form.Item name="serial_baud_rate" label="波特率" rules={[{ required: true }]}>
+                        <InputNumber className="w-full" min={300} max={4000000} />
+                    </Form.Item>
+                    <Form.Item name="serial_data_bits" label="数据位">
                         <Select options={[5, 6, 7, 8].map((value) => ({ value }))} />
-                    </Field>
-                    <Field name="serial_parity" label="校验位">
+                    </Form.Item>
+                    <Form.Item name="serial_parity" label="校验位">
                         <Select
                             options={[
                                 { value: 'none', label: '无 (N)' },
@@ -140,10 +138,10 @@ export function EdgeFields({
                                 { value: 'odd', label: '奇校验 (O)' },
                             ]}
                         />
-                    </Field>
-                    <Field name="serial_stop_bits" label="停止位">
+                    </Form.Item>
+                    <Form.Item name="serial_stop_bits" label="停止位">
                         <Select options={[1, 2].map((value) => ({ value }))} />
-                    </Field>
+                    </Form.Item>
                 </>
             )}
         </>

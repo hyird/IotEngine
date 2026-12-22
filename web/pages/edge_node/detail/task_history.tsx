@@ -1,6 +1,6 @@
+import { Progress, Table } from 'antd';
+import type { ColumnsType } from 'antd/es/table';
 import { useContext } from 'react';
-import { type ColumnsType, DataTable } from '@/components/ui/data_table';
-import { Progress } from '@/components/ui/feedback';
 import { formatDateTime } from '@/utils/date_time';
 import { statusTag } from '../components/status_tag';
 import { EdgeDetailTableStickyContext } from '../detail/edge_detail_context';
@@ -17,6 +17,7 @@ const taskColumns: ColumnsType<Edge.Task> = [
             item.taskType === 'firmware' ? (
                 <Progress
                     percent={item.progressPercent}
+                    size="small"
                     status={
                         item.status === 'failed'
                             ? 'exception'
@@ -49,7 +50,7 @@ export function TaskHistory({
 }) {
     const sticky = useContext(EdgeDetailTableStickyContext);
     return (
-        <DataTable
+        <Table
             rowKey="id"
             size="small"
             pagination={false}

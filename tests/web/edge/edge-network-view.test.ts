@@ -1,10 +1,10 @@
 import { describe, expect, test } from 'bun:test';
-import { networkSchema } from '@/pages/edge_node/edge_node.schema';
-import type { Edge } from '@/pages/edge_node/edge_node.types';
+import { networkSchema } from '../../../web/pages/edge_node/edge_node.schema';
+import type { Edge } from '../../../web/pages/edge_node/edge_node.types';
 import {
     normalizeReportedNetwork,
     physicalNetworkInterfaces,
-} from '@/pages/edge_node/network/interfaces';
+} from '../../../web/pages/edge_node/network/interfaces';
 
 const interfaces: Edge.NetworkInterface[] = [
     {

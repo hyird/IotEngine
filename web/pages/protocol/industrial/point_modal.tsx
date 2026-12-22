@@ -1,9 +1,6 @@
+import { AutoComplete, Divider, Form, Input, InputNumber, Select } from 'antd';
 import { useLayoutEffect, useMemo, useRef } from 'react';
 import { FormModal } from '@/components/form_modal';
-import { Field, Form, useForm, useWatch } from '@/components/ui/form';
-import { Input, NumberInput } from '@/components/ui/input';
-import { SectionDivider } from '@/components/ui/panel';
-import { AutoComplete, Select } from '@/components/ui/select';
 import { normalizeGroupName } from '@/utils/group_key';
 import { createUuid } from '@/utils/uuid';
 import type { ProtocolConfigItem } from '../protocol.types';
@@ -41,10 +38,10 @@ export function IndustrialPointModal({
 }: IndustrialPointModalProps) {
     const editingPoint = pointSeed?.id;
     const pointConfig = target?.config;
-    const [pointForm] = useForm<IndustrialPoint & { visible: boolean }>();
+    const [pointForm] = Form.useForm<IndustrialPoint & { visible: boolean }>();
     const prevPointOpen = useRef(false);
     const create645Point = useDlt645PointCreate();
-    const pointType = useWatch('dataType', pointForm);
+    const pointType = Form.useWatch('dataType', pointForm);
     const groupNames = useMemo(
         () => [
             ...new Set(
@@ -139,29 +136,29 @@ export function IndustrialPointModal({
                 }
             }}
         >
-            <Form name={`industrial-point-${protocol}`} form={pointForm}>
-                <SectionDivider plain className="!my-4">
+            <Form name={`industrial-point-${protocol}`} form={pointForm} layout="vertical">
+                <Divider titlePlacement="start" plain className="!my-4">
                     基础信息
-                </SectionDivider>
+                </Divider>
                 <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
                     {protocol !== 'DLT645' && (
-                        <Field
+                        <Form.Item
                             name="id"
                             label="点位标识"
                             className="sm:col-span-2"
                             rules={[{ required: true, max: 64 }]}
                         >
                             <Input disabled={Boolean(editingPoint)} />
-                        </Field>
+                        </Form.Item>
                     )}
-                    <Field
+                    <Form.Item
                         name="name"
                         label="名称"
                         rules={[{ required: true, max: protocol === 'DLT645' ? 100 : 128 }]}
                     >
                         <Input />
-                    </Field>
-                    <Field name="group" label="分组" tooltip="留空归入未分组">
+                    </Form.Item>
+                    <Form.Item name="group" label="分组" tooltip="留空归入未分组">
                         <AutoComplete
                             allowClear
                             options={groupOptions.options}
@@ -170,16 +167,16 @@ export function IndustrialPointModal({
                             onOpenChange={groupOptions.onOpenChange}
                             onSearch={groupOptions.onSearch}
                         />
-                    </Field>
-                    <Field name="unit" label="单位">
+                    </Form.Item>
+                    <Form.Item name="unit" label="单位">
                         <Input />
-                    </Field>
+                    </Form.Item>
                 </div>
-                <SectionDivider plain className="!my-4">
+                <Divider titlePlacement="start" plain className="!my-4">
                     地址与数据解析
-                </SectionDivider>
+                </Divider>
                 <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
-                    <Field name="dataType" label="数据类型" rules={[{ required: true }]}>
+                    <Form.Item name="dataType" label="数据类型" rules={[{ required: true }]}>
                         <Select
                             onChange={() => pointForm.setFieldValue('bit', 0)}
                             options={(protocol === 'DLT645'
@@ -197,35 +194,35 @@ export function IndustrialPointModal({
                                   ]
                             ).map((value) => ({ value, label: value }))}
                         />
-                    </Field>
+                    </Form.Item>
                     {protocol === 'DLT645' ? (
                         <>
-                            <Field
+                            <Form.Item
                                 name="identifier"
                                 label="数据标识 DI（高字节在前）"
                                 rules={[{ required: true }]}
                             >
                                 <Input maxLength={identifierLength} />
-                            </Field>
-                            <Field
+                            </Form.Item>
+                            <Form.Item
                                 name="length"
                                 label="数据长度（字节，不包含 DI）"
                                 rules={[{ required: true }]}
                             >
-                                <NumberInput
+                                <InputNumber
                                     className="w-full"
                                     min={1}
                                     max={pointType === 'HEX' ? 200 : 8}
                                     precision={0}
                                 />
-                            </Field>
-                            <Field name="digits" label="小数位数">
-                                <NumberInput className="w-full" min={0} max={8} precision={0} />
-                            </Field>
+                            </Form.Item>
+                            <Form.Item name="digits" label="小数位数">
+                                <InputNumber className="w-full" min={0} max={8} precision={0} />
+                            </Form.Item>
                         </>
                     ) : (
                         <>
-                            <Field name="area" label="存储区域" rules={[{ required: true }]}>
+                            <Form.Item name="area" label="存储区域" rules={[{ required: true }]}>
                                 <Select
                                     options={(protocol === 'MC'
                                         ? [
@@ -249,8 +246,8 @@ export function IndustrialPointModal({
                                         : ['D', 'CIO', 'W', 'H', 'A']
                                     ).map((value) => ({ value, label: value }))}
                                 />
-                            </Field>
-                            <Field
+                            </Form.Item>
+                            <Form.Item
                                 name="address"
                                 label="地址（十进制）"
                                 tooltip={
@@ -260,35 +257,35 @@ export function IndustrialPointModal({
                                 }
                                 rules={[{ required: true }]}
                             >
-                                <NumberInput
+                                <InputNumber
                                     className="w-full"
                                     min={0}
                                     max={protocol === 'MC' ? 16777215 : 65535}
                                     precision={0}
                                 />
-                            </Field>
+                            </Form.Item>
                             {protocol === 'FINS' && pointType === 'BOOL' && (
-                                <Field name="bit" label="位号">
-                                    <NumberInput
+                                <Form.Item name="bit" label="位号">
+                                    <InputNumber
                                         className="w-full"
                                         min={0}
                                         max={15}
                                         precision={0}
                                     />
-                                </Field>
+                                </Form.Item>
                             )}
-                            <Field name="byteOrder" label="字节序">
+                            <Form.Item name="byteOrder" label="字节序">
                                 <Select options={ByteOrderOptions} />
-                            </Field>
-                            <Field name="decimals" label="采集值小数位（-1 保留原精度）">
-                                <NumberInput className="w-full" min={-1} max={8} precision={0} />
-                            </Field>
+                            </Form.Item>
+                            <Form.Item name="decimals" label="采集值小数位（-1 保留原精度）">
+                                <InputNumber className="w-full" min={-1} max={8} precision={0} />
+                            </Form.Item>
                         </>
                     )}
                 </div>
-                <SectionDivider plain className="!my-4">
+                <Divider titlePlacement="start" plain className="!my-4">
                     显示与控制
-                </SectionDivider>
+                </Divider>
                 <PointAccessFields showWritable />
             </Form>
         </FormModal>

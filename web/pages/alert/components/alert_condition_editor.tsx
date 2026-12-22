@@ -1,7 +1,5 @@
-import { Button } from '@heroui/react/button';
-import { X } from 'lucide-react';
-import { Input, NumberInput } from '@/components/ui/input';
-import { Select } from '@/components/ui/select';
+import { CloseOutlined } from '@ant-design/icons';
+import { Button, Input, InputNumber, Select } from 'antd';
 import { createUuid } from '@/utils/uuid';
 import type { Alert } from '../alert.types';
 
@@ -9,7 +7,7 @@ const CONDITION_TYPE_OPTIONS = [
     { label: '阈值', value: 'threshold' },
     { label: '离线检测', value: 'offline' },
     { label: '变化率', value: 'rate_of_change' },
-] as const;
+];
 const OPERATOR_OPTIONS = [
     { label: '>', value: '>' },
     { label: '>=', value: '>=' },
@@ -17,12 +15,12 @@ const OPERATOR_OPTIONS = [
     { label: '<=', value: '<=' },
     { label: '==', value: '==' },
     { label: '!=', value: '!=' },
-] as const;
+];
 const DIRECTION_OPTIONS = [
     { label: '任意', value: 'any' },
     { label: '上升', value: 'rise' },
     { label: '下降', value: 'fall' },
-] as const;
+];
 /** 字典映射项（简化版，同时适用 SL651 和 Modbus） */
 export interface DictItem {
     key: string;
@@ -68,6 +66,7 @@ export function ConditionEditor({
                     onChange={(v: string) => update({ elementKey: v, bitIndex: undefined })}
                     options={elementOptions}
                     showSearch
+                    optionFilterProp="label"
                     placeholder="选择要素"
                     className="w-full"
                 />
@@ -81,16 +80,15 @@ export function ConditionEditor({
         </div>
     );
     return (
-        <div className="border border-separator rounded-md p-3 mb-2 relative">
+        <div className="border border-slate-200 rounded-md p-3 mb-2 relative">
             <Button
-                isIconOnly
-                variant="danger-soft"
-                size="sm"
-                onPress={onRemove}
+                type="text"
+                size="small"
+                danger
+                icon={<CloseOutlined />}
+                onClick={onRemove}
                 className="absolute top-1 right-1"
-            >
-                <X size="1em" />
-            </Button>
+            />
 
             <div className="flex flex-wrap items-start gap-2 pr-8">
                 <div className="w-[100px] shrink-0">
@@ -139,7 +137,6 @@ export function ConditionEditor({
                             <Select
                                 value={value.operator}
                                 onChange={(operator: Alert.Operator) => update({ operator })}
-                                aria-label="比较运算符"
                                 options={OPERATOR_OPTIONS}
                                 className="w-full"
                             />
@@ -169,7 +166,7 @@ export function ConditionEditor({
 
                 {value.type === 'offline' && (
                     <div className="flex-1 min-w-[160px]">
-                        <NumberInput
+                        <InputNumber
                             value={value.duration}
                             onChange={(v) => update({ duration: v ?? 300 })}
                             suffix="秒"
@@ -213,7 +210,6 @@ export function ConditionEditor({
                                 onChange={(changeDirection: Alert.ChangeDirection) =>
                                     update({ changeDirection })
                                 }
-                                aria-label="变化方向"
                                 options={DIRECTION_OPTIONS}
                                 className="w-full"
                             />

@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
-import type { DebugAcquisition } from '@/types/packet_debug';
-import { flattenAcquisitionPackets, summarizeAcquisitions } from '@/utils/packet_debug';
+import { flattenAcquisitionPackets, summarizeAcquisitions } from '../../../web/utils/packet_debug';
+import type { DebugAcquisition } from '../../../web/types/packet_debug';
 
 describe('采集轮次展示', () => {
     test('时间重叠、内容相同的轮次仍保持独立，空失败轮次也保留', () => {
@@ -71,10 +71,8 @@ describe('采集轮次展示', () => {
         expect(JSON.stringify(rounds)).toBe(original);
     });
 });
-
-import type { DebugPacket } from '@/types/packet_debug';
-import { buildPacketTree, describeProtocolPacket } from '@/utils/packet_debug';
-
+import { buildPacketTree, describeProtocolPacket } from '../../../web/utils/packet_debug';
+import type { DebugPacket } from '../../../web/types/packet_debug';
 const packet = (hex: string, direction = 'TX', id = 'p', reply?: string): DebugPacket => ({
     id,
     acquisition_id: 'round',
@@ -178,8 +176,7 @@ describe('终端协议说明与采集树', () => {
         }
     });
 });
-
-import { formatDebugTerminal } from '@/utils/packet_debug';
+import { formatDebugTerminal } from '../../../web/utils/packet_debug';
 
 test('链路日志直采显示实际对端，边缘采集显示节点名称与 ID', () => {
     const direct = {

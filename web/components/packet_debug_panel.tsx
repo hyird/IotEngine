@@ -1,12 +1,7 @@
-import { Button } from '@heroui/react/button';
-import { toast } from '@heroui/react/toast';
+import { BugOutlined, FileTextOutlined } from '@ant-design/icons';
 import { FitAddon } from '@xterm/addon-fit';
 import { Terminal } from '@xterm/xterm';
-import { Bug, FileText } from 'lucide-react';
-import { Dialog } from '@/components/ui/dialog';
-import { Notice } from '@/components/ui/feedback';
-import { Tooltip } from '@/components/ui/popover';
-
+import { Alert, App, Button, Modal, Space, Tooltip } from 'antd';
 import '@xterm/xterm/css/xterm.css';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { DebugAcquisition } from '@/types/packet_debug';
@@ -38,37 +33,37 @@ export function PacketDebugPanel(props: Props) {
     }, [props.open, props.enabled, props.onClose]);
     return (
         <>
-            <div className="inline-flex items-center gap-0.5">
+            <Space size={2}>
                 <Tooltip title={toggleTitle}>
                     <Button
-                        isIconOnly
-                        size="sm"
-                        variant="ghost"
+                        size="small"
+                        type="text"
                         className={props.buttonClassName}
                         aria-label={toggleTitle}
                         aria-pressed={props.enabled}
-                        isPending={props.pending}
-                        onPress={props.onToggle}
-                    >
-                        <Bug size="1em" style={active ? { color: 'var(--accent)' } : undefined} />
-                    </Button>
+                        icon={
+                            <BugOutlined
+                                style={active ? { color: 'var(--ant-color-primary)' } : undefined}
+                            />
+                        }
+                        loading={props.pending}
+                        onClick={props.onToggle}
+                    />
                 </Tooltip>
                 {active && (
                     <Tooltip title="查看调试报文">
                         <Button
-                            isIconOnly
-                            size="sm"
-                            variant="ghost"
+                            size="small"
+                            type="text"
                             className={props.buttonClassName}
                             aria-label="查看调试报文"
-                            onPress={props.onOpen}
-                        >
-                            <FileText size="1em" />
-                        </Button>
+                            icon={<FileTextOutlined />}
+                            onClick={props.onOpen}
+                        />
                     </Tooltip>
                 )}
-            </div>
-            <Dialog
+            </Space>
+            <Modal
                 title={props.title}
                 width="min(1440px, 96vw)"
                 centered
@@ -103,22 +98,16 @@ export function PacketDebugPanel(props: Props) {
                 open={props.open && active}
                 onCancel={props.onClose}
                 footer={
-                    <div className="inline-flex items-center gap-2">
-                        <Button
-                            variant="outline"
-                            isPending={props.pending}
-                            onPress={props.onToggle}
-                        >
+                    <Space>
+                        <Button loading={props.pending} onClick={props.onToggle}>
                             {props.enabled ? '关闭调试' : '开启调试'}
                         </Button>
-                        <Button variant="outline" onPress={props.onClose}>
-                            关闭窗口
-                        </Button>
-                    </div>
+                        <Button onClick={props.onClose}>关闭窗口</Button>
+                    </Space>
                 }
             >
                 <div className="flex h-full min-h-0 flex-col gap-3">
-                    <Notice
+                    <Alert
                         type={props.enabled ? 'info' : 'warning'}
                         showIcon
                         title={
@@ -128,7 +117,7 @@ export function PacketDebugPanel(props: Props) {
                         }
                     />
                     {props.error && (
-                        <Notice
+                        <Alert
                             type="error"
                             title="报文读取失败"
                             description={props.error.message}
@@ -145,7 +134,7 @@ export function PacketDebugPanel(props: Props) {
                         <PacketTerminal key={`${props.scope}:${props.title}`} {...props} />
                     )}
                 </div>
-            </Dialog>
+            </Modal>
         </>
     );
 }
@@ -156,7 +145,7 @@ function PacketTerminal(props: Props) {
     const previousText = useRef('');
     const [paused, setPaused] = useState(false);
     const [ready, setReady] = useState(false);
-
+    const { message } = App.useApp();
     const text = useMemo(
         () => formatDebugTerminal(props.scope, props.protocol, props.acquisitions ?? []),
         [props.scope, props.protocol, props.acquisitions]
@@ -199,7 +188,7 @@ function PacketTerminal(props: Props) {
                 if (selected)
                     void navigator.clipboard
                         .writeText(selected)
-                        .catch(() => toast.danger('复制失败'));
+                        .catch(() => message.error('复制失败'));
                 return false;
             }
             return true;
@@ -212,7 +201,7 @@ function PacketTerminal(props: Props) {
             terminalRef.current = null;
             previousText.current = '';
         };
-    }, []);
+    }, [message]);
     useEffect(() => {
         const terminal = terminalRef.current;
         if (!ready || !terminal || paused) return;
@@ -235,25 +224,23 @@ function PacketTerminal(props: Props) {
                 <span>
                     {props.protocol} · {props.scope === 'device' ? '采集日志' : '链路收发日志'}
                 </span>
-                <div className="inline-flex items-center gap-2">
+                <Space>
                     <Button
-                        variant="outline"
-                        size="sm"
-                        onPress={async () => {
+                        size="small"
+                        onClick={async () => {
                             try {
                                 await navigator.clipboard.writeText(text);
-                                toast.success('日志已复制');
+                                message.success('日志已复制');
                             } catch {
-                                toast.danger('复制失败');
+                                message.error('复制失败');
                             }
                         }}
                     >
                         复制全部
                     </Button>
                     <Button
-                        variant="outline"
-                        size="sm"
-                        onPress={() => {
+                        size="small"
+                        onClick={() => {
                             if (paused) {
                                 terminalRef.current?.clearSelection();
                                 terminalRef.current?.scrollToBottom();
@@ -263,7 +250,7 @@ function PacketTerminal(props: Props) {
                     >
                         {paused ? '恢复实时跟随' : '暂停'}
                     </Button>
-                </div>
+                </Space>
             </div>
             <div
                 className="min-h-0 flex-1 overflow-hidden rounded bg-[#0d1117] p-3"

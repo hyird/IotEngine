@@ -1,9 +1,7 @@
-import { Button } from '@heroui/react/button';
-import { Network, Pencil, SquareTerminal } from 'lucide-react';
+import { ApartmentOutlined, CodeOutlined, EditOutlined } from '@ant-design/icons';
+import { Button, Drawer, Space, Tooltip } from 'antd';
 import { useState } from 'react';
 import { LiveQueryError } from '@/components/live_query_error';
-import { Drawer } from '@/components/ui/dialog';
-import { Tooltip } from '@/components/ui/popover';
 import { usePermissions } from '@/hooks/use_permission';
 import type { Edge } from '../edge_node.types';
 import { useEdgeDetail } from './detail.service';
@@ -57,15 +55,16 @@ export function EdgeDetailDrawer({
             }
             extra={
                 detail && (canEdit || showTerminal) ? (
-                    <div className="inline-flex flex-wrap items-center gap-2">
+                    <Space wrap>
                         {canEdit && (
                             <>
-                                <Button variant="outline" onPress={() => onRename(detail)}>
-                                    <Pencil size="1em" />
+                                <Button icon={<EditOutlined />} onClick={() => onRename(detail)}>
                                     修改名称
                                 </Button>
-                                <Button variant="outline" onPress={() => onGroup(detail)}>
-                                    <Network size="1em" />
+                                <Button
+                                    icon={<ApartmentOutlined />}
+                                    onClick={() => onGroup(detail)}
+                                >
                                     设置分组
                                 </Button>
                             </>
@@ -74,17 +73,16 @@ export function EdgeDetailDrawer({
                             <Tooltip title={detail.status.online ? '打开 Web 终端' : '节点离线'}>
                                 <span>
                                     <Button
-                                        variant="outline"
-                                        isDisabled={!detail.status.online}
-                                        onPress={() => onTerminal(detail)}
+                                        icon={<CodeOutlined />}
+                                        disabled={!detail.status.online}
+                                        onClick={() => onTerminal(detail)}
                                     >
-                                        <SquareTerminal size="1em" />
                                         Web 终端
                                     </Button>
                                 </span>
                             </Tooltip>
                         )}
-                    </div>
+                    </Space>
                 ) : null
             }
             footer={

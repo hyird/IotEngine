@@ -1,96 +1,14 @@
-@import "tailwindcss";
-@import "@heroui/styles";
-@import "@heroui-pro/react/css";
-@import "@fontsource-variable/inter/index.css";
+@layer theme, antd, utilities;
+@import "antd/dist/reset.css" layer(antd);
 
-@theme inline {
-    --font-sans: var(--font-inter);
-    --color-secondary: color-mix(in oklab, var(--foreground) 70%, var(--muted));
-    --color-console: var(--console);
-    --color-inverse: var(--accent-foreground);
-    --color-console-success: var(--console-success);
-    --color-console-warning: var(--console-warning);
-}
+@import "tailwindcss/theme" layer(theme);
+@import "tailwindcss/utilities" layer(utilities);
 
-:root,
-.light,
-.default,
-[data-theme="light"],
-[data-theme="default"] {
-    color-scheme: light;
-    --accent: oklch(52.82% 0.2628 262.87);
-    --accent-foreground: oklch(99.11% 0 0);
-    --background: oklch(97.02% 0.002 262.87);
-    --border: oklch(90.00% 0.002 262.87);
-    --danger: oklch(0.5507 0.2062 24);
-    --danger-foreground: oklch(98% 0.02 24);
-    --default: oklch(94.00% 0.002 262.87);
-    --default-foreground: oklch(21.03% 0.0059 262.87);
-    --field-background: oklch(100.00% 0.001 262.87);
-    --field-border: transparent;
-    --field-foreground: oklch(21.03% 0.002 262.87);
-    --field-placeholder: oklch(55.17% 0.004 262.87);
-    --focus: oklch(52.82% 0.2628 262.87);
-    --foreground: oklch(21.03% 0.002 262.87);
-    --muted: oklch(55.17% 0.004 262.87);
-    --overlay: oklch(100.00% 0.0006 262.87);
-    --overlay-foreground: oklch(21.03% 0.002 262.87);
-    --scrollbar: oklch(87.10% 0.002 262.87);
-    --segment: oklch(100.00% 0.002 262.87);
-    --segment-foreground: oklch(21.03% 0.002 262.87);
-    --separator: oklch(92.00% 0.002 262.87);
-    --success: oklch(0.5438 0.1268 157.17);
-    --success-foreground: oklch(98% 0.0127 157.17);
-    --surface: oklch(100.00% 0.001 262.87);
-    --surface-foreground: oklch(21.03% 0.002 262.87);
-    --surface-secondary: oklch(95.24% 0.0016 262.87);
-    --surface-secondary-foreground: oklch(21.03% 0.002 262.87);
-    --surface-tertiary: oklch(93.73% 0.0016 262.87);
-    --surface-tertiary-foreground: oklch(21.03% 0.002 262.87);
-    --warning: oklch(0.8095 0.1119 61.69);
-    --warning-foreground: oklch(15% 0.0336 61.69);
-    --radius: 0.5rem;
-    --field-radius: 0.125rem;
-    --font-inter: "Inter Variable", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
-    --font-sans: var(--font-inter);
-    --console: oklch(15% 0.018 262.87);
-    --console-success: oklch(85% 0.13 157.17);
-    --console-warning: oklch(87% 0.11 61.69);
-    --scrollbar-thumb: var(--scrollbar);
-}
-
-.dark,
-[data-theme="dark"] {
-    color-scheme: dark;
-    --accent: oklch(52.82% 0.2628 262.87);
-    --accent-foreground: oklch(99.11% 0 0);
-    --background: oklch(12.00% 0.002 262.87);
-    --border: oklch(28.00% 0.002 262.87);
-    --danger: oklch(0.6545 0.2145 22.31);
-    --danger-foreground: oklch(15% 0.05 22.31);
-    --default: oklch(27.40% 0.002 262.87);
-    --default-foreground: oklch(99.11% 0 0);
-    --field-background: oklch(21.03% 0.004 262.87);
-    --field-border: transparent;
-    --field-foreground: oklch(99.11% 0.002 262.87);
-    --field-placeholder: oklch(70.50% 0.004 262.87);
-    --focus: oklch(52.82% 0.2628 262.87);
-    --foreground: oklch(99.11% 0.002 262.87);
-    --muted: oklch(70.50% 0.004 262.87);
-    --overlay: oklch(21.03% 0.004 262.87);
-    --overlay-foreground: oklch(99.11% 0.002 262.87);
-    --scrollbar: oklch(70.50% 0.002 262.87);
-    --segment: oklch(39.64% 0.002 262.87);
-    --segment-foreground: oklch(99.11% 0.002 262.87);
-    --separator: oklch(25.00% 0.002 262.87);
-    --success: oklch(0.7574 0.180554 156.931);
-    --success-foreground: oklch(15% 0.05 156.93);
-    --surface: oklch(21.03% 0.004 262.87);
-    --surface-foreground: oklch(99.11% 0.002 262.87);
-    --surface-secondary: oklch(25.70% 0.003 262.87);
-    --surface-secondary-foreground: oklch(99.11% 0.002 262.87);
-    --surface-tertiary: oklch(27.21% 0.003 262.87);
-    --surface-tertiary-foreground: oklch(99.11% 0.002 262.87);
-    --warning: oklch(0.8095 0.1119 61.69);
-    --warning-foreground: oklch(15% 0.0336 61.69);
+@layer theme {
+    :root {
+        --app-scrollbar-thumb: #64748b;
+        --app-scrollbar-track: #f1f5f9;
+        scrollbar-color: var(--app-scrollbar-thumb) var(--app-scrollbar-track);
+        scrollbar-width: thin;
+    }
 }

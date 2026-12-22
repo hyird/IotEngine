@@ -171,8 +171,6 @@ jobs:
           cache: false
 
       - name: Install frontend dependencies
-        env:
-          HEROUI_AUTH_TOKEN: ${{ secrets.HEROUI_AUTH_TOKEN }}
         run: mise exec -- bun install --frozen-lockfile
 
       # The Visual Studio generator uses this default toolset; the cache must not mix compilers.
@@ -318,8 +316,6 @@ jobs:
       - name: Install Bun globally
         run: mise use --global bun@${{ env.BUN_VERSION }}
       - name: Install frontend dependencies
-        env:
-          HEROUI_AUTH_TOKEN: ${{ secrets.HEROUI_AUTH_TOKEN }}
         run: bun install --frozen-lockfile
 
       - name: Lint
@@ -380,8 +376,6 @@ jobs:
           compiler-cache: server
 
       - name: Install frontend dependencies
-        env:
-          HEROUI_AUTH_TOKEN: ${{ secrets.HEROUI_AUTH_TOKEN }}
         run: bun install --frozen-lockfile
 
       - name: Configure

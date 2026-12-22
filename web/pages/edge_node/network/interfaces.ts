@@ -2,7 +2,7 @@ import type { Edge } from '../edge_node.types';
 
 export const dhcpServerColumn = {
     title: 'DHCPv4 服务器',
-    dataIndex: 'dhcpServer' as const,
+    dataIndex: 'dhcpServer',
     render: (value: boolean | undefined) =>
         value === undefined ? '未上报' : value ? '已开启' : '已关闭',
 };

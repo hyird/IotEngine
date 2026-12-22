@@ -1,5 +1,4 @@
-import { DetailsList } from '@/components/ui/panel';
-import { StatusChip } from '@/components/ui/status';
+import { Descriptions, Tag } from 'antd';
 import { formatDateTime } from '@/utils/date_time';
 import { statusTag } from '../components/status_tag';
 import type { Edge } from '../edge_node.types';
@@ -8,8 +7,9 @@ import { formatBytes, trafficPair } from '../logic/node_format';
 export function EdgeOverview({ detail }: { detail: Edge.Node }) {
     return (
         <div className="max-h-[34vh] shrink-0 overflow-y-auto">
-            <DetailsList
+            <Descriptions
                 bordered
+                size="small"
                 column={{ xs: 1, sm: 2, lg: 3 }}
                 styles={{
                     label: { padding: '4px 6px', fontSize: 12 },
@@ -41,9 +41,9 @@ export function EdgeOverview({ detail }: { detail: Edge.Node }) {
                             <>
                                 {statusTag(detail.enrollmentStatus)}{' '}
                                 {detail.status.online ? (
-                                    <StatusChip color="success">在线</StatusChip>
+                                    <Tag color="success">在线</Tag>
                                 ) : (
-                                    <StatusChip>离线</StatusChip>
+                                    <Tag>离线</Tag>
                                 )}
                             </>
                         ),
@@ -114,9 +114,9 @@ export function EdgeOverview({ detail }: { detail: Edge.Node }) {
                         key: 'ttyd',
                         label: 'ttyd',
                         children: detail.capability.terminal ? (
-                            <StatusChip color="success">已检测</StatusChip>
+                            <Tag color="success">已检测</Tag>
                         ) : (
-                            <StatusChip>未安装</StatusChip>
+                            <Tag>未安装</Tag>
                         ),
                     },
                     {

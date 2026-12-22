@@ -1,11 +1,7 @@
-import { Button } from '@heroui/react/button';
+import { Alert, App, Button, Space, Table, Tag, Tooltip } from 'antd';
+import type { ColumnsType } from 'antd/es/table';
 import { useMemo } from 'react';
 import { StatusTag } from '@/components/status_tag';
-import { type ColumnsType, DataTable } from '@/components/ui/data_table';
-import { dialog } from '@/components/ui/dialog';
-import { Notice } from '@/components/ui/feedback';
-import { Tooltip } from '@/components/ui/popover';
-import { StatusChip } from '@/components/ui/status';
 import { formatDateTime } from '@/utils/date_time';
 import { renderEventTypes } from '../delivery/events';
 import { deviceSearchText, renderDeviceScope } from '../keys/device_scope';
@@ -32,6 +28,7 @@ export function AccessWebhooksTab({
     onEdit: (record: Access.WebhookItem) => void;
     onDelete: (id: string) => Promise<void>;
 }) {
+    const { modal } = App.useApp();
     const filteredWebhooks = useMemo(() => {
         const keyword = search.trim().toLowerCase();
         if (!keyword) return webhooks;
@@ -84,11 +81,7 @@ export function AccessWebhooksTab({
             dataIndex: 'skipTlsVerify',
             width: 110,
             render: (value: boolean) =>
-                value ? (
-                    <StatusChip color="warning">跳过验证</StatusChip>
-                ) : (
-                    <StatusChip color="success">严格验证</StatusChip>
-                ),
+                value ? <Tag color="warning">跳过验证</Tag> : <Tag color="success">严格验证</Tag>,
         },
         {
             title: '状态',
@@ -111,10 +104,10 @@ export function AccessWebhooksTab({
                     return (
                         <Tooltip title={record.lastError || '推送失败'}>
                             <div className="leading-5">
-                                <StatusChip color="error" className="!mr-0">
+                                <Tag color="error" className="!mr-0">
                                     失败
-                                </StatusChip>
-                                <div className="text-xs text-muted">
+                                </Tag>
+                                <div className="text-xs text-slate-500">
                                     {formatDateTime(record.lastFailureAt)}
                                     {record.lastHttpStatus ? ` / ${record.lastHttpStatus}` : ''}
                                 </div>
@@ -125,10 +118,10 @@ export function AccessWebhooksTab({
                 if (record.lastSuccessAt) {
                     return (
                         <div className="leading-5">
-                            <StatusChip color="success" className="!mr-0">
+                            <Tag color="success" className="!mr-0">
                                 成功
-                            </StatusChip>
-                            <div className="text-xs text-muted">
+                            </Tag>
+                            <div className="text-xs text-slate-500">
                                 {formatDateTime(record.lastSuccessAt)}
                             </div>
                         </div>
@@ -142,11 +135,7 @@ export function AccessWebhooksTab({
             key: 'secret',
             width: 90,
             render: (_, record) =>
-                record.hasSecret ? (
-                    <StatusChip color="purple">已配置</StatusChip>
-                ) : (
-                    <StatusChip>未配置</StatusChip>
-                ),
+                record.hasSecret ? <Tag color="purple">已配置</Tag> : <Tag>未配置</Tag>,
         },
         {
             title: '操作',
@@ -154,21 +143,18 @@ export function AccessWebhooksTab({
             width: 160,
             fixed: fixedActions ? 'right' : undefined,
             render: (_, record) => (
-                <div className="inline-flex flex-wrap items-center gap-2">
+                <Space wrap>
                     {canEdit && (
-                        <Button
-                            className="text-accent"
-                            variant="ghost"
-                            onPress={() => onEdit(record)}
-                        >
+                        <Button type="link" onClick={() => onEdit(record)}>
                             编辑
                         </Button>
                     )}
                     {canDelete && (
                         <Button
-                            variant="danger-soft"
-                            onPress={() =>
-                                dialog.confirm({
+                            type="link"
+                            danger
+                            onClick={() =>
+                                modal.confirm({
                                     title: `确认删除「${record.name}」吗？`,
                                     content: '删除后将停止该回调地址的事件推送，此操作不可撤销。',
                                     okText: '确定删除',
@@ -180,19 +166,19 @@ export function AccessWebhooksTab({
                             删除
                         </Button>
                     )}
-                </div>
+                </Space>
             ),
         },
     ];
     return (
         <div className="space-y-4">
-            <Notice
+            <Alert
                 type="info"
                 showIcon
                 title="推送规则"
                 description="Webhook 按事件类型分发，设备范围继承绑定调用配置；若还没有调用配置，请先创建调用配置。"
             />
-            <DataTable<Access.WebhookItem>
+            <Table<Access.WebhookItem>
                 rowKey="id"
                 columns={webhookColumns}
                 dataSource={filteredWebhooks}

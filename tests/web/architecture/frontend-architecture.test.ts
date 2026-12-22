@@ -213,7 +213,7 @@ test('types, defaults and schemas are pure and API clients do not own UI or quer
                     violations.push(`${path} -> ${targetPath}`);
             }
             if (
-                /from\s+['"](?:react|@heroui(?:-pro)?\/|@tanstack\/react-query)|\b(?:fetch|useEffect|useQuery)\s*\(|\bnew\s+(?:WebSocket|EventSource)\s*\(/.test(
+                /from\s+['"](?:react|antd|@tanstack\/react-query)|\b(?:fetch|useEffect|useQuery)\s*\(|\bnew\s+(?:WebSocket|EventSource)\s*\(/.test(
                     source
                 )
             )
@@ -229,11 +229,7 @@ test('types, defaults and schemas are pure and API clients do not own UI or quer
                 )
                     violations.push(`${path} -> ${repoPath(target)}`);
             }
-            if (
-                /from\s+['"](?:react|@heroui(?:-pro)?\/|@tanstack\/react-query|react-router-dom)/.test(
-                    source
-                )
-            )
+            if (/from\s+['"](?:react|antd|@tanstack\/react-query|react-router-dom)/.test(source))
                 violations.push(path);
         }
     }

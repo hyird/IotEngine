@@ -2,10 +2,10 @@ import { expect, test } from 'bun:test';
 import {
     DebugOperationError,
     DebugTransport,
-    debugTarget,
     EdgeDebugConnection,
-} from '@/lib/edge_debug_connection';
-import { LiveSubscriptions } from '@/lib/live_subscriptions';
+    debugTarget,
+} from '../../../web/lib/edge_debug_connection';
+import { LiveSubscriptions } from '../../../web/lib/live_subscriptions';
 
 class Socket {
     readyState = 0;

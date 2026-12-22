@@ -1,8 +1,4 @@
-import { Switch } from '@/components/ui/choice';
-import { Field } from '@/components/ui/form';
-import { NumberInput } from '@/components/ui/input';
-import { SectionDivider } from '@/components/ui/panel';
-import { Select } from '@/components/ui/select';
+import { Divider, Form, InputNumber, Select, Switch } from 'antd';
 import type { DeviceGroup } from '../device.types';
 
 const flatten = (
@@ -25,29 +21,33 @@ const timezoneOptions = Array.from({ length: 105 }, (_, index) => {
 export function RuntimeFields({ groups }: { groups: DeviceGroup.TreeItem[] }) {
     return (
         <>
-            <SectionDivider className="col-span-full" style={{ margin: '8px 0 12px' }}>
+            <Divider
+                className="col-span-full"
+                style={{ margin: '8px 0 12px' }}
+                titlePlacement="start"
+            >
                 运行设置
-            </SectionDivider>
-            <Field name="group_id" label="设备分组">
+            </Divider>
+            <Form.Item name="group_id" label="设备分组">
                 <Select allowClear options={flatten(groups)} />
-            </Field>
-            <Field name="status" label="状态">
+            </Form.Item>
+            <Form.Item name="status" label="状态">
                 <Select
                     options={[
                         { value: 'enabled', label: '启用' },
                         { value: 'disabled', label: '停用' },
                     ]}
                 />
-            </Field>
-            <Field name="online_timeout" label="离线超时">
-                <NumberInput className="w-full" min={1} max={86400} suffix="秒" />
-            </Field>
-            <Field name="timezone" label="设备时区">
+            </Form.Item>
+            <Form.Item name="online_timeout" label="离线超时">
+                <InputNumber className="w-full" min={1} max={86400} suffix="秒" />
+            </Form.Item>
+            <Form.Item name="timezone" label="设备时区">
                 <Select showSearch options={timezoneOptions} />
-            </Field>
-            <Field name="remote_control" label="允许远控" valuePropName="checked">
+            </Form.Item>
+            <Form.Item name="remote_control" label="允许远控" valuePropName="checked">
                 <Switch />
-            </Field>
+            </Form.Item>
         </>
     );
 }

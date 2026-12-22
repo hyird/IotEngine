@@ -1,9 +1,5 @@
-import { Button } from '@heroui/react/button';
-import { toast } from '@heroui/react/toast';
+import { App, Button, Empty, Popconfirm, Space, Tag } from 'antd';
 import { useState } from 'react';
-import { EmptyState } from '@/components/ui/feedback';
-import { ConfirmAction } from '@/components/ui/popover';
-import { StatusChip } from '@/components/ui/status';
 import type { ProtocolConfigItem } from '../protocol.types';
 import { ProtocolConfigLayout } from '../shared/config_layout';
 import { DEVICE_TYPE_BASIC_DEFAULTS } from '../shared/device_type.defaults';
@@ -18,7 +14,7 @@ const EMPTY_INDUSTRIAL_POINTS: IndustrialPoint[] = [];
 export default function IndustrialConfigPage({ protocol }: { protocol: IndustrialProtocol }) {
     const shell = useProtocolConfigShell(protocol);
     const { activeType: active, canEdit, saveMutation: save, types } = shell;
-
+    const { message } = App.useApp();
     const config = active?.config;
     const [typeOpen, setTypeOpen] = useState(false);
     const [editingType, setEditingType] = useState<ProtocolConfigItem<IndustrialProtocol>>();
@@ -36,7 +32,7 @@ export default function IndustrialConfigPage({ protocol }: { protocol: Industria
         if (!item) return false;
         const validation = industrialConfigSchema(protocol).safeParse(next);
         if (!validation.success) {
-            toast.danger(validation.error.issues[0].message);
+            message.error(validation.error.issues[0].message);
             return false;
         }
         await save.mutateAsync({ id: item.id, protocol, config: next });
@@ -59,25 +55,29 @@ export default function IndustrialConfigPage({ protocol }: { protocol: Industria
             onCreateType={() => openType()}
             onEditType={openType}
             heading={
-                <div className="inline-flex flex-wrap items-center gap-1">
+                <Space size={4} wrap>
                     <span>点位配置</span>
-                    <StatusChip>
+                    <Tag>
                         {protocol === 'MC'
                             ? `${config?.connection.frame ?? '3E'} 帧`
                             : protocol === 'DLT645'
                               ? `DL/T645-${config?.connection.version ?? '2007'}`
                               : 'FINS/TCP'}
-                    </StatusChip>
-                    <StatusChip>
+                    </Tag>
+                    <Tag>
                         间隔 {config?.readInterval ?? DEVICE_TYPE_BASIC_DEFAULTS.readInterval}s
-                    </StatusChip>
-                    <StatusChip color="blue">{config?.points.length ?? 0} 个点位</StatusChip>
-                    {writableCount > 0 && (
-                        <StatusChip color="orange">{writableCount} 个可写</StatusChip>
-                    )}
-                </div>
+                    </Tag>
+                    <Tag color="blue">{config?.points.length ?? 0} 个点位</Tag>
+                    {writableCount > 0 && <Tag color="orange">{writableCount} 个可写</Tag>}
+                </Space>
             }
-            actions={canEdit && <Button onPress={() => openPoint()}>新增点位</Button>}
+            actions={
+                canEdit && (
+                    <Button type="primary" onClick={() => openPoint()}>
+                        新增点位
+                    </Button>
+                )
+            }
             body={(editDerived) => (
                 <ProtocolPointsCards<IndustrialPoint>
                     shell={shell}
@@ -85,7 +85,7 @@ export default function IndustrialConfigPage({ protocol }: { protocol: Industria
                     editDerived={editDerived}
                     nativePoints={config?.points ?? EMPTY_INDUSTRIAL_POINTS}
                     minItemWidth={240}
-                    empty={<EmptyState description="暂无点位，点击右上角新增点位" />}
+                    empty={<Empty description="暂无点位，点击右上角新增点位" />}
                     renderNative={(point, dragHandle) => (
                         <PointCard
                             name={point.name}
@@ -99,14 +99,13 @@ export default function IndustrialConfigPage({ protocol }: { protocol: Industria
                                 canEdit && (
                                     <>
                                         <Button
-                                            className="text-accent"
-                                            variant="ghost"
-                                            size="sm"
-                                            onPress={() => openPoint(point)}
+                                            type="link"
+                                            size="small"
+                                            onClick={() => openPoint(point)}
                                         >
                                             编辑
                                         </Button>
-                                        <ConfirmAction
+                                        <Popconfirm
                                             title="删除此点位？"
                                             onConfirm={() =>
                                                 config &&
@@ -118,25 +117,23 @@ export default function IndustrialConfigPage({ protocol }: { protocol: Industria
                                                 })
                                             }
                                         >
-                                            <Button variant="danger-soft" size="sm">
+                                            <Button type="link" size="small" danger>
                                                 删除
                                             </Button>
-                                        </ConfirmAction>
+                                        </Popconfirm>
                                     </>
                                 )
                             }
                             tags={
                                 <>
-                                    <StatusChip color="geekblue">{point.dataType}</StatusChip>
+                                    <Tag color="geekblue">{point.dataType}</Tag>
                                     {point.writable ? (
-                                        <StatusChip color="orange">读写</StatusChip>
+                                        <Tag color="orange">读写</Tag>
                                     ) : (
-                                        <StatusChip>只读</StatusChip>
+                                        <Tag>只读</Tag>
                                     )}
-                                    {point.unit ? <StatusChip>{point.unit}</StatusChip> : null}
-                                    {protocol === 'DLT645' ? (
-                                        <StatusChip>{point.length} 字节</StatusChip>
-                                    ) : null}
+                                    {point.unit ? <Tag>{point.unit}</Tag> : null}
+                                    {protocol === 'DLT645' ? <Tag>{point.length} 字节</Tag> : null}
                                 </>
                             }
                             note={protocol === 'DLT645' ? undefined : `点位标识 ${point.id}`}

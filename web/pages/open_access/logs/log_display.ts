@@ -1,11 +1,11 @@
 export const LOG_DIRECTION_OPTIONS = [
     { label: '主动调用', value: 'pull' },
     { label: '事件推送', value: 'push' },
-] as const;
+];
 export const LOG_STATUS_OPTIONS = [
     { label: '成功', value: 'success' },
     { label: '失败', value: 'failed' },
-] as const;
+];
 export const LOG_ACTION_OPTIONS = [
     { label: '设备列表', value: 'device-list' },
     { label: '实时查询', value: 'realtime' },

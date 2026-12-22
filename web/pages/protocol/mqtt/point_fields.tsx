@@ -1,11 +1,16 @@
-import { Button } from '@heroui/react/button';
+import {
+    AutoComplete,
+    Button,
+    Form,
+    Input,
+    Popconfirm,
+    Select,
+    Space,
+    Switch,
+    Table,
+    Tooltip,
+} from 'antd';
 import { useMemo } from 'react';
-import { Switch } from '@/components/ui/choice';
-import { DataTable } from '@/components/ui/data_table';
-import { Field, FieldList, useFormInstance } from '@/components/ui/form';
-import { Input } from '@/components/ui/input';
-import { ConfirmAction, Tooltip } from '@/components/ui/popover';
-import { AutoComplete, Select } from '@/components/ui/select';
 import { normalizeGroupName } from '@/utils/group_key';
 import { useFilterableGroupOptions } from '../shared/point_groups';
 import type { MqttTemplateDraft } from './editor.types';
@@ -25,7 +30,7 @@ export function PointFields({
     setExpandedPoints,
     invalidatePreview,
 }: PointFieldsProps) {
-    const form = useFormInstance<MqttTemplateDraft>();
+    const form = Form.useFormInstance<MqttTemplateDraft>();
     const groupNames = useMemo(
         () => [...new Set(points.map((point) => normalizeGroupName(point.group)).filter(Boolean))],
         [points]
@@ -33,7 +38,7 @@ export function PointFields({
     const groupOptions = useFilterableGroupOptions(groupNames);
     return (
         <>
-            <DataTable<MqttPoint>
+            <Table<MqttPoint>
                 rowKey="id"
                 size="small"
                 pagination={false}
@@ -44,7 +49,7 @@ export function PointFields({
                         title: '属性名称',
                         width: 160,
                         render: (_, _point, index) => (
-                            <Field
+                            <Form.Item
                                 name={['points', index, 'name']}
                                 className="mb-0"
                                 rules={[
@@ -57,14 +62,14 @@ export function PointFields({
                                 ]}
                             >
                                 <Input aria-label={`属性 ${index + 1} 名称`} maxLength={100} />
-                            </Field>
+                            </Form.Item>
                         ),
                     },
                     {
                         title: '分组',
                         width: 140,
                         render: (_, point, index) => (
-                            <Field name={['points', index, 'group']} className="mb-0">
+                            <Form.Item name={['points', index, 'group']} className="mb-0">
                                 <AutoComplete
                                     aria-label={`${point.name}分组`}
                                     allowClear
@@ -74,28 +79,28 @@ export function PointFields({
                                     onOpenChange={groupOptions.onOpenChange}
                                     onSearch={groupOptions.onSearch}
                                 />
-                            </Field>
+                            </Form.Item>
                         ),
                     },
                     {
                         title: '类型',
                         width: 120,
                         render: (_, point, index) => (
-                            <Field name={['points', index, 'dataType']} className="mb-0">
+                            <Form.Item name={['points', index, 'dataType']} className="mb-0">
                                 <Select
                                     aria-label={`${point.name}类型`}
                                     options={MQTT_POINT_TYPES}
                                 />
-                            </Field>
+                            </Form.Item>
                         ),
                     },
                     {
                         title: '单位',
                         width: 100,
                         render: (_, point, index) => (
-                            <Field name={['points', index, 'unit']} className="mb-0">
+                            <Form.Item name={['points', index, 'unit']} className="mb-0">
                                 <Input aria-label={`${point.name}单位`} maxLength={32} />
-                            </Field>
+                            </Form.Item>
                         ),
                     },
                     {
@@ -103,18 +108,18 @@ export function PointFields({
                         width: 130,
                         fixed: 'right',
                         render: (_, point) => (
-                            <div className="inline-flex items-center gap-1">
+                            <Space size={4}>
                                 <Tooltip title="显示：关闭后仅隐藏展示，仍继续采集、计算、存储和告警。">
-                                    <Field
+                                    <Form.Item
                                         name={['pointVisibility', point.id]}
                                         valuePropName="checked"
                                         initialValue
                                         noStyle
                                     >
                                         <Switch size="small" aria-label={`显示${point.name}`} />
-                                    </Field>
+                                    </Form.Item>
                                 </Tooltip>
-                                <ConfirmAction
+                                <Popconfirm
                                     title="删除此属性？相关消息引用需要同步修改。"
                                     onConfirm={() => {
                                         form.setFieldValue(
@@ -128,11 +133,11 @@ export function PointFields({
                                         invalidatePreview();
                                     }}
                                 >
-                                    <Button size="sm" variant="danger-soft">
+                                    <Button size="small" type="text" danger>
                                         删除
                                     </Button>
-                                </ConfirmAction>
-                            </div>
+                                </Popconfirm>
+                            </Space>
                         ),
                     },
                 ]}
@@ -141,10 +146,10 @@ export function PointFields({
                     onExpandedRowsChange: (keys) => setExpandedPoints(keys.map(String)),
                     expandedRowRender: (point, index) => (
                         <>
-                            <div className="mb-3 break-all text-xs text-muted">
+                            <div className="mb-3 break-all text-xs text-slate-500">
                                 属性 ID：{point.id}
                             </div>
-                            <FieldList name={['points', index, 'enumValues']}>
+                            <Form.List name={['points', index, 'enumValues']}>
                                 {(fields, { add, remove: removeValue }) => (
                                     <>
                                         {fields.map((field) => (
@@ -152,29 +157,30 @@ export function PointFields({
                                                 key={field.key}
                                                 className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] gap-x-2"
                                             >
-                                                <Field
+                                                <Form.Item
                                                     name={[field.name, 'input']}
                                                     label="枚举原值"
                                                 >
                                                     <Input maxLength={256} />
-                                                </Field>
-                                                <Field name={[field.name, 'output']} label="转换值">
+                                                </Form.Item>
+                                                <Form.Item
+                                                    name={[field.name, 'output']}
+                                                    label="转换值"
+                                                >
                                                     <Input maxLength={256} />
-                                                </Field>
+                                                </Form.Item>
                                                 <Button
-                                                    variant="outline"
                                                     className="mt-7"
-                                                    onPress={() => removeValue(field.name)}
+                                                    onClick={() => removeValue(field.name)}
                                                 >
                                                     删除
                                                 </Button>
                                             </div>
                                         ))}
                                         <Button
-                                            variant="outline"
-                                            size="sm"
-                                            isDisabled={fields.length >= 64}
-                                            onPress={() =>
+                                            size="small"
+                                            disabled={fields.length >= 64}
+                                            onClick={() =>
                                                 add({
                                                     input: '',
                                                     output: '',
@@ -185,16 +191,15 @@ export function PointFields({
                                         </Button>
                                     </>
                                 )}
-                            </FieldList>
+                            </Form.List>
                         </>
                     ),
                 }}
             />
             <Button
-                variant="outline"
                 className="mt-3"
-                isDisabled={points.length >= 256}
-                onPress={() => {
+                disabled={points.length >= 256}
+                onClick={() => {
                     form.setFieldValue('points', [
                         ...form.getFieldValue('points'),
                         {

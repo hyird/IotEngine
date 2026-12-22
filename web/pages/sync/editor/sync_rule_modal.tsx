@@ -1,8 +1,5 @@
+import { Alert, Form, Input, InputNumber, Switch } from 'antd';
 import { FormModal } from '@/components/form_modal';
-import { Switch } from '@/components/ui/choice';
-import { Notice } from '@/components/ui/feedback';
-import { Field, Form } from '@/components/ui/form';
-import { Input, NumberInput } from '@/components/ui/input';
 import type { Sync } from '../sync.types';
 import { PointFields } from './point_fields';
 import type { useRuleEditor } from './use_rule_editor';
@@ -23,22 +20,27 @@ export function SyncRuleModal({ editor }: { editor: ReturnType<typeof useRuleEdi
             confirmLoading={saving}
             destroyOnHidden
         >
-            <Notice
+            <Alert
                 type="info"
                 showIcon
                 className="mb-4"
                 title="源点位值变化时按公式计算并写入目标点位。写入经设备命令链路下发：目标设备需开启远程控制，操作人需具备目标设备的操作权限和源设备的查看权限。"
             />
-            <Form form={form} onFinish={submit} onValuesChange={clearPointOfChangedDevice}>
-                <Field label="规则名称" name="name" required>
+            <Form
+                form={form}
+                layout="vertical"
+                onFinish={submit}
+                onValuesChange={clearPointOfChangedDevice}
+            >
+                <Form.Item label="规则名称" name="name" required>
                     <Input maxLength={128} placeholder="请输入规则名称" />
-                </Field>
+                </Form.Item>
                 <PointFields form={form} editing={editing} open={open} />
                 <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
-                    <Field label="写入下限" name="lower_limit" tooltip={LIMIT_HELP}>
-                        <NumberInput className="w-full" placeholder="不限" />
-                    </Field>
-                    <Field
+                    <Form.Item label="写入下限" name="lower_limit" tooltip={LIMIT_HELP}>
+                        <InputNumber className="w-full" placeholder="不限" />
+                    </Form.Item>
+                    <Form.Item
                         label="写入上限"
                         name="upper_limit"
                         tooltip={LIMIT_HELP}
@@ -53,12 +55,12 @@ export function SyncRuleModal({ editor }: { editor: ReturnType<typeof useRuleEdi
                             }),
                         ]}
                     >
-                        <NumberInput className="w-full" placeholder="不限" />
-                    </Field>
-                    <Field label="死区" name="deadband" tooltip={DEADBAND_HELP}>
-                        <NumberInput min={0} className="w-full" />
-                    </Field>
-                    <Field
+                        <InputNumber className="w-full" placeholder="不限" />
+                    </Form.Item>
+                    <Form.Item label="死区" name="deadband" tooltip={DEADBAND_HELP}>
+                        <InputNumber min={0} className="w-full" />
+                    </Form.Item>
+                    <Form.Item
                         label="启用"
                         name="status"
                         valuePropName="checked"
@@ -68,7 +70,7 @@ export function SyncRuleModal({ editor }: { editor: ReturnType<typeof useRuleEdi
                         normalize={(checked: boolean) => (checked ? 'enabled' : 'disabled')}
                     >
                         <Switch />
-                    </Field>
+                    </Form.Item>
                 </div>
             </Form>
         </FormModal>

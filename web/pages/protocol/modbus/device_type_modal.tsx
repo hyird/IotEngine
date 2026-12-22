@@ -1,9 +1,6 @@
+import { Divider, Form, Input, InputNumber, Select, Space } from 'antd';
 import { useLayoutEffect, useRef } from 'react';
 import { FormModal } from '@/components/form_modal';
-import { Field, Form, useForm } from '@/components/ui/form';
-import { Input, NumberInput } from '@/components/ui/input';
-import { SectionDivider } from '@/components/ui/panel';
-import { Select } from '@/components/ui/select';
 import type { ProtocolConfigItem } from '../protocol.types';
 import type { DeviceModalProps } from '../shared/device_modal';
 import { ByteOrderOptions, buildDeviceTypeBasicConfig } from '../shared/device_type';
@@ -29,7 +26,7 @@ export function ModbusDeviceTypeModal({
     afterClose,
     saveMutation,
 }: ModbusDeviceTypeModalProps) {
-    const [form] = useForm();
+    const [form] = Form.useForm();
     const prevOpenRef = useRef(false);
     useLayoutEffect(() => {
         const wasOpen = prevOpenRef.current;
@@ -73,28 +70,28 @@ export function ModbusDeviceTypeModal({
             confirmLoading={saveMutation.isPending}
             forceRender
         >
-            <Form form={form} initialValues={getModbusDeviceTypeFormValues()}>
+            <Form form={form} layout="vertical" initialValues={getModbusDeviceTypeFormValues()}>
                 <DeviceTypeBasicSettings {...DEVICE_TYPE_BASIC_CAPABILITIES.Modbus} />
-                <SectionDivider plain className="!my-4">
+                <Divider titlePlacement="start" plain className="!my-4">
                     协议参数
-                </SectionDivider>
-                <Field
+                </Divider>
+                <Form.Item
                     label="字节序"
                     name="byteOrder"
                     rules={[{ required: true, message: '请选择字节序' }]}
                     tooltip="不同字节序将影响寄存器值解析"
                 >
                     <Select options={ByteOrderOptions} />
-                </Field>
+                </Form.Item>
                 <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
-                    <Field
+                    <Form.Item
                         label="组包地址间隙"
                         tooltip="地址间隙 <= 该值时会合并成同一读包，0 表示只合并连续地址"
                     >
-                        <div className="flex w-full items-stretch gap-1">
-                            <Field name="packetMergeGap" noStyle>
-                                <NumberInput min={0} max={2000} className={numericInputClassName} />
-                            </Field>
+                        <Space.Compact block>
+                            <Form.Item name="packetMergeGap" noStyle>
+                                <InputNumber min={0} max={2000} className={numericInputClassName} />
+                            </Form.Item>
                             <Input
                                 value="寄存器"
                                 readOnly
@@ -102,13 +99,13 @@ export function ModbusDeviceTypeModal({
                                 className={numericUnitClassName}
                                 aria-label="单位：寄存器"
                             />
-                        </div>
-                    </Field>
-                    <Field label="单包最大寄存器数" tooltip="每个读包最多读取的字寄存器数量">
-                        <div className="flex w-full items-stretch gap-1">
-                            <Field name="packetMaxQuantity" noStyle>
-                                <NumberInput min={1} max={125} className={numericInputClassName} />
-                            </Field>
+                        </Space.Compact>
+                    </Form.Item>
+                    <Form.Item label="单包最大寄存器数" tooltip="每个读包最多读取的字寄存器数量">
+                        <Space.Compact block>
+                            <Form.Item name="packetMaxQuantity" noStyle>
+                                <InputNumber min={1} max={125} className={numericInputClassName} />
+                            </Form.Item>
                             <Input
                                 value="个"
                                 readOnly
@@ -116,8 +113,8 @@ export function ModbusDeviceTypeModal({
                                 className={numericUnitClassName}
                                 aria-label="单位：个"
                             />
-                        </div>
-                    </Field>
+                        </Space.Compact>
+                    </Form.Item>
                 </div>
             </Form>
         </FormModal>

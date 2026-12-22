@@ -1,11 +1,14 @@
-import { Button } from '@heroui/react/button';
-import { ChevronDown, Network, Pencil, Plus, Trash2 } from 'lucide-react';
+import {
+    ApartmentOutlined,
+    DeleteOutlined,
+    DownOutlined,
+    EditOutlined,
+    PlusOutlined,
+} from '@ant-design/icons';
+import type { MenuProps, TreeProps } from 'antd';
+import { App, Button, Dropdown, Popover, Space, Spin, Tree } from 'antd';
+import type { DataNode } from 'antd/es/tree';
 import { type ReactNode, useMemo, useState } from 'react';
-import { dialog } from '@/components/ui/dialog';
-import { Dropdown, type MenuProps } from '@/components/ui/dropdown';
-import { Loading } from '@/components/ui/feedback';
-import { Popover } from '@/components/ui/popover';
-import { type DataNode, Tree, type TreeProps } from '@/components/ui/tree';
 import { GroupFormModal, type GroupFormValues, type GroupTreeNode } from './group_form_modal';
 
 /** 选择「未分组」时 `onSelect` 收到的值。 */
@@ -63,6 +66,7 @@ export function GroupTreePanel<T extends GroupTreeItem<T>>({
     onDelete,
     extraActions,
 }: GroupTreePanelProps<T>) {
+    const { modal } = App.useApp();
     const [popoverOpen, setPopoverOpen] = useState(false);
     const [formOpen, setFormOpen] = useState(false);
     const [editing, setEditing] = useState<GroupFormValues | null>(null);
@@ -86,12 +90,13 @@ export function GroupTreePanel<T extends GroupTreeItem<T>>({
                 children: item.children?.length ? convert(item.children) : undefined,
             }));
         return [
-            { key: ALL_KEY, title: allLabel },
+            { key: ALL_KEY, title: allLabel, isLeaf: true },
             ...(ungroupedCount > 0
                 ? [
                       {
                           key: UNGROUPED_SELECTION,
                           title: `未分组 (${ungroupedCount})`,
+                          isLeaf: true,
                       },
                   ]
                 : []),
@@ -129,7 +134,7 @@ export function GroupTreePanel<T extends GroupTreeItem<T>>({
         setFormOpen(true);
     };
     const confirmDelete = (group: T) =>
-        dialog.confirm({
+        modal.confirm({
             title: `确认删除分组「${group.name}」？`,
             content: deleteHint,
             okText: '确定删除',
@@ -143,19 +148,19 @@ export function GroupTreePanel<T extends GroupTreeItem<T>>({
                   {
                       key: 'addChild',
                       label: '新增子分组',
-                      icon: <Plus size="1em" />,
+                      icon: <PlusOutlined />,
                       onClick: () => openCreate(group.id),
                   },
                   {
                       key: 'edit',
                       label: '编辑',
-                      icon: <Pencil size="1em" />,
+                      icon: <EditOutlined />,
                       onClick: () => openEdit(group),
                   },
                   {
                       key: 'delete',
                       label: '删除',
-                      icon: <Trash2 size="1em" />,
+                      icon: <DeleteOutlined />,
                       onClick: () => confirmDelete(group),
                   },
               ]
@@ -176,7 +181,7 @@ export function GroupTreePanel<T extends GroupTreeItem<T>>({
         }));
         return (
             <Dropdown
-                trigger="contextMenu"
+                trigger={['contextMenu']}
                 menu={{
                     items,
                     onClick: ({ key }) => actions.find((action) => action.key === key)?.onClick(),
@@ -190,12 +195,12 @@ export function GroupTreePanel<T extends GroupTreeItem<T>>({
         <div className="w-72 max-w-[calc(100vw-32px)]">
             {loading ? (
                 <div className="py-6 text-center">
-                    <Loading size="small" />
+                    <Spin size="small" />
                 </div>
             ) : (
                 <div className="max-h-[min(68vh,560px)] overflow-y-auto pr-1">
                     <Tree
-                        aria-label="分组"
+                        blockNode
                         defaultExpandAll
                         treeData={treeData}
                         selectedKeys={selectedKeys}
@@ -206,13 +211,13 @@ export function GroupTreePanel<T extends GroupTreeItem<T>>({
             )}
             {canManage && (
                 <Button
-                    variant="ghost"
-                    size="sm"
-                    fullWidth
-                    className="mt-1 !text-muted"
-                    onPress={() => openCreate(null)}
+                    type="text"
+                    size="small"
+                    block
+                    icon={<PlusOutlined />}
+                    className="mt-1 !text-slate-500"
+                    onClick={() => openCreate(null)}
                 >
-                    <Plus size="1em" />
                     新建分组
                 </Button>
             )}
@@ -227,12 +232,11 @@ export function GroupTreePanel<T extends GroupTreeItem<T>>({
                 onOpenChange={setPopoverOpen}
                 placement="bottomLeft"
             >
-                <Button variant="outline">
-                    <Network size="1em" />
-                    <div className="inline-flex items-center gap-1">
+                <Button icon={<ApartmentOutlined />}>
+                    <Space size={4}>
                         {selectedLabel}
-                        <ChevronDown size="1em" className="!text-[10px] text-muted" />
-                    </div>
+                        <DownOutlined className="!text-[10px] text-slate-400" />
+                    </Space>
                 </Button>
             </Popover>
             <GroupFormModal

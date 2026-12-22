@@ -1,11 +1,8 @@
-import { Button } from '@heroui/react/button';
+import { Alert, Button, Flex, Popconfirm, Table, Tag, Tooltip } from 'antd';
+import type { ColumnsType } from 'antd/es/table';
 import { useContext, useState } from 'react';
 import { HelpTip } from '@/components/help_tip';
 import { LiveQueryError } from '@/components/live_query_error';
-import { type ColumnsType, DataTable } from '@/components/ui/data_table';
-import { Notice } from '@/components/ui/feedback';
-import { ConfirmAction, Tooltip } from '@/components/ui/popover';
-import { StatusChip } from '@/components/ui/status';
 import { createUuid } from '@/utils/uuid';
 import { EdgeDetailTableStickyContext } from '../detail/edge_detail_context';
 import type { Edge } from '../edge_node.types';
@@ -40,19 +37,19 @@ export function NodeIoTab({
             width: 130,
             render: (_, row) =>
                 !row.state.available ? (
-                    <StatusChip>不可用</StatusChip>
+                    <Tag>不可用</Tag>
                 ) : row.state.value === undefined ? (
                     '尚未上报'
                 ) : row.state.kind === 'AI' ? (
                     `${row.state.value} mA`
                 ) : (
-                    <StatusChip color={row.state.value === '1' ? 'success' : 'default'}>
+                    <Tag color={row.state.value === '1' ? 'success' : 'default'}>
                         {row.state.kind === 'DO'
                             ? row.state.value === '1'
                                 ? '开启'
                                 : '关闭'
                             : row.state.value}
-                    </StatusChip>
+                    </Tag>
                 ),
         },
         {
@@ -62,14 +59,14 @@ export function NodeIoTab({
                 row.bindings.length ? (
                     row.bindings.map((binding) => binding.deviceName).join('、')
                 ) : (
-                    <span className="text-muted">未绑定</span>
+                    <span className="text-slate-500">未绑定</span>
                 ),
         },
         {
             title: '控制',
             width: 150,
             render: (_, row) => {
-                if (row.bindings.length) return <StatusChip>已绑定设备，只读</StatusChip>;
+                if (row.bindings.length) return <Tag>已绑定设备，只读</Tag>;
                 if (row.state.kind !== 'DO') return '只读';
                 const waiting = Boolean(
                     row.pending ||
@@ -89,7 +86,7 @@ export function NodeIoTab({
                     control.isPending ||
                     waiting;
                 return (
-                    <ConfirmAction
+                    <Popconfirm
                         title={`确认${row.state.value === '1' ? '关闭' : '开启'} ${row.state.channel.toUpperCase()}？`}
                         disabled={disabled}
                         onConfirm={async () => {
@@ -105,10 +102,9 @@ export function NodeIoTab({
                         }}
                     >
                         <Button
-                            variant="outline"
-                            size="sm"
-                            isDisabled={disabled}
-                            isPending={
+                            size="small"
+                            disabled={disabled}
+                            loading={
                                 (waiting && !row.lastControl?.uncertain) ||
                                 (control.isPending &&
                                     control.variables?.channel === row.state.channel)
@@ -120,7 +116,7 @@ export function NodeIoTab({
                                   ? '关闭'
                                   : '开启'}
                         </Button>
-                    </ConfirmAction>
+                    </Popconfirm>
                 );
             },
         },
@@ -130,7 +126,7 @@ export function NodeIoTab({
             render: (_, row) =>
                 row.lastControl ? (
                     <Tooltip title={row.lastControl.message}>
-                        <StatusChip
+                        <Tag
                             color={
                                 row.lastControl.uncertain
                                     ? 'warning'
@@ -148,7 +144,7 @@ export function NodeIoTab({
                                   : row.lastControl.status === 'failed'
                                     ? '执行失败'
                                     : '等待执行结果'}
-                        </StatusChip>
+                        </Tag>
                         {row.lastControl.message}
                     </Tooltip>
                 ) : (
@@ -157,17 +153,17 @@ export function NodeIoTab({
         },
     ];
     return (
-        <div className="flex flex-col gap-3">
+        <Flex vertical gap={12}>
             <LiveQueryError error={error ?? connectionError} retry={refetch} loading={isFetching} />
             {!data?.controlSupported && data && (
-                <Notice
+                <Alert
                     type="info"
                     showIcon
                     title="当前固件尚未提供节点 IO 实时状态与独立控制，请升级固件。"
                 />
             )}
             {data && (!data.online || !data.current) && (
-                <Notice
+                <Alert
                     type="warning"
                     showIcon
                     title={
@@ -177,11 +173,11 @@ export function NodeIoTab({
                     }
                 />
             )}
-            <div className="flex items-center gap-1.5">
-                <span className="text-xs font-medium text-secondary">IO 通道</span>
+            <Flex align="center" gap={6}>
+                <span className="text-xs font-medium text-slate-600">IO 通道</span>
                 <HelpTip title="已绑定设备的通道仅可查看，请在设备页面操作。ECM30 模拟量以 mA 显示。" />
-            </div>
-            <DataTable
+            </Flex>
+            <Table
                 rowKey={(row) => row.state.channel}
                 size="small"
                 loading={isLoading}
@@ -191,6 +187,6 @@ export function NodeIoTab({
                 sticky={detailTableSticky}
                 scroll={{ x: 'max-content' }}
             />
-        </div>
+        </Flex>
     );
 }

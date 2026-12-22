@@ -1,17 +1,10 @@
-import { Button } from '@heroui/react/button';
+import { App, Button, Form, Input, Pagination, Result, Select, Space, Table, Tag } from 'antd';
+import type { ColumnsType } from 'antd/es/table';
 import { useState } from 'react';
 import { FormModal } from '@/components/form_modal';
 import { HelpTip } from '@/components/help_tip';
 import { PageContainer } from '@/components/page_container';
 import { StatusTag } from '@/components/status_tag';
-import { type ColumnsType, DataTable } from '@/components/ui/data_table';
-import { dialog } from '@/components/ui/dialog';
-import { Result } from '@/components/ui/feedback';
-import { Field, Form, useForm } from '@/components/ui/form';
-import { Input, SearchInput, TextArea } from '@/components/ui/input';
-import { Pagination } from '@/components/ui/pagination';
-import { Select } from '@/components/ui/select';
-import { StatusChip } from '@/components/ui/status';
 import { SUPERADMIN_ROLE_CODE } from '@/config/app';
 import { useDebounceFn } from '@/hooks/use_debounce_fn';
 import { usePermissions } from '@/hooks/use_permission';
@@ -21,6 +14,7 @@ import { createRoleSchema, updateRoleSchema } from './role.schema';
 import { useRoleDelete, useRoleList, useRoleSave } from './role.service';
 import type { Role } from './role.types';
 
+const { Search, TextArea } = Input;
 const permissionOptions = [
     ['system:role:query', '查询角色'],
     ['system:role:add', '新增角色'],
@@ -90,8 +84,8 @@ export function SystemRolePage() {
     const [pagination, setPagination] = useState({ page: 1, pageSize: 10 });
     const [editing, setEditing] = useState<Role.Item | null>(null);
     const [open, setOpen] = useState(false);
-    const [form] = useForm<RoleFormValues>();
-
+    const [form] = Form.useForm<RoleFormValues>();
+    const { modal } = App.useApp();
     const { has } = usePermissions();
     const { containerRef: tableAreaRef, scrollY: tableScrollY } = useTableScrollY();
     const canQuery = has('system:role:query');
@@ -133,7 +127,7 @@ export function SystemRolePage() {
         if (validated) save.mutate(validated, { onSuccess: () => setOpen(false) });
     };
     const confirmDelete = (role: Role.Item) => {
-        dialog.confirm({
+        modal.confirm({
             title: `确认删除角色「${role.name}」吗？`,
             content: '仍有用户使用的角色不能删除。',
             okButtonProps: { danger: true },
@@ -156,9 +150,9 @@ export function SystemRolePage() {
             dataIndex: 'permissions',
             render: (permissions: string[]) =>
                 permissions.includes('*') ? (
-                    <StatusChip color="gold">全部权限</StatusChip>
+                    <Tag color="gold">全部权限</Tag>
                 ) : (
-                    <StatusChip>{permissions.length} 项</StatusChip>
+                    <Tag>{permissions.length} 项</Tag>
                 ),
         },
         {
@@ -173,27 +167,23 @@ export function SystemRolePage() {
             render: (_, role) => {
                 const builtin = role.code === SUPERADMIN_ROLE_CODE;
                 return (
-                    <div className="inline-flex items-center gap-2">
+                    <Space>
                         {canEdit && (
-                            <Button
-                                className="text-accent"
-                                variant="ghost"
-                                isDisabled={builtin}
-                                onPress={() => showEdit(role)}
-                            >
+                            <Button type="link" disabled={builtin} onClick={() => showEdit(role)}>
                                 编辑
                             </Button>
                         )}
                         {canDelete && (
                             <Button
-                                variant="danger-soft"
-                                isDisabled={builtin}
-                                onPress={() => confirmDelete(role)}
+                                type="link"
+                                danger
+                                disabled={builtin}
+                                onClick={() => confirmDelete(role)}
                             >
                                 删除
                             </Button>
                         )}
-                    </div>
+                    </Space>
                 );
             },
         },
@@ -203,18 +193,22 @@ export function SystemRolePage() {
             header={
                 <div className="flex flex-wrap items-center justify-between gap-3">
                     <div className="flex items-center gap-1.5">
-                        <h2 className="m-0 text-lg font-semibold text-foreground">角色管理</h2>
+                        <h2 className="m-0 text-lg font-semibold text-slate-900">角色管理</h2>
                         <HelpTip title="维护角色权限与可用状态" />
                     </div>
-                    <div className="inline-flex flex-wrap items-center gap-2">
-                        <SearchInput
+                    <Space wrap>
+                        <Search
                             allowClear
                             placeholder="角色名称 / 编码"
                             onChange={(event) => search(event.target.value)}
                             className="w-[240px] max-w-full"
                         />
-                        {canAdd && <Button onPress={showCreate}>新建角色</Button>}
-                    </div>
+                        {canAdd && (
+                            <Button type="primary" onClick={showCreate}>
+                                新建角色
+                            </Button>
+                        )}
+                    </Space>
                 </div>
             }
             footer={
@@ -231,7 +225,7 @@ export function SystemRolePage() {
             }
         >
             <div ref={tableAreaRef} className="min-h-0 flex-1 overflow-hidden">
-                <DataTable
+                <Table
                     rowKey="id"
                     columns={columns}
                     dataSource={data?.list || []}
@@ -249,38 +243,40 @@ export function SystemRolePage() {
                 confirmLoading={save.isPending}
                 destroyOnHidden
             >
-                <Form form={form} onFinish={submit}>
-                    <Field name="id" hidden>
+                <Form form={form} layout="vertical" onFinish={submit}>
+                    <Form.Item name="id" hidden>
                         <Input />
-                    </Field>
+                    </Form.Item>
                     <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
-                        <Field label="角色名称" name="name" required>
+                        <Form.Item label="角色名称" name="name" required>
                             <Input maxLength={128} placeholder="请输入角色名称" />
-                        </Field>
-                        <Field label="角色编码" name="code" required>
+                        </Form.Item>
+                        <Form.Item label="角色编码" name="code" required>
                             <Input maxLength={64} placeholder="请输入角色编码" />
-                        </Field>
+                        </Form.Item>
                     </div>
-                    <Field label="描述" name="description">
+                    <Form.Item label="描述" name="description">
                         <TextArea rows={3} maxLength={500} placeholder="可选描述" />
-                    </Field>
-                    <Field label="权限" name="permissions">
+                    </Form.Item>
+                    <Form.Item label="权限" name="permissions">
                         <Select
                             mode="multiple"
+                            maxTagCount="responsive"
                             allowClear
                             showSearch
+                            optionFilterProp="label"
                             placeholder="选择角色权限"
                             options={permissionOptions}
                         />
-                    </Field>
-                    <Field label="状态" name="status" required>
+                    </Form.Item>
+                    <Form.Item label="状态" name="status" required>
                         <Select
                             options={[
                                 { value: 'enabled', label: '启用' },
                                 { value: 'disabled', label: '禁用' },
                             ]}
                         />
-                    </Field>
+                    </Form.Item>
                 </Form>
             </FormModal>
         </PageContainer>

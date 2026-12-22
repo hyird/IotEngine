@@ -1,9 +1,9 @@
 import { expect, test } from 'bun:test';
 import {
+    EdgeDebugConnection,
     DebugConnectionError,
     DebugOperationError,
-    EdgeDebugConnection,
-} from '@/lib/edge_debug_connection';
+} from '../../../web/lib/edge_debug_connection';
 
 class Socket {
     readyState = 0;

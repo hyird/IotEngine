@@ -1,9 +1,5 @@
-import { Button } from '@heroui/react/button';
+import { Button, Card, Empty, Flex, Popconfirm, Space, Tag } from 'antd';
 import { type ReactNode, useMemo, useState } from 'react';
-import { EmptyState } from '@/components/ui/feedback';
-import { Panel } from '@/components/ui/panel';
-import { ConfirmAction } from '@/components/ui/popover';
-import { StatusChip } from '@/components/ui/status';
 import type { ProtocolConfigItem } from '../protocol.types';
 import { ProtocolConfigLayout } from '../shared/config_layout';
 import { ByteOrderOptions, numberOrDefault } from '../shared/device_type';
@@ -83,27 +79,26 @@ const ModbusConfigPage = () => {
             register.registerType === 'COIL' || register.registerType === 'HOLDING_REGISTER';
         const addressLabel = `${meta.prefix}${register.address}`;
         return (
-            <Panel
+            <Card
                 size="small"
                 hoverable
-                className="h-full border-separator shadow-[0_1px_4px_rgba(15,23,42,0.06)]"
+                className="h-full border-slate-200 shadow-[0_1px_4px_rgba(15,23,42,0.06)]"
                 styles={{ body: { padding: 12 } }}
             >
-                <div className="flex items-start justify-between gap-3 mb-2">
+                <Flex justify="space-between" gap={12} align="start" className="mb-2">
                     <div className="min-w-0 flex-1">
-                        <div className="truncate text-sm font-semibold text-foreground">
+                        <div className="truncate text-sm font-semibold text-slate-800">
                             {register.name}
                         </div>
-                        <div className="mt-0.5 text-[12px] text-muted">地址 {addressLabel}</div>
+                        <div className="mt-0.5 text-[12px] text-slate-400">地址 {addressLabel}</div>
                     </div>
-                    <div className="inline-flex items-center gap-1 shrink-0">
+                    <Space size={4} className="shrink-0">
                         {dragHandle}
                         {canEdit && (
                             <Button
-                                className="text-accent"
-                                size="sm"
-                                variant="ghost"
-                                onPress={() => {
+                                size="small"
+                                type="link"
+                                onClick={() => {
                                     if (!activeType) return;
                                     setRegisterModalState({
                                         mode: 'edit',
@@ -117,47 +112,47 @@ const ModbusConfigPage = () => {
                             </Button>
                         )}
                         {canDelete && (
-                            <ConfirmAction
+                            <Popconfirm
                                 title="确认删除？"
                                 onConfirm={() => handleDeleteRegister(register.id)}
                             >
-                                <Button size="sm" variant="danger-soft">
+                                <Button size="small" danger type="link">
                                     删除
                                 </Button>
-                            </ConfirmAction>
+                            </Popconfirm>
                         )}
-                    </div>
-                </div>
+                    </Space>
+                </Flex>
 
-                <div className="inline-flex flex-wrap items-center gap-1.5 mb-2">
-                    <StatusChip color={meta.color}>{typeLabel || meta.label}</StatusChip>
-                    <StatusChip>{addressLabel}</StatusChip>
-                    <StatusChip color="geekblue">{dataTypeLabel || register.dataType}</StatusChip>
+                <Space size={6} wrap className="mb-2">
+                    <Tag color={meta.color}>{typeLabel || meta.label}</Tag>
+                    <Tag>{addressLabel}</Tag>
+                    <Tag color="geekblue">{dataTypeLabel || register.dataType}</Tag>
                     {register.registerType === 'HOLDING_REGISTER' ||
                     register.registerType === 'INPUT_REGISTER' ? (
                         byteOrderLabel ? (
-                            <StatusChip color="purple">字节序 {byteOrderLabel}</StatusChip>
+                            <Tag color="purple">字节序 {byteOrderLabel}</Tag>
                         ) : (
-                            <StatusChip>字节序 继承设备</StatusChip>
+                            <Tag>字节序 继承设备</Tag>
                         )
                     ) : null}
                     {isWritableType && register.writable ? (
-                        <StatusChip color="orange">读写</StatusChip>
+                        <Tag color="orange">读写</Tag>
                     ) : (
-                        <StatusChip>只读</StatusChip>
+                        <Tag>只读</Tag>
                     )}
-                    {register.unit ? <StatusChip>{register.unit}</StatusChip> : null}
+                    {register.unit ? <Tag>{register.unit}</Tag> : null}
                     {typeof register.decimals === 'number' ? (
-                        <StatusChip>小数 {register.decimals}</StatusChip>
+                        <Tag>小数 {register.decimals}</Tag>
                     ) : null}
-                </div>
+                </Space>
 
                 {register.remark ? (
-                    <div className="text-xs leading-5 text-muted">{register.remark}</div>
+                    <div className="text-xs leading-5 text-slate-500">{register.remark}</div>
                 ) : (
-                    <div className="text-xs leading-5 text-muted">暂无备注</div>
+                    <div className="text-xs leading-5 text-slate-400">暂无备注</div>
                 )}
-            </Panel>
+            </Card>
         );
     };
     return (
@@ -174,29 +169,30 @@ const ModbusConfigPage = () => {
                 setTypeModalOpen(true);
             }}
             heading={
-                <div className="inline-flex flex-wrap items-center gap-2">
+                <Space wrap>
                     <span>寄存器配置</span>
-                    <StatusChip>
+                    <Tag>
                         {ByteOrderOptions.find((o) => o.value === activeConfig?.byteOrder)?.label ||
                             'Big-endian'}
-                    </StatusChip>
-                    <StatusChip>
+                    </Tag>
+                    <Tag>
                         间隔 {activeConfig?.readInterval ?? DEVICE_TYPE_BASIC_DEFAULTS.readInterval}
                         s
-                    </StatusChip>
-                    <StatusChip>组包 gap≤{packet.mergeGap}</StatusChip>
-                    <StatusChip>单包≤{packet.maxQuantity}</StatusChip>
-                    <StatusChip color="blue">{registers.length} 个寄存器</StatusChip>
-                    <StatusChip color="geekblue">{registerGroupCount} 个分组</StatusChip>
+                    </Tag>
+                    <Tag>组包 gap≤{packet.mergeGap}</Tag>
+                    <Tag>单包≤{packet.maxQuantity}</Tag>
+                    <Tag color="blue">{registers.length} 个寄存器</Tag>
+                    <Tag color="geekblue">{registerGroupCount} 个分组</Tag>
                     {writableRegisterCount > 0 && (
-                        <StatusChip color="orange">{writableRegisterCount} 个可写</StatusChip>
+                        <Tag color="orange">{writableRegisterCount} 个可写</Tag>
                     )}
-                </div>
+                </Space>
             }
             actions={
                 canAdd && (
                     <Button
-                        onPress={() => {
+                        type="primary"
+                        onClick={() => {
                             if (!activeType) return;
                             setRegisterModalState({ mode: 'create', typeId: activeType.id });
                             setRegisterModalOpen(true);
@@ -214,16 +210,16 @@ const ModbusConfigPage = () => {
                     renderNative={renderRegisterCard}
                     editDerived={editDerived}
                     minItemWidth={240}
-                    empty={<EmptyState description="暂无寄存器，点击右上角新增寄存器" />}
+                    empty={<Empty description="暂无寄存器，点击右上角新增寄存器" />}
                     nativeMeta={(points) =>
                         REGISTER_TYPE_ORDER.map((type) => {
                             const count = points.filter(
                                 (point) => point.registerType === type
                             ).length;
                             return count > 0 ? (
-                                <StatusChip key={type} color={REGISTER_TYPE_META[type].color}>
+                                <Tag key={type} color={REGISTER_TYPE_META[type].color}>
                                     {REGISTER_TYPE_META[type].short} {count}
-                                </StatusChip>
+                                </Tag>
                             ) : null;
                         })
                     }

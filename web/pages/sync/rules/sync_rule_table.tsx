@@ -1,8 +1,5 @@
-import { Button } from '@heroui/react/button';
-import { Switch } from '@/components/ui/choice';
-import { type ColumnsType, DataTable } from '@/components/ui/data_table';
-import { Tooltip } from '@/components/ui/popover';
-import { StatusChip } from '@/components/ui/status';
+import { Button, Space, Switch, Table, Tag, Tooltip, Typography } from 'antd';
+import type { ColumnsType } from 'antd/es/table';
 import { useTableScrollY } from '@/hooks/use_table_scroll_y';
 import { formatDateTime } from '@/utils/date_time';
 import type { Sync } from '../sync.types';
@@ -38,29 +35,29 @@ function SyncStateCell({ rule }: { rule: Sync.RuleItem }) {
     const detail = [rule.sync_error, rule.command_reason].filter(Boolean).join('；');
     return (
         <div className="flex max-w-[260px] flex-col gap-1">
-            <div className="inline-flex flex-wrap items-center gap-1">
-                <StatusChip color={syncTag.color} className="m-0">
+            <Space size={4} wrap>
+                <Tag color={syncTag.color} className="m-0">
                     {syncTag.label}
-                </StatusChip>
+                </Tag>
                 {rule.clamped && (
                     <Tooltip title="公式结果超出写入上下限，已截断后写入">
-                        <StatusChip color="warning" className="m-0">
+                        <Tag color="warning" className="m-0">
                             已限幅
-                        </StatusChip>
+                        </Tag>
                     </Tooltip>
                 )}
                 {commandTag && (
                     <Tooltip title={rule.command_id ? `命令 ID：${rule.command_id}` : undefined}>
-                        <StatusChip color={commandTag.color} className="m-0">
+                        <Tag color={commandTag.color} className="m-0">
                             {commandTag.label}
-                        </StatusChip>
+                        </Tag>
                     </Tooltip>
                 )}
-            </div>
+            </Space>
             {detail && (
-                <span className="truncate text-danger text-xs" title={detail}>
+                <Typography.Text type="danger" className="text-xs" ellipsis={{ tooltip: detail }}>
                     {detail}
-                </span>
+                </Typography.Text>
             )}
         </div>
     );
@@ -118,7 +115,6 @@ export function SyncRuleTable({ list, canEdit, canDelete, onEdit }: RuleTablePro
             width: 80,
             render: (status: Sync.Status, rule) => (
                 <Switch
-                    aria-label="启用同步规则"
                     size="small"
                     checked={status === 'enabled'}
                     disabled={!canEdit}
@@ -143,7 +139,7 @@ export function SyncRuleTable({ list, canEdit, canDelete, onEdit }: RuleTablePro
                         <span>
                             {rule.last_source_value ?? '--'} → {rule.last_target_value ?? '--'}
                         </span>
-                        <span className="text-xs text-muted">
+                        <span className="text-xs text-slate-500">
                             {formatDateTime(rule.last_synced_at)}
                         </span>
                     </div>
@@ -162,28 +158,24 @@ export function SyncRuleTable({ list, canEdit, canDelete, onEdit }: RuleTablePro
             width: 130,
             fixed: 'right',
             render: (_, rule) => (
-                <div className="inline-flex items-center">
+                <Space size={0}>
                     {canEdit && (
-                        <Button
-                            className="text-accent"
-                            variant="ghost"
-                            onPress={() => onEdit(rule)}
-                        >
+                        <Button type="link" onClick={() => onEdit(rule)}>
                             编辑
                         </Button>
                     )}
                     {canDelete && (
-                        <Button variant="danger-soft" onPress={() => confirmDelete(rule)}>
+                        <Button type="link" danger onClick={() => confirmDelete(rule)}>
                             删除
                         </Button>
                     )}
-                </div>
+                </Space>
             ),
         },
     ];
     return (
         <div ref={tableAreaRef} className="min-h-0 flex-1 overflow-hidden">
-            <DataTable<Sync.RuleItem>
+            <Table<Sync.RuleItem>
                 rowKey="id"
                 columns={columns}
                 dataSource={data?.list}

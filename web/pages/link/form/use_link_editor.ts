@@ -1,5 +1,5 @@
+import { Form } from 'antd';
 import { useState } from 'react';
-import { useForm, useWatch } from '@/components/ui/form';
 import { validateForm } from '@/utils/validation';
 import { saveLinkSchema } from '../link.schema';
 import type { Link } from '../link.types';
@@ -28,9 +28,9 @@ export function useLinkEditor(canQuery: boolean) {
     const { data: enums } = useLinkEnums({ enabled: canQuery });
     const [open, setOpen] = useState(false);
     const [editing, setEditing] = useState<Link.Item | null>(null);
-    const [form] = useForm<LinkFormValues>();
-    const mode = useWatch('mode', form);
-    const mqtt = useWatch('protocol', form) === 'MQTT';
+    const [form] = Form.useForm<LinkFormValues>();
+    const mode = Form.useWatch('mode', form);
+    const mqtt = Form.useWatch('protocol', form) === 'MQTT';
     const save = useLinkSave();
     const modes = enums?.modes ?? ['TCP Server', 'TCP Client'];
     const protocols = enums?.protocols ?? ['SL651', 'Modbus', 'S7', 'MC', 'FINS', 'DLT645', 'MQTT'];
@@ -87,9 +87,7 @@ export function useLinkEditor(canQuery: boolean) {
     }
 
     function onFinish(values: LinkFormValues) {
-        const validated = validateForm(form, saveLinkSchema, linkSavePayload(values), (path) =>
-            path[0] === 'endpoint' ? path.slice(1) : path
-        );
+        const validated = validateForm(form, saveLinkSchema, linkSavePayload(values));
         if (!validated) return;
         save.mutate(editing ? { ...validated, id: editing.id } : validated, { onSuccess: close });
     }

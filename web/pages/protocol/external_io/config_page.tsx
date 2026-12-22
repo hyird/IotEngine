@@ -1,8 +1,5 @@
-import { Button } from '@heroui/react/button';
+import { Alert, Button, Empty, Popconfirm, Space, Tag } from 'antd';
 import { useState } from 'react';
-import { EmptyState, Notice } from '@/components/ui/feedback';
-import { ConfirmAction } from '@/components/ui/popover';
-import { StatusChip } from '@/components/ui/status';
 import { useProtocolConfigIdByName } from '../protocol.service';
 import type { ProtocolConfigItem } from '../protocol.types';
 import { ProtocolConfigLayout } from '../shared/config_layout';
@@ -65,30 +62,31 @@ export default function ExternalIoConfigPage() {
             onCreateType={() => show()}
             onEditType={show}
             heading={
-                <div className="inline-flex flex-wrap items-center gap-2">
+                <Space wrap>
                     <span>点位配置</span>
-                    <StatusChip>{config?.edgeNodeModel ?? '未选择型号'}</StatusChip>
+                    <Tag>{config?.edgeNodeModel ?? '未选择型号'}</Tag>
                     {hardware &&
                         ['DI', 'DO', 'AI'].map((kind) => (
-                            <StatusChip key={kind}>
+                            <Tag key={kind}>
                                 {kind}{' '}
                                 {
                                     hardware.channels.filter((channel) => channel.kind === kind)
                                         .length
                                 }{' '}
                                 路
-                            </StatusChip>
+                            </Tag>
                         ))}
-                </div>
+                </Space>
             }
             actions={
                 shell.canEdit && (
                     <Button
-                        isDisabled={
+                        type="primary"
+                        disabled={
                             !externalIoAvailableChannels(hardware, points).length ||
                             shell.saveMutation.isPending
                         }
-                        onPress={() => showPoint()}
+                        onClick={() => showPoint()}
                     >
                         新增点位
                     </Button>
@@ -97,16 +95,12 @@ export default function ExternalIoConfigPage() {
             body={(editDerived) => (
                 <div className="space-y-4">
                     {modelsError && (
-                        <Notice
+                        <Alert
                             type="error"
                             showIcon
                             title="边缘节点型号加载失败"
                             action={
-                                <Button
-                                    variant="outline"
-                                    size="sm"
-                                    onPress={() => void refetchHardware()}
-                                >
+                                <Button size="small" onClick={() => void refetchHardware()}>
                                     重试
                                 </Button>
                             }
@@ -118,7 +112,7 @@ export default function ExternalIoConfigPage() {
                         editDerived={editDerived}
                         nativePoints={points}
                         minItemWidth={240}
-                        empty={<EmptyState description="暂无点位，点击右上角新增点位" />}
+                        empty={<Empty description="暂无点位，点击右上角新增点位" />}
                         renderNative={(point, dragHandle) => (
                             <PointCard
                                 name={point.name}
@@ -128,17 +122,14 @@ export default function ExternalIoConfigPage() {
                                     shell.canEdit && (
                                         <>
                                             <Button
-                                                className="text-accent"
-                                                variant="ghost"
-                                                size="sm"
-                                                isDisabled={
-                                                    !hardware || shell.saveMutation.isPending
-                                                }
-                                                onPress={() => showPoint(point)}
+                                                type="link"
+                                                size="small"
+                                                disabled={!hardware || shell.saveMutation.isPending}
+                                                onClick={() => showPoint(point)}
                                             >
                                                 编辑
                                             </Button>
-                                            <ConfirmAction
+                                            <Popconfirm
                                                 title="删除此点位？"
                                                 onConfirm={() =>
                                                     shell.activeType &&
@@ -151,30 +142,29 @@ export default function ExternalIoConfigPage() {
                                                 }
                                             >
                                                 <Button
-                                                    variant="danger-soft"
-                                                    size="sm"
-                                                    isDisabled={shell.saveMutation.isPending}
+                                                    type="link"
+                                                    size="small"
+                                                    danger
+                                                    disabled={shell.saveMutation.isPending}
                                                 >
                                                     删除
                                                 </Button>
-                                            </ConfirmAction>
+                                            </Popconfirm>
                                         </>
                                     )
                                 }
                                 tags={
                                     <>
-                                        <StatusChip color="blue">{point.kind}</StatusChip>
+                                        <Tag color="blue">{point.kind}</Tag>
                                         {point.kind === 'DO' ? (
-                                            <StatusChip color="orange">读写</StatusChip>
+                                            <Tag color="orange">读写</Tag>
                                         ) : (
-                                            <StatusChip>只读</StatusChip>
+                                            <Tag>只读</Tag>
                                         )}
                                         {point.kind === 'AI' ? (
-                                            <StatusChip>{point.unit || 'uA'}</StatusChip>
+                                            <Tag>{point.unit || 'uA'}</Tag>
                                         ) : null}
-                                        {point.visible === false ? (
-                                            <StatusChip>隐藏</StatusChip>
-                                        ) : null}
+                                        {point.visible === false ? <Tag>隐藏</Tag> : null}
                                     </>
                                 }
                             />

@@ -1,21 +1,29 @@
-import { Button } from '@heroui/react/button';
-import { Slider } from '@heroui/react/slider';
 import {
-    ArrowDown,
-    ArrowLeft,
-    ArrowRight,
-    ArrowUp,
-    CircleStop,
-    Gamepad2,
-    Minus,
-    Plus,
-} from 'lucide-react';
+    ArrowDownOutlined,
+    ArrowLeftOutlined,
+    ArrowRightOutlined,
+    ArrowUpOutlined,
+    ControlOutlined,
+    MinusOutlined,
+    PlusOutlined,
+    StopOutlined,
+} from '@ant-design/icons';
+import {
+    Button,
+    type ButtonProps,
+    Divider,
+    InputNumber,
+    Popover,
+    Slider,
+    Space,
+    Tooltip,
+    Typography,
+} from 'antd';
 import type { ReactNode } from 'react';
-import { type ButtonHTMLAttributes, useCallback, useEffect, useRef, useState } from 'react';
-import { NumberInput } from '@/components/ui/input';
-import { SectionDivider } from '@/components/ui/panel';
-import { Popover, Tooltip } from '@/components/ui/popover';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { GB28181 } from '../gb28181.types';
+
+const { Text } = Typography;
 
 const PTZ_ACTIONS: Array<{
     action: GB28181.PtzAction;
@@ -23,11 +31,11 @@ const PTZ_ACTIONS: Array<{
     icon: ReactNode;
     className?: string;
 }> = [
-    { action: 'up', title: '上', icon: <ArrowUp size="1em" />, className: 'col-start-2' },
-    { action: 'left', title: '左', icon: <ArrowLeft size="1em" />, className: 'col-start-1' },
-    { action: 'stop', title: '停止', icon: <CircleStop size="1em" />, className: 'col-start-2' },
-    { action: 'right', title: '右', icon: <ArrowRight size="1em" />, className: 'col-start-3' },
-    { action: 'down', title: '下', icon: <ArrowDown size="1em" />, className: 'col-start-2' },
+    { action: 'up', title: '上', icon: <ArrowUpOutlined />, className: 'col-start-2' },
+    { action: 'left', title: '左', icon: <ArrowLeftOutlined />, className: 'col-start-1' },
+    { action: 'stop', title: '停止', icon: <StopOutlined />, className: 'col-start-2' },
+    { action: 'right', title: '右', icon: <ArrowRightOutlined />, className: 'col-start-3' },
+    { action: 'down', title: '下', icon: <ArrowDownOutlined />, className: 'col-start-2' },
 ];
 type PtzPanelProps = {
     speed: number;
@@ -87,7 +95,7 @@ export function PtzPanel({ speed, disabled, onSpeedChange, onAction, onPosition 
         },
         [disabled, sendAction]
     );
-    function motionButtonProps(action: GB28181.PtzAction): ButtonHTMLAttributes<HTMLButtonElement> {
+    function motionButtonProps(action: GB28181.PtzAction): ButtonProps {
         return {
             disabled,
             onPointerDown: (event) => {
@@ -112,42 +120,35 @@ export function PtzPanel({ speed, disabled, onSpeedChange, onAction, onPosition 
         };
     }
     const panel = (
-        <div className="w-[280px] select-none space-y-3 rounded-lg bg-console/75 p-3 text-inverse shadow-xl backdrop-blur-md">
+        <div className="w-[280px] select-none space-y-3 rounded-lg bg-slate-950/75 p-3 text-white shadow-xl backdrop-blur-md">
             <div className="flex items-center justify-between">
-                <strong className="font-semibold !text-inverse">云台控制</strong>
-                <span className="!text-inverse/70 text-xs">速度 {speed}</span>
+                <Text strong className="!text-white">
+                    云台控制
+                </Text>
+                <Text className="!text-white/70 text-xs">速度 {speed}</Text>
             </div>
-            <span className="!text-inverse/70 block text-center text-xs">
+            <Text className="!text-white/70 block text-center text-xs">
                 按住方向或变倍按钮控制，也可按住 Enter 或空格；松开即停止
-            </span>
+            </Text>
             <div>
                 <Slider
-                    aria-label="云台速度"
-                    minValue={1}
-                    maxValue={255}
+                    min={1}
+                    max={255}
                     value={speed}
                     onChange={(value) => onSpeedChange(Number(value))}
-                >
-                    <Slider.Track>
-                        <Slider.Fill />
-                        <Slider.Thumb />
-                    </Slider.Track>
-                </Slider>
+                />
             </div>
             <div className="grid grid-cols-3 gap-2 w-[210px] mx-auto">
                 {PTZ_ACTIONS.map((item) => (
                     <Tooltip title={item.title} key={item.action}>
-                        <button
+                        <Button
                             {...(item.action === 'stop' ? {} : motionButtonProps(item.action))}
-                            className={[
-                                'inline-flex items-center justify-center gap-2 rounded-md px-2 py-1.5 text-sm font-medium focus-visible:outline-2 focus-visible:outline-focus disabled:opacity-50 aria-[label=停止]:bg-danger aria-[label=停止]:text-inverse',
-                                item.className,
-                            ]
-                                .filter(Boolean)
-                                .join(' ')}
+                            className={item.className}
+                            icon={item.icon}
                             aria-label={item.title}
                             disabled={disabled}
-                            type="button"
+                            danger={item.action === 'stop'}
+                            type={item.action === 'stop' ? 'primary' : 'default'}
                             onClick={
                                 item.action === 'stop'
                                     ? () => {
@@ -156,37 +157,26 @@ export function PtzPanel({ speed, disabled, onSpeedChange, onAction, onPosition 
                                       }
                                     : undefined
                             }
-                        >
-                            {item.icon}
-                        </button>
+                        />
                     </Tooltip>
                 ))}
             </div>
-            <div className="flex w-full items-stretch gap-1">
-                <button
-                    className="inline-flex items-center justify-center gap-2 rounded-md px-2 py-1.5 text-sm font-medium focus-visible:outline-2 focus-visible:outline-focus disabled:opacity-50 border border-border bg-surface hover:bg-default"
-                    type="button"
-                    {...motionButtonProps('zoomin')}
-                >
-                    <Plus size="1em" />
+            <Space.Compact block>
+                <Button {...motionButtonProps('zoomin')} icon={<PlusOutlined />}>
                     变倍+
-                </button>
-                <button
-                    className="inline-flex items-center justify-center gap-2 rounded-md px-2 py-1.5 text-sm font-medium focus-visible:outline-2 focus-visible:outline-focus disabled:opacity-50 border border-border bg-surface hover:bg-default"
-                    type="button"
-                    {...motionButtonProps('zoomout')}
-                >
-                    <Minus size="1em" />
+                </Button>
+                <Button {...motionButtonProps('zoomout')} icon={<MinusOutlined />}>
                     变倍-
-                </button>
-            </div>
-            <SectionDivider className="!my-3 !border-inverse/20" />
-            <strong className="font-semibold !text-inverse block">绝对定位</strong>
+                </Button>
+            </Space.Compact>
+            <Divider className="!my-3 !border-white/20" />
+            <Text strong className="!text-white block">
+                绝对定位
+            </Text>
             <div className="grid grid-cols-3 gap-2">
                 <div className="space-y-1">
-                    <span className="!text-inverse/70 text-xs">水平角</span>
-                    <NumberInput
-                        aria-label="水平角"
+                    <Text className="!text-white/70 text-xs">水平角</Text>
+                    <InputNumber<number>
                         className="w-full"
                         min={0}
                         max={360}
@@ -197,9 +187,8 @@ export function PtzPanel({ speed, disabled, onSpeedChange, onAction, onPosition 
                     />
                 </div>
                 <div className="space-y-1">
-                    <span className="!text-inverse/70 text-xs">垂直角</span>
-                    <NumberInput
-                        aria-label="垂直角"
+                    <Text className="!text-white/70 text-xs">垂直角</Text>
+                    <InputNumber<number>
                         className="w-full"
                         min={-30}
                         max={90}
@@ -210,9 +199,8 @@ export function PtzPanel({ speed, disabled, onSpeedChange, onAction, onPosition 
                     />
                 </div>
                 <div className="space-y-1">
-                    <span className="!text-inverse/70 text-xs">变倍</span>
-                    <NumberInput
-                        aria-label="变倍"
+                    <Text className="!text-white/70 text-xs">变倍</Text>
+                    <InputNumber<number>
                         className="w-full"
                         min={1}
                         max={1000}
@@ -224,10 +212,11 @@ export function PtzPanel({ speed, disabled, onSpeedChange, onAction, onPosition 
                 </div>
             </div>
             <Button
-                fullWidth
-                isDisabled={disabled}
-                isPending={positioning}
-                onPress={async () => {
+                block
+                type="primary"
+                disabled={disabled}
+                loading={positioning}
+                onClick={async () => {
                     setPositioning(true);
                     try {
                         await onPosition({ pan, tilt, zoom });
@@ -260,10 +249,11 @@ export function PtzPanel({ speed, disabled, onSpeedChange, onAction, onPosition 
             }}
         >
             <Button
-                isDisabled={disabled}
-                className="!bg-console/70 !shadow-lg backdrop-blur hover:!bg-console/85"
+                type="primary"
+                icon={<ControlOutlined />}
+                disabled={disabled}
+                className="!bg-slate-950/70 !shadow-lg backdrop-blur hover:!bg-slate-950/85"
             >
-                <Gamepad2 size="1em" />
                 云台
             </Button>
         </Popover>

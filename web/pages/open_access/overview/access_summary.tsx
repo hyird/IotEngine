@@ -1,5 +1,5 @@
+import { Card } from 'antd';
 import { useMemo } from 'react';
-import { Panel } from '@/components/ui/panel';
 import type { Access } from '../open_access.types';
 
 export function AccessSummary({
@@ -27,38 +27,38 @@ export function AccessSummary({
     );
     return (
         <div className="mb-4 grid gap-4 md:grid-cols-2 xl:grid-cols-4">
-            <Panel size="small" className="border-separator">
-                <div className="text-xs uppercase tracking-[0.2em] text-muted">调用配置</div>
-                <div className="mt-2 text-3xl font-semibold text-foreground">
+            <Card size="small" className="border-slate-200">
+                <div className="text-xs uppercase tracking-[0.2em] text-slate-400">调用配置</div>
+                <div className="mt-2 text-3xl font-semibold text-slate-900">
                     {accessKeys.length}
                 </div>
-                <div className="mt-2 text-sm text-muted">
+                <div className="mt-2 text-sm text-slate-500">
                     启用 {accessKeyEnabledCount} / 总数 {accessKeys.length}
                 </div>
-            </Panel>
-            <Panel size="small" className="border-separator">
-                <div className="text-xs uppercase tracking-[0.2em] text-muted">Webhook</div>
-                <div className="mt-2 text-3xl font-semibold text-foreground">{webhooksTotal}</div>
-                <div className="mt-2 text-sm text-muted">
+            </Card>
+            <Card size="small" className="border-slate-200">
+                <div className="text-xs uppercase tracking-[0.2em] text-slate-400">Webhook</div>
+                <div className="mt-2 text-3xl font-semibold text-slate-900">{webhooksTotal}</div>
+                <div className="mt-2 text-sm text-slate-500">
                     启用 {webhooksCount} / 总数 {webhooksTotal}
                 </div>
-            </Panel>
-            <Panel size="small" className="border-separator">
-                <div className="text-xs uppercase tracking-[0.2em] text-muted">设备覆盖</div>
-                <div className="mt-2 text-3xl font-semibold text-foreground">
+            </Card>
+            <Card size="small" className="border-slate-200">
+                <div className="text-xs uppercase tracking-[0.2em] text-slate-400">设备覆盖</div>
+                <div className="mt-2 text-3xl font-semibold text-slate-900">
                     {coveredDeviceCount}
                 </div>
-                <div className="mt-2 text-sm text-muted">
+                <div className="mt-2 text-sm text-slate-500">
                     当前所有调用配置共覆盖 {coveredDeviceCount} 台设备
                 </div>
-            </Panel>
-            <Panel size="small" className="border-separator">
-                <div className="text-xs uppercase tracking-[0.2em] text-muted">调用记录</div>
-                <div className="mt-2 text-3xl font-semibold text-foreground">{logTotal}</div>
-                <div className="mt-2 text-sm text-muted">
+            </Card>
+            <Card size="small" className="border-slate-200">
+                <div className="text-xs uppercase tracking-[0.2em] text-slate-400">调用记录</div>
+                <div className="mt-2 text-3xl font-semibold text-slate-900">{logTotal}</div>
+                <div className="mt-2 text-sm text-slate-500">
                     包含主动调用、Webhook 与 MQTT 推送结果
                 </div>
-            </Panel>
+            </Card>
         </div>
     );
 }

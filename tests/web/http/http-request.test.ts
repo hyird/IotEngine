@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { HttpClient, HttpRequestError, queryUrl, uploadWithProgress } from '@/lib/http';
+import { HttpClient, HttpRequestError, queryUrl, uploadWithProgress } from '../../../web/lib/http';
 
 const json = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status });
 

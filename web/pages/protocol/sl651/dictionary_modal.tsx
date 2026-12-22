@@ -1,9 +1,6 @@
-import { Button } from '@heroui/react/button';
+import { Button, Form, Input, Select } from 'antd';
 import { useLayoutEffect, useRef } from 'react';
 import { FormModal } from '@/components/form_modal';
-import { Field, FieldList, Form, useForm, useWatch } from '@/components/ui/form';
-import { Input } from '@/components/ui/input';
-import { Select } from '@/components/ui/select';
 import type { ProtocolConfigItem } from '../protocol.types';
 import type { DeviceModalProps } from '../shared/device_modal';
 import { FormListCards, type FormListRow } from '../shared/form_list_cards';
@@ -27,7 +24,7 @@ export function DictConfigModal({
     afterClose,
     saveMutation,
 }: DictConfigModalProps) {
-    const [form] = useForm();
+    const [form] = Form.useForm();
     const prevOpenRef = useRef(false);
     useLayoutEffect(() => {
         const wasOpen = prevOpenRef.current;
@@ -67,7 +64,7 @@ export function DictConfigModal({
         });
         onCancel();
     };
-    const mapType = useWatch('mapType', form);
+    const mapType = Form.useWatch('mapType', form);
     return (
         <FormModal
             open={open}
@@ -82,8 +79,8 @@ export function DictConfigModal({
             forceRender
             width={800}
         >
-            <Form form={form}>
-                <Field
+            <Form form={form} layout="vertical">
+                <Form.Item
                     label="映射类型"
                     name="mapType"
                     rules={[{ required: true, message: '请选择映射类型' }]}
@@ -97,9 +94,9 @@ export function DictConfigModal({
                             form.setFieldsValue({ items: [] });
                         }}
                     />
-                </Field>
+                </Form.Item>
 
-                <Field
+                <Form.Item
                     label="映射项"
                     tooltip={
                         mapType === 'BIT'
@@ -107,7 +104,7 @@ export function DictConfigModal({
                             : '配置数值对应的文本'
                     }
                 >
-                    <FieldList name="items">
+                    <Form.List name="items">
                         {(fields, { add, remove, move }) => (
                             <>
                                 <FormListCards
@@ -119,7 +116,7 @@ export function DictConfigModal({
                                             label: mapType === 'BIT' ? '位号' : '数值',
                                             required: true,
                                             render: (field) => (
-                                                <Field
+                                                <Form.Item
                                                     name={[field.name, 'key']}
                                                     rules={[
                                                         { required: true, message: '请输入值' },
@@ -136,7 +133,7 @@ export function DictConfigModal({
                                                     className="!mb-0"
                                                 >
                                                     <Input />
-                                                </Field>
+                                                </Form.Item>
                                             ),
                                         },
                                         ...(mapType === 'BIT'
@@ -144,7 +141,7 @@ export function DictConfigModal({
                                                   {
                                                       label: '触发值',
                                                       render: (field: FormListRow) => (
-                                                          <Field
+                                                          <Form.Item
                                                               name={[field.name, 'value']}
                                                               initialValue="1"
                                                               rules={[{ required: true }]}
@@ -162,7 +159,7 @@ export function DictConfigModal({
                                                                       },
                                                                   ]}
                                                               />
-                                                          </Field>
+                                                          </Form.Item>
                                                       ),
                                                   },
                                               ]
@@ -170,7 +167,7 @@ export function DictConfigModal({
                                         {
                                             label: '映射文本',
                                             render: (field) => (
-                                                <Field
+                                                <Form.Item
                                                     name={[field.name, 'label']}
                                                     rules={[
                                                         {
@@ -181,7 +178,7 @@ export function DictConfigModal({
                                                     className="!mb-0"
                                                 >
                                                     <Input />
-                                                </Field>
+                                                </Form.Item>
                                             ),
                                         },
                                         ...(mapType === 'BIT'
@@ -190,7 +187,7 @@ export function DictConfigModal({
                                                       label: '依赖条件',
                                                       render: (field: FormListRow) => (
                                                           <>
-                                                              <Field
+                                                              <Form.Item
                                                                   name={[
                                                                       field.name,
                                                                       'dependsOn',
@@ -200,7 +197,6 @@ export function DictConfigModal({
                                                                   className="!mb-2"
                                                               >
                                                                   <Select
-                                                                      aria-label="依赖条件逻辑"
                                                                       options={[
                                                                           {
                                                                               value: 'AND',
@@ -212,8 +208,8 @@ export function DictConfigModal({
                                                                           },
                                                                       ]}
                                                                   />
-                                                              </Field>
-                                                              <FieldList
+                                                              </Form.Item>
+                                                              <Form.List
                                                                   name={[
                                                                       field.name,
                                                                       'dependsOn',
@@ -236,7 +232,7 @@ export function DictConfigModal({
                                                                                       }
                                                                                       className="grid grid-cols-[minmax(0,1fr)_88px_auto] items-start gap-2"
                                                                                   >
-                                                                                      <Field
+                                                                                      <Form.Item
                                                                                           name={[
                                                                                               condition.name,
                                                                                               'bitIndex',
@@ -260,8 +256,8 @@ export function DictConfigModal({
                                                                                               size="small"
                                                                                               placeholder="依赖位号 0-31"
                                                                                           />
-                                                                                      </Field>
-                                                                                      <Field
+                                                                                      </Form.Item>
+                                                                                      <Form.Item
                                                                                           name={[
                                                                                               condition.name,
                                                                                               'bitValue',
@@ -275,7 +271,6 @@ export function DictConfigModal({
                                                                                           ]}
                                                                                       >
                                                                                           <Select
-                                                                                              aria-label="依赖位值"
                                                                                               size="small"
                                                                                               options={[
                                                                                                   {
@@ -288,11 +283,12 @@ export function DictConfigModal({
                                                                                                   },
                                                                                               ]}
                                                                                           />
-                                                                                      </Field>
+                                                                                      </Form.Item>
                                                                                       <Button
-                                                                                          size="sm"
-                                                                                          variant="danger-soft"
-                                                                                          onPress={() =>
+                                                                                          size="small"
+                                                                                          type="text"
+                                                                                          danger
+                                                                                          onClick={() =>
                                                                                               removeCondition(
                                                                                                   condition.name
                                                                                               )
@@ -304,9 +300,8 @@ export function DictConfigModal({
                                                                               )
                                                                           )}
                                                                           <Button
-                                                                              variant="outline"
-                                                                              size="sm"
-                                                                              onPress={() =>
+                                                                              size="small"
+                                                                              onClick={() =>
                                                                                   addCondition({
                                                                                       bitIndex: '',
                                                                                       bitValue: '1',
@@ -317,7 +312,7 @@ export function DictConfigModal({
                                                                           </Button>
                                                                       </div>
                                                                   )}
-                                                              </FieldList>
+                                                              </Form.List>
                                                           </>
                                                       ),
                                                   },
@@ -328,8 +323,9 @@ export function DictConfigModal({
                                             action: true,
                                             render: (field) => (
                                                 <Button
-                                                    variant="danger-soft"
-                                                    onPress={() => remove(field.name)}
+                                                    type="link"
+                                                    danger
+                                                    onClick={() => remove(field.name)}
                                                 >
                                                     删除
                                                 </Button>
@@ -338,9 +334,9 @@ export function DictConfigModal({
                                     ]}
                                 />
                                 <Button
-                                    variant="outline"
-                                    className="border-dashed mt-3"
-                                    onPress={() => {
+                                    type="dashed"
+                                    className="mt-3"
+                                    onClick={() => {
                                         if (mapType === 'BIT') {
                                             add({
                                                 key: '',
@@ -352,14 +348,14 @@ export function DictConfigModal({
                                             add({ key: '', label: '' });
                                         }
                                     }}
-                                    fullWidth
+                                    block
                                 >
                                     + 添加映射项
                                 </Button>
                             </>
                         )}
-                    </FieldList>
-                </Field>
+                    </Form.List>
+                </Form.Item>
             </Form>
         </FormModal>
     );

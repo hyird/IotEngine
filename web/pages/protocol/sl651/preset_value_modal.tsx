@@ -1,8 +1,6 @@
-import { Button } from '@heroui/react/button';
+import { Button, Form, Input } from 'antd';
 import { useLayoutEffect, useRef } from 'react';
 import { FormModal } from '@/components/form_modal';
-import { Field, FieldList, Form, useForm } from '@/components/ui/form';
-import { Input } from '@/components/ui/input';
 import type { ProtocolConfigItem } from '../protocol.types';
 import type { DeviceModalProps } from '../shared/device_modal';
 import { FormListCards } from '../shared/form_list_cards';
@@ -25,7 +23,7 @@ export function PresetValueModal({
     afterClose,
     saveMutation,
 }: PresetValueModalProps) {
-    const [form] = useForm();
+    const [form] = Form.useForm();
     const prevOpenRef = useRef(false);
     useLayoutEffect(() => {
         const wasOpen = prevOpenRef.current;
@@ -67,9 +65,9 @@ export function PresetValueModal({
             forceRender
             width={600}
         >
-            <Form form={form}>
-                <Field label="预设值选项" tooltip="配置后指令下发时可从下拉列表选择">
-                    <FieldList name="options">
+            <Form form={form} layout="vertical">
+                <Form.Item label="预设值选项" tooltip="配置后指令下发时可从下拉列表选择">
+                    <Form.List name="options">
                         {(fields, { add, remove, move }) => (
                             <>
                                 <FormListCards
@@ -80,7 +78,7 @@ export function PresetValueModal({
                                         {
                                             label: '显示名称',
                                             render: (field) => (
-                                                <Field
+                                                <Form.Item
                                                     name={[field.name, 'label']}
                                                     rules={[
                                                         {
@@ -91,13 +89,13 @@ export function PresetValueModal({
                                                     className="!mb-0"
                                                 >
                                                     <Input />
-                                                </Field>
+                                                </Form.Item>
                                             ),
                                         },
                                         {
                                             label: '实际值',
                                             render: (field) => (
-                                                <Field
+                                                <Form.Item
                                                     name={[field.name, 'value']}
                                                     rules={[
                                                         { required: true, message: '请输入值' },
@@ -105,7 +103,7 @@ export function PresetValueModal({
                                                     className="!mb-0"
                                                 >
                                                     <Input />
-                                                </Field>
+                                                </Form.Item>
                                             ),
                                         },
                                         {
@@ -113,8 +111,9 @@ export function PresetValueModal({
                                             action: true,
                                             render: (field) => (
                                                 <Button
-                                                    variant="danger-soft"
-                                                    onPress={() => remove(field.name)}
+                                                    type="link"
+                                                    danger
+                                                    onClick={() => remove(field.name)}
                                                 >
                                                     删除
                                                 </Button>
@@ -122,18 +121,13 @@ export function PresetValueModal({
                                         },
                                     ]}
                                 />
-                                <Button
-                                    variant="outline"
-                                    className="border-dashed mt-3"
-                                    onPress={() => add()}
-                                    fullWidth
-                                >
+                                <Button type="dashed" className="mt-3" onClick={() => add()} block>
                                     + 添加预设值
                                 </Button>
                             </>
                         )}
-                    </FieldList>
-                </Field>
+                    </Form.List>
+                </Form.Item>
             </Form>
         </FormModal>
     );

@@ -1,24 +1,24 @@
 import { expect, spyOn, test } from 'bun:test';
 import { createServer, type ServerResponse } from 'node:http';
-import { queryUrl } from '@/lib/http';
-import { type LiveSession, LiveSubscriptions } from '@/lib/live_subscriptions';
-import { consumeServerSentEvents } from '@/lib/sse';
-import { SseTransport } from '@/lib/sse_transport';
+import { queryUrl } from '../../../web/lib/http';
+import { type LiveSession, LiveSubscriptions } from '../../../web/lib/live_subscriptions';
+import { consumeServerSentEvents } from '../../../web/lib/sse';
+import { SseTransport } from '../../../web/lib/sse_transport';
 import {
     getDeviceCommandStatuses,
     getDeviceGroupsWithCount,
     getDeviceList,
     getDebugPackets as getDevicePackets,
     getDeviceRealtimeSnapshot,
-} from '@/pages/device/device.api';
+} from '../../../web/pages/device/device.api';
 import {
     getEdgeInventory,
     getEdgeVpnState,
     getLogs,
     observeEdgeDetail,
-} from '@/pages/edge_node/edge_node.api';
-import { getDebugPackets, getList as getLinks } from '@/pages/link/link.api';
-import { useAuthStore } from '@/store/auth_store';
+} from '../../../web/pages/edge_node/edge_node.api';
+import { getDebugPackets, getList as getLinks } from '../../../web/pages/link/link.api';
+import { useAuthStore } from '../../../web/store/auth_store';
 
 const tick = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 function sseRegistry(options: {
@@ -1255,7 +1255,9 @@ test('edge page shares inventory, detail, logs and VPN with isolated named event
 });
 
 test('video status reads use HTTP while device changes keep one SSE', async () => {
-    const { getHealth, getRecording, getDevices } = await import('@/pages/gb28181/gb28181.api');
+    const { getHealth, getRecording, getDevices } = await import(
+        '../../../web/pages/gb28181/gb28181.api'
+    );
     const previousStorage = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
     Object.defineProperty(globalThis, 'sessionStorage', {
         configurable: true,

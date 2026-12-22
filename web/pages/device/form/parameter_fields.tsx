@@ -1,8 +1,5 @@
+import { Divider, Form, Input, InputNumber, Select } from 'antd';
 import { JsonEditor } from '@/components/json_editor';
-import { Field } from '@/components/ui/form';
-import { Input, NumberInput } from '@/components/ui/input';
-import { SectionDivider } from '@/components/ui/panel';
-import { Select } from '@/components/ui/select';
 import { deviceParameterInputSchema } from '../device.schema';
 import type { useDeviceForm } from './use_device_form';
 
@@ -14,11 +11,15 @@ export function ParameterFields({
 }: ReturnType<typeof useDeviceForm>['parameters']) {
     return (
         <>
-            <SectionDivider className="col-span-full" style={{ margin: '8px 0 12px' }}>
+            <Divider
+                className="col-span-full"
+                style={{ margin: '8px 0 12px' }}
+                titlePlacement="start"
+            >
                 固有属性
-            </SectionDivider>
+            </Divider>
             {!parameterDefinitions.length && (
-                <p className="col-span-full text-sm text-muted">
+                <p className="col-span-full text-sm text-slate-500">
                     该设备类型尚未定义固有属性，可在协议配置的设备属性中添加。
                 </p>
             )}
@@ -37,7 +38,7 @@ export function ParameterFields({
                                 : undefined
                           : (value ?? undefined);
                 return (
-                    <Field
+                    <Form.Item
                         key={`${modelId}:${parameter.name}:${parameter.dataType}`}
                         name={['parameterInputs', parameter.name]}
                         label={
@@ -72,7 +73,7 @@ export function ParameterFields({
                         ]}
                     >
                         {parameter.dataType === 'DOUBLE' ? (
-                            <NumberInput className="w-full" placeholder="请输入数值" />
+                            <InputNumber className="w-full" placeholder="请输入数值" />
                         ) : parameter.dataType === 'BOOL' ? (
                             <Select
                                 allowClear
@@ -87,7 +88,7 @@ export function ParameterFields({
                         ) : (
                             <Input placeholder="请输入固有属性值" />
                         )}
-                    </Field>
+                    </Form.Item>
                 );
             })}
         </>

@@ -1,10 +1,8 @@
-import { Button } from '@heroui/react/button';
 import { FitAddon } from '@xterm/addon-fit';
 import { WebglAddon } from '@xterm/addon-webgl';
 import { Terminal } from '@xterm/xterm';
-import { Dialog } from '@/components/ui/dialog';
 import '@xterm/xterm/css/xterm.css';
-
+import { Button, Modal, Space } from 'antd';
 import { useEffect, useRef, useState } from 'react';
 import { EDGE_ACTION_MODAL_Z_INDEX } from '../detail/edge_detail_context';
 import type { Edge } from '../edge_node.types';
@@ -108,7 +106,7 @@ export function TerminalModal({
         };
     }, [nodeId, open, input, resize]);
     return (
-        <Dialog
+        <Modal
             open={open}
             zIndex={EDGE_ACTION_MODAL_Z_INDEX}
             onCancel={onClose}
@@ -116,14 +114,14 @@ export function TerminalModal({
             footer={null}
             width="min(960px, 94vw)"
             title={
-                <div className="inline-flex items-center gap-2">
+                <Space>
                     <span>{`Web 终端 · ${session.state}`}</span>
                     {session.ended && (
-                        <Button variant="outline" size="sm" onPress={session.reconnect}>
+                        <Button size="small" onClick={session.reconnect}>
                             重新连接
                         </Button>
                     )}
-                </div>
+                </Space>
             }
             forceRender
             destroyOnHidden
@@ -131,18 +129,18 @@ export function TerminalModal({
                 body: {
                     height: 'min(620px, calc(90dvh - 72px))',
                     padding: 0,
-                    background: 'var(--console)',
+                    background: '#020617',
                 },
             }}
             style={{ top: 'max(16px, 5dvh)', paddingBottom: 0 }}
         >
             <div
-                className="h-full w-full overflow-hidden rounded-md bg-console p-3"
+                className="h-full w-full overflow-hidden rounded-md bg-slate-950 p-3"
                 role="application"
                 aria-label="边缘节点终端"
             >
                 <div ref={terminalHostRef} className="h-full min-h-0 w-full overflow-hidden" />
             </div>
-        </Dialog>
+        </Modal>
     );
 }

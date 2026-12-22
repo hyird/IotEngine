@@ -1,9 +1,6 @@
-import { toast } from '@heroui/react/toast';
+import { App, Form, Input, Select } from 'antd';
 import { useLayoutEffect, useRef } from 'react';
 import { FormModal } from '@/components/form_modal';
-import { Field, Form, useForm } from '@/components/ui/form';
-import { Input, TextArea } from '@/components/ui/input';
-import { Select } from '@/components/ui/select';
 import { createUuid } from '@/utils/uuid';
 import type { ProtocolConfigItem } from '../protocol.types';
 import type { DeviceModalProps } from '../shared/device_modal';
@@ -26,7 +23,8 @@ export function FuncModal({
     afterClose,
     saveMutation,
 }: FuncModalProps) {
-    const [form] = useForm();
+    const { message } = App.useApp();
+    const [form] = Form.useForm();
     const prevOpenRef = useRef(false);
     useLayoutEffect(() => {
         const wasOpen = prevOpenRef.current;
@@ -45,7 +43,7 @@ export function FuncModal({
             (f) => f.funcCode === values.funcCode && (mode === 'create' || f.id !== current?.id)
         );
         if (duplicate) {
-            toast.danger(`功能码 ${values.funcCode} 已存在（${duplicate.name}）`);
+            message.error(`功能码 ${values.funcCode} 已存在（${duplicate.name}）`);
             return;
         }
         const newFuncs: SL651Func[] =
@@ -92,28 +90,36 @@ export function FuncModal({
             confirmLoading={saveMutation.isPending}
             forceRender
         >
-            <Form form={form}>
-                <Field label="名称" name="name" rules={[{ required: true, message: '请输入名称' }]}>
+            <Form form={form} layout="vertical">
+                <Form.Item
+                    label="名称"
+                    name="name"
+                    rules={[{ required: true, message: '请输入名称' }]}
+                >
                     <Input />
-                </Field>
-                <Field
+                </Form.Item>
+                <Form.Item
                     label="功能码"
                     name="funcCode"
                     rules={[{ required: true, message: '请输入功能码' }]}
                 >
                     <Input placeholder="例如 2F" />
-                </Field>
-                <Field label="方向" name="dir" rules={[{ required: true, message: '请选择方向' }]}>
+                </Form.Item>
+                <Form.Item
+                    label="方向"
+                    name="dir"
+                    rules={[{ required: true, message: '请选择方向' }]}
+                >
                     <Select
                         options={[
                             { value: 'UP', label: '上行' },
                             { value: 'DOWN', label: '下行' },
                         ]}
                     />
-                </Field>
-                <Field label="备注" name="remark">
-                    <TextArea rows={3} />
-                </Field>
+                </Form.Item>
+                <Form.Item label="备注" name="remark">
+                    <Input.TextArea rows={3} />
+                </Form.Item>
             </Form>
         </FormModal>
     );

@@ -1,8 +1,5 @@
-import { toast } from '@heroui/react/toast';
-import { Switch } from '@/components/ui/choice';
-import { Field, Form, type FormInstance, useWatch } from '@/components/ui/form';
-import { Input, NumberInput } from '@/components/ui/input';
-import { Select } from '@/components/ui/select';
+import { App, Form, type FormInstance, Input, InputNumber, Select, Switch } from 'antd';
+
 import { validateForm } from '@/utils/validation';
 import { networkInterfaceSchema } from '../edge_node.schema';
 import type { Edge } from '../edge_node.types';
@@ -24,12 +21,14 @@ export function NetworkEditor({
     supportsDhcpServer: boolean;
     onSave: (item: NetworkDraftItem) => void;
 }) {
-    const networkMode = useWatch('mode', networkForm);
-    const networkBridge = useWatch('bridge', networkForm);
+    const { message } = App.useApp();
+    const networkMode = Form.useWatch('mode', networkForm);
+    const networkBridge = Form.useWatch('bridge', networkForm);
     const { assigned: assignedNetworkDevices, options: networkDeviceOptions } = devices;
     return (
         <Form
             form={networkForm}
+            layout="vertical"
             onFinish={(values) => {
                 const parsed = validateForm(
                     networkForm,
@@ -54,7 +53,7 @@ export function NetworkEditor({
                                 (item.sourceName ?? item.name) === parsed.name))
                 );
                 if (duplicateName) {
-                    void toast.danger(
+                    void message.error(
                         `逻辑接口名称「${parsed.name}」已存在或正待删除，请直接编辑原接口`
                     );
                     return;
@@ -64,7 +63,7 @@ export function NetworkEditor({
                     assignedNetworkDevices.has(port)
                 );
                 if (conflictDevice) {
-                    void toast.danger(`物理网卡「${conflictDevice}」已被其他接口占用`);
+                    void message.error(`物理网卡「${conflictDevice}」已被其他接口占用`);
                     return;
                 }
                 const draft: NetworkDraftItem = {
@@ -78,14 +77,14 @@ export function NetworkEditor({
                 onSave(draft);
             }}
         >
-            <Field name="operation" hidden>
+            <Form.Item name="operation" hidden>
                 <Input />
-            </Field>
+            </Form.Item>
             <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
-                <Field label="逻辑接口名称" name="name" required>
+                <Form.Item label="逻辑接口名称" name="name" required>
                     <Input maxLength={15} placeholder="例如 lan" />
-                </Field>
-                <Field label="地址方式" name="mode" required>
+                </Form.Item>
+                <Form.Item label="地址方式" name="mode" required>
                     <Select
                         options={[
                             { value: 'dhcp', label: 'DHCP 客户端' },
@@ -101,44 +100,51 @@ export function NetworkEditor({
                             }
                         }}
                     />
-                </Field>
+                </Form.Item>
             </div>
-            <Field label="创建网桥" name="bridge" valuePropName="checked">
+            <Form.Item label="创建网桥" name="bridge" valuePropName="checked">
                 <Switch
                     onChange={(checked) =>
                         networkForm.setFieldsValue(checked ? { device: '' } : { bridgePorts: [] })
                     }
                 />
-            </Field>
+            </Form.Item>
             {networkBridge ? (
-                <Field label="网桥成员" name="bridgePorts" required>
+                <Form.Item label="网桥成员" name="bridgePorts" required>
                     <Select
                         mode="multiple"
+                        maxTagCount="responsive"
                         options={networkDeviceOptions}
                         placeholder="选择一个或多个物理网卡"
+                        optionFilterProp="label"
                         showSearch
                     />
-                </Field>
+                </Form.Item>
             ) : (
-                <Field label="物理网卡" name="device" required>
-                    <Select options={networkDeviceOptions} placeholder="选择物理网卡" showSearch />
-                </Field>
+                <Form.Item label="物理网卡" name="device" required>
+                    <Select
+                        options={networkDeviceOptions}
+                        placeholder="选择物理网卡"
+                        optionFilterProp="label"
+                        showSearch
+                    />
+                </Form.Item>
             )}
             {networkMode === 'static' && (
                 <>
                     <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
-                        <Field label="IPv4 地址" name="ip" required>
+                        <Form.Item label="IPv4 地址" name="ip" required>
                             <Input placeholder="192.168.1.1" />
-                        </Field>
-                        <Field label="IPv4 前缀长度" name="prefixLength" required>
-                            <NumberInput className="w-full" min={1} max={30} />
-                        </Field>
+                        </Form.Item>
+                        <Form.Item label="IPv4 前缀长度" name="prefixLength" required>
+                            <InputNumber className="w-full" min={1} max={30} />
+                        </Form.Item>
                     </div>
-                    <Field label="网关（可选）" name="gateway">
+                    <Form.Item label="网关（可选）" name="gateway">
                         <Input placeholder="192.168.1.254" />
-                    </Field>
+                    </Form.Item>
                     {supportsDhcpServer && (
-                        <Field
+                        <Form.Item
                             label={dhcpServerColumn.title}
                             name="dhcpServer"
                             getValueProps={(value?: boolean) => ({
@@ -146,7 +152,7 @@ export function NetworkEditor({
                             })}
                         >
                             <Switch />
-                        </Field>
+                        </Form.Item>
                     )}
                 </>
             )}

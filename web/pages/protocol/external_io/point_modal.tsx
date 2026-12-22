@@ -1,8 +1,6 @@
+import { AutoComplete, Form, Input, Select } from 'antd';
 import { useLayoutEffect, useMemo, useRef } from 'react';
 import { FormModal } from '@/components/form_modal';
-import { Field, Form, useForm, useWatch } from '@/components/ui/form';
-import { Input } from '@/components/ui/input';
-import { AutoComplete, Select } from '@/components/ui/select';
 import { normalizeGroupName } from '@/utils/group_key';
 import { createUuid } from '@/utils/uuid';
 import type { ProtocolConfigItem } from '../protocol.types';
@@ -36,9 +34,9 @@ export function ExternalIoPointModal({
     afterClose,
 }: ExternalIoPointModalProps) {
     const editingPointId = pointSeed?.id;
-    const [pointForm] = useForm<ExternalIoPoint>();
+    const [pointForm] = Form.useForm<ExternalIoPoint>();
     const prevPointOpen = useRef(false);
-    const selectedKind = useWatch('kind', pointForm);
+    const selectedKind = Form.useWatch('kind', pointForm);
     const pointConfig = pointType?.config;
     const groupNames = useMemo(
         () => [
@@ -87,6 +85,7 @@ export function ExternalIoPointModal({
             <Form
                 name="external-io-point"
                 form={pointForm}
+                layout="vertical"
                 onFinish={async (values) => {
                     if (
                         !pointType ||
@@ -124,17 +123,17 @@ export function ExternalIoPointModal({
                     onCancel();
                 }}
             >
-                <Field name="id" hidden>
+                <Form.Item name="id" hidden>
                     <Input />
-                </Field>
-                <Field
+                </Form.Item>
+                <Form.Item
                     name="name"
                     label="点位名称"
                     rules={[{ required: true, whitespace: true, max: 100 }]}
                 >
                     <Input maxLength={100} />
-                </Field>
-                <Field name="group" label="分组" tooltip="留空归入未分组">
+                </Form.Item>
+                <Form.Item name="group" label="分组" tooltip="留空归入未分组">
                     <AutoComplete
                         allowClear
                         options={groupOptions.options}
@@ -143,9 +142,9 @@ export function ExternalIoPointModal({
                         onOpenChange={groupOptions.onOpenChange}
                         onSearch={groupOptions.onSearch}
                     />
-                </Field>
+                </Form.Item>
                 <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
-                    <Field
+                    <Form.Item
                         name="kind"
                         label="IO 类型"
                         rules={[{ required: true }]}
@@ -170,8 +169,8 @@ export function ExternalIoPointModal({
                                 )
                             }
                         />
-                    </Field>
-                    <Field
+                    </Form.Item>
+                    <Form.Item
                         name="channel"
                         label="物理通道"
                         rules={[{ required: true, message: '请选择通道' }]}
@@ -184,7 +183,7 @@ export function ExternalIoPointModal({
                                     label: channel.channel.toUpperCase(),
                                 }))}
                         />
-                    </Field>
+                    </Form.Item>
                 </div>
                 <PointAccessFields initialVisible />
             </Form>

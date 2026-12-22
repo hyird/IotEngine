@@ -1,10 +1,6 @@
-import { Button } from '@heroui/react/button';
+import { Button, Card, Empty, Flex, Popconfirm, Space, Tag } from 'antd';
 import { type ReactNode, useState } from 'react';
 import { SortableGroupList } from '@/components/sortable_group_list';
-import { EmptyState } from '@/components/ui/feedback';
-import { Panel } from '@/components/ui/panel';
-import { ConfirmAction } from '@/components/ui/popover';
-import { StatusChip } from '@/components/ui/status';
 import type { ProtocolConfigItem } from '../protocol.types';
 import { ProtocolConfigLayout } from '../shared/config_layout';
 import { ProtocolPointsCards } from '../shared/point_cards';
@@ -111,31 +107,30 @@ const SL651ConfigPage = () => {
         const showPresetValueTag = record.dir === 'DOWN' && advancedActions && presetValueCount > 0;
         const showDictTag = advancedActions && element.encode === 'DICT' && dictItemCount > 0;
         return (
-            <Panel
+            <Card
                 size="small"
                 hoverable
-                className="h-full border-separator shadow-[0_1px_4px_rgba(15,23,42,0.06)]"
+                className="h-full border-slate-200 shadow-[0_1px_4px_rgba(15,23,42,0.06)]"
                 styles={{ body: { padding: 12 } }}
             >
-                <div className="flex items-start justify-between gap-3 mb-2">
+                <Flex justify="space-between" gap={12} align="start" className="mb-2">
                     <div className="min-w-0 flex-1">
-                        <div className="truncate text-sm font-semibold text-foreground">
+                        <div className="truncate text-sm font-semibold text-slate-800">
                             {element.name}
                         </div>
-                        <div className="mt-0.5 text-[12px] text-muted">
+                        <div className="mt-0.5 text-[12px] text-slate-400">
                             {element.positionMode === 'OFFSET'
                                 ? `正文偏移 ${element.position} 字节`
                                 : `引导符 ${element.position}`}
                         </div>
                     </div>
-                    <div className="inline-flex items-center gap-1 shrink-0">
+                    <Space size={4} className="shrink-0">
                         {dragHandle}
                         {canEdit && (
                             <Button
-                                className="text-accent"
-                                size="sm"
-                                variant="ghost"
-                                onPress={() => {
+                                size="small"
+                                type="link"
+                                onClick={() => {
                                     if (!activeTypeId) return;
                                     if (advancedActions) {
                                         setElementModalState({
@@ -158,7 +153,7 @@ const SL651ConfigPage = () => {
                             </Button>
                         )}
                         {canDelete && (
-                            <ConfirmAction
+                            <Popconfirm
                                 title="确认删除？"
                                 onConfirm={() =>
                                     persistElements(
@@ -169,43 +164,40 @@ const SL651ConfigPage = () => {
                                     )
                                 }
                             >
-                                <Button size="sm" variant="danger-soft">
+                                <Button size="small" danger type="link">
                                     删除
                                 </Button>
-                            </ConfirmAction>
+                            </Popconfirm>
                         )}
-                    </div>
-                </div>
+                    </Space>
+                </Flex>
 
-                <div className="inline-flex flex-wrap items-center gap-1.5 mb-2">
-                    <StatusChip color="blue">{element.encode}</StatusChip>
-                    <StatusChip>{element.length} 字节</StatusChip>
+                <Space size={6} wrap className="mb-2">
+                    <Tag color="blue">{element.encode}</Tag>
+                    <Tag>{element.length} 字节</Tag>
                     {typeof element.digits === 'number' ? (
-                        <StatusChip>小数位数 {element.digits}</StatusChip>
+                        <Tag>小数位数 {element.digits}</Tag>
                     ) : null}
-                    {element.unit ? <StatusChip>{element.unit}</StatusChip> : null}
+                    {element.unit ? <Tag>{element.unit}</Tag> : null}
                     {showPresetValueTag ? (
-                        <StatusChip color="cyan">{presetValueCount} 个预设值</StatusChip>
+                        <Tag color="cyan">{presetValueCount} 个预设值</Tag>
                     ) : null}
-                    {showDictTag ? (
-                        <StatusChip color="purple">{dictItemCount} 个字典项</StatusChip>
-                    ) : null}
-                </div>
+                    {showDictTag ? <Tag color="purple">{dictItemCount} 个字典项</Tag> : null}
+                </Space>
 
                 {element.remark ? (
-                    <div className="text-xs leading-5 text-muted">{element.remark}</div>
+                    <div className="text-xs leading-5 text-slate-500">{element.remark}</div>
                 ) : (
-                    <div className="text-xs leading-5 text-muted">暂无备注</div>
+                    <div className="text-xs leading-5 text-slate-400">暂无备注</div>
                 )}
 
                 {(record.dir === 'DOWN' && advancedActions && canEdit) ||
                 (advancedActions && element.encode === 'DICT' && canEdit) ? (
-                    <div className="inline-flex flex-wrap items-center gap-1 mt-3">
+                    <Space size={4} wrap className="mt-3">
                         {record.dir === 'DOWN' && advancedActions && canEdit && (
                             <Button
-                                variant="outline"
-                                size="sm"
-                                onPress={() => {
+                                size="small"
+                                onClick={() => {
                                     if (!activeTypeId) return;
                                     setPresetModalState({
                                         typeId: activeTypeId,
@@ -220,9 +212,8 @@ const SL651ConfigPage = () => {
                         )}
                         {advancedActions && element.encode === 'DICT' && canEdit && (
                             <Button
-                                variant="outline"
-                                size="sm"
-                                onPress={() => {
+                                size="small"
+                                onClick={() => {
                                     if (!activeTypeId) return;
                                     setDictModalState({
                                         typeId: activeTypeId,
@@ -235,9 +226,9 @@ const SL651ConfigPage = () => {
                                 字典
                             </Button>
                         )}
-                    </div>
+                    </Space>
                 ) : null}
-            </Panel>
+            </Card>
         );
     };
     const renderGroupedElements = (
@@ -251,9 +242,9 @@ const SL651ConfigPage = () => {
                 grouped
                 items={currentItems}
                 minItemWidth={280}
-                sectionClassName="rounded-xl border border-separator bg-surface p-3"
+                sectionClassName="rounded-xl border border-slate-200 bg-white p-3"
                 disabled={!canEdit || saveMutation.isPending}
-                empty={<EmptyState description={emptyDescription} />}
+                empty={<Empty description={emptyDescription} />}
                 onReorder={(items) => persistElements(record.id, listKind, items, currentItems)}
                 renderItem={(element, dragHandle) =>
                     renderElementCard(element, record, listKind, dragHandle)
@@ -265,29 +256,28 @@ const SL651ConfigPage = () => {
         const elementCount = record.elements?.length ?? 0;
         const responseCount = record.responseElements?.length ?? 0;
         return (
-            <Panel
+            <Card
                 size="small"
                 hoverable
-                className="w-full border-separator shadow-[0_1px_4px_rgba(15,23,42,0.06)]"
+                className="w-full border-slate-200 shadow-[0_1px_4px_rgba(15,23,42,0.06)]"
                 styles={{ body: { padding: 16 } }}
             >
-                <div className="flex items-start justify-between gap-3 mb-2">
+                <Flex justify="space-between" gap={12} align="start" className="mb-2">
                     <div className="min-w-0 flex-1">
-                        <div className="truncate text-sm font-semibold text-foreground">
+                        <div className="truncate text-sm font-semibold text-slate-800">
                             {record.name}
                         </div>
-                        <div className="mt-0.5 text-[12px] text-muted">
+                        <div className="mt-0.5 text-[12px] text-slate-400">
                             功能码 {record.funcCode}
                         </div>
                     </div>
-                    <div className="inline-flex items-center gap-1 shrink-0">
+                    <Space size={4} className="shrink-0">
                         {dragHandle}
                         {canEdit && (
                             <Button
-                                className="text-accent"
-                                size="sm"
-                                variant="ghost"
-                                onPress={() => {
+                                size="small"
+                                type="link"
+                                onClick={() => {
                                     if (!activeTypeId) return;
                                     setFuncModalState({
                                         mode: 'edit',
@@ -301,40 +291,39 @@ const SL651ConfigPage = () => {
                             </Button>
                         )}
                         {canDelete && (
-                            <ConfirmAction
+                            <Popconfirm
                                 title="确认删除？"
                                 onConfirm={() => handleDeleteFunc(record.id)}
                             >
-                                <Button size="sm" variant="danger-soft">
+                                <Button size="small" danger type="link">
                                     删除
                                 </Button>
-                            </ConfirmAction>
+                            </Popconfirm>
                         )}
-                    </div>
-                </div>
+                    </Space>
+                </Flex>
 
-                <div className="inline-flex flex-wrap items-center gap-1.5 mb-2">
-                    <StatusChip color={record.dir === 'UP' ? 'green' : 'orange'}>
+                <Space size={6} wrap className="mb-2">
+                    <Tag color={record.dir === 'UP' ? 'green' : 'orange'}>
                         {record.dir === 'UP' ? '上行' : '下行'}
-                    </StatusChip>
-                    <StatusChip color="blue">{elementCount} 个要素</StatusChip>
+                    </Tag>
+                    <Tag color="blue">{elementCount} 个要素</Tag>
                     {record.dir === 'DOWN' ? (
-                        <StatusChip color="cyan">{responseCount} 个应答要素</StatusChip>
+                        <Tag color="cyan">{responseCount} 个应答要素</Tag>
                     ) : null}
-                </div>
+                </Space>
 
                 {record.remark ? (
-                    <div className="text-xs leading-5 text-muted">{record.remark}</div>
+                    <div className="text-xs leading-5 text-slate-500">{record.remark}</div>
                 ) : (
-                    <div className="text-xs leading-5 text-muted">暂无备注</div>
+                    <div className="text-xs leading-5 text-slate-400">暂无备注</div>
                 )}
 
-                <div className="inline-flex flex-wrap items-center gap-1 mt-3">
+                <Space size={4} wrap className="mt-3">
                     {record.dir === 'DOWN' && canEdit && (
                         <Button
-                            variant="outline"
-                            size="sm"
-                            onPress={() => {
+                            size="small"
+                            onClick={() => {
                                 if (!activeTypeId) return;
                                 setResponseModalState({ typeId: activeTypeId, func: record });
                                 setResponseModalOpen(true);
@@ -343,16 +332,17 @@ const SL651ConfigPage = () => {
                             应答要素
                         </Button>
                     )}
-                </div>
+                </Space>
 
                 <div className="mt-4 space-y-4">
                     <div>
-                        <div className="flex items-center justify-between gap-3 mb-2">
-                            <div className="text-sm font-semibold text-secondary">要素配置</div>
+                        <Flex justify="space-between" align="center" gap={12} className="mb-2">
+                            <div className="text-sm font-semibold text-slate-700">要素配置</div>
                             {canAdd && (
                                 <Button
-                                    size="sm"
-                                    onPress={() => {
+                                    size="small"
+                                    type="primary"
+                                    onClick={() => {
                                         if (!activeTypeId) return;
                                         setElementModalState({
                                             mode: 'create',
@@ -365,19 +355,19 @@ const SL651ConfigPage = () => {
                                     新增要素
                                 </Button>
                             )}
-                        </div>
+                        </Flex>
                         {renderGroupedElements(record, 'elements', '暂无要素')}
                     </div>
                     {record.dir === 'DOWN' && (
                         <div>
-                            <div className="mb-2 text-sm font-semibold text-secondary">
+                            <div className="mb-2 text-sm font-semibold text-slate-700">
                                 应答要素
                             </div>
                             {renderGroupedElements(record, 'responseElements', '暂无应答要素')}
                         </div>
                     )}
                 </div>
-            </Panel>
+            </Card>
         );
     };
     return (
@@ -397,7 +387,8 @@ const SL651ConfigPage = () => {
             actions={
                 canAdd && (
                     <Button
-                        onPress={() => {
+                        type="primary"
+                        onClick={() => {
                             if (!activeTypeId) return;
                             setFuncModalState({ mode: 'create', typeId: activeTypeId });
                             setFuncModalOpen(true);
@@ -415,7 +406,7 @@ const SL651ConfigPage = () => {
                     renderNative={renderFuncCard}
                     editDerived={editDerived}
                     minItemWidth={10000}
-                    empty={<EmptyState description="暂无功能码，点击右上角新增功能码" />}
+                    empty={<Empty description="暂无功能码，点击右上角新增功能码" />}
                 />
             )}
         >

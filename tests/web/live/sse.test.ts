@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { ServerSentEventDecoder } from '@/utils/sse';
+import { ServerSentEventDecoder } from '../../../web/utils/sse';
 
 describe('server-sent event decoder', () => {
     test('decodes events split across transport chunks', () => {

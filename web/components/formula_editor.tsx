@@ -1,5 +1,5 @@
-import { Button } from '@heroui/react/button';
-import { Expand } from 'lucide-react';
+import { ExpandOutlined } from '@ant-design/icons';
+import { Button, Form } from 'antd';
 import { useState } from 'react';
 import {
     FormulaCodeEditor,
@@ -11,7 +11,7 @@ import { FormulaEditorModal, type FormulaTest } from '@/components/formula_edito
 interface FormulaEditorProps {
     value?: string;
     onChange?: (value: string) => void;
-    /** 失焦或弹窗写回时触发字段校验。 */
+    /** Form.Item 注入；失焦或弹窗写回时触发字段校验。 */
     onBlur?: () => void;
     /** 可引用的变量（同步规则为 x，派生值为输入别名）及其对应点位说明。 */
     variables: readonly FormulaVariable[];
@@ -24,13 +24,13 @@ interface FormulaEditorProps {
     validate?: FormulaValidate;
     /** 展开编辑器测试区的试算；缺省时不显示测试区。 */
     test?: FormulaTest;
+    /** Form.Item 注入的字段 id，供标签关联。 */
     id?: string;
-    'aria-invalid'?: boolean;
     /** 派生值编辑器：标注需新版边缘固件的扩展函数；数据同步等平台计算不标注。 */
     edgeFirmwareNotice?: boolean;
 }
 
-/** 表单内嵌的公式编辑器和试算弹窗。 */
+/** 表单内嵌公式编辑器：代码编辑器 + 状态条上的“展开编辑器”弹窗。作为 AntD Form.Item 的受控子组件使用。 */
 export function FormulaEditor({
     value = '',
     onChange,
@@ -44,8 +44,8 @@ export function FormulaEditor({
     test,
     id,
     edgeFirmwareNotice = false,
-    'aria-invalid': invalid = false,
 }: FormulaEditorProps) {
+    const invalid = Form.Item.useStatus().status === 'error';
     const [session, setSession] = useState(0);
     const [expanded, setExpanded] = useState(false);
     return (
@@ -65,15 +65,15 @@ export function FormulaEditor({
                 edgeFirmwareNotice={edgeFirmwareNotice}
                 actions={
                     <Button
-                        size="sm"
-                        variant="ghost"
-                        isDisabled={disabled}
-                        onPress={() => {
+                        size="small"
+                        type="text"
+                        icon={<ExpandOutlined />}
+                        disabled={disabled}
+                        onClick={() => {
                             setSession((current) => current + 1);
                             setExpanded(true);
                         }}
                     >
-                        <Expand size="1em" />
                         展开编辑器
                     </Button>
                 }

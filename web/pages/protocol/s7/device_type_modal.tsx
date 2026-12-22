@@ -1,9 +1,6 @@
+import { Col, Divider, Form, Input, InputNumber, Row, Select } from 'antd';
 import { useLayoutEffect, useRef } from 'react';
 import { FormModal } from '@/components/form_modal';
-import { Field, Form, useForm, useWatch } from '@/components/ui/form';
-import { Input, NumberInput } from '@/components/ui/input';
-import { SectionDivider } from '@/components/ui/panel';
-import { Select } from '@/components/ui/select';
 import type { ProtocolConfigItem } from '../protocol.types';
 import { buildDeviceTypeBasicConfig } from '../shared/device_type';
 import { DEVICE_TYPE_BASIC_CAPABILITIES } from '../shared/device_type.defaults';
@@ -40,12 +37,12 @@ export function S7DeviceTypeModal({
     onCancel,
     afterClose,
 }: S7DeviceTypeModalProps) {
-    const [createForm] = useForm<S7DeviceTypeFormValues>();
-    const selectedPlcModel = useWatch('plcModel', createForm) as S7PlcModel | undefined;
-    const selectedConnectionType = useWatch('connectionType', createForm) as
+    const [createForm] = Form.useForm<S7DeviceTypeFormValues>();
+    const selectedPlcModel = Form.useWatch('plcModel', createForm) as S7PlcModel | undefined;
+    const selectedConnectionType = Form.useWatch('connectionType', createForm) as
         | S7ConnectionType
         | undefined;
-    const selectedConnectionMode = useWatch('connectionMode', createForm) as
+    const selectedConnectionMode = Form.useWatch('connectionMode', createForm) as
         | S7ConnectionMode
         | undefined;
     const connectionTypeTip = connectionTypeTips[selectedConnectionType || 'PG'];
@@ -151,12 +148,12 @@ export function S7DeviceTypeModal({
             onOk={handleSaveDeviceType}
             forceRender
         >
-            <Form form={createForm} initialValues={getS7DeviceTypeFormValues()}>
+            <Form form={createForm} layout="vertical" initialValues={getS7DeviceTypeFormValues()}>
                 <DeviceTypeBasicSettings {...DEVICE_TYPE_BASIC_CAPABILITIES.S7} />
-                <SectionDivider plain className="!my-4">
+                <Divider titlePlacement="start" plain className="!my-4">
                     连接参数
-                </SectionDivider>
-                <Field
+                </Divider>
+                <Form.Item
                     name="plcModel"
                     label="PLC型号"
                     rules={[{ required: true, message: '请选择PLC型号' }]}
@@ -166,8 +163,8 @@ export function S7DeviceTypeModal({
                         options={plcModelOptions.map(({ value, label }) => ({ value, label }))}
                         onChange={(value) => handlePlcModelChange(value as S7PlcModel)}
                     />
-                </Field>
-                <Field
+                </Form.Item>
+                <Form.Item
                     name="connectionMode"
                     label="连接模式"
                     rules={[{ required: true, message: '请选择连接模式' }]}
@@ -177,11 +174,11 @@ export function S7DeviceTypeModal({
                         options={connectionModeSelectOptions}
                         onChange={(value) => handleConnectionModeChange(value as S7ConnectionMode)}
                     />
-                </Field>
+                </Form.Item>
                 {selectedConnectionMode === 'TSAP' ? (
-                    <div className="grid grid-cols-1 gap-x-3 sm:grid-cols-2">
-                        <div>
-                            <Field
+                    <Row gutter={12}>
+                        <Col xs={24} sm={12}>
+                            <Form.Item
                                 name="localTSAP"
                                 label="本地 TSAP"
                                 rules={[
@@ -191,10 +188,10 @@ export function S7DeviceTypeModal({
                                 tooltip="支持 4D57、0200、0x4D57、4D.57"
                             >
                                 <Input placeholder="例如 4D57" />
-                            </Field>
-                        </div>
-                        <div>
-                            <Field
+                            </Form.Item>
+                        </Col>
+                        <Col xs={24} sm={12}>
+                            <Form.Item
                                 name="remoteTSAP"
                                 label="远端 TSAP"
                                 rules={[
@@ -204,44 +201,44 @@ export function S7DeviceTypeModal({
                                 tooltip="S7-200 常见值为 4D57 或 0200"
                             >
                                 <Input placeholder="例如 4D57" />
-                            </Field>
-                        </div>
-                    </div>
+                            </Form.Item>
+                        </Col>
+                    </Row>
                 ) : (
                     <>
-                        <Field
+                        <Form.Item
                             name="connectionType"
                             label="连接类型"
                             rules={[{ required: true, message: '请选择连接类型' }]}
                             tooltip={connectionTypeTip}
                         >
                             <Select options={connectionTypeOptions} />
-                        </Field>
-                        <div className="grid grid-cols-1 gap-x-3 sm:grid-cols-2">
-                            <div>
-                                <Field
+                        </Form.Item>
+                        <Row gutter={12}>
+                            <Col xs={24} sm={12}>
+                                <Form.Item
                                     name="rack"
                                     label="Rack"
                                     rules={[{ required: true, message: '请输入 Rack' }]}
                                     tooltip="西门子机架号，通常从 0 开始"
                                 >
-                                    <NumberInput min={0} className="w-full" />
-                                </Field>
-                            </div>
-                            <div>
-                                <Field
+                                    <InputNumber min={0} className="w-full" />
+                                </Form.Item>
+                            </Col>
+                            <Col xs={24} sm={12}>
+                                <Form.Item
                                     name="slot"
                                     label="Slot"
                                     rules={[{ required: true, message: '请输入 Slot' }]}
                                     tooltip="CPU 或通信模块所在槽位"
                                 >
-                                    <NumberInput min={0} className="w-full" />
-                                </Field>
-                            </div>
-                        </div>
+                                    <InputNumber min={0} className="w-full" />
+                                </Form.Item>
+                            </Col>
+                        </Row>
                     </>
                 )}
-                <Field
+                <Form.Item
                     name="probeMode"
                     label="连接探测模式"
                     rules={[{ required: true, message: '请选择探测模式' }]}
@@ -254,39 +251,39 @@ export function S7DeviceTypeModal({
                             { value: 'AUTO', label: '自动降级' },
                         ]}
                     />
-                </Field>
-                <div className="grid grid-cols-1 gap-x-3 sm:grid-cols-2">
-                    <div>
-                        <Field
+                </Form.Item>
+                <Row gutter={12}>
+                    <Col xs={24} sm={12}>
+                        <Form.Item
                             name="handshakeTimeout"
                             label="握手超时"
                             rules={[{ required: true, message: '请输入握手超时' }]}
                         >
-                            <NumberInput
+                            <InputNumber
                                 min={1000}
                                 max={30000}
                                 step={1000}
                                 className="w-full"
                                 suffix="ms"
                             />
-                        </Field>
-                    </div>
-                    <div>
-                        <Field
+                        </Form.Item>
+                    </Col>
+                    <Col xs={24} sm={12}>
+                        <Form.Item
                             name="directProbeTimeout"
                             label="兼容探测超时"
                             rules={[{ required: true, message: '请输入兼容探测超时' }]}
                         >
-                            <NumberInput
+                            <InputNumber
                                 min={1000}
                                 max={30000}
                                 step={1000}
                                 className="w-full"
                                 suffix="ms"
                             />
-                        </Field>
-                    </div>
-                </div>
+                        </Form.Item>
+                    </Col>
+                </Row>
             </Form>
         </FormModal>
     );

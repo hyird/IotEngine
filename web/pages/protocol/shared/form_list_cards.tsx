@@ -1,8 +1,7 @@
+import { Card, Space } from 'antd';
 import type { ReactNode } from 'react';
 import { HelpTip } from '@/components/help_tip';
 import { SortableGroupList } from '@/components/sortable_group_list';
-import { FieldLabelContext } from '@/components/ui/form';
-import { Panel } from '@/components/ui/panel';
 import { usePermissions } from '@/hooks/use_permission';
 
 export type FormListRow = { id: string; key: number; name: number; fieldKey?: number };
@@ -34,24 +33,20 @@ function FieldCard<T>({
     dragHandle: ReactNode;
 }) {
     return (
-        <Panel
+        <Card
             size="small"
-            className="h-full border-separator shadow-[0_1px_4px_rgba(15,23,42,0.06)]"
+            className="h-full border-slate-200 shadow-[0_1px_4px_rgba(15,23,42,0.06)]"
             styles={{ body: { padding: 12 } }}
             title={title}
             extra={
-                <div className="inline-flex items-center gap-1">
+                <Space size={4}>
                     {fields
                         .filter((field) => field.action)
                         .map((field) => (
-                            <span key={field.label}>
-                                <FieldLabelContext value={field.label}>
-                                    {field.render(item, index)}
-                                </FieldLabelContext>
-                            </span>
+                            <span key={field.label}>{field.render(item, index)}</span>
                         ))}
                     {dragHandle}
-                </div>
+                </Space>
             }
         >
             <div className="flex flex-col gap-2">
@@ -60,23 +55,21 @@ function FieldCard<T>({
                     .map((field) => (
                         <div key={field.label} className="min-w-0">
                             {field.label && (
-                                <div className="mb-1 flex items-center gap-1 text-xs text-muted">
+                                <div className="mb-1 flex items-center gap-1 text-xs text-slate-500">
                                     <span>
                                         {field.required && (
-                                            <span className="mr-0.5 text-danger">*</span>
+                                            <span className="mr-0.5 text-red-500">*</span>
                                         )}
                                         {field.label}
                                     </span>
                                     {field.tooltip && <HelpTip title={field.tooltip} />}
                                 </div>
                             )}
-                            <FieldLabelContext value={field.label}>
-                                {field.render(item, index)}
-                            </FieldLabelContext>
+                            {field.render(item, index)}
                         </div>
                     ))}
             </div>
-        </Panel>
+        </Card>
     );
 }
 

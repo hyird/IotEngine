@@ -1,5 +1,5 @@
+import type { TablePaginationConfig } from 'antd/es/table';
 import { useState } from 'react';
-import type { TablePaginationConfig } from '@/components/ui/data_table';
 import type { Access } from '../open_access.types';
 import { useOpenLogs } from './logs.service';
 

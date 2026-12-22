@@ -1,4 +1,4 @@
-import { StatusChip } from '@/components/ui/status';
+import { Tag } from 'antd';
 
 const statusLabels: Record<string, { color: string; text: string }> = {
     pending: { color: 'processing', text: '待处理' },
@@ -14,5 +14,5 @@ const statusLabels: Record<string, { color: string; text: string }> = {
 
 export function statusTag(status: string) {
     const item = statusLabels[status] ?? { color: 'default', text: status || '-' };
-    return <StatusChip color={item.color}>{item.text}</StatusChip>;
+    return <Tag color={item.color}>{item.text}</Tag>;
 }

@@ -1,8 +1,5 @@
-import { Button } from '@heroui/react/button';
-import { toast } from '@heroui/react/toast';
+import { App, Button, Empty, Space, Tag } from 'antd';
 import { useState } from 'react';
-import { EmptyState } from '@/components/ui/feedback';
-import { StatusChip } from '@/components/ui/status';
 import { useProtocolConfigIdByName } from '../protocol.service';
 import type { ProtocolConfigItem } from '../protocol.types';
 import { ProtocolConfigLayout } from '../shared/config_layout';
@@ -19,7 +16,7 @@ export default function MqttConfigPage() {
     const shell = useProtocolConfigShell('MQTT');
     const { activeType: active, canEdit, saveMutation: save, selectType } = shell;
     const idByName = useProtocolConfigIdByName('MQTT');
-
+    const { message } = App.useApp();
     const [open, setOpen] = useState(false);
     const [seed, setSeed] = useState<MqttEditorSeed>();
     const config = active?.config;
@@ -30,7 +27,7 @@ export default function MqttConfigPage() {
             setSeed(nextSeed);
             setOpen(true);
         } catch (error) {
-            toast.danger(error instanceof Error ? error.message : '无法读取消息模板');
+            message.error(error instanceof Error ? error.message : '无法读取消息模板');
         }
     };
 
@@ -53,16 +50,22 @@ export default function MqttConfigPage() {
             onCreateType={() => edit()}
             onEditType={(item) => edit(item)}
             heading={
-                <div className="inline-flex flex-wrap items-center gap-1">
+                <Space size={4} wrap>
                     <span>属性配置</span>
-                    <StatusChip>MQTT 3.1.1</StatusChip>
-                    <StatusChip color="blue">{config?.points.length ?? 0} 个点位</StatusChip>
-                    <StatusChip color="orange">
+                    <Tag>MQTT 3.1.1</Tag>
+                    <Tag color="blue">{config?.points.length ?? 0} 个点位</Tag>
+                    <Tag color="orange">
                         {config?.points.filter((point) => point.writable).length ?? 0} 个可写
-                    </StatusChip>
-                </div>
+                    </Tag>
+                </Space>
             }
-            actions={canEdit && <Button onPress={() => edit(active)}>编辑属性与消息</Button>}
+            actions={
+                canEdit && (
+                    <Button type="primary" onClick={() => edit(active)}>
+                        编辑属性与消息
+                    </Button>
+                )
+            }
             body={(editDerived) => (
                 <>
                     <div className="mb-3 shrink-0 space-y-1 break-all text-sm">
@@ -88,7 +91,7 @@ export default function MqttConfigPage() {
                         editDerived={editDerived}
                         nativePoints={config?.points ?? EMPTY_MQTT_POINTS}
                         minItemWidth={240}
-                        empty={<EmptyState description="暂无属性，点击右上角编辑属性与消息" />}
+                        empty={<Empty description="暂无属性，点击右上角编辑属性与消息" />}
                         renderNative={(point, dragHandle) => (
                             <PointCard
                                 name={point.name}
@@ -96,21 +99,19 @@ export default function MqttConfigPage() {
                                 dragHandle={dragHandle}
                                 tags={
                                     <>
-                                        <StatusChip color="geekblue">
+                                        <Tag color="geekblue">
                                             {MQTT_POINT_TYPES.find(
                                                 (item) => item.value === point.dataType
                                             )?.label ?? point.dataType}
-                                        </StatusChip>
+                                        </Tag>
                                         {point.writable ? (
-                                            <StatusChip color="orange">读写</StatusChip>
+                                            <Tag color="orange">读写</Tag>
                                         ) : (
-                                            <StatusChip>只读</StatusChip>
+                                            <Tag>只读</Tag>
                                         )}
-                                        {point.unit ? <StatusChip>{point.unit}</StatusChip> : null}
+                                        {point.unit ? <Tag>{point.unit}</Tag> : null}
                                         {point.enumValues?.length ? (
-                                            <StatusChip color="cyan">
-                                                {point.enumValues.length} 个枚举
-                                            </StatusChip>
+                                            <Tag color="cyan">{point.enumValues.length} 个枚举</Tag>
                                         ) : null}
                                     </>
                                 }

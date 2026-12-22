@@ -1,14 +1,14 @@
 import { describe, expect, it } from 'bun:test';
-import { saveDeviceSchema } from '@/pages/device/device.schema';
-import { ioControlSchema } from '@/pages/edge_node/edge_node.schema';
-import type { Edge } from '@/pages/edge_node/edge_node.types';
+import { saveDeviceSchema } from '../../../web/pages/device/device.schema';
+import { ioControlSchema } from '../../../web/pages/edge_node/edge_node.schema';
+import type { Edge } from '../../../web/pages/edge_node/edge_node.types';
 import type {
     ExternalIoConfig,
     ExternalIoHardwareModel,
-} from '@/pages/protocol/external_io/external_io.types';
-import { externalIoAvailableChannels } from '@/pages/protocol/external_io/hardware.service';
-import { protocolCreateSchema } from '@/pages/protocol/protocol.schema';
-import { externalIoCompatible } from '@/pages/protocol/protocol.service';
+} from '../../../web/pages/protocol/external_io/external_io.types';
+import { externalIoAvailableChannels } from '../../../web/pages/protocol/external_io/hardware.service';
+import { protocolCreateSchema } from '../../../web/pages/protocol/protocol.schema';
+import { externalIoCompatible } from '../../../web/pages/protocol/protocol.service';
 
 const config = {
     edgeNodeModel: 'Ebyte T113-I ECM30',

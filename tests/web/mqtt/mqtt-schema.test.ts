@@ -3,16 +3,19 @@ import {
     deviceCommandSchema,
     deviceParametersSchema,
     deviceParameterValues,
-} from '@/pages/device/device.schema';
-import { saveLinkSchema } from '@/pages/link/link.schema';
-import { mqttCommandPoints } from '@/pages/protocol/mqtt/command.schema';
-import { compileMqttTemplate } from '@/pages/protocol/mqtt/compile.schema';
-import type { MqttTemplateDraft } from '@/pages/protocol/mqtt/editor.types';
-import { buildMqttEditorSeed } from '@/pages/protocol/mqtt/editor_seed';
-import { mqttTemplateDraft } from '@/pages/protocol/mqtt/migrate.schema';
-import { mqttConfigSchema } from '@/pages/protocol/mqtt/mqtt.schema';
-import { formatMqttFieldPath, formatMqttTemplate } from '@/pages/protocol/mqtt/template.schema';
-import { parseProtocolImport } from '@/pages/protocol/protocol.schema';
+} from '../../../web/pages/device/device.schema';
+import { saveLinkSchema } from '../../../web/pages/link/link.schema';
+import { mqttCommandPoints } from '../../../web/pages/protocol/mqtt/command.schema';
+import { compileMqttTemplate } from '../../../web/pages/protocol/mqtt/compile.schema';
+import type { MqttTemplateDraft } from '../../../web/pages/protocol/mqtt/editor.types';
+import { buildMqttEditorSeed } from '../../../web/pages/protocol/mqtt/editor_seed';
+import { mqttTemplateDraft } from '../../../web/pages/protocol/mqtt/migrate.schema';
+import { mqttConfigSchema } from '../../../web/pages/protocol/mqtt/mqtt.schema';
+import {
+    formatMqttFieldPath,
+    formatMqttTemplate,
+} from '../../../web/pages/protocol/mqtt/template.schema';
+import { parseProtocolImport } from '../../../web/pages/protocol/protocol.schema';
 
 const point = {
     id: '00000000-0000-7000-8000-000000000001',

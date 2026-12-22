@@ -1,5 +1,5 @@
+import { Form } from 'antd';
 import { useState } from 'react';
-import { useForm } from '@/components/ui/form';
 import { validateForm } from '@/utils/validation';
 import { toRuleDto } from '../rules/rule_payload';
 import { syncRuleSchema } from '../sync.schema';
@@ -19,7 +19,7 @@ type RuleFormValues = Partial<Sync.RuleDto>;
 export function useRuleEditor() {
     const [editing, setEditing] = useState<Sync.RuleItem | null>(null);
     const [open, setOpen] = useState(false);
-    const [form] = useForm<RuleFormValues>();
+    const [form] = Form.useForm<RuleFormValues>();
     const save = useSyncRuleSave();
     function show(rule: Sync.RuleItem | null) {
         setEditing(rule);

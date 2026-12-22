@@ -1,10 +1,6 @@
-import { Button } from '@heroui/react/button';
+import { AutoComplete, Button, Form, Input, InputNumber, Select, Tag } from 'antd';
 import { useLayoutEffect, useMemo, useRef } from 'react';
 import { FormModal } from '@/components/form_modal';
-import { Field, FieldList, Form, useForm } from '@/components/ui/form';
-import { Input, NumberInput } from '@/components/ui/input';
-import { AutoComplete, Select } from '@/components/ui/select';
-import { StatusChip } from '@/components/ui/status';
 import { normalizeGroupName } from '@/utils/group_key';
 import { createUuid } from '@/utils/uuid';
 import type { ProtocolConfigItem } from '../protocol.types';
@@ -29,7 +25,7 @@ export function ResponseElementsModal({
     afterClose,
     saveMutation,
 }: ResponseElementsModalProps) {
-    const [form] = useForm();
+    const [form] = Form.useForm();
     const groupNames = useMemo(() => {
         const groups = new Set<string>();
         for (const element of [...(func?.elements || []), ...(func?.responseElements || [])]) {
@@ -100,14 +96,14 @@ export function ResponseElementsModal({
             width={900}
         >
             <div className="mb-4">
-                <StatusChip color="blue">下行功能码</StatusChip>
-                <span className="text-muted ml-2">
+                <Tag color="blue">下行功能码</Tag>
+                <span className="text-slate-500 ml-2">
                     配置设备应答报文的解析要素。设备收到下行指令后会返回应答报文，这里定义如何解析应答报文中的数据。
                 </span>
             </div>
 
-            <Form form={form}>
-                <FieldList name="responseElements">
+            <Form form={form} layout="vertical">
+                <Form.List name="responseElements">
                     {(fields, { add, remove, move }) => (
                         <>
                             <FormListCards
@@ -118,7 +114,7 @@ export function ResponseElementsModal({
                                     {
                                         label: '名称',
                                         render: (field) => (
-                                            <Field
+                                            <Form.Item
                                                 name={[field.name, 'name']}
                                                 rules={[
                                                     {
@@ -130,13 +126,16 @@ export function ResponseElementsModal({
                                                 className="!mb-0"
                                             >
                                                 <Input placeholder="要素名称" />
-                                            </Field>
+                                            </Form.Item>
                                         ),
                                     },
                                     {
                                         label: '分组',
                                         render: (field) => (
-                                            <Field name={[field.name, 'group']} className="!mb-0">
+                                            <Form.Item
+                                                name={[field.name, 'group']}
+                                                className="!mb-0"
+                                            >
                                                 <AutoComplete
                                                     allowClear
                                                     options={groupOptions.options}
@@ -145,13 +144,13 @@ export function ResponseElementsModal({
                                                     onOpenChange={groupOptions.onOpenChange}
                                                     onSearch={groupOptions.onSearch}
                                                 />
-                                            </Field>
+                                            </Form.Item>
                                         ),
                                     },
                                     {
                                         label: '定位方式',
                                         render: (field) => (
-                                            <Field
+                                            <Form.Item
                                                 name={[field.name, 'positionMode']}
                                                 initialValue="GUIDE"
                                                 className="!mb-0"
@@ -172,15 +171,15 @@ export function ResponseElementsModal({
                                                         )
                                                     }
                                                 />
-                                            </Field>
+                                            </Form.Item>
                                         ),
                                     },
                                     {
                                         label: '引导符 / 正文偏移',
                                         render: (field) => (
-                                            <Field noStyle shouldUpdate>
+                                            <Form.Item noStyle shouldUpdate>
                                                 {() => (
-                                                    <Field
+                                                    <Form.Item
                                                         name={[field.name, 'position']}
                                                         className="!mb-0"
                                                         rules={[
@@ -192,7 +191,7 @@ export function ResponseElementsModal({
                                                             field.name,
                                                             'positionMode',
                                                         ]) === 'OFFSET' ? (
-                                                            <NumberInput
+                                                            <InputNumber
                                                                 min={0}
                                                                 max={8388607}
                                                                 precision={0}
@@ -201,15 +200,15 @@ export function ResponseElementsModal({
                                                         ) : (
                                                             <Input placeholder="例如 3912" />
                                                         )}
-                                                    </Field>
+                                                    </Form.Item>
                                                 )}
-                                            </Field>
+                                            </Form.Item>
                                         ),
                                     },
                                     {
                                         label: '编码',
                                         render: (field) => (
-                                            <Field
+                                            <Form.Item
                                                 name={[field.name, 'encode']}
                                                 rules={[{ required: true, message: '必填' }]}
                                                 className="!mb-0"
@@ -220,43 +219,52 @@ export function ResponseElementsModal({
                                                         label: value,
                                                     }))}
                                                 />
-                                            </Field>
+                                            </Form.Item>
                                         ),
                                     },
                                     {
                                         label: '字节数',
                                         render: (field) => (
-                                            <Field
+                                            <Form.Item
                                                 name={[field.name, 'length']}
                                                 rules={[{ required: true, message: '必填' }]}
                                                 className="!mb-0"
                                             >
-                                                <NumberInput min={1} className="!w-full" />
-                                            </Field>
+                                                <InputNumber min={1} className="!w-full" />
+                                            </Form.Item>
                                         ),
                                     },
                                     {
                                         label: '单位',
                                         render: (field) => (
-                                            <Field name={[field.name, 'unit']} className="!mb-0">
+                                            <Form.Item
+                                                name={[field.name, 'unit']}
+                                                className="!mb-0"
+                                            >
                                                 <Input />
-                                            </Field>
+                                            </Form.Item>
                                         ),
                                     },
                                     {
                                         label: '小数位数',
                                         render: (field) => (
-                                            <Field name={[field.name, 'digits']} className="!mb-0">
-                                                <NumberInput min={0} max={7} className="!w-full" />
-                                            </Field>
+                                            <Form.Item
+                                                name={[field.name, 'digits']}
+                                                className="!mb-0"
+                                            >
+                                                <InputNumber min={0} max={7} className="!w-full" />
+                                            </Form.Item>
                                         ),
                                     },
                                     {
                                         label: '备注',
                                         render: (field) => (
-                                            <Field name={[field.name, 'remark']} className="!mb-0">
+                                            <Form.Item
+                                                name={[field.name, 'remark']}
+                                                className="!mb-0"
+                                            >
                                                 <Input />
-                                            </Field>
+                                            </Form.Item>
                                         ),
                                     },
                                     {
@@ -264,8 +272,9 @@ export function ResponseElementsModal({
                                         action: true,
                                         render: (field) => (
                                             <Button
-                                                variant="danger-soft"
-                                                onPress={() => remove(field.name)}
+                                                type="link"
+                                                danger
+                                                onClick={() => remove(field.name)}
                                             >
                                                 删除
                                             </Button>
@@ -274,8 +283,8 @@ export function ResponseElementsModal({
                                 ]}
                             />
                             <Button
-                                variant="outline"
-                                onPress={() =>
+                                type="dashed"
+                                onClick={() =>
                                     add({
                                         id: createUuid(),
                                         name: '',
@@ -286,14 +295,14 @@ export function ResponseElementsModal({
                                         digits: 0,
                                     })
                                 }
-                                fullWidth
-                                className="border-dashed mt-3"
+                                block
+                                className="mt-3"
                             >
                                 + 添加应答要素
                             </Button>
                         </>
                     )}
-                </FieldList>
+                </Form.List>
             </Form>
         </FormModal>
     );

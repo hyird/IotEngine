@@ -1,7 +1,7 @@
+import { Empty, Result, Spin } from 'antd';
 import { format } from 'echarts/core';
 import type { ReactNode } from 'react';
 import { useEffect, useMemo, useState } from 'react';
-import { EmptyState, Loading, Result } from '@/components/ui/feedback';
 import { formatDateTime } from '@/utils/date_time';
 import type { Device } from '../device.types';
 import { useDeviceHistoryRange } from './history.service';
@@ -221,9 +221,9 @@ export const DeviceHistoryChart = ({
     } else if (!data) {
         content = null;
     } else if (!records.length) {
-        content = <EmptyState description="当前时间范围暂无历史数据" />;
+        content = <Empty description="当前时间范围暂无历史数据" />;
     } else if (!points.length) {
-        content = <EmptyState description="当前时间范围没有可绘制的数值或开关量点位" />;
+        content = <Empty description="当前时间范围没有可绘制的数值或开关量点位" />;
     } else {
         content = (
             <TimeSeriesChart
@@ -236,11 +236,14 @@ export const DeviceHistoryChart = ({
     }
     return (
         <div className="flex min-h-0 flex-1 flex-col">
-            <Loading spinning={isFetching} wrapperClassName="min-h-0 flex-1">
+            <Spin
+                spinning={isFetching}
+                wrapperClassName="min-h-0 flex-1 [&>.ant-spin-container]:h-full"
+            >
                 <div className="flex h-full min-h-[320px] items-center justify-center">
                     {content}
                 </div>
-            </Loading>
+            </Spin>
         </div>
     );
 };

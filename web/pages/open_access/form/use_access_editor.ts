@@ -1,10 +1,10 @@
+import { Form, type FormInstance } from 'antd';
 import { useState } from 'react';
-import { type FormInstance, useForm } from '@/components/ui/form';
 
 export function useAccessEditor<Item, Values extends object>(
     initialValues: (item: Item | null) => Parameters<FormInstance<Values>['setFieldsValue']>[0]
 ) {
-    const [form] = useForm<Values>();
+    const [form] = Form.useForm<Values>();
     const [editing, setEditing] = useState<Item | null>(null);
     const [open, setOpen] = useState(false);
     function show(item: Item | null) {

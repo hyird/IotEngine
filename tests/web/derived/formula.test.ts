@@ -13,7 +13,7 @@ import {
     formulaLevel,
     formulaOperatorRank,
     formulaVariables,
-} from '@/utils/formula';
+} from '../../../web/utils/formula';
 
 const issue = (text: string, variables: readonly string[] = ['x']) =>
     findFormulaIssue(text, variables);

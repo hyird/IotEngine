@@ -1,8 +1,6 @@
+import { Divider, Form, Select } from 'antd';
 import { useLayoutEffect, useRef } from 'react';
 import { FormModal } from '@/components/form_modal';
-import { Field, Form, useForm } from '@/components/ui/form';
-import { SectionDivider } from '@/components/ui/panel';
-import { Select } from '@/components/ui/select';
 import type { ProtocolConfigItem } from '../protocol.types';
 import type { DeviceModalProps } from '../shared/device_modal';
 import { buildDeviceTypeBasicConfig } from '../shared/device_type';
@@ -23,7 +21,7 @@ export function Sl651DeviceTypeModal({
     afterClose,
     saveMutation,
 }: Sl651DeviceTypeModalProps) {
-    const [form] = useForm();
+    const [form] = Form.useForm();
     const prevOpenRef = useRef(false);
     useLayoutEffect(() => {
         const wasOpen = prevOpenRef.current;
@@ -62,12 +60,12 @@ export function Sl651DeviceTypeModal({
             confirmLoading={saveMutation.isPending}
             forceRender
         >
-            <Form form={form} initialValues={getSl651DeviceTypeFormValues()}>
+            <Form form={form} layout="vertical" initialValues={getSl651DeviceTypeFormValues()}>
                 <DeviceTypeBasicSettings {...DEVICE_TYPE_BASIC_CAPABILITIES.SL651} />
-                <SectionDivider plain className="!my-4">
+                <Divider titlePlacement="start" plain className="!my-4">
                     协议参数
-                </SectionDivider>
-                <Field
+                </Divider>
+                <Form.Item
                     label="应答模式"
                     name="responseMode"
                     rules={[{ required: true, message: '请选择应答模式' }]}
@@ -80,7 +78,7 @@ export function Sl651DeviceTypeModal({
                             { value: 'M4', label: 'M4 - 查询/响应' },
                         ]}
                     />
-                </Field>
+                </Form.Item>
             </Form>
         </FormModal>
     );

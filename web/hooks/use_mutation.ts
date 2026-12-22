@@ -1,4 +1,3 @@
-import { toast } from '@heroui/react/toast';
 /**
  * 通用 Mutation Hook
  */
@@ -8,6 +7,7 @@ import {
     useQueryClient,
     useMutation as useReactMutation,
 } from '@tanstack/react-query';
+import { App } from 'antd';
 
 interface MutationOptions<TData, TVariables> {
     mutationFn: (variables: TVariables) => Promise<TData>;
@@ -22,6 +22,7 @@ export function useMutationWithMessage<TData = void, TVariables = void>(
     options: MutationOptions<TData, TVariables>
 ) {
     const queryClient = useQueryClient();
+    const { message } = App.useApp();
 
     return useReactMutation({
         mutationFn: options.mutationFn,
@@ -31,7 +32,7 @@ export function useMutationWithMessage<TData = void, TVariables = void>(
                     typeof options.successMessage === 'function'
                         ? options.successMessage(data, variables)
                         : options.successMessage;
-                toast.success(msg);
+                message.success(msg);
             }
 
             if (options.invalidateKeys?.length) {
@@ -50,7 +51,7 @@ export function useMutationWithMessage<TData = void, TVariables = void>(
                     typeof options.errorMessage === 'function'
                         ? options.errorMessage(error)
                         : options.errorMessage;
-                toast.danger(msg);
+                message.error(msg);
             }
 
             options.onError?.(error, variables);
@@ -71,6 +72,7 @@ export function useSaveMutation<TData, TCreateData, TUpdateData>(
     options: SaveMutationOptions<TData, TCreateData, TUpdateData>
 ) {
     const queryClient = useQueryClient();
+    const { message } = App.useApp();
 
     return useReactMutation({
         mutationFn: async (data: TData & { id?: string }): Promise<void> => {
@@ -84,7 +86,7 @@ export function useSaveMutation<TData, TCreateData, TUpdateData>(
             const isUpdate = !!(variables as TData & { id?: string }).id;
             const successMsg = isUpdate ? options.updateMessage : options.createMessage;
             if (successMsg) {
-                toast.success(successMsg);
+                message.success(successMsg);
             }
 
             if (options.invalidateKeys?.length) {

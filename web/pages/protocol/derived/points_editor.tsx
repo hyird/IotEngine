@@ -1,16 +1,22 @@
-import { Button } from '@heroui/react/button';
-import { toast } from '@heroui/react/toast';
+import {
+    Alert,
+    App,
+    AutoComplete,
+    Button,
+    Card,
+    Divider,
+    Form,
+    Input,
+    InputNumber,
+    Radio,
+    Select,
+    Space,
+} from 'antd';
 import { type Ref, useImperativeHandle, useMemo, useState } from 'react';
 import { FormModal } from '@/components/form_modal';
 import { FormulaEditor } from '@/components/formula_editor';
 import { HelpTip } from '@/components/help_tip';
 import { SortableGroupList } from '@/components/sortable_group_list';
-import { RadioGroup } from '@/components/ui/choice';
-import { Notice } from '@/components/ui/feedback';
-import { Field, FieldList, Form, useForm, useWatch } from '@/components/ui/form';
-import { Input, NumberInput } from '@/components/ui/input';
-import { Panel, SectionDivider } from '@/components/ui/panel';
-import { AutoComplete, Select } from '@/components/ui/select';
 import {
     DERIVED_DATA_TYPES,
     type DerivedPoint,
@@ -53,13 +59,14 @@ export function DerivedPointsEditor({
     saving,
     onSave,
 }: DerivedPointsEditorProps) {
-    const [form] = useForm<DerivedPoint>();
+    const { message } = App.useApp();
+    const [form] = Form.useForm<DerivedPoint>();
     const [editing, setEditing] = useState(false);
-    const kind = useWatch('kind', form);
-    const unitMode = useWatch('unitMode', form);
-    const dataType = useWatch('dataType', form) as DerivedPoint['dataType'];
-    const inputs = useWatch('inputs', form) as DerivedPoint['inputs'] | undefined;
-    const currentId = useWatch('id', form);
+    const kind = Form.useWatch('kind', form);
+    const unitMode = Form.useWatch('unitMode', form);
+    const dataType = Form.useWatch('dataType', form) as DerivedPoint['dataType'];
+    const inputs = Form.useWatch('inputs', form) as DerivedPoint['inputs'] | undefined;
+    const currentId = Form.useWatch('id', form);
     const options = useMemo(
         () => [
             ...sourceOptions,
@@ -124,7 +131,7 @@ export function DerivedPointsEditor({
                     errors: [issue.message],
                 }))
             );
-            toast.danger(result.error.issues[0]?.message ?? '配置无效');
+            message.error(result.error.issues[0]?.message ?? '配置无效');
             return;
         }
         const saved = result.data;
@@ -146,6 +153,7 @@ export function DerivedPointsEditor({
         >
             <Form
                 form={form}
+                layout="vertical"
                 disabled={!editable || saving}
                 onValuesChange={(changed: Partial<DerivedPoint>) => {
                     if (changed.dataType) {
@@ -170,17 +178,17 @@ export function DerivedPointsEditor({
                     invalidateTest();
                 }}
             >
-                <Field name="id" hidden>
+                <Form.Item name="id" hidden>
                     <Input />
-                </Field>
-                <Field name="valueType" hidden>
+                </Form.Item>
+                <Form.Item name="valueType" hidden>
                     <Input />
-                </Field>
+                </Form.Item>
                 <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
-                    <Field name="name" label="名称" rules={[{ required: true }]}>
+                    <Form.Item name="name" label="名称" rules={[{ required: true }]}>
                         <Input maxLength={100} />
-                    </Field>
-                    <Field
+                    </Form.Item>
+                    <Form.Item
                         name="group"
                         label="分组"
                         tooltip="选择已有组或输入新组；留空为未分组，也可拖动到其他组"
@@ -193,25 +201,25 @@ export function DerivedPointsEditor({
                                 (option?.value ?? '').toLowerCase().includes(input.toLowerCase())
                             }
                         />
-                    </Field>
-                    <Field name="unitMode" label="单位方式">
+                    </Form.Item>
+                    <Form.Item name="unitMode" label="单位方式">
                         <Select
                             options={[
                                 { value: 'fixed', label: '固定单位' },
                                 { value: 'conditional', label: '条件单位' },
                             ]}
                         />
-                    </Field>
-                    <Field
+                    </Form.Item>
+                    <Form.Item
                         name="unit"
                         label={unitMode === 'conditional' ? '默认单位（均不匹配时）' : '单位'}
                     >
                         <Input maxLength={32} />
-                    </Field>
-                    <Field name="kind" label="计算方式">
+                    </Form.Item>
+                    <Form.Item name="kind" label="计算方式">
                         <Select options={KIND_OPTIONS} />
-                    </Field>
-                    <Field
+                    </Form.Item>
+                    <Form.Item
                         name="dataType"
                         label="数据类型"
                         rules={[{ required: true }]}
@@ -229,31 +237,31 @@ export function DerivedPointsEditor({
                                 disabled: value === 'BOOL' && kind !== 'expression',
                             }))}
                         />
-                    </Field>
+                    </Form.Item>
                     {dataType && isDerivedInteger(dataType) && (
-                        <Field
+                        <Form.Item
                             name="rounding"
                             label="小数处理"
                             tooltip="先处理小数再检查范围；四舍五入的半值远离零（-1.5 → -2），截断向零（-1.9 → -1）。公式仍采用 double 精度。"
                         >
-                            <RadioGroup
+                            <Radio.Group
                                 options={[
                                     { value: 'round', label: '四舍五入' },
                                     { value: 'truncate', label: '向零截断' },
                                 ]}
                             />
-                        </Field>
+                        </Form.Item>
                     )}
                 </div>
-                <FieldList name="inputs">
+                <Form.List name="inputs">
                     {(fields, { add, remove }) => (
                         <div className="mb-4">
-                            <div className="mb-2 grid grid-cols-[100px_minmax(0,1fr)_56px] gap-2 text-sm text-secondary">
+                            <div className="mb-2 grid grid-cols-[100px_minmax(0,1fr)_56px] gap-2 text-sm text-slate-700">
                                 <span>
-                                    <span className="mr-1 text-danger">*</span>变量名
+                                    <span className="mr-1 text-red-500">*</span>变量名
                                 </span>
                                 <span>
-                                    <span className="mr-1 text-danger">*</span>输入点位
+                                    <span className="mr-1 text-red-500">*</span>输入点位
                                 </span>
                                 <span />
                             </div>
@@ -262,55 +270,54 @@ export function DerivedPointsEditor({
                                     key={field.key}
                                     className="grid grid-cols-[100px_minmax(0,1fr)_auto] items-start gap-2"
                                 >
-                                    <Field
+                                    <Form.Item
                                         name={[field.name, 'alias']}
                                         className="!mb-3"
                                         rules={[{ required: true, message: '请输入变量名' }]}
                                     >
                                         <Input placeholder="x1" />
-                                    </Field>
-                                    <Field
+                                    </Form.Item>
+                                    <Form.Item
                                         name={[field.name, 'pointId']}
                                         className="!mb-3"
                                         rules={[{ required: true, message: '请选择输入点位' }]}
                                     >
                                         <Select
                                             showSearch
+                                            optionFilterProp="label"
                                             placeholder="选择输入点位"
                                             options={options}
                                         />
-                                    </Field>
+                                    </Form.Item>
                                     <Button
-                                        variant="outline"
-                                        isDisabled={fields.length <= 1}
-                                        onPress={() => remove(field.name)}
+                                        disabled={fields.length <= 1}
+                                        onClick={() => remove(field.name)}
                                     >
                                         移除
                                     </Button>
                                 </div>
                             ))}
                             <Button
-                                variant="outline"
-                                isDisabled={fields.length >= 16}
-                                onPress={() => add({ alias: `x${fields.length + 1}`, pointId: '' })}
+                                disabled={fields.length >= 16}
+                                onClick={() => add({ alias: `x${fields.length + 1}`, pointId: '' })}
                             >
                                 添加输入
                             </Button>
                         </div>
                     )}
-                </FieldList>
+                </Form.List>
                 {kind !== 'expression' && (
-                    <Field name="sourceAlias" label="窗口计算输入" rules={[{ required: true }]}>
+                    <Form.Item name="sourceAlias" label="窗口计算输入" rules={[{ required: true }]}>
                         <Select
                             options={(inputs ?? []).map((input) => ({
                                 value: input.alias,
                                 label: input.alias,
                             }))}
                         />
-                    </Field>
+                    </Form.Item>
                 )}
                 {kind === 'expression' ? (
-                    <Field
+                    <Form.Item
                         name="expression"
                         label="计算公式"
                         dependencies={['inputs']}
@@ -326,34 +333,34 @@ export function DerivedPointsEditor({
                             test={testFormula('expression')}
                             edgeFirmwareNotice
                         />
-                    </Field>
+                    </Form.Item>
                 ) : (
-                    <Field
+                    <Form.Item
                         name="windowSeconds"
                         label="滑动窗口（秒）"
                         rules={[{ required: true }]}
                         tooltip="平均值采用窗口内有效采样的算术平均。"
                     >
-                        <NumberInput min={1} max={86400} className="w-full" />
-                    </Field>
+                        <InputNumber min={1} max={86400} className="w-full" />
+                    </Form.Item>
                 )}
-                <Field
+                <Form.Item
                     name="maxAgeSeconds"
                     label="输入有效期（秒）"
                     rules={[{ required: true }]}
                     tooltip="输入缺失或超时，结果显示无效，不按 0 计算。"
                 >
-                    <NumberInput min={1} max={86400} className="w-full" />
-                </Field>
+                    <InputNumber min={1} max={86400} className="w-full" />
+                </Form.Item>
                 {unitMode === 'conditional' && (
                     <>
-                        <SectionDivider>
+                        <Divider titlePlacement="start">
                             <span className="inline-flex items-center gap-1.5">
                                 单位条件
                                 <HelpTip title="按顺序使用第一条成立的条件；单位切换不自动换算数值，需要在数值公式中处理。" />
                             </span>
-                        </SectionDivider>
-                        <FieldList name="unitRules">
+                        </Divider>
+                        <Form.List name="unitRules">
                             {(fields, { add, remove, move }) => (
                                 <>
                                     <div className="mb-3">
@@ -380,24 +387,23 @@ export function DerivedPointsEditor({
                                                 invalidateTest();
                                             }}
                                             renderItem={(field, dragHandle, index) => (
-                                                <Panel
+                                                <Card
                                                     size="small"
                                                     title={`条件 ${index + 1}`}
                                                     extra={
-                                                        <div className="inline-flex items-center gap-2">
+                                                        <Space>
                                                             {dragHandle}
                                                             <Button
-                                                                variant="outline"
-                                                                size="sm"
-                                                                isDisabled={!editable || saving}
-                                                                onPress={() => remove(field.name)}
+                                                                size="small"
+                                                                disabled={!editable || saving}
+                                                                onClick={() => remove(field.name)}
                                                             >
                                                                 移除
                                                             </Button>
-                                                        </div>
+                                                        </Space>
                                                     }
                                                 >
-                                                    <Field
+                                                    <Form.Item
                                                         name={[field.name, 'condition']}
                                                         label="条件表达式"
                                                         dependencies={['inputs']}
@@ -414,8 +420,8 @@ export function DerivedPointsEditor({
                                                             edgeFirmwareNotice
                                                             test={testFormula('condition')}
                                                         />
-                                                    </Field>
-                                                    <Field
+                                                    </Form.Item>
+                                                    <Form.Item
                                                         name={[field.name, 'unit']}
                                                         label="匹配时单位"
                                                     >
@@ -423,25 +429,24 @@ export function DerivedPointsEditor({
                                                             aria-label={`条件 ${index + 1} 匹配时单位`}
                                                             maxLength={32}
                                                         />
-                                                    </Field>
-                                                </Panel>
+                                                    </Form.Item>
+                                                </Card>
                                             )}
                                         />
                                     </div>
                                     <Button
-                                        variant="outline"
-                                        isDisabled={!editable || saving || fields.length >= 8}
-                                        onPress={() => add({ condition: '', unit: '' })}
+                                        disabled={!editable || saving || fields.length >= 8}
+                                        onClick={() => add({ condition: '', unit: '' })}
                                     >
                                         添加单位条件
                                     </Button>
                                 </>
                             )}
-                        </FieldList>
+                        </Form.List>
                     </>
                 )}
                 {(kind === 'expression' || unitMode === 'conditional') && (
-                    <Panel
+                    <Card
                         size="small"
                         title={
                             <span className="inline-flex items-center gap-1.5">
@@ -460,7 +465,7 @@ export function DerivedPointsEditor({
                                         className="flex flex-col gap-1"
                                     >
                                         <span>{alias || '未命名变量'} 的测试值</span>
-                                        <NumberInput
+                                        <InputNumber
                                             id={`expression-test-${currentId}-${alias}`}
                                             aria-label={`${alias || '未命名变量'} 的测试值`}
                                             value={testValues[alias] ?? null}
@@ -477,17 +482,12 @@ export function DerivedPointsEditor({
                                 )
                             )}
                         </div>
-                        <Button
-                            variant="outline"
-                            className="mt-3"
-                            isPending={testing}
-                            onPress={checkExpression}
-                        >
+                        <Button className="mt-3" loading={testing} onClick={checkExpression}>
                             试算公式
                         </Button>
                         {testResult && (
                             <div role="status" aria-live="polite">
-                                <Notice
+                                <Alert
                                     className="mt-3"
                                     showIcon
                                     type={testResult.ok ? 'success' : 'error'}
@@ -495,7 +495,7 @@ export function DerivedPointsEditor({
                                 />
                             </div>
                         )}
-                    </Panel>
+                    </Card>
                 )}
                 <PointAccessFields />
             </Form>

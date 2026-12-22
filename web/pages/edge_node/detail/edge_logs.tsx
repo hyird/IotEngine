@@ -1,10 +1,7 @@
-import { Button } from '@heroui/react/button';
-import { RefreshCw } from 'lucide-react';
+import { ReloadOutlined } from '@ant-design/icons';
+import { Button, Empty, Flex, Select, Space, Table, Tag } from 'antd';
+import type { ColumnsType } from 'antd/es/table';
 import { useContext } from 'react';
-import { type ColumnsType, DataTable } from '@/components/ui/data_table';
-import { EmptyState } from '@/components/ui/feedback';
-import { Select } from '@/components/ui/select';
-import { StatusChip } from '@/components/ui/status';
 import { formatDateTime } from '@/utils/date_time';
 import { EdgeDetailTableStickyContext } from '../detail/edge_detail_context';
 import type { Edge } from '../edge_node.types';
@@ -18,7 +15,7 @@ const logColors: Record<string, string> = {
 };
 
 function logLevelTag(level: string) {
-    return <StatusChip color={logColors[level] ?? 'default'}>{level || '-'}</StatusChip>;
+    return <Tag color={logColors[level] ?? 'default'}>{level || '-'}</Tag>;
 }
 
 const logColumns: ColumnsType<Edge.LogLine> = [
@@ -50,15 +47,15 @@ export function EdgeLogs({
 }) {
     const sticky = useContext(EdgeDetailTableStickyContext);
     return !detail.status.online ? (
-        <EmptyState description="节点当前离线，无法读取运行事件" />
+        <Empty description="节点当前离线，无法读取运行事件" />
     ) : !detail.capability.logs ? (
-        <EmptyState
+        <Empty
             description={`节点代理 ${detail.softwareVersion || '当前版本'} 过旧，请升级至 0.3.70 后查看运行事件`}
         />
     ) : (
         <>
-            <div className="flex items-center justify-between gap-3 mb-3">
-                <div className="inline-flex items-center gap-2">
+            <Flex justify="space-between" align="center" gap={12} className="mb-3">
+                <Space>
                     <Select<Edge.LogSetting>
                         className="w-[140px]"
                         placeholder="日志级别"
@@ -90,17 +87,16 @@ export function EdgeLogs({
                             { value: 'error', label: 'error' },
                         ]}
                     />
-                </div>
+                </Space>
                 <Button
-                    variant="outline"
-                    isPending={logs.loading}
-                    onPress={() => void logs.refresh()}
+                    icon={<ReloadOutlined />}
+                    loading={logs.loading}
+                    onClick={() => void logs.refresh()}
                 >
-                    <RefreshCw size="1em" />
                     刷新
                 </Button>
-            </div>
-            <DataTable
+            </Flex>
+            <Table
                 rowKey={(item, index) => `${item.time}-${item.source}-${index ?? 0}`}
                 size="small"
                 pagination={false}

@@ -1,5 +1,5 @@
-import { Button } from '@heroui/react/button';
-import { Notice } from '@/components/ui/feedback';
+import { Alert, Button } from 'antd';
+
 export function LiveQueryError({
     error,
     retry,
@@ -11,14 +11,14 @@ export function LiveQueryError({
 }) {
     if (!error) return null;
     return (
-        <Notice
+        <Alert
             className="mb-3 shrink-0"
             type="error"
             showIcon
             title="实时连接已断开"
             description={error.message}
             action={
-                <Button variant="outline" isPending={loading} onPress={() => void retry()}>
+                <Button loading={loading} onClick={() => void retry()}>
                     重新连接
                 </Button>
             }

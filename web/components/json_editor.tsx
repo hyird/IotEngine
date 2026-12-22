@@ -1,9 +1,8 @@
 import { json, jsonLanguage, jsonParseLinter } from '@codemirror/lang-json';
 import { type Diagnostic, forEachDiagnostic, linter, lintGutter } from '@codemirror/lint';
-import { Button } from '@heroui/react/button';
 import CodeMirror, { EditorView, keymap, type ViewUpdate } from '@uiw/react-codemirror';
+import { Button, theme } from 'antd';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { editorThemeTokens } from '@/config/theme';
 import { formatJson } from '@/utils/json';
 
 const basicSetup = { lineNumbers: true, foldGutter: true, highlightActiveLine: true };
@@ -30,7 +29,7 @@ export function JsonEditor({
     format = formatJson,
     onSelectionChange,
 }: JsonEditorProps) {
-    const token = editorThemeTokens;
+    const { token } = theme.useToken();
     const editor = useRef<EditorView | null>(null);
     useEffect(
         () => () => {
@@ -129,7 +128,13 @@ export function JsonEditor({
                 '.cm-content': { fontFamily: 'ui-monospace, SFMono-Regular, Consolas, monospace' },
                 '.cm-scroller': { overflow: 'auto' },
             }),
-        []
+        [
+            token.colorBgContainer,
+            token.colorBorder,
+            token.colorFillQuaternary,
+            token.colorText,
+            token.colorTextSecondary,
+        ]
     );
     const update = useCallback(
         (change: ViewUpdate) => {
@@ -162,14 +167,13 @@ export function JsonEditor({
     );
     return (
         <div className="min-w-0">
-            <div className="mb-2 flex items-center justify-between gap-2 text-xs text-muted">
+            <div className="mb-2 flex items-center justify-between gap-2 text-xs text-slate-500">
                 <span>JSON · 自动缩进与折叠 · 粘贴或离开编辑区时格式化</span>
                 {!readOnly && (
                     <Button
-                        variant="outline"
-                        size="sm"
+                        size="small"
                         aria-label={`${label}格式化`}
-                        onPress={() => {
+                        onClick={() => {
                             if (editor.current) formatDocument(editor.current);
                         }}
                     >
@@ -177,7 +181,7 @@ export function JsonEditor({
                     </Button>
                 )}
             </div>
-            <div className="overflow-hidden rounded border border-separator">
+            <div className="overflow-hidden rounded border border-slate-200">
                 <CodeMirror
                     value={value}
                     height={height}
@@ -196,7 +200,7 @@ export function JsonEditor({
                 />
             </div>
             {errors.length > 0 && (
-                <div role="alert" className="mt-2 space-y-1 text-xs text-danger">
+                <div role="alert" className="mt-2 space-y-1 text-xs text-red-600">
                     {errors.map((error) => (
                         <button
                             type="button"

@@ -1,12 +1,8 @@
-import { Button } from '@heroui/react/button';
+import { PlusOutlined } from '@ant-design/icons';
 import type { UseMutationResult } from '@tanstack/react-query';
-import { Plus } from 'lucide-react';
+import { Button, Form, Input, InputNumber, Select, Spin } from 'antd';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { FormModal } from '@/components/form_modal';
-import { Loading } from '@/components/ui/feedback';
-import { Field, Form, useForm, useWatch } from '@/components/ui/form';
-import { Input, NumberInput, TextArea } from '@/components/ui/input';
-import { Select } from '@/components/ui/select';
 import { useDeviceConfigurationList } from '../../device/device.service';
 import { protocolPointOptions, useProtocolConfigDetail } from '../../protocol/protocol.service';
 import {
@@ -97,7 +93,7 @@ export function AlertRuleFormModal({
     onClose,
     afterClose,
 }: AlertRuleFormModalProps) {
-    const [form] = useForm<AlertRuleFormValues>();
+    const [form] = Form.useForm<AlertRuleFormValues>();
     const [conditions, setConditions] = useState<EditableCondition[]>([]);
     const [protocolType, setProtocolType] = useState<ProtocolType | ''>('');
     const prevOpenRef = useRef(false);
@@ -112,7 +108,7 @@ export function AlertRuleFormModal({
         [allDevices, protocolType]
     );
     // 监听选中的设备 ID
-    const selectedDeviceId = useWatch('device_id', form);
+    const selectedDeviceId = Form.useWatch('device_id', form);
     // 从设备静态数据中获取协议配置 ID
     const selectedDevice = allDevices.find((d) => d.id === selectedDeviceId);
     const protocolConfigId = selectedDevice?.protocol_config_id;
@@ -215,49 +211,50 @@ export function AlertRuleFormModal({
             confirmLoading={saveMutation.isPending}
             destroyOnHidden
         >
-            <Form<AlertRuleFormValues> form={form} onFinish={onFinish}>
-                <Field name="id" hidden>
+            <Form<AlertRuleFormValues> form={form} layout="vertical" onFinish={onFinish}>
+                <Form.Item name="id" hidden>
                     <Input />
-                </Field>
+                </Form.Item>
 
-                <Field
+                <Form.Item
                     label="规则名称"
                     name="name"
                     rules={[{ required: true, message: '请输入规则名称' }]}
                 >
                     <Input placeholder="如：水位超高告警" />
-                </Field>
+                </Form.Item>
 
                 <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-[160px_minmax(0,1fr)]">
-                    <Field label="协议类型">
+                    <Form.Item label="协议类型">
                         <Select
                             value={protocolType || undefined}
                             onChange={(v) => {
                                 protocolTouchedRef.current = true;
-                                setProtocolType(v ?? '');
+                                setProtocolType(v);
                                 form.setFieldValue('device_id', undefined);
                             }}
                             allowClear
                             placeholder="全部协议"
                             options={PROTOCOL_TYPE_OPTIONS}
                         />
-                    </Field>
+                    </Form.Item>
 
-                    <Field
+                    <Form.Item
                         label="关联设备"
                         name="device_id"
                         rules={[{ required: true, message: '请选择关联设备' }]}
                     >
                         <Select
                             showSearch
+                            optionFilterProp="label"
                             placeholder="搜索并选择设备"
                             options={filteredDevices.map((d) => ({ label: d.name, value: d.id }))}
                         />
-                    </Field>
+                    </Form.Item>
                 </div>
 
                 <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
-                    <Field label="严重级别" name="severity">
+                    <Form.Item label="严重级别" name="severity">
                         <Select
                             options={[
                                 { value: 'critical', label: '严重' },
@@ -265,16 +262,16 @@ export function AlertRuleFormModal({
                                 { value: 'info', label: '信息' },
                             ]}
                         />
-                    </Field>
+                    </Form.Item>
 
-                    <Field label="条件逻辑" name="logic">
+                    <Form.Item label="条件逻辑" name="logic">
                         <Select
                             options={[
                                 { value: 'and', label: '全部满足 (AND)' },
                                 { value: 'or', label: '任一满足 (OR)' },
                             ]}
                         />
-                    </Field>
+                    </Form.Item>
                 </div>
 
                 <div className="mb-4">
@@ -282,21 +279,20 @@ export function AlertRuleFormModal({
                         <span className="font-medium">
                             告警条件
                             {isLoadingConfig && selectedDeviceId && (
-                                <Loading size="small" className="ml-2" />
+                                <Spin size="small" className="ml-2" />
                             )}
                         </span>
                         <Button
-                            className="border-dashed"
-                            variant="outline"
-                            size="sm"
-                            onPress={addCondition}
+                            type="dashed"
+                            size="small"
+                            icon={<PlusOutlined />}
+                            onClick={addCondition}
                         >
-                            <Plus size="1em" />
                             添加条件
                         </Button>
                     </div>
                     {conditions.length === 0 && (
-                        <div className="text-muted text-center py-4 border border-dashed rounded">
+                        <div className="text-slate-400 text-center py-4 border border-dashed rounded">
                             暂无条件，请点击"添加条件"
                         </div>
                     )}
@@ -312,22 +308,22 @@ export function AlertRuleFormModal({
                 </div>
 
                 <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
-                    <Field label="冷却时间" name="silence_duration">
-                        <NumberInput min={0} max={86400} suffix="秒" className="w-full" />
-                    </Field>
+                    <Form.Item label="冷却时间" name="silence_duration">
+                        <InputNumber min={0} max={86400} suffix="秒" className="w-full" />
+                    </Form.Item>
 
-                    <Field label="状态" name="status">
+                    <Form.Item label="状态" name="status">
                         <Select
                             options={[
                                 { value: 'enabled', label: '启用' },
                                 { value: 'disabled', label: '禁用' },
                             ]}
                         />
-                    </Field>
+                    </Form.Item>
                 </div>
 
                 <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
-                    <Field label="恢复策略" name="recovery_condition">
+                    <Form.Item label="恢复策略" name="recovery_condition">
                         <Select
                             options={[
                                 { value: 'reverse', label: '条件反向恢复' },
@@ -337,16 +333,16 @@ export function AlertRuleFormModal({
                                 { value: 'auto_3600', label: '自动恢复 (1小时)' },
                             ]}
                         />
-                    </Field>
+                    </Form.Item>
 
-                    <Field label="恢复等待" name="recovery_wait_seconds">
-                        <NumberInput min={0} max={86400} suffix="秒" className="w-full" />
-                    </Field>
+                    <Form.Item label="恢复等待" name="recovery_wait_seconds">
+                        <InputNumber min={0} max={86400} suffix="秒" className="w-full" />
+                    </Form.Item>
                 </div>
 
-                <Field label="备注" name="remark">
-                    <TextArea rows={2} placeholder="可选备注" />
-                </Field>
+                <Form.Item label="备注" name="remark">
+                    <Input.TextArea rows={2} placeholder="可选备注" />
+                </Form.Item>
             </Form>
         </FormModal>
     );

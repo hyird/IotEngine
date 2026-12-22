@@ -1,12 +1,7 @@
-import { Button } from '@heroui/react/button';
-import { CircleHelp, Plus, RefreshCw } from 'lucide-react';
+import { PlusOutlined, QuestionCircleOutlined, ReloadOutlined } from '@ant-design/icons';
+import { Button, Grid, Input, Result, Space, Tabs, Tag } from 'antd';
 import { useState } from 'react';
 import { PageContainer } from '@/components/page_container';
-import { Result } from '@/components/ui/feedback';
-import { SearchInput } from '@/components/ui/input';
-import { StatusChip } from '@/components/ui/status';
-import { PageTabs } from '@/components/ui/tabs';
-import { useBreakpoint } from '@/hooks/use_breakpoint';
 import { usePermissions } from '@/hooks/use_permission';
 import { AccessKeyFormModal } from './keys/access_key_form_modal';
 import { AccessKeysSection } from './keys/access_keys_section';
@@ -27,13 +22,14 @@ const TAB_LOG = 'access-log';
 const TAB_MQTT = 'mqtt';
 
 function AccessContent() {
+    const screens = Grid.useBreakpoint();
     const { has } = usePermissions();
     const [activeTab, setActiveTab] = useState(TAB_WEBHOOK);
     const [usageModalOpen, setUsageModalOpen] = useState(false);
     const canAdd = has('iot:open-access:add');
     const canEdit = has('iot:open-access:edit');
     const canDelete = has('iot:open-access:delete');
-    const fixedActions = useBreakpoint('md');
+    const fixedActions = Boolean(screens.md);
     const keys = useAccessKeys(activeTab === TAB_LOG);
     const { accessKeys, deviceMap } = keys;
     const webhooks = useWebhooks(activeTab === TAB_WEBHOOK, accessKeys);
@@ -56,13 +52,11 @@ function AccessContent() {
                     <div className="flex flex-wrap items-center gap-2">
                         <h3 className="m-0 text-base font-medium">开放接入</h3>
                         {activeTab === TAB_WEBHOOK && (
-                            <StatusChip color="processing">
-                                设备范围继承调用配置，不单独配置
-                            </StatusChip>
+                            <Tag color="processing">设备范围继承调用配置，不单独配置</Tag>
                         )}
                     </div>
-                    <div className="inline-flex flex-wrap items-center gap-2">
-                        <SearchInput
+                    <Space wrap>
+                        <Input.Search
                             allowClear
                             value={active.keyword}
                             placeholder={placeholder}
@@ -70,52 +64,54 @@ function AccessContent() {
                             className="w-full sm:w-[320px]"
                         />
                         <Button
-                            variant="outline"
-                            isPending={
+                            icon={<ReloadOutlined />}
+                            loading={
                                 keys.query.isFetching ||
                                 webhooks.query.isFetching ||
                                 mqtt.query.isFetching ||
                                 logs.query.isFetching
                             }
-                            onPress={() => {
+                            onClick={() => {
                                 void keys.query.refetch();
                                 void active.query.refetch();
                             }}
                         >
-                            <RefreshCw size="1em" />
                             刷新
                         </Button>
-                        <Button variant="outline" onPress={() => setUsageModalOpen(true)}>
-                            <CircleHelp size="1em" />
+                        <Button
+                            icon={<QuestionCircleOutlined />}
+                            onClick={() => setUsageModalOpen(true)}
+                        >
                             使用说明
                         </Button>
                         {canAdd && (
-                            <Button onPress={() => keys.editor.show(null)}>
-                                <Plus size="1em" />
+                            <Button
+                                type="primary"
+                                icon={<PlusOutlined />}
+                                onClick={() => keys.editor.show(null)}
+                            >
                                 新建调用配置
                             </Button>
                         )}
                         {activeTab === TAB_MQTT && canAdd && (
                             <Button
-                                variant="outline"
-                                isDisabled={!accessKeys.length}
-                                onPress={() => mqtt.editor.show(null)}
+                                icon={<PlusOutlined />}
+                                disabled={!accessKeys.length}
+                                onClick={() => mqtt.editor.show(null)}
                             >
-                                <Plus size="1em" />
                                 新建 MQTT 推送
                             </Button>
                         )}
                         {activeTab === TAB_WEBHOOK && canAdd && (
                             <Button
-                                variant="outline"
-                                isDisabled={!accessKeys.length}
-                                onPress={() => webhooks.editor.show(null)}
+                                icon={<PlusOutlined />}
+                                disabled={!accessKeys.length}
+                                onClick={() => webhooks.editor.show(null)}
                             >
-                                <Plus size="1em" />
                                 新建 Webhook
                             </Button>
                         )}
-                    </div>
+                    </Space>
                 </div>
             }
         >
@@ -135,8 +131,8 @@ function AccessContent() {
                     onRotate={keys.onRotate}
                     onDelete={keys.onDelete}
                 />
-                <div className="rounded-xl border border-separator bg-surface">
-                    <PageTabs
+                <div className="rounded-xl border border-slate-200 bg-white">
+                    <Tabs
                         activeKey={activeTab}
                         onChange={setActiveTab}
                         className="px-4 pt-3 pb-4"

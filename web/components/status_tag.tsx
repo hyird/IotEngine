@@ -1,9 +1,9 @@
-import { StatusChip, type TagProps } from '@/components/ui/status';
-
 /**
  * 状态标签组件
  * 用于统一显示启用/禁用状态
  */
+
+import { Tag, type TagProps } from 'antd';
 
 interface StatusTagProps {
     status: 'enabled' | 'disabled';
@@ -24,8 +24,8 @@ export function StatusTag({
     disabledColor = 'default',
 }: StatusTagProps) {
     return status === 'enabled' ? (
-        <StatusChip color={enabledColor}>{enabledText}</StatusChip>
+        <Tag color={enabledColor}>{enabledText}</Tag>
     ) : (
-        <StatusChip color={disabledColor}>{disabledText}</StatusChip>
+        <Tag color={disabledColor}>{disabledText}</Tag>
     );
 }

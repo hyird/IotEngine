@@ -1,10 +1,6 @@
-import { toast } from '@heroui/react/toast';
+import { App, Divider, Form, Input, InputNumber, Select } from 'antd';
 import { useLayoutEffect, useRef } from 'react';
 import { FormModal } from '@/components/form_modal';
-import { Field, Form, useForm } from '@/components/ui/form';
-import { Input, NumberInput, PasswordInput } from '@/components/ui/input';
-import { SectionDivider } from '@/components/ui/panel';
-import { Select } from '@/components/ui/select';
 import type { ProtocolConfigItem } from '../protocol.types';
 import { buildDeviceTypeBasicConfig, getDeviceTypeBasicFormValues } from '../shared/device_type';
 import { DEVICE_TYPE_BASIC_CAPABILITIES } from '../shared/device_type.defaults';
@@ -62,7 +58,8 @@ export function IndustrialTypeModal({
     onCancel,
     afterClose,
 }: IndustrialTypeModalProps) {
-    const [typeForm] = useForm<
+    const { message } = App.useApp();
+    const [typeForm] = Form.useForm<
         DeviceTypeBasicFormValues & { config: Pick<IndustrialConfig, 'connection'> }
     >();
     const prevTypeOpen = useRef(false);
@@ -129,7 +126,7 @@ export function IndustrialTypeModal({
                 };
                 const validation = industrialConfigSchema(protocol).safeParse(next);
                 if (!validation.success) {
-                    toast.danger(validation.error.issues[0].message);
+                    message.error(validation.error.issues[0].message);
                     return;
                 }
                 await save.mutateAsync({
@@ -143,63 +140,63 @@ export function IndustrialTypeModal({
                 onCancel();
             }}
         >
-            <Form name={`industrial-type-${protocol}`} form={typeForm}>
+            <Form name={`industrial-type-${protocol}`} form={typeForm} layout="vertical">
                 <DeviceTypeBasicSettings {...DEVICE_TYPE_BASIC_CAPABILITIES[protocol]} />
-                <SectionDivider plain className="!my-4">
+                <Divider titlePlacement="start" plain className="!my-4">
                     连接参数
-                </SectionDivider>
+                </Divider>
                 {protocol === 'MC' && (
-                    <Field name={['config', 'connection', 'frame']} label="二进制帧格式">
+                    <Form.Item name={['config', 'connection', 'frame']} label="二进制帧格式">
                         <Select
                             options={[
                                 { value: '3E', label: '3E' },
                                 { value: '4E', label: '4E（带事务号）' },
                             ]}
                         />
-                    </Field>
+                    </Form.Item>
                 )}
                 {protocol === 'DLT645' && (
-                    <Field name={['config', 'connection', 'version']} label="协议版本">
+                    <Form.Item name={['config', 'connection', 'version']} label="协议版本">
                         <Select
                             options={[
                                 { value: '2007', label: 'DL/T645-2007' },
                                 { value: '1997', label: 'DL/T645-1997' },
                             ]}
                         />
-                    </Field>
+                    </Form.Item>
                 )}
                 <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
                     {connectionFields.map((field) => (
-                        <Field
+                        <Form.Item
                             key={field.name}
                             name={['config', 'connection', field.name]}
                             label={field.label}
                             rules={[{ required: true }]}
                         >
-                            <NumberInput
+                            <InputNumber
                                 className="w-full"
                                 min={field.min ?? 0}
                                 max={field.max}
                                 precision={0}
                             />
-                        </Field>
+                        </Form.Item>
                     ))}
                 </div>
                 {protocol === 'DLT645' && (
                     <>
-                        <Field
+                        <Form.Item
                             name={['config', 'connection', 'writePassword']}
                             label="写入认证（权限字节＋密码，按报文字节顺序）"
                             tooltip="只读采集可留空；配置可写点位时需填写。"
                         >
-                            <PasswordInput maxLength={8} autoComplete="new-password" />
-                        </Field>
-                        <Field
+                            <Input.Password maxLength={8} autoComplete="new-password" />
+                        </Form.Item>
+                        <Form.Item
                             name={['config', 'connection', 'operatorCode']}
                             label="操作者代码（2007 版写入需要，8 位 HEX）"
                         >
                             <Input maxLength={8} />
-                        </Field>
+                        </Form.Item>
                     </>
                 )}
             </Form>

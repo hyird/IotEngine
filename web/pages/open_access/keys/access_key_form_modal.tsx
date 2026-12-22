@@ -1,14 +1,11 @@
-import { Button } from '@heroui/react/button';
+import { Button, DatePicker, Form, Input, Select, Space, Switch } from 'antd';
 import { useMemo } from 'react';
 import { FormModal } from '@/components/form_modal';
-import { Switch } from '@/components/ui/choice';
-import { DateTimeInput } from '@/components/ui/date_time';
-import { Field, Form, useWatch } from '@/components/ui/form';
-import { Input, TextArea } from '@/components/ui/input';
-import { Select } from '@/components/ui/select';
 import { STATUS_OPTIONS } from '../form/status_options';
 import type { Access } from '../open_access.types';
 import type { useAccessKeys } from './use_access_keys';
+
+const { TextArea } = Input;
 
 export function AccessKeyFormModal({
     editor,
@@ -20,8 +17,8 @@ export function AccessKeyFormModal({
     devicesLoading: boolean;
 }) {
     const { form, open, editing, close, afterClose, saving, onFinish } = editor;
-    const selectedDeviceIds = useWatch('deviceIds', form) ?? [];
-    const allowCommand = useWatch('allowCommand', form) ?? false;
+    const selectedDeviceIds = Form.useWatch('deviceIds', form) ?? [];
+    const allowCommand = Form.useWatch('allowCommand', form) ?? false;
     const selectableDeviceIds = useMemo(
         () =>
             devices
@@ -45,88 +42,96 @@ export function AccessKeyFormModal({
             confirmLoading={saving}
             destroyOnHidden
         >
-            <Form form={form} onFinish={onFinish}>
-                <Field label="配置名称" name="name" required>
+            <Form form={form} layout="vertical" onFinish={onFinish}>
+                <Form.Item label="配置名称" name="name" required>
                     <Input maxLength={64} placeholder="例如：第三方数据平台" />
-                </Field>
+                </Form.Item>
 
-                <Field
+                <Form.Item
                     label="可访问设备"
                     name="deviceIds"
                     required
                     extra={
                         <div className="mt-1 flex flex-wrap items-center justify-between gap-2">
                             <span>该设备范围同时用于主动调用、Webhook 和 MQTT 推送</span>
-                            <div className="inline-flex items-center gap-2">
+                            <Space size={8}>
                                 <Button
-                                    variant="ghost"
-                                    size="sm"
-                                    className="text-accent !h-auto !p-0"
-                                    isDisabled={!selectableDeviceIds.length || allDevicesSelected}
-                                    onPress={() =>
+                                    type="link"
+                                    size="small"
+                                    className="!h-auto !p-0"
+                                    disabled={!selectableDeviceIds.length || allDevicesSelected}
+                                    onClick={() =>
                                         form.setFieldsValue({ deviceIds: selectableDeviceIds })
                                     }
                                 >
                                     选择全部
                                 </Button>
                                 <Button
-                                    variant="ghost"
-                                    size="sm"
-                                    className="text-accent !h-auto !p-0"
-                                    isDisabled={!selectedDeviceIds.length}
-                                    onPress={() => form.setFieldsValue({ deviceIds: [] })}
+                                    type="link"
+                                    size="small"
+                                    className="!h-auto !p-0"
+                                    disabled={!selectedDeviceIds.length}
+                                    onClick={() => form.setFieldsValue({ deviceIds: [] })}
                                 >
                                     清空
                                 </Button>
-                            </div>
+                            </Space>
                         </div>
                     }
                 >
                     <Select
                         mode="multiple"
+                        maxTagCount="responsive"
                         allowClear
                         showSearch
                         loading={devicesLoading}
                         placeholder="选择允许访问的设备"
+                        optionFilterProp="label"
                         options={devices.map((device) => ({
                             label: `${device.name} (${device.deviceCode || device.id})`,
                             value: device.id,
                             disabled: allowCommand && !device.canCommand,
                         }))}
                     />
-                </Field>
+                </Form.Item>
 
                 <div className="grid grid-cols-2 gap-x-4 sm:grid-cols-4">
-                    <Field label="实时查询" name="allowRealtime" valuePropName="checked">
+                    <Form.Item label="实时查询" name="allowRealtime" valuePropName="checked">
                         <Switch checkedChildren="允许" unCheckedChildren="关闭" />
-                    </Field>
-                    <Field label="历史查询" name="allowHistory" valuePropName="checked">
+                    </Form.Item>
+                    <Form.Item label="历史查询" name="allowHistory" valuePropName="checked">
                         <Switch checkedChildren="允许" unCheckedChildren="关闭" />
-                    </Field>
-                    <Field label="控制下发" name="allowCommand" valuePropName="checked">
+                    </Form.Item>
+                    <Form.Item label="控制下发" name="allowCommand" valuePropName="checked">
                         <Switch checkedChildren="允许" unCheckedChildren="关闭" />
-                    </Field>
-                    <Field label="告警查询" name="allowAlert" valuePropName="checked">
+                    </Form.Item>
+                    <Form.Item label="告警查询" name="allowAlert" valuePropName="checked">
                         <Switch checkedChildren="允许" unCheckedChildren="关闭" />
-                    </Field>
+                    </Form.Item>
                 </div>
 
                 <div className="grid grid-cols-1 gap-x-4 sm:grid-cols-2">
-                    <Field label="状态" name="status" required>
+                    <Form.Item label="状态" name="status" required>
                         <Select options={STATUS_OPTIONS} />
-                    </Field>
-                    <Field label="过期时间" name="expiresAt">
-                        <DateTimeInput />
-                    </Field>
+                    </Form.Item>
+                    <Form.Item label="过期时间" name="expiresAt">
+                        <DatePicker
+                            showTime
+                            format="YYYY-MM-DD HH:mm:ss"
+                            allowClear
+                            className="!w-full"
+                            placeholder="为空表示不过期"
+                        />
+                    </Form.Item>
                 </div>
 
-                <Field label="备注" name="remark">
+                <Form.Item label="备注" name="remark">
                     <TextArea
                         rows={3}
                         maxLength={200}
                         placeholder="记录用途、对接方、联系人等信息"
                     />
-                </Field>
+                </Form.Item>
             </Form>
         </FormModal>
     );

@@ -1,8 +1,8 @@
 import { expect, spyOn, test } from 'bun:test';
-import request from '@/lib/http';
-import { queryEdgeSelectionList } from '@/pages/edge_node/edge_node.service';
-import type { Edge } from '@/pages/edge_node/edge_node.types';
-import { buildEdgeNodeGroupView } from '@/pages/edge_node/inventory/group_view';
+import request from '../../../web/lib/http';
+import { queryEdgeSelectionList } from '../../../web/pages/edge_node/edge_node.service';
+import type { Edge } from '../../../web/pages/edge_node/edge_node.types';
+import { buildEdgeNodeGroupView } from '../../../web/pages/edge_node/inventory/group_view';
 
 const groups = [
     { id: 'parent', name: '父组', children: [{ id: 'child', name: '子组', children: [] }] },
