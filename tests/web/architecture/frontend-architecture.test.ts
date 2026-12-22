@@ -44,7 +44,11 @@ for (const file of sources) {
 }
 
 const isPageView = (path: string) =>
-    /^web\/pages\/[^/]+\/(?:.*\.tsx|(?:hooks|logic)\/.*\.ts)$/.test(path);
+    path.startsWith('web/pages/') &&
+    (path.endsWith('.tsx') || !/\.(api|service|types|schema)\.ts$/.test(path));
+
+const isPublicPageContract = (path: string) =>
+    /^web\/pages\/([^/]+)\/\1\.(service|types)\.ts$/.test(path);
 
 test('page modules keep view logic and validation private to their page', () => {
     const violations: string[] = [];
@@ -67,9 +71,9 @@ test('page modules keep view logic and validation private to their page', () => 
             const valid =
                 /^[a-z][a-z0-9_]*$/.test(name) &&
                 (rootAllowed.has(local) ||
-                    /^components\/(?:[a-z][a-z0-9_]*\/)*[a-z][a-z0-9_]*\.tsx$/.test(local) ||
-                    /^(?:hooks|logic)\/(?:[a-z][a-z0-9_]*\/)*[a-z][a-z0-9_]*\.ts$/.test(local) ||
-                    /^schemas\/(?:[a-z][a-z0-9_]*\/)*[a-z][a-z0-9_]*\.schema\.ts$/.test(local));
+                    /^(?:[a-z][a-z0-9_]*\/)+[a-z][a-z0-9_]*(?:\.tsx|(?:\.(?:types|service|schema))?\.ts)$/.test(
+                        local
+                    ));
             if (!valid) violations.push(repoPath(file));
         }
     }
@@ -116,7 +120,7 @@ test('page dependencies use public services and types and views never import API
             if (!repoPath(target).startsWith('web/pages/')) continue;
             if (
                 (owner(repoPath(file)) !== owner(repoPath(target)) &&
-                    !/\.(service|types)\.ts$/.test(target)) ||
+                    !isPublicPageContract(repoPath(target))) ||
                 (isPageView(repoPath(file)) && target.endsWith('.api.ts'))
             )
                 violations.push(`${repoPath(file)} -> ${repoPath(target)}`);

@@ -14,6 +14,7 @@
 
 #include "service/assembly/assembly.workers.h"
 #include "service/common/messaging/redis_scope.h"
+#include "service/common/messaging/stream.h"
 #include "service/common/worker/identity.h"
 #include "service/features/collector/collector.runtime.h"
 #include "service/features/gb28181/gb28181.runtime.h"

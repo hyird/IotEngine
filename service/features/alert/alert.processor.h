@@ -23,6 +23,8 @@
 #include "service/common/access/access.message.h"
 #include "service/common/messaging/envelope.h"
 #include "service/common/messaging/redis_scope.h"
+#include "service/common/messaging/stream.h"
+#include "service/common/telemetry/parsed.message.h"
 #include "service/common/telemetry/telemetry.message.h"
 #include "service/common/types/uuid.h"
 #include "service/common/worker/identity.h"
@@ -332,7 +334,7 @@ ruvia::task<void> refresh(Context& context) {
 
 namespace service::alert {
 
-class AlertEvaluationService final {
+class AlertEvaluator final {
     using Query = ruvia::db_query;
     using Op = ruvia::db_binary_operator;
     using Type = ruvia::db_data_type;

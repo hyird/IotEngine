@@ -1,5 +1,6 @@
 #include "service/features/collector/tcp/tcp.transport.h"
 
+#include "service/common/messaging/envelope.h"
 #include "service/utils/log.h"
 
 namespace service::collector {

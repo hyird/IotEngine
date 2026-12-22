@@ -70,7 +70,7 @@ ruvia::task<void> SyncRuntime::consumeTelemetry(ruvia::web_worker_context& conte
                         if (stop.stop_requested()) {
                             break;
                         }
-                        co_await SynchronizationService::synchronize(context, batch.messages, stop);
+                        co_await SynchronizationProcessor::synchronize(context, batch.messages, stop);
                         co_await service::utils::redis::acknowledgeAndDeleteMany(redis, identity.channels, batch.stream, kTelemetryGroup, batch.messages);
                     }
                 } catch (const std::exception& error) {

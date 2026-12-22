@@ -2,7 +2,9 @@
 
 #include "service/common/collector/collector.message.h"
 #include "service/common/live/live.message.h"
+#include "service/common/messaging/envelope.h"
 #include "service/common/messaging/redis_scope.h"
+#include "service/common/messaging/stream.h"
 #include "service/common/telemetry/telemetry.message.h"
 #include "service/features/collector/state/state.entity.h"
 #include "service/features/messaging/messaging.transport.h"
@@ -59,7 +61,7 @@ ruvia::task<void> storeSnapshot(const ruvia::redis_executor& redis, const std::s
 
 } // namespace
 
-ruvia::task<DeviceRouteOwner> CollectorStateService::bindRoute(const ruvia::redis_executor& redis, const message::RedisChannelScope& scope, const ProtocolAction& action, std::uint64_t sessionEpoch, std::size_t workerIndex, std::string_view workerInstanceId, std::string linkId, std::string_view instanceId) {
+ruvia::task<DeviceRouteOwner> CollectorStateProcessor::bindRoute(const ruvia::redis_executor& redis, const message::RedisChannelScope& scope, const ProtocolAction& action, std::uint64_t sessionEpoch, std::size_t workerIndex, std::string_view workerInstanceId, std::string linkId, std::string_view instanceId) {
     const auto key = message::collector::connectionKey(action.deviceId);
     const auto runtimeKey = service::message::telemetry::runtimeKey(action.deviceId);
     const auto ownerKey = message::collector::linkOwnerKey(linkId);
@@ -97,7 +99,7 @@ ruvia::task<DeviceRouteOwner> CollectorStateService::bindRoute(const ruvia::redi
     co_return DeviceRouteOwner{ oldWorker, oldConnection, oldInstance };
 }
 
-ruvia::task<void> CollectorStateService::markDeviceOffline(const ruvia::redis_executor& redis, const message::RedisChannelScope& scope, std::string_view deviceId, std::string_view connectionId, std::uint64_t sessionEpoch, std::size_t workerIndex, std::string_view workerInstanceId, std::string_view reason, std::string_view instanceId) {
+ruvia::task<void> CollectorStateProcessor::markDeviceOffline(const ruvia::redis_executor& redis, const message::RedisChannelScope& scope, std::string_view deviceId, std::string_view connectionId, std::uint64_t sessionEpoch, std::size_t workerIndex, std::string_view workerInstanceId, std::string_view reason, std::string_view instanceId) {
     const auto key = message::collector::connectionKey(deviceId);
     const auto runtimeKey = service::message::telemetry::runtimeKey(deviceId);
     const auto revisionKey = message::live::channel(scope, message::live::topic::kDeviceState);
@@ -113,7 +115,7 @@ ruvia::task<void> CollectorStateService::markDeviceOffline(const ruvia::redis_ex
     }
 }
 
-ruvia::task<bool> CollectorStateService::renewRoute(const ruvia::redis_executor& redis, std::string_view deviceId, std::string_view connectionId, std::uint64_t sessionEpoch, std::size_t workerIndex, std::string_view workerInstanceId, std::string_view instanceId) {
+ruvia::task<bool> CollectorStateProcessor::renewRoute(const ruvia::redis_executor& redis, std::string_view deviceId, std::string_view connectionId, std::uint64_t sessionEpoch, std::size_t workerIndex, std::string_view workerInstanceId, std::string_view instanceId) {
     const auto key = message::collector::connectionKey(deviceId);
     const auto worker = std::to_string(workerIndex);
     const auto epoch = std::to_string(sessionEpoch);
@@ -128,14 +130,14 @@ ruvia::task<bool> CollectorStateService::renewRoute(const ruvia::redis_executor&
     co_return reply.integer() == 1;
 }
 
-ruvia::task<void> CollectorStateService::storeLinkEvent(const ruvia::redis_executor& redis, const message::StreamMessage& event, std::size_t workerIndex, std::string_view instanceId) {
+ruvia::task<void> CollectorStateProcessor::storeLinkEvent(const ruvia::redis_executor& redis, const message::StreamMessage& event, std::size_t workerIndex, std::string_view instanceId) {
     const auto record = CollectorLinkRecord::fromEvent(event, message::utcNowMilliseconds());
     const auto key =
         CollectorLinkRecord::key(event.get("link_id"), workerIndex, instanceId);
     co_await storeSnapshot(redis, key, record.fields);
 }
 
-ruvia::task<void> CollectorStateService::publishWorker(const ruvia::redis_executor& redis, std::size_t workerIndex, std::string_view workerInstanceId, std::string_view version, std::string_view instanceId) {
+ruvia::task<void> CollectorStateProcessor::publishWorker(const ruvia::redis_executor& redis, std::size_t workerIndex, std::string_view workerInstanceId, std::string_view version, std::string_view instanceId) {
     const CollectorWorkerRecord record{
         workerIndex,
         std::string(version),
@@ -146,19 +148,19 @@ ruvia::task<void> CollectorStateService::publishWorker(const ruvia::redis_execut
     co_await storeSnapshot(redis, CollectorWorkerRecord::key(workerIndex, instanceId), record.fields());
 }
 
-ruvia::task<void> CollectorStateService::renewWorkerSnapshot(const ruvia::redis_executor& redis, std::size_t workerIndex, std::string_view workerInstanceId, std::string_view version, std::string_view instanceId) {
+ruvia::task<void> CollectorStateProcessor::renewWorkerSnapshot(const ruvia::redis_executor& redis, std::size_t workerIndex, std::string_view workerInstanceId, std::string_view version, std::string_view instanceId) {
     const CollectorWorkerRecord record{ workerIndex, std::string(version), "applied", message::utcNowMilliseconds(), std::string(workerInstanceId) };
     const auto key = CollectorWorkerRecord::key(workerIndex, instanceId);
     co_await retainSnapshot(redis, key, workerInstanceId, record.fields());
 }
 
-ruvia::task<void> CollectorStateService::retainLinkSnapshot(const ruvia::redis_executor& redis, const message::StreamMessage& event, std::size_t workerIndex, std::string_view instanceId) {
+ruvia::task<void> CollectorStateProcessor::retainLinkSnapshot(const ruvia::redis_executor& redis, const message::StreamMessage& event, std::size_t workerIndex, std::string_view instanceId) {
     const auto record = CollectorLinkRecord::fromEvent(event, message::utcNowMilliseconds());
     const auto key = CollectorLinkRecord::key(event.get("link_id"), workerIndex, instanceId);
     co_await retainSnapshot(redis, key, event.get("worker_instance_id"), record.fields);
 }
 
-ruvia::task<void> CollectorStateService::retainLinkSnapshotsBatch(const ruvia::redis_executor& redis, const std::vector<message::StreamMessage>& events, std::size_t workerIndex, std::string_view instanceId) {
+ruvia::task<void> CollectorStateProcessor::retainLinkSnapshotsBatch(const ruvia::redis_executor& redis, const std::vector<message::StreamMessage>& events, std::size_t workerIndex, std::string_view instanceId) {
     if (events.empty()) {
         co_return;
     }
@@ -195,7 +197,7 @@ ruvia::task<void> CollectorStateService::retainLinkSnapshotsBatch(const ruvia::r
     }
 }
 
-ruvia::task<std::vector<bool>> CollectorStateService::renewRoutesBatch(
+ruvia::task<std::vector<bool>> CollectorStateProcessor::renewRoutesBatch(
     const ruvia::redis_executor& redis,
     const std::vector<std::tuple<std::string, std::string, std::uint64_t>>& items,
     std::size_t workerIndex,
@@ -234,7 +236,7 @@ ruvia::task<std::vector<bool>> CollectorStateService::renewRoutesBatch(
     co_return results;
 }
 
-ruvia::task<void> CollectorStateService::eraseWorker(const ruvia::redis_executor& redis, std::size_t index, std::string_view workerInstanceId, std::string_view instanceId) {
+ruvia::task<void> CollectorStateProcessor::eraseWorker(const ruvia::redis_executor& redis, std::size_t index, std::string_view workerInstanceId, std::string_view instanceId) {
     const auto keys = co_await utils::redis::keysMatching(
         redis,
         CollectorLinkRecord::key("*", index, instanceId)
@@ -245,7 +247,7 @@ ruvia::task<void> CollectorStateService::eraseWorker(const ruvia::redis_executor
     co_await eraseSnapshot(redis, CollectorWorkerRecord::key(index, instanceId), workerInstanceId);
 }
 
-ruvia::task<void> CollectorStateService::eraseLink(const ruvia::redis_executor& redis, std::string_view id, std::size_t index, std::string_view workerInstanceId, std::string_view instanceId) {
+ruvia::task<void> CollectorStateProcessor::eraseLink(const ruvia::redis_executor& redis, std::string_view id, std::size_t index, std::string_view workerInstanceId, std::string_view instanceId) {
     co_await eraseSnapshot(redis, CollectorLinkRecord::key(id, index, instanceId), workerInstanceId);
 }
 

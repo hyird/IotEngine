@@ -9,7 +9,10 @@
 #include <ruvia/binary_text_encoding.h>
 #include <ruvia/decimal_text.h>
 
+#include "service/common/messaging/stream.h"
+#include "service/common/telemetry/defaults.h"
 #include "service/features/collector/collector.config.h"
+#include "service/utils/hex.h"
 
 namespace service::collector::config {
 
@@ -201,7 +204,7 @@ bool boolean(const std::vector<message::StreamField>& fields, std::string_view n
 
 std::vector<std::uint8_t> hexBytes(const std::vector<message::StreamField>& fields, std::string_view name) {
     const auto value = field(fields, name);
-    auto result = message::fromHex(value);
+    auto result = utils::fromHex(value);
     if (result.empty() && !value.empty()) {
         throw std::runtime_error("invalid runtime hex: " + std::string(name));
     }

@@ -1,3 +1,5 @@
+#include "service/modules/edge_node/io/io.service.h"
+
 #include <algorithm>
 #include <cstdint>
 #include <edge.pb.h>
@@ -16,11 +18,11 @@
 #include "service/common/database/advisory_lock.h"
 #include "service/common/database/expression.h"
 #include "service/common/edge/edge.message.h"
+#include "service/common/http/http.h"
 #include "service/common/types/uuid.h"
 #include "service/modules/device/device.tables.entity.h"
 #include "service/modules/edge_node/access/access.service.h"
 #include "service/modules/edge_node/edge_node.entity.h"
-#include "service/modules/edge_node/edge_node.service.h"
 #include "service/modules/edge_node/operations/operations.service.h"
 #include "service/modules/system/outbox/outbox.service.h"
 
@@ -140,16 +142,16 @@ ruvia::task<IoStateDto> loadIoState(Database& database, std::string_view nodeId,
 
 } // namespace
 
-ruvia::task<IoStateDto> EdgeService::ioState(service::middleware::RequestContext& c, std::string_view nodeId) {
-    co_await requireNodeAccess(c, nodeId, "read");
+ruvia::task<IoStateDto> IoService::ioState(service::middleware::RequestContext& c, std::string_view nodeId) {
+    co_await EdgeAccessService::requireNodeAccess(c, nodeId, "read");
     const auto io = co_await redis(c).mget(service::message::edge::sessionKey(nodeId), service::message::edge::ioStateKey(nodeId));
     auto database = db(c);
     co_return co_await loadIoState(database, nodeId, io[0], io[1]);
 }
 
-ruvia::task<TaskDto> EdgeService::controlIo(service::middleware::RequestContext& c, std::string_view nodeId, const IoControlBody& body) {
+ruvia::task<TaskDto> IoService::controlIo(service::middleware::RequestContext& c, std::string_view nodeId, const IoControlBody& body) {
     using Task = entities::EdgeTaskEntity;
-    co_await requireNodeAccess(c, nodeId, "control");
+    co_await EdgeAccessService::requireNodeAccess(c, nodeId, "control");
     const auto id = body.get<"idempotencyKey">().view();
     const auto channel = body.get<"channel">().view();
     const auto sessionKey = service::message::edge::sessionKey(nodeId);
@@ -212,7 +214,7 @@ ruvia::task<TaskDto> EdgeService::controlIo(service::middleware::RequestContext&
     module_pb::CommandRequest command;
     std::uint8_t bytes[16]{};
     (void)service::common::uuidBytes(id, bytes);
-    command.set_command_id(binary(bytes, sizeof(bytes)));
+    command.set_command_id(EdgeOperationService::binary(bytes, sizeof(bytes)));
     command.set_external_io(true);
     command.set_node_io_channel(std::string(channel));
     command.set_start_before_ms(*deadline);
@@ -221,7 +223,7 @@ ruvia::task<TaskDto> EdgeService::controlIo(service::middleware::RequestContext&
     value->set_element_id(std::string(channel));
     value->mutable_expected()->set_kind(module_pb::VALUE_STRING);
     value->mutable_expected()->set_string_value(body.get<"value">() ? "1" : "0");
-    co_await queueControl(c, nodeId, service::message::edge::NodeOperation::QueueIo, command);
+    co_await EdgeOperationService::queueControl(c, nodeId, service::message::edge::NodeOperation::QueueIo, command);
     answer.set<"status">("pending");
     co_return answer;
 }

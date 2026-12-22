@@ -2,8 +2,8 @@ import { EyeOutlined, HolderOutlined } from '@ant-design/icons';
 import {
     closestCenter,
     DndContext,
-    DragOverlay,
     type DragEndEvent,
+    DragOverlay,
     KeyboardSensor,
     PointerSensor,
     useSensor,
@@ -28,10 +28,11 @@ import type { Edge } from '../edge_node.types';
 import {
     formatBytes,
     formatConfigVersions,
+    mobileSignal,
     mobileState,
-    statusTag,
     trafficPair,
-} from './edge_detail_context';
+} from '../logic/node_format';
+import { statusTag } from './status_tag';
 
 function buildNodeCardItems(
     node: Edge.Node,
@@ -49,9 +50,7 @@ function buildNodeCardItems(
         {
             key: 'mobileSignal',
             label: '4G 信号',
-            children: mobile.available
-                ? `${mobile.signal.percent}%${mobile.signal.rssiDbm !== -1 ? ` · ${mobile.signal.rssiDbm} dBm` : ''}`
-                : '-',
+            children: mobileSignal(mobile),
         },
         {
             key: 'iccid',

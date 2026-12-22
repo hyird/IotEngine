@@ -97,7 +97,7 @@ ruvia::task<void> DispatcherRuntime::run(ruvia::web_worker_context& context, uti
                 try {
                     if (checkExpiry || (expiresAt && std::chrono::steady_clock::now() >= *expiresAt)) {
                         checkExpiry = false;
-                        const auto delay = co_await EdgeControlService::expirePendingIo(context);
+                        const auto delay = co_await EdgeControlProcessor::expirePendingIo(context);
                         expiresAt = delay ? std::optional(ruvia::deadline_after(std::max(std::chrono::milliseconds(1), *delay))) : std::nullopt;
                     }
                     auto batches = co_await utils::redis::consumeGroup(

@@ -13,7 +13,7 @@
 
 namespace service::edge::terminal_state {
 
-class TerminalService final {
+class TerminalProcessor final {
   public:
     static ruvia::task<std::string> executeBrowserOperation(ruvia::upgraded_context& c, std::string_view operation, const service::message::terminal::Request& input, ruvia::stop_token stop = {});
     static ruvia::task<void> saveTerminalData(ruvia::upgraded_context& c, const ConnectionIdentity& session, const pb::TerminalData& data);

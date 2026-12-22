@@ -202,7 +202,7 @@ ruvia::task<void> saveTerminalFrame(ruvia::upgraded_context& c, const Connection
 
 } // namespace
 
-ruvia::task<std::string> TerminalService::executeBrowserOperation(ruvia::upgraded_context& c, std::string_view operation, const service::message::terminal::Request& input, ruvia::stop_token stop) {
+ruvia::task<std::string> TerminalProcessor::executeBrowserOperation(ruvia::upgraded_context& c, std::string_view operation, const service::message::terminal::Request& input, ruvia::stop_token stop) {
     if (stop.stop_requested()) {
         service::common::fail(17022, "终端操作已取消", 409);
     }
@@ -394,7 +394,7 @@ ruvia::task<std::string> TerminalService::executeBrowserOperation(ruvia::upgrade
     co_return "{}";
 }
 
-ruvia::task<void> TerminalService::saveTerminalData(ruvia::upgraded_context& c, const ConnectionIdentity& session, const pb::TerminalData& data) {
+ruvia::task<void> TerminalProcessor::saveTerminalData(ruvia::upgraded_context& c, const ConnectionIdentity& session, const pb::TerminalData& data) {
     if (data.terminal_id().size() != 16 || data.data().empty()) {
         co_return;
     }
@@ -434,7 +434,7 @@ ruvia::task<void> TerminalService::saveTerminalData(ruvia::upgraded_context& c, 
     }
 }
 
-ruvia::task<void> TerminalService::saveTerminalDataAck(
+ruvia::task<void> TerminalProcessor::saveTerminalDataAck(
     ruvia::upgraded_context& c,
     const ConnectionIdentity& session,
     const pb::TerminalDataAck& ack
@@ -466,7 +466,7 @@ ruvia::task<void> TerminalService::saveTerminalDataAck(
     }
 }
 
-ruvia::task<void> TerminalService::saveTerminalOpened(ruvia::upgraded_context& c, const ConnectionIdentity& session, const pb::TerminalOpened& opened) {
+ruvia::task<void> TerminalProcessor::saveTerminalOpened(ruvia::upgraded_context& c, const ConnectionIdentity& session, const pb::TerminalOpened& opened) {
     if (opened.terminal_id().size() != 16) {
         co_return;
     }
@@ -476,7 +476,7 @@ ruvia::task<void> TerminalService::saveTerminalOpened(ruvia::upgraded_context& c
     co_await saveTerminalFrame(c, session, id, frame);
 }
 
-ruvia::task<void> TerminalService::saveTerminalClose(ruvia::upgraded_context& c, const ConnectionIdentity& session, const pb::TerminalClose& close) {
+ruvia::task<void> TerminalProcessor::saveTerminalClose(ruvia::upgraded_context& c, const ConnectionIdentity& session, const pb::TerminalClose& close) {
     if (close.terminal_id().size() != 16) {
         co_return;
     }

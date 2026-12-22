@@ -53,7 +53,7 @@ ruvia::task<void> PersistenceRuntime::consume(ruvia::web_worker_context& context
             try {
                 auto batches = co_await utils::redis::consumeGroup(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, streams, group, consumer, recovering, notifications, stop);
                 for (const auto& batch : batches) {
-                    co_await TelemetryService::apply(context, route.consumer, batch.messages);
+                    co_await TelemetryProcessor::apply(context, route.consumer, batch.messages);
                     co_await utils::redis::acknowledgeAndDeleteMany(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, batch.stream, group, batch.messages);
                 }
             } catch (const std::exception& error) {
@@ -105,7 +105,7 @@ ruvia::task<void> PersistenceRuntime::maintainFreshness(ruvia::web_worker_contex
         }
     }
     changed = false;
-    auto deadline = co_await TelemetryService::retireExpiredFreshness(redis, identity.channels);
+    auto deadline = co_await TelemetryProcessor::retireExpiredFreshness(redis, identity.channels);
     ready.set_value();
     while (!stop.stop_requested()) {
         bool failed = false;
@@ -116,7 +116,7 @@ ruvia::task<void> PersistenceRuntime::maintainFreshness(ruvia::web_worker_contex
             }
             if (changed || (deadline && *redisNowMs >= *deadline)) {
                 changed = false;
-                deadline = co_await TelemetryService::retireExpiredFreshness(redis, identity.channels);
+                deadline = co_await TelemetryProcessor::retireExpiredFreshness(redis, identity.channels);
                 redisNowMs = deadline ? std::optional(co_await service::utils::redis::clockMilliseconds(redis)) : std::nullopt;
             }
             if (changed) {

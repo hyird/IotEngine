@@ -20,8 +20,8 @@
 
 #include "service/common/gb28181/gb28181.message.h"
 #include "service/common/http/http.h"
-#include "service/common/messaging/envelope.h"
 #include "service/common/messaging/redis_scope.h"
+#include "service/common/messaging/stream.h"
 #include "service/common/types/timestamp.h"
 #include "service/features/gb28181/device/device.types.h"
 #include "service/features/gb28181/media/media.types.h"

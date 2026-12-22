@@ -8,6 +8,7 @@
 
 #include "service/common/edge/edge.message.h"
 #include "service/common/edge/edge.port.h"
+#include "service/common/telemetry/defaults.h"
 #include "service/common/types/uuid.h"
 #include "service/modules/edge_node/edge_node.tables.entity.h"
 #include "service/utils/base64.h"
@@ -167,7 +168,7 @@ std::int64_t metadata::storageIntervalSeconds(const ruvia::json_value& config) {
     return value ? std::clamp<std::int64_t>(*value, 0, service::message::kStorageIntervalSecondsMaximum) : 0;
 }
 
-ruvia::task<std::string> ConfigService::stageSnapshot(ruvia::db_transaction& transaction, service::common::UuidV7State& ids, std::string_view nodeId, std::string_view actorId, bool manual) {
+ruvia::task<std::string> EdgeConfigProcessor::stageSnapshot(ruvia::db_transaction& transaction, service::common::UuidV7State& ids, std::string_view nodeId, std::string_view actorId, bool manual) {
     if (nodeId.empty()) {
         co_return std::string{};
     }
@@ -182,14 +183,14 @@ ruvia::task<std::string> ConfigService::stageSnapshot(ruvia::db_transaction& tra
     co_return co_await insertRequest(transaction, ids, nodeId, request);
 }
 
-ruvia::task<void> ConfigService::stageReportRecovery(ruvia::web_worker_context& c, ruvia::db_transaction& fence, std::string_view nodeId, Recovery& recovery) {
+ruvia::task<void> EdgeConfigProcessor::stageReportRecovery(ruvia::web_worker_context& c, ruvia::db_transaction& fence, std::string_view nodeId, Recovery& recovery) {
     const auto desired = co_await config::detail::requeueDesiredQuery(fence, nodeId).get_first<persistence::DesiredConfiguration>();
     if (desired && needsRecovery(*desired, desired->get<"active_revision">())) {
         co_await stageRecovery(c, fence, nodeId, *desired, recovery);
     }
 }
 
-bool ConfigService::needsRecovery(const persistence::DesiredConfiguration& desired, std::uint64_t activeRevision) {
+bool EdgeConfigProcessor::needsRecovery(const persistence::DesiredConfiguration& desired, std::uint64_t activeRevision) {
     const auto revision = desired.get<"desired_revision">();
     if (desired.get<"stale_snapshot">()) {
         return activeRevision <= revision;
@@ -199,7 +200,7 @@ bool ConfigService::needsRecovery(const persistence::DesiredConfiguration& desir
         config::detail::needsConfigurationReplay(revision, activeRevision, state, desired.get<"message">());
 }
 
-ruvia::task<std::string> ConfigService::insertRequest(ruvia::db_transaction& transaction, service::common::UuidV7State& ids, std::string_view nodeId, const SnapshotRequest& request) {
+ruvia::task<std::string> EdgeConfigProcessor::insertRequest(ruvia::db_transaction& transaction, service::common::UuidV7State& ids, std::string_view nodeId, const SnapshotRequest& request) {
     using ruvia::db_data_type;
     using ruvia::db_expr;
     auto eventId = service::utils::nextUuid(ids);
@@ -225,7 +226,7 @@ ruvia::task<std::string> ConfigService::insertRequest(ruvia::db_transaction& tra
     co_return eventId;
 }
 
-void ConfigService::bindRevision(SnapshotRequest& request, const Delivery& delivery) {
+void EdgeConfigProcessor::bindRevision(SnapshotRequest& request, const Delivery& delivery) {
     if (delivery.revision != 0) {
         request.set<"revision">(delivery.revision);
     }
@@ -236,7 +237,7 @@ void ConfigService::bindRevision(SnapshotRequest& request, const Delivery& deliv
     }
 }
 
-std::string ConfigService::snapshotDocument(const Snapshot& snapshot) {
+std::string EdgeConfigProcessor::snapshotDocument(const Snapshot& snapshot) {
     SnapshotDocument document;
     document.set<"epoch">(snapshot.epoch);
     auto& wires = document.ensure<"wires">();
@@ -258,7 +259,7 @@ std::string ConfigService::snapshotDocument(const Snapshot& snapshot) {
     return ruvia::to_json(document);
 }
 
-ConfigService::Snapshot ConfigService::decodeSnapshot(std::string_view nodeId, std::uint64_t revision, std::string_view digest, std::string_view payload) {
+EdgeConfigProcessor::Snapshot EdgeConfigProcessor::decodeSnapshot(std::string_view nodeId, std::uint64_t revision, std::string_view digest, std::string_view payload) {
     const auto parsedDocument = ruvia::parse_json<SnapshotDocument>(payload);
     if (!parsedDocument.has_value()) {
         throw std::runtime_error("invalid persisted edge acquisition snapshot");
@@ -330,7 +331,7 @@ ConfigService::Snapshot ConfigService::decodeSnapshot(std::string_view nodeId, s
     return snapshot;
 }
 
-ruvia::task<ConfigService::Snapshot> ConfigService::loadSnapshotByRevision(ruvia::db_transaction& fence, std::string_view nodeId, std::uint64_t revision, std::string_view legacyEmpty) {
+ruvia::task<EdgeConfigProcessor::Snapshot> EdgeConfigProcessor::loadSnapshotByRevision(ruvia::db_transaction& fence, std::string_view nodeId, std::uint64_t revision, std::string_view legacyEmpty) {
     using Revision = persistence::EdgeConfigRevisionEntity;
     using Entity = persistence::EdgeAcquisitionSnapshotEntity;
     using ruvia::db_expr;
@@ -352,7 +353,7 @@ ruvia::task<ConfigService::Snapshot> ConfigService::loadSnapshotByRevision(ruvia
     co_return decodeSnapshot(nodeId, revision, row->get<"digest">(), row->get<"payload">());
 }
 
-pb::Protocol ConfigService::protocolValue(std::string_view value) {
+pb::Protocol EdgeConfigProcessor::protocolValue(std::string_view value) {
     if (value == "Modbus") {
         return pb::PROTOCOL_MODBUS;
     }
@@ -377,7 +378,7 @@ pb::Protocol ConfigService::protocolValue(std::string_view value) {
     return pb::PROTOCOL_UNSPECIFIED;
 }
 
-bool ConfigService::setUuid(std::string* field, std::string_view text) {
+bool EdgeConfigProcessor::setUuid(std::string* field, std::string_view text) {
     const auto uuid = ruvia::uuid::try_parse(text);
     if (!uuid) {
         return false;
@@ -386,7 +387,7 @@ bool ConfigService::setUuid(std::string* field, std::string_view text) {
     return true;
 }
 
-bool ConfigService::encodeItem(const pb::ConfigItem& item, std::string& output) {
+bool EdgeConfigProcessor::encodeItem(const pb::ConfigItem& item, std::string& output) {
     const auto size = item.ByteSizeLong();
     if (size > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
         return false;
@@ -398,7 +399,7 @@ bool ConfigService::encodeItem(const pb::ConfigItem& item, std::string& output) 
     return item.SerializeToCodedStream(&coded) && !coded.HadError();
 }
 
-ruvia::sha256_digest ConfigService::itemDigest(std::string_view canonical) {
+ruvia::sha256_digest EdgeConfigProcessor::itemDigest(std::string_view canonical) {
     ruvia::sha256_digest digest;
     if (!ruvia::compute_sha256(ruvia::as_bytes(canonical), digest)) {
         throw std::runtime_error("SHA-256 failed");
@@ -406,7 +407,7 @@ ruvia::sha256_digest ConfigService::itemDigest(std::string_view canonical) {
     return digest;
 }
 
-void ConfigService::appendWire(std::vector<std::string>& output, const pb::Envelope& envelope) {
+void EdgeConfigProcessor::appendWire(std::vector<std::string>& output, const pb::Envelope& envelope) {
     auto wire = protocol::encode(envelope);
     if (wire.empty()) {
         throw std::runtime_error("cannot encode edge configuration envelope");
@@ -414,7 +415,7 @@ void ConfigService::appendWire(std::vector<std::string>& output, const pb::Envel
     output.push_back(std::move(wire));
 }
 
-bool ConfigService::snapshotMatches(const AcquisitionSnapshot& snapshot, const std::vector<pb::ConfigItem>& current, const std::map<std::string, service::configuration::DerivedConfiguration>& calculations) {
+bool EdgeConfigProcessor::snapshotMatches(const AcquisitionSnapshot& snapshot, const std::vector<pb::ConfigItem>& current, const std::map<std::string, service::configuration::DerivedConfiguration>& calculations) {
     if (snapshot.items.size() != current.size() || snapshot.calculations.size() != calculations.size()) {
         return false;
     }
@@ -440,7 +441,7 @@ bool ConfigService::snapshotMatches(const AcquisitionSnapshot& snapshot, const s
     return true;
 }
 
-metadata::NodeSnapshot ConfigService::snapshotCatalog(const AcquisitionSnapshot& snapshot) {
+metadata::NodeSnapshot EdgeConfigProcessor::snapshotCatalog(const AcquisitionSnapshot& snapshot) {
     metadata::NodeSnapshot result;
     for (const auto& item : snapshot.items) {
         if (!item.has_device()) {
@@ -471,7 +472,7 @@ metadata::NodeSnapshot ConfigService::snapshotCatalog(const AcquisitionSnapshot&
     return result;
 }
 
-void ConfigService::appendConfiguredDevices(std::vector<pb::ConfigItem>& items, const std::vector<service::configuration::DeviceModel>& devices, unsigned derivedFunctionLevel, bool externalIoSupported, bool derivedOutputTypes) {
+void EdgeConfigProcessor::appendConfiguredDevices(std::vector<pb::ConfigItem>& items, const std::vector<service::configuration::DeviceModel>& devices, unsigned derivedFunctionLevel, bool externalIoSupported, bool derivedOutputTypes) {
     std::set<std::string> endpoints;
     for (const auto& model : devices) {
         const auto& definition = model.device;
@@ -718,7 +719,7 @@ void ConfigService::appendConfiguredDevices(std::vector<pb::ConfigItem>& items, 
     }
 }
 
-ruvia::task<std::optional<std::chrono::milliseconds>> EdgeControlService::expirePendingIo(ruvia::web_worker_context& context) {
+ruvia::task<std::optional<std::chrono::milliseconds>> EdgeControlProcessor::expirePendingIo(ruvia::web_worker_context& context) {
     using Task = service::edge_node::entities::EdgeTaskEntity;
     const auto pending = (Task::column<"task_type">() == service::message::edge::kIoTaskType && Task::column<"status">() == std::string_view("pending"));
     const auto deadline = ruvia::pg_expr::json_get_text(Task::column<"request">().to_expr(), "startBeforeMs").cast(ruvia::db_data_type::big_int);

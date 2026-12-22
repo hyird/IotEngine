@@ -1,6 +1,7 @@
 #include <iostream>
 
-#include "service/common/messaging/envelope.h"
+#include "service/common/collector/protocol_task.h"
+#include "service/common/messaging/stream.h"
 #include "service/features/collector/mqtt/mqtt.protocol.h"
 
 using namespace service::collector;

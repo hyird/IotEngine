@@ -12,7 +12,7 @@
 
 namespace service::edge::serial_debug {
 
-class Service final {
+class SerialDebugProcessor final {
   public:
     static ruvia::task<std::string> executeBrowserOperation(ruvia::upgraded_context& c, std::string_view operation, const service::message::serial_debug::Request& input, ruvia::stop_token stop = {});
     static ruvia::task<void> saveEvent(ruvia::upgraded_context& c, std::string_view nodeId, std::string_view nodeSession, const wire::SerialDebugEvent& event);

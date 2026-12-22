@@ -11,7 +11,8 @@
 #include <ruvia/redis_executor.h>
 #include <ruvia/task.h>
 
-#include "service/common/messaging/envelope.h"
+#include "service/common/collector/protocol_task.h"
+#include "service/common/messaging/stream.h"
 #include "service/common/types/uuid.h"
 #include "service/common/worker/identity.h"
 #include "service/features/collector/collector.types.h"
@@ -24,14 +25,14 @@ namespace service::collector {
 // 命令生命周期：登记本 Worker 已认领的命令与广播子任务，按失败原因决定重试，
 // 终结时发布结果或死信并确认输入条目。实例归所属 Collector Worker，借用其稳定身份（Worker 必须活得更久），不持有连接或协议会话；
 // Worker 只负责消费命令、驱动协议引擎并把引擎结果交给本服务。
-class CollectorCommandService final {
+class CollectorCommandProcessor final {
   public:
     ruvia::task<void> rejectMessage(const message::StreamMessage& message, std::string_view reason, std::string_view detail, std::string_view inputStream);
 
-    CollectorCommandService(ruvia::redis_executor redis, service::common::UuidV7State& uuidState, const service::common::WorkerIdentity& identity, std::string group, std::string consumer, std::string deadLetterStream);
+    CollectorCommandProcessor(ruvia::redis_executor redis, service::common::UuidV7State& uuidState, const service::common::WorkerIdentity& identity, std::string group, std::string consumer, std::string deadLetterStream);
 
-    CollectorCommandService(const CollectorCommandService&) = delete;
-    CollectorCommandService& operator=(const CollectorCommandService&) = delete;
+    CollectorCommandProcessor(const CollectorCommandProcessor&) = delete;
+    CollectorCommandProcessor& operator=(const CollectorCommandProcessor&) = delete;
 
     static ruvia::task<TransmissionReservation> reserveTransmission(
         const ruvia::redis_executor& redis,

@@ -11,7 +11,7 @@
 #include <ruvia/redis_executor.h>
 #include <ruvia/task.h>
 
-#include "service/common/messaging/envelope.h"
+#include "service/common/telemetry/parsed.message.h"
 #include "service/common/types/uuid.h"
 #include "service/common/worker/identity.h"
 #include "service/features/collector/collector.types.h"
@@ -25,7 +25,7 @@ namespace service::collector {
 // 派生值计算：按设备缓存已解析的派生配置（快照更新时只重建原文变化的设备），
 // 对采集样本追加派生值，并在到期时为设备生成派生样本。实例归所属 Collector Worker；
 // 到期时刻的调度与取消由 Worker 驱动。
-class CollectorDerivedService final {
+class CollectorDerivedProcessor final {
   public:
     struct Outcome {
         std::optional<std::int64_t> nextDeadline;
@@ -33,10 +33,10 @@ class CollectorDerivedService final {
         std::uint64_t revision = 0;
     };
 
-    CollectorDerivedService(ruvia::redis_executor redis, service::common::UuidV7State& uuidState, const common::WorkerIdentity& identity);
+    CollectorDerivedProcessor(ruvia::redis_executor redis, service::common::UuidV7State& uuidState, const common::WorkerIdentity& identity);
 
-    CollectorDerivedService(const CollectorDerivedService&) = delete;
-    CollectorDerivedService& operator=(const CollectorDerivedService&) = delete;
+    CollectorDerivedProcessor(const CollectorDerivedProcessor&) = delete;
+    CollectorDerivedProcessor& operator=(const CollectorDerivedProcessor&) = delete;
 
     void reload(const RuntimeSnapshot& snapshot);
 

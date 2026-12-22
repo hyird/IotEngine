@@ -2,7 +2,7 @@
 
 #include <ruvia/asio_bridge.h>
 
-#include "service/common/messaging/envelope.h"
+#include "service/common/telemetry/parsed.message.h"
 #include "service/common/types/uuid.h"
 #include "service/features/collector/engine/engine.runtime.h"
 #include "service/features/collector/mqtt/mqtt.protocol.h"

@@ -12,6 +12,8 @@
 
 #include "service/common/database/advisory_lock.h"
 #include "service/common/live/live.message.h"
+#include "service/common/messaging/stream.h"
+#include "service/common/telemetry/parsed.message.h"
 #include "service/common/telemetry/telemetry.message.h"
 #include "service/features/access/access.processor.h"
 #include "service/features/configuration/configuration.processor.h"
@@ -34,7 +36,7 @@ ruvia::db_expr unpackValue(const ruvia::db_expr& value) {
 
 } // namespace
 
-void TelemetryService::appendStoragePolicy(ruvia::db_query_builder<service::device::entities::DeviceDataEntity>& persistedBuilder, std::span<const message::ParsedDeviceMessage> messages, bool authoritativeDerivedHistory, const ruvia::db_expr& emptyJson) {
+void TelemetryProcessor::appendStoragePolicy(ruvia::db_query_builder<service::device::entities::DeviceDataEntity>& persistedBuilder, std::span<const message::ParsedDeviceMessage> messages, bool authoritativeDerivedHistory, const ruvia::db_expr& emptyJson) {
     using Type = ruvia::db_data_type;
     const auto timestamp = [](std::int64_t milliseconds) {
         return ruvia::db_expr::call("to_timestamp", { (ruvia::db_expr::value(milliseconds)).cast(Type::double_) / 1000.0 });
@@ -131,7 +133,7 @@ void TelemetryService::appendStoragePolicy(ruvia::db_query_builder<service::devi
     ruvia::pg_query_builder(persistedBuilder).with("incoming", incoming, { .columns_ = sourceColumns8 }).with("valid_incoming", valid, materialized).with("requested", requested, materialized).with("states", states, materialized).with("ordered", ordered).with("incoming_points", incomingPoints.query(), materialized).with("point_timeline", timeline, materialized).with("point_lagged", pointLagged, materialized).with("point_changes", changes, materialized).with("policy", policy, materialized).with("storage_candidates", candidates, materialized).with("storage_scan", scan, recursive).with("filtered", filtered, materialized);
 }
 
-void TelemetryService::appendHistoryWrites(ruvia::db_query_builder<service::device::entities::DeviceDataEntity>& persistedBuilder, ruvia::db_write_query_builder<service::device::entities::DeviceDataAcquisitionEntity>& insertedAcqBuilder, ruvia::db_write_query_builder<service::device::entities::DeviceDataEntity>& insertedBuilder, ruvia::db_write_query_builder<persistence::DeviceDataStorageStateEntity>& storedAnchorsBuilder, const ruvia::db_expr& emptyJson) {
+void TelemetryProcessor::appendHistoryWrites(ruvia::db_query_builder<service::device::entities::DeviceDataEntity>& persistedBuilder, ruvia::db_write_query_builder<service::device::entities::DeviceDataAcquisitionEntity>& insertedAcqBuilder, ruvia::db_write_query_builder<service::device::entities::DeviceDataEntity>& insertedBuilder, ruvia::db_write_query_builder<persistence::DeviceDataStorageStateEntity>& storedAnchorsBuilder, const ruvia::db_expr& emptyJson) {
     using Type = ruvia::db_data_type;
     using StorageState = service::telemetry::persistence::DeviceDataStorageStateEntity;
     using Acquisition = service::device::entities::DeviceDataAcquisitionEntity;
@@ -226,7 +228,7 @@ void TelemetryService::appendHistoryWrites(ruvia::db_query_builder<service::devi
     ruvia::pg_query_builder(persistedBuilder).with("inserted_acquisitions", insertedAcqBuilder.query()).with("inserted", insertedBuilder.query()).with("storage_anchors", storedAnchorsBuilder.query());
 }
 
-void TelemetryService::appendLatestWrites(ruvia::db_query_builder<service::device::entities::DeviceDataEntity>& persistedBuilder, ruvia::db_write_query_builder<latest::persistence::DeviceLatestValueEntity>& latestValuesBuilder, ruvia::db_write_query_builder<persistence::DeviceDataIngestStateEntity>& stateUpdatedBuilder, const ruvia::db_expr& emptyJson) {
+void TelemetryProcessor::appendLatestWrites(ruvia::db_query_builder<service::device::entities::DeviceDataEntity>& persistedBuilder, ruvia::db_write_query_builder<latest::persistence::DeviceLatestValueEntity>& latestValuesBuilder, ruvia::db_write_query_builder<persistence::DeviceDataIngestStateEntity>& stateUpdatedBuilder, const ruvia::db_expr& emptyJson) {
     ruvia::db_query newObserved;
 
     const std::array<ruvia::db_expr, 1> windowPartition4{ { ruvia::db_expr::table_column("incoming", "device_id") } };
@@ -280,7 +282,7 @@ void TelemetryService::appendLatestWrites(ruvia::db_query_builder<service::devic
     ruvia::pg_query_builder(persistedBuilder).with("new_observed", newObserved, materialized).with("observed_summary", observed, materialized).with("latest_elements", latestElements.query(), materialized).with("latest_values", latestValuesBuilder.query()).with("state_updated", stateUpdatedBuilder.query()).builder().select({ { "updated_count", ruvia::db_expr::table_column("update_barrier", "updated_count") }, { "latest_count", ruvia::db_expr::table_column("latest_barrier", "latest_count") } }).with("update_barrier", updateBarrier).from_cte("update_barrier").join(ruvia::db_join_type::cross, latestBarrier, "latest_barrier", {});
 }
 
-ruvia::task<void> TelemetryService::persistTransaction(ruvia::db_transaction& transaction, std::span<const message::ParsedDeviceMessage> messages, bool authoritativeDerivedHistory) {
+ruvia::task<void> TelemetryProcessor::persistTransaction(ruvia::db_transaction& transaction, std::span<const message::ParsedDeviceMessage> messages, bool authoritativeDerivedHistory) {
     using Type = ruvia::db_data_type;
 
     std::set<std::string_view> deviceIds;
@@ -307,7 +309,7 @@ ruvia::task<void> TelemetryService::persistTransaction(ruvia::db_transaction& tr
     (void)co_await persisted.get_raw_many();
 }
 
-ruvia::task<void> TelemetryService::persistSnapshotDerived(ruvia::web_worker_context&, ruvia::db_transaction& transaction, std::string_view nodeId, std::string_view digest, std::string_view deviceId, const std::vector<message::ParsedDeviceMessage>& messages, bool replace) {
+ruvia::task<void> TelemetryProcessor::persistSnapshotDerived(ruvia::web_worker_context&, ruvia::db_transaction& transaction, std::string_view nodeId, std::string_view digest, std::string_view deviceId, const std::vector<message::ParsedDeviceMessage>& messages, bool replace) {
     using Data = service::device::entities::DeviceDataEntity;
     using Acquisition = service::device::entities::DeviceDataAcquisitionEntity;
     if (replace) {
@@ -325,7 +327,7 @@ ruvia::task<void> TelemetryService::persistSnapshotDerived(ruvia::web_worker_con
     }
 }
 
-ruvia::task<void> TelemetryService::persist(ruvia::web_worker_context& context, const std::vector<message::ParsedDeviceMessage>& messages) {
+ruvia::task<void> TelemetryProcessor::persist(ruvia::web_worker_context& context, const std::vector<message::ParsedDeviceMessage>& messages) {
     if (messages.empty()) {
         co_return;
     }
@@ -334,7 +336,7 @@ ruvia::task<void> TelemetryService::persist(ruvia::web_worker_context& context, 
     });
 }
 
-ruvia::task<void> TelemetryService::apply(ruvia::web_worker_context& context, Consumer consumer, const std::vector<message::StreamMessage>& messages) {
+ruvia::task<void> TelemetryProcessor::apply(ruvia::web_worker_context& context, Consumer consumer, const std::vector<message::StreamMessage>& messages) {
     if (consumer == Consumer::Dispatch) {
         co_await ingest(context, messages);
         co_return;
@@ -397,7 +399,7 @@ ruvia::task<void> TelemetryService::apply(ruvia::web_worker_context& context, Co
     }
 }
 
-ruvia::task<void> TelemetryService::ingest(ruvia::web_worker_context& context, const std::vector<message::StreamMessage>& messages) {
+ruvia::task<void> TelemetryProcessor::ingest(ruvia::web_worker_context& context, const std::vector<message::StreamMessage>& messages) {
     co_await fanout(ruvia::redis(context), context.worker_state<std::optional<common::WorkerIdentity>>().value().channels, messages);
 }
 

@@ -16,8 +16,8 @@
 #include <utility>
 #include <vector>
 
-#include "service/common/messaging/envelope.h"
-#include "service/features/observability/observability.runtime.h"
+#include "service/assembly/assembly.lifecycle.h"
+#include "service/common/collector/protocol_task.h"
 
 namespace {
 
@@ -110,7 +110,7 @@ void testServiceTopLevelLayout() {
     for (const auto& entry : std::filesystem::directory_iterator(root)) {
         requireFeatureRule(contains(allowed, entry.path().filename().string()), entry.path(), "service top-level entry is not whitelisted");
     }
-    for (const auto requiredDirectory : { "common", "config", "features", "middleware", "modules", "utils" }) {
+    for (const auto requiredDirectory : { "assembly", "common", "config", "features", "middleware", "modules", "utils" }) {
         requireFeatureRule(std::filesystem::is_directory(root / requiredDirectory), root / requiredDirectory, "required service top-level directory is missing");
     }
     requireFeatureRule(std::filesystem::is_regular_file(root / "server.cpp"), root / "server.cpp", "service/server.cpp is missing");
@@ -326,7 +326,8 @@ bool businessFile(std::string_view file, bool module) {
         return true;
     }
     if (module) {
-        return role == ".controller.h" || role == ".tables.entity.h" || role == ".service.h" || role == ".service.cpp";
+        return role == ".controller.h" || role == ".tables.entity.h" || role == ".service.h" || role == ".service.cpp" ||
+            role == ".query.h" || role == ".query.cpp" || role == ".upload.h" || role == ".upload.cpp";
     }
     static constexpr std::array<std::string_view, 9> background{
         ".processor.h",
@@ -766,7 +767,7 @@ bool isBusinessLogic(std::string_view key) {
 }
 
 bool isImplementationPath(std::string_view key) {
-    return isRuntimePath(key) || isBusinessLogic(key) || key.ends_with(".controller.h") ||
+    return isRuntimePath(key) || isBusinessLogic(key) || key.ends_with(".query.h") || key.ends_with(".query.cpp") || key.ends_with(".upload.h") || key.ends_with(".upload.cpp") || key.ends_with(".controller.h") ||
         key.ends_with(".transport.h") || key.ends_with(".transport.cpp");
 }
 
@@ -869,7 +870,8 @@ std::optional<std::string_view> directIncludeViolation(std::string_view owner, s
     if (isTableContract(owner) && !businessOwner(target).empty()) {
         return "public table mapping depends on business code";
     }
-    if (target.ends_with(".internal.h") && businessOwner(owner) != businessOwner(target)) {
+    if ((target.ends_with(".internal.h") || target.ends_with(".query.h") || target.ends_with(".upload.h")) &&
+        businessOwner(owner) != businessOwner(target)) {
         return "business domain includes another owner's internal header";
     }
     if (isFeaturePath(owner) && isModulePath(target)) {
@@ -913,6 +915,8 @@ void testDirectIncludeBoundaryDetection() {
              std::pair{ "service/modules/alpha/alpha.controller.h", "service/modules/b/b.tables.entity.h" },
              std::pair{ "service/modules/alpha/alpha.tables.entity.h", "service/modules/alpha/alpha.service.h" },
              std::pair{ "service/modules/alpha/sub/sub.service.cpp", "service/modules/b/b.internal.h" },
+             std::pair{ "service/modules/a/a.service.cpp", "service/modules/b/live/live.query.h" },
+             std::pair{ "service/modules/a/a.service.cpp", "service/modules/b/firmware/firmware.upload.h" },
              std::pair{ "service/features/a/a.runtime.h", "service/assembly/workers.h" },
              std::pair{ "service/modules/alpha/alpha.controller.h", "service/modules/beta/beta.service.h" },
              std::pair{ "service/modules/alpha/alpha.controller.h", "service/modules/beta/beta.types.h" },
@@ -1116,22 +1120,14 @@ bool matchMemberCall(std::string_view text, std::size_t pos, std::initializer_li
 
 bool hasDatabaseAccess(std::string_view content) {
     for (std::size_t i = 0; i < content.size(); ++i) {
-        if ((content[i] == '.' || content[i] == '-') && matchMemberCall(content, i, { "db" })) {
+        // A query in a signature or a data member does not access storage.
+        // Detect construction at the call site, including calls on borrowed queries.
+        if ((content[i] == '.' || content[i] == '-') &&
+            matchMemberCall(content, i, { "db", "select", "from", "query_builder", "update_builder", "insert_builder", "delete_builder", "transaction" })) {
             return true;
         }
         if (i == 0 || !isIdentChar(content[i - 1])) {
             std::size_t cur = i;
-            if (consumeWord(content, cur, "db_query")) {
-                const auto afterKw = cur;
-                skipSpaces(content, cur);
-                if (cur > afterKw && consumeIdent(content, cur)) {
-                    skipSpaces(content, cur);
-                    if (cur < content.size() && (content[cur] == '(' || content[cur] == '{' || content[cur] == ';')) {
-                        return true;
-                    }
-                }
-            }
-            cur = i;
             if (consumeWord(content, cur, "repository")) {
                 skipSpaces(content, cur);
                 if (cur < content.size() && content[cur] == '<') {
@@ -1336,6 +1332,9 @@ void testStorageOwnership(const IncludeGraph& graph) {
     require(importsEntity("service/features/a/a.processor.cpp", { "service/modules/b/b.entity.h" }), "feature cannot reuse a module mapping");
     require(importsEntity("service/modules/a/sub/sub.service.cpp", { "service/modules/a/a.entity.h" }), "subdomain cannot reuse an owner mapping");
     require(!importsEntity("service/features/a/a.processor.cpp", { "service/modules/b/b.service.h" }), "module service mistaken for an entity mapping");
+    require(!hasDatabaseAccess("ruvia::db_query visible(); struct Scope { ruvia::db_query rows; };"), "query declarations mistaken for storage access");
+    require(hasDatabaseAccess("void build(ruvia::db_query& q) { q.select(columns); }"), "storage check misses a borrowed query");
+    require(hasDatabaseAccess("db(c).repository<Row>()"), "storage check misses repository access");
     require(hasRawHashAccess("redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])"), "storage ownership check misses Lua Hash writes");
     require(hasRawHashAccess("command(redis, {\"hgetall\", key})"), "storage ownership check misses raw Hash reads");
     require(!hasRawHashAccess("redis.call('GET', KEYS[1]); redis.call('XACK', KEYS[2], ARGV[1])"), "storage ownership check mistakes lock and queue commands for Hash records");
@@ -1377,6 +1376,12 @@ void testStorageOwnership(const IncludeGraph& graph) {
             }
         }
         if (isModulePath(key)) {
+            requireFeatureRule(!containsWord(content, "stream_sse") && !containsWord(content, "withLiveSubscription"), path, "module bypasses the shared SSE stream");
+            if (key.ends_with(".controller.h")) {
+                for (const auto name : { "LiveCollection", "LiveSubscription", "ChangeSet" }) {
+                    requireFeatureRule(!containsWord(content, name), path, "controller owns live query state");
+                }
+            }
             for (std::size_t i = 0; i < content.size(); ++i) {
                 if (content[i] == '.' || content[i] == '-') {
                     if (matchMemberCall(content, i, { "post" })) {
@@ -1412,7 +1417,7 @@ void testStorageOwnership(const IncludeGraph& graph) {
 
 void testLifecycleOrder() {
     service::observability::RuntimeDiagnostics metrics;
-    service::observability::ComponentLifecycle runtime(metrics);
+    service::assembly::ComponentLifecycle runtime(metrics);
     std::vector<std::string> calls;
     runtime.add({ .name = "database", .start = [&] {
                      calls.emplace_back("start-database");
@@ -1433,9 +1438,51 @@ void testLifecycleOrder() {
     require(calls == expected, "runtime lifecycle order is incorrect");
 }
 
+void testLifecycleSealing() {
+    service::observability::RuntimeDiagnostics metrics;
+    service::assembly::ComponentLifecycle lifecycle(metrics);
+    int stopped = 0;
+    const auto rejectLateRegistration = [&] {
+        try {
+            lifecycle.add({ .name = "late", .start = [] {
+                           },
+                            .stop = [] {
+                            } });
+        } catch (const std::logic_error&) {
+            return;
+        }
+        throw std::runtime_error("registration reopened after start");
+    };
+    lifecycle.add({ .name = "first", .start = rejectLateRegistration, .stop = [&] {
+                       ++stopped;
+                       lifecycle.stop();
+                   } });
+    lifecycle.start();
+    rejectLateRegistration();
+    lifecycle.stop();
+    lifecycle.stop();
+    rejectLateRegistration();
+    require(stopped == 1, "shutdown must release each component exactly once");
+
+    service::assembly::ComponentLifecycle interrupted(metrics);
+    interrupted.add({ .name = "interrupt", .start = [&] {
+                         interrupted.stop();
+                     },
+                      .stop = [&] {
+                          ++stopped;
+                      } });
+    bool cancelled = false;
+    try {
+        interrupted.start();
+    } catch (const std::runtime_error&) {
+        cancelled = true;
+    }
+    require(cancelled && stopped == 2, "stop during startup did not roll back the admitted component");
+}
+
 void testLifecycleRollback() {
     service::observability::RuntimeDiagnostics metrics;
-    service::observability::ComponentLifecycle runtime(metrics);
+    service::assembly::ComponentLifecycle runtime(metrics);
     bool stopped = false;
     runtime.add({ .name = "first", .start = [] {
                  },
@@ -1507,6 +1554,7 @@ int main() {
         testIncludeGraphBoundaries(graph);
         testStorageOwnership(graph);
         testLifecycleOrder();
+        testLifecycleSealing();
         testLifecycleRollback();
         testMessageEnvelope();
         testOperationalAlerts();

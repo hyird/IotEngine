@@ -13,7 +13,9 @@
 
 #include "service/common/edge/edge.message.h"
 #include "service/common/live/live.port.h"
+#include "service/common/messaging/envelope.h"
 #include "service/common/messaging/redis_scope.h"
+#include "service/common/messaging/stream.h"
 #include "service/common/types/uuid.h"
 #include "service/common/worker/identity.h"
 #include "service/features/edge/acquisition/acquisition.processor.h"
@@ -245,7 +247,7 @@ ruvia::task<std::chrono::milliseconds> ProjectorStreams::nextRecoveryDelay(const
     co_return std::chrono::milliseconds(reply.integer());
 }
 
-ruvia::task<void> ProjectionService::initialize(ruvia::web_worker_context& context) {
+ruvia::task<void> EdgeProjector::initialize(ruvia::web_worker_context& context) {
     const auto& identity = context.worker_state<std::optional<service::common::WorkerIdentity>>().value();
     co_await service::utils::initializeOnce(
         context,
@@ -259,7 +261,7 @@ ruvia::task<void> ProjectionService::initialize(ruvia::web_worker_context& conte
     );
 }
 
-void ProjectionService::failWorker(ruvia::web_worker_context& context, observability::RuntimeDiagnostics& diagnostics) {
+void EdgeProjector::failWorker(ruvia::web_worker_context& context, observability::RuntimeDiagnostics& diagnostics) {
     try {
         diagnostics.setComponentStatus("edge-projector", observability::ComponentState::Failed, "worker lease lost");
     } catch (const std::exception& error) {
@@ -272,7 +274,7 @@ void ProjectionService::failWorker(ruvia::web_worker_context& context, observabi
 
 // Projects one ingress entry. Telemetry, completed uploads and raw-acquisition
 // calculations are collected in `batch` and applied once per Stream batch.
-ruvia::task<void> ProjectionService::project(ruvia::web_worker_context& context, ProjectionState& state, std::string_view wire, std::string_view receivedAtText, ProjectionBatch& batch) {
+ruvia::task<void> EdgeProjector::project(ruvia::web_worker_context& context, ProjectionState& state, std::string_view wire, std::string_view receivedAtText, ProjectionBatch& batch) {
     auto& catalog = state.catalog;
     pb::Envelope envelope;
     if (!protocol::decode(wire, envelope)) {
@@ -381,7 +383,7 @@ ruvia::task<void> ProjectionService::project(ruvia::web_worker_context& context,
 
 // Applies a metadata change event: the publisher has already stored the
 // node's Redis snapshot, so the database is read only when that hash is absent.
-ruvia::task<void> ProjectionService::refreshMetadata(ruvia::web_worker_context& context, ProjectionState& state, std::string_view nodeId) {
+ruvia::task<void> EdgeProjector::refreshMetadata(ruvia::web_worker_context& context, ProjectionState& state, std::string_view nodeId) {
     state.acquisitionConfigurations.erase(std::string(nodeId));
     auto snapshot = co_await metadata::loadNode(ruvia::redis(context), nodeId);
     if (!snapshot) {

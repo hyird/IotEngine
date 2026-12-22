@@ -28,7 +28,7 @@
    - 样本的 `(observed_at_ms, message_id)` 不新于状态中已处理的样本时跳过（迟到或重放）。
    - 与“上次已同步源值”比较：两者都是数值时，`|新值 − 上次值| > 死区` 才写入（死区 0 表示任何变化）；否则按文本不等判断。尚无已同步值时总是写入。未触发时只记录已处理样本。
    - 公式求值后先按上下限截断（限幅），再按目标点位类型转换为写入值（见下表）；转换结果最后经指令下发同一校验（`collector.protocol.h` 的 `validateValue`）复核，与手动下发同一契约。转换失败（超范围、负数写无符号 BCD、位数超长等）记录为 `FAILED`，不下发。
-4. 写入经设备指令提交的唯一实现（`features/command` 的 `SubmissionService`）：actor 为 `data-sync:<规则 ID>`，幂等键由规则 ID、规则修订时间与源消息 ID 确定性派生。命令与手动下发完全相同地经 Collector 或 EdgeNode 下发、应答、回读，并记录在 `command_request`/`command_operation`/`command_attempt` 中。
+4. 写入经设备指令提交的唯一实现（`features/command` 的 `CommandSubmitter`）：actor 为 `data-sync:<规则 ID>`，幂等键由规则 ID、规则修订时间与源消息 ID 确定性派生。命令与手动下发完全相同地经 Collector 或 EdgeNode 下发、应答、回读，并记录在 `command_request`/`command_operation`/`command_attempt` 中。
 5. 状态表 `data_sync_state` 记录最后处理样本、已同步源值、写入值、是否限幅（`clamped`）、命令 ID、状态（`SUBMITTED`/`FAILED`）与错误；列表同时显示命令的最终状态，被截断的写入标记“已限幅”。
 
 ## 类型转换

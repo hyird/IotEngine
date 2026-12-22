@@ -25,8 +25,9 @@
 
 #include "service/common/collector/collector.message.h"
 #include "service/common/live/live.message.h"
-#include "service/common/messaging/envelope.h"
 #include "service/common/messaging/redis_scope.h"
+#include "service/common/messaging/stream.h"
+#include "service/common/telemetry/parsed.message.h"
 #include "service/common/telemetry/telemetry.message.h"
 #include "service/common/worker/identity.h"
 #include "service/features/live/live.processor.h"

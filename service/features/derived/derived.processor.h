@@ -9,8 +9,8 @@
 #include <ruvia/redis_executor.h>
 #include <ruvia/task.h>
 
-#include "service/common/messaging/envelope.h"
 #include "service/common/messaging/redis_scope.h"
+#include "service/common/telemetry/parsed.message.h"
 #include "service/features/derived/derived.types.h"
 
 namespace service::derived {
@@ -21,7 +21,7 @@ struct Result {
     bool published{};
 };
 
-class DerivedService final {
+class DerivedPointProcessor final {
   public:
     // 原文不是 JSON 或没有派生点时返回空；派生点定义错误抛出 std::invalid_argument。
     [[nodiscard]] static std::optional<DeviceCalculation> prepare(std::string_view deviceId, std::string_view configuration, std::span<const std::string_view> sources = {}, std::string_view snapshotDigest = {});

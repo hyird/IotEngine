@@ -11,7 +11,7 @@
 #include "service/features/access/access.processor.h"
 #include "service/features/access/access.runtime.h"
 #include "service/features/access/access.transport.h"
-#include "service/modules/open_access/open_access.service.h"
+#include "service/modules/open_access/key/key.service.h"
 #include "service/modules/open_access/open_access.types.h"
 #include "service/modules/system/auth/auth.service.h"
 #include "service/utils/crypto.h"
@@ -31,7 +31,7 @@ int main() {
         require(service::utils::comparePassword("password", legacy), "legacy PBKDF2 digest was rejected");
         require(!service::utils::comparePassword("wrong", legacy), "incorrect password was accepted");
         require(!service::utils::comparePassword("password", "pbkdf2_sha256$1$7Z$12"), "malformed legacy salt was accepted");
-        using WebhookDelivery = service::access::delivery::DeliveryService;
+        using WebhookDelivery = service::access::delivery::DeliveryProcessor;
         require(WebhookDelivery::mergeEventData(R"({"id":"trusted"})", R"({"device":{"id":"spoofed"},"status":"online"})") == R"({"device":{"id":"trusted"},"status":"online"})", "webhook event data must preserve the catalog device identity");
         require(WebhookDelivery::imageEventData(R"({"id":"device-1"})", R"({"values":{"camera":{"type":"JPEG","name":"Camera","value":"data:image/jpeg;base64,AQ=="}}})", "1970-01-01T00:00:00Z") == R"({"device":{"id":"device-1"},"image":{"id":"camera","name":"Camera","data":"data:image/jpeg;base64,AQ==","time":"1970-01-01T00:00:00Z"}})", "webhook image payload contract changed");
         require(WebhookDelivery::imageEventData(R"({"id":"device-1"})", "invalid", "unused") == R"({"device":{"id":"device-1"}})", "malformed image event fallback changed");
@@ -58,7 +58,7 @@ int main() {
         require(invalidDurationRejected, "JWT duration accepted trailing non-duration bytes");
         const auto now = service::common::utcTimestampNow();
         require(now.size() == 20 && now[4] == '-' && now[7] == '-' && now[10] == 'T' && now[13] == ':' && now[16] == ':' && now[19] == 'Z', "current timestamp must use the RFC 3339 wire format");
-        const auto key = service::open_access::generateAccessKey();
+        const auto key = service::open_access::AccessKeyService::issue().key;
         require(key.starts_with("ak_") && key.size() == 51, "AccessKey format contract changed");
         require(service::open_access::supportedScope("device:command") && !service::open_access::supportedScope("device:admin"), "scope allowlist contract changed");
         require(service::message::supportedEvent("device.data.reported") && !service::message::supportedEvent("device.deleted"), "event allowlist contract changed");

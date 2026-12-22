@@ -9,13 +9,13 @@ import {
     modbusGatewayPointSchema,
     modbusGatewaySchema,
 } from '../../../web/pages/edge_node/edge_node.schema';
+import type { Edge } from '../../../web/pages/edge_node/edge_node.types';
 import {
-    isGatewayUpgradeError,
     persistEdgeNodeOrder,
     replaceEdgeNodeOrder,
     sortEdgeNodes,
-} from '../../../web/pages/edge_node/edge_node.service';
-import type { Edge } from '../../../web/pages/edge_node/edge_node.types';
+} from '../../../web/pages/edge_node/inventory/order.service';
+import { isGatewayUpgradeError } from '../../../web/pages/edge_node/modbus_gateway/modbus_gateway.service';
 
 const originalFetch = globalThis.fetch;
 const id = '00000000-0000-7000-8000-000000000001';

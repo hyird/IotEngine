@@ -43,17 +43,17 @@
 #include "service/features/telemetry/telemetry.processor.h"
 #include "service/features/vpn/vpn.processor.h"
 #include "service/modules/command/command.service.h"
-#include "service/modules/device/device.service.h"
+#include "service/modules/device/query/query.service.h"
 #include "service/modules/edge_node/edge_node.types.h"
-#include "service/modules/link/link.service.h"
+#include "service/modules/link/public_ip/public_ip.service.h"
 #include "service/modules/system/auth/auth.service.h"
 
 namespace service::assembly {
 namespace {
 
 template <typename Context>
-service::vpn::VpnHubService& requireVpnHub(Context& context) {
-    const auto& hub = context.template worker_state<std::shared_ptr<service::vpn::VpnHubService>>();
+service::vpn::VpnHubProcessor& requireVpnHub(Context& context) {
+    const auto& hub = context.template worker_state<std::shared_ptr<service::vpn::VpnHubProcessor>>();
     if (!hub) {
         service::common::fail(service::common::kServiceUnavailableErrorCode, "VPN hub service is not initialized", 503);
     }
@@ -67,15 +67,15 @@ void installWorkerState(ruvia::application& app, const config::ProcessConfig& pr
         .use_worker_state<std::optional<service::common::WorkerIdentity>>()
         .use_worker_state<std::shared_ptr<service::common::LivePort>>()
         .use_worker_state<std::shared_ptr<service::auth::AuthSessionCache>>()
-        .use_worker_state<std::shared_ptr<service::vpn::VpnHubService>>()
+        .use_worker_state<std::shared_ptr<service::vpn::VpnHubProcessor>>()
         .use_worker_state<service::common::DerivedPointPort>(&service::derived::pointPort)
         .use_worker_state<service::common::MqttReportPort>(&service::collector::mqtt::reportPort)
         .use_worker_state<service::common::TelemetryPort>([] {
             return service::common::TelemetryPort{
-                .initializeDevice = &service::telemetry::TelemetryService::initializeDevice<ruvia::context>,
-                .projectDevice = &service::telemetry::TelemetryService::projectDevice<ruvia::context>,
-                .projectProtocol = &service::telemetry::TelemetryService::projectProtocol<ruvia::context>,
-                .eraseDevice = &service::telemetry::TelemetryService::eraseDevice<ruvia::context>,
+                .initializeDevice = &service::telemetry::TelemetryProcessor::initializeDevice<ruvia::context>,
+                .projectDevice = &service::telemetry::TelemetryProcessor::projectDevice<ruvia::context>,
+                .projectProtocol = &service::telemetry::TelemetryProcessor::projectProtocol<ruvia::context>,
+                .eraseDevice = &service::telemetry::TelemetryProcessor::eraseDevice<ruvia::context>,
             };
         })
         .use_worker_state<service::common::AlertControlPort>([] {
@@ -93,31 +93,31 @@ void installWorkerState(ruvia::application& app, const config::ProcessConfig& pr
                 .refresh = [](ruvia::context& c) {
                     return service::access::session::refresh(c);
                 },
-                .audit = &service::access::AccessOperationService::audit<ruvia::context>,
+                .audit = &service::access::AccessAuditor::audit<ruvia::context>,
             };
         })
         .use_worker_state<service::common::CommandDispatchPort>([] {
             return service::common::CommandDispatchPort{
                 .submit = [](ruvia::context& c, const service::message::command::SubmitRequest& req) {
-                    return service::command::SubmissionService::submitRequest(c, req, c.stop_token());
+                    return service::command::CommandSubmitter::submitRequest(c, req, c.stop_token());
                 },
             };
         })
         .use_worker_state<service::common::EdgeControlPort>([] {
             return service::common::EdgeControlPort{
-                .stageSnapshot = &service::edge::ConfigService::stageSnapshot,
-                .queueSnapshot = &service::edge::ConfigService::queueSnapshot<ruvia::context>,
-                .queueSnapshotFromWorker = &service::edge::ConfigService::queueSnapshot<ruvia::web_worker_context>,
+                .stageSnapshot = &service::edge::EdgeConfigProcessor::stageSnapshot,
+                .queueSnapshot = &service::edge::EdgeConfigProcessor::queueSnapshot<ruvia::context>,
+                .queueSnapshotFromWorker = &service::edge::EdgeConfigProcessor::queueSnapshot<ruvia::web_worker_context>,
                 .executeNodeOperation = [](ruvia::context& c, service::message::edge::NodeOperation op, std::string_view nodeId, std::string_view payload) {
-                    return service::edge::EdgeControlService::executeOperation(c, op, nodeId, payload, c.stop_token());
+                    return service::edge::EdgeControlProcessor::executeOperation(c, op, nodeId, payload, c.stop_token());
                 },
                 .executeSerialOperation = [](ruvia::upgraded_context& c, std::string_view op, const service::message::serial_debug::Request& req) {
-                    return service::edge::serial_debug::Service::executeBrowserOperation(c, op, req, c.stop_token());
+                    return service::edge::serial_debug::SerialDebugProcessor::executeBrowserOperation(c, op, req, c.stop_token());
                 },
                 .executeTerminalOperation = [](ruvia::upgraded_context& c, std::string_view op, const service::message::terminal::Request& req) {
-                    return service::edge::terminal_state::TerminalService::executeBrowserOperation(c, op, req, c.stop_token());
+                    return service::edge::terminal_state::TerminalProcessor::executeBrowserOperation(c, op, req, c.stop_token());
                 },
-                .scheduleFirmwareCleanup = &service::edge::gateway::GatewayService::requestFirmwareCleanup<ruvia::context>,
+                .scheduleFirmwareCleanup = &service::edge::gateway::GatewayProcessor::requestFirmwareCleanup<ruvia::context>,
             };
         })
         .use_worker_state<service::common::VpnControlPort>([] {
@@ -145,16 +145,16 @@ void installWorkerState(ruvia::application& app, const config::ProcessConfig& pr
         .use_worker_state<service::common::Gb28181ControlPort>([] {
             return service::common::Gb28181ControlPort{
                 .health = [](ruvia::context& c) {
-                    return service::gb28181::GbControlService::health(c, c.stop_token());
+                    return service::gb28181::GbControlProcessor::health(c, c.stop_token());
                 },
                 .devices = [](ruvia::context& c) {
-                    return service::gb28181::GbControlService::devices(c, c.stop_token());
+                    return service::gb28181::GbControlProcessor::devices(c, c.stop_token());
                 },
                 .streamResolve = [](ruvia::context& c, std::string_view streamId) {
-                    return service::gb28181::GbControlService::streamResolve(c, streamId, c.stop_token());
+                    return service::gb28181::GbControlProcessor::streamResolve(c, streamId, c.stop_token());
                 },
                 .executeControl = [](ruvia::context& c, std::string_view op, const service::message::gb28181::ControlRequest& req) {
-                    return service::gb28181::GbControlService::executeControl(c, op, req, c.stop_token());
+                    return service::gb28181::GbControlProcessor::executeControl(c, op, req, c.stop_token());
                 },
             };
         })

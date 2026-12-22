@@ -6,7 +6,7 @@
 #include <vector>
 
 #include "service/common/edge/edge.message.h"
-#include "service/common/messaging/envelope.h"
+#include "service/common/telemetry/parsed.message.h"
 #include "service/features/configuration/configuration.types.h"
 #include "service/features/edge/edge.entity.h"
 #include "service/features/edge/edge.protocol.h"

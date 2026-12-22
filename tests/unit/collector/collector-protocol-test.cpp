@@ -35,12 +35,15 @@
 
 #include "service/common/access/access.message.h"
 #include "service/common/collector/collector.message.h"
+#include "service/common/collector/protocol_task.h"
 #include "service/common/command/command.message.h"
 #include "service/common/configuration/configuration.message.h"
 #include "service/common/edge/edge.message.h"
 #include "service/common/messaging/envelope.h"
 #include "service/common/messaging/redis_scope.h"
+#include "service/common/messaging/stream.h"
 #include "service/common/observability/observability.message.h"
+#include "service/common/telemetry/parsed.message.h"
 #include "service/common/telemetry/telemetry.message.h"
 #include "service/common/types/uuid.h"
 #include "service/common/worker/identity.h"
@@ -75,6 +78,7 @@
 #include "service/features/messaging/messaging.transport.h"
 #include "service/features/packet_log/packet_log.transport.h"
 #include "service/features/telemetry/latest/latest.processor.h"
+#include "service/utils/hex.h"
 #include "service/utils/log.h"
 #include "service/utils/number.h"
 #include "service/utils/uuid.h"
@@ -848,7 +852,7 @@ void testSl651ObservationReplay() {
         const auto connection = "replay-" + std::to_string(index);
         (void)engine.connected({ .connectionId = connection, .linkId = "replay-link", .sessionEpoch = 1 });
         collector::IngressPacket packet{ .messageId = connection, .linkId = "replay-link", .connectionId = connection, .occurredAtMs = 1789582200000 + 19000 };
-        packet.payload = service::message::fromHex(frames[index]);
+        packet.payload = service::utils::fromHex(frames[index]);
         const auto actions = engine.consume(packet);
         const auto& publication = first(actions, collector::ProtocolActionKind::PublishParsed);
         require(publication.parsed.observedAtMs == 1789582200000, "SL651 replay used sending time instead of observation time");
@@ -868,7 +872,7 @@ void testSl651ObservationReplay() {
         packet.payload = next;
         require(first(engine.consume(packet), collector::ProtocolActionKind::PublishParsed).parsed.acquisitionId != identity, "SL651 distinct observation was deduplicated");
     }
-    auto invalid = service::message::fromHex(frames[0]);
+    auto invalid = service::utils::fromHex(frames[0]);
     auto body = std::vector<std::uint8_t>(invalid.begin() + 14, invalid.end() - 3);
     body[19] = 0x13;
     require(!collector::sl651::detail::observationTimeMilliseconds(body, 0x32, "+08:00"), "invalid SL651 observation month accepted");
@@ -984,7 +988,7 @@ void testSl651ElementOrder() {
         { .id = "water", .name = "Water", .functionCode = "32", .guideHex = "3923", .encoding = "BCD", .length = 4, .digits = 3 },
         { .id = "flow", .name = "Flow", .functionCode = "32", .guideHex = "272B", .encoding = "BCD", .length = 5, .digits = 3 }
     };
-    const auto frame = service::message::fromHex(
+    const auto frame = service::utils::fromHex(
         "7E7E010001000102FFFA32003102001D260914134500F1F1000100010249F0F02609141345392300000587371B000125272B0000000000FFB0280000000003036A65"
     );
     // 同一真实报文在所有配置顺序下都必须保留全部指标。
@@ -1009,13 +1013,13 @@ void testSl651ElementOrder() {
     } while (std::next_permutation(device.elements.begin(), device.elements.end(), [](const auto& left, const auto& right) {
         return left.id < right.id;
     }));
-    require(service::message::fromHex("39 23").empty(), "SL651 noncanonical HEX guide was accepted");
-    require(service::message::fromHex("39 X3").empty(), "SL651 invalid HEX guide was accepted");
-    require(service::message::fromHex("39 2").empty(), "SL651 odd-length HEX guide was accepted");
+    require(service::utils::fromHex("39 23").empty(), "SL651 noncanonical HEX guide was accepted");
+    require(service::utils::fromHex("39 X3").empty(), "SL651 invalid HEX guide was accepted");
+    require(service::utils::fromHex("39 2").empty(), "SL651 odd-length HEX guide was accepted");
     collector::ProtocolEngine heartbeatEngine(sessionFactories());
     heartbeatEngine.reload(snapshot);
     (void)heartbeatEngine.connected({ .connectionId = "heartbeat-connection", .linkId = "sl-link", .sessionEpoch = 1 });
-    const auto heartbeat = service::message::fromHex("7E7E010001000102FFFA2F000802001D26091413461003A0BA");
+    const auto heartbeat = service::utils::fromHex("7E7E010001000102FFFA2F000802001D26091413461003A0BA");
     const auto heartbeatActions = heartbeatEngine.consume({ .messageId = "heartbeat-ingress", .linkId = "sl-link", .connectionId = "heartbeat-connection", .occurredAtMs = 1789364770343, .payload = heartbeat });
     require(has(heartbeatActions, collector::ProtocolActionKind::BindDevice), "SL651 heartbeat did not bind the device");
     const auto& activity = first(heartbeatActions, collector::ProtocolActionKind::PublishParsed).parsed;
@@ -2340,18 +2344,18 @@ void testAtomicStreamFinalizationContract() {
 
 void testTransmissionReservation() {
     runRedisTest([](const ruvia::redis_executor& redis) -> ruvia::task<void> {
-        using collector::CollectorCommandService;
+        using collector::CollectorCommandProcessor;
         using collector::TransmissionReservation;
         service::message::ProtocolTask task;
         task.messageId = "command-a";
         task.createdAtMs = 100000;
         constexpr std::string_view key = "iot:v2:command:sent:command-a";
-        require(co_await CollectorCommandService::reserveTransmission(redis, task, 160000) == TransmissionReservation::Expired && !(co_await redis.exists(key)), "expired command reserved transmission");
-        require(co_await CollectorCommandService::reserveTransmission(redis, task, 159999) == TransmissionReservation::Reserved, "command just before its deadline was rejected");
+        require(co_await CollectorCommandProcessor::reserveTransmission(redis, task, 160000) == TransmissionReservation::Expired && !(co_await redis.exists(key)), "expired command reserved transmission");
+        require(co_await CollectorCommandProcessor::reserveTransmission(redis, task, 159999) == TransmissionReservation::Reserved, "command just before its deadline was rejected");
         const auto ttl = (co_await redis.pttl(key)).remaining();
         require(co_await redis.get(key) == "1" && ttl && *ttl > std::chrono::hours(24) - std::chrono::seconds(5) && *ttl <= std::chrono::hours(24), "transmission reservation lost its marker or one-day retention");
         (void)co_await redis.pexpire(key, std::chrono::minutes(1));
-        require(co_await CollectorCommandService::reserveTransmission(redis, task, 159999) == TransmissionReservation::Duplicate, "duplicate transmission was accepted");
+        require(co_await CollectorCommandProcessor::reserveTransmission(redis, task, 159999) == TransmissionReservation::Duplicate, "duplicate transmission was accepted");
         const auto duplicateTtl = (co_await redis.pttl(key)).remaining();
         require(duplicateTtl && *duplicateTtl <= std::chrono::minutes(1), "duplicate transmission extended the reservation");
 
@@ -2359,7 +2363,7 @@ void testTransmissionReservation() {
         task.messageId = "command-b";
         bool rejected = false;
         try {
-            (void)co_await CollectorCommandService::reserveTransmission(redis, task, 159999);
+            (void)co_await CollectorCommandProcessor::reserveTransmission(redis, task, 159999);
         } catch (const ruvia::redis_error& error) {
             rejected = error.code() == ruvia::backend_error_code::command_failed;
         }
@@ -2369,7 +2373,7 @@ void testTransmissionReservation() {
 
 void testCollectorLeaseBatches() {
     runRedisTest([](const ruvia::redis_executor& redis) -> ruvia::task<void> {
-        using collector::CollectorStateService;
+        using collector::CollectorStateProcessor;
         namespace keys = service::message::collector;
         constexpr std::string_view instance = "instance";
         const auto first = collector::CollectorLinkRecord::key("one", 3, instance);
@@ -2380,7 +2384,7 @@ void testCollectorLeaseBatches() {
             { {}, { { "link_id", "one" }, { "worker_instance_id", "a" }, { "state", "replaced" } } },
             { {}, { { "link_id", "two" }, { "worker_instance_id", "b" }, { "state", "listening" } } }
         };
-        co_await CollectorStateService::retainLinkSnapshotsBatch(redis, events, 3, instance);
+        co_await CollectorStateProcessor::retainLinkSnapshotsBatch(redis, events, 3, instance);
         const auto ttl = (co_await redis.pttl(first)).remaining();
         require(ttl && *ttl > std::chrono::seconds(10) && co_await redis.hget(first, "state") == "connected" && co_await redis.hget(second, "worker_instance_id") == "b" && co_await redis.hget(second, "state") == "listening", "batched heartbeat lost short owner identities or overwrote live link state");
 
@@ -2400,7 +2404,7 @@ void testCollectorLeaseBatches() {
             { "conn", "device", 7 },
             { "conn", "device", 6 }
         };
-        const auto renewed = co_await CollectorStateService::renewRoutesBatch(redis, routes, 3, "a", instance);
+        const auto renewed = co_await CollectorStateProcessor::renewRoutesBatch(redis, routes, 3, "a", instance);
         const auto routeTtl = (co_await redis.pttl(route)).remaining();
         require(renewed == std::vector<bool>{ true, false } && routeTtl && *routeTtl > std::chrono::seconds(10) && (co_await redis.zscore(keys::kConnectionDeadlinesKey, "device")).has_value(), "route renewal lost the deadline or confused current and stale epochs");
     });
@@ -2762,7 +2766,7 @@ void testPacketLog() {
     std::map<std::string, std::set<std::string>, std::less<>> routes{
         { "diagnostic-connection", { "device-a", "device-b" } }
     };
-    collector::CollectorPacketService packets(5, indexedSnapshot, connections, routes);
+    collector::CollectorPacketProcessor packets(5, indexedSnapshot, connections, routes);
     require(packets.captureBytes(), "collector packet service did not honor the active debug level");
     collector::IngressPacket ingress{ .messageId = "diagnostic-packet", .linkId = "diagnostic-link", .connectionId = "diagnostic-connection", .remoteAddress = "127.0.0.1:1502", .sessionEpoch = 19, .payload = { 0xAB, 0xCD } };
     packets.ingressReceived(ingress);
@@ -3555,7 +3559,7 @@ void testEdgeRawAcquisitionContract() {
     device.elements.push_back({ .id = "point", .name = "Water", .functionCode = "32", .guideHex = "3923", .encoding = "BCD", .length = 4, .digits = 3 });
     record.set_protocol(pb::PROTOCOL_SL651);
     record.set_function_code("32");
-    response = service::message::fromHex("7E7E010001000102FFFA320031020076260917021000F1F1000100010249F0F02609170210392300001521371B000654272B0000001458FFB02800000000190330CE");
+    response = service::utils::fromHex("7E7E010001000102FFFA320031020076260917021000F1F1000100010249F0F02609170210392300001521371B000654272B0000001458FFB02800000000190330CE");
     append({}, response);
     check("\"00001.521\"");
     (*record.mutable_raw_payloads(0)).back() ^= 1;

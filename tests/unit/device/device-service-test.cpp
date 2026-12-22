@@ -8,7 +8,9 @@
 #include <ruvia/db_query.h>
 #include <ruvia/model_json.h>
 
-#include "service/modules/device/device.service.h"
+#include "service/modules/device/access/access.service.h"
+#include "service/modules/device/device.types.h"
+#include "service/modules/device/history/history.service.h"
 
 namespace {
 void require(bool condition, const char* message) {

@@ -1,19 +1,15 @@
 #pragma once
+
 #include <algorithm>
 #include <array>
 #include <cstdint>
-#include <limits>
-#include <optional>
-#include <set>
+#include <stdexcept>
 #include <string>
-#include <vector>
+#include <string_view>
 
 #include <ruvia/model_json.h>
 
 #include "service/common/access/access.message.h"
-#include "service/common/http/http.h"
-#include "service/modules/device/device.types.h"
-#include "service/utils/json.h"
 #include "service/utils/mqtt.h"
 #include "service/utils/text.h"
 
@@ -33,18 +29,6 @@ inline constexpr std::string_view kScopeAlert = "alert:read";
 inline bool supportedScope(std::string_view value) {
     return value == kScopeRealtime || value == kScopeHistory || value == kScopeCommand || value == kScopeAlert;
 }
-
-struct AccessSession final {
-    std::string id;
-    std::string name;
-    std::set<std::string, std::less<>> scopes;
-    std::set<std::string, std::less<>> deviceIds;
-    std::int64_t expiresAtMs = 0;
-
-    [[nodiscard]] bool allows(std::string_view scope) const { return scopes.contains(scope); }
-
-    [[nodiscard]] bool allowsDevice(std::string_view id) const { return deviceIds.contains(id); }
-};
 
 inline bool isAccessName(const ruvia::model_string& value) {
     const auto text = service::utils::trim(value.view());
@@ -116,27 +100,6 @@ inline bool isWebhookHeaders(const ruvia::json_object& headers) {
         const auto value = fieldValue.get<ruvia::model_string>();
         return value && value->view().find_first_of("\r\n") == std::string_view::npos;
     });
-}
-
-inline std::optional<std::string> trimAccessText(const std::optional<ruvia::model_string>& value) {
-    if (!value) {
-        return std::nullopt;
-    }
-    auto text = service::utils::trim(value->view());
-    return text.empty() ? std::nullopt : std::optional<std::string>(std::move(text));
-}
-
-inline std::set<std::string, std::less<>> accessStringSet(const ruvia::model_array<ruvia::model_string>& values) {
-    std::set<std::string, std::less<>> result;
-    for (const auto& value : values) {
-        result.emplace(value.view());
-    }
-    return result;
-}
-
-inline std::vector<std::string> accessDeviceIds(const ruvia::model_array<ruvia::model_string>& values) {
-    const auto unique = accessStringSet(values);
-    return { unique.begin(), unique.end() };
 }
 
 RUVIA_MODEL(CreateAccessKeyBody, RUVIA_REQUIRED_FIELD(name, ruvia::model_string, RUVIA_CUSTOM(isAccessName, "调用配置名称不能为空或过长")), RUVIA_OPTIONAL_FIELD(status, ruvia::model_string, decltype(kDefaultStatus), RUVIA_ONE_OF("status 无效", "enabled", "disabled")), RUVIA_REQUIRED_FIELD(scopes, ruvia::model_array<ruvia::model_string>, RUVIA_CUSTOM(isAccessScopes, "开放权限无效")), RUVIA_REQUIRED_FIELD(deviceIds, ruvia::model_array<ruvia::model_string>, RUVIA_CUSTOM(isAccessDevices, "请选择有效设备")), RUVIA_OPTIONAL_FIELD(expiresAt, ruvia::model_string, RUVIA_NULLABLE, RUVIA_MAX_BYTES(64, "过期时间过长")), RUVIA_OPTIONAL_FIELD(remark, ruvia::model_string, RUVIA_NULLABLE, RUVIA_MAX_BYTES(200, "备注过长")));

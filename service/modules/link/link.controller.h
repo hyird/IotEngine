@@ -1,25 +1,20 @@
 #pragma once
 
-#include <chrono>
-#include <memory>
-#include <optional>
-#include <string>
-#include <vector>
+#include <utility>
 
 #include <ruvia/controller.h>
 #include <ruvia/model_binding.h>
-#include <ruvia/model_json.h>
 
 #include "service/common/http/http.h"
-#include "service/common/live/live.message.h"
-#include "service/common/types/uuid.h"
 #include "service/middleware/auth.h"
-#include "service/middleware/live.h"
 #include "service/middleware/permission.h"
 #include "service/middleware/validation.h"
+#include "service/modules/link/debug/debug.service.h"
 #include "service/modules/link/link.service.h"
 #include "service/modules/link/link.types.h"
-#include "service/utils/uuid.h"
+#include "service/modules/link/live/live.query.h"
+#include "service/modules/link/public_ip/public_ip.service.h"
+#include "service/modules/link/query/query.service.h"
 
 namespace service::link {
 
@@ -41,222 +36,36 @@ class LinkController final {
   private:
     ruvia::task<ruvia::http_response> setDebug(ruvia::context& c, const LinkIdParams& params, const LinkDebugBody& body) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_await LinkService::setDebug(request, params.get<"id">().view(), body.get<"enabled">());
+        co_await LinkDebugService::setEnabled(request, params.get<"id">().view(), body.get<"enabled">());
         co_return c.json(service::common::operation("调试设置已保存"));
-    }
-
-    static std::optional<std::string> text(const std::optional<ruvia::model_string>& value) {
-        return value ? std::optional<std::string>(std::string(value->view())) : std::nullopt;
     }
 
     ruvia::task<ruvia::http_response> list(ruvia::context& c, const LinkListQuery& query) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_return c.json(service::common::ok<LinkPageResponse>(co_await queryPage(query, request)));
-    }
-
-    struct LinkFilterScope final {
-        std::int64_t page = 1;
-        std::int64_t pageSize = 10;
-        std::optional<std::string> keyword;
-        std::optional<std::string> mode;
-        std::optional<std::string> protocol;
-        std::optional<std::string> status;
-    };
-
-    struct LinkLiveState final {
-        LinkFilterScope defaultQuery;
-        std::string debugLinkId;
-        bool debugAuthorized{};
-    };
-
-    static std::string linkScopeKey(const LinkFilterScope& filter) {
-        return "links:" + std::to_string(filter.page) + ":" + std::to_string(filter.pageSize) + ":" +
-            filter.keyword.value_or(std::string{}) + ":" +
-            filter.mode.value_or(std::string{}) + ":" +
-            filter.protocol.value_or(std::string{}) + ":" +
-            filter.status.value_or(std::string{});
-    }
-
-    static std::vector<service::middleware::LiveChannel> buildLinkChannels(
-        const std::shared_ptr<service::middleware::LiveCollection>& visible,
-        const std::shared_ptr<LinkLiveState>& liveState,
-        const LinkFilterScope& filter,
-        std::optional<std::string_view> debugLinkId
-    ) {
-        namespace topic = service::message::live::topic;
-        auto linksSnapshot = [filter, visible](service::middleware::RequestContext& request) -> ruvia::task<std::string> {
-            co_await service::middleware::requirePermission(request, "iot:link:query");
-            auto page = co_await LinkService::list(request, filter.page, filter.pageSize, filter.keyword, filter.mode, filter.protocol, filter.status);
-            if (const auto& list = page.get<"list">()) {
-                visible->assign(rows(*list));
-            } else {
-                visible->assign({});
-            }
-            co_return service::middleware::modelJson(service::common::ok<LinkPageResponse>(std::move(page)));
-        };
-        // 边缘链路仅在有设备使用时列出，设备增删改换链路会改变其可见性。
-        auto linksUpdate = [filter, visible, linksSnapshot](service::middleware::RequestContext& request, const service::message::live::ChangeSet& changes) -> ruvia::task<std::optional<std::string>> {
-            co_await service::middleware::requirePermission(request, "iot:link:query");
-            service::message::live::ChangeSet::Ids requested;
-            std::vector<std::string> devices;
-            for (const auto& [name, ids] : changes.topics) {
-                if (!ids) {
-                    co_return co_await linksSnapshot(request);
-                }
-                if (name == topic::kLink) {
-                    requested.insert(ids->begin(), ids->end());
-                } else {
-                    devices.insert(devices.end(), ids->begin(), ids->end());
-                }
-            }
-            for (auto& id : co_await LinkService::linksOfDevices(request, devices)) {
-                requested.insert(std::move(id));
-            }
-            const auto links = co_await LinkService::listByIds(request, std::vector<std::string>(requested.begin(), requested.end()), filter.keyword, filter.mode, filter.protocol, filter.status);
-            auto answer = visible->answer(requested, rows(links));
-            if (answer.outcome == service::middleware::LiveCollection::Outcome::Snapshot) {
-                co_return co_await linksSnapshot(request);
-            }
-            if (answer.outcome == service::middleware::LiveCollection::Outcome::Unchanged) {
-                co_return std::nullopt;
-            }
-            co_return std::move(answer.payload);
-        };
-        std::vector<service::middleware::LiveChannel> channels;
-        channels.push_back({ "links", { std::string(topic::kLink), std::string(topic::kDevice) }, linksSnapshot, linksUpdate, false, false, linkScopeKey(filter) });
-        if (debugLinkId && !debugLinkId->empty()) {
-            std::string debugId(*debugLinkId);
-            liveState->debugLinkId = debugId;
-            liveState->debugAuthorized = false;
-            auto snapshot = [liveState, linkId = debugId](service::middleware::RequestContext& request) -> ruvia::task<std::string> {
-                liveState->debugAuthorized = false;
-                co_await service::middleware::requirePermission(request, "iot:link:edit");
-                const auto payload = service::middleware::modelJson(service::common::ok<LinkDebugPacketsResponse>(co_await LinkService::debugPackets(request, linkId)));
-                liveState->debugAuthorized = true;
-                co_return payload;
-            };
-            auto update = [snapshot, linkId = debugId](service::middleware::RequestContext& request, const service::message::live::ChangeSet& changes) -> ruvia::task<std::optional<std::string>> {
-                const auto* changed = changes.find(topic::kPacketDebug);
-                if (changed == nullptr || (*changed && !(*changed)->contains(linkId))) {
-                    co_return std::nullopt;
-                }
-                co_return co_await snapshot(request);
-            };
-            channels.push_back({ "packets", { std::string(topic::kPacketDebug) }, snapshot, update, false, false, "packets:" + debugId });
-        } else {
-            liveState->debugLinkId.clear();
-            liveState->debugAuthorized = false;
-        }
-        return channels;
+        const LinkFilter filter(query);
+        co_return c.json(service::common::ok<LinkPageResponse>(co_await LinkQueryService::list(request, filter)));
     }
 
     ruvia::task<ruvia::http_response> updateEventsScope(ruvia::context& c, const LinkSessionParams& params, const LinkEventsScopeBody& body) {
-        const auto userId = service::middleware::requireAuth(c).userId;
-        if (const auto& debugId = body.get<"debugLinkId">(); debugId && !debugId->view().empty()) {
-            service::middleware::RequestContext request(c, userId);
-            co_await service::middleware::requirePermission(request, "iot:link:edit");
-        }
-        co_await service::middleware::updateLiveScope(c, { params.get<"sessionId">().view(), userId, "link" }, body);
+        service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
+        co_await LinkLiveQuery::updateScope(request, params.get<"sessionId">().view(), body);
         co_return c.json(service::common::operation("ok"));
     }
 
     ruvia::task<void> linkEvents(ruvia::context& c, const LinkListQuery& query, const LinkEventsQuery& eventsQuery) {
-        namespace topic = service::message::live::topic;
-        service::middleware::RequestContext access(c, service::middleware::requireAuth(c).userId);
-        auto visible = std::make_shared<service::middleware::LiveCollection>(true);
-        auto liveState = std::make_shared<LinkLiveState>();
-        liveState->defaultQuery = {
-            .page = query.get<"page">(),
-            .pageSize = query.get<"pageSize">(),
-            .keyword = text(query.get<"keyword">()),
-            .mode = text(query.get<"mode">()),
-            .protocol = text(query.get<"protocol">()),
-            .status = text(query.get<"status">()),
-        };
-        const auto initialDebug = eventsQuery.get<"debugLinkId">() ? std::optional<std::string_view>(eventsQuery.get<"debugLinkId">()->view()) : std::nullopt;
-        auto channels = buildLinkChannels(visible, liveState, liveState->defaultQuery, initialDebug);
-        const auto sessionId = service::utils::nextUuid(c.template worker_state<service::common::UuidV7State>());
-        std::vector<std::string> extraTopics{ std::string(topic::kPacketDebug) };
-        co_await service::middleware::serveLiveDynamic(
-            service::middleware::EventStreamRequest{ c },
-            access.userId,
-            sessionId,
-            "link",
-            std::move(extraTopics),
-            std::move(channels),
-            [visible, liveState](ruvia::context&, std::string_view scopeJson) -> ruvia::task<std::vector<service::middleware::LiveChannel>> {
-                const auto parsed = ruvia::parse_json<LinkEventsScopeBody>(scopeJson);
-                if (!parsed.has_value()) {
-                    co_return buildLinkChannels(visible, liveState, liveState->defaultQuery, std::nullopt);
-                }
-                const auto& body = parsed.value();
-                LinkFilterScope nextFilter = liveState->defaultQuery;
-                if (body.is_present<"page">()) {
-                    nextFilter.page = body.get<"page">().value_or(1);
-                }
-                if (body.is_present<"pageSize">()) {
-                    nextFilter.pageSize = body.get<"pageSize">().value_or(10);
-                }
-                if (body.is_present<"keyword">()) {
-                    nextFilter.keyword = (body.get<"keyword">() && !body.get<"keyword">()->view().empty())
-                        ? std::optional<std::string>(std::string(body.get<"keyword">()->view()))
-                        : std::nullopt;
-                }
-                if (body.is_present<"mode">()) {
-                    nextFilter.mode = (body.get<"mode">() && !body.get<"mode">()->view().empty())
-                        ? std::optional<std::string>(std::string(body.get<"mode">()->view()))
-                        : std::nullopt;
-                }
-                if (body.is_present<"protocol">()) {
-                    nextFilter.protocol = (body.get<"protocol">() && !body.get<"protocol">()->view().empty())
-                        ? std::optional<std::string>(std::string(body.get<"protocol">()->view()))
-                        : std::nullopt;
-                }
-                if (body.is_present<"status">()) {
-                    nextFilter.status = (body.get<"status">() && !body.get<"status">()->view().empty())
-                        ? std::optional<std::string>(std::string(body.get<"status">()->view()))
-                        : std::nullopt;
-                }
-                const auto debugId = (body.get<"debugLinkId">() && !body.get<"debugLinkId">()->view().empty())
-                    ? std::optional<std::string_view>(body.get<"debugLinkId">()->view())
-                    : std::nullopt;
-                co_return buildLinkChannels(visible, liveState, nextFilter, debugId);
-            },
-            [&c] {
-                (void)service::middleware::requireAuth(c);
-            },
-            [&c, liveState]() -> ruvia::task<void> {
-                if (!liveState->debugLinkId.empty() && liveState->debugAuthorized) {
-                    co_await LinkService::extendDebugLease(c, liveState->debugLinkId);
-                }
-                co_return;
-            }
-        );
-    }
-
-    static std::vector<service::middleware::LiveCollection::Row> rows(const ruvia::model_boxed_array<LinkItemDto>& links) {
-        std::vector<service::middleware::LiveCollection::Row> result;
-        result.reserve(links.size());
-        for (const auto& item : links) {
-            const auto& id = item.get<"id">();
-            result.push_back({ id ? std::string(id->view()) : std::string(), service::middleware::modelJson(item) });
-        }
-        return result;
-    }
-
-    static ruvia::task<LinkPageDataDto> queryPage(const LinkListQuery& query, service::middleware::RequestContext& request) {
-        co_return co_await LinkService::list(request, query.get<"page">(), query.get<"pageSize">(), text(query.get<"keyword">()), text(query.get<"mode">()), text(query.get<"protocol">()), text(query.get<"status">()));
+        service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
+        co_await LinkLiveQuery::serve(request, query, eventsQuery);
     }
 
     ruvia::task<ruvia::http_response> enums(ruvia::context& c) {
         (void)service::middleware::requireAuth(c);
-        co_return c.json(service::common::ok<LinkEnumsResponse>(LinkService::enums()));
+        co_return c.json(service::common::ok<LinkEnumsResponse>(LinkQueryService::enums()));
     }
 
     ruvia::task<ruvia::http_response> publicIp(ruvia::context& c) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         PublicIpDto result{};
-        result.set<"ip">(co_await LinkService::publicIp(request));
+        result.set<"ip">(co_await PublicIpService::lookup(request));
         co_return c.json(service::common::ok<PublicIpResponse>(std::move(result)));
     }
 

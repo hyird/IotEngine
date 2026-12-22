@@ -1,3 +1,5 @@
+#include "service/modules/edge_node/debug/debug.service.h"
+
 #include <any>
 #include <chrono>
 #include <cstdint>
@@ -20,7 +22,6 @@
 #include "service/common/types/uuid.h"
 #include "service/common/worker/identity.h"
 #include "service/middleware/auth.h"
-#include "service/modules/edge_node/edge_node.service.h"
 #include "service/utils/json.h"
 #include "service/utils/log.h"
 #include "service/utils/uuid.h"
@@ -56,7 +57,7 @@ ruvia::task<service::middleware::AccessTokenCheck> debugPrincipal(ruvia::upgrade
 
 } // namespace
 
-ruvia::task<debug::EventResult> EdgeService::authenticateDebugConnection(debug::EventContext& c, const DebugAuthenticationBody& body) {
+ruvia::task<debug::EventResult> DebugService::authenticateDebugConnection(debug::EventContext& c, const DebugAuthenticationBody& body) {
     const auto revision = c.identity.revision;
     const auto token = body.get<"token">().view();
     const auto& auth = debugAuth(c.connection);

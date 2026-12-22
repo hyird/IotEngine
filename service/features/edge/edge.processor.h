@@ -445,7 +445,7 @@ ruvia::task<Catalog> hydrate(Context& context) {
 namespace service::edge {
 
 // Stateless: every operation receives the Worker context it runs on.
-class ConfigService final {
+class EdgeConfigProcessor final {
   public:
     // 节点固件无法计算已配置的派生点（不支持派生点或公式函数级别不足）：整个配置被拒绝并记录原因，不降级下发。
     class DerivedFunctionsUnsupported final : public std::runtime_error {
@@ -489,7 +489,7 @@ class ConfigService final {
             co_return;
         }
         if (packet.payload().empty() && !packet.has_parsed_value() && packet.acquisition_state() != "running") {
-            co_await packet_log::DebugPacketService::finishAcquisition(redis(c), c.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, acquisitionId, packet.acquisition_state());
+            co_await packet_log::DebugPacketProcessor::finishAcquisition(redis(c), c.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, acquisitionId, packet.acquisition_state());
             co_return;
         }
         std::string parsedJson;
@@ -507,7 +507,7 @@ class ConfigService final {
             parsedJson = protocol::TelemetryValues::telemetryJson(decoded);
         }
         const auto nodeName = link->template is_null<"node_name">() ? std::string_view{} : std::string_view(link->template get<"node_name">());
-        co_await packet_log::DebugPacketService::recordPacket(redis(c), c.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, c.template worker_state<service::common::UuidV7State>(), linkId, deviceId, packet.direction(), "edge", packet.client_address(), std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(packet.payload().data()), packet.payload().size()), packet.observed_at_ms(), captureLink, captureDevice, std::string(nodeId) + ":" + service::common::uuidText(packet.packet_id()), packet.status(), packet.reason(), parsedJson, packet.reply_to_packet_id().size() == 16 ? std::string(nodeId) + ":" + service::common::uuidText(packet.reply_to_packet_id()) : std::string{}, packet.has_parsed_value(), packet.payload_offset(), acquisitionId, nodeId, nodeName);
+        co_await packet_log::DebugPacketProcessor::recordPacket(redis(c), c.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, c.template worker_state<service::common::UuidV7State>(), linkId, deviceId, packet.direction(), "edge", packet.client_address(), std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(packet.payload().data()), packet.payload().size()), packet.observed_at_ms(), captureLink, captureDevice, std::string(nodeId) + ":" + service::common::uuidText(packet.packet_id()), packet.status(), packet.reason(), parsedJson, packet.reply_to_packet_id().size() == 16 ? std::string(nodeId) + ":" + service::common::uuidText(packet.reply_to_packet_id()) : std::string{}, packet.has_parsed_value(), packet.payload_offset(), acquisitionId, nodeId, nodeName);
     }
 
     static ruvia::task<std::string> stageSnapshot(ruvia::db_transaction& transaction, service::common::UuidV7State& ids, std::string_view nodeId, std::string_view actorId, bool manual);
@@ -555,7 +555,7 @@ class ConfigService final {
     // The report cursor and its recovery request commit together. Retrying a
     // committed report leaves its original event to the durable outbox.
     class Recovery final {
-        friend class ConfigService;
+        friend class EdgeConfigProcessor;
         Delivery delivery;
         std::string eventId;
     };
@@ -989,7 +989,7 @@ class ConfigService final {
     static void appendConfiguredDevices(std::vector<pb::ConfigItem>& items, const std::vector<service::configuration::DeviceModel>& devices, unsigned derivedFunctionLevel, bool externalIoSupported = false, bool derivedOutputTypes = false);
 };
 
-class EdgeControlService final {
+class EdgeControlProcessor final {
   public:
     static ruvia::task<std::optional<std::chrono::milliseconds>> expirePendingIo(ruvia::web_worker_context& context);
 

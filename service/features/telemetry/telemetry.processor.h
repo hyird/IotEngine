@@ -16,8 +16,9 @@
 #include <ruvia/web_worker.h>
 
 #include "service/common/http/http.h"
-#include "service/common/messaging/envelope.h"
 #include "service/common/messaging/redis_scope.h"
+#include "service/common/messaging/stream.h"
+#include "service/common/telemetry/parsed.message.h"
 #include "service/common/telemetry/telemetry.message.h"
 #include "service/common/worker/identity.h"
 #include "service/features/telemetry/latest/latest.entity.h"
@@ -102,7 +103,7 @@ ruvia::task<void> fanout(const Redis& redis, const service::message::RedisChanne
     for (const auto& input : messages) {
         auto parsed = message::parsedFrom(input);
         // Dispatch 读取 parsedStream 时带条目 ID；边缘原始遥测直接扇出，没有发布顺序。
-        parsed.sequence = input.id.empty() ? std::string{} : message::streamSequence(input.id);
+        parsed.sequence = input.id.empty() ? std::string{} : contract::streamSequence(input.id);
         contract::normalize(parsed);
         contract::repairInvalidUtf8(parsed);
         receipts.push_back(std::string(message::telemetry::kFanoutReceiptPrefix) + parsed.messageId);
@@ -143,7 +144,7 @@ ruvia::task<void> fanout(const Redis& redis, const service::message::RedisChanne
     }
 }
 
-class TelemetryService {
+class TelemetryProcessor {
   public:
     template <typename Redis>
     static ruvia::task<std::optional<std::int64_t>> retireExpiredFreshness(const Redis& redis, const service::message::RedisChannelScope& scope) {

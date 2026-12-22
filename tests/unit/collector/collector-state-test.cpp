@@ -3,7 +3,7 @@
 #include <stdexcept>
 #include <string>
 
-#include "service/common/messaging/envelope.h"
+#include "service/common/messaging/stream.h"
 #include "service/features/collector/engine/engine.runtime.h"
 #include "service/features/collector/state/state.entity.h"
 

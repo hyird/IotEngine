@@ -13,8 +13,8 @@
 #include <ruvia/task.h>
 #include <ruvia/web_worker.h>
 
-#include "service/common/messaging/envelope.h"
 #include "service/common/messaging/redis_scope.h"
+#include "service/common/messaging/stream.h"
 #include "service/features/edge/projection/projection.types.h"
 #include "service/utils/worker_task.h"
 
@@ -43,7 +43,7 @@ class ProjectorStreams final {
 };
 
 // Lease-bound ingress and metadata events share only this Worker's projection state.
-class ProjectionService final {
+class EdgeProjector final {
   public:
     static ruvia::task<void> initialize(ruvia::web_worker_context& context);
     static void failWorker(ruvia::web_worker_context& context, observability::RuntimeDiagnostics& diagnostics);

@@ -2,9 +2,9 @@ import { describe, expect, test } from 'bun:test';
 import {
     matchesDeviceCommandBatch,
     summarizeDeviceCommandResult,
-} from '../../../web/pages/device/device.service';
+} from '../../../web/pages/device/command/command_result';
+import { validateValue } from '../../../web/pages/device/command/command_value';
 import type { Device } from '../../../web/pages/device/device.types';
-import { validateValue } from '../../../web/pages/device/index';
 
 const status = (
     values: Partial<Device.CommandStatusesResult['statuses'][number]>

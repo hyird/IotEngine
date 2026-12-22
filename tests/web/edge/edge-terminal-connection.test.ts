@@ -2,6 +2,7 @@ import { expect, spyOn, test } from 'bun:test';
 import * as React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import type { DebugSubscriptionObserver } from '../../../web/lib/edge_debug_connection';
+import { useTerminalSession } from '../../../web/pages/edge_node/debug/terminal.service';
 import {
     acknowledgeTerminalOutput,
     closeTerminal,
@@ -9,7 +10,6 @@ import {
     openTerminal,
     writeTerminal,
 } from '../../../web/pages/edge_node/edge_node.api';
-import { useTerminalSession } from '../../../web/pages/edge_node/edge_node.service';
 import type { Edge } from '../../../web/pages/edge_node/edge_node.types';
 import { useAuthStore } from '../../../web/store/auth_store';
 

@@ -31,6 +31,8 @@
 #include "service/common/live/live.message.h"
 #include "service/common/messaging/envelope.h"
 #include "service/common/messaging/redis_scope.h"
+#include "service/common/messaging/stream.h"
+#include "service/common/telemetry/parsed.message.h"
 #include "service/common/types/timestamp.h"
 #include "service/common/types/uuid.h"
 #include "service/common/worker/identity.h"
@@ -138,7 +140,7 @@ ruvia::task<void> persistAudits(
     const std::vector<message::StreamMessage>& messages
 );
 
-class DeliveryService final {
+class DeliveryProcessor final {
   public:
     static std::string deviceReference(std::string_view id, std::string_view code, std::string_view name);
 
@@ -280,7 +282,7 @@ ruvia::task<void> publish(const Redis& redis, const service::message::RedisChann
 
 namespace service::access {
 
-class AccessOperationService final {
+class AccessAuditor final {
   public:
     template <typename Context>
     static ruvia::task<void> audit(Context& context, const service::message::access::AuditRequest& request) {

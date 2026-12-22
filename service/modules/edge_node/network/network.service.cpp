@@ -1,3 +1,5 @@
+#include "service/modules/edge_node/network/network.service.h"
+
 #include <array>
 #include <cstdint>
 #include <edge.pb.h>
@@ -18,10 +20,12 @@
 
 #include "service/common/database/expression.h"
 #include "service/common/edge/edge.message.h"
+#include "service/common/http/http.h"
 #include "service/common/types/uuid.h"
 #include "service/modules/edge_node/access/access.service.h"
 #include "service/modules/edge_node/edge_node.entity.h"
-#include "service/modules/edge_node/edge_node.service.h"
+#include "service/modules/edge_node/expression.internal.h"
+#include "service/modules/edge_node/network/network.internal.h"
 #include "service/modules/edge_node/operations/operations.service.h"
 #include "service/modules/system/outbox/outbox.service.h"
 #include "service/utils/uuid.h"
@@ -233,13 +237,13 @@ ruvia::task<void> createNetworkTaskAndQueue(
     queryBuilder.insert_from(queryColumns, queryValues.query());
     (void)co_await queryBuilder.execute();
     co_await service::system::OutboxService::notifyCommitted(c);
-    co_await queueControl(c, nodeId, service::message::edge::NodeOperation::QueueNetwork, request);
+    co_await EdgeOperationService::queueControl(c, nodeId, service::message::edge::NodeOperation::QueueNetwork, request);
 }
 
 } // namespace
 
-ruvia::task<void> EdgeService::queueNetwork(service::middleware::RequestContext& c, std::string_view nodeId, const NetworkBody& body) {
-    co_await requireNodeAccess(c, nodeId, "write");
+ruvia::task<void> NetworkService::queueNetwork(service::middleware::RequestContext& c, std::string_view nodeId, const NetworkBody& body) {
+    co_await EdgeAccessService::requireNodeAccess(c, nodeId, "write");
     const auto& configs = body.get<"interfaces">();
     const auto& preference = body.get<"uplinkPreference">();
     const bool switchMode = body.get<"switchMode">().value_or(false);
@@ -338,7 +342,7 @@ ruvia::task<void> EdgeService::queueNetwork(service::middleware::RequestContext&
     if (!service::common::uuidBytes(taskId, requestId)) {
         service::common::fail(17010, "边缘命令编码失败", 500);
     }
-    request.set_request_id(binary(requestId, 16));
+    request.set_request_id(EdgeOperationService::binary(requestId, 16));
     if (preference) {
         request.set_uplink_preference(preference->view() == service::message::edge::managed_network::k4gFirst ? module_pb::NETWORK_UPLINK_4G_FIRST : module_pb::NETWORK_UPLINK_WIRED_FIRST);
     }

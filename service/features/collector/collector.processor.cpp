@@ -14,6 +14,7 @@
 
 #include "service/common/configuration/configuration.message.h"
 #include "service/common/messaging/envelope.h"
+#include "service/common/messaging/stream.h"
 #include "service/common/telemetry/telemetry.message.h"
 #include "service/common/types/uuid.h"
 #include "service/features/collector/collector.config.h"

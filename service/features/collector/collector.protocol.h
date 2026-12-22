@@ -22,7 +22,6 @@
 #include <ruvia/decimal_text.h>
 #include <ruvia/model_json.h>
 
-#include "service/common/messaging/envelope.h"
 #include "service/features/collector/collector.config.h"
 #include "service/features/collector/collector.types.h"
 #include "service/features/collector/mqtt/mqtt.types.h"

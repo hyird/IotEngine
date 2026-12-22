@@ -18,8 +18,10 @@
 #include "service/common/live/live.message.h"
 #include "service/common/messaging/envelope.h"
 #include "service/common/messaging/redis_scope.h"
+#include "service/common/telemetry/parsed.message.h"
 #include "service/common/telemetry/telemetry.message.h"
 #include "service/features/telemetry/latest/latest.processor.h"
+#include "service/features/telemetry/telemetry.protocol.h"
 
 #include "tests/fixtures/redis/redis_server.fixture.h"
 
@@ -172,10 +174,10 @@ ruvia::task<void> verifyLatest(const ruvia::redis_executor& redis) {
     // apply them out of order. The later publication sequence must stay latest.
     auto complete = report("device-a", now + 6);
     complete.source = "derived";
-    complete.sequence = service::message::streamSequence("1700000000000-10");
+    complete.sequence = service::telemetry::contract::streamSequence("1700000000000-10");
     complete.valuesJson = R"({"values":{"sum":{"value":16,"value_text":"16","derived":true,"quality":"good"}}})";
     auto partial = complete;
-    partial.sequence = service::message::streamSequence("1700000000000-9");
+    partial.sequence = service::telemetry::contract::streamSequence("1700000000000-9");
     partial.valuesJson = R"({"values":{"sum":{"value":null,"derived":true,"quality":"missing"}}})";
     co_await latest::update(redis, kChannels, { complete });
     co_await expectMessage(subscription, channel, "device-a");
@@ -184,7 +186,7 @@ ruvia::task<void> verifyLatest(const ruvia::redis_executor& redis) {
     const auto sum = ruvia::json_value::parse(co_await field(redis, service::message::telemetry::latestKey("device-a"), "sum")).value();
     require(sum.get<ruvia::model_string>("value").take_value()->view() == "16" && sum.get<ruvia::model_string>("quality").take_value()->view() == "good", "an earlier publication at the same observation time replaced the latest derived value");
     auto replacement = complete;
-    replacement.sequence = service::message::streamSequence("1700000000001-0");
+    replacement.sequence = service::telemetry::contract::streamSequence("1700000000001-0");
     replacement.valuesJson = R"({"values":{"sum":{"value":17,"value_text":"17","derived":true,"quality":"good"}}})";
     co_await latest::update(redis, kChannels, { replacement });
     co_await expectMessage(subscription, channel, "device-a");

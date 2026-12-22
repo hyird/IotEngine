@@ -2,18 +2,12 @@
 
 #include <cstdint>
 #include <string>
-#include <string_view>
 
 #include <ruvia/db_entity.h>
 
 #include "service/modules/edge_node/edge_node.tables.entity.h"
 
 namespace service::edge_node::entities {
-
-// 固件上传暂存目录恢复的 Redis 认领键（SET NX）：每个进程实例只由认领的 Service Worker 恢复一次。
-inline std::string firmwareUploadRecoveryKey(std::string_view instanceId) {
-    return "iot:edge:firmware:upload-recovery:" + std::string(instanceId);
-}
 
 RUVIA_DB_ENTITY(
     EdgeNodeGroupEntity,

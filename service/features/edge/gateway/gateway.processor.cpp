@@ -139,7 +139,7 @@ ruvia::task<std::optional<FirmwareSource>> loadFirmwareSource(
 
 } // namespace
 
-std::uint64_t GatewayService::newSessionEpoch() {
+std::uint64_t GatewayProcessor::newSessionEpoch() {
     std::uint64_t value{};
     if (!ruvia::fill_random_bytes(std::as_writable_bytes(std::span(&value, 1)))) {
         throw std::runtime_error("edge session epoch generation failed");
@@ -147,7 +147,7 @@ std::uint64_t GatewayService::newSessionEpoch() {
     return value == 0 ? 1 : value;
 }
 
-GatewayService::ConnectionRegistration::ConnectionRegistration(
+GatewayProcessor::ConnectionRegistration::ConnectionRegistration(
     ruvia::upgraded_context& context,
     const ConnectionIdentity& identity,
     std::function<void()> wake,
@@ -157,11 +157,11 @@ GatewayService::ConnectionRegistration::ConnectionRegistration(
     dispatcher_.registerSession(std::string(nodeId_), epoch_, std::move(wake), std::move(failure));
 }
 
-GatewayService::ConnectionRegistration::~ConnectionRegistration() {
+GatewayProcessor::ConnectionRegistration::~ConnectionRegistration() {
     dispatcher_.unregisterSession(nodeId_, epoch_);
 }
 
-ruvia::task<std::optional<Enrollment>> GatewayService::acceptHello(
+ruvia::task<std::optional<Enrollment>> GatewayProcessor::acceptHello(
     ruvia::upgraded_context& c,
     std::size_t workerIndex,
     std::string_view wire,
@@ -181,7 +181,7 @@ ruvia::task<std::optional<Enrollment>> GatewayService::acceptHello(
     co_return co_await loadEnrollment(c, imei);
 }
 
-ruvia::task<IngressStatus> GatewayService::openSession(ruvia::upgraded_context& c, const ConnectionIdentity& identity) {
+ruvia::task<IngressStatus> GatewayProcessor::openSession(ruvia::upgraded_context& c, const ConnectionIdentity& identity) {
     const auto& worker = c.worker_state<std::optional<service::common::WorkerIdentity>>().value();
     if (!co_await session_state::claim(
             ruvia::redis(c),
@@ -202,7 +202,7 @@ ruvia::task<IngressStatus> GatewayService::openSession(ruvia::upgraded_context& 
     co_return IngressStatus::Accepted;
 }
 
-ruvia::task<bool> GatewayService::renewSession(ruvia::upgraded_context& c, const ConnectionIdentity& identity) {
+ruvia::task<bool> GatewayProcessor::renewSession(ruvia::upgraded_context& c, const ConnectionIdentity& identity) {
     const auto& worker = c.worker_state<std::optional<service::common::WorkerIdentity>>().value();
     co_return co_await session_state::refresh(
         ruvia::redis(c),
@@ -214,7 +214,7 @@ ruvia::task<bool> GatewayService::renewSession(ruvia::upgraded_context& c, const
     );
 }
 
-ruvia::task<void> GatewayService::closeSession(ruvia::upgraded_context& c, const ConnectionIdentity& identity) {
+ruvia::task<void> GatewayProcessor::closeSession(ruvia::upgraded_context& c, const ConnectionIdentity& identity) {
     const auto& worker = c.worker_state<std::optional<service::common::WorkerIdentity>>().value();
     (void)co_await session_state::release(
         ruvia::redis(c),
@@ -226,7 +226,7 @@ ruvia::task<void> GatewayService::closeSession(ruvia::upgraded_context& c, const
     );
 }
 
-ruvia::task<IngressStatus> GatewayService::acceptIngress(
+ruvia::task<IngressStatus> GatewayProcessor::acceptIngress(
     ruvia::upgraded_context& c,
     const ConnectionIdentity& identity,
     const pb::Envelope& envelope,
@@ -250,7 +250,7 @@ ruvia::task<IngressStatus> GatewayService::acceptIngress(
 
 // Transport acknowledgements are produced only after the corresponding
 // business operation has accepted the payload.
-ruvia::task<void> GatewayService::acceptPayload(
+ruvia::task<void> GatewayProcessor::acceptPayload(
     ruvia::upgraded_context& c,
     const ConnectionIdentity& identity,
     const pb::Envelope& input,
@@ -267,7 +267,7 @@ ruvia::task<void> GatewayService::acceptPayload(
             constexpr std::uint64_t retryIntervalMs = 30000;
             const auto now = service::message::utcNowMilliseconds();
             if (capabilitySeen && (configSentAtMs == 0 || now - configSentAtMs >= retryIntervalMs)) {
-                co_await ConfigService::requeueIfStale(
+                co_await EdgeConfigProcessor::requeueIfStale(
                     c,
                     identity.nodeId,
                     input.heartbeat().active_config_version()
@@ -277,11 +277,11 @@ ruvia::task<void> GatewayService::acceptPayload(
         }
         case pb::Envelope::kRawPacket:
             if (input.raw_packet().packet_id().size() == 16) {
-                co_await ConfigService::storeDebugPacket(c, identity.nodeId, input.raw_packet());
+                co_await EdgeConfigProcessor::storeDebugPacket(c, identity.nodeId, input.raw_packet());
             }
             break;
         case pb::Envelope::kSerialDebugEvent:
-            co_await serial_debug::Service::saveEvent(
+            co_await serial_debug::SerialDebugProcessor::saveEvent(
                 c,
                 identity.nodeId,
                 session_state::value(identity.epoch, identity.workerIndex, c.worker_state<std::optional<service::common::WorkerIdentity>>().value().instanceId),
@@ -289,16 +289,16 @@ ruvia::task<void> GatewayService::acceptPayload(
             );
             break;
         case pb::Envelope::kTerminalData:
-            co_await terminal_state::TerminalService::saveTerminalData(c, terminalIdentity, input.terminal_data());
+            co_await terminal_state::TerminalProcessor::saveTerminalData(c, terminalIdentity, input.terminal_data());
             break;
         case pb::Envelope::kTerminalDataAck:
-            co_await terminal_state::TerminalService::saveTerminalDataAck(c, terminalIdentity, input.terminal_data_ack());
+            co_await terminal_state::TerminalProcessor::saveTerminalDataAck(c, terminalIdentity, input.terminal_data_ack());
             break;
         case pb::Envelope::kTerminalOpened:
-            co_await terminal_state::TerminalService::saveTerminalOpened(c, terminalIdentity, input.terminal_opened());
+            co_await terminal_state::TerminalProcessor::saveTerminalOpened(c, terminalIdentity, input.terminal_opened());
             break;
         case pb::Envelope::kTerminalClose:
-            co_await terminal_state::TerminalService::saveTerminalClose(c, terminalIdentity, input.terminal_close());
+            co_await terminal_state::TerminalProcessor::saveTerminalClose(c, terminalIdentity, input.terminal_close());
             break;
         case pb::Envelope::kLogResult:
             co_await saveLogResult(c, identity.nodeId, input.log_result());
@@ -318,7 +318,7 @@ ruvia::task<void> GatewayService::acceptPayload(
     }
 }
 
-bool GatewayService::queuedEnvelopeIsCurrent(
+bool GatewayProcessor::queuedEnvelopeIsCurrent(
     const pb::Envelope& envelope,
     const ConnectionIdentity& identity,
     std::uint64_t now
@@ -329,7 +329,7 @@ bool GatewayService::queuedEnvelopeIsCurrent(
          envelope.created_at_ms() <= now && now - envelope.created_at_ms() <= 15000);
 }
 
-EgressQueues GatewayService::egressQueues(std::string_view nodeId) {
+EgressQueues GatewayProcessor::egressQueues(std::string_view nodeId) {
     return {
         service::message::edge::configKey(nodeId),
         service::message::terminal::terminalInputKey(nodeId),
@@ -342,7 +342,7 @@ EgressQueues GatewayService::egressQueues(std::string_view nodeId) {
 
 // One pop per call preserves the bounded drain's treatment of invalid and
 // stale entries. Device commands claim their persisted attempt exactly once.
-ruvia::task<std::optional<QueuedEnvelope>> GatewayService::takeQueuedEnvelope(
+ruvia::task<std::optional<QueuedEnvelope>> GatewayProcessor::takeQueuedEnvelope(
     ruvia::upgraded_context& c,
     const ConnectionIdentity& identity,
     std::string_view key
@@ -403,7 +403,7 @@ ruvia::task<std::optional<QueuedEnvelope>> GatewayService::takeQueuedEnvelope(
     co_return result;
 }
 
-ruvia::task<void> GatewayService::returnUndelivered(
+ruvia::task<void> GatewayProcessor::returnUndelivered(
     ruvia::upgraded_context& c,
     std::string_view key,
     const QueuedEnvelope& item
@@ -416,7 +416,7 @@ ruvia::task<void> GatewayService::returnUndelivered(
     }
 }
 
-ruvia::task<pb::FirmwareChunk> GatewayService::firmwareChunk(
+ruvia::task<pb::FirmwareChunk> GatewayProcessor::firmwareChunk(
     ruvia::upgraded_context& c,
     std::string_view nodeId,
     FirmwareTransfer& transfer,
@@ -457,7 +457,7 @@ ruvia::task<pb::FirmwareChunk> GatewayService::firmwareChunk(
     co_return chunk;
 }
 
-ruvia::task<Enrollment> GatewayService::loadEnrollment(ruvia::upgraded_context& c, std::string_view imei, std::string_view pendingNodeId) {
+ruvia::task<Enrollment> GatewayProcessor::loadEnrollment(ruvia::upgraded_context& c, std::string_view imei, std::string_view pendingNodeId) {
     const auto value = co_await ruvia::redis(c).get(service::message::edge::authKey(imei));
     if (value) {
         auto record = EnrollmentRecord::decode(std::string_view(value->data(), value->size()));
@@ -468,7 +468,7 @@ ruvia::task<Enrollment> GatewayService::loadEnrollment(ruvia::upgraded_context& 
     co_return Enrollment{ pendingNodeId.empty() ? service::utils::nextUuid(c.worker_state<service::common::UuidV7State>()) : std::string(pendingNodeId), false };
 }
 
-ruvia::task<std::int64_t> GatewayService::databaseTimeMilliseconds(ruvia::upgraded_context& context) {
+ruvia::task<std::int64_t> GatewayProcessor::databaseTimeMilliseconds(ruvia::upgraded_context& context) {
     auto clock = db(context).repository<service::edge_node::entities::EdgeNodeEntity>().query_builder();
     clock.from_nothing().select(epochMilliseconds(ruvia::pg_expr::clock_timestamp()), "now_ms");
     const auto milliseconds = co_await clock.get_scalar<std::int64_t>();
@@ -478,7 +478,7 @@ ruvia::task<std::int64_t> GatewayService::databaseTimeMilliseconds(ruvia::upgrad
     co_return *milliseconds;
 }
 
-void GatewayService::applyCommandDeadline(pb::CommandRequest& request, std::optional<std::int64_t> deadlineMs) {
+void GatewayProcessor::applyCommandDeadline(pb::CommandRequest& request, std::optional<std::int64_t> deadlineMs) {
     if (request.has_start_before_ms()) {
         throw std::invalid_argument("command start deadline must come from its persisted attempt");
     }
@@ -488,7 +488,7 @@ void GatewayService::applyCommandDeadline(pb::CommandRequest& request, std::opti
     request.set_start_before_ms(*deadlineMs);
 }
 
-FirmwareChunk GatewayService::readFirmwareChunk(const std::filesystem::path& path, std::uint64_t expectedSize, std::uint64_t offset) {
+FirmwareChunk GatewayProcessor::readFirmwareChunk(const std::filesystem::path& path, std::uint64_t expectedSize, std::uint64_t offset) {
     FirmwareChunk result;
     std::error_code error;
     const auto actualSize = std::filesystem::file_size(path, error);
@@ -523,14 +523,14 @@ FirmwareChunk GatewayService::readFirmwareChunk(const std::filesystem::path& pat
 
 // Cleanup only touches files this service names: <uuid>.bin directly inside
 // the firmware directory. Both paths must already be absolute and normalized.
-bool GatewayService::managedFirmwareFile(const std::filesystem::path& path, const std::filesystem::path& directory) {
+bool GatewayProcessor::managedFirmwareFile(const std::filesystem::path& path, const std::filesystem::path& directory) {
     return path.parent_path() == directory && path.extension() == ".bin" &&
         ruvia::uuid::try_parse(path.stem().string());
 }
 
 // Stored paths are resolved like the upload path that wrote them; an
 // unresolvable value is treated as unowned and never deleted.
-std::filesystem::path GatewayService::storedFirmwarePath(const std::string& value) {
+std::filesystem::path GatewayProcessor::storedFirmwarePath(const std::string& value) {
     std::error_code error;
     auto path = std::filesystem::absolute(std::filesystem::path(value), error);
     if (error) {
@@ -539,7 +539,7 @@ std::filesystem::path GatewayService::storedFirmwarePath(const std::string& valu
     return path.lexically_normal();
 }
 
-bool GatewayService::firmwareDirectoryExists(const std::filesystem::path& directory) {
+bool GatewayProcessor::firmwareDirectoryExists(const std::filesystem::path& directory) {
     std::error_code error;
     if (std::filesystem::exists(directory, error)) {
         return true;

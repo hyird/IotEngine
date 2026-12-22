@@ -1,6 +1,6 @@
 import { expect, spyOn, test } from 'bun:test';
 import { getPlmnNames } from '../../../web/pages/edge_node/edge_node.api';
-import { mobileOperatorName } from '../../../web/pages/edge_node/edge_node.service';
+import { mobileOperatorName } from '../../../web/pages/edge_node/network/network.service';
 
 const plmnNames: Record<string, string> = await Bun.file(
     new URL('../../../web/public/plmn_names.json', import.meta.url)

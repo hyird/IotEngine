@@ -6,7 +6,10 @@
 
 #include <ruvia/web_worker.h>
 
+#include "service/common/collector/protocol_task.h"
 #include "service/common/edge/edge.message.h"
+#include "service/common/messaging/envelope.h"
+#include "service/common/messaging/stream.h"
 #include "service/common/types/uuid.h"
 #include "service/features/collector/collector.config.h"
 #include "service/features/collector/collector.protocol.h"
@@ -49,7 +52,7 @@ bool setUuid(std::string* output, std::string_view text) {
 
 } // namespace
 
-ruvia::task<std::vector<std::string>> SubmissionService::appendPrepared(service::common::UuidV7State& uuidState, ruvia::db_transaction& transaction, const Prepared& prepared, std::string_view requestId, const CommandSubmission& submission) {
+ruvia::task<std::vector<std::string>> CommandSubmitter::appendPrepared(service::common::UuidV7State& uuidState, ruvia::db_transaction& transaction, const Prepared& prepared, std::string_view requestId, const CommandSubmission& submission) {
     using Type = ruvia::db_data_type;
     using Operation = service::command::entities::CommandOperationEntity;
     using Attempt = service::command::entities::CommandAttemptEntity;
@@ -200,7 +203,7 @@ ruvia::task<std::vector<std::string>> SubmissionService::appendPrepared(service:
     co_return commandIds;
 }
 
-ruvia::db_query_builder<service::device::entities::DeviceEntity> SubmissionService::edgeRouteQuery(ruvia::db_transaction& transaction, std::string_view deviceId) {
+ruvia::db_query_builder<service::device::entities::DeviceEntity> CommandSubmitter::edgeRouteQuery(ruvia::db_transaction& transaction, std::string_view deviceId) {
     // 在提交事务内读取：调用方已持有设备共享锁。
 
     using Type = ruvia::db_data_type;
@@ -236,7 +239,7 @@ ruvia::db_query_builder<service::device::entities::DeviceEntity> SubmissionServi
     return routeQueryBuilder;
 }
 
-ruvia::task<SubmissionService::Prepared> SubmissionService::compileCollectorDevice(service::common::UuidV7State& uuidState, std::string_view deviceId, std::vector<service::collector::CommandElementValue> requested, ruvia::db_transaction& transaction, std::string_view mqttMessageId, const PrefetchedTarget& prefetched) {
+ruvia::task<CommandSubmitter::Prepared> CommandSubmitter::compileCollectorDevice(service::common::UuidV7State& uuidState, std::string_view deviceId, std::vector<service::collector::CommandElementValue> requested, ruvia::db_transaction& transaction, std::string_view mqttMessageId, const PrefetchedTarget& prefetched) {
     auto devices = co_await service::configuration::loadDeviceDefinitions(transaction, deviceId);
     if (devices.empty()) {
         service::common::fail(24003, "设备、链路或协议配置未启用", 409);
@@ -290,7 +293,7 @@ ruvia::task<SubmissionService::Prepared> SubmissionService::compileCollectorDevi
     };
 }
 
-ruvia::task<SubmissionService::Prepared> SubmissionService::enqueueEdgeDevice(service::common::UuidV7State& uuidState, std::string_view platformId, std::string_view deviceId, std::vector<service::collector::CommandElementValue> requested, std::string_view nodeId, bool remoteControl, ruvia::db_transaction& transaction, const PrefetchedTarget& prefetched) {
+ruvia::task<CommandSubmitter::Prepared> CommandSubmitter::enqueueEdgeDevice(service::common::UuidV7State& uuidState, std::string_view platformId, std::string_view deviceId, std::vector<service::collector::CommandElementValue> requested, std::string_view nodeId, bool remoteControl, ruvia::db_transaction& transaction, const PrefetchedTarget& prefetched) {
     if (!remoteControl) {
         service::common::fail(18005, "设备未开启远程控制", 403);
     }
@@ -461,7 +464,7 @@ ruvia::task<SubmissionService::Prepared> SubmissionService::enqueueEdgeDevice(se
     };
 }
 
-std::string SubmissionService::requestPayloadJson(const CommandSubmission& submission) {
+std::string CommandSubmitter::requestPayloadJson(const CommandSubmission& submission) {
     std::string pairs = "[";
     for (const auto& [elementId, value] : submission.elements) {
         if (pairs.size() > 1) {
@@ -476,7 +479,7 @@ std::string SubmissionService::requestPayloadJson(const CommandSubmission& submi
     return "{\"elements\":" + pairs + ",\"mqttMessageId\":" + service::utils::jsonQuoted(submission.mqttMessageId) + "}";
 }
 
-std::string CommandResultService::actualValuesJson(const message::StreamMessage& message) {
+std::string CommandResultProcessor::actualValuesJson(const message::StreamMessage& message) {
     std::string output{ "[" };
     for (std::size_t index = 0; index < actualValueCount(message); ++index) {
         if (index != 0) {
@@ -492,7 +495,7 @@ std::string CommandResultService::actualValuesJson(const message::StreamMessage&
     return output;
 }
 
-std::vector<std::string_view> CommandDispatchService::claimedOperationIds(const ClaimedAttempts& claimed) {
+std::vector<std::string_view> CommandDispatchProcessor::claimedOperationIds(const ClaimedAttempts& claimed) {
     std::vector<std::string_view> ids;
     ids.reserve(claimed.size());
     for (const auto& row : claimed) {

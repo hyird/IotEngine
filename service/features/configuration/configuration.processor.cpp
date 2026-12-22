@@ -4,11 +4,13 @@
 
 #include <ruvia/model_json.h>
 
+#include "service/common/telemetry/defaults.h"
 #include "service/features/collector/collector.config.h"
 #include "service/features/configuration/configuration.protocol.h"
 #include "service/features/derived/derived.protocol.h"
 #include "service/modules/device/device.tables.entity.h"
 #include "service/modules/link/link.tables.entity.h"
+#include "service/utils/hex.h"
 #include "service/utils/json.h"
 #include "service/utils/log.h"
 
@@ -60,7 +62,7 @@ std::vector<std::uint8_t> packetBytes(std::string_view mode, std::string_view co
             normalized.push_back(character);
         }
     }
-    const auto bytes = message::fromHex(normalized);
+    const auto bytes = utils::fromHex(normalized);
     if (bytes.empty() && !normalized.empty()) {
         throw std::runtime_error("Invalid HEX DTU registration content");
     }

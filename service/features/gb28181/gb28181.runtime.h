@@ -24,7 +24,7 @@
 #include <ruvia/worker_timer.h>
 
 #include "service/common/live/live.port.h"
-#include "service/common/messaging/envelope.h"
+#include "service/common/messaging/stream.h"
 #include "service/common/types/uuid.h"
 #include "service/common/worker/identity.h"
 #include "service/features/gb28181/device/device.protocol.h"
@@ -147,7 +147,7 @@ class CollectorRuntime final {
 // Every Service Worker runs one projection consumer when GB28181 is enabled.
 // The shared consumer group gives each projection to one worker; owner expiry
 // is claimed from the deadline set by whichever worker wakes first.
-class GbProjectionRuntime final : public GbProjectionService {
+class GbProjectionRuntime final : public GbProjector {
   public:
     using OwnerIndex = std::size_t;
 

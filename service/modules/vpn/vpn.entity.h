@@ -18,7 +18,9 @@ RUVIA_DB_PROJECTION(NetworkListItem, RUVIA_DB_COLUMN(document, std::string));
 
 RUVIA_DB_PROJECTION(DesktopDevice, RUVIA_DB_COLUMN(document, std::string), RUVIA_DB_COLUMN(edge_node_id, std::string));
 
-RUVIA_DB_PROJECTION(DesktopPeerConfig, RUVIA_DB_COLUMN(document, std::string), RUVIA_DB_COLUMN(hub_public_key, std::string), RUVIA_DB_COLUMN(hub_endpoint, std::string));
+RUVIA_DB_PROJECTION(DesktopPeerAccess, RUVIA_DB_COLUMN(network_id, std::string), RUVIA_DB_COLUMN(hub_public_key, std::string), RUVIA_DB_COLUMN(hub_endpoint, std::string));
+
+RUVIA_DB_PROJECTION(DesktopPeerConfig, RUVIA_DB_COLUMN(network_id, std::string), RUVIA_DB_COLUMN(hub_public_key, std::string), RUVIA_DB_COLUMN(hub_endpoint, std::string), RUVIA_DB_COLUMN(document, std::string));
 
 inline constexpr std::string_view kRenewDesktopSessionScript = R"lua(
 local duration=tonumber(ARGV[2])

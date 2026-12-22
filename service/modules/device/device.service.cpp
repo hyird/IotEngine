@@ -23,24 +23,23 @@
 #include <ruvia/db_query.h>
 #include <ruvia/db_repository.h>
 #include <ruvia/model_json.h>
-#include <ruvia/redis_executor.h>
 
 #include "service/common/database/advisory_lock.h"
 #include "service/common/database/expression.h"
 #include "service/common/edge/edge.port.h"
 #include "service/common/http/http.h"
-#include "service/common/messaging/envelope.h"
-#include "service/common/packet_log/packet_log.message.h"
+#include "service/common/telemetry/defaults.h"
 #include "service/common/telemetry/telemetry.port.h"
 #include "service/common/types/uuid.h"
 #include "service/common/worker/port.h"
-#include "service/modules/debug/debug.service.h"
+#include "service/modules/device/access/access.service.h"
 #include "service/modules/device/device.entity.h"
 #include "service/modules/device/external_io/external_io.service.h"
 #include "service/modules/edge_node/edge_node.tables.entity.h"
-#include "service/modules/link/link.service.h"
+#include "service/modules/link/endpoint/endpoint.service.h"
 #include "service/modules/link/link.tables.entity.h"
-#include "service/modules/protocol/protocol.service.h"
+#include "service/modules/protocol/derived/derived.service.h"
+#include "service/modules/protocol/mqtt/mqtt.service.h"
 #include "service/modules/protocol/protocol.tables.entity.h"
 #include "service/modules/protocol/protocol.types.h"
 #include "service/modules/system/auth/auth.service.h"
@@ -95,7 +94,7 @@ std::pair<ruvia::db_expr, ruvia::db_expr> registrationIdentityExpr(const ruvia::
 }
 
 ruvia::task<void> requireEdgeDerivedFunctions(const common::DerivedPointPort& rules, ruvia::db_transaction& transaction, std::string_view id) {
-    if (const auto gap = co_await service::protocol::ProtocolService::deviceEdgeDerivedGap(rules, transaction, id)) {
+    if (const auto gap = co_await service::protocol::ProtocolDerivedService::deviceEdgeDerivedGap(rules, transaction, id)) {
         service::common::fail(18002, gap->message, 400);
     }
 }
@@ -226,7 +225,7 @@ ruvia::task<void> validate(service::middleware::RequestContext& c, ruvia::db_tra
             }
             const auto values = std::move(ruvia::json_value::parse(body.template get<"parameters">()->view())).value();
             const auto config = std::move(ruvia::json_value::parse(relation->template get<"config">())).value();
-            service::protocol::ProtocolService::validateMqttDeviceValues(common::requirePort<common::MqttReportPort>(c, "MQTT report port is not registered"), config, values);
+            service::protocol::ProtocolMqttService::validateMqttDeviceValues(common::requirePort<common::MqttReportPort>(c, "MQTT report port is not registered"), config, values);
         } catch (const std::invalid_argument& error) {
             service::common::fail(18002, error.what(), 400);
         }
@@ -412,18 +411,6 @@ ruvia::task<void> ensureUnique(ruvia::db_transaction& transaction, std::string_v
 
 } // namespace
 
-const DeviceCommandPort& deviceCommandPort(service::middleware::RequestContext& c) {
-    const auto& port = c.worker_state<DeviceCommandPort>();
-    if (port.statuses == nullptr || port.fillOperations == nullptr) {
-        service::common::fail(service::common::kServerErrorCode, "设备命令能力未装配", 500);
-    }
-    return port;
-}
-
-ruvia::task<void> DeviceService::touchDebug(ruvia::redis_executor redis, std::string_view id) {
-    return service::debug::extendLease(std::move(redis), message::packet_log::leaseKey("device", id));
-}
-
 ruvia::task<void> DeviceService::create(service::middleware::RequestContext& c, const CreateDeviceBody& input) {
     const std::string deviceCode(input.get<"deviceCode">().view());
     const auto [id, snapshotEvent] = co_await db(c).in_transaction([&c, &input, &deviceCode](ruvia::db_transaction& transaction) -> ruvia::task<std::pair<std::string, std::string>> {
@@ -434,7 +421,7 @@ ruvia::task<void> DeviceService::create(service::middleware::RequestContext& c, 
             if (!resolvedLinkId.empty()) {
                 service::common::fail(18002, "本地链路和边缘连接不能同时配置", 400);
             }
-            const auto endpointId = co_await service::link::LinkService::configureDeviceEndpoint(c, transaction, *body.get<"edgeConnection">());
+            const auto endpointId = co_await service::link::LinkEndpointService::configure(c, transaction, *body.get<"edgeConnection">());
             resolvedLinkId = endpointId;
         }
 
@@ -489,10 +476,10 @@ ruvia::task<void> DeviceService::create(service::middleware::RequestContext& c, 
         if (channel->get<"protocol">() == "ExternalIO") {
             DeviceExternalIoBody io{};
             io.set<"protocolConfigId">(protocolConfigId);
-            validateStandaloneIo(body, protocolConfigId);
-            co_await saveExternalIo(derivedRules, transaction, id, linkId, protocolConfigId, io);
+            DeviceExternalIoService::validateStandalone(body, protocolConfigId);
+            co_await DeviceExternalIoService::save(derivedRules, transaction, id, linkId, protocolConfigId, io);
         } else if (body.get<"externalIo">()) {
-            co_await saveExternalIo(derivedRules, transaction, id, linkId, protocolConfigId, *body.get<"externalIo">());
+            co_await DeviceExternalIoService::save(derivedRules, transaction, id, linkId, protocolConfigId, *body.get<"externalIo">());
         }
         co_await requireEdgeDerivedFunctions(derivedRules, transaction, id);
         co_await service::auth::ResourceAcl::grantCreatorManage(
@@ -516,53 +503,6 @@ ruvia::task<void> DeviceService::create(service::middleware::RequestContext& c, 
     }
     if (!snapshotEvent.empty()) {
         (void)co_await service::common::queueEdgeSnapshot(c, snapshotEvent);
-    }
-}
-
-ruvia::task<ruvia::model_boxed_array<service::debug::DebugAcquisitionDto>> DeviceService::debugPackets(service::middleware::RequestContext& c, std::string_view id) {
-    (void)co_await DeviceAccessService::require(c, id, DeviceAccessLevel::owner, c.userId);
-    co_await touchDebug(redis(c), id);
-    co_return co_await service::debug::packets(redis(c), message::packet_log::deviceIndexKey(id));
-}
-
-ruvia::task<void> DeviceService::setDebug(service::middleware::RequestContext& c, std::string_view id, bool enabled) {
-    (void)co_await DeviceAccessService::require(c, id, DeviceAccessLevel::owner, c.userId);
-    const auto snapshot = co_await db(c).in_transaction([&c, id, enabled](ruvia::db_transaction& transaction) -> ruvia::task<std::string> {
-        co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kAcquisitionConfiguration);
-        using Link = service::link::entities::LinkEntity;
-        using Device = entities::DeviceEntity;
-        auto target = transaction.repository<Device>().query_builder("d");
-        target.select({ Device::column<"debug_enabled">("d").select(), Link::column<"edge_node_id">("l").coalesce_text() })
-            .join<Link>(ruvia::db_join_type::inner, "l", Link::column<"id">("l") == Device::column<"link_id">("d"))
-            .where(Device::column<"id">("d") == id && Device::column<"deleted_at">("d").is_null())
-            .lock({ .mode_ = ruvia::db_row_lock::update });
-        const auto current = co_await target.get_first<entities::DebugState>();
-        if (!current) {
-            service::common::fail(18001, "设备不存在", 404);
-        }
-        const bool changed = current->get<"debug_enabled">() != enabled;
-        if (changed || enabled) {
-            auto update = transaction.repository<Device>().update_builder();
-            update.set(Device::column<"debug_enabled">().set(enabled)).where(sql::activeId<Device>(id));
-            if (changed) {
-                update.set(Device::column<"updated_at">().set_now());
-            }
-            (void)co_await update.execute();
-        }
-        if (!changed) {
-            co_return std::string{};
-        }
-        co_await service::system::OutboxService::enqueueConfigEvent(transaction, "device", "updated", id, service::utils::nextUuid(c.worker_state<service::common::UuidV7State>()));
-        const auto& node = current->get<"edge_node_id">();
-        if (node.empty()) {
-            co_return std::string{};
-        }
-        co_return co_await common::stageEdgeSnapshot(c, transaction, node, c.userId);
-    });
-    co_await service::system::OutboxService::notifyCommitted(c);
-    co_await service::debug::setLease(redis(c), message::packet_log::leaseKey("device", id), enabled);
-    if (!snapshot.empty()) {
-        (void)co_await common::queueEdgeSnapshot(c, snapshot);
     }
 }
 
@@ -626,7 +566,7 @@ ruvia::task<void> DeviceService::update(service::middleware::RequestContext& c, 
             if (!resolvedLinkId.empty()) {
                 service::common::fail(18002, "本地链路和边缘连接不能同时配置", 400);
             }
-            const auto endpointId = co_await service::link::LinkService::configureDeviceEndpoint(c, transaction, *body.get<"edgeConnection">(), id);
+            const auto endpointId = co_await service::link::LinkEndpointService::configure(c, transaction, *body.get<"edgeConnection">(), id);
             resolvedLinkId = endpointId;
         }
         const auto& currentLinkId = current.get<"link_id">();
@@ -645,12 +585,12 @@ ruvia::task<void> DeviceService::update(service::middleware::RequestContext& c, 
         const auto& targetEdgeNodeId = target->get<"edge_node_id">();
         const bool targetEdge = !targetEdgeNodeId.empty();
         const bool connectionChanged = targetLinkId != currentLinkId || targetProtocolConfigId != currentProtocolConfigId;
-        auto externalIo = co_await loadExternalIo(transaction.repository<entities::ExternalIoSourceEntity>(), id);
+        auto externalIo = co_await DeviceExternalIoService::load(transaction.repository<entities::ExternalIoSourceEntity>(), id);
         const DeviceExternalIoBody* ioConfiguration = externalIo ? &*externalIo : nullptr;
         const bool standaloneIo = target->get<"protocol">() == "ExternalIO";
         DeviceExternalIoBody standaloneConfiguration{};
         if (standaloneIo) {
-            validateStandaloneIo(body, targetProtocolConfigId);
+            DeviceExternalIoService::validateStandalone(body, targetProtocolConfigId);
             standaloneConfiguration.set<"protocolConfigId">(targetProtocolConfigId);
             ioConfiguration = &standaloneConfiguration;
         } else if (body.is_present<"externalIo">()) {
@@ -658,7 +598,7 @@ ruvia::task<void> DeviceService::update(service::middleware::RequestContext& c, 
         }
         const bool ioChanged = connectionChanged || body.is_present<"externalIo">() || (standaloneIo && !externalIo);
         if (ioChanged && externalIo) {
-            co_await clearExternalIo(transaction, id);
+            co_await DeviceExternalIoService::clear(transaction, id);
         }
         co_await ensureUnique(transaction, resolvedLinkId, body, std::string(id));
         co_await validateRuntimeIdentity(transaction, resolvedLinkId, body, std::string(id));
@@ -752,13 +692,13 @@ ruvia::task<void> DeviceService::update(service::middleware::RequestContext& c, 
         if (ioChanged) {
             const auto& derivedRules = common::requirePort<common::DerivedPointPort>(c, "Derived point port is not registered");
             if (ioConfiguration) {
-                co_await saveExternalIo(derivedRules, transaction, id, targetLinkId, targetProtocolConfigId, *ioConfiguration);
+                co_await DeviceExternalIoService::save(derivedRules, transaction, id, targetLinkId, targetProtocolConfigId, *ioConfiguration);
             }
             co_await requireEdgeDerivedFunctions(derivedRules, transaction, id);
         }
         co_await service::system::OutboxService::enqueueConfigEvent(transaction, "device", "updated", id, service::utils::nextUuid(c.worker_state<service::common::UuidV7State>()));
         if (connectionChanged && currentExecution == "edge") {
-            co_await service::link::LinkService::retireUnusedDeviceEndpoint(c, transaction, currentLinkId);
+            co_await service::link::LinkEndpointService::retireUnused(transaction, currentLinkId);
         }
         std::array<std::string, 2> snapshots;
         snapshots[0] = co_await service::common::stageEdgeSnapshot(c, transaction, currentEdgeNodeId, c.userId);
@@ -794,7 +734,7 @@ ruvia::task<void> DeviceService::remove(service::middleware::RequestContext& c, 
         (void)co_await removeQueryBuilder.execute();
         co_await service::system::OutboxService::enqueueConfigEvent(transaction, "device", "deleted", id, service::utils::nextUuid(c.worker_state<service::common::UuidV7State>()));
         if (!edgeNodeId.empty()) {
-            co_await service::link::LinkService::retireUnusedDeviceEndpoint(c, transaction, current.get<"link_id">());
+            co_await service::link::LinkEndpointService::retireUnused(transaction, current.get<"link_id">());
         }
         co_return co_await service::common::stageEdgeSnapshot(c, transaction, edgeNodeId, c.userId);
     });

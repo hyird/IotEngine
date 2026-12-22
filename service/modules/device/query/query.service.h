@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -11,6 +12,14 @@
 #include "service/modules/device/device.types.h"
 
 namespace service::device {
+
+// 命令状态与可写命令目录归 command 模块。详情与事件查询只使用当前 Worker 注入的端口。
+struct DeviceCommandPort final {
+    ruvia::task<DeviceCommandStatusesDto> (*statuses)(service::middleware::RequestContext&, std::string_view commandIds) = nullptr;
+    ruvia::task<void> (*fillOperations)(service::middleware::RequestContext&, const DeviceItems&, std::optional<std::string_view> onlyDevice) = nullptr;
+};
+
+const DeviceCommandPort& deviceCommandPort(service::middleware::RequestContext& c);
 
 class DeviceQueryService final {
   public:

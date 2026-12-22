@@ -7,7 +7,7 @@
 #include <vector>
 
 #include "service/common/collector/collector.message.h"
-#include "service/common/messaging/envelope.h"
+#include "service/common/messaging/stream.h"
 
 namespace service::collector {
 

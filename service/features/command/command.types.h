@@ -6,7 +6,8 @@
 #include <utility>
 #include <vector>
 
-#include "service/common/messaging/envelope.h"
+#include "service/common/collector/protocol_task.h"
+#include "service/common/messaging/stream.h"
 
 namespace service::command {
 

@@ -20,6 +20,8 @@
 #include "service/common/database/expression.h"
 #include "service/common/edge/edge.message.h"
 #include "service/common/messaging/envelope.h"
+#include "service/common/messaging/stream.h"
+#include "service/common/telemetry/parsed.message.h"
 #include "service/common/types/uuid.h"
 #include "service/common/vpn/vpn.message.h"
 #include "service/common/worker/identity.h"

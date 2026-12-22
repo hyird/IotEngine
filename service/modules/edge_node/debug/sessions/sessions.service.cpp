@@ -1,3 +1,5 @@
+#include "service/modules/edge_node/debug/sessions/sessions.service.h"
+
 #include <algorithm>
 #include <any>
 #include <chrono>
@@ -17,6 +19,7 @@
 #include <ruvia/db_query.h>
 #include <ruvia/db_repository.h>
 #include <ruvia/operation_options.h>
+#include <ruvia/redis_executor.h>
 #include <ruvia/worker_timer.h>
 
 #include "service/common/edge/edge.message.h"
@@ -27,12 +30,53 @@
 #include "service/common/worker/identity.h"
 #include "service/modules/edge_node/access/access.service.h"
 #include "service/modules/edge_node/edge_node.entity.h"
-#include "service/modules/edge_node/edge_node.service.h"
+#include "service/modules/edge_node/edge_node.error.h"
+#include "service/modules/edge_node/expression.internal.h"
 #include "service/utils/base64.h"
 #include "service/utils/json.h"
 #include "service/utils/log.h"
 #include "service/utils/uuid.h"
 #include "service/utils/worker_task.h"
+
+namespace service::edge_node::debug {
+
+class TerminalSession final : public ConnectionResource {
+  public:
+    TerminalSession(std::string id, std::string owner, std::string node, std::string connection, unsigned columns, unsigned rows)
+        : ConnectionResource(std::move(owner), "iot:edge:terminal"), id(std::move(id)), node(std::move(node)), connection(std::move(connection)), columns(columns), rows(rows) {}
+
+    ruvia::task<void> close(EventContext& c) override;
+
+    const std::string id;
+    const std::string node;
+    const std::string connection;
+    unsigned columns;
+    unsigned rows;
+    std::uint64_t inputSequence{};
+    bool writing{};
+    std::weak_ptr<std::string> outputSubscription;
+};
+
+struct TerminalOutputCursor final {
+    std::shared_ptr<std::string> subscription;
+    std::int64_t sequence{};
+    bool ready{};
+    bool closed{};
+};
+
+class SerialSession final : public ConnectionResource {
+  public:
+    SerialSession(std::string id, std::string owner, std::string node, std::string connection)
+        : ConnectionResource(std::move(owner), "iot:edge:terminal"), id(std::move(id)), node(std::move(node)), connection(std::move(connection)) {}
+
+    ruvia::task<void> close(EventContext& c) override;
+
+    const std::string id;
+    const std::string node;
+    const std::string connection;
+};
+
+} // namespace service::edge_node::debug
 
 namespace service::edge_node {
 
@@ -55,7 +99,7 @@ ruvia::task<std::string> serialOperation(
         service::common::fail(17021, "串口会话身份无效", 400);
     }
     if (operation == "serial-open") {
-        co_await requireNodeAccess(c, nodeId, "control");
+        co_await EdgeAccessService::requireNodeAccess(c, nodeId, "control");
     }
     service::message::serial_debug::Request request{};
     request.set<"nodeId">(nodeId).set<"userId">(c.userId).set<"connectionId">(connectionId).set<"sessionId">(sessionId);
@@ -75,7 +119,7 @@ ruvia::task<std::string> terminalOperation(
     }
 ) {
     if (operation == "terminal-open") {
-        co_await requireNodeAccess(c, nodeId, "control");
+        co_await EdgeAccessService::requireNodeAccess(c, nodeId, "control");
     }
     service::message::terminal::Request request{};
     request.set<"nodeId">(nodeId).set<"sessionId">(sessionId).set<"connectionId">(connectionId).set<"userId">(c.userId);
@@ -236,18 +280,18 @@ ruvia::task<void> SerialSession::close(EventContext& c) {
 
 } // namespace debug
 
-ruvia::task<debug::EventResult> EdgeService::openSerial(debug::EventContext& c, const NodeSerialOpenInput& body) {
+ruvia::task<debug::EventResult> DebugSessionService::openSerial(debug::EventContext& c, const NodeSerialOpenInput& body) {
     if (c.resources.size() >= 8) {
         throw debug::EventError(17021, "当前连接的调试会话过多");
     }
-    co_await requireNodeAccess(c, body.get<"id">().view(), "control");
+    co_await EdgeAccessService::requireNodeAccess(c, body.get<"id">().view(), "control");
     const auto session = std::make_shared<debug::SerialSession>(service::utils::nextUuid(c.worker_state<service::common::UuidV7State>()), c.userId, std::string(body.get<"id">().view()), c.identity.connectionId);
     const auto key = "serial:" + session->id;
     c.resources.emplace(key, session);
     c.bindLifetime(session->lifetime);
     std::exception_ptr failure;
     try {
-        co_await requireNodeCapability(c, session->node, "serialDebug", "串口调试");
+        co_await EdgeAccessService::requireNodeCapability(c, session->node, "serialDebug", "串口调试");
         const std::string path(body.get<"path">().view());
         if (!path.starts_with("/dev/") || path.find_first_of("\r\n") != std::string::npos) {
             service::common::fail(17021, "串口路径无效", 400);
@@ -283,7 +327,7 @@ ruvia::task<debug::EventResult> EdgeService::openSerial(debug::EventContext& c, 
     std::rethrow_exception(failure);
 }
 
-ruvia::task<debug::EventResult> EdgeService::sendSerialCommand(debug::EventContext& c, const NodeSerialCommandInput& body) {
+ruvia::task<debug::EventResult> DebugSessionService::sendSerialCommand(debug::EventContext& c, const NodeSerialCommandInput& body) {
     const auto payload = std::move(ruvia::json_value::parse(c.request.data)).value();
     const auto command = payload.get<ruvia::json_value>("command").take_value();
     if (!command || command->view().size() > 4096) {
@@ -297,7 +341,7 @@ ruvia::task<debug::EventResult> EdgeService::sendSerialCommand(debug::EventConte
     co_return debug::EventResult{};
 }
 
-ruvia::task<debug::EventResult> EdgeService::serialEvents(debug::EventContext& c, const NodeSerialSessionInput& body) {
+ruvia::task<debug::EventResult> DebugSessionService::serialEvents(debug::EventContext& c, const NodeSerialSessionInput& body) {
     const auto session = serialSession(c, body.get<"id">().view(), body.get<"sessionId">().view());
     c.bindLifetime(session->lifetime);
     if (!c.state.has_value()) {
@@ -322,7 +366,7 @@ ruvia::task<debug::EventResult> EdgeService::serialEvents(debug::EventContext& c
     co_return debug::EventResult{ result, service::message::serial_debug::eventTopic(c.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, session->node, session->id), false, session->lifetime.token() };
 }
 
-ruvia::task<debug::EventResult> EdgeService::closeSerial(debug::EventContext& c, const NodeSerialSessionInput& body) {
+ruvia::task<debug::EventResult> DebugSessionService::closeSerial(debug::EventContext& c, const NodeSerialSessionInput& body) {
     const auto key = "serial:" + std::string(body.get<"sessionId">().view());
     if (!c.resources.contains(key)) {
         co_return debug::EventResult{};
@@ -334,11 +378,11 @@ ruvia::task<debug::EventResult> EdgeService::closeSerial(debug::EventContext& c,
     co_return debug::EventResult{};
 }
 
-ruvia::task<debug::EventResult> EdgeService::openTerminal(debug::EventContext& c, const TerminalOpenInput& body) {
+ruvia::task<debug::EventResult> DebugSessionService::openTerminal(debug::EventContext& c, const TerminalOpenInput& body) {
     if (c.resources.size() >= 8) {
         throw debug::EventError(17018, "当前连接的调试会话过多");
     }
-    co_await requireNodeAccess(c, body.get<"id">().view(), "control");
+    co_await EdgeAccessService::requireNodeAccess(c, body.get<"id">().view(), "control");
     const auto session = std::make_shared<debug::TerminalSession>(service::utils::nextUuid(c.worker_state<service::common::UuidV7State>()), c.userId, std::string(body.get<"id">().view()), c.identity.connectionId, static_cast<unsigned>(body.get<"columns">()), static_cast<unsigned>(body.get<"rows">()));
     const auto key = "terminal:" + session->id;
     c.resources.emplace(key, session);
@@ -380,7 +424,7 @@ ruvia::task<debug::EventResult> EdgeService::openTerminal(debug::EventContext& c
     std::rethrow_exception(failure);
 }
 
-ruvia::task<debug::EventResult> EdgeService::terminalEvents(debug::EventContext& c, const TerminalSessionInput& body) {
+ruvia::task<debug::EventResult> DebugSessionService::terminalEvents(debug::EventContext& c, const TerminalSessionInput& body) {
     const auto session = terminalSession(c, body);
     if (!c.state.has_value()) {
         if (!session->outputSubscription.expired()) {
@@ -415,7 +459,7 @@ ruvia::task<debug::EventResult> EdgeService::terminalEvents(debug::EventContext&
     co_return debug::EventResult{ reply, service::message::terminal::terminalEventTopic(c.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, session->node, session->id), false, session->lifetime.token(), parsed.get<"more">(), true };
 }
 
-ruvia::task<debug::EventResult> EdgeService::writeTerminal(debug::EventContext& c, const TerminalWriteInput& body) {
+ruvia::task<debug::EventResult> DebugSessionService::writeTerminal(debug::EventContext& c, const TerminalWriteInput& body) {
     const auto session = terminalSession(c, body);
     if (session->writing) {
         throw debug::EventError(kTerminalConflictErrorCode, "上一笔终端输入尚未确认");
@@ -437,7 +481,7 @@ ruvia::task<debug::EventResult> EdgeService::writeTerminal(debug::EventContext& 
     co_return debug::EventResult{};
 }
 
-ruvia::task<debug::EventResult> EdgeService::resizeTerminal(debug::EventContext& c, const TerminalResizeInput& body) {
+ruvia::task<debug::EventResult> DebugSessionService::resizeTerminal(debug::EventContext& c, const TerminalResizeInput& body) {
     const auto session = terminalSession(c, body);
     session->columns = static_cast<unsigned>(body.get<"columns">());
     session->rows = static_cast<unsigned>(body.get<"rows">());
@@ -447,7 +491,7 @@ ruvia::task<debug::EventResult> EdgeService::resizeTerminal(debug::EventContext&
     co_return debug::EventResult{};
 }
 
-ruvia::task<debug::EventResult> EdgeService::keepTerminalAlive(debug::EventContext& c, const TerminalSessionInput& body) {
+ruvia::task<debug::EventResult> DebugSessionService::keepTerminalAlive(debug::EventContext& c, const TerminalSessionInput& body) {
     const auto session = terminalSession(c, body);
     (void)co_await terminalOperation(c, session->node, session->id, session->connection, "terminal-keepalive", [&session](service::message::terminal::Request& request) {
         request.set<"columns">(session->columns).set<"rows">(session->rows);
@@ -455,7 +499,7 @@ ruvia::task<debug::EventResult> EdgeService::keepTerminalAlive(debug::EventConte
     co_return debug::EventResult{};
 }
 
-ruvia::task<debug::EventResult> EdgeService::acknowledgeTerminalOutput(debug::EventContext& c, const TerminalAckInput& body) {
+ruvia::task<debug::EventResult> DebugSessionService::acknowledgeTerminalOutput(debug::EventContext& c, const TerminalAckInput& body) {
     const auto session = terminalSession(c, body);
     (void)co_await terminalOperation(c, session->node, session->id, session->connection, "terminal-output-ack", [&body](service::message::terminal::Request& request) {
         request.set<"sequence">(body.get<"sequence">());
@@ -463,7 +507,7 @@ ruvia::task<debug::EventResult> EdgeService::acknowledgeTerminalOutput(debug::Ev
     co_return debug::EventResult{};
 }
 
-ruvia::task<debug::EventResult> EdgeService::closeTerminal(debug::EventContext& c, const TerminalSessionInput& body) {
+ruvia::task<debug::EventResult> DebugSessionService::closeTerminal(debug::EventContext& c, const TerminalSessionInput& body) {
     const auto key = "terminal:" + std::string(body.get<"sessionId">().view());
     if (!c.resources.contains(key)) {
         co_return debug::EventResult{};

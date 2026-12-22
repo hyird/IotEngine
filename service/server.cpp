@@ -20,6 +20,7 @@
 #include <ruvia/task.h>
 #include <ruvia/worker_pool.h>
 
+#include "service/assembly/assembly.lifecycle.h"
 #include "service/assembly/assembly.workers.h"
 #include "service/common/http/http.h"
 #include "service/common/messaging/redis_scope.h"
@@ -31,7 +32,6 @@
 #include "service/features/gb28181/gb28181.config.h"
 #include "service/features/gb28181/media/media.transport.h"
 #include "service/features/messaging/messaging.config.h"
-#include "service/features/observability/observability.runtime.h"
 #include "service/features/packet_log/packet_log.transport.h"
 #include "service/features/vpn/vpn.config.h"
 #include "service/middleware/auth.h"
@@ -149,7 +149,7 @@ struct ApplicationComponents final {
     service::assembly::ServiceWorkers workers;
     service::assembly::CollectorWorkers collectorWorkers;
     service::observability::RuntimeDiagnostics observability;
-    service::observability::ComponentLifecycle lifecycle{ observability };
+    service::assembly::ComponentLifecycle lifecycle{ observability };
 };
 
 void configureWeb(ruvia::application& app, const std::filesystem::path& runtime) {

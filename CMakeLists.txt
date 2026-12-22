@@ -310,6 +310,7 @@ target_link_libraries(iot-engine-schema PUBLIC
 iot_engine_configure_target(iot-engine-schema)
 
 add_library(iot-engine-core STATIC
+    service/assembly/assembly.lifecycle.cpp
     service/features/access/access.processor.cpp
     service/features/access/access.runtime.cpp
     service/features/access/access.transport.cpp
@@ -326,20 +327,29 @@ add_library(iot-engine-core STATIC
     service/features/messaging/outbox/outbox.processor.cpp
     service/features/messaging/outbox/outbox.transport.cpp
     service/features/observability/observability.processor.cpp
-    service/features/observability/observability.runtime.cpp
     service/features/packet_log/expiry/expiry.processor.cpp
     service/features/packet_log/packet_log.transport.cpp
     service/features/telemetry/latest/latest.processor.cpp
     service/features/telemetry/telemetry.processor.cpp
     service/features/telemetry/telemetry.runtime.cpp
-    service/modules/alert/alert.service.cpp
+    service/middleware/live/live.collection.cpp
+    service/middleware/live/live.stream.cpp
+    service/middleware/live/live.subscription.cpp
+    service/modules/alert/listing/listing.service.cpp
+    service/modules/alert/live/live.query.cpp
+    service/modules/alert/record/record.service.cpp
+    service/modules/alert/rule/rule.service.cpp
+    service/modules/alert/template/template.service.cpp
+    service/modules/alert/validation/validation.service.cpp
     service/modules/command/command.service.cpp
     service/modules/debug/debug.service.cpp
     service/modules/device/access/access.service.cpp
+    service/modules/device/debug/debug.service.cpp
     service/modules/device/device.service.cpp
     service/modules/device/external_io/external_io.service.cpp
     service/modules/device/group/group.service.cpp
     service/modules/device/history/history.service.cpp
+    service/modules/device/live/live.query.cpp
     service/modules/device/query/query.service.cpp
     service/modules/device/share/share.service.cpp
     service/modules/edge_node/access/access.service.cpp
@@ -347,24 +357,69 @@ add_library(iot-engine-core STATIC
     service/modules/edge_node/debug/sessions/sessions.service.cpp
     service/modules/edge_node/dtu/dtu.service.cpp
     service/modules/edge_node/edge_node.service.cpp
+    service/modules/edge_node/expression.service.cpp
     service/modules/edge_node/firmware/firmware.service.cpp
+    service/modules/edge_node/firmware/firmware.upload.cpp
+    service/modules/edge_node/group/group.service.cpp
     service/modules/edge_node/inventory/inventory.service.cpp
     service/modules/edge_node/io/io.service.cpp
+    service/modules/edge_node/live/live.query.cpp
     service/modules/edge_node/logs/logs.service.cpp
     service/modules/edge_node/modbus_gateway/modbus_gateway.service.cpp
     service/modules/edge_node/network/network.service.cpp
     service/modules/edge_node/operations/operations.service.cpp
     service/modules/gb28181/gb28181.service.cpp
+    service/modules/gb28181/live/live.query.cpp
+    service/modules/link/debug/debug.service.cpp
+    service/modules/link/endpoint/endpoint.service.cpp
     service/modules/link/link.service.cpp
-    service/modules/open_access/open_access.service.cpp
-    service/modules/protocol/protocol.service.cpp
+    service/modules/link/live/live.query.cpp
+    service/modules/link/public_ip/public_ip.service.cpp
+    service/modules/link/query/query.service.cpp
+    service/modules/link/runtime/runtime.service.cpp
+    service/modules/link/target/target.service.cpp
+    service/modules/open_access/authorization/authorization.service.cpp
+    service/modules/open_access/authorization/key.service.cpp
+    service/modules/open_access/catalog/catalog.service.cpp
+    service/modules/open_access/external/command.service.cpp
+    service/modules/open_access/external/history.service.cpp
+    service/modules/open_access/external/query.service.cpp
+    service/modules/open_access/key/key.service.cpp
+    service/modules/open_access/live/live.query.cpp
+    service/modules/open_access/log/log.service.cpp
+    service/modules/open_access/mqtt/mqtt.service.cpp
+    service/modules/open_access/query/page.service.cpp
+    service/modules/open_access/webhook/webhook.service.cpp
+    service/modules/protocol/config/bindings.service.cpp
+    service/modules/protocol/config/config.service.cpp
+    service/modules/protocol/config/fields.service.cpp
+    service/modules/protocol/config/write.service.cpp
+    service/modules/protocol/derived/derived.service.cpp
+    service/modules/protocol/expression/expression.service.cpp
+    service/modules/protocol/external_io/external_io.service.cpp
+    service/modules/protocol/mqtt/message.service.cpp
+    service/modules/protocol/mqtt/mqtt.service.cpp
+    service/modules/protocol/mqtt/preview.service.cpp
+    service/modules/protocol/mqtt/report.service.cpp
+    service/modules/protocol/point/point.service.cpp
+    service/modules/protocol/query/query.service.cpp
+    service/modules/protocol/validation/industrial.service.cpp
+    service/modules/protocol/validation/validation.service.cpp
     service/modules/sync/sync.service.cpp
     service/modules/system/auth/auth.service.cpp
     service/modules/system/dept/dept.service.cpp
     service/modules/system/identity/identity.service.cpp
     service/modules/system/role/role.service.cpp
     service/modules/system/user/user.service.cpp
-    service/modules/vpn/vpn.service.cpp)
+    service/modules/vpn/control.service.cpp
+    service/modules/vpn/desktop/config.service.cpp
+    service/modules/vpn/desktop/desktop.service.cpp
+    service/modules/vpn/desktop/session.service.cpp
+    service/modules/vpn/live/live.query.cpp
+    service/modules/vpn/network/network.service.cpp
+    service/modules/vpn/peer/peer.service.cpp
+    service/modules/vpn/query.service.cpp
+    service/modules/vpn/route/route.service.cpp)
 target_include_directories(iot-engine-core PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${EDGENODE_GENERATED_DIR}")
@@ -726,7 +781,7 @@ iot_engine_add_test(gb28181-media
 
 iot_engine_add_test(model-migration LARGE
     SOURCES tests/unit/http/model-migration-test.cpp
-    LIBRARIES ruvia::web)
+    LIBRARIES iot-engine-core)
 
 iot_engine_add_test(gb28181-request LARGE
     SOURCES tests/unit/gb28181/gb28181-request-test.cpp

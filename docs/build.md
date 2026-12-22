@@ -181,15 +181,15 @@ UUID 的时间戳和 74-bit 序列由每个 Worker 的 `common::UuidV7State` 值
 同一次启动中，每种投影由一个 Worker 在 Redis 认领，其他 Worker 先确认订阅再读取完成状态。失败或超时不进入就绪。配置新版本完整生成、latest 恢复完成后，
 才启动 Collector、GB28181 和业务消费任务。latest 分页恢复合并为一次最终实时通知。
 
-`ComponentLifecycle` 归属 observability 的运行监督，只有装配入口引用；
+`service/assembly/` 的 `ComponentLifecycle` 管理进程和各 Service Worker 的组件生命周期，`observability` 记录状态。启动前完成注册，启动后不再接受新组件；启动失败或停机时，按启动顺序逆向停止已启动的组件。
 各 Service Worker runtime 持有取消源，通过 `web_worker_ref::submit()` 获取 `root_task<void>`，收到实际业务就绪信号后才完成启动。停机先取消，再等待句柄完成，确保作业及其上下文退役。
 `runtime-single-process-integration` 验证投影完成前不就绪，以及 `SIGTERM` 后进程正常退出。
 Collector 与 GB28181 在同一 Collector event loop 的根任务中装配。停机信号直接唤醒该任务，无须再次入队；先停止业务，再等待 Redis `shutdown()`、销毁借用对象，最后 join 根任务与线程。
 设备协议端点位于 `gateway.transport.h`，保留唯一 Ruvia 路由宏和固件线协议。
 transport 只持有本连接的 WebSocket 读写适配，不直接包含或调用 processor/runtime；
-`server.cpp` 为每个 Worker 注册当前连接的 `ConnectionDriver`，
+`service/assembly/assembly.ports.cpp` 为每个 Worker 注册 `ConnectionDriver`，
 runtime 在原 Worker 持有连接生命周期并经 protocol 解码、交所属 processor 执行业务。
-业务持久化和后台清理分别归 service、runtime，不建立跨 Worker 回调或预设插件入口。
+后台业务持久化归 processor，清理调度归 runtime，不建立跨 Worker 回调。
 
 持久 Stream 消费将领取和 pending 可见期限登记放在同一 Lua 中，确认时原子清除期限。
 Collector 的普通消费组读取使用 `xread_group()`，保留阻塞截止时间与取消；键扫描使用 `scan()` 的返回游标逐页遍历。

@@ -5,9 +5,9 @@
 #include <ruvia/redis_executor.h>
 
 #include "service/common/live/live.message.h"
-#include "service/common/messaging/envelope.h"
 #include "service/common/messaging/redis_scope.h"
 #include "service/common/packet_log/packet_log.message.h"
+#include "service/common/telemetry/parsed.message.h"
 #include "service/common/types/uuid.h"
 #include "service/features/live/live.processor.h"
 #include "service/features/packet_log/packet_log.entity.h"
@@ -16,7 +16,7 @@
 #include "service/utils/uuid.h"
 
 namespace service::packet_log {
-class DebugPacketService {
+class DebugPacketProcessor {
   public:
     template <typename Redis>
     static ruvia::task<void> finishAcquisition(const Redis& redis, const service::message::RedisChannelScope& scope, std::string_view acquisitionId, std::string_view state) {

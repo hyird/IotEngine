@@ -1,3 +1,6 @@
+#include "service/modules/edge_node/firmware/firmware.service.h"
+
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <edge.pb.h>
@@ -13,37 +16,23 @@
 #include <utility>
 #include <vector>
 
-#include "service/common/edge/edge.port.h"
-#include "service/modules/edge_node/edge_node.service.h"
-
-#ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#else
-#include <cerrno>
-#include <fcntl.h>
-#include <sys/file.h>
-#include <sys/stat.h>
-#include <unistd.h>
-#endif
-
 #include <ruvia/binary_text_encoding.h>
 #include <ruvia/blocking_pool.h>
 #include <ruvia/db_executor.h>
 #include <ruvia/db_pg_repository.h>
 #include <ruvia/db_query.h>
 #include <ruvia/db_repository.h>
+#include <ruvia/streaming.h>
 
 #include "service/common/database/advisory_lock.h"
 #include "service/common/edge/edge.message.h"
+#include "service/common/edge/edge.port.h"
+#include "service/common/http/http.h"
 #include "service/common/types/uuid.h"
+#include "service/middleware/auth.h"
 #include "service/modules/edge_node/access/access.service.h"
-#include "service/modules/edge_node/edge_node.entity.h"
+#include "service/modules/edge_node/edge_node.tables.entity.h"
+#include "service/modules/edge_node/firmware/firmware.upload.h"
 #include "service/modules/edge_node/operations/operations.service.h"
 #include "service/modules/system/outbox/outbox.service.h"
 #include "service/utils/log.h"
@@ -52,263 +41,6 @@
 namespace service::edge_node {
 
 namespace module_pb = ::iot::edge::v1;
-
-struct FirmwareUpload::StagedFileLock::Impl final {
-#ifdef _WIN32
-    HANDLE handle{ INVALID_HANDLE_VALUE };
-    OVERLAPPED overlap{};
-#else
-    int descriptor{ -1 };
-#endif
-};
-
-FirmwareUpload::StagedFileLock::StagedFileLock(const std::filesystem::path& path, bool create)
-    : path_(path), created_(create), impl_(std::make_unique<Impl>()) {
-#ifdef _WIN32
-    impl_->handle = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, create ? CREATE_NEW : OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-    if (impl_->handle == INVALID_HANDLE_VALUE) {
-        const auto error = GetLastError();
-        if (!create && (error == ERROR_FILE_NOT_FOUND || error == ERROR_SHARING_VIOLATION || error == ERROR_ACCESS_DENIED)) {
-            return;
-        }
-        throw std::system_error(error, std::system_category(), "open staged upload");
-    }
-    BY_HANDLE_FILE_INFORMATION info{};
-    if (!GetFileInformationByHandle(impl_->handle, &info) || (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY))) {
-        CloseHandle(impl_->handle);
-        impl_->handle = INVALID_HANDLE_VALUE;
-        return;
-    }
-    // Reserve a byte beyond all supported upload sizes; regular writes use another handle.
-    impl_->overlap.Offset = 0xfffffffe;
-    impl_->overlap.OffsetHigh = 0xffffffff;
-    locked_ = LockFileEx(impl_->handle, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &impl_->overlap) != 0;
-#else
-    impl_->descriptor = ::open(path.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW | (create ? O_CREAT | O_EXCL : 0), 0600);
-    if (impl_->descriptor < 0) {
-        if (!create && (errno == ENOENT || errno == ELOOP)) {
-            return;
-        }
-        throw std::system_error(errno, std::generic_category(), "open staged upload");
-    }
-    struct stat status{};
-    locked_ = ::fstat(impl_->descriptor, &status) == 0 && S_ISREG(status.st_mode) && ::flock(impl_->descriptor, LOCK_EX | LOCK_NB) == 0;
-#endif
-    if (create && !locked_) {
-        release();
-        std::error_code ignored;
-        std::filesystem::remove(path_, ignored);
-        throw std::runtime_error("Cannot lock staged upload");
-    }
-}
-
-FirmwareUpload::StagedFileLock::~StagedFileLock() {
-    if (created_ && locked_) {
-        std::error_code ignored;
-        std::filesystem::remove(path_, ignored);
-    }
-    release();
-}
-
-void FirmwareUpload::StagedFileLock::release() noexcept {
-    if (!impl_) {
-        locked_ = false;
-        return;
-    }
-#ifdef _WIN32
-    if (impl_->handle != INVALID_HANDLE_VALUE) {
-        CloseHandle(impl_->handle);
-        impl_->handle = INVALID_HANDLE_VALUE;
-    }
-#else
-    if (impl_->descriptor >= 0) {
-        ::close(impl_->descriptor);
-        impl_->descriptor = -1;
-    }
-#endif
-    locked_ = false;
-}
-
-struct FirmwareUpload::DirectoryLock::Impl final {
-#ifdef _WIN32
-    HANDLE handle{ INVALID_HANDLE_VALUE };
-#else
-    int descriptor{ -1 };
-#endif
-};
-
-FirmwareUpload::DirectoryLock::DirectoryLock(const std::filesystem::path& directory, Mode mode)
-    : impl_(std::make_unique<Impl>()) {
-    const auto path = directory / ".upload-recovery.lock";
-#ifdef _WIN32
-    impl_->handle = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-    if (impl_->handle == INVALID_HANDLE_VALUE) {
-        throw std::system_error(GetLastError(), std::system_category(), "open upload directory lock");
-    }
-    BY_HANDLE_FILE_INFORMATION info{};
-    if (!GetFileInformationByHandle(impl_->handle, &info) || (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY))) {
-        release();
-        throw std::runtime_error("Upload directory lock is not a regular file");
-    }
-    OVERLAPPED overlap{};
-    const DWORD flags = mode == Mode::ExclusiveTry ? LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY : 0;
-    if (LockFileEx(impl_->handle, flags, 0, 1, 0, &overlap)) {
-        locked_ = true;
-        return;
-    }
-    const auto error = GetLastError();
-    release();
-    if (mode == Mode::ExclusiveTry && error == ERROR_LOCK_VIOLATION) {
-        return;
-    }
-    throw std::system_error(error, std::system_category(), "lock upload directory");
-#else
-    impl_->descriptor = ::open(path.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_CREAT, 0600);
-    if (impl_->descriptor < 0) {
-        throw std::system_error(errno, std::generic_category(), "open upload directory lock");
-    }
-    struct stat status{};
-    if (::fstat(impl_->descriptor, &status) != 0 || !S_ISREG(status.st_mode)) {
-        release();
-        throw std::runtime_error("Upload directory lock is not a regular file");
-    }
-    const int operation = mode == Mode::ExclusiveTry ? LOCK_EX | LOCK_NB : LOCK_SH;
-    int result{};
-    do {
-        result = ::flock(impl_->descriptor, operation);
-    } while (result != 0 && errno == EINTR);
-    if (result == 0) {
-        locked_ = true;
-        return;
-    }
-    const auto error = errno;
-    release();
-    if (mode == Mode::ExclusiveTry && error == EWOULDBLOCK) {
-        return;
-    }
-    throw std::system_error(error, std::generic_category(), "lock upload directory");
-#endif
-}
-
-FirmwareUpload::DirectoryLock::~DirectoryLock() {
-    release();
-}
-
-void FirmwareUpload::DirectoryLock::release() noexcept {
-    if (!impl_) {
-        return;
-    }
-#ifdef _WIN32
-    if (impl_->handle != INVALID_HANDLE_VALUE) {
-        CloseHandle(impl_->handle);
-        impl_->handle = INVALID_HANDLE_VALUE;
-    }
-#else
-    if (impl_->descriptor >= 0) {
-        ::close(impl_->descriptor);
-        impl_->descriptor = -1;
-    }
-#endif
-}
-
-std::optional<std::size_t> FirmwareUpload::recoverAbandoned(const std::filesystem::path& directory) {
-    std::error_code error;
-    if (!std::filesystem::exists(directory, error)) {
-        if (error) {
-            throw std::filesystem::filesystem_error("inspect upload directory", directory, error);
-        }
-        return std::size_t{ 0 };
-    }
-    DirectoryLock directoryClaim(directory, DirectoryLock::Mode::ExclusiveTry);
-    if (!directoryClaim.locked()) {
-        return std::nullopt;
-    }
-    std::size_t removed{};
-    for (const auto& entry : std::filesystem::directory_iterator(directory)) {
-        const auto path = entry.path();
-        if (path.extension() != ".upload" || !ruvia::uuid::try_parse(path.stem().string())) {
-            continue;
-        }
-        const auto status = entry.symlink_status(error);
-        if (error == std::errc::no_such_file_or_directory) {
-            error.clear();
-            continue;
-        }
-        if (error) {
-            throw std::filesystem::filesystem_error("inspect staged upload", path, error);
-        }
-        if (!std::filesystem::is_regular_file(status)) {
-            continue;
-        }
-        StagedFileLock claim(path, false);
-        if (!claim.locked()) {
-            continue;
-        }
-        if (std::filesystem::remove(path, error)) {
-            ++removed;
-        } else if (error && error != std::errc::no_such_file_or_directory) {
-            throw std::filesystem::filesystem_error("remove abandoned upload", path, error);
-        }
-    }
-    return removed;
-}
-
-FirmwareUpload::FirmwareUpload(std::string id, std::filesystem::path directory, std::uint64_t size)
-    : id(std::move(id)), path(std::move(directory) / (this->id + ".upload")), size(size) {
-    if (size == 0 || size > kMaxBytes) {
-        throw std::invalid_argument("Invalid upload size");
-    }
-    // 并发上传共享目录锁互不阻塞；恢复扫描持排他锁时等待其结束，而不是失败。
-    DirectoryLock directoryClaim(path.parent_path(), DirectoryLock::Mode::SharedWait);
-    fileLock_ = std::make_unique<StagedFileLock>(path, true);
-    output_.open(path, std::ios::binary | std::ios::trunc);
-    if (!output_) {
-        throw std::runtime_error("Cannot create upload file");
-    }
-}
-
-FirmwareUpload::~FirmwareUpload() {
-    output_.close();
-    std::error_code ignored;
-    std::filesystem::remove(path, ignored);
-}
-
-void FirmwareUpload::appendBytes(std::string_view bytes) {
-    if (finished_ || bytes.empty() || bytes.size() > kChunkBytes || bytes.size() > size - received) {
-        throw std::invalid_argument("Upload exceeds declared size");
-    }
-    output_.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-    if (!output_) {
-        throw std::runtime_error("Cannot persist upload chunk");
-    }
-    try {
-        digest_.update(bytes);
-    } catch (const std::runtime_error&) {
-        throw std::runtime_error("Cannot persist upload chunk");
-    }
-    received += bytes.size();
-}
-
-std::string FirmwareUpload::finish() {
-    if (received != size) {
-        throw std::invalid_argument("Upload is incomplete");
-    }
-    if (finished_) {
-        return hash_;
-    }
-    output_.flush();
-    if (!output_) {
-        throw std::runtime_error("Cannot flush upload file");
-    }
-    output_.close();
-    try {
-        hash_ = ruvia::encode_lower_hex(digest_.finish());
-    } catch (const std::runtime_error&) {
-        throw std::runtime_error("Cannot finish upload digest");
-    }
-    finished_ = true;
-    return hash_;
-}
 
 namespace {
 
@@ -334,7 +66,7 @@ ruvia::task<module_pb::FirmwareUpdateRequest> createFirmwareTask(
     if (!service::common::uuidBytes(taskId, std::span(bytes).first<16>())) {
         service::common::fail(17010, "固件请求 ID 无效", 500);
     }
-    const auto requestId = binary(bytes, 16);
+    const auto requestId = EdgeOperationService::binary(bytes, 16);
     if (ruvia::decode_hex(firmware->get<"sha256">(), std::as_writable_bytes(std::span(bytes))) != sizeof(bytes)) {
         service::common::fail(17010, "固件摘要无效", 500);
     }
@@ -344,7 +76,7 @@ ruvia::task<module_pb::FirmwareUpdateRequest> createFirmwareTask(
     }
     request.set_request_id(requestId);
     request.set_download_url("");
-    request.set_sha256(binary(bytes, 32));
+    request.set_sha256(EdgeOperationService::binary(bytes, 32));
     request.set_size_bytes(static_cast<std::uint64_t>(size));
     request.set_keep_settings(keepSettings);
     const std::string json = "{\"firmware_id\":\"" + firmwareIdText + "\"}";
@@ -412,45 +144,12 @@ ruvia::task<std::optional<module_pb::FirmwareUpdateRequest>> createReusableFirmw
     co_return co_await createFirmwareTask(c, transaction, nodeId, firmwareId, keepSettings);
 }
 
-} // namespace
-
-ruvia::task<void> EdgeService::scheduleFirmwareCleanup(service::middleware::RequestContext& c, std::string_view stage) {
-    try {
-        co_await service::common::requirePort<service::common::EdgeControlPort>(c, "Edge control port is not registered")
-            .scheduleFirmwareCleanup(service::common::connectionContext(c));
-    } catch (const std::exception& error) {
-        // 回收由下一次固件事件或进程重启时重算；调度失败不改变已完成的业务结果。
-        LOG_WARN << "edge firmware cleanup schedule failed: stage=" << stage << " error=" << error.what();
-    }
+ruvia::task<void> validateFirmwareTarget(service::middleware::RequestContext& c, std::string_view nodeId) {
+    co_await EdgeAccessService::requireNodeAccess(c, nodeId, "manage");
+    co_await EdgeAccessService::requireNodeCapability(c, nodeId, "firmwareUpdate", "远程刷写");
 }
 
-ruvia::task<void> EdgeService::validateFirmwareTarget(service::middleware::RequestContext& c, std::string_view nodeId) {
-    co_await requireNodeAccess(c, nodeId, "manage");
-    co_await requireNodeCapability(c, nodeId, "firmwareUpdate", "远程刷写");
-}
-
-ruvia::task<bool> EdgeService::reuseFirmware(service::middleware::RequestContext& c, std::string_view nodeId, const FirmwareReuseBody& body) {
-    co_await validateFirmwareTarget(c, nodeId);
-    const auto hash = body.get<"sha256">().view();
-    if (!ruvia::is_lower_hex(hash, 64)) {
-        service::common::fail(17017, "固件摘要无效", 400);
-    }
-    const auto candidateId = co_await findReusableFirmwareOnDisk(c, hash, body.get<"sizeBytes">());
-    if (candidateId.empty()) {
-        co_return false;
-    }
-    const auto request = co_await db(c).in_transaction([&c, nodeId, &candidateId, &body](ruvia::db_transaction& transaction) {
-        return createReusableFirmwareTask(c, transaction, nodeId, candidateId, body.get<"keepSettings">());
-    });
-    if (!request) {
-        co_return false;
-    }
-    co_await service::system::OutboxService::notifyCommitted(c);
-    co_await queueControl(c, nodeId, service::message::edge::NodeOperation::QueueFirmware, *request);
-    co_return true;
-}
-
-ruvia::task<std::filesystem::path> EdgeService::prepareFirmwareUpload(service::middleware::RequestContext& c, std::string_view nodeId) {
+ruvia::task<std::filesystem::path> prepareFirmwareUpload(service::middleware::RequestContext& c, std::string_view nodeId) {
     co_await validateFirmwareTarget(c, nodeId);
     const auto configured = c.worker_state<FirmwareStorageConfig>().directory;
     const auto directory = (co_await ruvia::run_blocking_joined(
@@ -472,7 +171,7 @@ ruvia::task<std::filesystem::path> EdgeService::prepareFirmwareUpload(service::m
     co_return *directory;
 }
 
-ruvia::task<void> EdgeService::finishFirmwareUpload(
+ruvia::task<void> finishFirmwareUpload(
     service::middleware::RequestContext& c,
     std::string_view nodeId,
     const FirmwareUploadBody& body,
@@ -543,13 +242,118 @@ ruvia::task<void> EdgeService::finishFirmwareUpload(
         }
         co_await service::system::OutboxService::notifyCommitted(c);
         stored = true;
-        co_await queueControl(c, nodeId, service::message::edge::NodeOperation::QueueFirmware, *request);
+        co_await EdgeOperationService::queueControl(c, nodeId, service::message::edge::NodeOperation::QueueFirmware, *request);
     } catch (...) {
         failure = std::current_exception();
     }
     // 新文件落盘或固件任务提交后，回收截止时间可能变化；无论本次上传成败都通知重算。
     if (stored) {
-        co_await scheduleFirmwareCleanup(c, "firmware-upload");
+        co_await FirmwareService::scheduleFirmwareCleanup(c, "firmware-upload");
+    }
+    if (failure) {
+        std::rethrow_exception(failure);
+    }
+}
+
+} // namespace
+
+ruvia::task<void> FirmwareService::scheduleFirmwareCleanup(service::middleware::RequestContext& c, std::string_view stage) {
+    try {
+        co_await service::common::requirePort<service::common::EdgeControlPort>(c, "Edge control port is not registered")
+            .scheduleFirmwareCleanup(service::common::connectionContext(c));
+    } catch (const std::exception& error) {
+        // 回收由下一次固件事件或进程重启时重算；调度失败不改变已完成的业务结果。
+        LOG_WARN << "edge firmware cleanup schedule failed: stage=" << stage << " error=" << error.what();
+    }
+}
+
+ruvia::task<bool> FirmwareService::reuseFirmware(service::middleware::RequestContext& c, std::string_view nodeId, const FirmwareReuseBody& body) {
+    co_await validateFirmwareTarget(c, nodeId);
+    const auto hash = body.get<"sha256">().view();
+    if (!ruvia::is_lower_hex(hash, 64)) {
+        service::common::fail(17017, "固件摘要无效", 400);
+    }
+    const auto candidateId = co_await findReusableFirmwareOnDisk(c, hash, body.get<"sizeBytes">());
+    if (candidateId.empty()) {
+        co_return false;
+    }
+    const auto request = co_await db(c).in_transaction([&c, nodeId, &candidateId, &body](ruvia::db_transaction& transaction) {
+        return createReusableFirmwareTask(c, transaction, nodeId, candidateId, body.get<"keepSettings">());
+    });
+    if (!request) {
+        co_return false;
+    }
+    co_await service::system::OutboxService::notifyCommitted(c);
+    co_await EdgeOperationService::queueControl(c, nodeId, service::message::edge::NodeOperation::QueueFirmware, *request);
+    co_return true;
+}
+
+ruvia::task<void> FirmwareService::uploadFirmware(service::middleware::RequestContext& c, std::string_view nodeId, const FirmwareUploadBody& configuration) {
+    auto& reader = c.connection().body_stream();
+    const auto directory = co_await prepareFirmwareUpload(c, nodeId);
+    const auto uploadId = service::utils::nextUuid(c.worker_state<service::common::UuidV7State>());
+    const auto expectedSize = static_cast<std::uint64_t>(configuration.get<"sizeBytes">());
+    std::shared_ptr<FirmwareUpload> file;
+    std::exception_ptr failure;
+    try {
+        file = (co_await ruvia::run_blocking_joined(
+                    c.worker(),
+                    [uploadId, directory, expectedSize]() {
+                        return std::make_shared<FirmwareUpload>(uploadId, directory, expectedSize);
+                    },
+                    { .stop_token_ = c.stop_token() }
+                ))
+                   .take_value();
+        while (auto chunk = co_await reader.read()) {
+            auto remaining = *chunk;
+            while (!remaining.empty()) {
+                const auto bytes = remaining.first((std::min)(remaining.size(), FirmwareUpload::kChunkBytes));
+                std::string copy(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+                try {
+                    (co_await ruvia::run_blocking_joined(
+                         c.worker(),
+                         [file, data = std::move(copy)]() {
+                             file->appendBytes(data);
+                         },
+                         { .stop_token_ = c.stop_token() }
+                     ))
+                        .take_value();
+                } catch (const std::invalid_argument&) {
+                    service::common::fail(17017, "固件内容超出声明大小", 400);
+                }
+                remaining = remaining.subspan(bytes.size());
+            }
+        }
+        std::string hash;
+        try {
+            hash = (co_await ruvia::run_blocking_joined(
+                        c.worker(),
+                        [file]() {
+                            return file->finish();
+                        },
+                        { .stop_token_ = c.stop_token() }
+                    ))
+                       .take_value();
+        } catch (const std::invalid_argument&) {
+            service::common::fail(17017, "固件上传尚未完成", 400);
+        }
+        (void)service::middleware::requireAuth(c.connection());
+        co_await service::middleware::authPort(c).requirePermission(c, c.userId, "iot:edge:firmware");
+        co_await finishFirmwareUpload(c, nodeId, configuration, file->path, hash, static_cast<std::int64_t>(file->received));
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    if (file) {
+        try {
+            (void)co_await ruvia::run_blocking_joined(
+                c.worker(),
+                [file = std::move(file)]() mutable {
+                    file.reset();
+                }
+            );
+        } catch (...) {
+            file.reset();
+        }
     }
     if (failure) {
         std::rethrow_exception(failure);

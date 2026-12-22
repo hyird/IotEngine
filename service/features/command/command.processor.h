@@ -29,8 +29,8 @@
 #include "service/common/database/advisory_lock.h"
 #include "service/common/edge/edge.message.h"
 #include "service/common/http/http.h"
-#include "service/common/messaging/envelope.h"
 #include "service/common/messaging/redis_scope.h"
+#include "service/common/messaging/stream.h"
 #include "service/common/types/uuid.h"
 #include "service/common/worker/identity.h"
 #include "service/features/collector/collector.types.h"
@@ -43,6 +43,7 @@
 #include "service/modules/device/device.tables.entity.h"
 #include "service/modules/link/link.tables.entity.h"
 #include "service/modules/system/outbox/outbox.tables.entity.h"
+#include "service/utils/hex.h"
 #include "service/utils/redis.h"
 #include "service/utils/uuid.h"
 
@@ -200,7 +201,7 @@ ruvia::task<void> appendUpdatedEvents(
 }
 
 // 已接受命令的认领、物理下发与截止过期处理。
-class CommandDispatchService final {
+class CommandDispatchProcessor final {
   public:
     // Claim is committed BEFORE touching the physical delivery path. A crashed or ambiguous
     // attempt is never replayed automatically: old EdgeNode cannot promise durable deduplication.
@@ -348,7 +349,7 @@ class CommandDispatchService final {
                     if (values.empty()) {
                         throw std::runtime_error("command list payload is empty");
                     }
-                    const auto bytes = message::fromHex(values.front());
+                    const auto bytes = utils::fromHex(values.front());
                     item.listPayload.assign(reinterpret_cast<const char*>(bytes.data()), bytes.size());
                 } else {
                     item.streamFields.reserve(values.size() / 2);
@@ -465,7 +466,7 @@ class CommandDispatchService final {
     }
 };
 
-class CommandResultService final {
+class CommandResultProcessor final {
   public:
     template <typename Context>
     static ruvia::task<void> project(
@@ -582,7 +583,7 @@ class CommandResultService final {
 
 // 设备写指令提交的唯一实现：幂等校验、请求记录、设备共享锁、协议编译与
 // operation/attempt/accepted 外发事件在同一事务内提交；管理接口经 RPC、数据同步在进程内调用。
-class SubmissionService final {
+class CommandSubmitter final {
     struct Prepared {
         std::string queue;
         PendingQueueKind kind;

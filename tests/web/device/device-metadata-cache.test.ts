@@ -3,11 +3,9 @@ import { QueryClient } from '@tanstack/react-query';
 import { snapshotCacheObserver } from '../../../web/hooks/use_snapshot_query';
 import { LiveSubscriptions } from '../../../web/lib/live_subscriptions';
 import { SseTransport } from '../../../web/lib/sse_transport';
-import {
-    getDeviceCardElements,
-    mergeDeviceRealtimeSnapshot,
-} from '../../../web/pages/device/device.service';
 import type { Device } from '../../../web/pages/device/device.types';
+import { getDeviceCardElements } from '../../../web/pages/device/grid/device_card_items';
+import { mergeDeviceRealtimeSnapshot } from '../../../web/pages/device/grid/device_projection';
 
 type Page<T> = { list: T[]; total: number };
 

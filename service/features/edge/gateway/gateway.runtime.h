@@ -108,7 +108,7 @@ class GatewayRuntime final {
 };
 
 // Firmware storage cleanup driver, one instance per Service Worker. It sleeps
-// until the earliest deadline computed by GatewayService (no deadline: until an
+// until the earliest deadline computed by GatewayProcessor (no deadline: until an
 // event), then performs the cleanup only if it wins the storage claim. The
 // driver, its wakeup source and the RPC handler all run on the owning Worker.
 class FirmwareCleanupRuntime final {

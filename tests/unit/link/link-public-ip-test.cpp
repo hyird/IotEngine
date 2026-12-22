@@ -17,7 +17,7 @@
 #include <ruvia/worker_pool.h>
 
 #include "service/middleware/request_context.h"
-#include "service/modules/link/link.service.h"
+#include "service/modules/link/public_ip/public_ip.service.h"
 
 using namespace std::chrono_literals;
 
@@ -144,9 +144,9 @@ class PublicIpTestController final {
         service::middleware::RequestContext request(context, "public-ip-test");
         require(request.worker().is_current(), "public IP request started outside its Worker");
         context.worker_state<service::link::PublicIpCache>() = {};
-        const auto first = co_await service::link::LinkService::publicIp(request);
+        const auto first = co_await service::link::PublicIpService::lookup(request);
         if (!first.empty()) {
-            require(co_await service::link::LinkService::publicIp(request) == first, "cached IP changed");
+            require(co_await service::link::PublicIpService::lookup(request) == first, "cached IP changed");
         }
         require(owner == std::this_thread::get_id() && request.worker().is_current(), "public IP query left its Worker");
         co_return context.text(std::string_view(first));

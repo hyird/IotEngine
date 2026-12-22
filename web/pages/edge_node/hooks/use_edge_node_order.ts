@@ -1,8 +1,8 @@
 import { App } from 'antd';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useAuthStore } from '@/store/auth_store';
-import { persistEdgeNodeOrder, sortEdgeNodes } from '../edge_node.service';
 import type { Edge } from '../edge_node.types';
+import { persistEdgeNodeOrder, sortEdgeNodes } from '../inventory/order.service';
 
 /** Only compare nodes present in both the optimistic order and the latest inventory. */
 function orderConfirmed(nodes: Edge.Node[], ids: string[]) {

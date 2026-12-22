@@ -12,6 +12,7 @@
 #include <ruvia/web_worker.h>
 #include <ruvia/worker_ref.h>
 
+#include "service/assembly/assembly.lifecycle.h"
 #include "service/assembly/assembly.workers.h"
 #include "service/common/live/live.port.h"
 #include "service/common/messaging/redis_scope.h"
@@ -28,13 +29,12 @@
 #include "service/features/live/hub/hub.processor.h"
 #include "service/features/live/live.runtime.h"
 #include "service/features/messaging/messaging.runtime.h"
-#include "service/features/observability/observability.runtime.h"
 #include "service/features/sync/sync.runtime.h"
 #include "service/features/telemetry/latest/latest.processor.h"
 #include "service/features/telemetry/telemetry.runtime.h"
 #include "service/features/vpn/vpn.processor.h"
 #include "service/features/vpn/vpn.runtime.h"
-#include "service/modules/edge_node/edge_node.service.h"
+#include "service/modules/edge_node/firmware/recovery.service.h"
 #include "service/modules/system/auth/auth.service.h"
 
 namespace service::assembly {
@@ -47,26 +47,42 @@ struct ServiceWorkerComponents final {
     // Cancel business tasks before the dispatcher terminates their waits.
     void worker_stopping() noexcept { backgroundStop.request_stop(); }
 
-    std::shared_ptr<service::edge::DispatcherRuntime> sessionDispatcherRuntime;
-    service::observability::RuntimeDiagnostics observability;
-    service::observability::ComponentLifecycle componentLifecycle{ observability };
-    std::shared_ptr<service::telemetry::PersistenceRuntime> telemetry;
-    std::shared_ptr<service::live::LiveHub> liveHub;
-    std::shared_ptr<service::auth::AuthSessionCache> authSessionCache;
-    std::shared_ptr<service::live::LiveChangeRuntime> liveChanges;
-    std::shared_ptr<service::command::CommandProcessingRuntime> commandProcessing;
-    std::shared_ptr<service::access::DeliveryRuntime> openDeliveries;
-    std::shared_ptr<service::configuration::Reconciler> configReconciler;
-    std::shared_ptr<service::edge::projection::ProjectionRuntime> edgeProjection;
-    std::shared_ptr<service::edge::gateway::FirmwareCleanupRuntime> firmwareCleanup;
-    // Reconciles desktop VPN sessions, peer reclamation, and (when VPN_HUB_ENABLED)
-    // host WireGuard/firewall state.
-    std::shared_ptr<service::vpn::VpnHubService> vpnHubService;
-    std::shared_ptr<service::vpn::VpnHubRuntime> vpnHubRuntime;
-    std::shared_ptr<service::gb28181::GbProjectionRuntime> gbProjection;
-    std::shared_ptr<service::alert::AlertRuntime> alerts;
-    std::shared_ptr<service::sync::SyncRuntime> dataSync;
-    std::shared_ptr<service::messaging::outbox::OutboxRuntime> outboxRuntime;
+    // Published Worker handles also outlive individual requests. All runtimes
+    // below are owned by this stable object and borrow their dependencies.
+    observability::RuntimeDiagnostics diagnostics;
+    std::shared_ptr<live::LiveHub> liveHub = std::make_shared<live::LiveHub>();
+    std::shared_ptr<auth::AuthSessionCache> authSessionCache = std::make_shared<auth::AuthSessionCache>();
+    std::shared_ptr<vpn::VpnHubProcessor> vpnHub;
+    live::LiveChangeRuntime liveChanges;
+    messaging::outbox::OutboxRuntime outboxRuntime;
+    telemetry::PersistenceRuntime telemetry;
+    command::CommandProcessingRuntime commandProcessing;
+    access::DeliveryRuntime openDeliveries;
+    edge::DispatcherRuntime sessionDispatcherRuntime;
+    edge::projection::ProjectionRuntime edgeProjection{ diagnostics };
+    edge::gateway::FirmwareCleanupRuntime firmwareCleanup;
+    alert::AlertRuntime alerts;
+    sync::SyncRuntime dataSync;
+    vpn::VpnHubRuntime vpnHubRuntime;
+    configuration::Reconciler configReconciler;
+    std::optional<gb28181::GbProjectionRuntime> gbProjection;
+    ComponentLifecycle componentLifecycle{ diagnostics };
+
+    ServiceWorkerComponents(const config::ProcessConfig& process, const config::WorkerBudget& budget, const std::string& instanceId, std::size_t index, const message::RedisChannelScope& channels, const edge::config::Config& edgeConfig, const vpn::config::Config& vpnConfig, bool enableGb, const messaging::outbox::Policy& policy)
+        : vpnHub(std::make_shared<vpn::VpnHubProcessor>(vpnConfig.hub, instanceId, channels, vpnConfig.enabled)),
+          liveChanges(budget.collector, liveHub),
+          outboxRuntime(diagnostics, budget.collector, budget.service, process.database, policy),
+          firmwareCleanup(edgeConfig.firmwareDirectory), vpnHubRuntime(*vpnHub) {
+        diagnostics.identifyWorker(index);
+        diagnostics.setGauge("iot_engine_service_workers", budget.service);
+        diagnostics.setGauge("iot_engine_collector_workers", budget.collector);
+        liveHub->setAuthRevoke([cache = authSessionCache](std::string_view kind, std::string_view targetId) {
+            cache->applyRevocation(kind, targetId);
+        });
+        if (enableGb) {
+            gbProjection.emplace(common::WorkerIdentity{ instanceId, index, budget.service, channels });
+        }
+    }
 };
 
 ServiceWorkers createServiceWorkers(
@@ -82,56 +98,7 @@ ServiceWorkers createServiceWorkers(
     owners.reserve(budget.service);
     const message::RedisChannelScope channels{ process.redis.database_ };
     for (std::size_t index = 0; index < budget.service; ++index) {
-        auto owner = std::make_shared<ServiceWorkerComponents>();
-        owner->observability.identifyWorker(index);
-        owner->observability.setGauge("iot_engine_service_workers", budget.service);
-        owner->observability.setGauge("iot_engine_collector_workers", budget.collector);
-        owner->sessionDispatcherRuntime = std::make_shared<service::edge::DispatcherRuntime>();
-        owner->telemetry = std::make_shared<service::telemetry::PersistenceRuntime>();
-        owner->liveHub = std::make_shared<service::live::LiveHub>();
-        owner->authSessionCache = std::make_shared<service::auth::AuthSessionCache>();
-        owner->liveHub->setAuthRevoke(
-            [cache = owner->authSessionCache](std::string_view kind, std::string_view targetId) {
-                cache->applyRevocation(kind, targetId);
-            }
-        );
-        owner->liveChanges = std::make_shared<service::live::LiveChangeRuntime>(
-            budget.collector,
-            owner->liveHub
-        );
-        owner->firmwareCleanup = std::make_shared<service::edge::gateway::FirmwareCleanupRuntime>(
-            edgeConfig.firmwareDirectory
-        );
-        owner->commandProcessing = std::make_shared<service::command::CommandProcessingRuntime>();
-        owner->openDeliveries = std::make_shared<service::access::DeliveryRuntime>();
-        owner->configReconciler = std::make_shared<service::configuration::Reconciler>();
-        owner->edgeProjection = std::make_shared<service::edge::projection::ProjectionRuntime>(
-            owner->observability
-        );
-        owner->vpnHubService = std::make_shared<service::vpn::VpnHubService>(
-            vpnConfig.hub,
-            instanceId,
-            channels,
-            vpnConfig.enabled
-        );
-        owner->vpnHubRuntime = std::make_shared<service::vpn::VpnHubRuntime>(
-            *owner->vpnHubService
-        );
-        owner->gbProjection = gbConfig.enabled
-            ? std::make_shared<service::gb28181::GbProjectionRuntime>(
-                  common::WorkerIdentity{ instanceId, index, budget.service, channels }
-              )
-            : nullptr;
-        owner->alerts = std::make_shared<service::alert::AlertRuntime>();
-        owner->dataSync = std::make_shared<service::sync::SyncRuntime>();
-        owner->outboxRuntime = std::make_shared<service::messaging::outbox::OutboxRuntime>(
-            owner->observability,
-            budget.collector,
-            budget.service,
-            process.database,
-            policy
-        );
-        owners.push_back(std::move(owner));
+        owners.push_back(std::make_shared<ServiceWorkerComponents>(process, budget, instanceId, index, channels, edgeConfig, vpnConfig, gbConfig.enabled, policy));
     }
     return owners;
 }
@@ -151,7 +118,7 @@ void registerServiceWorkerLifecycle(ServiceWorkerComponents& components, ruvia::
     lifecycle.addRuntime("vpn", components.vpnHubRuntime, worker);
     lifecycle.addRuntime("config-reconciler", components.configReconciler, worker);
     if (components.gbProjection) {
-        lifecycle.addRuntime("gb28181-projector", components.gbProjection, worker);
+        lifecycle.addRuntime("gb28181-projector", *components.gbProjection, worker);
     }
 }
 
@@ -174,9 +141,9 @@ void prepareServiceWorkers(const ServiceWorkers& owners, std::span<const ruvia::
                     context.worker_state<std::optional<service::common::WorkerIdentity>>().emplace(identity);
                     context.worker_state<std::shared_ptr<service::common::LivePort>>() = owner->liveHub;
                     context.worker_state<std::shared_ptr<service::auth::AuthSessionCache>>() = owner->authSessionCache;
-                    context.worker_state<std::shared_ptr<service::vpn::VpnHubService>>() = owner->vpnHubService;
-                    (void)co_await service::edge_node::EdgeService::recoverFirmwareUploads(context, directory);
-                    co_await service::configuration::ConfigurationService::initialize(context);
+                    context.worker_state<std::shared_ptr<service::vpn::VpnHubProcessor>>() = owner->vpnHub;
+                    (void)co_await service::edge_node::FirmwareRecovery::recover(context, directory);
+                    co_await service::configuration::ConfigurationProcessor::initialize(context);
                     co_await service::telemetry::latest::hydrate(context);
                 }
             );
@@ -210,8 +177,6 @@ void startServiceWorkers(const ServiceWorkers& owners) {
     }
     std::vector<std::future<void>> pending;
     pending.reserve(owners.size());
-    ServiceWorkers started;
-    started.reserve(owners.size());
     std::exception_ptr failure;
     try {
         for (const auto& owner : owners) {
@@ -226,7 +191,6 @@ void startServiceWorkers(const ServiceWorkers& owners) {
     for (std::size_t index = 0; index < pending.size(); ++index) {
         try {
             pending[index].get();
-            started.push_back(owners[index]);
         } catch (...) {
             if (!failure) {
                 failure = std::current_exception();
@@ -234,7 +198,7 @@ void startServiceWorkers(const ServiceWorkers& owners) {
         }
     }
     if (failure) {
-        stopServiceWorkers(started);
+        stopServiceWorkers(owners);
         std::rethrow_exception(failure);
     }
 }
@@ -247,7 +211,7 @@ void stopServiceWorkers(const ServiceWorkers& owners) noexcept {
 
 void setCollectorStatus(const ServiceWorkers& owners, observability::ComponentState state) {
     for (const auto& owner : owners) {
-        owner->observability.setComponentStatus("collector", state);
+        owner->diagnostics.setComponentStatus("collector", state);
     }
 }
 

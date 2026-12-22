@@ -7,7 +7,7 @@
 #include <vector>
 
 #include "service/common/gb28181/gb28181.message.h"
-#include "service/common/messaging/envelope.h"
+#include "service/common/messaging/stream.h"
 #include "service/features/gb28181/device/device.protocol.h"
 #include "service/features/gb28181/gb28181.protocol.h"
 #include "service/features/gb28181/gb28181.types.h"

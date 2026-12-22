@@ -3,6 +3,7 @@
 #include "service/common/configuration/configuration.message.h"
 #include "service/common/live/live.port.h"
 #include "service/common/messaging/envelope.h"
+#include "service/common/messaging/stream.h"
 #include "service/common/types/timestamp.h"
 #include "service/features/configuration/configuration.processor.h"
 #include "service/utils/consumer_notifications.h"
@@ -39,7 +40,7 @@ ruvia::task<void> Reconciler::run(ruvia::web_worker_context& context, utils::Wor
     co_await utils::redis::ensureGroup(redis, streams.front(), kGroup);
     const auto& hub = context.worker_state<std::shared_ptr<service::common::LivePort>>();
     co_await service::utils::withConsumerNotifications(redis, identity.channels, context.worker(), hub, streams, kGroup, stop, [&](service::utils::WorkerWake& notifications) -> ruvia::task<void> {
-        auto cleanupAt = co_await ConfigurationService::retireSnapshots(context);
+        auto cleanupAt = co_await ConfigurationProcessor::retireSnapshots(context);
         ready.set_value();
         const auto consumer = identity.instanceId + ":service-" + std::to_string(identity.index);
         bool recovering = true;
@@ -47,7 +48,7 @@ ruvia::task<void> Reconciler::run(ruvia::web_worker_context& context, utils::Wor
             bool failed = false;
             try {
                 if (cleanupAt && message::utcNowMilliseconds() >= *cleanupAt) {
-                    cleanupAt = co_await ConfigurationService::retireSnapshots(context);
+                    cleanupAt = co_await ConfigurationProcessor::retireSnapshots(context);
                 }
                 const auto wakeAt = cleanupAt
                     ? std::optional(ruvia::deadline_after(std::chrono::milliseconds(*cleanupAt - message::utcNowMilliseconds())))
@@ -79,8 +80,8 @@ ruvia::task<void> Reconciler::run(ruvia::web_worker_context& context, utils::Wor
                 for (const auto& batch : batches) {
                     received.insert(received.end(), batch.messages.begin(), batch.messages.end());
                 }
-                if (co_await ConfigurationService::applyRuntimeChanges(context, kGroup, received)) {
-                    cleanupAt = co_await ConfigurationService::retireSnapshots(context);
+                if (co_await ConfigurationProcessor::applyRuntimeChanges(context, kGroup, received)) {
+                    cleanupAt = co_await ConfigurationProcessor::retireSnapshots(context);
                 }
                 for (const auto& batch : batches) {
                     co_await utils::redis::acknowledgeAndDeleteMany(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, batch.stream, kGroup, batch.messages);

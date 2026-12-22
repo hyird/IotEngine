@@ -27,7 +27,9 @@
 #include "service/common/live/live.message.h"
 #include "service/common/messaging/envelope.h"
 #include "service/common/messaging/redis_scope.h"
+#include "service/common/messaging/stream.h"
 #include "service/common/security/secret_key.h"
+#include "service/common/telemetry/parsed.message.h"
 #include "service/common/types/uuid.h"
 #include "service/common/worker/identity.h"
 #include "service/features/collector/collector.processor.h"
@@ -277,7 +279,7 @@ ruvia::task<service::collector::RuntimeSnapshot> loadRuntimeSnapshot(Database& d
     co_return snapshot;
 }
 
-class ConfigurationService final {
+class ConfigurationProcessor final {
   public:
     template <typename Context>
     static ruvia::task<void> initialize(Context& context) {

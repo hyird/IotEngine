@@ -1,0 +1,301 @@
+#include "service/modules/device/live/live.query.h"
+
+#include <algorithm>
+#include <cctype>
+#include <cstddef>
+#include <functional>
+#include <optional>
+#include <set>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include <ruvia/model_json.h>
+#include <ruvia/redis_executor.h>
+
+#include "service/common/http/http.h"
+#include "service/common/live/live.message.h"
+#include "service/common/types/uuid.h"
+#include "service/middleware/auth.h"
+#include "service/middleware/live/live.stream.h"
+#include "service/middleware/permission.h"
+#include "service/modules/device/debug/debug.service.h"
+#include "service/modules/device/group/group.service.h"
+#include "service/modules/device/query/query.service.h"
+#include "service/utils/uuid.h"
+
+namespace service::device {
+
+namespace {
+
+namespace topic = service::message::live::topic;
+using service::message::live::ChangeSet;
+using service::middleware::LiveChannel;
+using service::middleware::LiveCollection;
+using service::middleware::RequestContext;
+
+// Devices whose rows the changes may alter; nullopt when a topic changed as
+// a whole. Link, protocol, edge and group ids map to the devices showing them.
+ruvia::task<std::optional<ChangeSet::Ids>> changedDevices(RequestContext& request, const ChangeSet& changes) {
+    ChangeSet::Ids devices;
+    std::vector<std::string> links;
+    std::vector<std::string> protocols;
+    std::vector<std::string> nodes;
+    std::vector<std::string> groups;
+    for (const auto& [name, ids] : changes.topics) {
+        if (!ids) {
+            co_return std::nullopt;
+        }
+        auto* related = name == topic::kLink ? &links
+            : name == topic::kProtocol       ? &protocols
+            : name == topic::kEdge           ? &nodes
+            : name == topic::kDeviceGroup    ? &groups
+                                             : nullptr;
+        if (related != nullptr) {
+            related->insert(related->end(), ids->begin(), ids->end());
+        } else {
+            devices.insert(ids->begin(), ids->end());
+        }
+    }
+    if (links.empty() && protocols.empty() && nodes.empty() && groups.empty()) {
+        co_return devices;
+    }
+    for (auto& id : co_await DeviceQueryService::devicesReferencing(request, links, protocols, nodes, groups)) {
+        devices.insert(std::move(id));
+    }
+    co_return devices;
+}
+
+template <typename Page>
+std::vector<LiveCollection::Row> rows(const Page& page) {
+    std::vector<LiveCollection::Row> result;
+    if (const auto& list = page.template get<"list">()) {
+        result.reserve(list->size());
+        for (const auto& item : *list) {
+            const auto& id = item.template get<"id">();
+            result.push_back({ id ? std::string(id->view()) : std::string(), service::middleware::modelJson(item) });
+        }
+    }
+    return result;
+}
+
+// The collection and optional Modbus scope outlive every callback. Scope changes
+// rebuild the channel descriptors without discarding already delivered rows.
+template <typename Response, typename Read>
+LiveChannel deviceRows(std::string event, std::vector<std::string> topics, LiveCollection& visible, Read read, const std::vector<std::string>* scope = nullptr) {
+    auto snapshot = [&visible, read, scope](RequestContext& request) -> ruvia::task<std::string> {
+        co_await service::middleware::requirePermission(request, "iot:device:query");
+        auto page = co_await read(request, scope);
+        visible.assign(rows(page));
+        co_return service::middleware::modelJson(service::common::ok<Response>(std::move(page)));
+    };
+    auto update = [&visible, read, snapshot, scope](RequestContext& request, const ChangeSet& changes) -> ruvia::task<std::optional<std::string>> {
+        co_await service::middleware::requirePermission(request, "iot:device:query");
+        auto requested = co_await changedDevices(request, changes);
+        if (!requested) {
+            co_return co_await snapshot(request);
+        }
+        if (scope) {
+            std::erase_if(*requested, [scope](const std::string& id) {
+                return !std::ranges::binary_search(*scope, id);
+            });
+        }
+        if (requested->empty()) {
+            co_return std::nullopt;
+        }
+        const std::vector<std::string> ids(requested->begin(), requested->end());
+        const auto page = co_await read(request, &ids);
+        auto answer = visible.answer(*requested, rows(page));
+        if (answer.outcome == LiveCollection::Outcome::Snapshot) {
+            co_return co_await snapshot(request);
+        }
+        if (answer.outcome == LiveCollection::Outcome::Unchanged) {
+            co_return std::nullopt;
+        }
+        co_return std::move(answer.payload);
+    };
+    return { std::move(event), std::move(topics), std::move(snapshot), std::move(update) };
+}
+
+LiveChannel realtimeChannel(LiveCollection& visible, const std::vector<std::string>* scope = nullptr) {
+    // Group reparenting can change inherited visibility throughout the subtree.
+    const auto view = scope ? DeviceQueryService::RealtimeView::ModbusGateway : DeviceQueryService::RealtimeView::Devices;
+    return deviceRows<DeviceRealtimeResponse>("realtime", { std::string(topic::kDeviceRealtime), std::string(topic::kDeviceState), std::string(topic::kDevice), std::string(topic::kDeviceGroup), std::string(topic::kLink), std::string(topic::kProtocol), std::string(topic::kEdge) }, visible, [view](RequestContext& request, const std::vector<std::string>* ids) {
+        return DeviceQueryService::realtime(request, ids, view);
+    },
+                                              scope);
+}
+
+// The dedicated Modbus stream also requires query permission and closes on
+// denial or disappearance. On the devices page commands fail independently.
+LiveChannel commandChannel(const std::string& ids, bool dedicated) {
+    auto snapshot = [&ids, dedicated](RequestContext& request) -> ruvia::task<std::string> {
+        if (dedicated) {
+            co_await service::middleware::requirePermission(request, "iot:device:query");
+        }
+        co_return service::middleware::modelJson(service::common::ok<DeviceCommandStatusesResponse>(co_await deviceCommandPort(request).statuses(request, ids)));
+    };
+    auto update = [snapshot, subscribed = service::message::live::splitIds(ids)](RequestContext& request, const ChangeSet& changes) -> ruvia::task<std::optional<std::string>> {
+        const auto* changed = changes.find(topic::kCommand);
+        if (!changed || (*changed && std::ranges::none_of(subscribed, [changed](std::string_view id) {
+                return (*changed)->contains(id);
+            }))) {
+            co_return std::nullopt;
+        }
+        co_return co_await snapshot(request);
+    };
+    return { "commands", { std::string(topic::kCommand) }, std::move(snapshot), std::move(update), dedicated, dedicated, dedicated ? std::string{} : "commands:" + ids };
+}
+
+std::vector<std::string> validatedIds(std::string_view input, std::size_t maximum) {
+    std::set<std::string, std::less<>> ids;
+    for (const auto id : service::message::live::splitIds(input)) {
+        if (!ruvia::uuid::try_parse(id)) {
+            service::common::fail(10002, "订阅 ID 列表无效", 400);
+        }
+        std::string canonical(id);
+        std::ranges::transform(canonical, canonical.begin(), [](unsigned char ch) {
+            return static_cast<char>(std::tolower(ch));
+        });
+        if (!ids.insert(std::move(canonical)).second || ids.size() > maximum) {
+            service::common::fail(10002, "订阅 ID 列表无效", 400);
+        }
+    }
+    if (ids.empty() || input.size() != ids.size() * 37 - 1) {
+        service::common::fail(10002, "订阅 ID 列表无效", 400);
+    }
+    return { ids.begin(), ids.end() };
+}
+
+ruvia::task<void> requireAnyDeviceEventsPermission(service::middleware::RequestContext& request) {
+    try {
+        co_await service::middleware::requirePermission(request, "iot:device:query");
+        co_return;
+    } catch (const service::common::HttpError& error) {
+        if (error.status().value() != 403) {
+            throw;
+        }
+    }
+    co_await service::middleware::requirePermission(request, "iot:device-group:query");
+}
+
+std::string_view fieldValue(const std::optional<ruvia::model_string>& field) {
+    return field ? field->view() : std::string_view{};
+}
+
+} // namespace
+
+ruvia::task<void> DeviceLiveQuery::updateScope(ruvia::context& c, const DeviceSessionParams& params, const DeviceEventsScopeBody& body) {
+    const auto userId = service::middleware::requireAuth(c).userId;
+    service::middleware::RequestContext request(c, userId);
+    co_await requireAnyDeviceEventsPermission(request);
+    if (const auto& debugId = body.get<"debugDeviceId">(); debugId && !debugId->view().empty()) {
+        co_await service::middleware::requirePermission(request, "iot:device:edit");
+    }
+    if (const auto& commandIds = body.get<"commandIds">(); commandIds && !commandIds->view().empty()) {
+        co_await service::middleware::requirePermission(request, "iot:device:command");
+    }
+    co_await service::middleware::updateLiveScope(c, { params.get<"sessionId">().view(), userId, "device" }, body);
+}
+
+std::vector<LiveChannel> DeviceLiveQuery::channels(std::string_view debugDeviceId, std::string_view commandIds) {
+    std::vector<LiveChannel> channels;
+    channels.reserve(6); // Three base channels, packets, commands, and the middleware's user channel.
+    channels.push_back(deviceRows<DevicePageResponse>("devices", { std::string(topic::kDevice), std::string(topic::kDeviceState), std::string(topic::kDeviceGroup), std::string(topic::kLink), std::string(topic::kProtocol), std::string(topic::kEdge) }, devices_, &DeviceQueryService::list));
+    channels.back().scopeKey = "devices";
+    // 分组树的设备计数随设备增删、换组变化；设备主题只来自配置写入，不含遥测。
+    channels.push_back({ "groups", { std::string(topic::kDeviceGroup), std::string(topic::kDevice) }, [](RequestContext& request) -> ruvia::task<std::string> {
+                            co_await service::middleware::requirePermission(request, "iot:device-group:query");
+                            co_return service::middleware::modelJson(service::common::ok<DeviceGroupListResponse>(co_await DeviceGroupService::list(request)));
+                        },
+                         {},
+                         false,
+                         false,
+                         "groups" });
+    channels.push_back(realtimeChannel(realtime_));
+    channels.back().scopeKey = "realtime";
+
+    // A commands-only scope change does not trigger another packets snapshot.
+    if (debugDeviceId_ != debugDeviceId) {
+        debugDeviceId_ = debugDeviceId;
+        debugAuthorized_ = false;
+    }
+    if (!debugDeviceId_.empty()) {
+        auto snapshot = [this](RequestContext& request) -> ruvia::task<std::string> {
+            debugAuthorized_ = false;
+            co_await service::middleware::requirePermission(request, "iot:device:edit");
+            auto payload = service::middleware::modelJson(service::common::ok<DeviceDebugPacketsResponse>(co_await DeviceDebugService::packets(request, debugDeviceId_)));
+            debugAuthorized_ = true;
+            co_return payload;
+        };
+        auto update = [this, snapshot](RequestContext& request, const ChangeSet& changes) -> ruvia::task<std::optional<std::string>> {
+            const auto* changed = changes.find(topic::kPacketDebug);
+            if (!changed || (*changed && !(*changed)->contains(debugDeviceId_))) {
+                co_return std::nullopt;
+            }
+            co_return co_await snapshot(request);
+        };
+        channels.push_back({ "packets", { std::string(topic::kPacketDebug) }, std::move(snapshot), std::move(update), false, false, "packets:" + debugDeviceId_ });
+    }
+    commandIds_ = commandIds;
+    if (!commandIds_.empty()) {
+        channels.push_back(commandChannel(commandIds_, false));
+    }
+    return channels;
+}
+
+ruvia::task<void> DeviceLiveQuery::serve(ruvia::context& c, const DeviceEventsQuery& events) & {
+    auto userId = service::middleware::requireAuth(c).userId;
+    auto initial = channels(fieldValue(events.get<"debugDeviceId">()), fieldValue(events.get<"commandIds">()));
+    auto sessionId = service::utils::nextUuid(c.worker_state<service::common::UuidV7State>());
+    std::vector<std::string> extraTopics{ std::string(topic::kPacketDebug), std::string(topic::kCommand) };
+    co_await service::middleware::serveLiveDynamic(
+        service::middleware::EventStreamRequest{ c },
+        std::move(userId),
+        std::move(sessionId),
+        "device",
+        std::move(extraTopics),
+        std::move(initial),
+        [this](ruvia::context&, std::string_view scopeJson) -> ruvia::task<std::vector<LiveChannel>> {
+            const auto parsed = ruvia::parse_json<DeviceEventsScopeBody>(scopeJson);
+            if (!parsed.has_value()) {
+                co_return channels({}, {});
+            }
+            const auto& body = parsed.value();
+            co_return channels(fieldValue(body.get<"debugDeviceId">()), fieldValue(body.get<"commandIds">()));
+        },
+        [&c] {
+            (void)service::middleware::requireAuth(c);
+        },
+        [this, &c]() -> ruvia::task<void> {
+            if (debugAuthorized_) {
+                co_await DeviceDebugService::renewLease(ruvia::redis(c), debugDeviceId_);
+            }
+        }
+    );
+}
+
+ruvia::task<void> ModbusDeviceLiveQuery::serve(ruvia::context& c, const ModbusDevicesQuery& query) {
+    const auto ids = validatedIds(query.get<"deviceIds">().view(), 128);
+    LiveCollection visible;
+    std::vector<LiveChannel> channels;
+    channels.push_back(realtimeChannel(visible, &ids));
+    co_await service::middleware::serveLive(service::middleware::EventStreamRequest{ c }, service::middleware::requireAuth(c).userId, std::move(channels), [&c] {
+        (void)service::middleware::requireAuth(c);
+    });
+}
+
+ruvia::task<void> ModbusDeviceLiveQuery::serveCommands(ruvia::context& c, const ModbusCommandEventsQuery& query) {
+    const service::middleware::EventStreamRequest live{ c };
+    const auto scope = service::message::live::joinIds(validatedIds(query.get<"commandIds">().view(), 256));
+    RequestContext preflight(c, service::middleware::requireAuth(c).userId);
+    (void)co_await deviceCommandPort(preflight).statuses(preflight, scope);
+    std::vector<LiveChannel> channels;
+    channels.push_back(commandChannel(scope, true));
+    co_await service::middleware::serveLive(live, service::middleware::requireAuth(c).userId, std::move(channels), [&c] {
+        (void)service::middleware::requireAuth(c);
+    });
+}
+
+} // namespace service::device

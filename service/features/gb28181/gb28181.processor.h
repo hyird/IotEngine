@@ -31,8 +31,8 @@
 #include "service/common/gb28181/gb28181.message.h"
 #include "service/common/http/http.h"
 #include "service/common/live/live.port.h"
-#include "service/common/messaging/envelope.h"
 #include "service/common/messaging/redis_scope.h"
+#include "service/common/messaging/stream.h"
 #include "service/common/types/timestamp.h"
 #include "service/common/types/uuid.h"
 #include "service/common/worker/identity.h"
@@ -292,7 +292,7 @@ redis.call('PUBLISH', KEYS[1], '')
 return acknowledged
 )lua";
 
-class GbProjectionService {
+class GbProjector {
   public:
     // Configuration and media health are immutable for the process lifetime.
     // The Collector holding the SDK handle passes its ports and capabilities;
@@ -514,7 +514,7 @@ class GbProjectionService {
     );
 };
 
-class GbControlService final {
+class GbControlProcessor final {
   public:
     static void requireEnabled(bool enabled);
 
@@ -613,7 +613,7 @@ class GbControlService final {
         if (stop.stop_requested()) {
             service::common::fail(23005, "GB28181 operation cancelled", 503);
         }
-        const auto state = co_await GbProjectionService::loadState(ruvia::redis(context));
+        const auto state = co_await GbProjector::loadState(ruvia::redis(context));
         co_return healthJson(context, state);
     }
 
@@ -622,9 +622,9 @@ class GbControlService final {
         if (stop.stop_requested()) {
             service::common::fail(23005, "GB28181 operation cancelled", 503);
         }
-        const auto enabled = co_await GbProjectionService::configuredEnabled(ruvia::redis(context));
-        GbControlService::requireEnabled(enabled);
-        const auto snapshot = co_await GbProjectionService::loadSnapshot(context);
+        const auto enabled = co_await GbProjector::configuredEnabled(ruvia::redis(context));
+        GbControlProcessor::requireEnabled(enabled);
+        const auto snapshot = co_await GbProjector::loadSnapshot(context);
         ruvia::model_boxed_array<service::message::gb28181::Device> items;
         for (const auto& device : snapshot.devices) {
             items.emplace_back(control_protocol::deviceJson(device));
@@ -639,8 +639,8 @@ class GbControlService final {
         if (stop.stop_requested()) {
             service::common::fail(23005, "GB28181 operation cancelled", 503);
         }
-        const auto enabled = co_await GbProjectionService::configuredEnabled(ruvia::redis(context));
-        GbControlService::requireEnabled(enabled);
+        const auto enabled = co_await GbProjector::configuredEnabled(ruvia::redis(context));
+        GbControlProcessor::requireEnabled(enabled);
         if (streamId.empty()) {
             service::common::fail(23001, "流编号不能为空", 400);
         }
@@ -697,7 +697,7 @@ class GbControlService final {
             service::common::fail(23005, "GB28181 operation cancelled", 503);
         }
 
-        const auto enabled = co_await GbProjectionService::configuredEnabled(ruvia::redis(context));
+        const auto enabled = co_await GbProjector::configuredEnabled(ruvia::redis(context));
 
         if (operation == control_protocol::kCatalogOperation ||
             operation == control_protocol::kRenameDeviceOperation ||
@@ -705,7 +705,7 @@ class GbControlService final {
             operation == control_protocol::kPreviewStartOperation ||
             operation == control_protocol::kPtzOperation ||
             operation == control_protocol::kPtzPositionOperation) {
-            GbControlService::requireEnabled(enabled);
+            GbControlProcessor::requireEnabled(enabled);
             const auto deviceId = control_protocol::requiredText(input.get<"deviceId">(), "设备编号不能为空");
             if (operation == control_protocol::kRenameDeviceOperation) {
                 (void)control_protocol::requiredText(input.get<"name">(), "名称不能为空");
@@ -744,7 +744,7 @@ class GbControlService final {
 
         if (operation == control_protocol::kPreviewStopOperation ||
             operation == control_protocol::kPreviewHeartbeatOperation) {
-            GbControlService::requireEnabled(enabled);
+            GbControlProcessor::requireEnabled(enabled);
             const auto sessionId = control_protocol::requiredText(input.get<"sessionId">(), "会话编号不能为空");
             const auto payload = ruvia::to_json(input);
             co_return co_await dispatchByOwnerKey(
@@ -759,7 +759,7 @@ class GbControlService final {
         if (operation == control_protocol::kRecordingOperation ||
             operation == control_protocol::kRecordingStartOperation ||
             operation == control_protocol::kRecordingStopOperation) {
-            GbControlService::requireEnabled(enabled);
+            GbControlProcessor::requireEnabled(enabled);
             const auto streamId = control_protocol::requiredText(input.get<"streamId">(), "流编号不能为空");
             using Stream = service::gb28181::persistence::Gb28181StreamEntity;
             auto streamQuery = ruvia::db(context).template repository<Stream>().query_builder();
@@ -853,11 +853,11 @@ class GbControlService final {
             if (stop.stop_requested()) {
                 co_return std::nullopt;
             }
-            co_await GbControlService::publishControlCommand(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, controlKey, ownerKey, ownerToken, fields);
+            co_await GbControlProcessor::publishControlCommand(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, controlKey, ownerKey, ownerToken, fields);
             while (!stop.stop_requested()) {
                 bool transientError = false;
                 try {
-                    if (auto result = co_await GbControlService::loadControlResult(redis, resultKey)) {
+                    if (auto result = co_await GbControlProcessor::loadControlResult(redis, resultKey)) {
                         co_return result;
                     }
                 } catch (const ruvia::redis_error& error) {
@@ -901,11 +901,11 @@ class GbControlService final {
                     // An uncertain XADD must never be retried: the caller
                     // records cancellation and leaves execution owner fencing.
                     publishAttempted = true;
-                    co_await GbControlService::publishControlCommand(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, controlKey, ownerKey, ownerToken, fields);
+                    co_await GbControlProcessor::publishControlCommand(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, controlKey, ownerKey, ownerToken, fields);
                     published = true;
                 }
                 while (!stop.stop_requested()) {
-                    if (auto result = co_await GbControlService::loadControlResult(redis, resultKey)) {
+                    if (auto result = co_await GbControlProcessor::loadControlResult(redis, resultKey)) {
                         co_return result;
                     }
                     const auto event = co_await notification.read();
@@ -954,7 +954,7 @@ class GbControlService final {
             throw std::runtime_error("GB28181 operation was cancelled");
         }
         if (verifyOwner) {
-            const auto currentOwner = co_await GbControlService::ownerTokenFor(ruvia::redis(context), ownerKey);
+            const auto currentOwner = co_await GbControlProcessor::ownerTokenFor(ruvia::redis(context), ownerKey);
             if (!currentOwner || std::string_view(*currentOwner) != ownerToken) {
                 service::common::fail(23002, "GB28181 连接归属已变更或已过期", 404);
             }
@@ -1002,7 +1002,7 @@ class GbControlService final {
             // Publication may have reached Redis even if its reply was lost.
             // Fence uncertain delivery and already-claimed execution alike.
             try {
-                co_await GbControlService::markControlCancelled(ruvia::redis(context), cancelKey);
+                co_await GbControlProcessor::markControlCancelled(ruvia::redis(context), cancelKey);
             } catch (const std::exception& error) {
                 LOG_WARN << "GB28181 control " << requestId << " cancellation was not recorded: " << error.what();
             }
@@ -1027,7 +1027,7 @@ class GbControlService final {
         std::string ownerKey,
         ruvia::stop_token stop
     ) {
-        const auto token = co_await GbControlService::ownerTokenFor(ruvia::redis(context), ownerKey);
+        const auto token = co_await GbControlProcessor::ownerTokenFor(ruvia::redis(context), ownerKey);
         if (!token) {
             service::common::fail(23002, "GB28181 连接归属不存在或已过期", 404);
         }

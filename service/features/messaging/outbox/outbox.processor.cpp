@@ -33,6 +33,7 @@
 #include "service/common/live/live.message.h"
 #include "service/common/messaging/envelope.h"
 #include "service/common/messaging/redis_scope.h"
+#include "service/common/messaging/stream.h"
 #include "service/common/observability/observability.message.h"
 #include "service/common/packet_log/packet_log.message.h"
 #include "service/common/types/uuid.h"
@@ -242,7 +243,7 @@ ruvia::task<void> publishEvent(ruvia::web_worker_context& context, const persist
 
 } // namespace
 
-ruvia::task<std::optional<std::chrono::steady_clock::time_point>> OutboxService::nextAvailable(ruvia::web_worker_context& context, Lane lane) {
+ruvia::task<std::optional<std::chrono::steady_clock::time_point>> OutboxProcessor::nextAvailable(ruvia::web_worker_context& context, Lane lane) {
     const auto delayMs = ruvia::pg_expr::extract(ruvia::pg_date_part::epoch, (ruvia::db_expr::min)(Outbox::column<"available_at">().to_expr()) - ruvia::pg_expr::clock_timestamp()) * 1000;
     auto availableBuilder = ruvia::db(context).repository<Outbox>().query_builder();
     availableBuilder.select(ruvia::db_expr::call("ceil", { delayMs }).cast(ruvia::db_data_type::big_int), "delay")
@@ -257,7 +258,7 @@ ruvia::task<std::optional<std::chrono::steady_clock::time_point>> OutboxService:
     co_return ruvia::deadline_after(delay);
 }
 
-ruvia::task<bool> OutboxService::dispatch(ruvia::web_worker_context& context, Lane lane, ruvia::stop_token stop) {
+ruvia::task<bool> OutboxProcessor::dispatch(ruvia::web_worker_context& context, Lane lane, ruvia::stop_token stop) {
     auto database = ruvia::db(context);
     const auto claimId = service::utils::nextUuid(context.worker_state<service::common::UuidV7State>());
     const auto claimStart = Clock::now();
@@ -322,7 +323,7 @@ ruvia::task<bool> OutboxService::dispatch(ruvia::web_worker_context& context, La
     co_return true;
 }
 
-ruvia::task<void> OutboxService::collectMetrics(ruvia::web_worker_context& context) {
+ruvia::task<void> OutboxProcessor::collectMetrics(ruvia::web_worker_context& context) {
     const auto& identity = context.worker_state<std::optional<service::common::WorkerIdentity>>().value();
     using Count = persistence::OutboxCountEntity;
     using Type = ruvia::db_data_type;
@@ -397,7 +398,7 @@ ruvia::task<void> OutboxService::collectMetrics(ruvia::web_worker_context& conte
 
 // No aggregate business query on the health lease. Unchanged diagnostics
 // only extend the existing record; a real change or Redis recovery writes it.
-ruvia::task<void> OutboxService::publishDiagnostics(ruvia::web_worker_context& context) {
+ruvia::task<void> OutboxProcessor::publishDiagnostics(ruvia::web_worker_context& context) {
     const auto& identity = context.worker_state<std::optional<service::common::WorkerIdentity>>().value();
     const auto id = service::message::worker_metrics::snapshotId(identity.index, identity.instanceId);
     auto snapshots = ruvia::redis(context).repository<WorkerSnapshotEntity>();
@@ -418,7 +419,7 @@ ruvia::task<void> OutboxService::publishDiagnostics(ruvia::web_worker_context& c
     snapshotOldestAtMs_ = oldestOutboxAtMs_;
 }
 
-ruvia::task<void> OutboxService::retireDiagnostics(ruvia::web_worker_context& context) {
+ruvia::task<void> OutboxProcessor::retireDiagnostics(ruvia::web_worker_context& context) {
     const auto& identity = context.worker_state<std::optional<service::common::WorkerIdentity>>().value();
     const auto id = service::message::worker_metrics::snapshotId(identity.index, identity.instanceId);
     auto snapshots = ruvia::redis(context).repository<WorkerSnapshotEntity>();
@@ -426,7 +427,7 @@ ruvia::task<void> OutboxService::retireDiagnostics(ruvia::web_worker_context& co
     snapshotRevision_.reset();
 }
 
-std::optional<std::chrono::steady_clock::time_point> OutboxService::nextAgeAlert() const {
+std::optional<std::chrono::steady_clock::time_point> OutboxProcessor::nextAgeAlert() const {
     if (oldestOutboxAtMs_ == 0 || policy_.oldestAgeAlertMs <= 0 || ageAlertActive_) {
         return std::nullopt;
     }
@@ -434,13 +435,13 @@ std::optional<std::chrono::steady_clock::time_point> OutboxService::nextAgeAlert
     return ruvia::deadline_after(std::chrono::milliseconds(delay));
 }
 
-void OutboxService::updateAgeAlert() {
+void OutboxProcessor::updateAgeAlert() {
     const auto age = oldestOutboxAtMs_ == 0 ? 0 : std::max<std::int64_t>(0, service::message::utcNowMilliseconds() - oldestOutboxAtMs_);
     ageAlertActive_ = policy_.oldestAgeAlertMs > 0 && age >= policy_.oldestAgeAlertMs;
     updateAlert("outbox_oldest_age", age, policy_.oldestAgeAlertMs);
 }
 
-ruvia::task<std::chrono::steady_clock::time_point> OutboxService::cleanupReceipts(ruvia::web_worker_context& context) {
+ruvia::task<std::chrono::steady_clock::time_point> OutboxProcessor::cleanupReceipts(ruvia::web_worker_context& context) {
     const auto wait = co_await ruvia::db(context).in_transaction([this](ruvia::db_transaction& transaction) -> ruvia::task<std::chrono::milliseconds> {
         if (!co_await ruvia::pg_transaction(transaction).try_advisory_lock(service::message::lock::kOutboxReceiptCleanup)) {
             co_return std::chrono::milliseconds(100);
@@ -453,7 +454,7 @@ ruvia::task<std::chrono::steady_clock::time_point> OutboxService::cleanupReceipt
     co_return ruvia::deadline_after(wait);
 }
 
-void OutboxService::updateAlert(std::string name, std::int64_t value, std::int64_t threshold) {
+void OutboxProcessor::updateAlert(std::string name, std::int64_t value, std::int64_t threshold) {
     const bool active = threshold > 0 && value >= threshold;
     const auto detail = "value=" + std::to_string(value) +
         ", threshold=" + std::to_string(threshold);

@@ -25,8 +25,9 @@
 #include <ruvia/task.h>
 #include <ruvia/task_group.h>
 
+#include "service/common/collector/protocol_task.h"
 #include "service/common/live/live.port.h"
-#include "service/common/messaging/envelope.h"
+#include "service/common/messaging/stream.h"
 #include "service/common/types/uuid.h"
 #include "service/common/worker/identity.h"
 #include "service/features/collector/command/command.processor.h"
@@ -236,7 +237,7 @@ class CollectorWorker final {
                                                                                                                           : connection->second.remoteAddress;
         const auto routes = routes_.find(connectionId);
         const auto* selected = engine_.identifyDebugDevice(*loadedSnapshot_, { .linkId = linkId, .targetId = connection == networkConnections_.end() ? std::string_view{} : connection->second.targetId, .direction = direction, .knownDevice = knownDevice, .deviceOnly = deviceOnly, .bytes = bytes, .boundDevices = routes == routes_.end() ? nullptr : &routes->second });
-        co_await CollectorPacketService::recordDebugPacket(redis_, identity_.channels, uuidState_, *link, selected, direction, peerAddress, bytes, timestamp, deviceOnly, eventId, status, reason, parsedJson, replyToPacketId, acquisitionId);
+        co_await CollectorPacketProcessor::recordDebugPacket(redis_, identity_.channels, uuidState_, *link, selected, direction, peerAddress, bytes, timestamp, deviceOnly, eventId, status, reason, parsedJson, replyToPacketId, acquisitionId);
     }
 
     void enqueueIngress(IngressPacket packet);
@@ -302,7 +303,7 @@ class CollectorWorker final {
             }
             switch (action.kind) {
                 case ProtocolActionKind::FinishAcquisition:
-                    co_await CollectorPacketService::completeAcquisition(redis_, identity_.channels, action);
+                    co_await CollectorPacketProcessor::completeAcquisition(redis_, identity_.channels, action);
                     break;
                 case ProtocolActionKind::Send:
                     co_await sendDirect(
@@ -356,7 +357,7 @@ class CollectorWorker final {
                     co_await applyActions(action.connectionId, engine_.parsedPublished(action.connectionId, action.publicationToken), false, {}, action.parsed.rawPacketIds.empty() ? std::string{} : action.parsed.rawPacketIds.front(), action.parsed.acquisitionId);
                     break;
                 case ProtocolActionKind::CompleteCommand: {
-                    co_await CollectorPacketService::completeAcquisition(redis_, identity_.channels, action);
+                    co_await CollectorPacketProcessor::completeAcquisition(redis_, identity_.channels, action);
                     co_await finishDebugResponse(action.connectionId, true, {}, action.commandId);
                     const auto* task = taskForCausation(action.commandId);
                     packets_.commandCompleted(action, task, true);
@@ -364,7 +365,7 @@ class CollectorWorker final {
                     break;
                 }
                 case ProtocolActionKind::FailCommand: {
-                    co_await CollectorPacketService::completeAcquisition(redis_, identity_.channels, action);
+                    co_await CollectorPacketProcessor::completeAcquisition(redis_, identity_.channels, action);
                     co_await finishDebugResponse(action.connectionId, false, action.reason, action.commandId);
                     const auto* task = taskForCausation(action.commandId);
                     packets_.commandCompleted(action, task, false);
@@ -459,8 +460,8 @@ class CollectorWorker final {
     std::shared_ptr<service::common::LivePort> hub_;
     service::utils::WorkerWake workWake_;
     std::shared_ptr<service::common::LivePort::Watcher> workWatcher_;
-    CollectorCommandService commands_;
-    CollectorDerivedService derived_;
+    CollectorCommandProcessor commands_;
+    CollectorDerivedProcessor derived_;
     std::map<std::pair<std::string, std::uint64_t>, DeadlineScheduler::Token> protocolDeadlines_;
     std::map<std::string, std::pair<std::string, DeadlineScheduler::Token>> derivedDeadlines_;
     std::map<std::string, std::set<std::string>, std::less<>> routes_;
@@ -492,7 +493,7 @@ class CollectorWorker final {
     std::deque<IngressWork> ingressWork_;
     bool stopping_ = false;
     bool shutdownStarted_ = false;
-    CollectorPacketService packets_;
+    CollectorPacketProcessor packets_;
     DeadlineScheduler scheduler_;
     ProtocolEngine engine_;
     ruvia::task_group scope_;

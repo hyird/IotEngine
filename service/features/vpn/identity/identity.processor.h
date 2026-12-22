@@ -12,7 +12,7 @@ namespace service::vpn {
 
 // Hub identity stored on the default network row. Key derivation is local
 // computation; the row is the shared source for every Worker and instance.
-class VpnHubKeyService final {
+class VpnHubKeyStore final {
   public:
     static bool derivePublicKey(std::string_view privateKey, std::string& publicKey);
 

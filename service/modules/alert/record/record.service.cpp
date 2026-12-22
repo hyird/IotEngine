@@ -1,0 +1,226 @@
+#include "service/modules/alert/record/record.service.h"
+
+#include <array>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include <ruvia/db_executor.h>
+#include <ruvia/db_pg_query.h>
+#include <ruvia/db_query.h>
+#include <ruvia/db_repository.h>
+
+#include "service/common/http/http.h"
+#include "service/modules/alert/alert.entity.h"
+#include "service/modules/alert/alert.error.h"
+#include "service/modules/alert/alert.tables.entity.h"
+#include "service/modules/alert/listing/listing.internal.h"
+#include "service/modules/alert/validation/validation.internal.h"
+#include "service/modules/device/access/access.service.h"
+#include "service/modules/device/device.tables.entity.h"
+#include "service/modules/system/outbox/outbox.service.h"
+
+namespace service::alert {
+
+namespace {
+
+using Type = ruvia::db_data_type;
+using Record = entities::OpenAlertRecordEntity;
+using Rule = entities::AlertRuleEntity;
+using Device = service::device::entities::DeviceEntity;
+
+constexpr std::array<std::string_view, 13> kRecordFields{
+    Record::column_name<"id">(),
+    Record::column_name<"rule_id">(),
+    "rule_name",
+    Record::column_name<"device_id">(),
+    "device_name",
+    Record::column_name<"severity">(),
+    Record::column_name<"status">(),
+    Record::column_name<"message">(),
+    Record::column_name<"detail">(),
+    Record::column_name<"triggered_at">(),
+    Record::column_name<"acknowledged_at">(),
+    Record::column_name<"acknowledged_by">(),
+    Record::column_name<"resolved_at">(),
+};
+
+ruvia::db_query recordFilter(const AlertListQuery& parameters, bool scoped) {
+    ruvia::db_query filtered;
+    filtered.select(ruvia::db_selection::star("record")).from(Record::table_name(), "record");
+    if (scoped) {
+        filtered.and_where(Record::column<"device_id">("record").in(listing::visibleDevices()));
+    }
+    listing::appendUuidFilter(parameters.get<"deviceId">(), "deviceId", filtered, Record::column<"device_id">("record").to_expr());
+    listing::appendUuidFilter(parameters.get<"ruleId">(), "ruleId", filtered, Record::column<"rule_id">("record").to_expr());
+    listing::appendTextFilter(parameters.get<"status">(), filtered, Record::column<"status">("record").to_expr());
+    listing::appendTextFilter(parameters.get<"severity">(), filtered, Record::column<"severity">("record").to_expr());
+    return filtered;
+}
+
+ruvia::db_query recordListing() {
+    ruvia::db_query listed;
+    listed.select({ ruvia::db_selection::star("page_rows"), Rule::column<"name">("rule").as("rule_name"), Device::column<"name">("device").as("device_name") })
+        .from("page_rows")
+        .join(ruvia::db_join_type::left, Rule::table_name(), "rule", Rule::column<"id">("rule") == Record::column<"rule_id">("page_rows"))
+        .join(ruvia::db_join_type::inner, Device::table_name(), Device::column<"id">("device") == Record::column<"device_id">("page_rows"));
+    return listed;
+}
+
+auto activeDevices(service::middleware::RequestContext& c, const ruvia::db_predicate& matches) {
+    auto lookup = db(c).repository<Record>().query_builder();
+    lookup.select({ { "device_id", Record::column<"device_id">().to_expr().cast(Type::text) } })
+        .and_where(matches)
+        .and_where(Record::column<"status">().to_expr() == "active");
+    return lookup;
+}
+
+ruvia::task<bool> acknowledgeActive(service::middleware::RequestContext& c, const ruvia::db_predicate& matches) {
+    auto update = db(c).repository<Record>().update_builder();
+    update.set(Record::column<"status">().set("acknowledged"))
+        .set(Record::column<"acknowledged_at">().set_now())
+        .set(Record::column<"acknowledged_by">().set(ruvia::db_expr::value(c.userId).cast(Type::uuid)))
+        .set(Record::column<"updated_at">().set_now())
+        .and_where(matches)
+        .and_where(Record::column<"status">().to_expr() == "active");
+    if ((co_await update.execute()).affected_rows() == 0) {
+        co_return false;
+    }
+    co_await service::system::OutboxService::notifyCommitted(c);
+    co_return true;
+}
+
+} // namespace
+
+ruvia::task<std::string> AlertRecordService::page(service::middleware::RequestContext& c, const AlertListQuery& parameters) {
+    const auto actor = co_await service::device::DeviceAccessService::actor(c, c.userId);
+    co_return co_await listing::pageResult(c, parameters, recordFilter(parameters, !actor.superadmin), recordListing(), kRecordFields, Record::column_name<"triggered_at">(), actor.superadmin ? nullptr : &actor);
+}
+
+ruvia::task<std::vector<AlertRecordRow>> AlertRecordService::rows(
+    service::middleware::RequestContext& c,
+    const AlertListQuery& parameters,
+    const AlertRecordChanges& changes,
+    const std::vector<ruvia::uuid>& visibleIds
+) {
+    const auto actor = co_await service::device::DeviceAccessService::actor(c, c.userId);
+    const auto& [records, rules, devices] = changes;
+    std::vector<AlertRecordRow> result;
+    auto filtered = recordFilter(parameters, !actor.superadmin);
+    const auto id = Record::column<"id">("record");
+    ruvia::db_predicate matches;
+    if (!records.empty()) {
+        matches = id.in(records);
+    }
+    if (!visibleIds.empty() && (!rules.empty() || !devices.empty())) {
+        ruvia::db_predicate related;
+        if (!rules.empty()) {
+            related = Record::column<"rule_id">("record").in(rules);
+        }
+        if (!devices.empty()) {
+            related.or_where(Record::column<"device_id">("record").in(devices));
+        }
+        matches.or_where(std::move(related) && id.in(visibleIds));
+    }
+    if (matches.empty()) {
+        co_return result;
+    }
+    filtered.and_where(matches);
+    auto rowsBuilder = db(c).repository<Record>().query_builder("listed");
+    if (!actor.superadmin) {
+        service::device::DeviceAccessService::addScopedDevicesCtes(rowsBuilder, actor);
+    }
+    rowsBuilder.with("page_rows", filtered)
+        .with("listed", recordListing())
+        .select({ { "id", ruvia::db_expr::column("id").cast(Type::text) }, { "json", ruvia::db_expr(listing::fieldJson(kRecordFields)).cast(Type::text) } })
+        .from_cte("listed");
+
+    auto rows = co_await rowsBuilder.get_many<entities::AlertRecordSnapshot>();
+    result.reserve(rows.size());
+    for (auto& row : rows) {
+        result.push_back({ std::move(row).take<"id">(), std::move(row).take<"json">() });
+    }
+    co_return result;
+}
+
+ruvia::task<void> AlertRecordService::acknowledge(service::middleware::RequestContext& c, std::string_view id) {
+    service::common::requireUuid(kInvalidRequestErrorCode, id, "告警记录 ID 无效");
+    const auto matches = Record::column<"id">().to_expr() == ruvia::db_expr::value(id).cast(Type::uuid);
+    auto lookup = activeDevices(c, matches);
+    const auto deviceId = co_await lookup.get_scalar<std::string>();
+    if (!deviceId) {
+        service::common::fail(kNotFoundErrorCode, "告警记录不存在或已处理", 404);
+    }
+    (void)co_await service::device::DeviceAccessService::require(c, *deviceId, service::device::DeviceAccessLevel::operate, c.userId);
+    if (!co_await acknowledgeActive(c, matches)) {
+        service::common::fail(kNotFoundErrorCode, "告警记录不存在或已处理", 404);
+    }
+}
+
+ruvia::task<void> AlertRecordService::batchAcknowledge(service::middleware::RequestContext& c, const AlertBatchBody& body) {
+    const auto ids = uniqueAlertIds(body.get<"ids">());
+    if (ids.empty()) {
+        co_return;
+    }
+    const auto matches = Record::column<"id">().in(std::span<const std::string>(ids));
+    auto lookup = activeDevices(c, matches);
+    const auto deviceIds = co_await lookup.get_scalars<std::string>();
+    (void)co_await service::device::DeviceAccessService::requireAll(c, deviceIds, service::device::DeviceAccessLevel::operate, c.userId);
+    (void)co_await acknowledgeActive(c, matches);
+}
+
+ruvia::task<std::string> AlertRecordService::stats(service::middleware::RequestContext& c) {
+    const auto actor = co_await service::device::DeviceAccessService::actor(c, c.userId);
+    ruvia::db_query unresolved;
+    const auto count = ruvia::db_expr::count();
+    unresolved.select(count.as("total"));
+    for (const auto severity : { "critical", "warning", "info" }) {
+        unresolved.add_select(ruvia::pg_expr::filter(count, Record::column<"severity">().to_expr() == severity).as(severity));
+    }
+    unresolved.add_select(ruvia::db_expr::count(ruvia::db_expr::column(Record::column_name<"device_id">()), ruvia::db_set_quantifier::distinct).as("affected_devices"))
+        .from(Record::table_name())
+        .and_where(Record::column<"status">().in({ "active", "acknowledged" }));
+    const auto today = ruvia::db_expr::now().cast(Type::date);
+    ruvia::db_query todayNew;
+    todayNew.select(count.as("total")).from(Record::table_name()).and_where(Record::column<"triggered_at">().to_expr() >= today);
+    ruvia::db_query acknowledged;
+    acknowledged.select(count.as("total")).from(Record::table_name()).and_where(Record::column<"status">().to_expr() == "acknowledged");
+    ruvia::db_query todayResolved;
+    todayResolved.select(count.as("total")).from(Record::table_name()).and_where(Record::column<"status">().to_expr() == "resolved").and_where(Record::column<"resolved_at">().to_expr() >= today);
+    if (!actor.superadmin) {
+        const auto visible = Record::column<"device_id">().in(listing::visibleDevices());
+        unresolved.and_where(visible);
+        todayNew.and_where(visible);
+        acknowledged.and_where(visible);
+        todayResolved.and_where(visible);
+    }
+    auto resultBuilder = db(c).repository<Record>().query_builder("unresolved");
+    if (!actor.superadmin) {
+        service::device::DeviceAccessService::addScopedDevicesCtes(resultBuilder, actor);
+    }
+    std::vector<ruvia::db_expr> values;
+    values.reserve(16);
+    for (const auto field : { "total", "critical", "warning", "info", "affected_devices" }) {
+        values.push_back(ruvia::db_expr::value(field).cast(Type::text));
+        values.push_back(ruvia::db_expr::table_column("unresolved", field));
+    }
+    for (const auto& [key, table] : { std::pair{ "today_new", "today_new" }, std::pair{ "acknowledged", "acknowledged_summary" }, std::pair{ "today_resolved", "today_resolved" } }) {
+        values.push_back(ruvia::db_expr::value(key).cast(Type::text));
+        values.push_back(ruvia::db_expr::table_column(table, "total"));
+    }
+    resultBuilder.with("unresolved", unresolved)
+        .with("today_new", todayNew)
+        .with("acknowledged_summary", acknowledged)
+        .with("today_resolved", todayResolved)
+        .select({ { "value0", ruvia::pg_expr::jsonb_build_object(values).cast(Type::text) } })
+        .from_cte("unresolved")
+        .join_cte(ruvia::db_join_type::cross, "today_new", "", {})
+        .join_cte(ruvia::db_join_type::cross, "acknowledged_summary", "", {})
+        .join_cte(ruvia::db_join_type::cross, "today_resolved", "", {});
+
+    co_return (co_await resultBuilder.get_scalar<std::string>()).value_or("{}");
+}
+
+} // namespace service::alert

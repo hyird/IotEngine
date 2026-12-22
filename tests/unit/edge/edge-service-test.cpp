@@ -10,7 +10,8 @@
 #include "service/features/edge/gateway/gateway.entity.h"
 #include "service/features/edge/gateway/gateway.processor.h"
 #include "service/features/edge/gateway/gateway.protocol.h"
-#include "service/modules/edge_node/edge_node.service.h"
+#include "service/modules/edge_node/enrollment.internal.h"
+#include "service/modules/edge_node/logs/logs.service.h"
 
 #include "tests/fixtures/database/database.fixture.h"
 
@@ -35,7 +36,7 @@ int main() {
             envelope.set_protocol_version(service::message::edge::kProtocolVersion);
             envelope.set_created_at_ms(100000);
             const auto current = [&](std::uint64_t now) {
-                return service::edge::gateway::GatewayService::queuedEnvelopeIsCurrent(envelope, session, now);
+                return service::edge::gateway::GatewayProcessor::queuedEnvelopeIsCurrent(envelope, session, now);
             };
             if (!current(100000) || !current(115000) || current(115001) || current(99999)) {
                 throw std::runtime_error("serial debug queue freshness boundary changed");
@@ -150,7 +151,7 @@ int main() {
         service::edge::pb::CommandRequest capableCommand;
         capableCommand.set_timeout_ms(5000);
         constexpr std::int64_t persistedDeadlineMs = 1780000000123;
-        service::edge::gateway::GatewayService::applyCommandDeadline(
+        service::edge::gateway::GatewayProcessor::applyCommandDeadline(
             capableCommand,
             persistedDeadlineMs
         );
@@ -161,7 +162,7 @@ int main() {
         }
         bool rejectedPrepopulatedField = false;
         try {
-            service::edge::gateway::GatewayService::applyCommandDeadline(
+            service::edge::gateway::GatewayProcessor::applyCommandDeadline(
                 capableCommand,
                 persistedDeadlineMs
             );
@@ -174,7 +175,7 @@ int main() {
         bool rejectedMissingDeadline = false;
         try {
             service::edge::pb::CommandRequest invalidCommand;
-            service::edge::gateway::GatewayService::applyCommandDeadline(
+            service::edge::gateway::GatewayProcessor::applyCommandDeadline(
                 invalidCommand,
                 std::nullopt
             );
@@ -187,7 +188,7 @@ int main() {
         {
             constexpr std::string_view nodeId = "00000000-0000-4000-8000-0000000000aa";
             const auto statement = test::compileDatabaseStatement([nodeId](auto& database) {
-                return service::edge_node::EdgeService::pendingEnrollmentRemoval(database, nodeId);
+                return service::edge_node::pendingEnrollmentRemoval(database.template repository<service::edge_node::entities::EdgeNodeEntity>(), nodeId);
             });
             const auto& sql = statement.sql;
             const auto where = sql.find("WHERE");
@@ -205,12 +206,12 @@ int main() {
         }
         {
             const service::edge_node::LogsQuery defaultQuery;
-            if (service::edge_node::EdgeService::resolveLogsLimit(defaultQuery) != service::edge_node::kDefaultLogsLimit) {
+            if (service::edge_node::LogService::resolveLogsLimit(defaultQuery) != service::edge_node::kDefaultLogsLimit) {
                 throw std::runtime_error("default-constructed LogsQuery did not resolve to the default log limit");
             }
             service::edge_node::LogsQuery explicitQuery;
             explicitQuery.set<"limit">(12);
-            if (service::edge_node::EdgeService::resolveLogsLimit(explicitQuery) != 12) {
+            if (service::edge_node::LogService::resolveLogsLimit(explicitQuery) != 12) {
                 throw std::runtime_error("explicit LogsQuery limit was ignored");
             }
         }

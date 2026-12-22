@@ -19,7 +19,8 @@
 #include "service/modules/device/device.entity.h"
 #include "service/modules/edge_node/edge_node.tables.entity.h"
 #include "service/modules/link/link.tables.entity.h"
-#include "service/modules/protocol/protocol.service.h"
+#include "service/modules/protocol/derived/derived.service.h"
+#include "service/modules/protocol/external_io/external_io.service.h"
 #include "service/modules/protocol/protocol.tables.entity.h"
 #include "service/modules/protocol/protocol.types.h"
 
@@ -27,7 +28,7 @@ namespace service::device {
 
 namespace sql = service::common::database;
 
-ruvia::task<std::optional<DeviceExternalIoBody>> loadExternalIo(ruvia::db_repository<entities::ExternalIoSourceEntity> sources, std::string_view id) {
+ruvia::task<std::optional<DeviceExternalIoBody>> DeviceExternalIoService::load(ruvia::db_repository<entities::ExternalIoSourceEntity> sources, std::string_view id) {
     using Source = entities::ExternalIoSourceEntity;
     auto builder = sources.query_builder();
     builder.select({ { "protocol_config_id", sql::text(Source::column<"protocol_config_id">().to_expr()) }, Source::column<"derived_config">().select() })
@@ -45,14 +46,14 @@ ruvia::task<std::optional<DeviceExternalIoBody>> loadExternalIo(ruvia::db_reposi
     co_return result;
 }
 
-ruvia::task<void> clearExternalIo(ruvia::db_transaction& transaction, std::string_view id) {
+ruvia::task<void> DeviceExternalIoService::clear(ruvia::db_transaction& transaction, std::string_view id) {
     using Source = entities::ExternalIoSourceEntity;
     auto builder = transaction.repository<Source>().delete_builder();
     builder.where(Source::column<"device_id">() == id);
     (void)co_await builder.execute();
 }
 
-ruvia::task<void> saveExternalIo(const common::DerivedPointPort& rules, ruvia::db_transaction& transaction, std::string_view id, std::string_view linkId, std::string_view primaryModelId, const DeviceExternalIoBody& input) {
+ruvia::task<void> DeviceExternalIoService::save(const common::DerivedPointPort& rules, ruvia::db_transaction& transaction, std::string_view id, std::string_view linkId, std::string_view primaryModelId, const DeviceExternalIoBody& input) {
     using Link = service::link::entities::LinkEntity;
     using Node = service::edge_node::entities::EdgeNodeEntity;
     using Model = service::protocol::entities::ProtocolConfigEntity;
@@ -98,15 +99,15 @@ ruvia::task<void> saveExternalIo(const common::DerivedPointPort& rules, ruvia::d
         }
     }
     const auto io = std::move(ruvia::parse_json<service::protocol::ExternalIoConfig>(ioConfig)).value();
-    service::protocol::ProtocolService::validateExternalIoCapability(io, node->get<"model">(), capability);
-    co_await service::protocol::ProtocolService::requireExternalIoOutputs(transaction, nodeId, id, ioModelId, io);
+    service::protocol::ProtocolExternalIoService::validateExternalIoCapability(io, node->get<"model">(), capability);
+    co_await service::protocol::ProtocolExternalIoService::requireExternalIoOutputs(transaction, nodeId, id, ioModelId, io);
     service::protocol::DerivedPointsConfig derived{};
     if (input.get<"derivedPoints">()) {
         derived.set<"derivedPoints">(*input.get<"derivedPoints">());
     }
     const auto derivedValue = ruvia::json_value(derived);
     const std::array sources{ std::move(ruvia::json_value::parse(primaryConfig)).value(), std::move(ruvia::json_value::parse(ioConfig)).value() };
-    (void)service::protocol::ProtocolService::validateDerivedPoints(rules, derivedValue, sources);
+    (void)service::protocol::ProtocolDerivedService::validateDerivedPoints(rules, derivedValue, sources);
     Source source;
     source.set<"device_id">(id).set<"link_id">(linkId).set<"node_id">(nodeId).set<"protocol_config_id">(ioModelId).set<"derived_config">(derivedValue.view());
     (void)co_await transaction.repository<Source>().insert(source);

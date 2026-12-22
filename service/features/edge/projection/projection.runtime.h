@@ -24,7 +24,7 @@
 #include <ruvia/worker_timer.h>
 
 #include "service/common/edge/edge.message.h"
-#include "service/common/messaging/envelope.h"
+#include "service/common/telemetry/parsed.message.h"
 #include "service/common/worker/identity.h"
 #include "service/features/edge/projection/projection.processor.h"
 #include "service/utils/log.h"

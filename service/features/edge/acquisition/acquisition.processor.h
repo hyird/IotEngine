@@ -11,6 +11,7 @@
 #include <ruvia/task.h>
 #include <ruvia/web_worker.h>
 
+#include "service/common/telemetry/parsed.message.h"
 #include "service/features/edge/projection/projection.types.h"
 
 namespace service::edge::projection {

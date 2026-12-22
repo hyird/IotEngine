@@ -2,6 +2,9 @@
 
 #include <ruvia/decimal_text.h>
 
+#include "service/common/telemetry/parsed.message.h"
+#include "service/utils/hex.h"
+
 namespace service::collector::sl651 {
 
 Session::Session(LinkDefinition link, std::string connectionId, std::shared_ptr<const RuntimeSnapshot> snapshot, std::vector<const DeviceDefinition*> devices)
@@ -19,7 +22,7 @@ Session::Session(LinkDefinition link, std::string connectionId, std::shared_ptr<
             if (element.positionMode == "OFFSET" || element.guideHex.empty()) {
                 continue;
             }
-            auto bytes = message::fromHex(element.guideHex);
+            auto bytes = utils::fromHex(element.guideHex);
             auto upper = bytes.empty()
                 ? std::string{}
                 : ruvia::encode_upper_hex(std::as_bytes(std::span(bytes)));
@@ -410,7 +413,7 @@ auto Session::findDevice(const ProtocolCommand& command) const noexcept -> const
 
 auto Session::compileElementCommand(const DeviceDefinition& device, ProtocolCommand& command) -> void {
     const auto resolved = command::resolve(device, command.elements);
-    const auto function = message::fromHex(resolved.functionCode);
+    const auto function = utils::fromHex(resolved.functionCode);
     if (function.size() != 1) {
         throw std::invalid_argument("command_invalid: SL651 function code is invalid");
     }

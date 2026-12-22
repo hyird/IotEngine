@@ -14,7 +14,8 @@
 #include <ruvia/worker_pool.h>
 
 #include "service/common/messaging/redis_scope.h"
-#include "service/modules/edge_node/edge_node.service.h"
+#include "service/modules/edge_node/firmware/firmware.upload.h"
+#include "service/modules/edge_node/firmware/recovery.service.h"
 
 namespace {
 
@@ -122,7 +123,7 @@ struct ClaimContext {
 };
 
 std::string claimKey() {
-    return service::edge_node::entities::firmwareUploadRecoveryKey("upload-test-instance");
+    return service::edge_node::FirmwareRecovery::claimKey("upload-test-instance");
 }
 
 void writeOrphan(const std::filesystem::path& path) {
@@ -141,14 +142,14 @@ void testRecoveryRunsOnceAfterClaim(const std::filesystem::path& directory) {
     }
     Loop loop;
     ClaimContext context(loop);
-    require(loop.run(service::edge_node::EdgeService::recoverFirmwareUploads(context, directory)) == 1, "claimed recovery did not remove the abandoned upload");
+    require(loop.run(service::edge_node::FirmwareRecovery::recover(context, directory)) == 1, "claimed recovery did not remove the abandoned upload");
     require(!std::filesystem::exists(first), "claimed recovery left the abandoned upload");
     require(context.state.keys.contains(claimKey()), "recovery did not claim the process instance key");
     require(context.state.options && context.state.options->condition_ == ruvia::redis_set_condition::if_absent, "recovery claim is not SET NX");
     require(context.state.options->expiration_ && context.state.options->expiration_->duration().has_value(), "recovery claim has no expiry");
 
     writeOrphan(second);
-    require(loop.run(service::edge_node::EdgeService::recoverFirmwareUploads(context, directory)) == 0, "a second worker repeated the claimed recovery");
+    require(loop.run(service::edge_node::FirmwareRecovery::recover(context, directory)) == 0, "a second worker repeated the claimed recovery");
     require(std::filesystem::exists(second), "an unclaimed worker scanned the upload directory");
     require(context.state.deleted.empty(), "successful recovery released its claim");
     require(FirmwareUpload::recoverAbandoned(directory) == std::optional<std::size_t>{ 1 }, "direct recovery did not remove the remaining upload");
@@ -162,7 +163,7 @@ void testFailedRecoveryReleasesClaim(const std::filesystem::path& directory) {
     ClaimContext context(loop);
     bool failed = false;
     try {
-        (void)loop.run(service::edge_node::EdgeService::recoverFirmwareUploads(context, notDirectory));
+        (void)loop.run(service::edge_node::FirmwareRecovery::recover(context, notDirectory));
     } catch (const std::exception&) {
         failed = true;
     }
@@ -248,7 +249,7 @@ void testBusyRecoveryRetriesUntilPerformed(const std::filesystem::path& director
     });
     std::size_t removed{};
     try {
-        removed = loop.run(service::edge_node::EdgeService::recoverFirmwareUploads(context, directory));
+        removed = loop.run(service::edge_node::FirmwareRecovery::recover(context, directory));
     } catch (...) {
         releaser.join();
         throw;

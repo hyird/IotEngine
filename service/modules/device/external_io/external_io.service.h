@@ -14,19 +14,22 @@
 
 namespace service::device {
 
-template <typename Body>
-void validateStandaloneIo(const Body& body, std::string_view modelId) {
-    if (body.template is_present<"externalIo">() &&
-        (!body.template get<"externalIo">() || body.template get<"externalIo">()->template get<"protocolConfigId">().view() != modelId ||
-         (body.template get<"externalIo">()->template get<"derivedPoints">() && !body.template get<"externalIo">()->template get<"derivedPoints">()->empty()))) {
-        service::common::fail(18002, "独立外部 IO 只使用所选 IO 方案", 400);
+class DeviceExternalIoService final {
+  public:
+    template <typename Body>
+    static void validateStandalone(const Body& body, std::string_view modelId) {
+        if (body.template is_present<"externalIo">() &&
+            (!body.template get<"externalIo">() || body.template get<"externalIo">()->template get<"protocolConfigId">().view() != modelId ||
+             (body.template get<"externalIo">()->template get<"derivedPoints">() && !body.template get<"externalIo">()->template get<"derivedPoints">()->empty()))) {
+            service::common::fail(18002, "独立外部 IO 只使用所选 IO 方案", 400);
+        }
     }
-}
 
-ruvia::task<std::optional<DeviceExternalIoBody>> loadExternalIo(ruvia::db_repository<entities::ExternalIoSourceEntity> sources, std::string_view id);
+    static ruvia::task<std::optional<DeviceExternalIoBody>> load(ruvia::db_repository<entities::ExternalIoSourceEntity> sources, std::string_view id);
 
-ruvia::task<void> clearExternalIo(ruvia::db_transaction& transaction, std::string_view id);
+    static ruvia::task<void> clear(ruvia::db_transaction& transaction, std::string_view id);
 
-ruvia::task<void> saveExternalIo(const common::DerivedPointPort& rules, ruvia::db_transaction& transaction, std::string_view id, std::string_view linkId, std::string_view primaryModelId, const DeviceExternalIoBody& input);
+    static ruvia::task<void> save(const common::DerivedPointPort& rules, ruvia::db_transaction& transaction, std::string_view id, std::string_view linkId, std::string_view primaryModelId, const DeviceExternalIoBody& input);
+};
 
 } // namespace service::device

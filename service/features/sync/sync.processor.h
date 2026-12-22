@@ -18,7 +18,7 @@
 #include <ruvia/task.h>
 #include <ruvia/web_worker.h>
 
-#include "service/common/messaging/envelope.h"
+#include "service/common/messaging/stream.h"
 #include "service/common/types/uuid.h"
 #include "service/features/sync/sync.entity.h"
 #include "service/modules/device/device.tables.entity.h"
@@ -100,7 +100,7 @@ ruvia::task<std::set<std::string, std::less<>>> activeSources(Context& context, 
 namespace service::sync {
 
 // 消费遥测同步复制流：按源设备匹配启用规则，在规则与状态行锁内判定迟到、死区并经指令提交唯一实现写入目标点位。
-class SynchronizationService final {
+class SynchronizationProcessor final {
   public:
     // 失败时整批不确认；重放由状态表 (observed_at_ms, message_id) 与确定性幂等键保证不重复写入。
     static ruvia::task<void> synchronize(ruvia::web_worker_context& context, const std::vector<service::message::StreamMessage>& entries, ruvia::stop_token stop);

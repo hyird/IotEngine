@@ -1,6 +1,7 @@
-import { afterAll, afterEach, expect, test, spyOn } from 'bun:test';
+import { afterAll, afterEach, expect, spyOn, test } from 'bun:test';
 import request from '../../../web/lib/http';
-import { upgradeFirmware } from '../../../web/pages/edge_node/edge_node.service';
+import { upgradeFirmware } from '../../../web/pages/edge_node/firmware/firmware.service';
+
 const send = spyOn(request, 'post');
 afterEach(() => send.mockReset());
 afterAll(() => send.mockRestore());

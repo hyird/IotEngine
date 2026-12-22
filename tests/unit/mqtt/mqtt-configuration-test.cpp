@@ -4,7 +4,8 @@
 #include "service/common/http/http.h"
 #include "service/features/collector/mqtt/mqtt.protocol.h"
 #include "service/features/derived/derived.protocol.h"
-#include "service/modules/protocol/protocol.service.h"
+#include "service/modules/protocol/mqtt/mqtt.service.h"
+#include "service/modules/protocol/mqtt/preview.service.h"
 
 namespace {
 void require(bool value, const char* reason) {
@@ -21,7 +22,7 @@ service::protocol::MqttPreviewResult preview(std::string_view config, std::strin
     auto parsed = ruvia::from_json<service::protocol::MqttPreviewBody>(token);
     require(parsed.has_value(), "MQTT preview fixture must parse");
     const auto body = std::move(parsed).value();
-    return service::protocol::ProtocolService::previewMqtt(service::collector::mqtt::reportPort(), service::derived::pointPort(), body);
+    return service::protocol::MqttPreviewService::previewMqtt(service::collector::mqtt::reportPort(), service::derived::pointPort(), body);
 }
 
 std::string configuration(std::string_view options, std::string_view pointOptions, std::string_view field = "temperature", std::string_view type = "DOUBLE") {
@@ -285,7 +286,7 @@ void testDevicePropertyBinding() {
     const auto config = ruvia::json_value::parse(configuration(R"("commandTopic":"commands/{param:route}",)", R"(,"writable":true)")).value();
     const auto check = [&](std::string_view values) {
         try {
-            service::protocol::ProtocolService::validateMqttDeviceValues(mqtt, config, ruvia::json_value::parse(values).value());
+            service::protocol::ProtocolMqttService::validateMqttDeviceValues(mqtt, config, ruvia::json_value::parse(values).value());
             return std::string{};
         } catch (const std::invalid_argument& error) {
             return std::string(error.what());

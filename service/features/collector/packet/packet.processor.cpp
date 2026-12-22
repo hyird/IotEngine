@@ -2,28 +2,31 @@
 
 #include <exception>
 
+#include "service/common/collector/protocol_task.h"
 #include "service/common/messaging/redis_scope.h"
+#include "service/common/telemetry/parsed.message.h"
 #include "service/common/types/uuid.h"
 #include "service/features/packet_log/packet_log.processor.h"
 #include "service/features/packet_log/packet_log.transport.h"
+#include "service/utils/hex.h"
 #include "service/utils/log.h"
 
 namespace service::collector {
 
-CollectorPacketService::CollectorPacketService(std::size_t workerIndex, const std::shared_ptr<const RuntimeSnapshot>& snapshot, const std::map<std::string, ProtocolConnectionInfo, std::less<>>& connections, const std::map<std::string, std::set<std::string>, std::less<>>& routes)
+CollectorPacketProcessor::CollectorPacketProcessor(std::size_t workerIndex, const std::shared_ptr<const RuntimeSnapshot>& snapshot, const std::map<std::string, ProtocolConnectionInfo, std::less<>>& connections, const std::map<std::string, std::set<std::string>, std::less<>>& routes)
     : workerIndex_(workerIndex), loadedSnapshot_(snapshot),
       networkConnections_(connections), routes_(routes) {}
 
-const LinkDefinition* CollectorPacketService::findLink(std::string_view linkId) const noexcept {
+const LinkDefinition* CollectorPacketProcessor::findLink(std::string_view linkId) const noexcept {
     return loadedSnapshot_ ? loadedSnapshot_->findLink(linkId) : nullptr;
 }
 
-std::string_view CollectorPacketService::protocolForLink(std::string_view linkId) const noexcept {
+std::string_view CollectorPacketProcessor::protocolForLink(std::string_view linkId) const noexcept {
     const auto* link = findLink(linkId);
     return link ? std::string_view(link->protocol) : std::string_view{};
 }
 
-std::string CollectorPacketService::deviceCodesForConnection(std::string_view connectionId) const {
+std::string CollectorPacketProcessor::deviceCodesForConnection(std::string_view connectionId) const {
     const auto current = routes_.find(connectionId);
     if (current == routes_.end()) {
         return {};
@@ -38,41 +41,41 @@ std::string CollectorPacketService::deviceCodesForConnection(std::string_view co
     return result;
 }
 
-bool CollectorPacketService::captureBytes() const noexcept {
+bool CollectorPacketProcessor::captureBytes() const noexcept {
     return packet_log::enabled(packet_log::Level::Debug);
 }
 
-void CollectorPacketService::discoveryRequested(const message::ProtocolTask& task) const {
+void CollectorPacketProcessor::discoveryRequested(const message::ProtocolTask& task) const {
     if (task.kind != "discovery" || !packet_log::enabled(packet_log::Level::Info)) {
         return;
     }
-    const auto payload = message::fromHex(task.payload);
+    const auto payload = utils::fromHex(task.payload);
     packet_log::write(packet_log::Level::Info, "DISCOVERY_REQUEST", taskLogContext(task), payload);
 }
 
-void CollectorPacketService::discoveryUnavailable(const message::ProtocolTask& task) const {
+void CollectorPacketProcessor::discoveryUnavailable(const message::ProtocolTask& task) const {
     packet_log::write(packet_log::Level::Warn, "DISCOVERY_FAILED", taskLogContext(task), {}, "discovery_no_connections");
 }
 
-void CollectorPacketService::broadcastStarted(const message::ProtocolTask& task, std::size_t targets) const {
+void CollectorPacketProcessor::broadcastStarted(const message::ProtocolTask& task, std::size_t targets) const {
     const auto reason = "targets=" + std::to_string(targets);
     packet_log::write(packet_log::Level::Info, "BROADCAST_START", taskLogContext(task), {}, reason);
 }
 
-void CollectorPacketService::broadcastTarget(const message::ProtocolTask& task, std::string_view connectionId, std::string_view childId) const {
+void CollectorPacketProcessor::broadcastTarget(const message::ProtocolTask& task, std::string_view connectionId, std::string_view childId) const {
     auto context = taskLogContext(task, connectionId);
     context.causationId = task.messageId;
     context.messageId = childId;
     packet_log::write(packet_log::Level::Debug, "BROADCAST_TARGET", context);
 }
 
-void CollectorPacketService::discoveryStarted(const message::ProtocolTask& task) const {
+void CollectorPacketProcessor::discoveryStarted(const message::ProtocolTask& task) const {
     if (task.kind == "discovery") {
         packet_log::write(packet_log::Level::Info, "DISCOVERY_START", taskLogContext(task, task.connectionId));
     }
 }
 
-void CollectorPacketService::ingressReceived(const IngressPacket& packet) const {
+void CollectorPacketProcessor::ingressReceived(const IngressPacket& packet) const {
     if (!captureBytes()) {
         return;
     }
@@ -80,7 +83,7 @@ void CollectorPacketService::ingressReceived(const IngressPacket& packet) const 
     packet_log::write(packet_log::Level::Debug, "RX_BYTES", ingressLogContext(packet, codes), packet.payload);
 }
 
-void CollectorPacketService::ingressDropped(const IngressPacket& packet) const {
+void CollectorPacketProcessor::ingressDropped(const IngressPacket& packet) const {
     if (!packet_log::enabled(packet_log::Level::Error)) {
         return;
     }
@@ -88,19 +91,19 @@ void CollectorPacketService::ingressDropped(const IngressPacket& packet) const {
     packet_log::write(packet_log::Level::Error, "RX_DROPPED", ingressLogContext(packet, codes), packet.payload, "raw_ingress_backpressure");
 }
 
-void CollectorPacketService::connectionOpened(const ProtocolConnectionInfo& info) const {
+void CollectorPacketProcessor::connectionOpened(const ProtocolConnectionInfo& info) const {
     packet_log::write(packet_log::Level::Info, "CONNECTED", connectionLogContext(info));
 }
 
-void CollectorPacketService::connectionClosed(const ProtocolConnectionInfo& info, std::string_view reason) const {
+void CollectorPacketProcessor::connectionClosed(const ProtocolConnectionInfo& info, std::string_view reason) const {
     packet_log::write(packet_log::Level::Warn, "DISCONNECTED", connectionLogContext(info), {}, reason);
 }
 
-void CollectorPacketService::staleConnection(const ProtocolConnectionInfo& info) const {
+void CollectorPacketProcessor::staleConnection(const ProtocolConnectionInfo& info) const {
     packet_log::write(packet_log::Level::Warn, "RX_REJECTED", connectionLogContext(info), {}, "stale_session_epoch");
 }
 
-void CollectorPacketService::ingressRejected(const IngressPacket& packet) const {
+void CollectorPacketProcessor::ingressRejected(const IngressPacket& packet) const {
     if (!packet_log::enabled(packet_log::Level::Warn)) {
         return;
     }
@@ -108,7 +111,7 @@ void CollectorPacketService::ingressRejected(const IngressPacket& packet) const 
     packet_log::write(packet_log::Level::Warn, "RX_REJECTED", ingressLogContext(packet, codes), packet.payload, "stale_session_epoch");
 }
 
-void CollectorPacketService::ingressFailed(const IngressPacket& packet, std::string_view failure) const {
+void CollectorPacketProcessor::ingressFailed(const IngressPacket& packet, std::string_view failure) const {
     if (!packet_log::enabled(packet_log::Level::Error)) {
         return;
     }
@@ -116,29 +119,29 @@ void CollectorPacketService::ingressFailed(const IngressPacket& packet, std::str
     packet_log::write(packet_log::Level::Error, "PARSE_ERROR", ingressLogContext(packet, codes), packet.payload, failure);
 }
 
-void CollectorPacketService::sending(const EgressLogContext& egress) const {
+void CollectorPacketProcessor::sending(const EgressLogContext& egress) const {
     packet_log::write(packet_log::Level::Debug, "TX_BYTES", egressLogContext(egress), egress.debugPayload);
 }
 
-void CollectorPacketService::sent(const EgressLogContext& egress, bool success) const {
+void CollectorPacketProcessor::sent(const EgressLogContext& egress, bool success) const {
     packet_log::write(success ? packet_log::Level::Debug : packet_log::Level::Error, success ? "TX_SUCCESS" : "TX_FAILED", egressLogContext(egress), {}, success ? std::string_view{} : std::string_view("socket_write_failed"));
 }
 
-void CollectorPacketService::protocolClosed(const ProtocolAction& action) const {
+void CollectorPacketProcessor::protocolClosed(const ProtocolAction& action) const {
     packet_log::write(packet_log::Level::Warn, hasMarker(action.reason, "timeout") ? "TIMEOUT" : "PROTOCOL_CLOSE", actionLogContext(action, "protocol"), {}, action.reason);
 }
 
-void CollectorPacketService::deviceBound(const ProtocolAction& action) const {
+void CollectorPacketProcessor::deviceBound(const ProtocolAction& action) const {
     packet_log::write(packet_log::Level::Info, "DEVICE_BOUND", actionLogContext(action, "bind"));
 }
 
-void CollectorPacketService::parsed(const message::ParsedDeviceMessage& parsed) const {
+void CollectorPacketProcessor::parsed(const message::ParsedDeviceMessage& parsed) const {
     if (captureBytes()) {
         packet_log::write(packet_log::Level::Debug, "PARSE_SUCCESS", parsedLogContext(parsed), {}, parsed.source);
     }
 }
 
-void CollectorPacketService::commandCompleted(const ProtocolAction& action, const message::ProtocolTask* task, bool success) const {
+void CollectorPacketProcessor::commandCompleted(const ProtocolAction& action, const message::ProtocolTask* task, bool success) const {
     auto context = task ? taskLogContext(*task, action.connectionId) : actionLogContext(action, "command");
     context.causationId = action.commandId;
     const auto event = success
@@ -148,39 +151,39 @@ void CollectorPacketService::commandCompleted(const ProtocolAction& action, cons
     packet_log::write(success ? packet_log::Level::Info : packet_log::Level::Warn, event, context, {}, action.reason);
 }
 
-void CollectorPacketService::deadlineFired(std::string_view connectionId, std::uint64_t token) const {
+void CollectorPacketProcessor::deadlineFired(std::string_view connectionId, std::uint64_t token) const {
     ProtocolAction diagnostic;
     diagnostic.connectionId = connectionId;
     const auto reason = std::to_string(token);
     packet_log::write(packet_log::Level::Debug, "DEADLINE_FIRED", actionLogContext(diagnostic, "deadline"), {}, reason);
 }
 
-void CollectorPacketService::deadlineUnresolved(std::string_view connectionId) const {
+void CollectorPacketProcessor::deadlineUnresolved(std::string_view connectionId) const {
     ProtocolAction diagnostic;
     diagnostic.connectionId = connectionId;
     packet_log::write(packet_log::Level::Warn, "TIMEOUT", actionLogContext(diagnostic, "deadline"), {}, "deadline_expired_without_protocol_action");
 }
 
-ruvia::task<void> CollectorPacketService::completeAcquisition(const ruvia::redis_executor& redis, const message::RedisChannelScope& scope, const ProtocolAction& action) {
+ruvia::task<void> CollectorPacketProcessor::completeAcquisition(const ruvia::redis_executor& redis, const message::RedisChannelScope& scope, const ProtocolAction& action) {
     if (action.kind == ProtocolActionKind::FinishAcquisition) {
-        co_await packet_log::DebugPacketService::finishAcquisition(redis, scope, action.acquisitionId, action.reason);
+        co_await packet_log::DebugPacketProcessor::finishAcquisition(redis, scope, action.acquisitionId, action.reason);
     } else if (!action.commandId.empty()) {
-        co_await packet_log::DebugPacketService::finishAcquisition(redis, scope, action.commandId, action.kind == ProtocolActionKind::CompleteCommand ? "success" : "failed");
+        co_await packet_log::DebugPacketProcessor::finishAcquisition(redis, scope, action.commandId, action.kind == ProtocolActionKind::CompleteCommand ? "success" : "failed");
     }
 }
 
-ruvia::task<void> CollectorPacketService::recordDebugPacket(const ruvia::redis_executor& redis, const message::RedisChannelScope& scope, service::common::UuidV7State& uuidState, const LinkDefinition& link, const DeviceDefinition* device, std::string_view direction, std::string_view address, std::span<const std::uint8_t> bytes, std::int64_t timestamp, bool deviceOnly, std::string_view eventId, std::string_view status, std::string_view reason, std::string_view parsedJson, std::string_view replyToPacketId, std::string_view acquisitionId) {
+ruvia::task<void> CollectorPacketProcessor::recordDebugPacket(const ruvia::redis_executor& redis, const message::RedisChannelScope& scope, service::common::UuidV7State& uuidState, const LinkDefinition& link, const DeviceDefinition* device, std::string_view direction, std::string_view address, std::span<const std::uint8_t> bytes, std::int64_t timestamp, bool deviceOnly, std::string_view eventId, std::string_view status, std::string_view reason, std::string_view parsedJson, std::string_view replyToPacketId, std::string_view acquisitionId) {
     if (!link.debugEnabled && !(device && device->debugEnabled)) {
         co_return;
     }
     try {
-        co_await packet_log::DebugPacketService::recordPacket(redis, scope, uuidState, link.id, device ? std::string_view(device->id) : std::string_view{}, direction, "collector", address, bytes, timestamp, link.debugEnabled && !deviceOnly, device && device->debugEnabled, eventId, status, reason, parsedJson, replyToPacketId, false, 0, acquisitionId);
+        co_await packet_log::DebugPacketProcessor::recordPacket(redis, scope, uuidState, link.id, device ? std::string_view(device->id) : std::string_view{}, direction, "collector", address, bytes, timestamp, link.debugEnabled && !deviceOnly, device && device->debugEnabled, eventId, status, reason, parsedJson, replyToPacketId, false, 0, acquisitionId);
     } catch (const std::exception& error) {
         LOG_WARN << "[Collector] debug_packet_failed: " << error.what();
     }
 }
 
-service::packet_log::Context CollectorPacketService::ingressLogContext(const IngressPacket& packet, std::string_view deviceCodes) const noexcept {
+service::packet_log::Context CollectorPacketProcessor::ingressLogContext(const IngressPacket& packet, std::string_view deviceCodes) const noexcept {
     service::packet_log::Context context;
     context.workerIndex = workerIndex_;
     context.direction = "RX";
@@ -195,7 +198,7 @@ service::packet_log::Context CollectorPacketService::ingressLogContext(const Ing
     return context;
 }
 
-service::packet_log::Context CollectorPacketService::connectionLogContext(const ProtocolConnectionInfo& info) const noexcept {
+service::packet_log::Context CollectorPacketProcessor::connectionLogContext(const ProtocolConnectionInfo& info) const noexcept {
     service::packet_log::Context context;
     context.workerIndex = workerIndex_;
     context.operation = "connection";
@@ -207,7 +210,7 @@ service::packet_log::Context CollectorPacketService::connectionLogContext(const 
     return context;
 }
 
-service::packet_log::Context CollectorPacketService::taskLogContext(const message::ProtocolTask& task, std::string_view connectionId) const noexcept {
+service::packet_log::Context CollectorPacketProcessor::taskLogContext(const message::ProtocolTask& task, std::string_view connectionId) const noexcept {
     service::packet_log::Context context;
     context.workerIndex = workerIndex_;
     context.operation = task.kind;
@@ -226,7 +229,7 @@ service::packet_log::Context CollectorPacketService::taskLogContext(const messag
     return context;
 }
 
-service::packet_log::Context CollectorPacketService::actionLogContext(const ProtocolAction& action, std::string_view operation) const noexcept {
+service::packet_log::Context CollectorPacketProcessor::actionLogContext(const ProtocolAction& action, std::string_view operation) const noexcept {
     service::packet_log::Context context;
     context.workerIndex = workerIndex_;
     context.operation = operation;
@@ -244,7 +247,7 @@ service::packet_log::Context CollectorPacketService::actionLogContext(const Prot
     return context;
 }
 
-service::packet_log::Context CollectorPacketService::parsedLogContext(const message::ParsedDeviceMessage& parsed) const noexcept {
+service::packet_log::Context CollectorPacketProcessor::parsedLogContext(const message::ParsedDeviceMessage& parsed) const noexcept {
     service::packet_log::Context context;
     context.workerIndex = workerIndex_;
     context.direction = "RX";
@@ -264,7 +267,7 @@ service::packet_log::Context CollectorPacketService::parsedLogContext(const mess
     return context;
 }
 
-service::packet_log::Context CollectorPacketService::egressLogContext(const EgressLogContext& egress) const noexcept {
+service::packet_log::Context CollectorPacketProcessor::egressLogContext(const EgressLogContext& egress) const noexcept {
     service::packet_log::Context context;
     context.workerIndex = workerIndex_;
     context.direction = "TX";
@@ -281,7 +284,7 @@ service::packet_log::Context CollectorPacketService::egressLogContext(const Egre
     return context;
 }
 
-bool CollectorPacketService::hasMarker(std::string_view value, std::string_view marker) noexcept {
+bool CollectorPacketProcessor::hasMarker(std::string_view value, std::string_view marker) noexcept {
     return value.find(marker) != std::string_view::npos;
 }
 

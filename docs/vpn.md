@@ -4,7 +4,7 @@ WireGuard 接口（`VPN_HUB_INTERFACE`）和 nftables 表 `inet iot_vpn` 都属�
 
 ## 谁有权修改
 
-- `features/vpn/vpn.processor.h` 中的 `VpnHubService` 负责对账、内核操作和业务持久化；`VpnHubRuntime` 只负责启动、订阅、最近截止时间和停止。每个 Service Worker 独占自己的处理器和运行时；运行时借用处理器，同 Worker 的 `VpnControlPort` 直接调用处理器，不通过运行时转发。
+- `features/vpn/vpn.processor.h` 中的 `VpnHubProcessor` 负责对账、内核操作和业务持久化；`VpnHubRuntime` 只负责启动、订阅、最近截止时间和停止。每个 Service Worker 独占自己的处理器和运行时；运行时借用处理器，同 Worker 的 `VpnControlPort` 直接调用处理器，不通过运行时转发。
 - `wireguard::controller()` 是 `thread_local` 对象。netlink socket 每次调用时打开，Worker 之间不共享任何内核句柄或可变对象。
 - 管理模块通过同 Worker 的 `VpnControlPort` 请求对账、同步路由或下发 Edge 配置，不直接触碰内核。
 - 节点网络快照、VPN 配置结果分别与 `edge-capability`、`edge-config-result` 待办在同一事务提交。Outbox 提交认领后通过端口投递，失败按单条事件退避重试。能力通知只对当前会话和公钥生效，配置结果只更新匹配版本。
@@ -43,6 +43,6 @@ WireGuard 接口（`VPN_HUB_INTERFACE`）和 nftables 表 `inet iot_vpn` 都属�
 
 ## 管理模块的数据访问边界
 
-- `modules/vpn/vpn.service.h` 的实体列保持通过所属实体的 `column_index<"...">()`、`columns_type` 与列描述 `name.view()` 引用；这是实体类型化，不是裸列名，并保持既有 MSVC 协程编译兼容性。派生查询中的 `route` 是计算结果列，使用具名常量，不伪装成实体字段。系统管理模块的排序和更新赋值同样引用实体列。
+- `modules/vpn/` 下各子业务的实体列保持通过所属实体的 `column_index<"...">()`、`columns_type` 与列描述 `name.view()` 引用；这是实体类型化，不是裸列名，并保持既有 MSVC 协程编译兼容性。派生查询中的 `route` 是计算结果列，使用具名常量，不伪装成实体字段。系统管理模块的排序和更新赋值同样引用实体列。
 - 网络地址解析直接使用 `service::utils::network`，共享 VPN 网段直接使用 `service::message::vpn`，不经本地别名或再导出。
 - Controller 的权限复核通过 middleware 的 Worker 认证端口；`features/` 可直接复用 `modules/` 的实体和公开 Service，管理模块通过 `VpnControlPort` 调用同 Worker 的 VPN 后台能力。第三方命令直接使用 device 所属命令请求和响应类型，不另设相同类型的别名。

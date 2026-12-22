@@ -1,3 +1,5 @@
+#include "service/modules/edge_node/dtu/dtu.service.h"
+
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -15,10 +17,11 @@
 
 #include "service/common/database/advisory_lock.h"
 #include "service/common/edge/edge.port.h"
+#include "service/common/http/http.h"
 #include "service/common/types/uuid.h"
 #include "service/modules/edge_node/access/access.service.h"
-#include "service/modules/edge_node/edge_node.entity.h"
-#include "service/modules/edge_node/edge_node.service.h"
+#include "service/modules/edge_node/edge_node.tables.entity.h"
+#include "service/modules/edge_node/expression.internal.h"
 #include "service/modules/edge_node/operations/operations.service.h"
 #include "service/modules/system/outbox/outbox.service.h"
 
@@ -28,8 +31,8 @@ namespace module_pb = ::iot::edge::v1;
 
 using Type = ruvia::db_data_type;
 
-ruvia::task<std::string> EdgeService::dtuChannels(service::middleware::RequestContext& c, std::string_view nodeId) {
-    co_await requireNodeAccess(c, nodeId, "read");
+ruvia::task<std::string> DtuService::dtuChannels(service::middleware::RequestContext& c, std::string_view nodeId) {
+    co_await EdgeAccessService::requireNodeAccess(c, nodeId, "read");
     auto nodeBuilder = db(c).repository<entities::EdgeNodeEntity>().query_builder();
     nodeBuilder.select({ { "capability", booleanText(ruvia::pg_expr::json_get_text(ruvia::db_expr::column(entities::EdgeNodeEntity::column_name<"capability">()), "dtu")) } }).where(ruvia::db_expr::column(entities::EdgeNodeEntity::column_name<"id">()) == ruvia::db_expr::value(nodeId).cast(Type::uuid));
     const auto supported = co_await nodeBuilder.get_scalar<bool>();
@@ -56,9 +59,9 @@ ruvia::task<std::string> EdgeService::dtuChannels(service::middleware::RequestCo
     co_return result + "]}";
 }
 
-ruvia::task<void> EdgeService::saveDtuChannel(service::middleware::RequestContext& c, std::string_view nodeId, const DtuChannelBody& body) {
-    co_await requireNodeAccess(c, nodeId, "write");
-    co_await requireNodeCapability(c, nodeId, "dtu", "DTU 透传");
+ruvia::task<void> DtuService::saveDtuChannel(service::middleware::RequestContext& c, std::string_view nodeId, const DtuChannelBody& body) {
+    co_await EdgeAccessService::requireNodeAccess(c, nodeId, "write");
+    co_await EdgeAccessService::requireNodeCapability(c, nodeId, "dtu", "DTU 透传");
     const auto stringValue = [](const auto& value, std::string_view fallback) {
         return value ? value->view() : fallback;
     };
@@ -68,7 +71,7 @@ ruvia::task<void> EdgeService::saveDtuChannel(service::middleware::RequestContex
     if (!service::common::uuidBytes(channelId, id)) {
         service::common::fail(17003, "通道 ID 无效", 400);
     }
-    config.set_channel_id(binary(id.data(), id.size()));
+    config.set_channel_id(EdgeOperationService::binary(id.data(), id.size()));
     config.set_name(body.get<"name">().view());
     config.set_enabled(body.get<"enabled">());
     config.set_debug_enabled(body.get<"debugEnabled">().value_or(false));
@@ -197,8 +200,8 @@ ruvia::task<void> EdgeService::saveDtuChannel(service::middleware::RequestContex
     }
 }
 
-ruvia::task<void> EdgeService::deleteDtuChannel(service::middleware::RequestContext& c, std::string_view nodeId, std::string_view channelId) {
-    co_await requireNodeAccess(c, nodeId, "write");
+ruvia::task<void> DtuService::deleteDtuChannel(service::middleware::RequestContext& c, std::string_view nodeId, std::string_view channelId) {
+    co_await EdgeAccessService::requireNodeAccess(c, nodeId, "write");
     const auto eventId = co_await db(c).in_transaction([&c, nodeId, channelId](ruvia::db_transaction& transaction) -> ruvia::task<std::string> {
         auto queryBuilder = transaction.repository<entities::EdgeDtuEntity>().delete_builder();
         queryBuilder.where(ruvia::db_expr::column(entities::EdgeDtuEntity::column_name<"node_id">()) == ruvia::db_expr::value(nodeId).cast(Type::uuid)).and_where(ruvia::db_expr::column(entities::EdgeDtuEntity::column_name<"channel_id">()) == ruvia::db_expr::value(channelId).cast(Type::uuid));

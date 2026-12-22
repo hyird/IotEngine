@@ -32,7 +32,7 @@ namespace service::messaging::outbox {
 // - Every Worker maintains its own WorkerSnapshotEntity health lease in Redis.
 // - The coordinator wakes independent delivery lanes on notification, recovery
 //   or a durable deadline. PostgreSQL fences claims across lease handovers.
-class OutboxRuntime final : private OutboxService {
+class OutboxRuntime final : private OutboxProcessor {
   public:
     OutboxRuntime(
         observability::RuntimeDiagnostics& observability,
@@ -40,7 +40,7 @@ class OutboxRuntime final : private OutboxService {
         std::size_t serviceWorkerCount,
         ruvia::db_config database,
         Policy policy = {}
-    ) : OutboxService(observability, collectorWorkerCount, serviceWorkerCount, policy),
+    ) : OutboxProcessor(observability, collectorWorkerCount, serviceWorkerCount, policy),
         database_(std::move(database)) {}
 
     OutboxRuntime(const OutboxRuntime&) = delete;

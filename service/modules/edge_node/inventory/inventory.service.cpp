@@ -1,6 +1,9 @@
+#include "service/modules/edge_node/inventory/inventory.service.h"
+
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -13,17 +16,17 @@
 #include <ruvia/db_query.h>
 #include <ruvia/db_repository.h>
 
-#include "service/common/database/expression.h"
 #include "service/common/edge/edge.message.h"
+#include "service/common/http/http.h"
 #include "service/common/live/live.message.h"
-#include "service/common/types/timestamp.h"
 #include "service/common/types/uuid.h"
-#include "service/common/vpn/vpn.message.h"
 #include "service/middleware/auth.h"
 #include "service/modules/edge_node/access/access.service.h"
 #include "service/modules/edge_node/edge_node.entity.h"
-#include "service/modules/edge_node/edge_node.service.h"
-#include "service/modules/vpn/vpn.service.h"
+#include "service/modules/edge_node/expression.internal.h"
+#include "service/modules/edge_node/network/network.internal.h"
+#include "service/modules/vpn/peer/peer.service.h"
+#include "service/modules/vpn/route/route.service.h"
 #include "service/modules/vpn/vpn.tables.entity.h"
 
 namespace service::edge_node {
@@ -427,30 +430,30 @@ ruvia::task<ruvia::model_boxed_array<TaskDto>> tasks(service::middleware::Reques
 
 } // namespace
 
-ruvia::task<ruvia::model_boxed_array<EdgeNodeDto>> EdgeService::inventory(service::middleware::RequestContext& c) {
+ruvia::task<ruvia::model_boxed_array<EdgeNodeDto>> EdgeInventoryService::inventory(service::middleware::RequestContext& c) {
     auto query = nodeSelect(db(c));
-    co_await applyEdgeNodeScope(c, query);
+    co_await EdgeAccessService::applyEdgeNodeScope(c, query);
     query.order_by(entities::EdgeNodeEntity::column<"sort_order">("node").asc())
         .add_order_by(entities::EdgeNodeEntity::column<"created_at">("node").desc())
         .add_order_by(entities::EdgeNodeEntity::column<"id">("node").asc());
     co_return co_await nodeRows(c, query);
 }
 
-ruvia::task<ruvia::model_boxed_array<EdgeNodeDto>> EdgeService::inventory(service::middleware::RequestContext& c, const service::message::live::ChangeSet::Ids& ids) {
+ruvia::task<ruvia::model_boxed_array<EdgeNodeDto>> EdgeInventoryService::inventory(service::middleware::RequestContext& c, const service::message::live::ChangeSet::Ids& ids) {
     auto query = nodeSelect(db(c));
     const auto values = service::common::changeUuids(ids);
     if (values.empty()) {
         co_return ruvia::model_boxed_array<EdgeNodeDto>{};
     }
     query.where(entities::EdgeNodeEntity::column<"id">("node").in(values));
-    co_await applyEdgeNodeScope(c, query);
+    co_await EdgeAccessService::applyEdgeNodeScope(c, query);
     query.order_by(entities::EdgeNodeEntity::column<"sort_order">("node").asc())
         .add_order_by(entities::EdgeNodeEntity::column<"created_at">("node").desc())
         .add_order_by(entities::EdgeNodeEntity::column<"id">("node").asc());
     co_return co_await nodeRows(c, query);
 }
 
-ruvia::task<std::optional<service::message::live::ChangeSet::Ids>> EdgeService::changedNodeIds(
+ruvia::task<std::optional<service::message::live::ChangeSet::Ids>> EdgeInventoryService::changedNodeIds(
     service::middleware::RequestContext& c,
     const service::message::live::ChangeSet& changes,
     const service::message::live::ChangeSet::Ids& vpnNodes
@@ -488,7 +491,7 @@ ruvia::task<std::optional<service::message::live::ChangeSet::Ids>> EdgeService::
     co_return result;
 }
 
-ruvia::task<service::message::live::ChangeSet::Ids> EdgeService::networkNodes(
+ruvia::task<service::message::live::ChangeSet::Ids> EdgeInventoryService::networkNodes(
     service::middleware::RequestContext& c,
     const service::message::live::ChangeSet::Ids& networks
 ) {
@@ -506,7 +509,7 @@ ruvia::task<service::message::live::ChangeSet::Ids> EdgeService::networkNodes(
     co_return result;
 }
 
-ruvia::task<service::message::live::ChangeSet::Ids> EdgeService::nodeNetworks(
+ruvia::task<service::message::live::ChangeSet::Ids> EdgeInventoryService::nodeNetworks(
     service::middleware::RequestContext& c,
     std::string_view nodeId
 ) {
@@ -519,15 +522,15 @@ ruvia::task<service::message::live::ChangeSet::Ids> EdgeService::nodeNetworks(
     co_return result;
 }
 
-ruvia::task<std::string> EdgeService::vpnState(service::middleware::RequestContext& c, std::string_view nodeId) {
+ruvia::task<std::string> EdgeInventoryService::vpnState(service::middleware::RequestContext& c, std::string_view nodeId) {
     co_await service::middleware::authPort(c).requirePermission(c, c.userId, "iot:vpn:query");
-    co_await requireNodeAccess(c, nodeId, "read");
-    const auto peers = co_await service::vpn::VpnService::peers(c, std::nullopt, nodeId);
-    const auto routes = co_await service::vpn::VpnService::routes(c, std::nullopt, nodeId);
+    co_await EdgeAccessService::requireNodeAccess(c, nodeId, "read");
+    const auto peers = co_await service::vpn::VpnPeerService::list(c, std::nullopt, nodeId);
+    const auto routes = co_await service::vpn::VpnRouteService::list(c, std::nullopt, nodeId);
     co_return "{\"peers\":" + peers + ",\"routes\":" + routes + "}";
 }
 
-ruvia::task<EdgePageDto> EdgeService::list(
+ruvia::task<EdgePageDto> EdgeInventoryService::list(
     service::middleware::RequestContext& c,
     std::int64_t page,
     std::int64_t pageSize,
@@ -543,12 +546,12 @@ ruvia::task<EdgePageDto> EdgeService::list(
     auto countBuilder = db(c).repository<entities::EdgeNodeEntity>().query_builder("node");
     countBuilder.join<entities::EdgeNodeGroupEntity>(ruvia::db_join_type::left, "group_item", entities::EdgeNodeEntity::column<"group_id">("node") == entities::EdgeNodeGroupEntity::column<"id">("group_item"));
     applyNodeFilters(countBuilder, keyword, status, groupId);
-    co_await applyEdgeNodeScope(c, countBuilder);
+    co_await EdgeAccessService::applyEdgeNodeScope(c, countBuilder);
     const auto total = static_cast<std::int64_t>(co_await countBuilder.get_count());
 
     auto query = nodeSelect(db(c));
     applyNodeFilters(query, keyword, status, groupId);
-    co_await applyEdgeNodeScope(c, query);
+    co_await EdgeAccessService::applyEdgeNodeScope(c, query);
     query.order_by(entities::EdgeNodeEntity::column<"sort_order">("node").asc())
         .add_order_by(entities::EdgeNodeEntity::column<"created_at">("node").desc())
         .add_order_by(entities::EdgeNodeEntity::column<"id">("node").asc())
@@ -564,8 +567,8 @@ ruvia::task<EdgePageDto> EdgeService::list(
     co_return result;
 }
 
-ruvia::task<EdgeNodeDto> EdgeService::detail(service::middleware::RequestContext& c, std::string_view id) {
-    co_await requireNodeAccess(c, id, "read");
+ruvia::task<EdgeNodeDto> EdgeInventoryService::detail(service::middleware::RequestContext& c, std::string_view id) {
+    co_await EdgeAccessService::requireNodeAccess(c, id, "read");
     auto query = nodeSelect(db(c));
     query.where(entities::EdgeNodeEntity::column<"id">("node").to_expr() == ruvia::db_expr::value(id).cast(ruvia::db_data_type::uuid))
         .limit(1);

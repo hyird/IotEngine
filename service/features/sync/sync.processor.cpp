@@ -11,6 +11,8 @@
 #include <ruvia/http_error.h>
 
 #include "service/common/http/http.h"
+#include "service/common/messaging/stream.h"
+#include "service/common/telemetry/parsed.message.h"
 #include "service/features/collector/collector.types.h"
 #include "service/features/command/command.processor.h"
 #include "service/features/command/command.types.h"
@@ -213,7 +215,7 @@ ruvia::task<Outcome> write(
     const RuleDefinition& definition,
     const service::message::ParsedDeviceMessage& message,
     const SourceValue& source,
-    const service::command::SubmissionService::PrefetchedTarget& prefetched,
+    const service::command::CommandSubmitter::PrefetchedTarget& prefetched,
     ruvia::stop_token stop,
     const std::unordered_map<std::string, service::configuration::DeviceModel>* preloadedModels = nullptr
 ) {
@@ -237,7 +239,7 @@ ruvia::task<Outcome> write(
         .elements = { { rule.targetPointId, outcome.targetValue } },
     };
     try {
-        const auto commandIds = co_await service::command::SubmissionService::submitInTransaction(context, transaction, submission, prefetched, stop);
+        const auto commandIds = co_await service::command::CommandSubmitter::submitInTransaction(context, transaction, submission, prefetched, stop);
         outcome.commandId = commandIds.empty() ? std::string{} : commandIds.front();
         outcome.status = "SUBMITTED";
     } catch (const service::common::HttpError& error) {
@@ -260,7 +262,7 @@ ruvia::task<void> applyRule(
     ruvia::stop_token stop,
     const std::unordered_map<std::string, service::configuration::DeviceModel>* preloadedModels = nullptr
 ) {
-    const auto prefetched = co_await service::command::SubmissionService::prefetchTarget(context, rule.targetDeviceId);
+    const auto prefetched = co_await service::command::CommandSubmitter::prefetchTarget(context, rule.targetDeviceId);
     const bool submitted = co_await ruvia::db(context, "background").in_transaction([&context, &rule, &message, &value, &prefetched, &stop, preloadedModels](ruvia::db_transaction& transaction) -> ruvia::task<bool> {
         const auto locked = co_await lockRule(transaction, rule.id);
         if (!locked.active) {
@@ -285,7 +287,7 @@ ruvia::task<void> applyRule(
 
 } // namespace
 
-ruvia::task<void> SynchronizationService::synchronize(ruvia::web_worker_context& context, const std::vector<service::message::StreamMessage>& entries, ruvia::stop_token stop) {
+ruvia::task<void> SynchronizationProcessor::synchronize(ruvia::web_worker_context& context, const std::vector<service::message::StreamMessage>& entries, ruvia::stop_token stop) {
     if (entries.empty()) {
         co_return;
     }

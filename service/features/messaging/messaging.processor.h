@@ -8,7 +8,7 @@
 #include <ruvia/task.h>
 #include <ruvia/web_worker.h>
 
-#include "service/common/messaging/envelope.h"
+#include "service/common/messaging/stream.h"
 
 namespace service::messaging::idempotency {
 

@@ -1,18 +1,42 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 
+#include <ruvia/decimal_text.h>
 #include <ruvia/json_value.h>
 #include <ruvia/utf8.h>
 
-#include "service/common/messaging/envelope.h"
+#include "service/common/telemetry/parsed.message.h"
 #include "service/utils/json.h"
 
 namespace service::telemetry::contract {
+
+// 把流条目 ID（<毫秒>-<序号>）转为两段各 20 位补零的文本，字典序与条目顺序一致。
+inline std::string streamSequence(std::string_view entryId) {
+    const auto dash = entryId.find('-');
+    if (dash == std::string_view::npos) {
+        throw std::runtime_error("Invalid stream entry ID");
+    }
+    std::string result(41, '0');
+    result[20] = '-';
+    const auto place = [&result, entryId](std::string_view part, std::size_t end) {
+        const auto value = ruvia::parse_integer<std::uint64_t>(part);
+        if (!value) {
+            throw std::runtime_error("Invalid stream entry ID: " + std::string(entryId));
+        }
+        for (auto remaining = *value; remaining != 0; remaining /= 10) {
+            result[--end] = static_cast<char>('0' + remaining % 10);
+        }
+    };
+    place(entryId.substr(0, dash), 20);
+    place(entryId.substr(dash + 1), 41);
+    return result;
+}
 
 // 只在 valuesJson 含非法 UTF-8 字节时复制修复（sanitizeJsonUtf8）；合法文本只扫描、不复制。
 // Dispatch 复制前调用；消费者对升级前写入、未经修复的副本再调用一次，避免毒消息无限重试。

@@ -16,6 +16,7 @@
 #include "service/features/collector/mqtt/mqtt.types.h"
 #include "service/features/configuration/configuration.types.h"
 #include "service/features/derived/derived.protocol.h"
+#include "service/utils/hex.h"
 
 namespace service::configuration {
 
@@ -167,7 +168,7 @@ inline void decodeSl651Position(collector::ElementDefinition& element, const Ele
         if (element.guideHex.size() != 4 && element.guideHex.size() != 6) {
             throw invalidPosition();
         }
-        const auto guide = service::message::fromHex(element.guideHex);
+        const auto guide = service::utils::fromHex(element.guideHex);
         if (guide.empty() || (guide.front() == 0xff) != (guide.size() == 3)) {
             throw invalidPosition();
         }
@@ -273,7 +274,7 @@ inline void decodeModelElements(DeviceModel& model) {
                 std::ranges::transform(code, code.begin(), [](unsigned char ch) {
                     return ch >= 'a' && ch <= 'f' ? static_cast<char>(ch - 'a' + 'A') : static_cast<char>(ch);
                 });
-                if (model.execution == "edge" && (code.size() != 2 || service::message::fromHex(code).empty())) {
+                if (model.execution == "edge" && (code.size() != 2 || service::utils::fromHex(code).empty())) {
                     throw InvalidSl651Configuration("invalid SL651 function code");
                 }
                 auto& definition = model.functions.emplace_back(FunctionDefinition{ std::move(code), configText(function.get<"name">()), configText(function.get<"dir">()) });

@@ -5,7 +5,7 @@
 #include <stdexcept>
 #include <string_view>
 
-#include "service/common/messaging/envelope.h"
+#include "service/common/telemetry/parsed.message.h"
 #include "service/features/derived/derived.processor.h"
 
 using namespace service::derived;
@@ -57,10 +57,10 @@ int main() {
         const auto combined = orderDerivedPoints(deviceDerived, sources);
         require(combined.size() == 2 && combined[0].id == "converted" && combined[1].id == "combined", "cross-source dependencies must be ordered before device calculations");
         const std::array<std::string_view, 2> sourceTexts{ sources[0].view(), sources[1].view() };
-        const auto prepared = DerivedService::prepare("device", deviceDerived.view(), sourceTexts);
+        const auto prepared = DerivedPointProcessor::prepare("device", deviceDerived.view(), sourceTexts);
         require(prepared && prepared->calculation.definitions().size() == 2 && prepared->inputIds.contains("input"), "device calculation must prepare all source definitions");
         const std::array<std::string_view, 2> changedSources{ sources[0].view(), R"json({"points":[{"id":"input","name":"new"}]})json" };
-        const auto changed = DerivedService::prepare("device", deviceDerived.view(), changedSources);
+        const auto changed = DerivedPointProcessor::prepare("device", deviceDerived.view(), changedSources);
         require(changed && changed->stateKey != prepared->stateKey, "changing a source must isolate prior calculation state");
         const auto historicalInput = [](std::string id, std::string values, std::int64_t at) {
             service::message::ParsedDeviceMessage value;
@@ -75,21 +75,21 @@ int main() {
             historicalInput("a", R"({"register":{"value":12}})", 1000),
             historicalInput("c", R"({"input":{"value":1}})", 3000),
         };
-        auto replayed = DerivedService::replayHistory(*prepared, historical);
+        auto replayed = DerivedPointProcessor::replayHistory(*prepared, historical);
         require(replayed.back().observedAtMs == 3000 && replayed.back().valuesJson.find("\"value\":26") != std::string::npos, "historical calculation uses event time, not reception time");
         const auto stableId = replayed.back().messageId;
         historical.insert(historical.begin() + 1, historicalInput("b", R"({"register":{"value":14}})", 2000));
-        replayed = DerivedService::replayHistory(*prepared, historical);
+        replayed = DerivedPointProcessor::replayHistory(*prepared, historical);
         require(replayed.back().messageId == stableId && replayed.back().valuesJson.find("\"value\":30") != std::string::npos, "late input must repair later chained cross-source results with stable identities");
         require(replayed.back().historyOnly, "historical recomputation cannot update current values or alerts");
-        const auto repeatedHistory = DerivedService::replayHistory(*prepared, historical);
+        const auto repeatedHistory = DerivedPointProcessor::replayHistory(*prepared, historical);
         require(repeatedHistory.size() == replayed.size() && repeatedHistory.back().valuesJson == replayed.back().valuesJson, "history recomputation is independent of prior Redis state and process lifetime");
         State checkpointState;
         const std::vector<service::message::ParsedDeviceMessage> firstPage{ historical.front() };
-        const auto firstHistory = DerivedService::replayHistory(*prepared, firstPage, &checkpointState);
+        const auto firstHistory = DerivedPointProcessor::replayHistory(*prepared, firstPage, &checkpointState);
         auto persistedState = StateCodec::decode(StateCodec::encode(checkpointState));
         const std::vector<service::message::ParsedDeviceMessage> nextPage(historical.begin() + 1, historical.end());
-        const auto incrementalHistory = DerivedService::replayHistory(*prepared, nextPage, &persistedState, &firstPage.back());
+        const auto incrementalHistory = DerivedPointProcessor::replayHistory(*prepared, nextPage, &persistedState, &firstPage.back());
         require(firstHistory.size() + incrementalHistory.size() == repeatedHistory.size() && incrementalHistory.back().valuesJson == repeatedHistory.back().valuesJson && incrementalHistory.back().messageId == repeatedHistory.back().messageId, "durable incremental calculation must match an ordered journal replay after restart");
         Calculation crossSource(combined);
         State crossState;

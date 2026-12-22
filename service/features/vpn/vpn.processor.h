@@ -23,9 +23,9 @@ class web_worker_context;
 namespace service::vpn {
 
 // Hub business operations are independent of the worker task driving deadlines.
-class VpnHubService final {
+class VpnHubProcessor final {
   public:
-    VpnHubService(wireguard::HubConfig fallback, std::string instanceId, service::message::RedisChannelScope channels, bool hubEnabled = true);
+    VpnHubProcessor(wireguard::HubConfig fallback, std::string instanceId, service::message::RedisChannelScope channels, bool hubEnabled = true);
 
     [[nodiscard]] std::string scheduleChannel() const;
 

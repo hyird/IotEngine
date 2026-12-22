@@ -1,3 +1,5 @@
+#include "service/modules/device/history/history.service.h"
+
 #include <array>
 #include <cstdint>
 #include <exception>
@@ -13,8 +15,8 @@
 
 #include "service/common/database/expression.h"
 #include "service/common/http/http.h"
+#include "service/modules/device/access/access.service.h"
 #include "service/modules/device/device.entity.h"
-#include "service/modules/device/device.service.h"
 
 namespace service::device {
 

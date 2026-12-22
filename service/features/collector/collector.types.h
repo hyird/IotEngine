@@ -13,7 +13,7 @@
 #include <utility>
 #include <vector>
 
-#include "service/common/messaging/envelope.h"
+#include "service/common/telemetry/parsed.message.h"
 #include "service/common/telemetry/telemetry.message.h"
 #include "service/features/collector/collector.entity.h"
 

@@ -28,7 +28,7 @@
 
 namespace {
 
-using service::edge::gateway::GatewayService;
+using service::edge::gateway::GatewayProcessor;
 
 void require(bool condition, std::string_view message) {
     if (!condition) {
@@ -247,32 +247,32 @@ void testFirmwareChunks() {
         std::ofstream output(path, std::ios::binary);
         output.write(image.data(), static_cast<std::streamsize>(image.size()));
     }
-    const auto first = GatewayService::readFirmwareChunk(path, image.size(), 0);
+    const auto first = GatewayProcessor::readFirmwareChunk(path, image.size(), 0);
     require(first.error.empty() && !first.eof && first.data.size() == service::edge::gateway::kFirmwareChunkSize, "first firmware WS chunk is invalid");
-    const auto last = GatewayService::readFirmwareChunk(path, image.size(), service::edge::gateway::kFirmwareChunkSize);
+    const auto last = GatewayProcessor::readFirmwareChunk(path, image.size(), service::edge::gateway::kFirmwareChunkSize);
     require(last.error.empty() && last.eof && last.data == std::string(17, 'x'), "last firmware WS chunk is invalid");
-    require(!GatewayService::readFirmwareChunk(path, image.size(), image.size()).error.empty(), "out-of-range firmware WS chunk was accepted");
-    require(!GatewayService::readFirmwareChunk(path, image.size() + 1, 0).error.empty(), "firmware storage size drift was accepted");
+    require(!GatewayProcessor::readFirmwareChunk(path, image.size(), image.size()).error.empty(), "out-of-range firmware WS chunk was accepted");
+    require(!GatewayProcessor::readFirmwareChunk(path, image.size() + 1, 0).error.empty(), "firmware storage size drift was accepted");
 }
 
 void testOwnedFileNames() {
     FirmwareDirectory directory;
     std::string id;
     const auto owned = directory.managed(id);
-    require(GatewayService::managedFirmwareFile(owned, directory.path()), "owned firmware file was not recognized");
-    require(!GatewayService::managedFirmwareFile(directory.path() / (id + ".upload"), directory.path()), "in-progress upload is treated as owned firmware");
-    require(!GatewayService::managedFirmwareFile(directory.path() / "retain.bin", directory.path()), "non-UUID file is treated as owned firmware");
-    require(!GatewayService::managedFirmwareFile(directory.path() / "nested" / (id + ".bin"), directory.path()), "nested file is treated as owned firmware");
+    require(GatewayProcessor::managedFirmwareFile(owned, directory.path()), "owned firmware file was not recognized");
+    require(!GatewayProcessor::managedFirmwareFile(directory.path() / (id + ".upload"), directory.path()), "in-progress upload is treated as owned firmware");
+    require(!GatewayProcessor::managedFirmwareFile(directory.path() / "retain.bin", directory.path()), "non-UUID file is treated as owned firmware");
+    require(!GatewayProcessor::managedFirmwareFile(directory.path() / "nested" / (id + ".bin"), directory.path()), "nested file is treated as owned firmware");
 }
 
 void testCleanupQueries() {
     const auto expired = lowered(test::compileDatabaseStatement([](auto& database) {
-                                     return GatewayService::expiredFirmwareQuery(database);
+                                     return GatewayProcessor::expiredFirmwareQuery(database);
                                  }).sql);
     require(expired.find("not") != std::string::npos && expired.find("exists") != std::string::npos, "expired firmware ignores referencing tasks");
     require(expired.find("limit") == std::string::npos, "unowned records must not starve the per-run removal batch");
     const auto schedule = lowered(test::compileDatabaseStatement([](auto& database) {
-                                      return GatewayService::firmwareCleanupScheduleQuery(database);
+                                      return GatewayProcessor::firmwareCleanupScheduleQuery(database);
                                   }).sql);
     require(schedule.find("left join") != std::string::npos, "records without firmware tasks are not scheduled");
     require(schedule.find("filter") != std::string::npos, "unfinished firmware tasks do not suppress the record deadline");
@@ -289,7 +289,7 @@ void testLostClaimDoesNothing() {
     const auto path = directory.managed(id);
     FirmwareDirectory::write(path, kExpired);
     context.state->expired.emplace_back().set<"id">(id).set<"storage_path">(path.string());
-    const auto result = runTask(GatewayService::cleanupFirmwares<FakeContext, FakePgTransaction>(context, directory.path()));
+    const auto result = runTask(GatewayProcessor::cleanupFirmwares<FakeContext, FakePgTransaction>(context, directory.path()));
     require(!result.claimed && result.removedRecords == 0 && result.removedFiles == 0, "cleanup ran without the claim");
     require(
         context.state->claimLocks == std::vector<std::pair<std::int32_t, std::int32_t>>{ { service::message::lock::kFirmwareStorageClass, service::message::lock::kFirmwareStorageObject } },
@@ -323,7 +323,7 @@ void testClaimedCleanup() {
     state.references.push_back(referenced.string());
     state.watchedAtCommit.push_back(expiredPath);
 
-    const auto result = runTask(GatewayService::cleanupFirmwares<FakeContext, FakePgTransaction>(context, directory.path()));
+    const auto result = runTask(GatewayProcessor::cleanupFirmwares<FakeContext, FakePgTransaction>(context, directory.path()));
     require(result.claimed && result.removedRecords == 1 && result.removedFiles == 1, "claimed cleanup counts changed");
     require(state.removals.size() == 1 && state.removals.front().find(expiredId) != std::string::npos, "only the owned expired record may be deleted");
     require(state.commits == 2 && state.transactions == 2, "record and orphan phases must each commit their own claim");
@@ -342,7 +342,7 @@ void testRemovalBatch() {
         const auto path = directory.managed(id);
         context.state->expired.emplace_back().set<"id">(id).set<"storage_path">(path.string());
     }
-    const auto result = runTask(GatewayService::cleanupFirmwares<FakeContext, FakePgTransaction>(context, directory.path()));
+    const auto result = runTask(GatewayProcessor::cleanupFirmwares<FakeContext, FakePgTransaction>(context, directory.path()));
     require(result.removedRecords == service::edge::gateway::kFirmwareCleanupBatch && context.state->removals.size() == service::edge::gateway::kFirmwareCleanupBatch, "one cleanup run exceeded its record batch");
 }
 
@@ -350,7 +350,7 @@ void testNextDeadline() {
     FirmwareDirectory directory;
     FakeContext context;
     auto& state = *context.state;
-    require(!runTask(GatewayService::nextFirmwareCleanupDelay(context, directory.path())).has_value(), "idle storage produced a cleanup deadline");
+    require(!runTask(GatewayProcessor::nextFirmwareCleanupDelay(context, directory.path())).has_value(), "idle storage produced a cleanup deadline");
 
     std::string id;
     const auto collectable = directory.managed(id);
@@ -360,22 +360,22 @@ void testNextDeadline() {
     state.schedule.emplace_back().set<"storage_path">(collectable.string()).set<"active_tasks">(0).set<"delay_ms">(5000);
     state.schedule.emplace_back().set<"storage_path">(active.string()).set<"active_tasks">(1).set<"delay_ms">(-100);
     state.schedule.emplace_back().set<"storage_path">("/outside/firmware/directory.bin").set<"active_tasks">(0).set<"delay_ms">(-10);
-    auto delay = runTask(GatewayService::nextFirmwareCleanupDelay(context, directory.path()));
+    auto delay = runTask(GatewayProcessor::nextFirmwareCleanupDelay(context, directory.path()));
     require(delay && *delay == std::chrono::milliseconds(5000), "record deadline ignored task activity, ownership or ordering");
 
     const auto recentOrphan = directory.managed(id);
     FirmwareDirectory::write(recentOrphan, kRecent);
     FirmwareDirectory::write(directory.path() / "retain.bin", kExpired);
-    delay = runTask(GatewayService::nextFirmwareCleanupDelay(context, directory.path()));
+    delay = runTask(GatewayProcessor::nextFirmwareCleanupDelay(context, directory.path()));
     require(delay && *delay == std::chrono::milliseconds(5000), "recent orphan or unowned file advanced the deadline");
 
     state.schedule.front().set<"delay_ms">(7200000);
-    delay = runTask(GatewayService::nextFirmwareCleanupDelay(context, directory.path()));
+    delay = runTask(GatewayProcessor::nextFirmwareCleanupDelay(context, directory.path()));
     require(delay && *delay > std::chrono::minutes(29) && *delay <= std::chrono::minutes(30), "orphan deadline is not its modification time plus retention");
 
     const auto expiredOrphan = directory.managed(id);
     FirmwareDirectory::write(expiredOrphan, kExpired);
-    delay = runTask(GatewayService::nextFirmwareCleanupDelay(context, directory.path()));
+    delay = runTask(GatewayProcessor::nextFirmwareCleanupDelay(context, directory.path()));
     require(delay && *delay == std::chrono::milliseconds::zero(), "overdue orphan is not due immediately");
 }
 

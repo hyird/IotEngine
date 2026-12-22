@@ -10,7 +10,6 @@
 #include <ruvia/model_scalars.h>
 
 #include "service/common/edge/edge.message.h"
-#include "service/common/messaging/envelope.h"
 
 namespace service::edge::session_state {
 

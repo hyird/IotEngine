@@ -1,0 +1,30 @@
+#pragma once
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
+
+#include <ruvia/db_query.h>
+#include <ruvia/task.h>
+
+#include "service/middleware/request_context.h"
+#include "service/modules/device/device.types.h"
+
+namespace service::device {
+
+class DeviceHistoryService final {
+  public:
+    struct Page final {
+        std::int64_t page;
+        std::int64_t pageSize;
+    };
+
+    static ruvia::task<std::string> list(service::middleware::RequestContext& c, std::string_view id, const DeviceHistoryQuery& body);
+
+    [[nodiscard]] static ruvia::db_query query(std::string_view deviceId, std::string_view start, std::string_view end, std::optional<Page> page);
+
+    [[nodiscard]] static ruvia::db_expr columnarPointJson(std::string_view alias = "point");
+};
+
+} // namespace service::device

@@ -13,6 +13,7 @@
 #include <ruvia/binary_text_encoding.h>
 #include <ruvia/json_value.h>
 
+#include "service/common/telemetry/parsed.message.h"
 #include "service/common/types/uuid.h"
 #include "service/features/collector/dlt645/dlt645.protocol.h"
 #include "service/features/collector/fins/fins.protocol.h"

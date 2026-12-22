@@ -87,7 +87,7 @@ ruvia::task<void> release(ruvia::upgraded_context& c, const SerialTargetRecord& 
 
 } // namespace
 
-ruvia::task<std::string> Service::executeBrowserOperation(ruvia::upgraded_context& c, std::string_view operation, const service::message::serial_debug::Request& input, ruvia::stop_token stop) {
+ruvia::task<std::string> SerialDebugProcessor::executeBrowserOperation(ruvia::upgraded_context& c, std::string_view operation, const service::message::serial_debug::Request& input, ruvia::stop_token stop) {
     if (stop.stop_requested()) {
         service::common::fail(service::common::kServiceUnavailableErrorCode, "串口操作已取消", 503);
     }
@@ -216,7 +216,7 @@ ruvia::task<std::string> Service::executeBrowserOperation(ruvia::upgraded_contex
     co_return "{}";
 }
 
-ruvia::task<void> Service::saveEvent(ruvia::upgraded_context& c, std::string_view nodeId, std::string_view nodeSession, const wire::SerialDebugEvent& event) {
+ruvia::task<void> SerialDebugProcessor::saveEvent(ruvia::upgraded_context& c, std::string_view nodeId, std::string_view nodeSession, const wire::SerialDebugEvent& event) {
     if (event.session_id().size() != 16 || event.data().size() > 1024 ||
         event.sequence() == 0) {
         co_return;

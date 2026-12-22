@@ -15,8 +15,8 @@
 
 #include "service/common/edge/edge.message.h"
 #include "service/common/live/live.message.h"
-#include "service/common/messaging/envelope.h"
 #include "service/common/messaging/redis_scope.h"
+#include "service/common/messaging/stream.h"
 #include "service/common/types/uuid.h"
 #include "service/features/edge/session/session.entity.h"
 #include "service/features/edge/stream.protocol.h"

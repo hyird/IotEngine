@@ -3,6 +3,8 @@
 #include <ruvia/timeout_duration.h>
 
 #include "service/common/edge/edge.message.h"
+#include "service/common/messaging/envelope.h"
+#include "service/common/telemetry/parsed.message.h"
 #include "service/features/edge/acquisition/acquisition.processor.h"
 #include "service/features/edge/stream.protocol.h"
 
@@ -152,7 +154,7 @@ auto ProjectionRuntime::acquire(ruvia::web_worker_context& context, ReadSet& rea
     reads.streams.push_back(reads.current.stream);
     co_await adoptDeadStreams(redis, reads);
     co_await service::utils::redis::ensureGroup(redis, reads.current.stream, kIngressGroup);
-    co_await ProjectionService::initialize(context);
+    co_await EdgeProjector::initialize(context);
     reads.nextDiscovery = std::chrono::steady_clock::now();
 }
 
@@ -316,10 +318,10 @@ auto ProjectionRuntime::projectBatch(ruvia::web_worker_context& context, ReadSet
             const auto nodeId = message.get("node_id");
             if (!nodeId.empty()) {
                 cancelDerivedExpiries(nodeId);
-                co_await ProjectionService::refreshMetadata(context, state_, nodeId);
+                co_await EdgeProjector::refreshMetadata(context, state_, nodeId);
             }
         } else if (kind == service::edge::projector_stream::kIngressKind) {
-            co_await ProjectionService::project(context, state_, message.get("wire"), message.get("received_at_ms"), projected);
+            co_await EdgeProjector::project(context, state_, message.get("wire"), message.get("received_at_ms"), projected);
         }
     }
     if (leaseLost_.load()) {
@@ -386,7 +388,7 @@ auto ProjectionRuntime::markLeaseLost(ruvia::web_worker_context& context) noexce
         return;
     }
     try {
-        ProjectionService::failWorker(context, diagnostics_);
+        EdgeProjector::failWorker(context, diagnostics_);
     } catch (const std::exception& error) {
         LOG_WARN << "edge projector worker failure update failed: " << error.what();
     } catch (...) {

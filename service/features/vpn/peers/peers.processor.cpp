@@ -399,7 +399,7 @@ ruvia::task<wireguard::RuntimeStatus> applyHub(Context& context, const std::opti
         // configuration is disabled. Never acknowledge an unknown interface.
         std::optional<wireguard::HubConfig> removalConfig;
         if (!enabled) {
-            removalConfig = co_await VpnHubKeyService::loadOrInitialize(context, fallback);
+            removalConfig = co_await VpnHubKeyStore::loadOrInitialize(context, fallback);
         }
         if (!removalConfig) {
             co_return wireguard::RuntimeStatus{ .supported = true,

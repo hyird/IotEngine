@@ -4,6 +4,9 @@
 #include <exception>
 #include <utility>
 
+#include "service/common/messaging/envelope.h"
+#include "service/common/messaging/stream.h"
+#include "service/common/telemetry/parsed.message.h"
 #include "service/common/types/uuid.h"
 #include "service/features/derived/derived.processor.h"
 #include "service/utils/log.h"
@@ -12,10 +15,10 @@
 
 namespace service::collector {
 
-CollectorDerivedService::CollectorDerivedService(ruvia::redis_executor redis, service::common::UuidV7State& uuidState, const common::WorkerIdentity& identity)
+CollectorDerivedProcessor::CollectorDerivedProcessor(ruvia::redis_executor redis, service::common::UuidV7State& uuidState, const common::WorkerIdentity& identity)
     : redis_(std::move(redis)), uuidState_(uuidState), identity_(identity) {}
 
-void CollectorDerivedService::reload(const RuntimeSnapshot& snapshot) {
+void CollectorDerivedProcessor::reload(const RuntimeSnapshot& snapshot) {
     std::map<std::string, Entry, std::less<>> next;
     for (const auto& device : snapshot.devices) {
         if (device.calculationConfig.empty()) {
@@ -27,7 +30,7 @@ void CollectorDerivedService::reload(const RuntimeSnapshot& snapshot) {
             continue;
         }
         try {
-            if (auto prepared = service::derived::DerivedService::prepare(device.id, device.calculationConfig)) {
+            if (auto prepared = service::derived::DerivedPointProcessor::prepare(device.id, device.calculationConfig)) {
                 next.insert_or_assign(device.id, Entry{ std::make_shared<const service::derived::DeviceCalculation>(std::move(*prepared)), ++revision_ });
             }
         } catch (const std::exception& error) {
@@ -37,7 +40,7 @@ void CollectorDerivedService::reload(const RuntimeSnapshot& snapshot) {
     calculations_ = std::move(next);
 }
 
-ruvia::task<CollectorDerivedService::Outcome> CollectorDerivedService::append(message::ParsedDeviceMessage& parsed) {
+ruvia::task<CollectorDerivedProcessor::Outcome> CollectorDerivedProcessor::append(message::ParsedDeviceMessage& parsed) {
     const auto current = calculations_.find(parsed.deviceId);
     if (current == calculations_.end()) {
         (void)co_await utils::redis::add(redis_, identity_.channels, message::parsedStream(), message::parsedFields(parsed), 10000);
@@ -45,11 +48,11 @@ ruvia::task<CollectorDerivedService::Outcome> CollectorDerivedService::append(me
     }
     // 持有本次使用的解析结果；等待 Redis 期间快照更新不会使其失效。
     const auto entry = current->second;
-    const auto result = co_await service::derived::DerivedService::append(redis_, identity_.channels, *entry.calculation, parsed);
+    const auto result = co_await service::derived::DerivedPointProcessor::append(redis_, identity_.channels, *entry.calculation, parsed);
     co_return Outcome{ result.nextDeadline, entry.revision };
 }
 
-ruvia::task<CollectorDerivedService::Outcome> CollectorDerivedService::expire(const DeviceDefinition& device, std::string_view connectionId, std::optional<std::uint64_t> revision) {
+ruvia::task<CollectorDerivedProcessor::Outcome> CollectorDerivedProcessor::expire(const DeviceDefinition& device, std::string_view connectionId, std::optional<std::uint64_t> revision) {
     const auto current = calculations_.find(device.id);
     if (current == calculations_.end() || (revision && current->second.revision != *revision)) {
         co_return Outcome{};
@@ -73,7 +76,7 @@ ruvia::task<CollectorDerivedService::Outcome> CollectorDerivedService::expire(co
     parsed.valuesJson = "{\"values\":{}}";
     Outcome outcome{ .revision = entry.revision };
     try {
-        const auto result = co_await service::derived::DerivedService::append(redis_, identity_.channels, *entry.calculation, parsed, true);
+        const auto result = co_await service::derived::DerivedPointProcessor::append(redis_, identity_.channels, *entry.calculation, parsed, true);
         outcome.nextDeadline = result.nextDeadline;
     } catch (const std::exception& error) {
         LOG_WARN << "[Collector] derived_expiry_failed: " << error.what();

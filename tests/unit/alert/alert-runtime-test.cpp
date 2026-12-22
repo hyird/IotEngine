@@ -25,7 +25,7 @@ void expectInvalidConditions(std::string_view raw, const char* message) {
 
 int main() {
     try {
-        const auto sql = service::alert::AlertEvaluationService::evaluationTailForTest();
+        const auto sql = service::alert::AlertEvaluator::evaluationTailForTest();
         require(sql.find("^[0-9]{1,10}$") != std::string::npos, "offline duration must be guarded before casting");
         require(sql.find("^-?[0-9]+([.][0-9]+)?$") != std::string::npos, "numeric conditions must be guarded before casting");
         require(sql.find("^([0-9]|[1-5][0-9]|6[0-2])$") != std::string::npos, "bit index must be bounded before shifting");

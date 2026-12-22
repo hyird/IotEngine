@@ -2,7 +2,6 @@
 
 #include "service/common/alert/alert.message.h"
 #include "service/common/live/live.port.h"
-#include "service/common/messaging/envelope.h"
 #include "service/common/telemetry/telemetry.message.h"
 #include "service/features/alert/alert.processor.h"
 #include "service/utils/consumer_notifications.h"
@@ -82,7 +81,7 @@ ruvia::task<void> AlertRuntime::consumeTelemetry(ruvia::web_worker_context& cont
                             break;
                         }
                         // Commit the complete evaluation before acknowledging it.
-                        co_await AlertEvaluationService::evaluateTelemetry(context, batch.messages);
+                        co_await AlertEvaluator::evaluateTelemetry(context, batch.messages);
                         co_await service::utils::redis::acknowledgeAndDeleteMany(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, batch.stream, kTelemetryGroup, batch.messages);
                     }
                 } catch (const std::exception& error) {
@@ -118,7 +117,7 @@ ruvia::task<void> AlertRuntime::maintain(ruvia::web_worker_context& context, ser
         "iot:v3:startup:alert:" + identity.instanceId,
         [](ruvia::web_worker_context& workerContext) -> ruvia::task<void> {
             co_await metadata::refresh(workerContext);
-            co_await AlertEvaluationService::drainOutbox(workerContext);
+            co_await AlertEvaluator::drainOutbox(workerContext);
         }
     );
     std::optional<std::int64_t> deadline;
@@ -147,7 +146,7 @@ ruvia::task<void> AlertRuntime::maintain(ruvia::web_worker_context& context, ser
                         const auto nowMs = co_await service::utils::redis::clockMilliseconds(redis);
                         if (*deadline <= nowMs) {
                             // The shared deadline queue atomically claims each due member.
-                            co_await AlertEvaluationService::evaluateOfflineDue(context);
+                            co_await AlertEvaluator::evaluateOfflineDue(context);
                             scheduleChanged = true;
                             continue;
                         }

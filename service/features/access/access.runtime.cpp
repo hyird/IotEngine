@@ -2,6 +2,7 @@
 
 #include "service/common/live/live.port.h"
 #include "service/common/messaging/envelope.h"
+#include "service/common/messaging/stream.h"
 #include "service/common/types/timestamp.h"
 #include "service/common/types/uuid.h"
 #include "service/features/access/access.processor.h"
@@ -82,7 +83,7 @@ ruvia::task<void> DeliveryRuntime::run(ruvia::web_worker_context& context, utils
                         break;
                     }
                     LOG_WARN << "open access delivery retry failed: " << error.what();
-                    retryAt = ruvia::deadline_after(delivery::DeliveryService::kRetryInitialDelay);
+                    retryAt = ruvia::deadline_after(delivery::DeliveryProcessor::kRetryInitialDelay);
                 }
             }
             // 即使重试积压，也让新事件和结果每轮都有消费机会。
@@ -274,7 +275,7 @@ ruvia::task<void> DeliveryRuntime::deliverEvents(
     }
     const auto catalog = co_await delivery::loadCatalog(context, deviceIds);
     const auto realtimeMap =
-        co_await delivery::DeliveryService::loadRealtimeDataBatch(context, realtimeDeviceIds, catalog);
+        co_await delivery::DeliveryProcessor::loadRealtimeDataBatch(context, realtimeDeviceIds, catalog);
     std::string firstError;
     while (!stop.stop_requested()) {
         std::vector<DeviceEventQueue*> selected;
@@ -361,8 +362,8 @@ ruvia::task<void> DeliveryRuntime::deliver(
     if (targetEntry == device->second.targets.end()) {
         co_return;
     }
-    const auto delivery = co_await delivery::DeliveryService::buildDelivery(context, message, device->second, &realtimeMap);
-    const auto targets = co_await delivery::DeliveryService::initialTargets(context, delivery, targetEntry->second);
+    const auto delivery = co_await delivery::DeliveryProcessor::buildDelivery(context, message, device->second, &realtimeMap);
+    const auto targets = co_await delivery::DeliveryProcessor::initialTargets(context, delivery, targetEntry->second);
     for (std::size_t offset = 0; offset < targets.size() && !stop.stop_requested(); offset += kTargetConcurrency) {
         const auto end = std::min(targets.size(), offset + kTargetConcurrency);
         ruvia::task_group scope(context.worker());
@@ -454,7 +455,7 @@ ruvia::task<void> DeliveryRuntime::attemptTarget(ruvia::web_worker_context& cont
                 "HTTP " + std::to_string(response.status) + " " + service::utils::sanitize(response.body, 500);
         }
     }
-    co_await delivery::DeliveryService::enqueueResult(context, target, delivery, response, success, token, previousAttempts);
+    co_await delivery::DeliveryProcessor::enqueueResult(context, target, delivery, response, success, token, previousAttempts);
 }
 
 ruvia::task<DeliveryRuntime::RetryDeadline> DeliveryRuntime::runDueRetries(
@@ -462,7 +463,7 @@ ruvia::task<DeliveryRuntime::RetryDeadline> DeliveryRuntime::runDueRetries(
     DeliveryClient& http,
     ruvia::stop_token stop
 ) {
-    const auto claim = co_await delivery::DeliveryService::claimRetries(context);
+    const auto claim = co_await delivery::DeliveryProcessor::claimRetries(context);
     if (claim.records.empty()) {
         if (claim.wait) {
             co_return ruvia::deadline_after(*claim.wait);
@@ -511,7 +512,7 @@ ruvia::task<void> DeliveryRuntime::retryTarget(
     ruvia::stop_token stop
 ) {
     const auto* target = currentTarget(catalog, record);
-    if (co_await delivery::DeliveryService::prepareRetry(context, record, token, target != nullptr)) {
+    if (co_await delivery::DeliveryProcessor::prepareRetry(context, record, token, target != nullptr)) {
         co_await attemptTarget(context, http, *target, record.delivery, stop, token, record.attempts);
     }
 }

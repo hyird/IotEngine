@@ -13,8 +13,9 @@
 #include <ruvia/redis_executor.h>
 #include <ruvia/task.h>
 
-#include "service/common/messaging/envelope.h"
+#include "service/common/collector/protocol_task.h"
 #include "service/common/messaging/redis_scope.h"
+#include "service/common/telemetry/parsed.message.h"
 #include "service/common/types/uuid.h"
 #include "service/features/collector/engine/engine.types.h"
 #include "service/features/packet_log/packet_log.types.h"
@@ -22,9 +23,9 @@
 namespace service::collector {
 
 // 本 Worker 的报文诊断与调试业务；借用的快照、索引与连接状态始终由所属 Worker 更新。
-class CollectorPacketService final {
+class CollectorPacketProcessor final {
   public:
-    CollectorPacketService(std::size_t workerIndex, const std::shared_ptr<const RuntimeSnapshot>& snapshot, const std::map<std::string, ProtocolConnectionInfo, std::less<>>& connections, const std::map<std::string, std::set<std::string>, std::less<>>& routes);
+    CollectorPacketProcessor(std::size_t workerIndex, const std::shared_ptr<const RuntimeSnapshot>& snapshot, const std::map<std::string, ProtocolConnectionInfo, std::less<>>& connections, const std::map<std::string, std::set<std::string>, std::less<>>& routes);
 
     [[nodiscard]] const LinkDefinition* findLink(std::string_view linkId) const noexcept;
 

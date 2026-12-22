@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { serialPayloadHex } from '../../../web/pages/edge_node/edge_node.service';
+import { serialPayloadHex } from '../../../web/pages/edge_node/debug/serial.service';
 import { serialSettingsSchema } from '../../../web/pages/edge_node/edge_node.schema';
 
 test('serial HEX preserves binary bytes and ignores only whitespace', () => {

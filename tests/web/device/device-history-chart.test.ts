@@ -1,12 +1,12 @@
 import { describe, expect, test } from 'bun:test';
+import type { Device } from '../../../web/pages/device/device.types';
+import { buildHistoryPointColumns } from '../../../web/pages/device/history/history_points';
 import {
     buildHistoryChartSeries,
-    buildHistoryPointColumns,
     getDefaultHistoryChartKeys,
     getHistoryChartPoints,
     getHistoryChartValue,
-} from '../../../web/pages/device/device.service';
-import type { Device } from '../../../web/pages/device/device.types';
+} from '../../../web/pages/device/history/history_series';
 
 const element = (values: Partial<Device.Element> & Pick<Device.Element, 'id' | 'name'>) =>
     ({ value: null, ...values }) as Device.Element;

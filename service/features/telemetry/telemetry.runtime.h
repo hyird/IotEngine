@@ -16,7 +16,6 @@
 #include <ruvia/web_worker.h>
 #include <ruvia/worker_timer.h>
 
-#include "service/common/messaging/envelope.h"
 #include "service/common/messaging/redis_scope.h"
 #include "service/common/worker/identity.h"
 #include "service/features/telemetry/telemetry.processor.h"

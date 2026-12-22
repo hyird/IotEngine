@@ -1,0 +1,39 @@
+#pragma once
+
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include <ruvia/context.h>
+#include <ruvia/task.h>
+
+#include "service/middleware/live/live.channel.h"
+#include "service/middleware/live/live.collection.h"
+#include "service/modules/device/device.types.h"
+
+namespace service::device {
+
+// The request coroutine owns this query until serveLiveDynamic has stopped using its channels.
+class DeviceLiveQuery final {
+  public:
+    ruvia::task<void> serve(ruvia::context& c, const DeviceEventsQuery& events) &;
+
+    static ruvia::task<void> updateScope(ruvia::context& c, const DeviceSessionParams& params, const DeviceEventsScopeBody& body);
+
+  private:
+    std::vector<service::middleware::LiveChannel> channels(std::string_view debugDeviceId, std::string_view commandIds);
+
+    service::middleware::LiveCollection devices_;
+    service::middleware::LiveCollection realtime_;
+    std::string debugDeviceId_;
+    std::string commandIds_;
+    bool debugAuthorized_{};
+};
+
+class ModbusDeviceLiveQuery final {
+  public:
+    static ruvia::task<void> serve(ruvia::context& c, const ModbusDevicesQuery& query);
+    static ruvia::task<void> serveCommands(ruvia::context& c, const ModbusCommandEventsQuery& query);
+};
+
+} // namespace service::device

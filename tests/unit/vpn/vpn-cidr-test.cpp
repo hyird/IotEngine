@@ -85,9 +85,9 @@ int main() {
 
     std::string privateKey;
     std::string publicKey;
-    require(service::vpn::VpnHubKeyService::generateKeyPair(privateKey, publicKey) && wg::validManagedKey(privateKey), "Hub key pair generation");
+    require(service::vpn::VpnHubKeyStore::generateKeyPair(privateKey, publicKey) && wg::validManagedKey(privateKey), "Hub key pair generation");
     std::string derivedPublicKey;
-    require(service::vpn::VpnHubKeyService::derivePublicKey(privateKey, derivedPublicKey) && derivedPublicKey == publicKey, "Hub public key derivation");
+    require(service::vpn::VpnHubKeyStore::derivePublicKey(privateKey, derivedPublicKey) && derivedPublicKey == publicKey, "Hub public key derivation");
 
 #ifdef __linux__
     const service::vpn::wireguard::HubConfig absentHub{

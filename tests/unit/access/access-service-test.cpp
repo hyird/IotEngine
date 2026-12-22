@@ -3,9 +3,7 @@
 #include <string>
 
 #include "service/common/security/secret_key.h"
-#include "service/modules/open_access/open_access.service.h"
-
-#include "tests/fixtures/database/database.fixture.h"
+#include "service/modules/open_access/external/history.service.h"
 
 namespace {
 
@@ -16,18 +14,14 @@ void require(bool condition, const char* message) {
 }
 
 void requirePublicHistoryQueryShape() {
-    const auto statement = test::compileDatabaseStatement([](auto& database) {
-        return service::open_access::AccessService::publicHistoryQuery(
-            database,
-            "00000000-0000-0000-0000-000000000001",
-            "2026-01-01T00:00:00Z",
-            "2026-01-02T00:00:00Z",
-            20,
-            40,
-            3
-        );
-    });
-    const auto& sql = statement.sql;
+    const auto sql = service::open_access::ExternalHistoryService::query(
+                         "00000000-0000-0000-0000-000000000001",
+                         "2026-01-01T00:00:00Z",
+                         "2026-01-02T00:00:00Z",
+                         { 3, 20, 40 }
+    )
+                         .compile(ruvia::db_driver::postgresql)
+                         .take_sql();
     for (const auto* fragment : { "device_data_acquisition", "device_data", "value_type", "value_bool", "to_jsonb", "jsonb_build_object", "iot_utc_timestamp", "deleted_at" }) {
         require(sql.find(fragment) != std::string::npos, "public device history SQL lost columnar schema or /api output shape");
     }

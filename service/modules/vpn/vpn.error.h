@@ -11,9 +11,7 @@ inline constexpr std::int64_t kNotFoundErrorCode{ 21004 };
 inline constexpr std::int64_t kRuntimeUnavailableErrorCode{ 21005 };
 inline constexpr std::int64_t kConfigCorruptedErrorCode{ 21006 };
 inline constexpr std::int64_t kLeaseConflictErrorCode{ 21007 };
-inline constexpr std::int64_t kEdgeBridgeUnsupportedErrorCode{ 21008 };
 inline constexpr std::int64_t kRegistrationRevokedErrorCode{ 21009 };
-inline constexpr std::int64_t kSubnetExhaustedErrorCode{ 21010 };
 inline constexpr std::int64_t kPermissionDeniedErrorCode{ 21011 };
 
 } // namespace service::vpn

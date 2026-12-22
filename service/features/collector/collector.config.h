@@ -7,7 +7,7 @@
 
 #include <ruvia/decimal_text.h>
 
-#include "service/common/messaging/envelope.h"
+#include "service/common/messaging/stream.h"
 #include "service/features/collector/collector.types.h"
 
 namespace service::collector {

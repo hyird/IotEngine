@@ -16,7 +16,7 @@
 #include <ruvia/model_schema.h>
 
 #include "service/common/edge/edge.message.h"
-#include "service/common/messaging/envelope.h"
+#include "service/common/telemetry/defaults.h"
 
 namespace service::edge::persistence {
 

@@ -10,8 +10,8 @@
 #include <ruvia/redis_executor.h>
 #include <ruvia/task.h>
 
-#include "service/common/messaging/envelope.h"
 #include "service/common/messaging/redis_scope.h"
+#include "service/common/messaging/stream.h"
 #include "service/features/collector/collector.types.h"
 
 namespace service::collector {
@@ -22,7 +22,7 @@ struct DeviceRouteOwner final {
     std::string instanceId;
 };
 
-class CollectorStateService final {
+class CollectorStateProcessor final {
   public:
     static ruvia::task<DeviceRouteOwner> bindRoute(const ruvia::redis_executor& redis, const message::RedisChannelScope& scope, const ProtocolAction& action, std::uint64_t sessionEpoch, std::size_t workerIndex, std::string_view workerInstanceId, std::string linkId, std::string_view instanceId);
 

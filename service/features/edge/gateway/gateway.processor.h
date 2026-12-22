@@ -39,7 +39,7 @@ class SessionDispatcher;
 
 namespace service::edge::gateway {
 
-class GatewayService final {
+class GatewayProcessor final {
   public:
     static std::uint64_t newSessionEpoch();
 

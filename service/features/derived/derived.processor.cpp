@@ -10,6 +10,8 @@
 #include <ruvia/model_json.h>
 
 #include "service/common/messaging/redis_scope.h"
+#include "service/common/messaging/stream.h"
+#include "service/common/telemetry/parsed.message.h"
 #include "service/common/telemetry/telemetry.message.h"
 #include "service/features/derived/derived.entity.h"
 #include "service/utils/json.h"
@@ -161,7 +163,7 @@ ruvia::task<Result> appendMultipleSources(const ruvia::redis_executor& redis, co
 }
 } // namespace
 
-std::optional<DeviceCalculation> DerivedService::prepare(std::string_view deviceId, std::string_view configuration, std::span<const std::string_view> sources, std::string_view snapshotDigest) {
+std::optional<DeviceCalculation> DerivedPointProcessor::prepare(std::string_view deviceId, std::string_view configuration, std::span<const std::string_view> sources, std::string_view snapshotDigest) {
     const auto parsed = ruvia::json_value::parse(configuration);
     if (!parsed.has_value()) {
         return std::nullopt;
@@ -195,7 +197,7 @@ std::optional<DeviceCalculation> DerivedService::prepare(std::string_view device
     };
 }
 
-ruvia::task<Result> DerivedService::append(const ruvia::redis_executor& redis, const service::message::RedisChannelScope& scope, const DeviceCalculation& device, message::ParsedDeviceMessage& message, bool expiration, bool deduplicate) {
+ruvia::task<Result> DerivedPointProcessor::append(const ruvia::redis_executor& redis, const service::message::RedisChannelScope& scope, const DeviceCalculation& device, message::ParsedDeviceMessage& message, bool expiration, bool deduplicate) {
     if (device.multipleSources) {
         co_return co_await appendMultipleSources(redis, scope, device, message, expiration, deduplicate);
     }
@@ -294,7 +296,7 @@ ruvia::task<Result> DerivedService::append(const ruvia::redis_executor& redis, c
     );
 }
 
-std::vector<message::ParsedDeviceMessage> DerivedService::replayHistory(const DeviceCalculation& device, const std::vector<message::ParsedDeviceMessage>& inputs, State* persisted, const message::ParsedDeviceMessage* preceding) {
+std::vector<message::ParsedDeviceMessage> DerivedPointProcessor::replayHistory(const DeviceCalculation& device, const std::vector<message::ParsedDeviceMessage>& inputs, State* persisted, const message::ParsedDeviceMessage* preceding) {
     State fresh;
     auto& state = persisted ? *persisted : fresh;
     std::vector<message::ParsedDeviceMessage> result;

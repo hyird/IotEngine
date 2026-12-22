@@ -8,11 +8,12 @@
 #include "service/common/database/advisory_lock.h"
 #include "service/common/gb28181/gb28181.message.h"
 #include "service/common/messaging/redis_scope.h"
+#include "service/common/messaging/stream.h"
 #include "service/features/live/live.processor.h"
 
 namespace service::gb28181 {
 
-ruvia::task<void> GbControlService::cancelControlAtDeadline(
+ruvia::task<void> GbControlProcessor::cancelControlAtDeadline(
     const ruvia::worker_ref& worker,
     std::chrono::steady_clock::time_point deadline,
     ruvia::stop_source& expired,
@@ -24,19 +25,19 @@ ruvia::task<void> GbControlService::cancelControlAtDeadline(
     }
 }
 
-ruvia::task<bool> GbProjectionService::configuredEnabled(const ruvia::redis_executor& redis) {
+ruvia::task<bool> GbProjector::configuredEnabled(const ruvia::redis_executor& redis) {
     const auto value = co_await redis.hget(service::message::gb28181::kStateKey, service::message::gb28181::kStateEnabledField);
     co_return value&& ConfigProjectionRecord::flag(std::string_view(*value));
 }
 
-ruvia::task<ConfigProjectionRecord> GbProjectionService::loadState(const ruvia::redis_executor& redis) {
+ruvia::task<ConfigProjectionRecord> GbProjector::loadState(const ruvia::redis_executor& redis) {
     co_return ConfigProjectionRecord::decode(
         co_await service::utils::redis::hashEntries(redis, service::message::gb28181::kStateKey)
     );
 }
 
 ruvia::task<std::optional<std::chrono::milliseconds>>
-GbProjectionService::expireDueOwners(ruvia::web_worker_context& context) {
+GbProjector::expireDueOwners(ruvia::web_worker_context& context) {
     const auto claim = co_await claimDueOwners(ruvia::redis(context));
     for (const auto& owner : claim.owners) {
         const auto member = control_protocol::stream::parseOwnerDeadlineMember(owner.member);
@@ -52,7 +53,7 @@ GbProjectionService::expireDueOwners(ruvia::web_worker_context& context) {
         } catch (const std::exception& error) {
             // The claim keeps the member until its processing deadline, so
             // the next claimer retries this aggregate.
-            LOG_WARN << "[GB28181][GbProjectionService] owner expiry failed, member="
+            LOG_WARN << "[GB28181][GbProjector] owner expiry failed, member="
                      << owner.member << ": " << error.what();
         }
     }
@@ -62,7 +63,7 @@ GbProjectionService::expireDueOwners(ruvia::web_worker_context& context) {
     co_return std::chrono::milliseconds(std::max<std::int64_t>(0, *claim.next - claim.now));
 }
 
-ruvia::task<void> GbProjectionService::seedOwnerDeadlines(ruvia::web_worker_context& context) {
+ruvia::task<void> GbProjector::seedOwnerDeadlines(ruvia::web_worker_context& context) {
     ruvia::redis_set_options options;
     options.condition_ = ruvia::redis_set_condition::if_absent;
     options.expiration_ = ruvia::redis_set_expiration::expires_after(std::chrono::hours(24));
@@ -102,7 +103,7 @@ ruvia::task<void> GbProjectionService::seedOwnerDeadlines(ruvia::web_worker_cont
     (void)co_await ruvia::redis(context).template command<std::int64_t>(std::vector<std::string_view>(arguments.begin(), arguments.end()));
 }
 
-ruvia::task<DueOwnerClaim> GbProjectionService::claimDueOwners(const ruvia::redis_executor& redis) {
+ruvia::task<DueOwnerClaim> GbProjector::claimDueOwners(const ruvia::redis_executor& redis) {
     const auto limit = std::to_string(kOwnerExpiryBatch);
     const std::string_view keys[]{ control_protocol::stream::kOwnerDeadlines };
     const std::string_view arguments[]{ control_protocol::stream::kOwnerPrefix, limit, kOwnerExpiryProcessingMs };
@@ -135,7 +136,7 @@ ruvia::task<DueOwnerClaim> GbProjectionService::claimDueOwners(const ruvia::redi
     co_return claim;
 }
 
-ruvia::task<void> GbProjectionService::completeOwnerExpiry(const ruvia::redis_executor& redis, const DueOwner& owner) {
+ruvia::task<void> GbProjector::completeOwnerExpiry(const ruvia::redis_executor& redis, const DueOwner& owner) {
     const std::string_view keys[]{ control_protocol::stream::kOwnerDeadlines };
     const std::string_view arguments[]{ owner.member, owner.score };
     static const ruvia::redis_script script{ kCompleteOwnerExpiryScript };
@@ -145,7 +146,7 @@ ruvia::task<void> GbProjectionService::completeOwnerExpiry(const ruvia::redis_ex
     }
 }
 
-ruvia::task<GbProjectionService::OwnerObservation> GbProjectionService::observeOwner(ruvia::web_worker_context& context, std::string_view identity, bool online, std::string_view token) {
+ruvia::task<GbProjector::OwnerObservation> GbProjector::observeOwner(ruvia::web_worker_context& context, std::string_view identity, bool online, std::string_view token) {
     using Fence = persistence::OwnerFenceEntity;
     OwnerObservation observation{ service::utils::nextUuid(context.worker_state<common::UuidV7State>()) };
     co_await ruvia::db(context).in_transaction([identity, &observation](ruvia::db_transaction& transaction) -> ruvia::task<void> {
@@ -159,7 +160,7 @@ ruvia::task<GbProjectionService::OwnerObservation> GbProjectionService::observeO
     co_return observation;
 }
 
-ruvia::task<bool> GbProjectionService::consumeObservation(ruvia::db_transaction& transaction, std::string_view identity, const OwnerObservation& observation) {
+ruvia::task<bool> GbProjector::consumeObservation(ruvia::db_transaction& transaction, std::string_view identity, const OwnerObservation& observation) {
     using Fence = persistence::OwnerFenceEntity;
     const auto result = co_await transaction.repository<Fence>().delete_by(Fence::column<"identity">() == identity && Fence::column<"ticket">() == std::string_view(observation.ticket));
     if (!result.affected_rows()) {
@@ -168,7 +169,7 @@ ruvia::task<bool> GbProjectionService::consumeObservation(ruvia::db_transaction&
     co_return observation.matches;
 }
 
-ruvia::task<void> GbProjectionService::releaseUnownedDevice(ruvia::web_worker_context& context, std::string id) {
+ruvia::task<void> GbProjector::releaseUnownedDevice(ruvia::web_worker_context& context, std::string id) {
     const auto observed = co_await observeOwner(context, id);
     const bool released = co_await ruvia::db(context).in_transaction([&id, &observed](ruvia::db_transaction& transaction) -> ruvia::task<bool> {
         if (!co_await consumeObservation(transaction, id, observed)) {
@@ -191,7 +192,7 @@ ruvia::task<void> GbProjectionService::releaseUnownedDevice(ruvia::web_worker_co
     }
 }
 
-ruvia::task<void> GbProjectionService::releaseUnownedStream(ruvia::web_worker_context& context, const media::StreamStatus& target) {
+ruvia::task<void> GbProjector::releaseUnownedStream(ruvia::web_worker_context& context, const media::StreamStatus& target) {
     const auto& app = target.app;
     const auto& stream = target.stream;
     const auto& schema = target.schema;
@@ -218,7 +219,7 @@ ruvia::task<void> GbProjectionService::releaseUnownedStream(ruvia::web_worker_co
     }
 }
 
-ruvia::db_expr GbProjectionService::projectionCursor(
+ruvia::db_expr GbProjector::projectionCursor(
     std::string_view streamMessageId
 ) {
     const auto messageId = ruvia::db_expr::value(streamMessageId);
@@ -229,7 +230,7 @@ ruvia::db_expr GbProjectionService::projectionCursor(
     return ((milliseconds * radix) + sequence);
 }
 
-ruvia::task<bool> GbProjectionService::applyDeviceProjection(
+ruvia::task<bool> GbProjector::applyDeviceProjection(
     ruvia::web_worker_context& context,
     const device::Device& device,
     device::DeviceChangeSet changes,
@@ -332,7 +333,7 @@ ruvia::task<bool> GbProjectionService::applyDeviceProjection(
     co_return result != ProjectionResult::OwnerChanged;
 }
 
-ruvia::task<bool> GbProjectionService::applyStreamProjection(
+ruvia::task<bool> GbProjector::applyStreamProjection(
     ruvia::web_worker_context& context,
     const media::StreamStatus& stream,
     std::string_view ownerToken,
@@ -381,13 +382,13 @@ ruvia::task<bool> GbProjectionService::applyStreamProjection(
     co_return result != ProjectionResult::OwnerChanged;
 }
 
-void GbControlService::requireEnabled(bool enabled) {
+void GbControlProcessor::requireEnabled(bool enabled) {
     if (!enabled) {
         service::common::fail(23002, "GB28181 功能未启用", 404);
     }
 }
 
-ruvia::task<void> GbControlService::publishControlCommand(
+ruvia::task<void> GbControlProcessor::publishControlCommand(
     const ruvia::redis_executor& redis,
     const service::message::RedisChannelScope& scope,
     const std::string& controlKey,
@@ -412,7 +413,7 @@ ruvia::task<void> GbControlService::publishControlCommand(
     }
 }
 
-ruvia::task<ControlClaimResult> GbControlService::claimControlExecution(
+ruvia::task<ControlClaimResult> GbControlProcessor::claimControlExecution(
     const ruvia::redis_executor& redis,
     const std::string& ownerKey,
     const std::string& claimKey,
@@ -430,7 +431,7 @@ ruvia::task<ControlClaimResult> GbControlService::claimControlExecution(
     co_return static_cast<ControlClaimResult>(claimed.integer());
 }
 
-ruvia::task<bool> GbControlService::controlCancelled(
+ruvia::task<bool> GbControlProcessor::controlCancelled(
     const ruvia::redis_executor& redis,
     const std::string& cancelKey
 ) {
@@ -438,15 +439,15 @@ ruvia::task<bool> GbControlService::controlCancelled(
     co_return static_cast<bool>(cancelled);
 }
 
-ruvia::task<void> GbControlService::ensureCollectorStream(const ruvia::redis_executor& redis, std::string_view stream, std::string_view group) {
+ruvia::task<void> GbControlProcessor::ensureCollectorStream(const ruvia::redis_executor& redis, std::string_view stream, std::string_view group) {
     co_await service::utils::redis::ensureGroup(redis, stream, group, kCollectorStreamTtl);
 }
 
-ruvia::task<void> GbControlService::refreshCollectorStream(const ruvia::redis_executor& redis, std::string_view stream) {
+ruvia::task<void> GbControlProcessor::refreshCollectorStream(const ruvia::redis_executor& redis, std::string_view stream) {
     (void)co_await redis.expire(stream, kCollectorStreamTtl);
 }
 
-ruvia::task<ProjectionPublishResult> GbControlService::publishProjection(
+ruvia::task<ProjectionPublishResult> GbControlProcessor::publishProjection(
     const ruvia::redis_executor& redis,
     const service::message::RedisChannelScope& scope,
     const std::string& projectionId,
@@ -470,7 +471,7 @@ ruvia::task<ProjectionPublishResult> GbControlService::publishProjection(
     co_return parseProjectionPublishResult(published);
 }
 
-ruvia::task<std::optional<bool>> GbControlService::projectionReceipt(
+ruvia::task<std::optional<bool>> GbControlProcessor::projectionReceipt(
     const ruvia::redis_executor& redis,
     std::string_view projectionId
 ) {
@@ -484,7 +485,7 @@ ruvia::task<std::optional<bool>> GbControlService::projectionReceipt(
     co_return std::string_view(*done) == "1";
 }
 
-ProjectionPublishResult GbControlService::parseProjectionPublishResult(const ruvia::redis_value& reply) {
+ProjectionPublishResult GbControlProcessor::parseProjectionPublishResult(const ruvia::redis_value& reply) {
     if (reply.kind() != ruvia::redis_value::kind_type::array ||
         reply.array().size() != 2 ||
         !reply.array()[0].is_string() ||
@@ -502,7 +503,7 @@ ProjectionPublishResult GbControlService::parseProjectionPublishResult(const ruv
     return result;
 }
 
-ruvia::task<std::optional<ControlResultRecord>> GbControlService::loadControlResult(
+ruvia::task<std::optional<ControlResultRecord>> GbControlProcessor::loadControlResult(
     const ruvia::redis_executor& redis,
     std::string_view key
 ) {
@@ -513,7 +514,7 @@ ruvia::task<std::optional<ControlResultRecord>> GbControlService::loadControlRes
     co_return ControlResultRecord::decode(*value);
 }
 
-ruvia::task<bool> GbControlService::claimOwnerLease(const ruvia::redis_executor& connection, const service::message::RedisChannelScope& scope, std::string_view key, std::string_view token, std::string_view previousToken, std::string_view deadlineMember) {
+ruvia::task<bool> GbControlProcessor::claimOwnerLease(const ruvia::redis_executor& connection, const service::message::RedisChannelScope& scope, std::string_view key, std::string_view token, std::string_view previousToken, std::string_view deadlineMember) {
     const auto redis = connection.with_options({ .timeout_ = std::chrono::seconds(3) });
     const auto wakeChannel = service::message::wake::channel(scope, service::message::wake::kGb28181Owners);
     const std::string_view keys[]{ key, control_protocol::stream::kOwnerDeadlines, wakeChannel };
@@ -531,7 +532,7 @@ ruvia::task<bool> GbControlService::claimOwnerLease(const ruvia::redis_executor&
     co_return reply.integer() == 1;
 }
 
-ruvia::task<bool> GbControlService::renewOwnerLease(const ruvia::redis_executor& connection, std::string_view key, std::string_view token, std::string_view deadlineMember) {
+ruvia::task<bool> GbControlProcessor::renewOwnerLease(const ruvia::redis_executor& connection, std::string_view key, std::string_view token, std::string_view deadlineMember) {
     const auto redis = connection.with_options({ .timeout_ = std::chrono::seconds(3) });
     const std::string_view keys[]{ key, control_protocol::stream::kOwnerDeadlines };
     const std::string_view arguments[]{ token, kOwnerLeaseMs, deadlineMember };
@@ -543,7 +544,7 @@ ruvia::task<bool> GbControlService::renewOwnerLease(const ruvia::redis_executor&
     co_return reply.integer() == 1;
 }
 
-ruvia::task<void> GbControlService::releaseOwnerLease(const ruvia::redis_executor& connection, std::string_view key, std::string_view token, std::string_view settledMember) {
+ruvia::task<void> GbControlProcessor::releaseOwnerLease(const ruvia::redis_executor& connection, std::string_view key, std::string_view token, std::string_view settledMember) {
     const auto redis = connection.with_options({ .timeout_ = std::chrono::seconds(3) });
     const std::string_view keys[]{ key, control_protocol::stream::kOwnerDeadlines };
     const std::string_view arguments[]{ token, settledMember };
@@ -555,7 +556,7 @@ ruvia::task<void> GbControlService::releaseOwnerLease(const ruvia::redis_executo
     co_return;
 }
 
-ruvia::task<void> GbControlService::publishReplyAndAcknowledge(
+ruvia::task<void> GbControlProcessor::publishReplyAndAcknowledge(
     const ruvia::redis_executor& redis,
     const service::message::RedisChannelScope& scope,
     std::string_view replyTopic,
@@ -582,7 +583,7 @@ ruvia::task<void> GbControlService::publishReplyAndAcknowledge(
     co_return;
 }
 
-ruvia::task<void> GbControlService::markControlCancelled(const ruvia::redis_executor& redis, std::string_view cancelKey) {
+ruvia::task<void> GbControlProcessor::markControlCancelled(const ruvia::redis_executor& redis, std::string_view cancelKey) {
     ruvia::redis_set_options options;
     options.expiration_ =
         ruvia::redis_set_expiration::expires_after(std::chrono::minutes(10));
@@ -590,7 +591,7 @@ ruvia::task<void> GbControlService::markControlCancelled(const ruvia::redis_exec
     co_return;
 }
 
-ruvia::task<std::optional<std::string>> GbControlService::ownerTokenFor(const ruvia::redis_executor& redis, std::string_view key) {
+ruvia::task<std::optional<std::string>> GbControlProcessor::ownerTokenFor(const ruvia::redis_executor& redis, std::string_view key) {
     const auto value = co_await redis.get(key);
     if (!value) {
         co_return std::nullopt;
@@ -598,7 +599,7 @@ ruvia::task<std::optional<std::string>> GbControlService::ownerTokenFor(const ru
     co_return std::optional<std::string>(std::string(*value));
 }
 
-ruvia::task<void> GbControlService::markProjectionDoneAndAcknowledge(
+ruvia::task<void> GbControlProcessor::markProjectionDoneAndAcknowledge(
     const ruvia::redis_executor& redis,
     const service::message::RedisChannelScope& scope,
     std::string_view stream,

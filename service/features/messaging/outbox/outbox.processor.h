@@ -15,11 +15,11 @@
 
 namespace service::messaging::outbox {
 
-class OutboxService {
+class OutboxProcessor {
   protected:
     using Clock = std::chrono::steady_clock;
 
-    OutboxService(observability::RuntimeDiagnostics& diagnostics, std::size_t collectors, std::size_t workers, Policy policy)
+    OutboxProcessor(observability::RuntimeDiagnostics& diagnostics, std::size_t collectors, std::size_t workers, Policy policy)
         : observability_(diagnostics), collectorWorkerCount_(collectors), serviceWorkerCount_(workers), policy_(policy) {}
 
     enum class Lane : std::int32_t { Business,

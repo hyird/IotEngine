@@ -2,6 +2,8 @@
 
 #include <ruvia/operation_options.h>
 
+#include "service/common/telemetry/parsed.message.h"
+
 namespace service::collector::s7 {
 
 auto Session::decodeRead(const DeviceDefinition& device, std::span<const std::uint8_t> requestWire, std::span<const std::uint8_t> responseWire) -> std::string {

@@ -36,22 +36,22 @@ namespace service::vpn {
 // Live claims and deadlines survive takeover; only startup deduplication is instance-local.
 constexpr std::string_view kHubScheduleKey{ "iot:vpn:hub:schedule:v2" };
 
-VpnHubService::VpnHubService(wireguard::HubConfig fallback, std::string instanceId, service::message::RedisChannelScope channels, bool hubEnabled)
+VpnHubProcessor::VpnHubProcessor(wireguard::HubConfig fallback, std::string instanceId, service::message::RedisChannelScope channels, bool hubEnabled)
     : fallback_(std::move(fallback)), instanceId_(std::move(instanceId)), channels_(channels), hubEnabled_(hubEnabled) {}
 
-std::string VpnHubService::scheduleChannel() const {
+std::string VpnHubProcessor::scheduleChannel() const {
     return channels_.name({ "vpn:hub:schedule:changed" });
 }
 
-ruvia::task<void> VpnHubService::initialize(ruvia::web_worker_context& context) {
+ruvia::task<void> VpnHubProcessor::initialize(ruvia::web_worker_context& context) {
     return updateSchedule(context, "initialize");
 }
 
-ruvia::task<void> VpnHubService::scheduleImmediate(ruvia::web_worker_context& context) {
+ruvia::task<void> VpnHubProcessor::scheduleImmediate(ruvia::web_worker_context& context) {
     return updateSchedule(context, "trigger");
 }
 
-ruvia::task<std::optional<std::chrono::milliseconds>> VpnHubService::nextDeadline(ruvia::web_worker_context& context) {
+ruvia::task<std::optional<std::chrono::milliseconds>> VpnHubProcessor::nextDeadline(ruvia::web_worker_context& context) {
     const std::string_view keys[]{ kHubScheduleKey };
     static const ruvia::redis_script script{ persistence::kHubScheduleReadScript };
     const auto reply = co_await ruvia::redis(context).eval_script(script, keys);
@@ -67,7 +67,7 @@ ruvia::task<std::optional<std::chrono::milliseconds>> VpnHubService::nextDeadlin
     co_return std::chrono::milliseconds(std::max(std::int64_t{ 0 }, snapshot.deadlineMs - snapshot.redisNowMs));
 }
 
-ruvia::task<void> VpnHubService::executeDue(ruvia::web_worker_context& context, ruvia::stop_token stop) {
+ruvia::task<void> VpnHubProcessor::executeDue(ruvia::web_worker_context& context, ruvia::stop_token stop) {
     if (stop.stop_requested()) {
         co_return;
     }
@@ -78,7 +78,7 @@ ruvia::task<void> VpnHubService::executeDue(ruvia::web_worker_context& context, 
 }
 
 template <typename Context>
-ruvia::task<std::string> VpnHubService::claim(Context& context, bool dueOnly, ruvia::stop_token stop) {
+ruvia::task<std::string> VpnHubProcessor::claim(Context& context, bool dueOnly, ruvia::stop_token stop) {
     const auto channel = scheduleChannel();
     const std::string_view keys[]{ kHubScheduleKey, channel };
     auto owner = service::utils::nextUuid(context.template worker_state<service::common::UuidV7State>());
@@ -127,7 +127,7 @@ ruvia::task<std::string> VpnHubService::claim(Context& context, bool dueOnly, ru
     service::common::fail(21005, "VPN Hub reconciliation unavailable", 503);
 }
 
-ruvia::task<void> VpnHubService::queueEdgeConfig(ruvia::context& context, std::string_view peerId, std::string_view actorId, ruvia::stop_token stop) {
+ruvia::task<void> VpnHubProcessor::queueEdgeConfig(ruvia::context& context, std::string_view peerId, std::string_view actorId, ruvia::stop_token stop) {
     if (stop.stop_requested()) {
         service::common::fail(service::common::kServiceUnavailableErrorCode, "VPN background operation cancelled", 503);
     }
@@ -140,7 +140,7 @@ ruvia::task<void> VpnHubService::queueEdgeConfig(ruvia::context& context, std::s
     }
 }
 
-ruvia::task<void> VpnHubService::syncEdgeRoutes(ruvia::context& context, const service::message::vpn::EdgeRouteSync& request, ruvia::stop_token stop) {
+ruvia::task<void> VpnHubProcessor::syncEdgeRoutes(ruvia::context& context, const service::message::vpn::EdgeRouteSync& request, ruvia::stop_token stop) {
     if (stop.stop_requested()) {
         service::common::fail(service::common::kServiceUnavailableErrorCode, "VPN background operation cancelled", 503);
     }
@@ -154,7 +154,7 @@ ruvia::task<void> VpnHubService::syncEdgeRoutes(ruvia::context& context, const s
 }
 
 template <typename Context>
-ruvia::task<service::message::vpn::RuntimeStatus> VpnHubService::reconcileStatus(Context& context, ruvia::stop_token stop) {
+ruvia::task<service::message::vpn::RuntimeStatus> VpnHubProcessor::reconcileStatus(Context& context, ruvia::stop_token stop) {
     if (stop.stop_requested()) {
         service::common::fail(service::common::kServiceUnavailableErrorCode, "VPN background operation cancelled", 503);
     }
@@ -171,7 +171,7 @@ ruvia::task<service::message::vpn::RuntimeStatus> VpnHubService::reconcileStatus
     co_return status;
 }
 
-ruvia::task<void> VpnHubService::notifyEdgeCapability(ruvia::web_worker_context& context, const service::message::vpn::EdgeCapability& request, ruvia::stop_token stop) {
+ruvia::task<void> VpnHubProcessor::notifyEdgeCapability(ruvia::web_worker_context& context, const service::message::vpn::EdgeCapability& request, ruvia::stop_token stop) {
     if (stop.stop_requested()) {
         service::common::fail(service::common::kServiceUnavailableErrorCode, "VPN background operation cancelled", 503);
     }
@@ -188,7 +188,7 @@ ruvia::task<void> VpnHubService::notifyEdgeCapability(ruvia::web_worker_context&
     }
 }
 
-ruvia::task<void> VpnHubService::notifyEdgeConfigResult(ruvia::web_worker_context& context, const service::message::vpn::EdgeConfigResult& request, ruvia::stop_token stop) {
+ruvia::task<void> VpnHubProcessor::notifyEdgeConfigResult(ruvia::web_worker_context& context, const service::message::vpn::EdgeConfigResult& request, ruvia::stop_token stop) {
     if (stop.stop_requested()) {
         service::common::fail(service::common::kServiceUnavailableErrorCode, "VPN background operation cancelled", 503);
     }
@@ -205,7 +205,7 @@ ruvia::task<void> VpnHubService::notifyEdgeConfigResult(ruvia::web_worker_contex
 }
 
 template <typename Context>
-ruvia::task<void> VpnHubService::updateSchedule(Context& context, std::string_view action, std::string_view owner, std::optional<std::int64_t> desktop, bool requireOwnership) {
+ruvia::task<void> VpnHubProcessor::updateSchedule(Context& context, std::string_view action, std::string_view owner, std::optional<std::int64_t> desktop, bool requireOwnership) {
     const auto startup = action == "initialize" ? "iot:vpn:hub:startup:" + instanceId_ : std::string{};
     const auto channel = scheduleChannel();
     const auto deadline = desktop ? std::to_string(*desktop) : std::string{};
@@ -224,7 +224,7 @@ ruvia::task<void> VpnHubService::updateSchedule(Context& context, std::string_vi
 }
 
 // Even on a dispatch failure the Hub must withdraw suspended routes.
-ruvia::task<void> VpnHubService::activateEdge(ruvia::web_worker_context& context, std::string_view nodeId, std::string_view publicKey, std::string_view sessionEpoch) {
+ruvia::task<void> VpnHubProcessor::activateEdge(ruvia::web_worker_context& context, std::string_view nodeId, std::string_view publicKey, std::string_view sessionEpoch) {
     const auto lease = co_await redis(context).get(service::message::edge::sessionKey(nodeId));
     const auto session = lease ? service::edge::session_state::parse(*lease) : std::nullopt;
     if (!session || std::to_string(session->epoch) != sessionEpoch) {
@@ -241,7 +241,7 @@ ruvia::task<void> VpnHubService::activateEdge(ruvia::web_worker_context& context
 }
 
 template <typename Context>
-ruvia::task<wireguard::RuntimeStatus> VpnHubService::reconcile(Context& context, ruvia::stop_token stop, edge_config::Delivery delivery, bool dueOnly) {
+ruvia::task<wireguard::RuntimeStatus> VpnHubProcessor::reconcile(Context& context, ruvia::stop_token stop, edge_config::Delivery delivery, bool dueOnly) {
     const auto owner = co_await claim(context, dueOnly, stop);
     if (owner.empty()) {
         co_return wireguard::RuntimeStatus{};
@@ -257,7 +257,7 @@ ruvia::task<wireguard::RuntimeStatus> VpnHubService::reconcile(Context& context,
         const wireguard::KernelReservation reservation;
         std::optional<wireguard::HubConfig> config;
         if (hubEnabled_) {
-            config = co_await VpnHubKeyService::loadOrInitialize(context, fallback_);
+            config = co_await VpnHubKeyStore::loadOrInitialize(context, fallback_);
         }
         if (config) {
             const auto handshakes = (co_await ruvia::run_blocking_joined(
@@ -289,7 +289,7 @@ ruvia::task<wireguard::RuntimeStatus> VpnHubService::reconcile(Context& context,
     co_return result;
 }
 
-template ruvia::task<service::message::vpn::RuntimeStatus> VpnHubService::reconcileStatus(ruvia::context&, ruvia::stop_token);
-template ruvia::task<service::message::vpn::RuntimeStatus> VpnHubService::reconcileStatus(ruvia::web_worker_context&, ruvia::stop_token);
+template ruvia::task<service::message::vpn::RuntimeStatus> VpnHubProcessor::reconcileStatus(ruvia::context&, ruvia::stop_token);
+template ruvia::task<service::message::vpn::RuntimeStatus> VpnHubProcessor::reconcileStatus(ruvia::web_worker_context&, ruvia::stop_token);
 
 } // namespace service::vpn

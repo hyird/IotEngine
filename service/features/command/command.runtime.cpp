@@ -1,7 +1,7 @@
 #include "service/features/command/command.runtime.h"
 
 #include "service/common/live/live.port.h"
-#include "service/common/messaging/envelope.h"
+#include "service/common/messaging/stream.h"
 #include "service/features/command/command.processor.h"
 #include "service/utils/consumer_notifications.h"
 #include "service/utils/log.h"
@@ -59,8 +59,8 @@ ruvia::task<void> CommandProcessingRuntime::run(ruvia::web_worker_context& conte
                 try {
                     if (checkDispatch || (dispatchAt && std::chrono::steady_clock::now() >= *dispatchAt)) {
                         checkDispatch = false;
-                        co_await CommandDispatchService::dispatch(context);
-                        const auto delay = co_await CommandDispatchService::nextDispatchDelay(context);
+                        co_await CommandDispatchProcessor::dispatch(context);
+                        const auto delay = co_await CommandDispatchProcessor::nextDispatchDelay(context);
                         dispatchAt = delay ? std::optional(ruvia::deadline_after(*delay)) : std::nullopt;
                     }
                     auto batches = co_await utils::redis::consumeGroup(
@@ -80,7 +80,7 @@ ruvia::task<void> CommandProcessingRuntime::run(ruvia::web_worker_context& conte
                         &checkDispatch
                     );
                     for (const auto& batch : batches) {
-                        co_await CommandResultService::project(context, batch.messages);
+                        co_await CommandResultProcessor::project(context, batch.messages);
                         co_await utils::redis::acknowledgeAndDeleteMany(redis, identity.channels, batch.stream, kGroup, batch.messages);
                     }
                 } catch (const std::exception& error) {

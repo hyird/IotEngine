@@ -10,8 +10,8 @@
 #include <ruvia/redis_executor.h>
 #include <ruvia/task.h>
 
-#include "service/common/messaging/envelope.h"
 #include "service/common/messaging/redis_scope.h"
+#include "service/common/messaging/stream.h"
 #include "service/features/messaging/messaging.types.h"
 #include "service/utils/redis.h"
 

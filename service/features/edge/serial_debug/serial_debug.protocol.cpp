@@ -9,7 +9,6 @@
 #include <ruvia/model_json.h>
 
 #include "service/common/edge/edge.message.h"
-#include "service/common/messaging/envelope.h"
 
 namespace service::edge::serial_debug {
 

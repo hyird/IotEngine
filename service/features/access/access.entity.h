@@ -13,7 +13,6 @@
 #include <ruvia/redis_executor.h>
 
 #include "service/common/access/access.message.h"
-#include "service/common/messaging/envelope.h"
 #include "service/common/telemetry/telemetry.message.h"
 #include "service/features/access/access.types.h"
 #include "service/utils/json.h"

@@ -9,6 +9,9 @@
 
 #include <ruvia/stop_token.h>
 
+#include "service/common/messaging/envelope.h"
+#include "service/common/messaging/stream.h"
+#include "service/common/telemetry/parsed.message.h"
 #include "service/common/types/uuid.h"
 #include "service/features/configuration/configuration.processor.h"
 #include "service/features/live/live.processor.h"
@@ -20,7 +23,7 @@
 namespace service::alert {
 
 #ifdef IOT_ENGINE_TESTING
-std::string AlertEvaluationService::evaluationTailForTest() {
+std::string AlertEvaluator::evaluationTailForTest() {
     ruvia::db_query query;
     appendEvaluation(query);
     const auto statement = query.compile(ruvia::db_driver::postgresql, ruvia::db_parameter_mode::literal);
@@ -28,7 +31,7 @@ std::string AlertEvaluationService::evaluationTailForTest() {
 }
 #endif
 
-void AlertEvaluationService::appendEvaluation(Query& query) {
+void AlertEvaluator::appendEvaluation(Query& query) {
     using Rule = service::alert::entities::AlertRuleEntity;
     Query numbers;
     const auto duration = conditionText("duration");
@@ -80,15 +83,15 @@ void AlertEvaluationService::appendEvaluation(Query& query) {
     query.with("conditions", conditions).with("evaluated", evaluated).select({ ruvia::db_expr::column("input_sequence"), (ruvia::db_expr::column(Rule::column<"id">().name())).cast(Type::text).as("id"), ruvia::db_expr::column(Rule::column<"name">().name()), ruvia::db_expr::column(Rule::column<"severity">().name()), (ruvia::db_expr::column(Rule::column<"device_id">().name())).cast(Type::text).as("device_id"), ruvia::db_expr::coalesce({ ruvia::db_expr::column("device_code"), ruvia::db_expr::value("") }).as("device_code"), ruvia::db_expr::column("matched"), ruvia::db_expr::column(Rule::column<"silence_duration">().name()), ruvia::db_expr::column(Rule::column<"recovery_condition">().name()), ruvia::db_expr::column(Rule::column<"recovery_wait_seconds">().name()), (ruvia::db_expr::coalesce({ ruvia::db_expr::column("data"), (ruvia::db_expr::value("{}")).cast(Type::jsonb) })).cast(Type::text).as("data") }).from("evaluated").add_order_by(ruvia::db_expr::column("input_sequence")).add_order_by(ruvia::db_expr::column(Rule::column<"id">().name()));
 }
 
-ruvia::db_expr AlertEvaluationService::sampleValue(std::string_view column) {
+ruvia::db_expr AlertEvaluator::sampleValue(std::string_view column) {
     return ruvia::pg_expr::json_get_text(ruvia::pg_expr::binary(ruvia::pg_expr::json_get(ruvia::db_expr::table_column("samples", column), "values"), ruvia::pg_binary_operator::json_get, conditionText("elementKey")), "value");
 }
 
-ruvia::db_expr AlertEvaluationService::conditionText(std::string_view key) {
+ruvia::db_expr AlertEvaluator::conditionText(std::string_view key) {
     return ruvia::pg_expr::json_get_text(ruvia::db_expr::table_column("condition", "value"), key);
 }
 
-ruvia::db_query AlertEvaluationService::telemetryEvaluationQuery(const std::vector<const service::message::ParsedDeviceMessage*>& messages, const std::vector<std::string_view>& previousData) {
+ruvia::db_query AlertEvaluator::telemetryEvaluationQuery(const std::vector<const service::message::ParsedDeviceMessage*>& messages, const std::vector<std::string_view>& previousData) {
     ruvia::db_query input;
     for (std::size_t i = 0; i < messages.size(); ++i) {
         input.values({ (ruvia::db_expr::value(static_cast<std::int64_t>(i))).cast(Type::big_int), (ruvia::db_expr::value(messages[i]->messageId)).cast(Type::uuid), (ruvia::db_expr::value(messages[i]->deviceId)).cast(Type::uuid), (ruvia::db_expr::value(messages[i]->valuesJson)).cast(Type::jsonb), (ruvia::db_expr::value(previousData[i])).cast(Type::jsonb), (ruvia::db_expr::value(messages[i]->observedAtMs)).cast(Type::big_int) });
@@ -111,7 +114,7 @@ ruvia::db_query AlertEvaluationService::telemetryEvaluationQuery(const std::vect
     return query;
 }
 
-ruvia::db_query AlertEvaluationService::offlineEvaluationQuery(const std::set<std::string, std::less<>>& ruleIds) {
+ruvia::db_query AlertEvaluator::offlineEvaluationQuery(const std::set<std::string, std::less<>>& ruleIds) {
     ruvia::db_query requested;
     for (const auto& id : ruleIds) {
         requested.values({ (ruvia::db_expr::value(id)).cast(Type::uuid) });
@@ -134,7 +137,7 @@ ruvia::db_query AlertEvaluationService::offlineEvaluationQuery(const std::set<st
     return query;
 }
 
-ruvia::task<void> AlertEvaluationService::drainOutbox(ruvia::web_worker_context& context) {
+ruvia::task<void> AlertEvaluator::drainOutbox(ruvia::web_worker_context& context) {
     using Outbox = service::alert::persistence::AlertEventOutboxEntity;
     // Concurrent drains share the event's durable ID; the publication script
     // admits it only once. Delete only after successful publication.
@@ -162,7 +165,7 @@ ruvia::task<void> AlertEvaluationService::drainOutbox(ruvia::web_worker_context&
 }
 
 ruvia::task<void>
-AlertEvaluationService::applyBatch(ruvia::web_worker_context& context, const std::vector<Evaluation>& evaluations, std::size_t begin, std::size_t end) {
+AlertEvaluator::applyBatch(ruvia::web_worker_context& context, const std::vector<Evaluation>& evaluations, std::size_t begin, std::size_t end) {
     if (begin >= end) {
         co_return;
     }
@@ -320,7 +323,7 @@ AlertEvaluationService::applyBatch(ruvia::web_worker_context& context, const std
     co_await publishOutboxRows(context, backgroundDb, events);
 }
 
-AlertEvaluationService::Evaluation AlertEvaluationService::evaluation(
+AlertEvaluator::Evaluation AlertEvaluator::evaluation(
     persistence::RuleEvaluation&& row,
     std::string recordId,
     std::int64_t occurredAtMs,
@@ -346,7 +349,7 @@ AlertEvaluationService::Evaluation AlertEvaluationService::evaluation(
 }
 
 ruvia::task<void>
-AlertEvaluationService::applyEvaluations(ruvia::web_worker_context& context, const std::vector<Evaluation>& evaluations) {
+AlertEvaluator::applyEvaluations(ruvia::web_worker_context& context, const std::vector<Evaluation>& evaluations) {
     constexpr std::size_t kBatchSize = 256;
     for (std::size_t begin = 0; begin < evaluations.size(); begin += kBatchSize) {
         co_await applyBatch(context, evaluations, begin, std::min(begin + kBatchSize, evaluations.size()));
@@ -354,7 +357,7 @@ AlertEvaluationService::applyEvaluations(ruvia::web_worker_context& context, con
 }
 
 ruvia::task<void>
-AlertEvaluationService::evaluateOfflineDue(ruvia::web_worker_context& context) {
+AlertEvaluator::evaluateOfflineDue(ruvia::web_worker_context& context) {
     const auto now = service::message::utcNowMilliseconds();
     const auto due = co_await metadata::dueOffline(ruvia::redis(context), now);
     if (due.empty()) {
@@ -383,7 +386,7 @@ AlertEvaluationService::evaluateOfflineDue(ruvia::web_worker_context& context) {
     co_await metadata::removeOfflineDeadlines(ruvia::redis(context), due);
 }
 
-ruvia::task<void> AlertEvaluationService::evaluateSamples(
+ruvia::task<void> AlertEvaluator::evaluateSamples(
     ruvia::web_worker_context& context,
     const std::vector<const service::message::ParsedDeviceMessage*>& messages,
     const std::vector<std::string>& previousData,
@@ -441,7 +444,7 @@ ruvia::task<void> AlertEvaluationService::evaluateSamples(
     co_await drainOutbox(context);
 }
 
-ruvia::task<std::vector<std::string>> AlertEvaluationService::recordInputBatch(
+ruvia::task<std::vector<std::string>> AlertEvaluator::recordInputBatch(
     ruvia::web_worker_context& context,
     const std::vector<const service::message::ParsedDeviceMessage*>& values
 ) {
@@ -487,7 +490,7 @@ ruvia::task<std::vector<std::string>> AlertEvaluationService::recordInputBatch(
     co_return previous;
 }
 
-ruvia::task<void> AlertEvaluationService::evaluateTelemetry(ruvia::web_worker_context& context, const std::vector<service::message::StreamMessage>& entries) {
+ruvia::task<void> AlertEvaluator::evaluateTelemetry(ruvia::web_worker_context& context, const std::vector<service::message::StreamMessage>& entries) {
     if (entries.empty()) {
         co_return;
     }

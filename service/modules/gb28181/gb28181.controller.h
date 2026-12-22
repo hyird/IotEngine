@@ -1,16 +1,19 @@
 #pragma once
 
+#include <utility>
+
 #include <ruvia/controller.h>
 #include <ruvia/model_binding.h>
 #include <ruvia/model_json.h>
 
 #include "service/common/http/http.h"
-#include "service/common/live/live.message.h"
 #include "service/middleware/auth.h"
-#include "service/middleware/live.h"
+#include "service/middleware/live/live.stream.h"
 #include "service/middleware/permission.h"
 #include "service/modules/gb28181/gb28181.service.h"
 #include "service/modules/gb28181/gb28181.types.h"
+#include "service/modules/gb28181/live/live.query.h"
+#include "service/utils/text.h"
 
 namespace service::gb28181 {
 class Gb28181Controller final {
@@ -40,15 +43,7 @@ class Gb28181Controller final {
     }
 
     ruvia::task<void> devicesEvents(ruvia::context& c) {
-        std::vector<service::middleware::LiveChannel> channels;
-        channels.push_back({ "snapshot", { std::string(service::message::live::topic::kGb28181) }, [](service::middleware::RequestContext& request) -> ruvia::task<std::string> {
-                                // 连接建立后权限仍可能被撤销，每次事件查询前重新校验。
-                                co_await service::middleware::requirePermission(request, "iot:gb28181:query");
-                                auto result = co_await Gb28181Service::devices(request);
-                                co_return service::middleware::modelJson(service::common::ok<GbDeviceListResponse>(std::move(result)));
-                            },
-                             {} });
-        co_await service::middleware::serveLive(service::middleware::EventStreamRequest{ c }, service::middleware::requireAuth(c).userId, std::move(channels), [&c] {
+        co_await service::middleware::serveLive(service::middleware::EventStreamRequest{ c }, service::middleware::requireAuth(c).userId, GbDeviceLiveQuery::channels(), [&c] {
             (void)service::middleware::requireAuth(c);
         });
     }

@@ -23,11 +23,11 @@
 
 namespace service::vpn {
 
-// The service outlives this Worker-local driver. Operations use the service
+// The processor outlives this Worker-local driver. Operations use the processor
 // directly, including when background synchronization is disabled.
 class VpnHubRuntime final {
   public:
-    explicit VpnHubRuntime(VpnHubService& service) : service_(service) {}
+    explicit VpnHubRuntime(VpnHubProcessor& processor) : processor_(processor) {}
 
     VpnHubRuntime(const VpnHubRuntime&) = delete;
     VpnHubRuntime& operator=(const VpnHubRuntime&) = delete;
@@ -43,7 +43,7 @@ class VpnHubRuntime final {
 
     ruvia::task<void> run(ruvia::web_worker_context& context, service::utils::WorkerReady& ready, ruvia::stop_token stop);
 
-    VpnHubService& service_;
+    VpnHubProcessor& processor_;
     std::optional<ruvia::stop_source> stop_;
     std::optional<ruvia::root_task<void>> stopped_;
 };

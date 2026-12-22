@@ -23,6 +23,7 @@
 #include "service/common/live/live.port.h"
 #include "service/middleware/auth.h"
 #include "service/middleware/request_context.h"
+#include "service/modules/edge_node/debug/debug.types.h"
 #include "service/modules/edge_node/edge_node.types.h"
 #include "service/utils/worker_task.h"
 
@@ -92,45 +93,14 @@ ruvia::task<EventResult> invokeStaticEvent(void*, EventContext& context) {
     co_return co_await Handler(context, body);
 }
 
-class TerminalSession final : public ConnectionResource {
-  public:
-    TerminalSession(std::string id, std::string owner, std::string node, std::string connection, unsigned columns, unsigned rows)
-        : ConnectionResource(std::move(owner), "iot:edge:terminal"), id(std::move(id)), node(std::move(node)), connection(std::move(connection)), columns(columns), rows(rows) {}
-
-    ruvia::task<void> close(EventContext& c) override;
-
-    const std::string id;
-    const std::string node;
-    const std::string connection;
-    unsigned columns;
-    unsigned rows;
-    std::uint64_t inputSequence{};
-    bool writing{};
-    std::weak_ptr<std::string> outputSubscription;
-};
-
-struct TerminalOutputCursor final {
-    std::shared_ptr<std::string> subscription;
-    std::int64_t sequence{};
-    bool ready{};
-    bool closed{};
-};
-
-class SerialSession final : public ConnectionResource {
-  public:
-    SerialSession(std::string id, std::string owner, std::string node, std::string connection)
-        : ConnectionResource(std::move(owner), "iot:edge:terminal"), id(std::move(id)), node(std::move(node)), connection(std::move(connection)) {}
-
-    ruvia::task<void> close(EventContext& c) override;
-
-    const std::string id;
-    const std::string node;
-    const std::string connection;
-};
-
 } // namespace service::edge_node::debug
 
 namespace service::edge_node {
+
+class DebugService final {
+  public:
+    static ruvia::task<debug::EventResult> authenticateDebugConnection(debug::EventContext& c, const DebugAuthenticationBody& body);
+};
 
 // One edge debug WebSocket on its accepting Service Worker: request
 // multiplexing, authorization re-checks, resource cleanup and directed waits

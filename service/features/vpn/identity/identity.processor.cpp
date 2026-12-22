@@ -25,7 +25,7 @@
 
 namespace service::vpn {
 
-bool VpnHubKeyService::derivePublicKey(std::string_view privateKey, std::string& publicKey) {
+bool VpnHubKeyStore::derivePublicKey(std::string_view privateKey, std::string& publicKey) {
     const auto privateBytes = service::common::wireguard::decodeKey(privateKey);
     if (!privateBytes) {
         return false;
@@ -44,7 +44,7 @@ bool VpnHubKeyService::derivePublicKey(std::string_view privateKey, std::string&
     return true;
 }
 
-bool VpnHubKeyService::generateKeyPair(std::string& privateKey, std::string& publicKey) {
+bool VpnHubKeyStore::generateKeyPair(std::string& privateKey, std::string& publicKey) {
     service::common::wireguard::Key privateBytes{};
     if (!ruvia::fill_random_bytes(std::as_writable_bytes(std::span(privateBytes)))) {
         return false;
@@ -54,7 +54,7 @@ bool VpnHubKeyService::generateKeyPair(std::string& privateKey, std::string& pub
 }
 
 template <typename Context>
-ruvia::task<std::optional<wireguard::HubConfig>> VpnHubKeyService::loadOrInitialize(Context& context, const wireguard::HubConfig& fallback) {
+ruvia::task<std::optional<wireguard::HubConfig>> VpnHubKeyStore::loadOrInitialize(Context& context, const wireguard::HubConfig& fallback) {
     using Network = service::vpn::entities::VpnNetworkEntity;
     bool persisted = false;
     auto loaded = co_await db(context).in_transaction([&context, &fallback, &persisted](ruvia::db_transaction& transaction) -> ruvia::task<std::optional<wireguard::HubConfig>> {
@@ -124,7 +124,7 @@ ruvia::task<std::optional<wireguard::HubConfig>> VpnHubKeyService::loadOrInitial
     co_return loaded;
 }
 
-template ruvia::task<std::optional<wireguard::HubConfig>> VpnHubKeyService::loadOrInitialize(ruvia::context&, const wireguard::HubConfig&);
-template ruvia::task<std::optional<wireguard::HubConfig>> VpnHubKeyService::loadOrInitialize(ruvia::web_worker_context&, const wireguard::HubConfig&);
+template ruvia::task<std::optional<wireguard::HubConfig>> VpnHubKeyStore::loadOrInitialize(ruvia::context&, const wireguard::HubConfig&);
+template ruvia::task<std::optional<wireguard::HubConfig>> VpnHubKeyStore::loadOrInitialize(ruvia::web_worker_context&, const wireguard::HubConfig&);
 
 } // namespace service::vpn

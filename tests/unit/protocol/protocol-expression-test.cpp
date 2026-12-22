@@ -5,7 +5,7 @@
 #include <ruvia/model_json.h>
 
 #include "service/common/http/http.h"
-#include "service/modules/protocol/protocol.service.h"
+#include "service/modules/protocol/expression/expression.service.h"
 
 namespace {
 void require(bool value, const char* reason) {
@@ -16,13 +16,13 @@ void require(bool value, const char* reason) {
 
 std::int64_t validate(std::string_view raw) {
     const auto body = ruvia::parse_json<service::protocol::ExpressionValidateBody>(raw).value();
-    const auto result = service::protocol::ProtocolService::validateExpression(body);
+    const auto result = service::protocol::ProtocolExpressionService::validateExpression(body);
     return result.get<"requiredFunctionLevel">();
 }
 
 std::int64_t testedLevel(std::string_view raw) {
     const auto body = ruvia::parse_json<service::protocol::ExpressionTestBody>(raw).value();
-    const auto result = service::protocol::ProtocolService::testExpression(body);
+    const auto result = service::protocol::ProtocolExpressionService::testExpression(body);
     return result.get<"requiredFunctionLevel">();
 }
 

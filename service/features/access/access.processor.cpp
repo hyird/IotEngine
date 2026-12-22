@@ -1,6 +1,8 @@
 #include "service/features/access/access.processor.h"
 
 #include "service/common/access/access.message.h"
+#include "service/common/messaging/envelope.h"
+#include "service/common/messaging/stream.h"
 #include "service/common/security/secret_key.h"
 #include "service/common/telemetry/telemetry.message.h"
 #include "service/common/types/timestamp.h"
@@ -342,17 +344,17 @@ ruvia::task<void> persistAudits(
     co_await service::live::notifyOutboxIfWorker(context);
 }
 
-std::string DeliveryService::deviceReference(std::string_view id, std::string_view code, std::string_view name) {
+std::string DeliveryProcessor::deviceReference(std::string_view id, std::string_view code, std::string_view name) {
     return "{\"id\":" + service::utils::jsonQuoted(id) + ",\"code\":" + service::utils::jsonQuoted(code) +
         ",\"name\":" + service::utils::jsonQuoted(name) + "}";
 }
 
-std::string DeliveryService::jsonFieldOr(const ruvia::json_value& object, std::string_view field, std::string_view fallback) {
+std::string DeliveryProcessor::jsonFieldOr(const ruvia::json_value& object, std::string_view field, std::string_view fallback) {
     const auto value = object.get<ruvia::json_value>(field).take_value();
     return value ? std::string(value->view()) : std::string(fallback);
 }
 
-std::string DeliveryService::mergeEventData(std::string_view deviceJson, std::string_view rawData) {
+std::string DeliveryProcessor::mergeEventData(std::string_view deviceJson, std::string_view rawData) {
     std::string result = "{\"device\":" + std::string(deviceJson);
     // 历史事件正文损坏时仍保留可信设备身份。
     const auto parsed = ruvia::json_value::parse(rawData);
@@ -370,7 +372,7 @@ std::string DeliveryService::mergeEventData(std::string_view deviceJson, std::st
     return result;
 }
 
-std::string DeliveryService::imageEventData(std::string_view deviceJson, std::string_view rawData, std::string_view occurredAt) {
+std::string DeliveryProcessor::imageEventData(std::string_view deviceJson, std::string_view rawData, std::string_view occurredAt) {
     const auto parsed = ruvia::json_value::parse(rawData);
     if (!parsed.has_value()) {
         return mergeEventData(deviceJson, "{}");
@@ -414,7 +416,7 @@ std::string DeliveryService::imageEventData(std::string_view deviceJson, std::st
     return "{\"device\":" + std::string(deviceJson) + ",\"image\":" + image + "}";
 }
 
-std::string DeliveryService::commandEventData(std::string_view deviceJson, const ruvia::json_value& payload) {
+std::string DeliveryProcessor::commandEventData(std::string_view deviceJson, const ruvia::json_value& payload) {
     return "{\"device\":" + std::string(deviceJson) + ",\"command\":{\"id\":" +
         jsonFieldOr(payload, "commandId", "null") + ",\"status\":" +
         jsonFieldOr(payload, "status", "null") + ",\"reason\":" +
@@ -423,7 +425,7 @@ std::string DeliveryService::commandEventData(std::string_view deviceJson, const
         jsonFieldOr(payload, "actualValues", "[]") + "}}";
 }
 
-std::string DeliveryService::formatRealtimeData(std::string_view deviceId, const DeviceCatalog& device, std::span<const ruvia::redis_key_value> reply) {
+std::string DeliveryProcessor::formatRealtimeData(std::string_view deviceId, const DeviceCatalog& device, std::span<const ruvia::redis_key_value> reply) {
     auto record = LatestValuesRecord::decode(reply);
     std::vector<LatestValuesRecord::Point> points;
     points.reserve(record.latest.size());
@@ -455,7 +457,7 @@ std::string DeliveryService::formatRealtimeData(std::string_view deviceId, const
     return body;
 }
 
-ruvia::task<std::unordered_map<std::string, std::string>> DeliveryService::loadRealtimeDataBatch(
+ruvia::task<std::unordered_map<std::string, std::string>> DeliveryProcessor::loadRealtimeDataBatch(
     ruvia::web_worker_context& context,
     const std::vector<std::string>& deviceIds,
     const Catalog& catalog
@@ -486,12 +488,12 @@ ruvia::task<std::unordered_map<std::string, std::string>> DeliveryService::loadR
     co_return result;
 }
 
-ruvia::task<std::string> DeliveryService::realtimeData(ruvia::web_worker_context& context, std::string_view deviceId, const DeviceCatalog& device) {
+ruvia::task<std::string> DeliveryProcessor::realtimeData(ruvia::web_worker_context& context, std::string_view deviceId, const DeviceCatalog& device) {
     const auto reply = co_await ruvia::redis(context).hget_all(service::message::telemetry::latestKey(deviceId));
     co_return formatRealtimeData(deviceId, device, reply);
 }
 
-ruvia::task<Delivery> DeliveryService::buildDelivery(
+ruvia::task<Delivery> DeliveryProcessor::buildDelivery(
     ruvia::web_worker_context& context,
     const message::StreamMessage& message,
     const DeviceCatalog& catalog,
@@ -540,7 +542,7 @@ ruvia::task<Delivery> DeliveryService::buildDelivery(
     co_return delivery;
 }
 
-ruvia::task<std::vector<const Target*>> DeliveryService::initialTargets(ruvia::web_worker_context& context, const Delivery& delivery, std::span<const Target> candidates) {
+ruvia::task<std::vector<const Target*>> DeliveryProcessor::initialTargets(ruvia::web_worker_context& context, const Delivery& delivery, std::span<const Target> candidates) {
     const auto progress = deliveryProgressKey(delivery.eventType, delivery.id);
     const auto prefix = DeliveryRetryRecord::retryId(delivery.eventType, delivery.id, {});
     const std::string_view keys[]{ progress, DeliveryRetryRecord::kScheduleKey };
@@ -567,7 +569,7 @@ ruvia::task<std::vector<const Target*>> DeliveryService::initialTargets(ruvia::w
     co_return targets;
 }
 
-ruvia::task<void> DeliveryService::enqueueResult(
+ruvia::task<void> DeliveryProcessor::enqueueResult(
     ruvia::web_worker_context& context,
     const Target& target,
     const Delivery& delivery,
@@ -646,7 +648,7 @@ ruvia::task<void> DeliveryService::enqueueResult(
     }
 }
 
-std::chrono::milliseconds DeliveryService::retryDelay(std::int64_t attempts) {
+std::chrono::milliseconds DeliveryProcessor::retryDelay(std::int64_t attempts) {
     auto delay = kRetryInitialDelay;
     for (std::int64_t attempt = 1; attempt < attempts && delay < kRetryMaximumDelay; ++attempt) {
         delay *= 2;
@@ -654,7 +656,7 @@ std::chrono::milliseconds DeliveryService::retryDelay(std::int64_t attempts) {
     return std::min(delay, kRetryMaximumDelay);
 }
 
-ruvia::task<DeliveryService::RetryClaim> DeliveryService::claimRetries(ruvia::web_worker_context& context) {
+ruvia::task<DeliveryProcessor::RetryClaim> DeliveryProcessor::claimRetries(ruvia::web_worker_context& context) {
     RetryClaim claim;
     claim.token = service::utils::nextUuid(context.worker_state<service::common::UuidV7State>());
     const auto& identity = context.worker_state<std::optional<common::WorkerIdentity>>().value();
@@ -686,7 +688,7 @@ ruvia::task<DeliveryService::RetryClaim> DeliveryService::claimRetries(ruvia::we
     co_return claim;
 }
 
-ruvia::task<bool> DeliveryService::prepareRetry(ruvia::web_worker_context& context, const DeliveryRetryRecord& record, std::string_view token, bool authorized) {
+ruvia::task<bool> DeliveryProcessor::prepareRetry(ruvia::web_worker_context& context, const DeliveryRetryRecord& record, std::string_view token, bool authorized) {
     const auto& identity = context.worker_state<std::optional<common::WorkerIdentity>>().value();
     const auto channel = message::access::retryDeadlineChannel(identity.channels);
     const auto entryKey = DeliveryRetryRecord::entryKey(record.id);

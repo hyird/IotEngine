@@ -24,6 +24,8 @@
 #include "service/common/database/expression.h"
 #include "service/common/edge/edge.message.h"
 #include "service/common/live/live.message.h"
+#include "service/common/messaging/envelope.h"
+#include "service/common/messaging/stream.h"
 #include "service/common/types/uuid.h"
 #include "service/common/vpn/vpn.message.h"
 #include "service/common/vpn/wireguard.h"
@@ -424,7 +426,7 @@ ruvia::task<void> NodeSnapshotProjection::saveCapabilities(
     const auto vpnPublicKey = report.has_vpn() && service::common::wireguard::validManagedKey(report.vpn().public_key())
         ? std::string_view(report.vpn().public_key())
         : std::string_view{};
-    ConfigService::Recovery recovery;
+    EdgeConfigProcessor::Recovery recovery;
     const bool notify = co_await service::configuration::lockAcquisition(context, [&context, nodeId, &report, &envelope, receivedAtMs, vpnPublicKey, &recovery](ruvia::db_transaction& transaction) -> ruvia::task<bool> {
         using ruvia::db_expr;
         using ruvia::db_data_type;
@@ -602,10 +604,10 @@ ruvia::task<void> NodeSnapshotProjection::saveCapabilities(
             capability.set<"nodeId">(nodeId).set<"publicKey">(vpnPublicKey).set<"sessionEpoch">(epoch);
             co_await VpnTaskEvents::enqueueVpn(context, transaction, nodeId, service::message::vpn::kEdgeCapabilityOperation, ruvia::to_json(capability));
         }
-        co_await ConfigService::stageReportRecovery(context, transaction, nodeId, recovery);
+        co_await EdgeConfigProcessor::stageReportRecovery(context, transaction, nodeId, recovery);
         co_return changed || interfacesChanged || networksChanged || serialChanged || notifyVpn;
     });
-    co_await ConfigService::finishRecovery(context, recovery, notify);
+    co_await EdgeConfigProcessor::finishRecovery(context, recovery, notify);
 }
 
 ruvia::task<void> NodeSnapshotProjection::saveIoState(ruvia::web_worker_context& context, std::string_view nodeId, std::uint64_t epoch, std::uint64_t sequence, const pb::ExternalIoStatus& status) {

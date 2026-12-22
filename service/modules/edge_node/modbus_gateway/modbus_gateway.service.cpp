@@ -1,3 +1,5 @@
+#include "service/modules/edge_node/modbus_gateway/modbus_gateway.service.h"
+
 #include <cstdint>
 #include <edge.pb.h>
 #include <optional>
@@ -13,11 +15,12 @@
 #include <ruvia/db_repository.h>
 
 #include "service/common/edge/edge.message.h"
+#include "service/common/http/http.h"
 #include "service/common/types/uuid.h"
 #include "service/common/worker/identity.h"
 #include "service/modules/edge_node/access/access.service.h"
 #include "service/modules/edge_node/edge_node.entity.h"
-#include "service/modules/edge_node/edge_node.service.h"
+#include "service/modules/edge_node/expression.internal.h"
 #include "service/modules/edge_node/operations/operations.service.h"
 #include "service/utils/uuid.h"
 
@@ -64,8 +67,8 @@ ruvia::task<module_pb::ModbusGatewayResult> requestGateway(service::middleware::
     if (!service::common::uuidBytes(requestId, bytes)) {
         service::common::fail(17025, "网关请求 ID 无效", 500);
     }
-    request.set_request_id(binary(bytes, sizeof(bytes)));
-    const auto payload = co_await requestNodeResult(c, nodeId, service::message::edge::NodeOperation::ModbusGateway, request, service::message::edge::modbusGatewayResultKey(c.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, nodeId, requestId));
+    request.set_request_id(EdgeOperationService::binary(bytes, sizeof(bytes)));
+    const auto payload = co_await EdgeOperationService::requestNodeResult(c, nodeId, service::message::edge::NodeOperation::ModbusGateway, request, service::message::edge::modbusGatewayResultKey(c.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, nodeId, requestId));
     if (!payload) {
         service::common::fail(17027, "网关配置请求超时，请重新读取节点配置确认结果", 504);
     }
@@ -88,8 +91,8 @@ ruvia::task<module_pb::ModbusGatewayResult> requestGateway(service::middleware::
 
 } // namespace
 
-ruvia::task<ModbusGatewayBody> EdgeService::modbusGateway(service::middleware::RequestContext& c, std::string_view nodeId, const ModbusGatewayBody* settings) {
-    co_await requireNodeAccess(c, nodeId, settings ? "write" : "read");
+ruvia::task<ModbusGatewayBody> ModbusGatewayService::modbusGateway(service::middleware::RequestContext& c, std::string_view nodeId, const ModbusGatewayBody* settings) {
+    co_await EdgeAccessService::requireNodeAccess(c, nodeId, settings ? "write" : "read");
     module_pb::ModbusGatewayRequest request;
     if (settings) {
         const auto& name = settings->get<"interfaceName">();
@@ -114,9 +117,9 @@ ruvia::task<ModbusGatewayBody> EdgeService::modbusGateway(service::middleware::R
     co_return output;
 }
 
-ruvia::task<void> EdgeService::reorderModbusGateway(service::middleware::RequestContext& c, std::string_view nodeId, const ModbusGatewayOrderBody& body) {
-    co_await requireNodeAccess(c, nodeId, "write");
-    co_await requireNodeCapability(c, nodeId, "modbusGatewayOrder", "Modbus 网关拖拽排序（请升级节点固件）");
+ruvia::task<void> ModbusGatewayService::reorderModbusGateway(service::middleware::RequestContext& c, std::string_view nodeId, const ModbusGatewayOrderBody& body) {
+    co_await EdgeAccessService::requireNodeAccess(c, nodeId, "write");
+    co_await EdgeAccessService::requireNodeCapability(c, nodeId, "modbusGatewayOrder", "Modbus 网关拖拽排序（请升级节点固件）");
     std::uint8_t digest[32]{};
     if (ruvia::decode_hex(body.get<"expectedDigest">().view(), std::as_writable_bytes(std::span(digest))) != sizeof(digest)) {
         service::common::fail(17020, "映射版本无效", 400);
@@ -132,7 +135,7 @@ ruvia::task<void> EdgeService::reorderModbusGateway(service::middleware::Request
         addresses.push_back(static_cast<char>(address & 255));
     }
     module_pb::ModbusGatewayRequest request;
-    request.mutable_order()->set_expected_digest(binary(digest, sizeof(digest)));
+    request.mutable_order()->set_expected_digest(EdgeOperationService::binary(digest, sizeof(digest)));
     request.mutable_order()->set_addresses(addresses);
     const auto result = co_await requestGateway(c, nodeId, request);
     if (!result.order_applied()) {
@@ -140,8 +143,8 @@ ruvia::task<void> EdgeService::reorderModbusGateway(service::middleware::Request
     }
 }
 
-ruvia::task<ModbusGatewayPointsDto> EdgeService::modbusGatewayPoints(service::middleware::RequestContext& c, std::string_view nodeId, const ModbusGatewayPointsQuery& query) {
-    co_await requireNodeAccess(c, nodeId, "read");
+ruvia::task<ModbusGatewayPointsDto> ModbusGatewayService::modbusGatewayPoints(service::middleware::RequestContext& c, std::string_view nodeId, const ModbusGatewayPointsQuery& query) {
+    co_await EdgeAccessService::requireNodeAccess(c, nodeId, "read");
     const auto page = query.get<"page">();
     const auto pageSize = query.get<"pageSize">();
     module_pb::ModbusGatewayRequest request;

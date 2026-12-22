@@ -27,7 +27,7 @@ ruvia::task<void> VpnHubRuntime::watch(ruvia::web_worker_context& context, servi
     if (!hub) {
         throw std::runtime_error("VPN deadline scheduler requires the Worker live port");
     }
-    const auto scheduleChannel = service_.scheduleChannel();
+    const auto scheduleChannel = processor_.scheduleChannel();
     const auto& channels = context.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels;
     const auto authChannel = service::message::live::channel(channels, service::message::live::topic::kAuth);
     const auto releaseChannel = service::message::live::channel(channels, service::message::vpn::kHubReleaseTopic);
@@ -63,19 +63,19 @@ ruvia::task<void> VpnHubRuntime::watch(ruvia::web_worker_context& context, servi
     if (!startup.signalled()) {
         // The first subscribed Worker persists startup work once. Later
         // registrations cannot turn a completed snapshot into another run.
-        co_await service_.initialize(context);
+        co_await processor_.initialize(context);
         startup.set_value();
     }
     while (!stop.stop_requested()) {
         if (std::exchange(authPending, false)) {
             // Coalesce only events covered by the same not-yet-claimed snapshot.
-            co_await service_.scheduleImmediate(context);
+            co_await processor_.scheduleImmediate(context);
         }
-        co_await service_.executeDue(context, stop);
+        co_await processor_.executeDue(context, stop);
         if (authPending) {
             continue;
         }
-        const auto deadline = co_await service_.nextDeadline(context);
+        const auto deadline = co_await processor_.nextDeadline(context);
         const auto wakeStatus = deadline ? co_await wake.wait({ .timeout_ = *deadline, .stop_token_ = stop })
                                          : co_await wake.wait({ .stop_token_ = stop });
         if (wakeStatus != ruvia::wait_status::value &&

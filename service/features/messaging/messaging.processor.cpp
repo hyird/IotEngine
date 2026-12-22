@@ -7,6 +7,7 @@
 #include <ruvia/db_repository.h>
 #include <ruvia/model_scalars.h>
 
+#include "service/common/messaging/stream.h"
 #include "service/features/messaging/messaging.entity.h"
 
 namespace service::messaging::idempotency {

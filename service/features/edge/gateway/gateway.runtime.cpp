@@ -53,7 +53,7 @@ auto GatewayRuntime::runConnection(ruvia::upgraded_context& c, ruvia::websocket&
         co_await socket.close({ .code_ = kProtocolError, .reason_ = "invalid hello" });
         co_return;
     }
-    const auto enrollment = co_await gateway::GatewayService::acceptHello(
+    const auto enrollment = co_await gateway::GatewayProcessor::acceptHello(
         c,
         workerIndex,
         first->text(),
@@ -70,7 +70,7 @@ auto GatewayRuntime::runConnection(ruvia::upgraded_context& c, ruvia::websocket&
         nodeId,
         input.platform_id(),
         workerIndex,
-        GatewayService::newSessionEpoch()
+        GatewayProcessor::newSessionEpoch()
     );
     if (!approved) {
         co_await sendEnrollment(c, socket, session);
@@ -84,7 +84,7 @@ auto GatewayRuntime::runConnection(ruvia::upgraded_context& c, ruvia::websocket&
             }
             session.inboundSequence = input.sequence();
 
-            const auto refreshed = co_await gateway::GatewayService::loadEnrollment(c, imei, nodeId);
+            const auto refreshed = co_await gateway::GatewayProcessor::loadEnrollment(c, imei, nodeId);
             nodeId = refreshed.nodeId;
             approved = refreshed.approved;
             if (approved) {
@@ -100,7 +100,7 @@ auto GatewayRuntime::runConnection(ruvia::upgraded_context& c, ruvia::websocket&
             bool sampleAvailable = false;
             try {
                 heartbeatAck->set_database_time_ms(
-                    co_await gateway::GatewayService::databaseTimeMilliseconds(c)
+                    co_await gateway::GatewayProcessor::databaseTimeMilliseconds(c)
                 );
                 sampleAvailable = true;
             } catch (const std::exception& error) {
@@ -118,12 +118,12 @@ auto GatewayRuntime::runConnection(ruvia::upgraded_context& c, ruvia::websocket&
         session = GatewayProtocol::approveSession(
             session,
             nodeId,
-            GatewayService::newSessionEpoch()
+            GatewayProcessor::newSessionEpoch()
         );
     }
 
     const auto identity = connectionIdentity(session);
-    const auto opened = co_await gateway::GatewayService::openSession(c, identity);
+    const auto opened = co_await gateway::GatewayProcessor::openSession(c, identity);
     if (opened != gateway::IngressStatus::Accepted) {
         co_await socket.close({
             .code_ = kPolicyViolation,
@@ -137,14 +137,14 @@ auto GatewayRuntime::runConnection(ruvia::upgraded_context& c, ruvia::websocket&
     bool sampleAvailable = false;
     try {
         helloAck->set_database_time_ms(
-            co_await gateway::GatewayService::databaseTimeMilliseconds(c)
+            co_await gateway::GatewayProcessor::databaseTimeMilliseconds(c)
         );
         sampleAvailable = true;
     } catch (const std::exception& error) {
         LOG_ERROR << "edge hello database time sample failed: " << error.what();
     }
     if (!sampleAvailable) {
-        co_await gateway::GatewayService::closeSession(c, identity);
+        co_await gateway::GatewayProcessor::closeSession(c, identity);
         co_await socket.close({ .code_ = ruvia::websocket_close_status::internal_error, .reason_ = "database time sample unavailable" });
         co_return;
     }
@@ -162,7 +162,7 @@ auto GatewayRuntime::runConnection(ruvia::upgraded_context& c, ruvia::websocket&
     });
     try {
         std::weak_ptr<LiveSession> weak = live;
-        gateway::GatewayService::ConnectionRegistration registration(
+        gateway::GatewayProcessor::ConnectionRegistration registration(
             c,
             identity,
             [weak] {
@@ -193,7 +193,7 @@ auto GatewayRuntime::runConnection(ruvia::upgraded_context& c, ruvia::websocket&
                 break;
             }
             const auto telemetry = GatewayProtocol::telemetryDecision(session, input, service::message::utcNowMilliseconds());
-            const auto accepted = co_await gateway::GatewayService::acceptIngress(
+            const auto accepted = co_await gateway::GatewayProcessor::acceptIngress(
                 c,
                 identity,
                 input,
@@ -253,7 +253,7 @@ auto GatewayRuntime::runConnection(ruvia::upgraded_context& c, ruvia::websocket&
         }
     }
     try {
-        co_await gateway::GatewayService::closeSession(c, identity);
+        co_await gateway::GatewayProcessor::closeSession(c, identity);
     } catch (...) {
         if (!sessionFailure) {
             sessionFailure = std::current_exception();
@@ -285,7 +285,7 @@ auto GatewayRuntime::sendSessionEnvelope(
             throw std::runtime_error("correlated heartbeat nonce is invalid");
         }
         envelope.mutable_heartbeat_ack()->set_database_time_ms(
-            co_await gateway::GatewayService::databaseTimeMilliseconds(c)
+            co_await gateway::GatewayProcessor::databaseTimeMilliseconds(c)
         );
     }
     co_await send(socket, envelope);
@@ -316,7 +316,7 @@ auto GatewayRuntime::maintainSession(std::shared_ptr<LiveSession> live) -> ruvia
             if (!live->active || live->scope->stop_requested()) {
                 break;
             }
-            const auto renewed = co_await gateway::GatewayService::renewSession(
+            const auto renewed = co_await gateway::GatewayProcessor::renewSession(
                 *live->context,
                 connectionIdentity(*live->session)
             );
@@ -357,7 +357,7 @@ auto GatewayRuntime::drainSingleFlightQueue(const std::shared_ptr<LiveSession>& 
     auto& socket = *live->socket;
     auto& session = *live->session;
     for (int scanned = 0; scanned < 100 && live->active && !live->scope->stop_requested(); ++scanned) {
-        auto item = co_await gateway::GatewayService::takeQueuedEnvelope(
+        auto item = co_await gateway::GatewayProcessor::takeQueuedEnvelope(
             c,
             connectionIdentity(session),
             key
@@ -416,7 +416,7 @@ auto GatewayRuntime::flushEgress(std::shared_ptr<LiveSession> live) -> ruvia::ta
     auto& c = *live->context;
     auto& socket = *live->socket;
     auto& session = *live->session;
-    const auto queues = gateway::GatewayService::egressQueues(session.nodeId);
+    const auto queues = gateway::GatewayProcessor::egressQueues(session.nodeId);
     std::exception_ptr failure;
     try {
         while (live->active && !live->scope->stop_requested() &&
@@ -523,7 +523,7 @@ auto GatewayRuntime::deliverQueuedItem(
         failure = std::current_exception();
     }
     if (failure) {
-        co_await gateway::GatewayService::returnUndelivered(c, key, item);
+        co_await gateway::GatewayProcessor::returnUndelivered(c, key, item);
         std::rethrow_exception(failure);
     }
 }
@@ -534,7 +534,7 @@ auto GatewayRuntime::drainQueue(LiveSession& live, std::string_view key, int lim
     auto& session = *live.session;
     int sent = 0;
     for (int count = 0; count < limit && live.active && !live.scope->stop_requested(); ++count) {
-        auto item = co_await gateway::GatewayService::takeQueuedEnvelope(
+        auto item = co_await gateway::GatewayProcessor::takeQueuedEnvelope(
             c,
             connectionIdentity(session),
             key
@@ -552,7 +552,7 @@ auto GatewayRuntime::drainQueue(LiveSession& live, std::string_view key, int lim
 }
 
 auto GatewayRuntime::handle(ruvia::upgraded_context& c, GatewayProtocol::Session& session, const pb::Envelope& input) -> ruvia::task<void> {
-    co_await gateway::GatewayService::acceptPayload(
+    co_await gateway::GatewayProcessor::acceptPayload(
         c,
         connectionIdentity(session),
         input,
@@ -583,7 +583,7 @@ auto GatewayRuntime::sendFirmwareChunk(
     if (request.request_id().size() != 16) {
         co_return;
     }
-    auto chunk = co_await gateway::GatewayService::firmwareChunk(
+    auto chunk = co_await gateway::GatewayProcessor::firmwareChunk(
         c,
         session.nodeId,
         session.firmwareTransfer,
@@ -646,7 +646,7 @@ auto FirmwareCleanupRuntime::run(ruvia::web_worker_context& context, service::ut
                 recompute = false;
                 bool scheduled = false;
                 try {
-                    const auto delay = co_await GatewayService::nextFirmwareCleanupDelay(context, directory_);
+                    const auto delay = co_await GatewayProcessor::nextFirmwareCleanupDelay(context, directory_);
                     due = delay ? std::optional(ruvia::deadline_after(*delay)) : std::nullopt;
                     scheduled = true;
                 } catch (const std::exception& error) {
@@ -674,7 +674,7 @@ auto FirmwareCleanupRuntime::run(ruvia::web_worker_context& context, service::ut
             recompute = true;
             bool backoff = true;
             try {
-                const auto result = co_await GatewayService::cleanupFirmwares(context, directory_);
+                const auto result = co_await GatewayProcessor::cleanupFirmwares(context, directory_);
                 // A claimed run that removed nothing means the deadline is not
                 // actually collectable yet; never spin on it.
                 backoff = !result.claimed || result.removedRecords + result.removedFiles == 0;

@@ -4,7 +4,7 @@
 #include <string>
 #include <string_view>
 
-#include "service/common/messaging/envelope.h"
+#include "service/common/messaging/stream.h"
 
 namespace service::edge::dispatch {
 

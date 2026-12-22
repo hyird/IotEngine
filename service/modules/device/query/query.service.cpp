@@ -27,13 +27,13 @@
 #include "service/common/database/expression.h"
 #include "service/common/edge/edge.message.h"
 #include "service/common/http/http.h"
-#include "service/common/messaging/envelope.h"
+#include "service/common/telemetry/defaults.h"
 #include "service/common/telemetry/telemetry.message.h"
 #include "service/common/types/timestamp.h"
 #include "service/common/types/uuid.h"
 #include "service/common/worker/identity.h"
+#include "service/modules/device/access/access.service.h"
 #include "service/modules/device/device.entity.h"
-#include "service/modules/device/device.service.h"
 #include "service/modules/device/external_io/external_io.service.h"
 #include "service/modules/edge_node/edge_node.tables.entity.h"
 #include "service/modules/link/link.tables.entity.h"
@@ -43,6 +43,14 @@
 #include "service/utils/text.h"
 
 namespace service::device {
+
+const DeviceCommandPort& deviceCommandPort(service::middleware::RequestContext& c) {
+    const auto& port = c.worker_state<DeviceCommandPort>();
+    if (port.statuses == nullptr || port.fillOperations == nullptr) {
+        service::common::fail(service::common::kServerErrorCode, "设备命令能力未装配", 500);
+    }
+    return port;
+}
 
 namespace {
 
@@ -605,7 +613,7 @@ ruvia::task<DeviceItemDto> loadDetail(service::middleware::RequestContext& c, st
     DeviceItemDto item{};
     fillItem(item, *row, actor, unreported);
     DeviceItems itemById{ { std::string(id), &item } };
-    if (auto io = co_await loadExternalIo(db(c).repository<entities::ExternalIoSourceEntity>(), id)) {
+    if (auto io = co_await DeviceExternalIoService::load(db(c).repository<entities::ExternalIoSourceEntity>(), id)) {
         item.set<"externalIo">(std::move(*io));
     }
     co_await fillLatest(c, itemById);

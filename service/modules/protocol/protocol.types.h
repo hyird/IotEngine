@@ -13,7 +13,7 @@
 #include <ruvia/model_json.h>
 
 #include "service/common/collector/mqtt_report.h"
-#include "service/common/messaging/envelope.h"
+#include "service/common/telemetry/defaults.h"
 #include "service/utils/payload.h"
 
 namespace service::protocol {

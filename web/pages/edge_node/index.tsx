@@ -7,32 +7,30 @@ import { HelpTip } from '@/components/help_tip';
 import { LiveQueryError } from '@/components/live_query_error';
 import { PageContainer } from '@/components/page_container';
 import { usePermissions } from '@/hooks/use_permission';
-import {
-    FirmwareUpgradeModal,
-    GroupNodeModal,
-    RenameNodeModal,
-} from './components/edge_action_modals';
-import { EDGE_CARD_GRID_CLASS, toGroupFormValues } from './components/edge_detail_context';
-import { EdgeDetailDrawer } from './components/edge_detail_drawer';
+import { GroupNodeModal, RenameNodeModal } from './components/edge_action_modals';
 import { EdgeNodeCard, EdgeNodeGrid } from './components/edge_node_grid';
-import { NetworkInterfaceModal } from './components/network_interface_modal';
-import { SerialDebugModal } from './components/serial_debug_modal';
-import { TerminalModal } from './components/terminal_modal';
+import { SerialDebugModal } from './debug/serial_debug_modal';
+import type { SerialTarget } from './debug/serial_ports';
+import { TerminalModal } from './debug/terminal_modal';
+import { EdgeDetailDrawer } from './detail/edge_detail_drawer';
+import { useActionTarget } from './detail/use_action_target';
+import { useFetchEdgeConfiguration } from './edge_node.service';
+import type { Edge } from './edge_node.types';
+import { FirmwareUpgradeModal } from './firmware/firmware_modal';
+import { useEdgeNodeOrder } from './hooks/use_edge_node_order';
+import { buildEdgeNodeGroupView, toGroupFormValues } from './inventory/group_view';
 import {
-    buildEdgeNodeGroupView,
     useEdgeGroupDelete,
     useEdgeGroupSave,
     useEdgeGroupTree,
     useEdgeInventory,
-    useFetchEdgeConfiguration,
-    useMobileOperatorName,
     windowsClientDownloadUrl,
-} from './edge_node.service';
-import type { Edge } from './edge_node.types';
-import { useEdgeNodeOrder } from './hooks/use_edge_node_order';
+} from './inventory/inventory.service';
+import { useMobileOperatorName } from './network/network.service';
+import { NetworkInterfaceModal } from './network/network_interface_modal';
 
-export { EdgeVpnPanel } from './components/edge_vpn_panel';
-export { ManagedNetworkControls } from './components/managed_network_controls';
+const EDGE_CARD_GRID_CLASS =
+    'grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5';
 
 const EMPTY_GROUPS: Edge.GroupTreeItem[] = [];
 const EMPTY_NODES: Edge.Node[] = [];
@@ -48,22 +46,12 @@ export function EdgeNodePage() {
     const [selectedGroupId, setSelectedGroupId] = useState<string | null>(null);
     const [selectedId, setSelectedId] = useState<string>();
 
-    const [renamingNode, setRenamingNode] = useState<Edge.Node>();
-    const [renameOpen, setRenameOpen] = useState(false);
-    const [groupingNode, setGroupingNode] = useState<Edge.Node>();
-    const [groupOpen, setGroupOpen] = useState(false);
-    const [networkNode, setNetworkNode] = useState<Edge.Node>();
-    const [networkManagerOpen, setNetworkManagerOpen] = useState(false);
-    const [firmwareNode, setFirmwareNode] = useState<Edge.Node>();
-    const [firmwareOpen, setFirmwareOpen] = useState(false);
-    const [terminalNode, setTerminalNode] = useState<Edge.Node>();
-    const [terminalOpen, setTerminalOpen] = useState(false);
-    const [serialDebug, setSerialDebug] = useState<{
-        nodeId: string;
-        path: string;
-        title: string;
-    }>();
-    const [serialDebugOpen, setSerialDebugOpen] = useState(false);
+    const rename = useActionTarget();
+    const group = useActionTarget();
+    const network = useActionTarget();
+    const firmware = useActionTarget();
+    const terminal = useActionTarget();
+    const serial = useActionTarget<SerialTarget>();
 
     const {
         data,
@@ -125,30 +113,8 @@ export function EdgeNodePage() {
 
     const showNetworkManager = async (node: Edge.Node) => {
         const current = node.networks && node.interfaces ? node : await fetchConfiguration(node.id);
-        setNetworkNode(current);
-        setNetworkManagerOpen(true);
+        network.show(current);
     };
-
-    const showRename = (node: Edge.Node) => {
-        setRenamingNode(node);
-        setRenameOpen(true);
-    };
-
-    const showGroup = (node: Edge.Node) => {
-        setGroupingNode(node);
-        setGroupOpen(true);
-    };
-
-    const showFirmware = (node: Edge.Node) => {
-        setFirmwareNode(node);
-        setFirmwareOpen(true);
-    };
-
-    const showTerminal = (node: Edge.Node) => {
-        setTerminalNode(node);
-        setTerminalOpen(true);
-    };
-
     const renderNodeCards = (items: Edge.Node[]) => (
         <EdgeNodeGrid nodes={items} disabled={disabled} onReorder={(ids) => reorder(items, ids)}>
             {(node, dragHandle) => (
@@ -344,57 +310,25 @@ export function EdgeNodePage() {
                 refetchInventory={refetch}
                 operatorName={operatorName}
                 onClose={() => setSelectedId(undefined)}
-                onRename={showRename}
-                onGroup={showGroup}
+                onRename={rename.show}
+                onGroup={group.show}
                 onNetworkManager={showNetworkManager}
-                onFirmware={showFirmware}
-                onTerminal={showTerminal}
-                onSerialDebug={(target) => {
-                    setSerialDebug(target);
-                    setSerialDebugOpen(true);
-                }}
+                onFirmware={firmware.show}
+                onTerminal={terminal.show}
+                onSerialDebug={serial.show}
             />
-            <NetworkInterfaceModal
-                open={networkManagerOpen}
-                node={networkNode}
-                onClose={() => setNetworkManagerOpen(false)}
-                afterClose={() => setNetworkNode(undefined)}
-            />
-            <RenameNodeModal
-                open={renameOpen}
-                node={renamingNode}
-                onClose={() => setRenameOpen(false)}
-                afterClose={() => setRenamingNode(undefined)}
-            />
-            <GroupNodeModal
-                open={groupOpen}
-                node={groupingNode}
-                edgeGroups={edgeGroups}
-                onClose={() => setGroupOpen(false)}
-                afterClose={() => setGroupingNode(undefined)}
-            />
-            <FirmwareUpgradeModal
-                open={firmwareOpen}
-                node={firmwareNode}
-                onClose={() => setFirmwareOpen(false)}
-                afterClose={() => setFirmwareNode(undefined)}
-            />
+            <NetworkInterfaceModal {...network.modal} node={network.target} />
+            <RenameNodeModal {...rename.modal} node={rename.target} />
+            <GroupNodeModal {...group.modal} node={group.target} edgeGroups={edgeGroups} />
+            <FirmwareUpgradeModal {...firmware.modal} node={firmware.target} />
             <SerialDebugModal
-                open={serialDebugOpen}
-                nodeId={serialDebug?.nodeId ?? ''}
-                path={serialDebug?.path ?? ''}
-                title={serialDebug?.title ?? ''}
-                onClose={() => setSerialDebugOpen(false)}
-                afterClose={() => setSerialDebug(undefined)}
+                {...serial.modal}
+                nodeId={serial.target?.nodeId ?? ''}
+                path={serial.target?.path ?? ''}
+                title={serial.target?.title ?? ''}
             />
-            <TerminalModal
-                nodeId={terminalNode?.id}
-                open={terminalOpen}
-                onClose={() => setTerminalOpen(false)}
-                afterClose={() => setTerminalNode(undefined)}
-            />
+            <TerminalModal {...terminal.modal} nodeId={terminal.target?.id} />
         </PageContainer>
     );
 }
-
 export default EdgeNodePage;

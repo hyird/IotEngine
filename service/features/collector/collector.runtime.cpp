@@ -3,10 +3,14 @@
 #include <ruvia/operation_options.h>
 #include <ruvia/timeout_duration.h>
 
+#include "service/common/collector/protocol_task.h"
+#include "service/common/messaging/envelope.h"
+#include "service/common/messaging/stream.h"
 #include "service/features/collector/collector.processor.h"
 #include "service/features/collector/ownership/ownership.processor.h"
 #include "service/features/collector/snapshot/snapshot.protocol.h"
 #include "service/features/collector/state/state.processor.h"
+#include "service/utils/hex.h"
 #include "service/utils/redis.h"
 
 namespace service::collector {
@@ -50,7 +54,7 @@ auto CollectorWorker::initialize() -> ruvia::task<void> {
     engine_.reload(snapshot);
     tcp_.reload(*snapshot);
     replaceLoadedSnapshot(std::move(snapshot));
-    co_await CollectorStateService::publishWorker(redis_, identity_.index, workerInstanceId_, loadedConfigVersion_, identity_.instanceId);
+    co_await CollectorStateProcessor::publishWorker(redis_, identity_.index, workerInstanceId_, loadedConfigVersion_, identity_.instanceId);
     nextStateRefresh_ = ruvia::deadline_after(std::chrono::seconds(5));
     nextConfigRecovery_ = ruvia::deadline_after(kConfigRecoveryWindow);
     scheduleTick(std::chrono::milliseconds(0));
@@ -105,7 +109,7 @@ auto CollectorWorker::shutdown() -> ruvia::task<void> {
         }
     }
     try {
-        co_await CollectorStateService::eraseWorker(redis_, identity_.index, workerInstanceId_, identity_.instanceId);
+        co_await CollectorStateProcessor::eraseWorker(redis_, identity_.index, workerInstanceId_, identity_.instanceId);
     } catch (...) {
         logShutdownFailure("snapshot_cleanup");
     }
@@ -395,7 +399,7 @@ auto CollectorWorker::refreshConfigState(bool readSnapshot) -> ruvia::task<bool>
         replaceLoadedSnapshot(std::move(snapshot));
         for (const auto& linkId : removedLinks) {
             linkStates_.erase(linkId);
-            co_await CollectorStateService::eraseLink(redis_, linkId, identity_.index, workerInstanceId_, identity_.instanceId);
+            co_await CollectorStateProcessor::eraseLink(redis_, linkId, identity_.index, workerInstanceId_, identity_.instanceId);
         }
         auto sessionRefreshes =
             engine_.refreshClientSessions(plan.refreshClientSessions);
@@ -416,7 +420,7 @@ auto CollectorWorker::refreshConfigState(bool readSnapshot) -> ruvia::task<bool>
             co_await applySessionRefresh(std::move(refresh));
         }
         loadedConfigVersion_ = desiredConfigVersion_;
-        co_await CollectorStateService::publishWorker(redis_, identity_.index, workerInstanceId_, loadedConfigVersion_, identity_.instanceId);
+        co_await CollectorStateProcessor::publishWorker(redis_, identity_.index, workerInstanceId_, loadedConfigVersion_, identity_.instanceId);
         changed = true;
     }
     needsConfigSnapshot_ = false;
@@ -426,7 +430,7 @@ auto CollectorWorker::refreshConfigState(bool readSnapshot) -> ruvia::task<bool>
 auto CollectorWorker::renewWorkerState() -> ruvia::task<void> {
     nextStateRefresh_ = ruvia::deadline_after(std::chrono::seconds(5));
     co_await renewConnectionState();
-    co_await CollectorStateService::renewWorkerSnapshot(redis_, identity_.index, workerInstanceId_, loadedConfigVersion_, identity_.instanceId);
+    co_await CollectorStateProcessor::renewWorkerSnapshot(redis_, identity_.index, workerInstanceId_, loadedConfigVersion_, identity_.instanceId);
     std::vector<message::StreamMessage> snapshots;
     snapshots.reserve(loadedSnapshot_->links.size());
     for (const auto& link : loadedSnapshot_->links) {
@@ -436,7 +440,7 @@ auto CollectorWorker::renewWorkerState() -> ruvia::task<void> {
         }
         snapshots.push_back({ {}, linkStateFields(state->second) });
     }
-    co_await CollectorStateService::retainLinkSnapshotsBatch(redis_, snapshots, identity_.index, identity_.instanceId);
+    co_await CollectorStateProcessor::retainLinkSnapshotsBatch(redis_, snapshots, identity_.index, identity_.instanceId);
 }
 
 auto CollectorWorker::consumeCommand(bool high) -> ruvia::task<bool> {
@@ -467,9 +471,9 @@ auto CollectorWorker::consumeCommand(bool high) -> ruvia::task<bool> {
                 .transport = task.transport,
                 .kind = task.kind,
                 .protocol = task.protocol,
-                .payload = message::fromHex(task.payload),
-                .readbackPayload = message::fromHex(task.readbackPayload),
-                .expectedReadbackData = message::fromHex(task.expectedReadbackData),
+                .payload = utils::fromHex(task.payload),
+                .readbackPayload = utils::fromHex(task.readbackPayload),
+                .expectedReadbackData = utils::fromHex(task.expectedReadbackData),
                 .expectedValue = task.expectedValue,
                 .elements =
                     [&task] {
@@ -517,7 +521,7 @@ auto CollectorWorker::consumeCommand(bool high) -> ruvia::task<bool> {
             continue;
         }
         if (task.kind == "command") {
-            const auto reservation = co_await CollectorCommandService::reserveTransmission(
+            const auto reservation = co_await CollectorCommandProcessor::reserveTransmission(
                 redis_,
                 task,
                 message::utcNowMilliseconds()
@@ -956,7 +960,7 @@ auto CollectorWorker::applySessionRefresh(ProtocolSessionRefresh refresh) -> ruv
         }
         for (const auto& [deviceCode, epoch] : identities) {
             if (!nextDeviceCodes.contains(deviceCode)) {
-                co_await CollectorStateService::markDeviceOffline(redis_, identity_.channels, deviceCode, refresh.connectionId, epoch, identity_.index, workerInstanceId_, "configuration_reloaded", identity_.instanceId);
+                co_await CollectorStateProcessor::markDeviceOffline(redis_, identity_.channels, deviceCode, refresh.connectionId, epoch, identity_.index, workerInstanceId_, "configuration_reloaded", identity_.instanceId);
             }
             if (const auto identity = routeEpochs_.find({ refresh.connectionId, deviceCode });
                 identity != routeEpochs_.end() && identity->second == epoch) {
@@ -1023,7 +1027,7 @@ auto CollectorWorker::eraseRoute(std::string_view deviceId, std::string_view con
         co_return;
     }
     const auto epoch = identity->second;
-    co_await CollectorStateService::markDeviceOffline(redis_, identity_.channels, deviceId, connectionId, epoch, identity_.index, workerInstanceId_, reason, identity_.instanceId);
+    co_await CollectorStateProcessor::markDeviceOffline(redis_, identity_.channels, deviceId, connectionId, epoch, identity_.index, workerInstanceId_, reason, identity_.instanceId);
 }
 
 auto CollectorWorker::renewConnectionState() -> ruvia::task<void> {
@@ -1037,7 +1041,7 @@ auto CollectorWorker::renewConnectionState() -> ruvia::task<void> {
     if (live.empty()) {
         co_return;
     }
-    const auto results = co_await CollectorStateService::renewRoutesBatch(
+    const auto results = co_await CollectorStateProcessor::renewRoutesBatch(
         redis_.with_options({ .timeout_ = std::chrono::seconds(3) }),
         live,
         identity_.index,
@@ -1048,7 +1052,7 @@ auto CollectorWorker::renewConnectionState() -> ruvia::task<void> {
         const auto& [connectionId, deviceId, epoch] = live[index];
         const bool retained = index < results.size() && results[index];
         if (!connectionIsLive(connectionId, epoch) || stopping_) {
-            co_await CollectorStateService::markDeviceOffline(redis_, identity_.channels, deviceId, connectionId, epoch, identity_.index, workerInstanceId_, "connection_closed_during_renewal", identity_.instanceId);
+            co_await CollectorStateProcessor::markDeviceOffline(redis_, identity_.channels, deviceId, connectionId, epoch, identity_.index, workerInstanceId_, "connection_closed_during_renewal", identity_.instanceId);
         } else if (!retained) {
             tcp_.close(connectionId, "connection_route_lease_expired");
         }
@@ -1070,7 +1074,7 @@ auto CollectorWorker::bindRouteIfConnected(const ProtocolAction& action) -> ruvi
     const auto current = connectionEpochs_.find(action.connectionId);
     if (stopping_ || current == connectionEpochs_.end() || current->second != epoch ||
         !connectionIsLive(action.connectionId, epoch)) {
-        co_await CollectorStateService::markDeviceOffline(redis_, identity_.channels, action.deviceId, action.connectionId, epoch, identity_.index, workerInstanceId_, "connection_closed_during_registration", identity_.instanceId);
+        co_await CollectorStateProcessor::markDeviceOffline(redis_, identity_.channels, action.deviceId, action.connectionId, epoch, identity_.index, workerInstanceId_, "connection_closed_during_registration", identity_.instanceId);
         co_return;
     }
 }
@@ -1080,7 +1084,7 @@ auto CollectorWorker::bindRoute(const ProtocolAction& action, std::uint64_t sess
     if (connection == networkConnections_.end()) {
         co_return;
     }
-    const auto owner = co_await CollectorStateService::bindRoute(
+    const auto owner = co_await CollectorStateProcessor::bindRoute(
         redis_,
         identity_.channels,
         action,
@@ -1161,7 +1165,7 @@ auto CollectorWorker::flushLinkStates() -> ruvia::task<void> {
         }
         try {
             const message::StreamMessage event{ {}, linkStateFields(state->second) };
-            co_await CollectorStateService::storeLinkEvent(redis_, event, identity_.index, identity_.instanceId);
+            co_await CollectorStateProcessor::storeLinkEvent(redis_, event, identity_.index, identity_.instanceId);
         } catch (const std::exception& error) {
             if (!stopping_) {
                 LOG_WARN << "[Collector] link state write failed for " << linkId << ": " << error.what();

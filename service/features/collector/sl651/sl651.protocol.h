@@ -20,9 +20,10 @@
 #include <ruvia/binary_text_encoding.h>
 #include <ruvia/operation_options.h>
 
-#include "service/common/messaging/envelope.h"
+#include "service/common/telemetry/defaults.h"
 #include "service/features/collector/collector.protocol.h"
 #include "service/features/collector/register_value/register_value.protocol.h"
+#include "service/utils/hex.h"
 #include "service/utils/json.h"
 
 namespace service::collector::sl651 {
@@ -105,7 +106,7 @@ inline std::vector<std::uint8_t> encodeValue(const ElementDefinition& element, s
         throw std::invalid_argument("command_invalid: SL651 HEX is too long");
     }
     hex.insert(hex.begin(), length * 2 - hex.size(), '0');
-    auto result = message::fromHex(hex);
+    auto result = utils::fromHex(hex);
     if (result.size() != length) {
         throw std::invalid_argument("command_invalid: SL651 HEX is invalid");
     }

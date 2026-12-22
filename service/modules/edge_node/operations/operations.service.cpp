@@ -19,17 +19,16 @@
 #include "service/common/edge/edge.port.h"
 #include "service/common/http/http.h"
 #include "service/common/live/live.port.h"
-#include "service/modules/edge_node/edge_node.entity.h"
 #include "service/utils/log.h"
 #include "service/utils/worker_task.h"
 
 namespace service::edge_node {
 
-std::string binary(const std::uint8_t* data, std::size_t size) {
+std::string EdgeOperationService::binary(const std::uint8_t* data, std::size_t size) {
     return { reinterpret_cast<const char*>(data), size };
 }
 
-ruvia::task<void> queueControl(service::middleware::RequestContext& context, std::string_view nodeId, service::message::edge::NodeOperation operation, const google::protobuf::MessageLite& request) {
+ruvia::task<void> EdgeOperationService::queueControl(service::middleware::RequestContext& context, std::string_view nodeId, service::message::edge::NodeOperation operation, const google::protobuf::MessageLite& request) {
     std::string requestPayload;
     if (!request.SerializeToString(&requestPayload)) {
         service::common::fail(17010, "边缘命令编码失败", 500);
@@ -41,7 +40,7 @@ ruvia::task<void> queueControl(service::middleware::RequestContext& context, std
 // Confirm the reply watcher on this Worker's LiveHub before sending the request.
 // Lost notifications are recovered from the persisted result, never by
 // issuing the control request twice.
-ruvia::task<std::optional<entities::NodeResultRecord>> requestNodeResult(service::middleware::RequestContext& c, std::string_view nodeId, service::message::edge::NodeOperation operation, const google::protobuf::MessageLite& request, const std::string& key) {
+ruvia::task<std::optional<entities::NodeResultRecord>> EdgeOperationService::requestNodeResult(service::middleware::RequestContext& c, std::string_view nodeId, service::message::edge::NodeOperation operation, const google::protobuf::MessageLite& request, const std::string& key) {
     const auto hub = c.worker_state<std::shared_ptr<service::common::LivePort>>();
     if (!hub) {
         throw std::runtime_error("edge node result watcher requires the Worker live port");
@@ -72,7 +71,7 @@ ruvia::task<std::optional<entities::NodeResultRecord>> requestNodeResult(service
             break;
         }
         if (!requested) {
-            co_await queueControl(c, nodeId, operation, request);
+            co_await EdgeOperationService::queueControl(c, nodeId, operation, request);
             requested = true;
         }
         while (!c.stop_token().stop_requested() && !deadline.expired() && watcher->confirmed()) {

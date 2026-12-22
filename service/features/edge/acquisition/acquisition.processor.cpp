@@ -19,6 +19,8 @@
 #include "service/common/database/advisory_lock.h"
 #include "service/common/live/live.message.h"
 #include "service/common/messaging/envelope.h"
+#include "service/common/messaging/stream.h"
+#include "service/common/telemetry/parsed.message.h"
 #include "service/common/types/uuid.h"
 #include "service/common/worker/identity.h"
 #include "service/features/configuration/configuration.processor.h"
@@ -48,11 +50,11 @@ class AcquisitionSnapshots final {
         auto& snapshots = state.acquisitionSnapshots;
         auto found = snapshots.find(key);
         if (found == snapshots.end()) {
-            auto loaded = co_await ConfigService::loadSnapshotByDigest(database, nodeId, digest);
+            auto loaded = co_await EdgeConfigProcessor::loadSnapshotByDigest(database, nodeId, digest);
             if (!loaded) {
                 throw std::runtime_error("edge acquisition snapshot is unavailable");
             }
-            auto devices = ConfigService::snapshotCatalog(*loaded);
+            auto devices = EdgeConfigProcessor::snapshotCatalog(*loaded);
             if (snapshots.size() >= 16) {
                 snapshots.erase(snapshots.begin());
             }
@@ -60,7 +62,7 @@ class AcquisitionSnapshots final {
         }
         const auto& recorded = found->second;
         const auto& snapshot = recorded.configuration;
-        const bool current = snapshot.epoch >= 0 && snapshot.epoch == epoch && ConfigService::snapshotMatches(snapshot, configured.items, configured.calculations);
+        const bool current = snapshot.epoch >= 0 && snapshot.epoch == epoch && EdgeConfigProcessor::snapshotMatches(snapshot, configured.items, configured.calculations);
         if (current && record.has_device_status() && record.device_status().device_id() == record.device_id()) {
             *report.add_devices() = record.device_status();
         }
@@ -127,7 +129,7 @@ ruvia::task<std::vector<service::message::ParsedDeviceMessage>> loadHistoricalPa
 ruvia::task<void> recomputeHistoricalDerived(ruvia::web_worker_context& context, const ProjectionBatch& batch) {
     using Entity = service::edge::persistence::AcquisitionSampleEntity;
     using Checkpoint = service::edge::persistence::AcquisitionCalculationEntity;
-    using Derived = service::derived::DerivedService;
+    using Derived = service::derived::DerivedPointProcessor;
     using Key = std::tuple<std::string, std::string, std::string>;
     std::map<Key, std::vector<const service::message::ParsedDeviceMessage*>> groups;
     for (const auto& sample : batch.telemetry) {
@@ -194,11 +196,11 @@ ruvia::task<void> recomputeHistoricalDerived(ruvia::web_worker_context& context,
                     }
                     previous = decodeAcquisitionSample(*row, *samples.front());
                     const auto output = Derived::replayHistory(*prepared, insertedInputs, &state, &*previous);
-                    co_await service::telemetry::TelemetryService::persistSnapshotDerived(context, transaction, nodeId, digest, deviceId, output);
+                    co_await service::telemetry::TelemetryProcessor::persistSnapshotDerived(context, transaction, nodeId, digest, deviceId, output);
                     historyChanged = !output.empty();
                     previous = insertedInputs.back();
                 } else {
-                    co_await service::telemetry::TelemetryService::persistSnapshotDerived(context, transaction, nodeId, digest, deviceId, {}, true);
+                    co_await service::telemetry::TelemetryProcessor::persistSnapshotDerived(context, transaction, nodeId, digest, deviceId, {}, true);
                     std::optional<std::pair<std::int64_t, std::string>> cursor;
                     for (;;) {
                         auto inputs = co_await loadHistoricalPage(transaction, *samples.front(), cursor);
@@ -206,7 +208,7 @@ ruvia::task<void> recomputeHistoricalDerived(ruvia::web_worker_context& context,
                             break;
                         }
                         const auto output = Derived::replayHistory(*prepared, inputs, &state, previous ? &*previous : nullptr);
-                        co_await service::telemetry::TelemetryService::persistSnapshotDerived(context, transaction, nodeId, digest, deviceId, output);
+                        co_await service::telemetry::TelemetryProcessor::persistSnapshotDerived(context, transaction, nodeId, digest, deviceId, output);
                         previous = std::move(inputs.back());
                         cursor.emplace(previous->observedAtMs, previous->messageId);
                     }
@@ -240,11 +242,11 @@ ruvia::task<std::optional<std::int64_t>> appendDerivedExpiry(ruvia::web_worker_c
         co_await recomputeHistoricalDerived(context, history);
     }
     const auto sourceViews = config.sourceViews();
-    const auto prepared = service::derived::DerivedService::prepare(parsed.deviceId, config.config, sourceViews, config.snapshotDigest);
+    const auto prepared = service::derived::DerivedPointProcessor::prepare(parsed.deviceId, config.config, sourceViews, config.snapshotDigest);
     if (!prepared) {
         co_return std::nullopt;
     }
-    const auto result = (co_await service::derived::DerivedService::append(
+    const auto result = (co_await service::derived::DerivedPointProcessor::append(
                              ruvia::redis(context),
                              context.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels,
                              *prepared,
@@ -564,7 +566,7 @@ ruvia::task<void> TelemetryProjection::project(ruvia::web_worker_context& contex
         auto configuration = state.acquisitionConfigurations.find(nodeId);
         if (versioned || (needsConfiguration && configuration == state.acquisitionConfigurations.end())) {
             AcquisitionConfiguration current;
-            current.items = co_await ConfigService::loadItems(database, nodeId, &current.calculations);
+            current.items = co_await EdgeConfigProcessor::loadItems(database, nodeId, &current.calculations);
             configuration = state.acquisitionConfigurations.insert_or_assign(nodeId, std::move(current)).first;
         }
         const AcquisitionConfiguration empty;
@@ -614,11 +616,11 @@ ruvia::task<std::vector<DerivedDeadline>> TelemetryProjection::publishTelemetry(
         const auto calculation = projected.rawCalculations.find(parsed.messageId);
         if (!parsed.historyOnly && calculation != projected.rawCalculations.end()) {
             const auto sourceViews = calculation->second.sourceViews();
-            const auto prepared = service::derived::DerivedService::prepare(parsed.deviceId, calculation->second.config, sourceViews, calculation->second.snapshotDigest);
+            const auto prepared = service::derived::DerivedPointProcessor::prepare(parsed.deviceId, calculation->second.config, sourceViews, calculation->second.snapshotDigest);
             std::optional<std::int64_t> next;
             bool published = false;
             if (prepared) {
-                const auto result = co_await service::derived::DerivedService::append(
+                const auto result = co_await service::derived::DerivedPointProcessor::append(
                     ruvia::redis(context),
                     context.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels,
                     *prepared,
@@ -638,7 +640,7 @@ ruvia::task<std::vector<DerivedDeadline>> TelemetryProjection::publishTelemetry(
         message.fields = service::message::parsedFields(parsed);
         messages.push_back(std::move(message));
     }
-    co_await service::telemetry::TelemetryService::ingest(context, messages);
+    co_await service::telemetry::TelemetryProcessor::ingest(context, messages);
     co_await TelemetryUploads::finishTelemetryUploads(ruvia::redis(context), projected.completedUploads);
     co_return deadlines;
 }
@@ -651,13 +653,13 @@ ruvia::task<std::optional<std::int64_t>> TelemetryProjection::expireDerived(ruvi
         if (parsed.configurationEpoch < 0 || parsed.configurationEpoch != co_await service::configuration::acquisitionEpoch(fence, parsed.connectionId)) {
             co_return false;
         }
-        const auto snapshot = co_await ConfigService::loadSnapshotByDigest(fence, parsed.connectionId, config.snapshotDigest);
+        const auto snapshot = co_await EdgeConfigProcessor::loadSnapshotByDigest(fence, parsed.connectionId, config.snapshotDigest);
         if (!snapshot) {
             throw std::runtime_error("edge acquisition snapshot is unavailable");
         }
         std::map<std::string, service::configuration::DerivedConfiguration> calculations;
-        const auto items = co_await ConfigService::loadItems(fence, parsed.connectionId, &calculations);
-        co_return ConfigService::snapshotMatches(*snapshot, items, calculations);
+        const auto items = co_await EdgeConfigProcessor::loadItems(fence, parsed.connectionId, &calculations);
+        co_return EdgeConfigProcessor::snapshotMatches(*snapshot, items, calculations);
     });
     if (!current) {
         co_return std::nullopt;

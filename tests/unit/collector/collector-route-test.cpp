@@ -21,8 +21,8 @@
 
 #include "service/common/collector/collector.message.h"
 #include "service/common/live/live.message.h"
-#include "service/common/messaging/envelope.h"
 #include "service/common/messaging/redis_scope.h"
+#include "service/common/messaging/stream.h"
 #include "service/common/telemetry/telemetry.message.h"
 #include "service/features/collector/ownership/ownership.processor.h"
 #include "service/features/collector/state/state.entity.h"
@@ -36,7 +36,7 @@
 #include "tests/fixtures/redis/redis_server.fixture.h"
 
 namespace {
-using service::collector::CollectorStateService;
+using service::collector::CollectorStateProcessor;
 inline constexpr std::string_view kInstanceId = "collector-route-test";
 inline const service::message::RedisChannelScope kChannels{ 0 };
 
@@ -182,7 +182,7 @@ ruvia::task<void> verifyRouteIdentity(const ruvia::redis_executor& redis) {
     action.deviceId = device;
     action.deviceCode = "ROUTE-TEST";
     action.connectionId = "connection-a";
-    const auto previous = co_await CollectorStateService::bindRoute(redis, kChannels, action, 11, 3, "worker-a", std::string(link), kInstanceId);
+    const auto previous = co_await CollectorStateProcessor::bindRoute(redis, kChannels, action, 11, 3, "worker-a", std::string(link), kInstanceId);
     co_await expectMessage(subscription, channel, device);
     require(previous.connectionId == "retired-connection" && previous.workerId == "7" && previous.instanceId == "retired-instance", "binding lost the previous route owner");
     require((co_await readConnection(redis, device)).first == "connection-a", "bound connection is not visible");
@@ -190,19 +190,19 @@ ruvia::task<void> verifyRouteIdentity(const ruvia::redis_executor& redis) {
     require(ttl > 0 && ttl <= service::message::collector::kConnectionTtlMilliseconds, "connection route did not receive its bounded lease");
     require((co_await field(redis, runtime, "last_report_at_ms")) == "1700000000456" && (co_await field(redis, latest, "pressure")) == "{\"value\":42}", "binding lost telemetry");
     (void)co_await command(redis, { "PEXPIRE", route, "500" });
-    require(co_await CollectorStateService::renewRoute(redis, device, "connection-a", 11, 3, "worker-a", kInstanceId), "current connection could not renew its lease");
+    require(co_await CollectorStateProcessor::renewRoute(redis, device, "connection-a", 11, 3, "worker-a", kInstanceId), "current connection could not renew its lease");
     require(integer(co_await command(redis, { "PTTL", route })) > 10000, "successful renewal did not restore the route TTL");
-    (void)co_await CollectorStateService::bindRoute(redis, kChannels, action, 12, 3, "worker-b", std::string(link), kInstanceId);
+    (void)co_await CollectorStateProcessor::bindRoute(redis, kChannels, action, 12, 3, "worker-b", std::string(link), kInstanceId);
     co_await expectQuiet(redis, subscription, channel);
     for (const auto& [epoch, workerIndex, incarnation] : {
              std::tuple<std::uint64_t, std::size_t, std::string_view>{ 11, 3, "worker-b" },
              { 12, 4, "worker-b" },
              { 12, 3, "worker-a" } }) {
-        require(!(co_await CollectorStateService::renewRoute(redis, device, "connection-a", epoch, workerIndex, incarnation, kInstanceId)), "stale identity renewed a replacement connection");
-        co_await CollectorStateService::markDeviceOffline(redis, kChannels, device, "connection-a", epoch, workerIndex, incarnation, "late_disconnect", kInstanceId);
+        require(!(co_await CollectorStateProcessor::renewRoute(redis, device, "connection-a", epoch, workerIndex, incarnation, kInstanceId)), "stale identity renewed a replacement connection");
+        co_await CollectorStateProcessor::markDeviceOffline(redis, kChannels, device, "connection-a", epoch, workerIndex, incarnation, "late_disconnect", kInstanceId);
     }
-    require(!(co_await CollectorStateService::renewRoute(redis, device, "old-connection", 12, 3, "worker-b", kInstanceId)), "old connection renewed a replacement connection");
-    co_await CollectorStateService::markDeviceOffline(redis, kChannels, device, "old-connection", 12, 3, "worker-b", "late_disconnect", kInstanceId);
+    require(!(co_await CollectorStateProcessor::renewRoute(redis, device, "old-connection", 12, 3, "worker-b", kInstanceId)), "old connection renewed a replacement connection");
+    co_await CollectorStateProcessor::markDeviceOffline(redis, kChannels, device, "old-connection", 12, 3, "worker-b", "late_disconnect", kInstanceId);
     const std::string_view keys[]{ route, service::message::collector::kConnectionDeadlinesKey };
     const std::string_view arguments[]{ "retired-instance", "3", "worker-b", "connection-a", "12", "15000", service::message::collector::kLinkOwnerPrefix, device };
     require(integer(co_await redis.eval(service::collector::CollectorDeviceRouteRecord::renewScript, keys, arguments)) == 0, "foreign process renewed a live route");
@@ -211,30 +211,30 @@ ruvia::task<void> verifyRouteIdentity(const ruvia::redis_executor& redis) {
     require(integer(co_await redis.eval(service::collector::CollectorDeviceRouteRecord::eraseScript, eraseKeys, eraseArguments)) == 0, "foreign process erased a live route");
     bool staleBindRejected = false;
     try {
-        (void)co_await CollectorStateService::bindRoute(redis, kChannels, action, 11, 3, "worker-b", std::string(link), kInstanceId);
+        (void)co_await CollectorStateProcessor::bindRoute(redis, kChannels, action, 11, 3, "worker-b", std::string(link), kInstanceId);
     } catch (const std::runtime_error&) {
         staleBindRejected = true;
     }
     require((co_await field(redis, route, "session_epoch")) == "12" && (co_await field(redis, route, "worker_instance_id")) == "worker-b" && staleBindRejected, "late bind or cleanup replaced the new epoch");
     co_await expectQuiet(redis, subscription, channel);
     (void)co_await command(redis, { "SET", owner, "replacement-process", "PX", "60000" });
-    require(!(co_await CollectorStateService::renewRoute(redis, device, "connection-a", 12, 3, "worker-b", kInstanceId)), "lost link owner continued to renew the route");
+    require(!(co_await CollectorStateProcessor::renewRoute(redis, device, "connection-a", 12, 3, "worker-b", kInstanceId)), "lost link owner continued to renew the route");
     bool rejected = false;
     try {
-        (void)co_await CollectorStateService::bindRoute(redis, kChannels, action, 13, 3, "worker-b", std::string(link), kInstanceId);
+        (void)co_await CollectorStateProcessor::bindRoute(redis, kChannels, action, 13, 3, "worker-b", std::string(link), kInstanceId);
     } catch (const std::runtime_error&) {
         rejected = true;
     }
     require(rejected && (co_await field(redis, route, "session_epoch")) == "12", "lost link owner bound a route");
     (void)co_await command(redis, { "SET", owner, instance, "PX", "60000" });
-    co_await CollectorStateService::markDeviceOffline(redis, kChannels, device, "connection-a", 12, 3, "worker-b", "connection_closed", kInstanceId);
+    co_await CollectorStateProcessor::markDeviceOffline(redis, kChannels, device, "connection-a", 12, 3, "worker-b", "connection_closed", kInstanceId);
     co_await expectMessage(subscription, channel, device);
     require(integer(co_await command(redis, { "EXISTS", route })) == 0 && (co_await readConnection(redis, device)).first.empty(), "disconnect did not erase its owned route");
     require((co_await command(redis, { "ZSCORE", service::message::collector::kConnectionDeadlinesKey, device })).kind() == ruvia::redis_value::kind_type::null, "disconnect left a scheduled connection deadline");
     co_await expectQuiet(redis, subscription, channel);
-    co_await CollectorStateService::markDeviceOffline(redis, kChannels, device, "connection-a", 12, 3, "worker-b", "duplicate_disconnect", kInstanceId);
+    co_await CollectorStateProcessor::markDeviceOffline(redis, kChannels, device, "connection-a", 12, 3, "worker-b", "duplicate_disconnect", kInstanceId);
     co_await expectQuiet(redis, subscription, channel);
-    require(!(co_await CollectorStateService::renewRoute(redis, device, "connection-a", 12, 3, "worker-b", kInstanceId)), "disconnected connection was revived by renewal");
+    require(!(co_await CollectorStateProcessor::renewRoute(redis, device, "connection-a", 12, 3, "worker-b", kInstanceId)), "disconnected connection was revived by renewal");
     require((co_await field(redis, runtime, "last_report_at_ms")) == "1700000000456" && (co_await field(redis, latest, "pressure")) == "{\"value\":42}" && (co_await field(redis, latest, "_state")) == "retained-telemetry-state", "disconnect altered the latest telemetry");
 }
 
@@ -281,37 +281,37 @@ ruvia::task<void> verifyExpiryAndSnapshots(const ruvia::redis_executor& redis, c
     service::collector::ProtocolAction action;
     action.deviceId = device;
     action.connectionId = "natural-expiry-connection";
-    (void)co_await CollectorStateService::bindRoute(redis, kChannels, action, 1, index, "diagnostic-worker", std::string(link), kInstanceId);
+    (void)co_await CollectorStateProcessor::bindRoute(redis, kChannels, action, 1, index, "diagnostic-worker", std::string(link), kInstanceId);
     co_await expectMessage(subscription, channel, device);
     service::message::StreamMessage event{ "1-0", { { "link_id", std::string(link) }, { "worker_instance_id", "diagnostic-worker" }, { "state", "connected" }, { "remote_address", "127.0.0.1:1234" } } };
-    co_await CollectorStateService::storeLinkEvent(redis, event, index, kInstanceId);
-    co_await CollectorStateService::publishWorker(redis, index, "diagnostic-worker", "version-a", kInstanceId);
+    co_await CollectorStateProcessor::storeLinkEvent(redis, event, index, kInstanceId);
+    co_await CollectorStateProcessor::publishWorker(redis, index, "diagnostic-worker", "version-a", kInstanceId);
     require(integer(co_await command(redis, { "PTTL", workerKey })) > 0 && integer(co_await command(redis, { "PTTL", linkKey })) > 0, "collector diagnostics have no bounded lifetime");
     const auto appliedAt = co_await field(redis, workerKey, "applied_at_ms");
     (void)co_await command(redis, { "PEXPIRE", workerKey, "500" });
-    co_await CollectorStateService::renewWorkerSnapshot(redis, index, "old-diagnostic-worker", "version-b", kInstanceId);
+    co_await CollectorStateProcessor::renewWorkerSnapshot(redis, index, "old-diagnostic-worker", "version-b", kInstanceId);
     require(integer(co_await command(redis, { "PTTL", workerKey })) <= 500 && (co_await field(redis, workerKey, "applied_at_ms")) == appliedAt && (co_await field(redis, workerKey, "version")) == "version-a", "foreign incarnation renewed or replaced current worker metadata");
-    co_await CollectorStateService::renewWorkerSnapshot(redis, index, "diagnostic-worker", "version-b", kInstanceId);
+    co_await CollectorStateProcessor::renewWorkerSnapshot(redis, index, "diagnostic-worker", "version-b", kInstanceId);
     require(integer(co_await command(redis, { "PTTL", workerKey })) > 10000 && (co_await field(redis, workerKey, "applied_at_ms")) == appliedAt && (co_await field(redis, workerKey, "version")) == "version-a", "worker heartbeat changed the applied timestamp or configuration metadata");
     (void)co_await command(redis, { "DEL", workerKey });
     (void)co_await ruvia::sleep_for(worker, std::chrono::milliseconds(10));
-    co_await CollectorStateService::renewWorkerSnapshot(redis, index, "diagnostic-worker", "version-a", kInstanceId);
+    co_await CollectorStateProcessor::renewWorkerSnapshot(redis, index, "diagnostic-worker", "version-a", kInstanceId);
     require(integer(co_await command(redis, { "PTTL", workerKey })) > 10000 && (co_await field(redis, workerKey, "worker_instance_id")) == "diagnostic-worker" && (co_await field(redis, workerKey, "applied_at_ms")) != appliedAt, "alive worker did not recreate an absent diagnostic snapshot");
-    co_await CollectorStateService::eraseWorker(redis, index, "old-diagnostic-worker", kInstanceId);
-    co_await CollectorStateService::eraseLink(redis, link, index, "old-diagnostic-worker", kInstanceId);
+    co_await CollectorStateProcessor::eraseWorker(redis, index, "old-diagnostic-worker", kInstanceId);
+    co_await CollectorStateProcessor::eraseLink(redis, link, index, "old-diagnostic-worker", kInstanceId);
     require(integer(co_await command(redis, { "EXISTS", workerKey, linkKey })) == 2, "late worker cleanup erased another incarnation's diagnostics");
     const auto linkUpdatedAt = co_await field(redis, linkKey, "updated_at_ms");
     co_await expectQuiet(redis, subscription, channel);
     (void)co_await command(redis, { "PEXPIRE", linkKey, "500" });
     service::message::StreamMessage foreignEvent{ "2-0", { { "link_id", std::string(link) }, { "worker_instance_id", "old-diagnostic-worker" }, { "state", "incorrect-state" }, { "remote_address", "127.0.0.1:9999" } } };
-    co_await CollectorStateService::retainLinkSnapshot(redis, foreignEvent, index, kInstanceId);
+    co_await CollectorStateProcessor::retainLinkSnapshot(redis, foreignEvent, index, kInstanceId);
     require(integer(co_await command(redis, { "PTTL", linkKey })) <= 500 && (co_await field(redis, linkKey, "state")) == "connected" && (co_await field(redis, linkKey, "updated_at_ms")) == linkUpdatedAt, "late worker renewed or replaced another incarnation's link snapshot");
     service::message::StreamMessage sameWorkerOtherFields{ "3-0", { { "link_id", std::string(link) }, { "worker_instance_id", "diagnostic-worker" }, { "state", "incorrect-state" }, { "remote_address", "127.0.0.1:9999" } } };
-    co_await CollectorStateService::retainLinkSnapshot(redis, sameWorkerOtherFields, index, kInstanceId);
+    co_await CollectorStateProcessor::retainLinkSnapshot(redis, sameWorkerOtherFields, index, kInstanceId);
     require(integer(co_await command(redis, { "PTTL", linkKey })) > 10000 && (co_await field(redis, linkKey, "state")) == "connected" && (co_await field(redis, linkKey, "remote_address")) == "127.0.0.1:1234" && (co_await field(redis, linkKey, "updated_at_ms")) == linkUpdatedAt, "link heartbeat changed state, metadata or the state event timestamp");
     (void)co_await command(redis, { "DEL", linkKey });
     (void)co_await ruvia::sleep_for(worker, std::chrono::milliseconds(10));
-    co_await CollectorStateService::retainLinkSnapshot(redis, event, index, kInstanceId);
+    co_await CollectorStateProcessor::retainLinkSnapshot(redis, event, index, kInstanceId);
     require(integer(co_await command(redis, { "PTTL", linkKey })) > 10000 && (co_await field(redis, linkKey, "state")) == "connected" && (co_await field(redis, linkKey, "remote_address")) == "127.0.0.1:1234" && (co_await field(redis, linkKey, "worker_instance_id")) == "diagnostic-worker" && (co_await field(redis, linkKey, "updated_at_ms")) != linkUpdatedAt, "quiet link did not rebuild an absent snapshot from its actual worker state");
     co_await expectQuiet(redis, subscription, channel);
     (void)co_await command(redis, { "ZADD", service::message::collector::kConnectionDeadlinesKey, "0", device });
@@ -335,13 +335,13 @@ ruvia::task<void> verifyExpiryAndSnapshots(const ruvia::redis_executor& redis, c
     co_await service::telemetry::latest::expireConnections(redis, kChannels);
     co_await expectQuiet(redis, subscription, channel);
     require((co_await readConnection(redis, device)).first.empty() && (co_await field(redis, runtime, "last_report_at_ms")) == "1700000000999" && (co_await field(redis, latest, "level")) == "{\"value\":73}" && integer(co_await command(redis, { "PTTL", runtime })) == -1 && integer(co_await command(redis, { "PTTL", latest })) == -1, "natural connection expiry removed permanent telemetry");
-    (void)co_await CollectorStateService::bindRoute(redis, kChannels, action, 2, index, "diagnostic-worker", std::string(link), kInstanceId);
+    (void)co_await CollectorStateProcessor::bindRoute(redis, kChannels, action, 2, index, "diagnostic-worker", std::string(link), kInstanceId);
     co_await expectMessage(subscription, channel, device);
     co_await service::telemetry::latest::eraseDevice(redis, kChannels, device);
     require(integer(co_await command(redis, { "EXISTS", route, runtime, latest })) == 0 && (co_await command(redis, { "ZSCORE", service::message::collector::kConnectionDeadlinesKey, device })).kind() == ruvia::redis_value::kind_type::null, "device deletion retained its connection lease or deadline");
-    co_await CollectorStateService::storeLinkEvent(redis, event, index, kInstanceId);
-    co_await CollectorStateService::publishWorker(redis, index, "diagnostic-worker", "version-a", kInstanceId);
-    co_await CollectorStateService::eraseWorker(redis, index, "diagnostic-worker", kInstanceId);
+    co_await CollectorStateProcessor::storeLinkEvent(redis, event, index, kInstanceId);
+    co_await CollectorStateProcessor::publishWorker(redis, index, "diagnostic-worker", "version-a", kInstanceId);
+    co_await CollectorStateProcessor::eraseWorker(redis, index, "diagnostic-worker", kInstanceId);
     require(integer(co_await command(redis, { "EXISTS", workerKey, linkKey })) == 0, "normal worker stop retained its own diagnostics");
     co_await expectQuiet(redis, subscription, channel);
 }

@@ -29,7 +29,7 @@
 
 #include "service/common/access/access.message.h"
 #include "service/common/http/http.h"
-#include "service/common/messaging/envelope.h"
+#include "service/common/messaging/stream.h"
 #include "service/common/worker/identity.h"
 #include "service/features/access/access.types.h"
 #include "service/utils/worker_task.h"
