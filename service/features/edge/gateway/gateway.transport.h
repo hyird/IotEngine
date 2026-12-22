@@ -32,8 +32,7 @@ class GatewayTransport final {
   public:
     RUVIA_CONTROLLER_GROUP("/edge/v1")
     RUVIA_ROUTES_BEGIN(GatewayTransport)
-    const auto options = gateway::transport::webSocketOptions();
-    RUVIA_GET_WS("/connect", connect, options);
+    RUVIA_GET_WS("/connect", connect, gateway::transport::webSocketOptions());
     RUVIA_ROUTES_END
 
   private:

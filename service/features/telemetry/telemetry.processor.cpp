@@ -7,6 +7,7 @@
 #include <stdexcept>
 #include <tuple>
 
+#include <ruvia/db_installer.h>
 #include <ruvia/db_pg_repository.h>
 #include <ruvia/stop_token.h>
 

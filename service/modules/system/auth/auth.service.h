@@ -21,6 +21,7 @@
 #include <ruvia/context.h>
 #include <ruvia/crypto.h>
 #include <ruvia/db_executor.h>
+#include <ruvia/db_installer.h>
 #include <ruvia/db_query.h>
 #include <ruvia/decimal_text.h>
 #include <ruvia/jwt.h>

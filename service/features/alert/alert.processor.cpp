@@ -7,6 +7,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include <ruvia/db_installer.h>
 #include <ruvia/stop_token.h>
 
 #include "service/common/messaging/envelope.h"

@@ -4,7 +4,7 @@
 #include <utility>
 #include <vector>
 
-#include <ruvia/db_executor.h>
+#include <ruvia/db_installer.h>
 
 #include "service/common/http/http.h"
 #include "service/common/types/uuid.h"

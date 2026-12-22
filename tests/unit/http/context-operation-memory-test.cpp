@@ -11,7 +11,8 @@
 
 #include <ruvia/app.h>
 #include <ruvia/controller.h>
-#include <ruvia/db_executor.h>
+#include <ruvia/db_client.h>
+#include <ruvia/db_installer.h>
 #include <ruvia/db_query.h>
 #include <ruvia/event_loop_ref.h>
 #include <ruvia/http_client.h>

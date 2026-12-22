@@ -13,7 +13,8 @@
 #include <vector>
 
 #include <ruvia/app.h>
-#include <ruvia/db_executor.h>
+#include <ruvia/db_client.h>
+#include <ruvia/db_installer.h>
 #include <ruvia/db_migration.h>
 #include <ruvia/http_error.h>
 #include <ruvia/redis_executor.h>
@@ -273,12 +274,12 @@ void configureServer(
         app.set_trusted_proxies(ruvia::trusted_proxy_config{ .cidrs_ = std::move(process.trustedProxies) });
     }
     if (!process.publicIpEndpoint.empty()) {
-        app.register_http_client({
+        app.install(ruvia::use_http_client({
             .alias_ = "link-public-ip",
             .base_url_ = process.publicIpEndpoint,
             .max_response_bytes_ = 64U * 1024U,
             .user_agent_ = "curl/8.0",
-        });
+        }));
     }
     app.add_start_hook([&app, components] {
            startApplication(app, *components);
@@ -346,7 +347,7 @@ int main(int argc, char* argv[]) {
             service::gb28181::media::sdkSupervisor().configure(gb28181.media);
             service::gb28181::media::sdkSupervisor().start();
             const auto mediaUrl = "http://127.0.0.1:" + std::to_string(service::gb28181::media::sdkSupervisor().ports().http);
-            app.register_http_client({ .alias_ = "gb-media", .base_url_ = mediaUrl, .connection_limits_ = { .max_open_ = 64 }, .request_timeout_ = std::nullopt, .max_response_bytes_ = 2U * 1024U * 1024U });
+            app.install(ruvia::use_http_client({ .alias_ = "gb-media", .base_url_ = mediaUrl, .connection_limits_ = { .max_open_ = 64 }, .request_timeout_ = std::nullopt, .max_response_bytes_ = 2U * 1024U * 1024U }));
         }
         const auto budget = service::config::WorkerBudget::resolve(
             process,

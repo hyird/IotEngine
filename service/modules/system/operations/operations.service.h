@@ -12,7 +12,7 @@
 #include <vector>
 
 #include <ruvia/context.h>
-#include <ruvia/db_executor.h>
+#include <ruvia/db_installer.h>
 #include <ruvia/redis_executor.h>
 #include <ruvia/redis_repository.h>
 

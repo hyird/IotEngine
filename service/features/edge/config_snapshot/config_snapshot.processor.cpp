@@ -7,6 +7,7 @@
 #include <utility>
 
 #include <ruvia/binary_text_encoding.h>
+#include <ruvia/db_installer.h>
 #include <ruvia/db_pg_query.h>
 #include <ruvia/db_query.h>
 #include <ruvia/db_repository.h>

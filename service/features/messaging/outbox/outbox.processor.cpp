@@ -16,6 +16,7 @@
 
 #include <ruvia/context.h>
 #include <ruvia/db_executor.h>
+#include <ruvia/db_installer.h>
 #include <ruvia/db_pg_query.h>
 #include <ruvia/db_query.h>
 #include <ruvia/db_repository.h>

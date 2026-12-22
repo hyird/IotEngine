@@ -11,6 +11,7 @@
 
 #include <ruvia/context.h>
 #include <ruvia/db_executor.h>
+#include <ruvia/db_installer.h>
 #include <ruvia/http_client.h>
 #include <ruvia/redis_executor.h>
 

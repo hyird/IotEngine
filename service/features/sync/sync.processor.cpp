@@ -8,6 +8,7 @@
 #include <optional>
 #include <unordered_map>
 
+#include <ruvia/db_installer.h>
 #include <ruvia/http_error.h>
 
 #include "service/common/http/http.h"

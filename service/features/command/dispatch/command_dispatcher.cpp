@@ -10,7 +10,7 @@
 #include <utility>
 #include <vector>
 
-#include <ruvia/db_executor.h>
+#include <ruvia/db_installer.h>
 #include <ruvia/db_pg_repository.h>
 #include <ruvia/db_repository.h>
 #include <ruvia/model_json.h>

@@ -11,7 +11,7 @@
 #include <unordered_map>
 #include <utility>
 
-#include <ruvia/db_executor.h>
+#include <ruvia/db_client.h>
 #include <ruvia/db_repository.h>
 #include <ruvia/event_loop_ref.h>
 #include <ruvia/worker_pool.h>

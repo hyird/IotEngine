@@ -11,6 +11,7 @@
 
 #include <ruvia/binary_text_encoding.h>
 #include <ruvia/crypto.h>
+#include <ruvia/db_installer.h>
 #include <ruvia/db_pg_query.h>
 #include <ruvia/db_pg_repository.h>
 #include <ruvia/db_query.h>

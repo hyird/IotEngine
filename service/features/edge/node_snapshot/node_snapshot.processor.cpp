@@ -14,7 +14,7 @@
 #include <vector>
 
 #include <ruvia/binary_text_encoding.h>
-#include <ruvia/db_executor.h>
+#include <ruvia/db_installer.h>
 #include <ruvia/db_pg_query.h>
 #include <ruvia/db_pg_repository.h>
 #include <ruvia/db_query.h>

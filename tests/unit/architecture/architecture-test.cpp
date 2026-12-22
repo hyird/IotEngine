@@ -521,30 +521,22 @@ SourceStructure sourceStructure(std::string_view input) {
     }
 
     const auto containsRouteDeclaration = [](std::string_view line) {
-        static constexpr std::array<std::string_view, 26> macros{
+        static constexpr std::string_view macros[]{
             "RUVIA_CONTROLLER_GROUP",
             "RUVIA_ROUTES_BEGIN",
             "RUVIA_ROUTES_END",
             "RUVIA_GROUP_BEGIN",
             "RUVIA_GROUP_END",
             "RUVIA_GET",
-            "RUVIA_GET_STREAM",
-            "RUVIA_GET_SSE",
             "RUVIA_GET_WS",
-            "RUVIA_GET_WS_OPTIONS",
             "RUVIA_POST",
-            "RUVIA_POST_STREAM",
             "RUVIA_PUT",
-            "RUVIA_PUT_STREAM",
             "RUVIA_PATCH",
-            "RUVIA_PATCH_STREAM",
             "RUVIA_DELETE",
             "RUVIA_HEAD",
             "RUVIA_OPTIONS",
             "RUVIA_CONNECT",
-            "RUVIA_CONNECT_OPTIONS",
             "RUVIA_CONNECT_PROTOCOL",
-            "RUVIA_CONNECT_PROTOCOL_OPTIONS",
             "RUVIA_METHOD",
             "RUVIA_ALL",
             "RUVIA_ON",
@@ -634,7 +626,7 @@ void testSourceStructureDetection() {
     for (const auto* code : {
              "RUVIA_ROUTES_BEGIN(Endpoint)\nRUVIA_ROUTES_END",
              "RUVIA_GET(\"/events\", events)",
-             "RUVIA_CONNECT_PROTOCOL_OPTIONS(\"protocol\", \"/\", stream, options)",
+             "RUVIA_CONNECT_PROTOCOL(\"protocol\", \"/\", stream, options)",
              "RUVIA_GROUP_BEGIN(\"/group\")\nRUVIA_GROUP_END" }) {
         require(sourceStructure(code).declaresRoutes, "structural routing macro was missed");
     }

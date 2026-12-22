@@ -37,10 +37,10 @@ class EdgeController final {
   public:
     RUVIA_CONTROLLER_GROUP("/v1/edge-nodes")
     RUVIA_ROUTES_BEGIN(EdgeController)
-    const auto options = ruvia::websocket_route_config{ .lifecycle_ = {
-                                                            .heartbeat_ = { .ping_interval_ = std::chrono::seconds(30), .pong_timeout_ = std::chrono::seconds(15) },
-                                                            .close_handshake_timeout_ = std::chrono::seconds(5) } };
-    RUVIA_GET_WS("/debug", debugConnection, options);
+    auto options = ruvia::websocket_route_config{ .lifecycle_ = {
+                                                      .heartbeat_ = { .ping_interval_ = std::chrono::seconds(30), .pong_timeout_ = std::chrono::seconds(15) },
+                                                      .close_handshake_timeout_ = std::chrono::seconds(5) } };
+    RUVIA_GET_WS("/debug", debugConnection, std::move(options));
     RUVIA_ROUTES_END
 
   private:

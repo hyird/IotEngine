@@ -290,7 +290,7 @@ int main() {
         std::promise<void> ready;
         auto started = ready.get_future();
         const auto upstreamUrl = "http://127.0.0.1:" + std::to_string(origin.port());
-        app.disable_blocking_pool().append_listener({ .address_ = "127.0.0.1", .http_ = port }).set_workers({ .worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::external_owner }).register_http_client({ .alias_ = "gb-media", .base_url_ = upstreamUrl, .connection_limits_ = { .max_open_ = 2, .max_idle_http1_ = 2 }, .request_timeout_ = std::nullopt, .max_response_bytes_ = 2U * 1024U * 1024U }).add_start_hook([&] {
+        app.disable_blocking_pool().append_listener({ .address_ = "127.0.0.1", .http_ = port }).set_workers({ .worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::external_owner }).install(ruvia::use_http_client({ .alias_ = "gb-media", .base_url_ = upstreamUrl, .connection_limits_ = { .max_open_ = 2, .max_idle_http1_ = 2 }, .request_timeout_ = std::nullopt, .max_response_bytes_ = 2U * 1024U * 1024U })).add_start_hook([&] {
             ready.set_value();
         });
         serving = std::thread([&] {

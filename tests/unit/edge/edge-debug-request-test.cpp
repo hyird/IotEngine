@@ -29,7 +29,7 @@ class EventProbe final {
   public:
     RUVIA_CONTROLLER_GROUP("/probe")
     RUVIA_ROUTES_BEGIN(EventProbe)
-    RUVIA_GET_WS("/events", probe);
+    RUVIA_GET_WS("/events", probe, {});
 
     RUVIA_ROUTES_END
     void registerEvents(service::edge_node::debug::EventRegistry<service::edge_node::debug::EventContext>& registry) {
@@ -152,7 +152,7 @@ int main() {
         app.disable_blocking_pool()
             .append_listener({ .address_ = "127.0.0.1", .http_ = port })
             .set_workers({ .worker_count_ = 1 })
-            .register_http_client({ .alias_ = "probe", .base_url_ = url, .request_timeout_ = std::chrono::seconds(5) })
+            .install(ruvia::use_http_client({ .alias_ = "probe", .base_url_ = url, .request_timeout_ = std::chrono::seconds(5) }))
             .use_worker_state<service::common::UuidV7State>()
             .add_start_hook([&app, &failure, id] {
                 const auto result = app.worker_for("probe").post([&app, &failure, id](ruvia::web_worker_context& worker) -> ruvia::task<void> {

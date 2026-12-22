@@ -206,7 +206,7 @@ int main(int argc, char** argv) {
             .set_workers({ .worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::external_owner });
         if (origin) {
             const auto upstreamUrl = "http://127.0.0.1:" + std::to_string(origin->port());
-            app.register_http_client({ .alias_ = "link-public-ip", .base_url_ = upstreamUrl, .request_timeout_ = 2s, .max_response_bytes_ = 64U * 1024U, .user_agent_ = "curl/8.0" });
+            app.install(ruvia::use_http_client({ .alias_ = "link-public-ip", .base_url_ = upstreamUrl, .request_timeout_ = 2s, .max_response_bytes_ = 64U * 1024U, .user_agent_ = "curl/8.0" }));
         }
         app.add_start_hook([&] {
             ready.set_value();

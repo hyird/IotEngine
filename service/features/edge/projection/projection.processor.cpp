@@ -9,6 +9,7 @@
 #include <string>
 #include <utility>
 
+#include <ruvia/db_installer.h>
 #include <ruvia/decimal_text.h>
 
 #include "service/common/edge/edge.message.h"

@@ -5,6 +5,7 @@
 #include <span>
 
 #include <ruvia/crypto.h>
+#include <ruvia/db_installer.h>
 #include <ruvia/db_pg_repository.h>
 #include <ruvia/redis_executor.h>
 

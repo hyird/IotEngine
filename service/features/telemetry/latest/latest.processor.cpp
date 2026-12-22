@@ -2,6 +2,8 @@
 
 #include <tuple>
 
+#include <ruvia/db_installer.h>
+
 #include "service/common/telemetry/telemetry.message.h"
 #include "service/infra/redis/startup_barrier.h"
 #include "service/modules/device/device.tables.entity.h"
