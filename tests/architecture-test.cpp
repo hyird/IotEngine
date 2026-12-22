@@ -918,8 +918,12 @@ std::optional<std::string_view> directIncludeViolation(std::string_view owner, s
     const auto directory = [](std::string_view key) {
         return key.substr(0, key.find_last_of('/'));
     };
-    if (target.ends_with(".entity.h") && !businessOwner(target).empty() &&
-        !businessOwner(owner).empty() && businessOwner(owner) != businessOwner(target)) {
+    if (isFeaturePath(owner) && isModulePath(target)) {
+        if (!target.ends_with(".entity.h") && !target.ends_with(".service.h")) {
+            return "feature may only include module entity and service headers";
+        }
+    } else if (target.ends_with(".entity.h") && !businessOwner(target).empty() &&
+               !businessOwner(owner).empty() && businessOwner(owner) != businessOwner(target)) {
         return "business domain includes another owner's private storage";
     }
     if (owner.ends_with(".controller.h") && target.ends_with(".entity.h")) {
@@ -948,6 +952,11 @@ void testDirectIncludeBoundaryDetection() {
     for (const auto& [owner, target] : {
              std::pair{ "service/modules/alpha/alpha.service.cpp", "service/modules/beta/beta.entity.h" },
              std::pair{ "service/features/a/a.service.h", "service/features/b/b.entity.h" },
+             std::pair{ "service/features/a/a.service.cpp", "service/modules/b/b.controller.h" },
+             std::pair{ "service/features/a/a.service.h", "service/modules/b/b.types.h" },
+             std::pair{ "service/features/a/a.runtime.h", "service/modules/b/b.error.h" },
+             std::pair{ "service/features/a/a.service.cpp", "service/modules/b/b.service.cpp" },
+             std::pair{ "service/features/a/a.transport.h", "service/modules/b/b.service.h" },
              std::pair{ "service/modules/alpha/alpha.controller.h", "service/common/device.entity.h" },
              std::pair{ "service/modules/alpha/alpha.controller.h", "service/modules/beta/beta.service.h" },
              std::pair{ "service/modules/alpha/alpha.controller.h", "service/modules/beta/beta.types.h" },
@@ -963,6 +972,9 @@ void testDirectIncludeBoundaryDetection() {
              std::pair{ "service/modules/alpha/alpha.controller.h", "service/modules/alpha/alpha.service.h" },
              std::pair{ "service/modules/system/alpha/alpha.controller.h", "service/modules/system/alpha/alpha.types.h" },
              std::pair{ "service/modules/alpha/alpha.service.h", "service/modules/beta/beta.service.h" },
+             std::pair{ "service/features/a/a.service.cpp", "service/modules/b/b.entity.h" },
+             std::pair{ "service/features/a/a.service.h", "service/modules/b/b.service.h" },
+             std::pair{ "service/features/a/sub/sub.runtime.h", "service/modules/system/b/b.service.h" },
              std::pair{ "service/features/alpha/alpha.runtime.h", "service/features/alpha/socket/socket.transport.h" },
              std::pair{ "service/features/alpha/alpha.runtime.h", "service/features/beta/beta.protocol.h" },
              std::pair{ "service/features/alpha/socket/socket.transport.h", "service/features/alpha/alpha.protocol.h" } }) {
@@ -970,40 +982,64 @@ void testDirectIncludeBoundaryDetection() {
     }
 }
 
-void requireNoLayerReachability(const IncludeGraph& graph, bool fromModules) {
-    for (const auto& path : graph.files) {
-        const auto start = pathKey(path);
-        if (fromModules ? !isModulePath(start) : !isFeaturePath(start)) {
+void requireTransitiveBoundaries(const Dependencies& includes) {
+    for (const auto& [start, imports] : includes) {
+        const bool module = isModulePath(start);
+        const bool pureDefinition = start.ends_with(".entity.h") ||
+            start.ends_with(".types.h") || start.ends_with(".config.h") ||
+            start.ends_with(".protocol.h") || start.ends_with(".protocol.cpp");
+        const bool service = start.ends_with(".service.h") || start.ends_with(".service.cpp");
+        if (!module && (!isFeaturePath(start) || (!service && !pureDefinition))) {
             continue;
         }
-        std::unordered_set<std::string> visited{ start };
-        std::vector<std::string> pending{ start };
+        std::unordered_set<std::string_view> visited;
+        std::vector<const std::vector<std::string>*> pending{ &imports };
         while (!pending.empty()) {
-            const auto current = std::move(pending.back());
+            const auto& targets = *pending.back();
             pending.pop_back();
-            const auto edge = graph.includes.find(current);
-            if (edge == graph.includes.end()) {
-                continue;
-            }
-            for (const auto& target : edge->second) {
-                if (fromModules ? isFeaturePath(target) : isModulePath(target)) {
-                    throw std::runtime_error(
-                        std::string(fromModules ? "modules include graph reaches features: " : "features include graph reaches modules: ") +
-                        start + " -> " + target
-                    );
+            for (const auto& target : targets) {
+                if (!visited.insert(target).second) {
+                    continue;
                 }
-                if (visited.insert(target).second) {
-                    pending.push_back(target);
+                if (module && isFeaturePath(target)) {
+                    throw std::runtime_error("modules include graph reaches features: " + start + " -> " + target);
+                }
+                if (pureDefinition && isImplementationPath(target)) {
+                    throw std::runtime_error("pure definition transitively includes I/O implementation: " + start + " -> " + target);
+                }
+                if (service && isRuntimePath(target)) {
+                    throw std::runtime_error("service transitively includes runtime: " + start + " -> " + target);
+                }
+                if (const auto edge = includes.find(target); edge != includes.end()) {
+                    pending.push_back(&edge->second);
                 }
             }
         }
     }
 }
 
-void testIncludeGraphBoundaries() {
-    const auto graph = buildIncludeGraph();
-    requireNoLayerReachability(graph, true);
-    requireNoLayerReachability(graph, false);
+void testLayerDependencies() {
+    const Dependencies allowed{
+        { "service/features/a/a.service.cpp", { "service/modules/b/b.entity.h", "service/modules/b/b.service.h" } },
+        { "service/modules/b/b.service.h", { "service/modules/b/b.types.h", "service/middleware/request_context.h" } }
+    };
+    requireTransitiveBoundaries(allowed);
+    for (const auto& forbidden : {
+             Dependencies{ { "service/modules/b/b.service.h", { "service/features/a/a.service.h" } } },
+             Dependencies{ { "service/modules/b/b.entity.h", { "service/common/shared.h" } },
+                           { "service/common/shared.h", { "service/features/a/a.entity.h" } } },
+             Dependencies{ { "service/features/a/a.types.h", { "service/modules/b/b.service.h" } } } }) {
+        try {
+            requireTransitiveBoundaries(forbidden);
+        } catch (const std::runtime_error&) {
+            continue;
+        }
+        throw std::runtime_error("forbidden layer dependency was missed");
+    }
+}
+
+void testIncludeGraphBoundaries(const IncludeGraph& graph) {
+    requireTransitiveBoundaries(graph.includes);
     for (const auto& [owner, imports] : graph.includes) {
         const bool infrastructure = owner.starts_with("service/common/") ||
             owner.starts_with("service/utils/") ||
@@ -1015,38 +1051,6 @@ void testIncludeGraphBoundaries() {
             }
             if (infrastructure) {
                 requireFeatureRule(!isModulePath(target) && !isFeaturePath(target), graph.paths.at(owner), "shared infrastructure depends on business implementation");
-            }
-        }
-    }
-
-    for (const auto& path : graph.files) {
-        const auto start = pathKey(path);
-        const bool pureDefinition = start.ends_with(".entity.h") ||
-            start.ends_with(".types.h") ||
-            start.ends_with(".config.h") || start.ends_with(".protocol.h");
-        if ((!isFeaturePath(start) && !isModulePath(start)) ||
-            (!start.ends_with(".service.h") && !start.ends_with(".service.cpp") && !pureDefinition)) {
-            continue;
-        }
-        std::unordered_set<std::string> visited{ start };
-        std::vector<std::string> pending{ start };
-        while (!pending.empty()) {
-            const auto current = std::move(pending.back());
-            pending.pop_back();
-            const auto edge = graph.includes.find(current);
-            if (edge == graph.includes.end()) {
-                continue;
-            }
-            for (const auto& target : edge->second) {
-                if (pureDefinition && (target.ends_with(".service.h") || target.ends_with(".service.cpp") || target.ends_with(".runtime.h") || target.ends_with(".controller.h") || target.ends_with(".transport.h"))) {
-                    throw std::runtime_error("pure definition transitively includes I/O implementation: " + start + " -> " + target);
-                }
-                if (target != start && isRuntimePath(target)) {
-                    throw std::runtime_error("feature service transitively includes runtime: " + start + " -> " + target);
-                }
-                if (visited.insert(target).second) {
-                    pending.push_back(target);
-                }
             }
         }
     }
@@ -1335,7 +1339,15 @@ bool hasEntityDeclaration(std::string_view content) {
     return false;
 }
 
-void testStorageOwnership() {
+bool importsModuleEntity(std::string_view owner, const std::vector<std::string>& imports) {
+    return isFeaturePath(owner) && std::any_of(imports.begin(), imports.end(), [](std::string_view target) {
+               return isModulePath(target) && target.ends_with(".entity.h");
+           });
+}
+
+void testStorageOwnership(const IncludeGraph& graph) {
+    require(importsModuleEntity("service/features/a/a.service.cpp", { "service/modules/b/b.entity.h" }), "feature cannot reuse a module mapping");
+    require(!importsModuleEntity("service/features/a/a.service.cpp", { "service/modules/b/b.service.h" }), "module service mistaken for an entity mapping");
     require(hasRawHashAccess("redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])"), "storage ownership check misses Lua Hash writes");
     require(hasRawHashAccess("command(redis, {\"hgetall\", key})"), "storage ownership check misses raw Hash reads");
     require(!hasRawHashAccess("redis.call('GET', KEYS[1]); redis.call('XACK', KEYS[2], ARGV[1])"), "storage ownership check mistakes lock and queue commands for Hash records");
@@ -1366,7 +1378,7 @@ void testStorageOwnership() {
             requireFeatureRule(!hasImplicitIdentityGeneration(source(pathKey(entry.path()))), entry.path(), "common contract implicitly reads or generates a runtime identity");
         }
     }
-    for (const auto& path : serviceSourceFiles()) {
+    for (const auto& path : graph.files) {
         const auto key = pathKey(path);
         const bool common = key.starts_with("service/common/");
         if (!isModulePath(key) && !isFeaturePath(key) && !common && !key.starts_with("service/middleware/")) {
@@ -1407,28 +1419,7 @@ void testStorageOwnership() {
             requireFeatureRule(key.ends_with(".service.h") || key.ends_with(".service.cpp"), path, "database or persistent Redis Hash operation outside business service");
             const auto entityPath = path.parent_path() /
                 (path.parent_path().filename().string() + ".entity.h");
-            requireFeatureRule(std::filesystem::is_regular_file(entityPath), path, "database service has no owning entity file");
-        }
-    }
-}
-
-void testFeatureDomainBoundaries() {
-    const auto files = featureFiles();
-    static constexpr std::array<std::string_view, 3> forbiddenReferences{
-        "service/modules/",
-        "../modules/",
-        "../../modules/",
-    };
-    for (const auto& path : files) {
-        std::ifstream input(path, std::ios::binary);
-        requireFeatureRule(input.good(), path, "cannot read feature source");
-        const std::string content{ std::istreambuf_iterator<char>(input),
-                                   std::istreambuf_iterator<char>() };
-        for (const auto reference : forbiddenReferences) {
-            requireFeatureRule(content.find(reference) == std::string::npos, path, "feature directly references a domain/module path");
-        }
-        if (path.filename().string().ends_with(".service.h")) {
-            requireFeatureRule(content.find(".runtime.h") == std::string::npos, path, "feature service directly includes a runtime header");
+            requireFeatureRule(std::filesystem::is_regular_file(entityPath) || importsModuleEntity(key, graph.includes.at(key)), path, "database service has no owning or imported module entity file");
         }
     }
 }
@@ -1526,9 +1517,10 @@ int main() {
         testIncludeResolution();
         testDirectIncludeBoundaryDetection();
         testBusinessDependencies();
-        testIncludeGraphBoundaries();
-        testFeatureDomainBoundaries();
-        testStorageOwnership();
+        testLayerDependencies();
+        const auto graph = buildIncludeGraph();
+        testIncludeGraphBoundaries(graph);
+        testStorageOwnership(graph);
         testLifecycleOrder();
         testLifecycleRollback();
         testMessageEnvelope();
