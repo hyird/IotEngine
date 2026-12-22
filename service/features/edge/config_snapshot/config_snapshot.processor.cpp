@@ -64,7 +64,7 @@ ruvia::db_predicate config::detail::capabilityEnabled() {
     return booleanText(ruvia::pg_expr::json_get_text(service::edge_node::entities::EdgeNodeEntity::column<"capability">().to_expr(), "deviceConfig")).is_true();
 }
 
-ruvia::task<std::string> ConfigSnapshotPublisher::stageSnapshot(ruvia::db_transaction& transaction, service::common::UuidV7State& ids, std::string_view nodeId, std::string_view actorId, bool manual) {
+ruvia::task<std::string> ConfigSnapshotPublisher::stageSnapshot(ruvia::db_statement_runner database, service::common::UuidV7State& ids, std::string_view nodeId, std::string_view actorId, bool manual) {
     if (nodeId.empty()) {
         co_return std::string{};
     }
@@ -76,7 +76,7 @@ ruvia::task<std::string> ConfigSnapshotPublisher::stageSnapshot(ruvia::db_transa
     }
     SnapshotRequest request;
     request.set<"actorId">(actorId).set<"manual">(manual);
-    co_return co_await insertRequest(transaction, ids, nodeId, request);
+    co_return co_await insertRequest(std::move(database), ids, nodeId, request);
 }
 
 template <typename Context>
@@ -182,10 +182,10 @@ ruvia::task<void> ConfigSnapshotPublisher::stageRecovery(Context& c, ruvia::db_t
     }
     SnapshotRequest request;
     bindRevision(request, delivery);
-    recovery.eventId = co_await insertRequest(fence, c.template worker_state<service::common::UuidV7State>(), nodeId, request);
+    recovery.eventId = co_await insertRequest(ruvia::db_statement_runner(fence), c.template worker_state<service::common::UuidV7State>(), nodeId, request);
 }
 
-ruvia::task<std::string> ConfigSnapshotPublisher::insertRequest(ruvia::db_transaction& transaction, service::common::UuidV7State& ids, std::string_view nodeId, const SnapshotRequest& request) {
+ruvia::task<std::string> ConfigSnapshotPublisher::insertRequest(ruvia::db_statement_runner database, service::common::UuidV7State& ids, std::string_view nodeId, const SnapshotRequest& request) {
     using ruvia::db_data_type;
     using ruvia::db_expr;
     auto eventId = service::infra::nextUuidV7(ids);
@@ -205,7 +205,7 @@ ruvia::task<std::string> ConfigSnapshotPublisher::insertRequest(ruvia::db_transa
     };
     ruvia::db_values_builder values(columns);
     values.row({ db_expr::value(eventId).cast(db_data_type::uuid), db_expr::value(service::common::kEdgeSnapshotEvent), db_expr::value("edge_node"), db_expr::value(nodeId), db_expr::value("sync"), db_expr::value(1), db_expr::value(payload).cast(db_data_type::jsonb), ruvia::pg_expr::clock_timestamp() + ruvia::pg_expr::call("make_interval", {}, delay) });
-    auto insert = transaction.repository<Outbox>().insert_builder();
+    auto insert = ruvia::db_repository<Outbox>(std::move(database)).insert_builder();
     insert.insert_from(columns, values.query());
     (void)co_await insert.execute();
     co_return eventId;

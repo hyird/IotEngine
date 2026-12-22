@@ -533,49 +533,83 @@ ruvia::task<void> DeviceService::create(service::middleware::RequestContext& c, 
 
 ruvia::task<void> DeviceService::reorder(service::middleware::RequestContext& c, const ReorderDevicesBody& body) {
     std::vector<std::string> ids;
-    std::set<std::string, std::less<>> seen;
+    std::set<std::string_view> seen;
     ids.reserve(body.get<"deviceIds">().size());
     for (const auto& entry : body.get<"deviceIds">()) {
-        const auto id = entry.view();
-        if (!ruvia::uuid::try_parse(id) || !seen.emplace(id).second) {
+        const auto id = ruvia::uuid::try_parse(entry.view());
+        if (!id || !seen.emplace(ids.emplace_back(id->to_string())).second) {
             service::common::fail(18002, "设备排序列表包含无效或重复的设备 ID", 400);
         }
-        ids.emplace_back(id);
     }
     co_await DeviceAccessService::requireAll(c, ids, DeviceAccessLevel::owner);
-    co_await db(c).in_transaction([&body, &ids](ruvia::db_transaction& transaction) -> ruvia::task<void> {
-        if (body.is_present<"groupId">() && body.get<"groupId">() &&
-            !body.get<"groupId">()->view().empty()) {
-            auto groupBuilder = transaction.repository<entities::DeviceGroupEntity>().query_builder();
-            groupBuilder.select({ { "value0", sql::integer(1) } })
-                .where((ruvia::db_expr::column(entities::DeviceGroupEntity::column_name<"id">()) == sql::uuid(body.get<"groupId">()->view())) && ruvia::db_expr::column(entities::DeviceGroupEntity::column_name<"deleted_at">()).is_null());
-            if (!co_await groupBuilder.get_exists()) {
-                service::common::fail(18003, "设备分组不存在", 400);
-            }
-        }
-        if (!ids.empty()) {
-            const bool updateGroup = body.is_present<"groupId">();
-            const std::string_view groupId =
-                (updateGroup && body.get<"groupId">()) ? body.get<"groupId">()->view() : std::string_view{};
-            std::vector<ruvia::db_case_branch> branches;
-            branches.reserve(ids.size());
-            for (std::size_t index = 0; index < ids.size(); ++index) {
-                branches.push_back({ ruvia::db_expr::column(entities::DeviceEntity::column_name<"id">()) == sql::uuid(ids[index]), ruvia::db_expr::value(static_cast<std::int64_t>(index)).cast(ruvia::db_data_type::big_int) });
-            }
-            auto updateBuilder = transaction.repository<entities::DeviceEntity>().update_builder();
-            const auto params = ruvia::db_expr::column(entities::DeviceEntity::column_name<"protocol_params">());
-            const auto sortOrderExpr = ruvia::db_expr::case_when(branches);
-            const auto nextParams = ruvia::pg_expr::jsonb_set(params, { "sort_order" }, ruvia::db_expr::call("to_jsonb", { sortOrderExpr }));
-            updateBuilder.set(entities::DeviceEntity::column<"protocol_params">().set(nextParams))
-                .set(entities::DeviceEntity::column<"updated_at">().set_now());
-            if (updateGroup) {
-                updateBuilder.set(entities::DeviceEntity::column<"group_id">().set_null_if_empty(groupId));
-            }
-            updateBuilder.where(entities::DeviceEntity::column<"id">().in(ids) && entities::DeviceEntity::column<"deleted_at">().is_null());
-            (void)co_await updateBuilder.execute();
-        }
-    });
-    co_await service::system::OutboxService::notifyCommitted(c);
+
+    using Device = entities::DeviceEntity;
+    using Group = entities::DeviceGroupEntity;
+    using Expr = ruvia::db_expr;
+    const auto groupId = body.get<"groupId">() ? body.get<"groupId">()->view() : std::string_view{};
+    auto devices = db(c).repository<Device>();
+    auto result = devices.query_builder();
+    ruvia::db_query incoming;
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        incoming.values({ sql::uuid(ids[i]), sql::integer(static_cast<std::int64_t>(i)) });
+    }
+    const std::array<ruvia::borrowed_text, 2> columns{ { "id", "position" } };
+    result.with("incoming", incoming, { .columns_ = columns });
+
+    // Check the complete set under ordered row locks before applying any changes.
+    ruvia::db_query locked;
+    const auto id = Device::column<"id">("d").to_expr();
+    locked.select({ id, Expr::table_column("incoming", "position") })
+        .from(Device::table_name(), "d")
+        .join(ruvia::db_join_type::inner, "incoming", "incoming", id == Expr::table_column("incoming", "id"))
+        .where(Device::column<"deleted_at">("d").is_null())
+        .order_by(id)
+        .lock({ .mode_ = ruvia::db_row_lock::update });
+    result.with("locked", locked);
+    ruvia::db_query count;
+    count.select(Expr::count()).from("locked");
+    const auto complete = Expr::subquery(count) == Expr::value(static_cast<std::int64_t>(ids.size()));
+    auto update = devices.update_builder("target");
+    ruvia::pg_write_query_builder(update).update_from_cte("locked");
+    const auto params = Device::column<"protocol_params">("target").to_expr();
+    const auto position = Expr::call("to_jsonb", { Expr::table_column("locked", "position") });
+    auto changed = ruvia::pg_expr::json_get(params, "sort_order").is_distinct_from(position);
+    update.set(Device::column<"protocol_params">().set(ruvia::pg_expr::jsonb_set(params, { "sort_order" }, position)))
+        .set(Device::column<"updated_at">().set_now())
+        .where(Device::column<"id">("target").to_expr() == Expr::table_column("locked", "id"))
+        .and_where(complete);
+    if (body.is_present<"groupId">()) {
+        update.set(Device::column<"group_id">().set_null_if_empty(groupId));
+        changed = changed || Device::column<"group_id">("target").to_expr().is_distinct_from(sql::nullableUuid(groupId));
+    }
+    auto validGroup = sql::boolean(true).is_true();
+    if (!groupId.empty()) {
+        ruvia::db_query group;
+        group.select(Group::column<"id">("g").to_expr())
+            .from(Group::table_name(), "g")
+            .where(Group::column<"id">("g") == groupId && Group::column<"deleted_at">("g").is_null())
+            .lock({ .mode_ = ruvia::db_row_lock::share });
+        result.with("valid_group", group);
+        ruvia::db_query valid;
+        valid.select(sql::integer(1)).from("valid_group");
+        validGroup = ruvia::db_predicate::exists(valid);
+        update.and_where(validGroup);
+    }
+    update.and_where(changed).returning({ Device::column<"id">("target").select() });
+    result.with("updated", update.query()).from_nothing();
+    ruvia::db_query written;
+    written.select(Expr::count()).from("updated");
+    result.select({ { "complete", complete }, { "valid_group", validGroup }, { "updated", Expr::subquery(written) } });
+    const auto outcome = (co_await result.get_first<entities::DeviceOrderResult>()).value();
+    if (!outcome.get<"complete">()) {
+        service::common::fail(18001, "设备不存在", 404);
+    }
+    if (!outcome.get<"valid_group">()) {
+        service::common::fail(18003, "设备分组不存在", 400);
+    }
+    if (outcome.get<"updated">() != 0) {
+        co_await service::system::OutboxService::notifyCommitted(c);
+    }
 }
 
 ruvia::task<void> DeviceService::update(service::middleware::RequestContext& c, std::string_view id, const UpdateDeviceBody& input) {

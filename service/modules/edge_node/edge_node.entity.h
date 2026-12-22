@@ -26,6 +26,10 @@ RUVIA_DB_ENTITY(
 
 RUVIA_DB_PROJECTION(EdgeGroupSummary, RUVIA_DB_COLUMN(id, std::string), RUVIA_DB_COLUMN(name, std::string), RUVIA_DB_COLUMN(parent_id, std::string), RUVIA_DB_COLUMN(status, std::string), RUVIA_DB_COLUMN(sort_order, std::int32_t), RUVIA_DB_COLUMN(remark, std::string), RUVIA_DB_COLUMN(node_count, std::int64_t));
 
+RUVIA_DB_PROJECTION(NodeOrderSlot, RUVIA_DB_COLUMN(id, std::string), RUVIA_DB_COLUMN(sort_order, std::int32_t), RUVIA_DB_COLUMN(tied, bool));
+
+RUVIA_DB_PROJECTION(NodeOrderBoundary, RUVIA_DB_COLUMN(sort_order, std::int32_t), RUVIA_DB_COLUMN(overflow, bool));
+
 RUVIA_DB_PROJECTION(NodeCapability, RUVIA_DB_COLUMN(enrollment_status, std::string), RUVIA_DB_COLUMN(capability, bool));
 
 RUVIA_DB_PROJECTION(GatewayCapability, RUVIA_DB_COLUMN(enrollment_status, std::string), RUVIA_DB_COLUMN(gateway, bool), RUVIA_DB_COLUMN(config, bool));

@@ -704,7 +704,26 @@ try {
             FROM generate_series(1,400) AS n RETURNING id`;
         const ids = new Set(rows.map((row: { id: string }) => row.id));
         await request('PUT', '/v1/devices/order', { device_ids: [rows[0].id, rows[0].id] }, 18002);
-        await request('PUT', '/v1/devices/order', { device_ids: [rows[1].id, rows[0].id] });
+        const device_ids = [rows[1].id, rows[0].id];
+        await request('PUT', '/v1/devices/order', { device_ids, group_id: group });
+        const currentOrder = () =>
+            db`SELECT id,group_id,protocol_params->>'sort_order' AS rank,updated_at::text AS stamp
+               FROM device WHERE id IN (${rows[0].id},${rows[1].id}) ORDER BY rank`;
+        const grouped = await currentOrder();
+        assert.deepEqual(
+            grouped.map((row) => [row.id, row.group_id]),
+            device_ids.map((id) => [id, group])
+        );
+        await request('PUT', '/v1/devices/order', { device_ids });
+        await request(
+            'PUT',
+            '/v1/devices/order',
+            { device_ids: [...device_ids].reverse(), group_id: crypto.randomUUID() },
+            18003
+        );
+        assert.deepEqual(await currentOrder(), grouped, 'unchanged or invalid order wrote devices');
+        await request('PUT', '/v1/devices/order', { device_ids, group_id: null });
+        assert((await currentOrder()).every((row) => row.group_id === null));
         assert.equal((await request('GET', `/v1/devices/${rows[1].id}`)).sort_order, 0);
         assert.equal((await request('GET', `/v1/devices/${rows[0].id}`)).sort_order, 1);
         const stream = await subscribe('/v1/devices/events');

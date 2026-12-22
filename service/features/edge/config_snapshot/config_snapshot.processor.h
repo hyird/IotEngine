@@ -10,6 +10,7 @@
 
 #include <ruvia/context.h>
 #include <ruvia/db_executor.h>
+#include <ruvia/db_statement_runner.h>
 #include <ruvia/task.h>
 #include <ruvia/web_worker.h>
 
@@ -25,7 +26,7 @@ namespace service::edge {
 // Stateless: every operation receives the Worker context it runs on.
 class ConfigSnapshotPublisher final {
   public:
-    static ruvia::task<std::string> stageSnapshot(ruvia::db_transaction& transaction, service::common::UuidV7State& ids, std::string_view nodeId, std::string_view actorId, bool manual);
+    static ruvia::task<std::string> stageSnapshot(ruvia::db_statement_runner database, service::common::UuidV7State& ids, std::string_view nodeId, std::string_view actorId, bool manual);
 
     template <typename Context>
     static ruvia::task<std::uint64_t> queueSnapshot(Context& c, std::string_view eventId);
@@ -72,7 +73,7 @@ class ConfigSnapshotPublisher final {
     template <typename Context>
     static ruvia::task<void> stageRecovery(Context& c, ruvia::db_transaction& fence, std::string_view nodeId, const persistence::DesiredConfiguration& desired, Recovery& recovery);
 
-    static ruvia::task<std::string> insertRequest(ruvia::db_transaction& transaction, service::common::UuidV7State& ids, std::string_view nodeId, const SnapshotRequest& request);
+    static ruvia::task<std::string> insertRequest(ruvia::db_statement_runner database, service::common::UuidV7State& ids, std::string_view nodeId, const SnapshotRequest& request);
 
     static void bindRevision(SnapshotRequest& request, const Delivery& delivery);
 

@@ -33,6 +33,8 @@ return {route[1], report, state, reason}
 
 RUVIA_DB_PROJECTION(DebugState, RUVIA_DB_COLUMN(debug_enabled, bool), RUVIA_DB_COLUMN(edge_node_id, std::string));
 
+RUVIA_DB_PROJECTION(DeviceOrderResult, RUVIA_DB_COLUMN(complete, bool), RUVIA_DB_COLUMN(valid_group, bool), RUVIA_DB_COLUMN(updated, std::int64_t));
+
 RUVIA_DB_PROJECTION(DeviceShare, RUVIA_DB_COLUMN(id, std::string), RUVIA_DB_COLUMN(subject_type, std::string), RUVIA_DB_COLUMN(subject_id, std::string), RUVIA_DB_COLUMN(subject_name, std::string), RUVIA_DB_COLUMN(access_level, std::string), RUVIA_DB_COLUMN(source_type, std::string), RUVIA_DB_COLUMN(source_group_id, std::string), RUVIA_DB_COLUMN(source_group_name, std::string), RUVIA_DB_COLUMN(inherited, bool), RUVIA_DB_COLUMN(created_at, std::string), RUVIA_DB_COLUMN(updated_at, std::string));
 
 RUVIA_DB_PROJECTION(DeviceShareTarget, RUVIA_DB_COLUMN(subject_type, std::string), RUVIA_DB_COLUMN(subject_id, std::string), RUVIA_DB_COLUMN(subject_name, std::string));

@@ -168,6 +168,10 @@ try {
     await request('PUT', `/v1/edge-nodes/${node}/name`, { name: `${tag}_renamed` });
     assert.equal((await renamed).data.name, `${tag}_renamed`);
     await detailSubscription.close();
+    const nameStamp = () => db`SELECT updated_at::text AS stamp FROM edge_node WHERE id=${node}`;
+    const renamedAt = await nameStamp();
+    await request('PUT', `/v1/edge-nodes/${node}/name`, { name: `${tag}_renamed` });
+    assert.deepEqual(await nameStamp(), renamedAt, 'repeated rename must not rewrite the row');
     await request('PUT', `/v1/edge-nodes/${node}/group`, { groupId: groups[2] });
     const filtered = await request(
         'GET',
@@ -191,6 +195,7 @@ try {
     await request('DELETE', `/v1/edge-nodes/${node}`, undefined, 17008);
     await request('DELETE', `/v1/edge-nodes/${pending}`, undefined);
     assert.equal((await db`SELECT id FROM edge_node WHERE id=${pending}`).length, 0);
+    await request('DELETE', `/v1/edge-nodes/${pending}`, undefined, 17001);
     console.log('PASS Edge rename push, group filtering/assignment and enrollment guards');
     const inventoryNodes = Array.from({ length: 201 }, () => ({
         id: crypto.randomUUID(),
@@ -385,6 +390,11 @@ try {
     const persistedRanks = new Map(
         afterSort.map((row: { id: string; sort_order: number }) => [row.id, row.sort_order])
     );
+    for (const row of beforeSort) {
+        if (!selectedOrder.includes(row.id)) {
+            assert.equal(persistedRanks.get(row.id), row.sort_order);
+        }
+    }
     while (
         orderedNodes.some(
             (row) => sortingView.get(row.id)?.sortOrder !== persistedRanks.get(row.id)
@@ -426,6 +436,41 @@ try {
     );
     await refreshedSorting.close();
     await request('PUT', '/v1/edge-nodes/order', { nodeIds: selectedOrder });
+    await db`UPDATE edge_node SET sort_order=10 WHERE name=${`${tag}_sort`}`;
+    const cardIds = async () =>
+        (await db`SELECT id FROM edge_node ORDER BY sort_order,created_at DESC,id`).map(
+            (row) => row.id
+        );
+    const tied = await cardIds();
+    const first = tied.indexOf(orderedNodes[0].id);
+    const last = tied.indexOf(orderedNodes[3].id);
+    [tied[first], tied[last]] = [tied[last], tied[first]];
+    await request('PUT', '/v1/edge-nodes/order', {
+        nodeIds: [tied[Math.min(first, last)], tied[Math.max(first, last)]],
+    });
+    assert.deepEqual(await cardIds(), tied, 'tied ranks must preserve all unsubmitted slots');
+    assert.equal(
+        (await db`SELECT sort_order FROM edge_node WHERE id=${foreignNode.id}`)[0].sort_order,
+        persistedRanks.get(foreignNode.id),
+        'a gap after tied slots must stop renumbering'
+    );
+    for (const rank of [100, 2147483647]) {
+        await db`UPDATE edge_node SET sort_order=${rank} WHERE name=${`${tag}_sort`}`;
+        const tailOrder = await cardIds();
+        const a = tailOrder.length - 4;
+        const b = tailOrder.length - 1;
+        [tailOrder[a], tailOrder[b]] = [tailOrder[b], tailOrder[a]];
+        await request('PUT', '/v1/edge-nodes/order', { nodeIds: [tailOrder[a], tailOrder[b]] });
+        assert.deepEqual(await cardIds(), tailOrder);
+        if (rank === 100) {
+            assert.equal(
+                (await db`SELECT sort_order FROM edge_node WHERE id=${foreignNode.id}`)[0]
+                    .sort_order,
+                persistedRanks.get(foreignNode.id),
+                'a tied tail must not compact earlier ranks'
+            );
+        }
+    }
     await db`UPDATE sys_role SET permissions='["iot:edge:query"]'::jsonb WHERE id=${role}`;
     await notifyOutbox();
     await db`DELETE FROM edge_node WHERE name IN (${tag + '_sort'},${tag + '_foreign_sort'})`;
