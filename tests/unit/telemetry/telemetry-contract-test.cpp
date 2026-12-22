@@ -2,8 +2,10 @@
 #include <iostream>
 #include <stdexcept>
 #include <string_view>
+#include <utility>
 #include <vector>
 
+#include "service/common/telemetry/latest.message.h"
 #include "service/common/telemetry/parsed.message.h"
 #include "service/common/types/uuid.h"
 #include "service/features/telemetry/telemetry.protocol.h"
@@ -15,9 +17,35 @@ void require(bool value, const char* message) {
     }
 }
 
+void testLatestPoints() {
+    namespace telemetry = service::message::telemetry;
+    telemetry::LatestPoints latest;
+    require(latest.add("removed", R"({"sort":1,"value":"old"})") && latest.add("flow", R"({"value":18446744073709551615,"sort":2,"visible":false})") && latest.add("flag", R"({"dataType":"BOOL","value":false,"sort":2})"), "valid latest points rejected");
+    require(latest.ordered().size() == 3, "absent point directory was treated as empty");
+    require(latest.add("_element_ids", R"({"flow":true,"flag":true})"), "point directory rejected");
+    const auto entries = latest.ordered();
+    require(entries.size() == 2 && entries.front()->first == "flag" && entries.back()->first == "flow", "removed points leaked or sort tie broke inconsistently");
+    auto& flag = entries.front()->second;
+    auto& flow = entries.back()->second;
+    const auto flagText = telemetry::latestPointText(flag);
+    const auto flowText = telemetry::latestPointText(flow);
+    require(flagText.view() == "0" && flowText.view() == "18446744073709551615" && flow.get<"visible">() == false, "device display changed numeric precision, BOOL or visibility");
+    const auto flagValue = telemetry::takeLatestPointValue(std::move(flag));
+    const auto flowValue = telemetry::takeLatestPointValue(std::move(flow));
+    require(flagValue.view() == "0" && flowValue.view() == "18446744073709551615", "open access coerced numeric values into strings");
+    require(latest.add("_element_ids", "{}") && latest.ordered().empty(), "empty point directory leaked cached telemetry");
+    auto missing = ruvia::parse_json<telemetry::LatestPoint>(R"({"observedAt":null})").value();
+    auto cleared = ruvia::parse_json<telemetry::LatestPoint>(R"({"value":null})").value();
+    require(!missing.is_present<"value">() && missing.is_null<"observedAt">() && cleared.is_null<"value">() && !cleared.is_present<"observedAt">(), "latest projection confused missing and explicit null");
+    const auto absentText = telemetry::latestPointText(missing);
+    const auto clearedText = telemetry::latestPointText(cleared);
+    require(absentText.view() == "-" && clearedText.view() == "-" && telemetry::takeLatestPointValue(std::move(missing)).is_null() && telemetry::takeLatestPointValue(std::move(cleared)).is_null(), "missing points must display '-' but produce JSON null externally");
+}
+
 int main() {
     service::common::UuidV7State uuidState;
     try {
+        testLatestPoints();
         service::message::ParsedDeviceMessage input;
         input.acquisitionId = service::infra::nextUuidV7(uuidState);
         input.observedAtMs = 123;

@@ -295,6 +295,25 @@ void requireOutboundSsrfPolicy() {
 }
 
 void requireTextAndProcessValidation() {
+    using service::config::ProcessConfig;
+    require(ProcessConfig::validatePublicIpEndpoint("  https://ip.example.com/ip  ", false) == "https://ip.example.com/ip", "public IP endpoint path or trimming changed");
+    require(ProcessConfig::validatePublicIpEndpoint("https://[2606:4700:4700::1111]:443", false) == "https://[2606:4700:4700::1111]:443", "public IPv6 endpoint rejected");
+    require(ProcessConfig::validatePublicIpEndpoint("http://[::1]:8080", true) == "http://[::1]:8080", "private HTTP endpoint override failed");
+    const auto rejectsEndpoint = [](std::string_view url, bool allowPrivate) {
+        try {
+            (void)ProcessConfig::validatePublicIpEndpoint(url, allowPrivate);
+        } catch (const std::invalid_argument&) {
+            return true;
+        }
+        return false;
+    };
+    for (const auto url : { "https://[::1]", "https://[::ffff:127.0.0.1]:443", "https://192.168.1.1" }) {
+        require(rejectsEndpoint(url, false), "private public-IP lookup host escaped the default outbound policy");
+    }
+    for (const auto url : { "ws://host", "wss://host", "https://user@host", "https://host/?", "https://host/#", "https://host/bad%2", "https://host:", "https://host:0", "https://host:0443", "https://host:65536", "https://[host]", "https://::1", "https://[::1]:", "https://[::1]junk", "https://bad..example", "https://[::ffff:169.254.169.254]" }) {
+        require(rejectsEndpoint(url, true), "private override accepted an invalid or forbidden public-IP endpoint");
+    }
+
     require(service::utils::parsePositiveDuration("30s", "TTL") == std::chrono::seconds(30), "30s failed");
     require(service::utils::parsePositiveDuration("5m", "TTL") == std::chrono::minutes(5), "5m failed");
     require(service::utils::parsePositiveDuration("2h", "TTL") == std::chrono::hours(2), "2h failed");

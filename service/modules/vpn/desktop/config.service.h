@@ -13,7 +13,7 @@ namespace service::vpn {
 class VpnDesktopConfigService final {
   public:
     struct Config final {
-        std::string document;
+        VpnDesktopConfig document;
         std::string networkId;
     };
 

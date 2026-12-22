@@ -1,13 +1,14 @@
 #include "service/modules/protocol/mqtt/preview.service.h"
 
 #include <cctype>
-#include <charconv>
 #include <chrono>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <system_error>
 #include <utility>
+
+#include <ruvia/binary_text_encoding.h>
 
 #include "service/common/http/http.h"
 #include "service/common/telemetry/defaults.h"
@@ -30,15 +31,11 @@ std::string decodeHex(std::string_view text) {
     if (hex.size() % 2) {
         throw std::invalid_argument("二进制示例须为完整的 HEX 字节");
     }
-    for (std::size_t i = 0; i < hex.size(); i += 2) {
-        unsigned value = 0;
-        const auto parsed = std::from_chars(hex.data() + i, hex.data() + i + 2, value, 16);
-        if (parsed.ec != std::errc{} || parsed.ptr != hex.data() + i + 2) {
-            throw std::invalid_argument("二进制示例 HEX 无效");
-        }
-        hex[i / 2] = static_cast<char>(value);
+    const auto size = ruvia::decode_hex(hex, std::as_writable_bytes(std::span(hex)));
+    if (!size) {
+        throw std::invalid_argument("二进制示例 HEX 无效");
     }
-    hex.resize(hex.size() / 2);
+    hex.resize(*size);
     return hex;
 }
 

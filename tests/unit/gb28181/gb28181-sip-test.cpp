@@ -234,8 +234,9 @@ std::string catalogMessage(
 }
 
 template <typename Receive>
-std::string receiveUntil(Receive receive, std::chrono::milliseconds timeout = std::chrono::seconds(3)) {
+std::string receiveUntil(Receive receive, std::chrono::milliseconds timeout = std::chrono::seconds(3), std::size_t heads = 1) {
     std::string response;
+    std::size_t offset = 0;
     std::array<char, 4096> buffer{};
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     while (std::chrono::steady_clock::now() < deadline) {
@@ -243,9 +244,13 @@ std::string receiveUntil(Receive receive, std::chrono::milliseconds timeout = st
         const auto size = receive(buffer, error);
         if (!error) {
             response.append(buffer.data(), size);
-            if (response.find("\r\n\r\n") != std::string::npos) {
-                return response;
+            while ((offset = response.find("\r\n\r\n", offset)) != std::string::npos) {
+                if (--heads == 0) {
+                    return response;
+                }
+                offset += 4;
             }
+            offset = response.size() > 3 ? response.size() - 3 : 0;
         } else if (error != asio::error::would_block && error != asio::error::try_again) {
             throw std::runtime_error("SIP client receive failed: " + error.message());
         }
@@ -372,6 +377,19 @@ void verifySipRegistrationGeneration(
                 "127.0.0.1:" + std::to_string(replacementPort),
         "different-peer REGISTER did not replace the session generation and route"
     );
+
+    auto renewal = sipRegister(replacementPort, 42, replacementNonce, deviceId, {}, "00000002");
+    renewal.replace(renewal.find("Expires: 60"), 11, "Expires: +0");
+    require(exchangeUdp(replacementClient, endpoint, renewal).starts_with("SIP/2.0 200 OK"), "REGISTER with an invalid lifetime was rejected instead of using the default");
+    const auto renewed = devices.findDevice(std::string(deviceId));
+    require(renewed && renewed->online, "non-decimal Expires unregistered the device");
+
+    auto unregister = sipRegister(replacementPort, 43, replacementNonce, deviceId, {}, "00000003");
+    unregister.erase(unregister.find("Expires: 60\r\n"), 13);
+    unregister.insert(unregister.find("\r\nCall-ID:"), ";EXPIRES=0;other=1");
+    require(exchangeUdp(replacementClient, endpoint, unregister).starts_with("SIP/2.0 200 OK"), "REGISTER with a Contact expiry was rejected");
+    const auto offline = devices.findDevice(std::string(deviceId));
+    require(offline && !offline->online, "zero Contact expiry did not unregister the device");
 }
 
 void verifySipDeadlines(service::common::UuidV7State& uuidState, SipConfig sip, const MediaConfig& media, const std::shared_ptr<ZlmSdk>& zlm, const ruvia::event_loop_ref& loop, asio::io_context& clientContext) {
@@ -1278,6 +1296,31 @@ int main() {
                 return tcp.read_some(asio::buffer(buffer), error);
             });
         require(tcpResponse.starts_with("SIP/2.0 405 Method Not Allowed"), "Ruvia SIP worker did not answer TCP");
+
+        // Split the delimiter across the read window and embed a complete
+        // request in the body. Only the two outer requests may be answered.
+        std::string pipeline = "OPTIONS sip:platform@example.test SIP/2.0\r\n"
+                               "CSeq: 2 OPTIONS\r\nL: 8193\r\nContent-Length: 8193\r\nX-Pad: ";
+        pipeline.resize(64 * 1024 - 2, 'a');
+        pipeline += "\r\n\r\n";
+        pipeline += tcpRequest;
+        pipeline.append(8193 - tcpRequest.size(), 'b');
+        pipeline += "OPTIONS sip:platform@example.test SIP/2.0\r\nCSeq: 3 OPTIONS\r\n\r\n";
+        tcp.non_blocking(false);
+        asio::write(tcp, asio::buffer(pipeline));
+        tcp.non_blocking(true);
+        const auto responses = receiveUntil(
+            [&tcp](auto& buffer, std::error_code& error) {
+                return tcp.read_some(asio::buffer(buffer), error);
+            },
+            std::chrono::seconds(3),
+            2
+        );
+        const auto split = responses.find("\r\n\r\n");
+        require(split != std::string::npos, "SIP TCP did not answer the fragmented request");
+        const auto first = SipMessage::parse(std::string_view(responses).substr(0, split + 4));
+        const auto second = SipMessage::parse(std::string_view(responses).substr(split + 4));
+        require(first && first->statusCode == 405 && first->header("CSeq") == "2 OPTIONS" && second && second->statusCode == 405 && second->header("CSeq") == "3 OPTIONS", "SIP TCP lost a pipelined frame or interpreted body bytes as a request");
 
         asio::ip::tcp::socket oversizedHeaderTcp(clientContext);
         oversizedHeaderTcp.connect(

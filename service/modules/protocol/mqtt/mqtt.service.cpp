@@ -19,6 +19,8 @@ namespace service::protocol {
 
 namespace {
 
+RUVIA_MODEL(MqttDeviceParameters, RUVIA_REQUIRED_FIELD(parameters, ruvia::json_value));
+
 struct DeviceBindings {
     ruvia::model_array<common::MqttReport> reports;
     MqttConfig typed;
@@ -88,12 +90,11 @@ ruvia::task<void> ProtocolMqttService::validateMqttDeviceProperties(const common
     const DeviceBindings bindings(mqtt, config);
     for (const auto& row : rows) {
         try {
-            const auto parameters = std::move(ruvia::json_value::parse(row)).value();
-            const auto values = parameters.get<ruvia::json_value>("parameters").take_value();
-            if (!values) {
+            const auto parameters = ruvia::parse_json<MqttDeviceParameters>(row);
+            if (!parameters) {
                 throw std::invalid_argument("请填写设备标识固有属性");
             }
-            bindings.validate(mqtt, *values);
+            bindings.validate(mqtt, parameters->get<"parameters">());
         } catch (const std::invalid_argument& error) {
             service::common::fail(16004, "已有绑定设备的固有属性无效: " + std::string(error.what()), 400);
         }

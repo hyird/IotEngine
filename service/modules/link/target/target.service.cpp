@@ -1,12 +1,11 @@
 #include "service/modules/link/target/target.service.h"
 
-#include <asio/ip/address.hpp>
-#include <optional>
 #include <set>
 #include <stdexcept>
-#include <system_error>
 #include <utility>
 
+#include <ruvia/dns_resolver.h>
+#include <ruvia/ip_address.h>
 #include <ruvia/model_json.h>
 
 #include "service/common/http/http.h"
@@ -14,36 +13,13 @@
 #include "service/modules/link/link.error.h"
 #include "service/modules/link/runtime/runtime.service.h"
 #include "service/utils/network.h"
-#include "service/utils/payload.h"
 
 namespace service::link {
 
 namespace {
 
-bool isBrokerHost(const std::string& targetIp) {
-    std::error_code error;
-    (void)asio::ip::make_address(targetIp, error);
-    if (!error) {
-        return true;
-    }
-    std::string_view host = targetIp;
-    if (host.ends_with('.')) {
-        host.remove_suffix(1);
-    }
-    if (host.empty() || host.size() > 253) {
-        return false;
-    }
-    for (const auto label : service::utils::splitPayload(host, ".")) {
-        if (label.empty() || label.size() > 63 || label.front() == '-' || label.back() == '-') {
-            return false;
-        }
-        for (const unsigned char ch : label) {
-            if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-')) {
-                return false;
-            }
-        }
-    }
-    return true;
+bool isBrokerHost(std::string_view host) noexcept {
+    return ruvia::ip_address::try_parse(host).has_value() || ruvia::is_valid_dns_host(host);
 }
 
 // 持久化的密码是密文，长度可以超过请求模型对明文的限制。
@@ -148,7 +124,7 @@ void LinkTargetService::validateConfiguration(
             service::common::fail(kInvalidEndpointErrorCode, "MQTT 密码需要同时配置用户名", 400);
         }
         const auto name = target.get<"name">().view();
-        const auto targetIp = std::string(target.get<"ip">().view());
+        const auto targetIp = target.get<"ip">().view();
         const auto targetPort = static_cast<std::int64_t>(target.get<"port">());
         const auto targetStatus = target.get<"status">() ? target.get<"status">()->view() : "enabled";
         if (targetStatus != "enabled" && targetStatus != "disabled") {
@@ -160,7 +136,7 @@ void LinkTargetService::validateConfiguration(
         if (!ids.emplace(idView).second) {
             service::common::fail(kDuplicateTargetErrorCode, "同一链路内目标 ID 不能重复", 409);
         }
-        if (!endpoints.emplace(target.get<"ip">().view(), targetPort).second) {
+        if (!endpoints.emplace(targetIp, targetPort).second) {
             service::common::fail(kDuplicateTargetErrorCode, "同一链路内目标地址不能重复", 409);
         }
     }

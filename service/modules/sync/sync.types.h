@@ -10,7 +10,6 @@
 #include <ruvia/model_schema.h>
 
 #include "service/common/http/http.h"
-#include "service/common/telemetry/derived_point.h"
 #include "service/modules/sync/sync.error.h"
 #include "service/utils/text.h"
 
@@ -51,9 +50,6 @@ RUVIA_MODEL(SyncRuleDto, RUVIA_REQUIRED_FIELD(id, ruvia::model_string), RUVIA_RE
 RUVIA_MODEL(SyncRulePageDto, RUVIA_REQUIRED_FIELD(list, ruvia::model_boxed_array<SyncRuleDto>), RUVIA_REQUIRED_FIELD(total, std::int64_t), RUVIA_REQUIRED_FIELD(page, std::int64_t), RUVIA_REQUIRED_FIELD(pageSize, std::int64_t), RUVIA_REQUIRED_FIELD(totalPages, std::int64_t));
 
 RUVIA_MODEL(SyncRulePageResponse, RUVIA_OPTIONAL_FIELD(code, std::int64_t), RUVIA_OPTIONAL_FIELD(message, ruvia::model_string), RUVIA_OPTIONAL_FIELD(data, SyncRulePageDto));
-
-// 设备点位目录中的派生点及其输入点位（同设备）；用于源点位类型标注与成环判定。
-RUVIA_MODEL(SyncDerivedPoints, RUVIA_OPTIONAL_FIELD(derivedPoints, ruvia::model_array<service::common::DerivedPointConfig>));
 
 // 数据变化传播图：节点为 (设备 ID, 点位 ID)。
 using SyncPointNode = std::pair<std::string, std::string>;

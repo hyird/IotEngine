@@ -24,6 +24,7 @@
 #include "service/common/types/uuid.h"
 #include "service/common/worker/identity.h"
 #include "service/features/configuration/configuration.processor.h"
+#include "service/features/configuration/configuration.protocol.h"
 #include "service/features/derived/derived.processor.h"
 #include "service/features/derived/derived.protocol.h"
 #include "service/features/edge/acquisition/acquisition.entity.h"
@@ -41,6 +42,8 @@
 
 namespace service::edge::projection {
 namespace {
+
+RUVIA_MODEL(ExternalIoKind, RUVIA_REQUIRED_FIELD(kind, ruvia::model_string));
 
 // Resolve a configuration by the digest carried on the record, never by arrival order.
 // The immutable catalog shares the same bounded lifetime as the decoded snapshot.
@@ -445,26 +448,22 @@ void TelemetryProjection::collectTelemetry(const metadata::NodeSnapshot& devices
             throw std::runtime_error("invalid external IO configuration");
         }
         const auto& ioConfig = parsedIoConfig.value();
-        const auto policy = ioConfig.get<ruvia::model_string>("storagePolicy").take_value();
-        if (!policy || (policy->view() != "report" && policy->view() != "change")) {
+        const auto policy = ioConfig.get<service::configuration::StoragePolicyConfig>();
+        if (!policy) {
             throw std::runtime_error("invalid external IO storage policy");
         }
-        parsed.storagePolicy = policy->view();
+        parsed.storagePolicy = policy->get<"storagePolicy">().view();
         parsed.storageIntervalSeconds = metadata::storageIntervalSeconds(ioConfig);
         std::map<std::string, std::string, std::less<>> units;
-        const auto configuredPoints = ioConfig.get<ruvia::json_value>("points").take_value();
-        if (!configuredPoints) {
+        const bool hasPoints = service::configuration::visitExternalIoPoints(ioConfig, [&](std::string_view id, const ruvia::json_value& point) {
+            const auto kind = point.get<ExternalIoKind>();
+            if (kind && kind->get<"kind">().view() == "AI") {
+                units.emplace(id, service::configuration::externalIoUnit(point, true));
+            }
+        });
+        if (!hasPoints) {
             throw std::runtime_error("external IO points are unavailable");
         }
-        (void)configuredPoints->for_each_element([&](const ruvia::json_value& configuredPoint) {
-            const auto id = configuredPoint.get<ruvia::model_string>("id").take_value();
-            const auto kind = configuredPoint.get<ruvia::model_string>("kind").take_value();
-            if (id && kind && kind->view() == "AI") {
-                const auto unit = configuredPoint.get<ruvia::model_string>("unit").take_value();
-                units.emplace(std::string(id->view()), unit && !unit->view().empty() ? std::string(unit->view()) : "uA");
-            }
-            return true;
-        });
         auto verified = record;
         std::set<std::string> seen;
         for (auto& point : *verified.mutable_values()) {

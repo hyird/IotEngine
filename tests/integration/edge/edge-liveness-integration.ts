@@ -120,8 +120,22 @@ try {
             'responsive session disconnected despite native Pong'
         );
     }
+    // A replaced but still responsive peer must stop on its next renewal.
+    // Its late cleanup must neither release nor renew the new owner's lease.
+    const replacement = connectProbe(nodes[1], true);
+    probes.push(replacement);
+    await replacement.expectOpen(replacement.helloAck, 'waiting for replacement HelloAck', 4000);
+    const claimed = await lease(replacement);
+    assert.notEqual(claimed.owner, after.owner, 'reconnect reused the old session identity');
+    await within(pongOnly.closed, 4000, 'replaced session kept renewing despite losing ownership');
+    await replacement.heartbeat(0x20_0000_0000_0022n);
+    assert.equal(
+        (await lease(replacement)).owner,
+        claimed.owner,
+        'old session disturbed its successor'
+    );
     console.log(
-        'PASS protocol v6 status reports, correlated HeartbeatAck, native Ping/Pong lease renewal and silent-peer expiry'
+        'PASS protocol v6 status reports, correlated HeartbeatAck, native Ping/Pong lease renewal, replacement and silent-peer expiry'
     );
 } finally {
     for (const probe of probes) {

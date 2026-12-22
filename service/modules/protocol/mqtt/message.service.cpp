@@ -37,7 +37,8 @@ void validateCommandResponse(const MqttCommandMessage& message, const ruvia::mod
         validateMqttTopicProperties(response->get<"topic">().view(), definitions);
         std::set<std::string> selectors;
         bool matchesId = false;
-        const utils::PayloadRecord source(message.get<"templateText">().view(), "json", ",");
+        utils::PayloadMessage payload(message.get<"templateText">().view());
+        const utils::PayloadRecord source(payload.json());
         for (const auto& field : response->get<"matchFields">()) {
             (void)utils::jsonFieldSegments(field.view());
             if (field.view().empty() || field.view().size() > 256 || !selectors.emplace(field.view()).second) {

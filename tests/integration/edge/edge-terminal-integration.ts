@@ -238,6 +238,12 @@ try {
                     )
                 );
                 assert.equal(chunk.get(3), BigInt(index + 1));
+                if (index === 1) {
+                    await rejected(
+                        channel.request('edge.terminal.write', { ...session, content: 'AA==' }),
+                        17022
+                    );
+                }
                 assert.equal(
                     writeFinished,
                     false,
@@ -253,6 +259,17 @@ try {
                 );
             }
             await write;
+            const nextWrite = channel.request('edge.terminal.write', {
+                ...session,
+                content: 'AA==',
+            });
+            await until(
+                async () => commands.filter((c) => c.tag === 71).length === 4,
+                'terminal input lane was not released after the last ACK'
+            );
+            assert.equal(commands.filter((c) => c.tag === 71)[3].fields.get(3), 4n);
+            socket.send(envelope(77, Buffer.concat([field(1, bytes(opened.id)), field(2, 4)])));
+            await nextWrite;
             const emit = (seq: number) =>
                 socket!.send(
                     envelope(

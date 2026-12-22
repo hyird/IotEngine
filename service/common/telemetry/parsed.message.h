@@ -22,6 +22,9 @@
 
 namespace service::message {
 
+// Protocols share the envelope, but point IDs and their payloads are device-defined.
+RUVIA_MODEL(PointReport, RUVIA_REQUIRED_FIELD(values, ruvia::json_object));
+
 struct ParsedDeviceMessage {
     std::string acquisitionId;
     bool historyOnly = false;

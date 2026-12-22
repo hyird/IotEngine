@@ -78,6 +78,7 @@ void testCommonFields() {
              { "SL651", "[]", true, "config 必须是对象" },
              { "SL651", R"({"registers":[{"scale":2}]})", false, conversion },
              { "SL651", R"({"areas":[{"offset":null}]})", false, conversion },
+             { "SL651", R"({"areas":[{"offset":1,"offset":null}]})", false, conversion },
              { "SL651", R"({"points":[1,{"offset":1}]})", false, conversion },
              { "SL651", R"({"registers":5,"points":[1]})", false, kAccepted },
              { "SL651", R"({"storageInterval":5})", false, "配置不允许 storageInterval，请使用 storageIntervalSeconds" },

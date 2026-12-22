@@ -7,6 +7,7 @@
 #include <limits>
 
 #include <ruvia/decimal_text.h>
+#include <ruvia/model_json.h>
 
 #include "service/common/telemetry/defaults.h"
 #include "service/utils/number.h"
@@ -14,6 +15,8 @@
 namespace service::edge::metadata {
 
 namespace {
+
+RUVIA_MODEL(StorageIntervalConfig, RUVIA_OPTIONAL_FIELD(storageIntervalSeconds, std::int64_t, RUVIA_NULLABLE));
 
 void appendField(std::string& output, std::string_view value) {
     ruvia::append_decimal(output, value.size());
@@ -93,8 +96,9 @@ std::int64_t storageIntervalSeconds(std::string_view field) {
 }
 
 std::int64_t storageIntervalSeconds(const ruvia::json_value& config) {
-    const auto value = config.get<std::int64_t>("storageIntervalSeconds").take_value();
-    return value ? std::clamp<std::int64_t>(*value, 0, service::message::kStorageIntervalSecondsMaximum) : 0;
+    const auto fields = config.get<StorageIntervalConfig>();
+    const auto value = fields ? fields->get<"storageIntervalSeconds">().value_or(0) : 0;
+    return std::clamp<std::int64_t>(value, 0, service::message::kStorageIntervalSecondsMaximum);
 }
 
 } // namespace service::edge::metadata

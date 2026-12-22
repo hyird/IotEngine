@@ -1,10 +1,13 @@
-#include <charconv>
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <optional>
 #include <set>
 #include <string>
 #include <string_view>
+
+#include <ruvia/binary_text_encoding.h>
 
 #include "service/modules/protocol/protocol.types.h"
 #include "service/modules/protocol/validation/model.internal.h"
@@ -50,20 +53,15 @@ bool sl651ElementValid(const Sl651Element& element) {
         return offset && *length >= 1 && *offset + *length <= 8388608;
     }
     const auto guide = position ? position->get<ruvia::model_string>() : std::nullopt;
-    if (!guide || !(HexText{ .minimum = 4, .maximum = 4 }(*guide) || HexText{ .minimum = 6, .maximum = 6 }(*guide))) {
+    std::array<std::byte, 3> bytes{};
+    if (!guide || (guide->view().size() != 4 && guide->view().size() != 6) || !ruvia::decode_hex(guide->view(), bytes)) {
         return false;
     }
-    const auto hexByte = [](std::string_view text) {
-        unsigned value = 0;
-        (void)std::from_chars(text.data(), text.data() + text.size(), value, 16);
-        return value;
-    };
-    const auto guideText = guide->view();
-    const auto lead = hexByte(guideText.substr(0, 2));
-    if ((lead == 0xFF) != (guideText.size() == 6)) {
+    const auto lead = std::to_integer<unsigned>(bytes.front());
+    if ((lead == 0xFF) != (guide->view().size() == 6)) {
         return false;
     }
-    const auto definition = hexByte(guideText.substr(guideText.size() - 2));
+    const auto definition = std::to_integer<unsigned>(bytes[lead == 0xFF ? 2 : 1]);
     if (lead < 0xF0 || lead == 0xFF) {
         return *length > 0 && *length == (definition >> 3) && (encoding->view() != "BCD" || *digits == (definition & 7));
     }

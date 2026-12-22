@@ -1,6 +1,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 #include "service/common/edge/edge.message.h"
 #include "service/features/edge/metadata/metadata.protocol.h"
@@ -40,6 +41,14 @@ int main() {
         require(!metadata::decode("18446744073709551615:a").has_value(), "metadata decoder accepted an overflowing length");
         require(!metadata::decode("2:a").has_value(), "metadata decoder accepted a truncated field");
         require(!metadata::decode("1:a1:b1:c3:bad4:1000").has_value(), "metadata decoder accepted an invalid storage policy");
+        const auto interval = [](std::string_view document) {
+            return metadata::storageIntervalSeconds(ruvia::json_value::parse(document).value());
+        };
+        require(interval(R"({"storagePolicy":"change","storageIntervalSeconds":600,"points":[]})") == 600, "storage interval lost among protocol fields");
+        require(interval(R"({"storageIntervalSeconds":9223372036854775807})") == 86400, "valid large storage interval was not capped");
+        for (const auto invalid : { R"({})", R"({"storageIntervalSeconds":null})", R"({"storageIntervalSeconds":-1})", R"({"storageIntervalSeconds":"600"})", R"({"storageIntervalSeconds":600.0})", R"({"storageIntervalSeconds":9223372036854775808})", R"({"storageIntervalSeconds":1,"storageIntervalSeconds":2})" }) {
+            require(interval(invalid) == 0, "invalid or absent interval did not default to unlimited storage");
+        }
         for (std::size_t size = 0; size < 4096; ++size) {
             const std::string malformed(size, static_cast<char>('a' + size % 26));
             require(!metadata::decode(malformed).has_value(), "metadata decoder accepted an unframed payload");

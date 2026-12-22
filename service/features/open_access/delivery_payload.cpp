@@ -1,6 +1,5 @@
 #include "service/features/open_access/delivery_payload.h"
 
-#include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <stdexcept>
@@ -11,6 +10,8 @@
 #include <ruvia/redis_executor.h>
 
 #include "service/common/access/realtime.types.h"
+#include "service/common/command/command.message.h"
+#include "service/common/telemetry/latest.message.h"
 #include "service/common/telemetry/telemetry.message.h"
 #include "service/common/types/timestamp.h"
 #include "service/common/types/uuid.h"
@@ -29,7 +30,10 @@ struct Envelope final : ruvia::model_base<Envelope<Data>, RUVIA_REQUIRED_FIELD(e
 
 RUVIA_MODEL(Image, RUVIA_REQUIRED_FIELD(id, ruvia::model_string), RUVIA_REQUIRED_FIELD(name, ruvia::model_string), RUVIA_REQUIRED_FIELD(data, ruvia::json_value, RUVIA_NULLABLE), RUVIA_REQUIRED_FIELD(time, ruvia::model_string));
 
-RUVIA_MODEL(Command, RUVIA_REQUIRED_FIELD(id, ruvia::json_value, RUVIA_NULLABLE), RUVIA_REQUIRED_FIELD(status, ruvia::json_value, RUVIA_NULLABLE), RUVIA_REQUIRED_FIELD(reason, ruvia::json_value, RUVIA_NULLABLE), RUVIA_REQUIRED_FIELD(elements, ruvia::json_value, RUVIA_NULLABLE), RUVIA_REQUIRED_FIELD(actual_values, ruvia::json_value, RUVIA_NULLABLE));
+// 历史回读值可能是异构 JSON 数组，不能经 double 或当前设备协议重编码。
+using CommandElements = ruvia::model_array<message::command::StoredCommandElement>;
+RUVIA_MODEL(CommandEvent, RUVIA_OPTIONAL_FIELD(commandId, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(status, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(reason, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(elements, CommandElements, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(actualValues, ruvia::json_value, RUVIA_NULLABLE));
+RUVIA_MODEL(Command, RUVIA_OPTIONAL_FIELD(id, ruvia::model_string, RUVIA_NULLABLE, RUVIA_EMIT_NULL), RUVIA_OPTIONAL_FIELD(status, ruvia::model_string, RUVIA_NULLABLE, RUVIA_EMIT_NULL), RUVIA_OPTIONAL_FIELD(reason, ruvia::model_string, RUVIA_NULLABLE, RUVIA_EMIT_NULL), RUVIA_OPTIONAL_FIELD(elements, CommandElements, RUVIA_NULLABLE, RUVIA_EMIT_NULL), RUVIA_OPTIONAL_FIELD(actual_values, ruvia::json_value, RUVIA_NULLABLE, RUVIA_EMIT_NULL));
 
 RUVIA_MODEL(EventData, RUVIA_REQUIRED_FIELD(device, wire::DeviceReference), RUVIA_OPTIONAL_FIELD(image, Image), RUVIA_OPTIONAL_FIELD(command, Command));
 
@@ -43,64 +47,83 @@ std::string serializeEvent(const Delivery& delivery, Data data) {
     return ruvia::to_json(envelope);
 }
 
-std::optional<Image> eventImage(const ruvia::json_value& payload, std::string_view occurredAt) {
-    const auto values = payload.get<ruvia::json_object>("values").take_value();
-    if (!values) {
+std::optional<Image> eventImage(std::string_view payload, std::string_view occurredAt) {
+    auto report = ruvia::parse_json<message::telemetry::ReportedValues>(payload);
+    if (!report) {
         return std::nullopt;
     }
-    std::optional<Image> image;
-    (void)values->for_each_field([&](std::string_view id, const ruvia::json_value& item) {
-        auto value = item.get<ruvia::json_value>("value").take_value();
-        if (!value) {
-            return true;
+    for (auto& entry : report->ensure<"values">()) {
+        auto& point = entry.value_;
+        if (!point.is_present<"value">()) {
+            continue;
         }
-        const auto type = item.get<ruvia::model_string>("type").take_value();
+        const auto& type = point.get<"type">();
         if (!type || type->view() != "JPEG") {
-            const auto text = value->get<ruvia::model_string>();
+            const auto& value = point.get<"value">();
+            const auto text = value ? value->get<ruvia::model_string>() : std::nullopt;
             if (!text || !text->view().starts_with("data:image/")) {
-                return true;
+                continue;
             }
         }
-        const auto name = item.get<ruvia::model_string>("name").take_value();
-        image.emplace().set<"id">(id).set<"name">(name ? name->view() : std::string_view("image")).set<"data">(std::move(*value)).set<"time">(occurredAt);
-        return false;
-    });
-    return image;
+        Image image;
+        image.set<"id">(entry.key_.view())
+            .set<"name">(std::move(point).take<"name">().value_or(ruvia::model_string("image")))
+            .set<"data">(std::move(point).take<"value">().value_or(ruvia::json_value{}))
+            .set<"time">(occurredAt);
+        return image;
+    }
+    return std::nullopt;
 }
 
-Command eventCommand(const ruvia::json_value& payload) {
-    const auto field = [&payload](std::string_view name, bool array = false) {
-        if (auto value = payload.get<ruvia::json_value>(name).take_value()) {
-            return std::move(*value);
-        }
-        return array ? ruvia::json_value::parse("[]").value() : ruvia::json_value{};
-    };
+Command eventCommand(std::string_view payload) {
+    auto parsed = ruvia::parse_json<CommandEvent>(payload);
+    if (!parsed) {
+        throw std::invalid_argument("invalid command event payload");
+    }
+    auto& event = *parsed;
     Command command;
-    command.set<"id">(field("commandId")).set<"status">(field("status")).set<"reason">(field("reason")).set<"elements">(field("elements", true)).set<"actual_values">(field("actualValues", true));
+    if (auto id = std::move(event).take<"commandId">()) {
+        command.set<"id">(std::move(*id));
+    }
+    if (auto status = std::move(event).take<"status">()) {
+        command.set<"status">(std::move(*status));
+    }
+    if (auto reason = std::move(event).take<"reason">()) {
+        command.set<"reason">(std::move(*reason));
+    }
+    if (!event.is_null<"elements">()) {
+        command.set<"elements">(std::move(event).take<"elements">().value_or(CommandElements{}));
+    }
+    if (!event.is_present<"actualValues">()) {
+        command.set<"actual_values">(ruvia::json_value::parse("[]").value());
+    } else if (auto values = std::move(event).take<"actualValues">()) {
+        command.set<"actual_values">(std::move(*values));
+    }
     return command;
 }
 
 ruvia::json_value formatRealtimeData(std::string_view deviceId, const DeviceCatalog& device, std::span<const ruvia::redis_key_value> reply) {
-    auto record = LatestValuesRecord::decode(reply);
-    std::vector<LatestValuesRecord::Point> points;
-    points.reserve(record.latest.size());
-    for (auto& [id, point] : record.latest) {
-        if ((!record.hasConfigured || record.configured.contains(id)) && point.encode != "JPEG") {
-            points.push_back(std::move(point));
-        }
-    }
-    std::ranges::sort(points, [](const LatestValuesRecord::Point& left, const LatestValuesRecord::Point& right) {
-        return left.sort == right.sort ? left.id < right.id : left.sort < right.sort;
-    });
+    auto latest = persistence::deliverySnapshot(reply);
+    const auto points = latest.ordered();
     wire::RealtimeData data;
     data.set<"device">(wire::deviceReference(deviceId, device.code, device.name));
     auto& values = data.ensure<"points">();
     values.reserve(points.size());
-    for (auto& point : points) {
+    for (auto* entry : points) {
+        auto& [id, point] = *entry;
+        if (const auto& encode = point.get<"encode">(); encode && encode->view() == "JPEG") {
+            continue;
+        }
         auto& value = values.emplace_back();
-        value.set<"id">(std::move(point.id)).set<"name">(std::move(point.name)).set<"access">(std::move(point.access)).set<"value">(std::move(point.value)).set<"unit">(std::move(point.unit));
-        if (point.observedAt > 0) {
-            value.set<"time">(service::common::utcTimestampFromMilliseconds(point.observedAt));
+        auto name = std::move(point).take<"name">();
+        const auto& access = point.get<"access">();
+        value.set<"id">(id)
+            .set<"name">(name ? std::move(*name) : ruvia::model_string(id))
+            .set<"access">(access && access->view() == "rw" ? "rw" : "ro")
+            .set<"unit">(std::move(point).take<"unit">().value_or(ruvia::model_string{}))
+            .set<"value">(message::telemetry::takeLatestPointValue(std::move(point)));
+        if (const auto observed = point.get<"observedAt">(); observed && *observed > 0) {
+            value.set<"time">(service::common::utcTimestampFromMilliseconds(*observed));
         } else {
             value.set_null<"time">();
         }
@@ -114,28 +137,24 @@ std::string webhookEnvelope(const Delivery& delivery, const DeviceCatalog& devic
     if (delivery.eventType == "device.data.reported") {
         return serializeEvent(delivery, realtime.at(delivery.deviceId).clone());
     }
-    const bool command = delivery.eventType == "device.command.accepted" || delivery.eventType == "device.command.updated";
-    const auto payload = ruvia::json_value::parse(rawData);
-    if (command && !payload) {
-        throw std::invalid_argument("invalid command event payload");
-    }
     EventData data;
     data.set<"device">(wire::deviceReference(delivery.deviceId, delivery.deviceCode, device.name));
-    // 历史事件正文损坏时仍保留可信设备身份。
-    if (!payload || !payload->is_object()) {
-        return serializeEvent(delivery, std::move(data));
-    }
-    if (command) {
-        data.set<"command">(eventCommand(*payload));
+    if (delivery.eventType == "device.command.accepted" || delivery.eventType == "device.command.updated") {
+        data.set<"command">(eventCommand(rawData));
         return serializeEvent(delivery, std::move(data));
     }
     if (delivery.eventType == "device.image.reported") {
-        if (auto image = eventImage(*payload, delivery.occurredAt)) {
+        if (auto image = eventImage(rawData, delivery.occurredAt)) {
             data.set<"image">(std::move(*image));
-            return serializeEvent(delivery, std::move(data));
         }
+        return serializeEvent(delivery, std::move(data));
     }
 
+    // 历史告警的扩展字段按原始 JSON 透传；正文损坏时仍保留可信设备身份。
+    const auto payload = ruvia::json_object::parse(rawData);
+    if (!payload) {
+        return serializeEvent(delivery, std::move(data));
+    }
     ruvia::model_map<ruvia::json_value> fields;
     fields.insert_or_assign("device", ruvia::json_value(data.get<"device">()));
     const bool unique = payload->for_each_field([&](std::string_view name, const ruvia::json_value& value) {

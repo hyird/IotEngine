@@ -16,6 +16,7 @@
 #include <ruvia/decimal_text.h>
 #include <ruvia/json_value.h>
 
+#include "service/common/telemetry/parsed.message.h"
 #include "service/features/collector/collector.protocol.h"
 #include "service/utils/crypto.h"
 #include "service/utils/expression.h"
@@ -94,45 +95,32 @@ inline SourceValue sourceValueFromText(std::string_view text) {
     return SourceValue{ std::string(text), std::nullopt };
 }
 
-// 从规范化遥测的 {"values":{点位 ID:{"value":...}}} 中取源点位值；缺失、null 或非标量值不是有效样本。
-inline std::optional<SourceValue> sourceValue(std::string_view valuesJson, std::string_view pointId) {
-    const auto parsedRoot = ruvia::json_value::parse(valuesJson);
-    if (!parsedRoot.has_value()) {
-        throw std::invalid_argument("invalid telemetry values");
-    }
-    const auto& root = parsedRoot.value();
-    const auto values = root.get<ruvia::json_value>("values").take_value();
-    if (!values || !values->is_object()) {
-        return std::nullopt;
-    }
-    const auto point = values->get<ruvia::json_value>(pointId).take_value();
+RUVIA_MODEL(SourcePoint, RUVIA_REQUIRED_FIELD(value, ruvia::json_value, RUVIA_NULLABLE));
+
+// 规范化点位带 value，原生标量也可作为源值。缺失、null 或非标量不是有效样本。
+inline std::optional<SourceValue> sourceValue(const message::PointReport& report, std::string_view pointId) {
+    const auto point = report.get<"values">().get<ruvia::json_value>(pointId).take_value();
     if (!point) {
         return std::nullopt;
     }
-    const auto scalar = [](const ruvia::json_value& holder, std::string_view field) -> std::optional<SourceValue> {
-        const auto value = holder.get<ruvia::json_value>(field).take_value();
-        if (!value || value->is_null()) {
-            return std::nullopt;
-        }
-        if (value->is_boolean()) {
-            const bool flag = *value->get<bool>();
+    const auto scalar = [](const ruvia::json_value& value) -> std::optional<SourceValue> {
+        if (value.is_boolean()) {
+            const bool flag = *value.get<bool>();
             return SourceValue{ flag ? "1" : "0", flag ? 1.0 : 0.0 };
         }
-        if (value->is_number()) {
-            return sourceValueFromText(value->view());
+        if (value.is_number()) {
+            return sourceValueFromText(value.view());
         }
-        if (value->is_string()) {
-            return sourceValueFromText(value->get<ruvia::model_string>()->view());
+        if (value.is_string()) {
+            return sourceValueFromText(value.get<ruvia::model_string>()->view());
         }
         return std::nullopt;
     };
-    if (point->is_object()) {
-        return scalar(*point, "value");
+    if (!point->is_object()) {
+        return scalar(*point);
     }
-    if (point->is_null() || point->is_array()) {
-        return std::nullopt;
-    }
-    return scalar(*values, pointId);
+    const auto sample = ruvia::from_json<SourcePoint>(*point);
+    return sample && sample->get<"value">() ? scalar(*sample->get<"value">()) : std::nullopt;
 }
 
 // 迟到或重放判定：(观测时间, 消息 ID) 不新于已处理样本时跳过。

@@ -27,20 +27,32 @@ std::string derivedMessageId(std::string_view input, std::string_view stateKey) 
     return hash.substr(0, 8) + '-' + hash.substr(8, 4) + "-5" + hash.substr(13, 3) + "-8" + hash.substr(17, 3) + '-' + hash.substr(20, 12);
 }
 
-std::map<std::string, Sample> inputSamples(const DeviceCalculation& device, const message::ParsedDeviceMessage& message, bool expiration = false) {
-    const auto parsedRoot = ruvia::json_value::parse(message.valuesJson);
-    if (!parsedRoot.has_value()) {
+message::PointReport inputReport(std::string_view wire, ruvia::model_map<ruvia::json_value>* extensions = nullptr) {
+    const auto root = ruvia::json_value::parse(wire);
+    if (!root) {
         throw std::runtime_error("invalid telemetry values");
     }
-    const auto& root = parsedRoot.value();
-    const auto values = root.get<ruvia::json_value>("values").take_value();
-    if (!values || !values->is_object()) {
+    auto report = root->get<message::PointReport>();
+    if (!report) {
         throw std::runtime_error("sample has no values");
     }
+    if (extensions) {
+        (void)root->for_each_field([&](std::string_view name, const ruvia::json_value& raw) {
+            if (name != "values") {
+                extensions->insert_or_assign(name, raw);
+            }
+            return true;
+        });
+    }
+    return std::move(*report);
+}
+
+std::map<std::string, Sample> inputSamples(const DeviceCalculation& device, const message::ParsedDeviceMessage& message, bool expiration = false) {
+    const auto report = inputReport(message.valuesJson);
     std::map<std::string, Sample> incoming;
     if (!expiration) {
         const auto at = message::effectiveObservedAt(message.observedAtMs, message.occurredAtMs);
-        (void)values->for_each_field([&](std::string_view id, const ruvia::json_value& wire) {
+        (void)report.get<"values">().for_each_field([&](std::string_view id, const ruvia::json_value& wire) {
             if (device.inputIds.contains(id)) {
                 auto sample = StateCodec::sample(wire, at);
                 sample.at = at;
@@ -203,26 +215,12 @@ ruvia::task<Result> DerivedPointProcessor::append(const ruvia::redis_executor& r
     const auto& calculation = device.calculation;
     const auto& definitions = calculation.definitions();
     std::map<std::string, Sample> incoming;
-    const auto parsedRoot = ruvia::json_value::parse(message.valuesJson);
-    if (!parsedRoot.has_value()) {
-        throw std::runtime_error("invalid telemetry values");
-    }
-    const auto& root = parsedRoot.value();
-    const auto values = root.get<ruvia::json_value>("values").take_value();
-    if (!values || !values->is_object()) {
-        throw std::runtime_error("sample has no values");
-    }
     ruvia::model_map<ruvia::json_value> envelope;
-    (void)root.for_each_field([&](std::string_view name, const ruvia::json_value& raw) {
-        if (name != "values") {
-            envelope.insert_or_assign(name, raw.clone());
-        }
-        return true;
-    });
+    const auto input = inputReport(message.valuesJson, &envelope);
     DerivedReport report;
     auto& fields = report.ensure<"values">();
     if (!expiration) {
-        (void)values->for_each_field([&](std::string_view id, const ruvia::json_value& wire) {
+        (void)input.get<"values">().for_each_field([&](std::string_view id, const ruvia::json_value& wire) {
             if (device.inputIds.contains(id)) {
                 // 输入与本次计算使用同一设备事件时间，避免传输延迟使输入落在计算时间之后。
                 incoming[std::string(id)] = StateCodec::sample(wire, message.occurredAtMs);
@@ -264,7 +262,10 @@ ruvia::task<Result> DerivedPointProcessor::append(const ruvia::redis_executor& r
                 valuesJson = ruvia::to_json(report);
             } else {
                 const ruvia::json_value derived(report);
-                envelope.insert_or_assign("values", derived.get<ruvia::json_value>("values").take_value().value());
+                (void)derived.for_each_field([&](std::string_view key, const ruvia::json_value& field) {
+                    envelope.insert_or_assign(key, field);
+                    return true;
+                });
                 valuesJson = ruvia::to_json(envelope);
             }
             store.assign({ std::string(before), after, !expiration || !outputs.empty() ? "1" : "0" });

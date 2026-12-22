@@ -20,6 +20,48 @@
 
 namespace service::configuration {
 
+namespace detail {
+// 不同协议只投影自己的数组；未选中的扩展字段不参与校验。
+RUVIA_MODEL(ModbusElements, RUVIA_OPTIONAL_FIELD_NAME("registers", elements, ruvia::model_array<ElementConfig>));
+RUVIA_MODEL(S7Elements, RUVIA_OPTIONAL_FIELD_NAME("areas", elements, ruvia::model_array<ElementConfig>));
+RUVIA_MODEL(PointElements, RUVIA_OPTIONAL_FIELD_NAME("points", elements, ruvia::model_array<ElementConfig>));
+RUVIA_MODEL(ModbusByteOrder, RUVIA_REQUIRED_FIELD(byteOrder, ruvia::model_string));
+RUVIA_MODEL(Sl651Functions, RUVIA_OPTIONAL_FIELD(funcs, ruvia::model_array<FunctionConfig>));
+} // namespace detail
+
+RUVIA_MODEL(StoragePolicyConfig, RUVIA_REQUIRED_FIELD(storagePolicy, ruvia::model_string, RUVIA_ONE_OF("invalid storage policy", "report", "change")));
+
+// 历史 IO 配置只要求存在 points。非对象或无有效 id 的条目不绑定，
+// 其余属性独立取默认值，不能因某个旧属性类型错误丢弃整个点位。
+RUVIA_MODEL(ExternalIoConfig, RUVIA_REQUIRED_FIELD(points, ruvia::json_value, RUVIA_NULLABLE));
+RUVIA_MODEL(ExternalIoPointConfig, RUVIA_REQUIRED_FIELD(id, ruvia::model_string));
+RUVIA_MODEL(ExternalIoUnit, RUVIA_REQUIRED_FIELD(unit, ruvia::model_string));
+
+inline std::string externalIoUnit(const ruvia::json_value& point, bool analog) {
+    const auto field = point.get<ExternalIoUnit>();
+    if (field && !field->get<"unit">().view().empty()) {
+        return std::string(field->get<"unit">().view());
+    }
+    return analog ? "uA" : "";
+}
+
+template <typename Visitor>
+bool visitExternalIoPoints(const ruvia::json_value& config, Visitor&& visit) {
+    const auto io = config.get<ExternalIoConfig>();
+    if (!io) {
+        return false;
+    }
+    if (const auto& points = io->get<"points">()) {
+        (void)points->for_each_element([&](const ruvia::json_value& item) {
+            if (const auto point = item.get<ExternalIoPointConfig>()) {
+                visit(point->get<"id">().view(), item);
+            }
+            return true;
+        });
+    }
+    return true;
+}
+
 inline std::string configText(const std::optional<ruvia::model_string>& value, std::string_view fallback = {}) {
     return value ? std::string(value->view()) : std::string(fallback);
 }
@@ -196,6 +238,7 @@ inline void decodeModelElements(DeviceModel& model) {
         throw std::invalid_argument("invalid device calculation configuration");
     }
     const auto& config = parsedConfig.value();
+    const auto modbusOrder = device.protocol == "Modbus" ? config.get<detail::ModbusByteOrder>() : std::nullopt;
 
     const auto append = [&](const ElementConfig& source, std::string_view functionCode = {}, std::string_view direction = {}, bool response = false) {
         service::collector::ElementDefinition element;
@@ -208,11 +251,8 @@ inline void decodeModelElements(DeviceModel& model) {
                                                                                                  : "";
         element.dataType = configText(source.get<"dataType">(), defaultType);
         if (device.protocol == "Modbus" || device.protocol == "MC" || device.protocol == "FINS" || device.protocol == "DLT645") {
-            element.byteOrder = configText(source.get<"byteOrder">(), device.protocol == "MC" ? "LITTLE_ENDIAN" : "BIG_ENDIAN");
-        }
-        if (device.protocol == "Modbus" && !source.get<"byteOrder">()) {
-            const auto byteOrder = config.get<ruvia::model_string>("byteOrder").take_value();
-            element.byteOrder = byteOrder ? std::string(byteOrder->view()) : "BIG_ENDIAN";
+            const std::string_view fallback = device.protocol == "MC" ? "LITTLE_ENDIAN" : "BIG_ENDIAN";
+            element.byteOrder = configText(source.get<"byteOrder">(), modbusOrder ? modbusOrder->get<"byteOrder">().view() : fallback);
         }
         element.registerType = configText(source.get<"registerType">());
         element.address = configInteger(source.get<"address">());
@@ -244,7 +284,7 @@ inline void decodeModelElements(DeviceModel& model) {
         device.elements.push_back(std::move(element));
     };
     if (device.protocol == "MQTT") {
-        const auto parsedMqtt = ruvia::parse_json<service::collector::mqtt::Config>(device.calculationConfig);
+        const auto parsedMqtt = config.get<service::collector::mqtt::Config>();
         if (!parsedMqtt.has_value()) {
             throw std::invalid_argument("invalid MQTT configuration");
         }
@@ -263,12 +303,12 @@ inline void decodeModelElements(DeviceModel& model) {
             model.points.push_back({ element.id, element.name, element.unit });
             device.elements.push_back(std::move(element));
         }
-    } else if (device.protocol == "SL651") {
-        if (const auto raw = config.get<ruvia::json_value>("funcs").take_value()) {
-            const auto functions = raw->get<ruvia::model_array<FunctionConfig>>();
-            if (!functions) {
-                throw InvalidSl651Configuration("invalid SL651 functions");
-            }
+    } else if (config.is_object() && device.protocol == "SL651") {
+        const auto fields = config.get<detail::Sl651Functions>();
+        if (!fields) {
+            throw InvalidSl651Configuration("invalid SL651 functions");
+        }
+        if (const auto& functions = fields->get<"funcs">()) {
             for (const auto& function : *functions) {
                 auto code = configText(function.get<"funcCode">());
                 std::ranges::transform(code, code.begin(), [](unsigned char ch) {
@@ -290,28 +330,36 @@ inline void decodeModelElements(DeviceModel& model) {
                 }
             }
         }
-    } else if (device.protocol != "ExternalIO") {
-        const auto arrayKey = device.protocol == "Modbus" ? "registers" : device.protocol == "S7" ? "areas"
-                                                                                                  : "points";
-        if (const auto raw = config.get<ruvia::json_value>(arrayKey).take_value()) {
-            const auto elements = raw->get<ruvia::model_array<ElementConfig>>();
-            if (!elements) {
+    } else if (config.is_object() && device.protocol != "ExternalIO") {
+        const auto appendElements = [&](const auto& fields) {
+            if (!fields) {
                 throw std::invalid_argument("invalid protocol elements");
             }
-            device.elements.reserve(elements->size());
-            for (const auto& element : *elements) {
-                append(element);
+            if (const auto& elements = fields->template get<"elements">()) {
+                device.elements.reserve(elements->size());
+                for (const auto& element : *elements) {
+                    append(element);
+                }
             }
+        };
+        if (device.protocol == "Modbus") {
+            appendElements(config.get<detail::ModbusElements>());
+        } else if (device.protocol == "S7") {
+            appendElements(config.get<detail::S7Elements>());
+        } else {
+            appendElements(config.get<detail::PointElements>());
         }
     }
-    if (const auto raw = config.get<ruvia::json_value>("derivedPoints").take_value()) {
-        const auto points = raw->get<ruvia::model_array<service::common::DerivedPointConfig>>();
-        if (!points) {
+    if (config.is_object()) {
+        const auto fields = config.get<service::common::DerivedElements>();
+        if (!fields) {
             throw std::invalid_argument("invalid derived points");
         }
-        for (const auto& point : *points) {
-            const auto id = configText(point.get<"id">());
-            model.points.push_back({ id, configText(point.get<"name">(), id), configText(point.get<"unit">()) });
+        if (const auto& points = fields->get<"derivedPoints">()) {
+            for (const auto& point : *points) {
+                const auto id = configText(point.get<"id">());
+                model.points.push_back({ id, configText(point.get<"name">(), id), configText(point.get<"unit">()) });
+            }
         }
     }
     model.derivedPoints = service::derived::orderDerivedPoints(config);

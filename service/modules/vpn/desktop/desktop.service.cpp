@@ -57,7 +57,7 @@ ruvia::task<void> insertSelectedEdges(ruvia::db_transaction& tx, std::string_vie
 }
 } // namespace
 
-ruvia::task<std::string> VpnDesktopService::enroll(service::middleware::RequestContext& c, const VpnDesktopPeerBody& payload) {
+ruvia::task<VpnDesktopConfig> VpnDesktopService::enroll(service::middleware::RequestContext& c, const VpnDesktopPeerBody& payload) {
     const std::string name(payload.get<"name">().view());
     const std::string publicKey(payload.get<"publicKey">().view());
     if (!service::common::wireguard::validManagedKey(publicKey)) {
@@ -138,7 +138,7 @@ ruvia::task<std::string> VpnDesktopService::enroll(service::middleware::RequestC
     co_return std::move(config.document);
 }
 
-ruvia::task<std::string> VpnDesktopService::updateSelection(service::middleware::RequestContext& c, std::string_view id, const VpnDesktopSelectionBody& payload) {
+ruvia::task<VpnDesktopConfig> VpnDesktopService::updateSelection(service::middleware::RequestContext& c, std::string_view id, const VpnDesktopSelectionBody& payload) {
     service::common::requireUuid(kInvalidRequestErrorCode, id, "VPN Peer ID 无效");
     const auto ids = normalizeVpnNodeIds(payload.get<"edgeNodeIds">());
     {

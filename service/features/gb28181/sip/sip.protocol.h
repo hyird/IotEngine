@@ -1,6 +1,7 @@
 #pragma once
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -19,7 +20,9 @@ class SipMessage {
     std::unordered_map<std::string, std::string> headers;
     std::string body;
 
-    static std::optional<SipMessage> parse(const std::string& raw);
+    // TCP framing uses zero for a missing length; a datagram carries its own boundary.
+    static std::optional<std::size_t> tcpBodyLength(std::string_view head);
+    static std::optional<SipMessage> parse(std::string_view raw);
     std::string header(const std::string& name) const;
 };
 

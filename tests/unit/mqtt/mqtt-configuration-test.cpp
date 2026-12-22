@@ -57,6 +57,16 @@ void testFormatsAndTime() {
     binary.set<"payloadFormat">("binary").set<"identitySource">("payload").set<"deviceCodeField">("0:4:UTF8").set<"recordLength">(6);
     const auto bytes = preview(binary, "devices", "44 30 30 31 00 01 44 30 30 32 10 00");
     require(bytes.get<"records">().size() == 2 && bytes.get<"records">()[0].get<"points">()[0].get<"value">().view() == "256", "binary batch or byte order failed");
+    const auto mixedHex = preview(binary, "devices", "44\t303031\naB 00");
+    require(mixedHex.get<"records">().front().get<"points">().front().get<"value">().view() == "171", "preview lost mixed-case HEX or whitespace support");
+    for (const auto bad : { "44 303031 0", "44 303031 0g 00" }) {
+        try {
+            (void)preview(binary, "devices", bad);
+            throw std::runtime_error("invalid HEX sample accepted");
+        } catch (const service::common::HttpError& error) {
+            require(error.view().code() == "16004" && error.view().message().find("HEX") != std::string_view::npos, "HEX sample lost its validation error");
+        }
+    }
     auto enums = configuration("temperature", "BOOL");
     auto& mappings = enums.ensure<"points">().front().ensure<"enumValues">();
     mappings.emplace_back().set<"input">("on").set<"output">("true");
@@ -67,6 +77,26 @@ void testFormatsAndTime() {
     topic.set<"identitySource">("topic").set<"topicDeviceSegment">(1).set<"topic">("devices/+/telemetry");
     const auto topicResult = preview(topic, "devices/D002/telemetry", R"({"temperature":8})");
     require(topicResult.get<"records">()[0].get<"deviceCode">().view() == "D002", "topic identity failed");
+}
+
+void testRecordLimitAndPointers() {
+    auto config = configuration("/a~1b/0/~0reading", "STRING");
+    config.set<"recordsPath">("/~0device~1batch");
+    ruvia::model_map<ruvia::model_array<ruvia::json_value>> message;
+    auto& records = message.insert_or_assign("~device/batch");
+    for (unsigned i = 0; i < 256; ++i) {
+        records.push_back(ruvia::json_value::parse(R"({"a/b":[{"~reading":"line\nbreak"}]})").value());
+    }
+    const auto result = preview(config, "devices", ruvia::to_json(message), "D001");
+    const auto& rows = result.get<"records">();
+    require(rows.size() == 256 && rows.back().get<"points">().front().get<"value">().view() == "line\nbreak", "escaped record or field pointer failed at batch limit");
+    records.push_back(ruvia::json_value::parse("{}").value());
+    try {
+        (void)preview(config, "devices", ruvia::to_json(message), "D001");
+        throw std::runtime_error("oversized JSON batch was partially accepted");
+    } catch (const service::common::HttpError& error) {
+        require(error.view().message() == "单条消息最多 256 条设备记录", "oversized JSON batch lost its diagnostic");
+    }
 }
 
 void testDataTimeSelection() {
@@ -390,6 +420,17 @@ void testMultipleReports() {
     };
     const auto first = report("00000000-0000-4000-8000-000000000002", "温度", "devices/{param:serial}/temperature", "/value");
     const auto second = report("00000000-0000-4000-8000-000000000003", "另一映射", "devices/{param:serial}/alternate", "/value");
+    const ruvia::json_value legacy(configuration());
+    for (const auto invalid : { "null", R"("legacy")", "{}" }) {
+        auto fields = legacy.get<ruvia::model_map<ruvia::json_value>>().value();
+        fields.insert_or_assign("reports", ruvia::json_value::parse(invalid).value());
+        try {
+            (void)preview(ruvia::json_value::parse(ruvia::to_json(fields)).value(), "devices", R"({"temperature":2})", "D001");
+            throw std::runtime_error("invalid reports fell back to the legacy topic");
+        } catch (const service::common::HttpError& error) {
+            require(error.view().code() == "16004", "invalid list lost MQTT validation code");
+        }
+    }
     auto config = withReports(first, second);
     const auto value = preview(std::move(config), "devices/D001/alternate", R"({"value":42})", "D001");
     require(value.get<"records">().size() == 1 && value.get<"records">()[0].get<"points">()[0].get<"value">().view() == "42", "preview did not select second report");
@@ -419,6 +460,7 @@ int main() {
         testDevicePropertyBinding();
         testMultipleReports();
         testFormatsAndTime();
+        testRecordLimitAndPointers();
         testDataTimeSelection();
         testRejectedConfiguration();
         testTemplates();

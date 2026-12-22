@@ -1,11 +1,13 @@
 #include "service/features/telemetry/latest/latest.processor.h"
 
-#include <tuple>
+#include <stdexcept>
 
 #include <ruvia/db_installer.h>
 #include <ruvia/decimal_text.h>
+#include <ruvia/entity_interop.h>
 #include <ruvia/model_json.h>
 
+#include "service/common/telemetry/latest.message.h"
 #include "service/common/telemetry/telemetry.message.h"
 #include "service/infra/redis/startup_barrier.h"
 #include "service/modules/device/device.tables.entity.h"
@@ -15,13 +17,80 @@ namespace service::telemetry::latest {
 
 namespace {
 RUVIA_MODEL(DeviceState, RUVIA_REQUIRED_FIELD(state, ruvia::model_string), RUVIA_REQUIRED_FIELD(reason, ruvia::model_string), RUVIA_OPTIONAL_FIELD(lastReportAt, std::int64_t, RUVIA_NULLABLE, RUVIA_EMIT_NULL), RUVIA_OPTIONAL_FIELD(onlineUntil, std::int64_t, RUVIA_NULLABLE, RUVIA_EMIT_NULL), RUVIA_OPTIONAL_FIELD(updatedAt, std::int64_t, RUVIA_NULLABLE, RUVIA_EMIT_NULL));
+
+using message::telemetry::LatestPoint;
+RUVIA_MODEL(PointUpdate, RUVIA_REQUIRED_FIELD(point, LatestPoint), RUVIA_OPTIONAL_FIELD(derived, bool), RUVIA_OPTIONAL_FIELD(valueText, ruvia::model_string));
+RUVIA_MODEL(PointUpdates, RUVIA_REQUIRED_FIELD(values, ruvia::model_map<PointUpdate>));
+
+std::string metadataJson(const persistence::PointMetadata& row, std::string_view existing) {
+    auto point = ruvia::from_entity<LatestPoint>(row);
+    point.set<"scale">(1.0);
+    if (!existing.empty()) {
+        auto previous = ruvia::parse_json<LatestPoint>(existing).value();
+        const auto retain = [&]<ruvia::fixed_string Field>() {
+            if (previous.is_null<Field>()) {
+                point.set_null<Field>();
+            } else if (auto value = std::move(previous).take<Field>()) {
+                point.set<Field>(std::move(*value));
+            }
+        };
+        retain.operator()<"value">();
+        retain.operator()<"observedAt">();
+        retain.operator()<"updatedAt">();
+        retain.operator()<"sequence">();
+        retain.operator()<"source">();
+        const auto& type = point.get<"dataType">();
+        if (type && type->view() == "BOOL" && point.get<"value">()) {
+            const auto value = message::telemetry::latestPointText(point);
+            if (value.view() == "0" || value.view() == "1") {
+                point.set<"value">(ruvia::json_value::parse(ruvia::to_json(value)).value());
+            }
+        }
+    }
+    return ruvia::to_json(point);
 }
 
-std::string jsonKeySet(const std::vector<std::string>& keys) {
-    ruvia::model_map<bool> result;
-    result.reserve(keys.size());
-    for (const auto& key : keys) {
-        result.insert_or_assign(key, true);
+} // namespace
+
+std::string pointUpdatesJson(std::string_view valuesJson) {
+    auto report = ruvia::parse_json<message::telemetry::ReportedValues>(valuesJson).value();
+    PointUpdates result;
+    auto& updates = result.ensure<"values">();
+    auto& values = report.ensure<"values">();
+    updates.reserve(values.size());
+    for (auto& entry : values) {
+        auto& sample = entry.value_;
+        auto& update = updates.insert_or_assign(entry.key_.view(), PointUpdate{});
+        auto& point = update.ensure<"point">();
+        if (auto name = std::move(sample).take<"name">()) {
+            point.set<"name">(std::move(*name));
+        }
+        if (auto type = std::move(sample).take<"dataType">()) {
+            point.set<"dataType">(std::move(*type));
+        }
+        if (auto unit = std::move(sample).take<"unit">()) {
+            point.set<"unit">(std::move(*unit));
+        }
+        point.set<"visible">(sample.get<"visible">().value_or(true))
+            .set<"quality">(std::move(sample).take<"quality">().value_or(ruvia::model_string("good")));
+        const bool derived = sample.get<"derived">().value_or(false);
+        if (derived) {
+            update.set<"derived">(true);
+        }
+        // cjson 会把所有 JSON 数字转换成 double；显示文本必须在进入 Lua 前确定。
+        if (auto value = std::move(sample).take<"value">()) {
+            auto text = std::move(sample).take<"value_text">();
+            if (derived && text) {
+                update.set<"valueText">(std::move(*text));
+            }
+            if (value->is_number() || value->is_object() || value->is_array()) {
+                if (!update.get<"valueText">()) {
+                    update.set<"valueText">(value->view());
+                }
+            } else {
+                point.set<"value">(std::move(*value));
+            }
+        }
     }
     return ruvia::to_json(result);
 }
@@ -185,10 +254,79 @@ void selectPointMetadata(ruvia::db_query_builder<persistence::DeviceLatestValueE
     const auto missing = service::telemetry::latest::persistence::DeviceLatestValueEntity::column<"observed_at">("point").is_null();
     const auto storedPoint = service::telemetry::latest::persistence::DeviceLatestValueEntity::column<"value">("point").to_expr();
     const auto observedUnit = ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get_text(storedPoint, "unit"), defaultText("unit", "") });
-    const auto json = ruvia::pg_expr::jsonb_build_object({ (ruvia::db_expr::value("id")).cast(ruvia::db_data_type::text), elementText("id"), (ruvia::db_expr::value("name")).cast(ruvia::db_data_type::text), elementText("name"), (ruvia::db_expr::value("value")).cast(ruvia::db_data_type::text), displayValue, (ruvia::db_expr::value("access")).cast(Type::text), defaultText("access", "ro"), (ruvia::db_expr::value("dataType")).cast(ruvia::db_data_type::text), defaultText("dataType", ""), (ruvia::db_expr::value("unit")).cast(ruvia::db_data_type::text), observedUnit, (ruvia::db_expr::value("visible")).cast(Type::text), (defaultText("visible", "true")).cast(Type::boolean), (ruvia::db_expr::value("quality")).cast(Type::text), ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get_text(storedPoint, "quality"), ruvia::db_expr::value("missing") }), (ruvia::db_expr::value("scale")).cast(ruvia::db_data_type::text), ruvia::db_expr::value(1), (ruvia::db_expr::value("decimals")).cast(ruvia::db_data_type::text), numericDecimals, (ruvia::db_expr::value("group")).cast(ruvia::db_data_type::text), defaultText("group", ""), (ruvia::db_expr::value("encode")).cast(ruvia::db_data_type::text), defaultText("encode", ""), (ruvia::db_expr::value("sort")).cast(ruvia::db_data_type::text), ruvia::db_expr::table_column("numbered", "sort_order"), (ruvia::db_expr::value("protocol")).cast(ruvia::db_data_type::text), ruvia::db_expr::table_column("numbered", "protocol"), (ruvia::db_expr::value("observedAt")).cast(ruvia::db_data_type::text), ruvia::db_expr::case_when({ { missing, ruvia::db_expr::null() } }, observedAt), (ruvia::db_expr::value("sequence")).cast(ruvia::db_data_type::text), ruvia::db_expr::case_when({ { missing, ruvia::db_expr::null() } }, service::telemetry::latest::persistence::DeviceLatestValueEntity::column<"sequence">("point").to_expr()), (ruvia::db_expr::value("updatedAt")).cast(ruvia::db_data_type::text), (ruvia::pg_expr::extract(ruvia::pg_date_part::epoch, (ruvia::pg_expr::clock_timestamp())) * 1000).cast(Type::big_int), (ruvia::db_expr::value("source")).cast(ruvia::db_data_type::text), ruvia::db_expr::case_when({ { missing, (ruvia::db_expr::value("empty")).cast(ruvia::db_data_type::text) } }, (ruvia::db_expr::value("database")).cast(ruvia::db_data_type::text)) });
-
     const std::array<ruvia::borrowed_text, 9> sourceColumns6{ { "device_id", "device_code", "protocol", "element", "protocol_order", "function_order", "element_order", "source_order", "point_order" } };
-    pointsBuilder.with("configured", configured.query(), { .columns_ = sourceColumns6 }).with("numbered", numbered).select({ { "device_id", ruvia::db_expr::table_column("numbered", "device_id").cast(Type::text) }, { "element_id", ruvia::db_expr::coalesce({ elementText("id"), ruvia::db_expr::value("") }) }, { "observed_at_ms", observedAt }, { "payload", json.cast(Type::text) } }).from_cte("numbered").template join<service::telemetry::latest::persistence::DeviceLatestValueEntity>(ruvia::db_join_type::left, "point", service::telemetry::latest::persistence::DeviceLatestValueEntity::column<"device_id">("point").to_expr() == ruvia::db_expr::table_column("numbered", "device_id") && service::telemetry::latest::persistence::DeviceLatestValueEntity::column<"element_id">("point").to_expr() == elementText("id")).add_order_by(ruvia::db_expr::table_column("numbered", "device_id")).add_order_by(ruvia::db_expr::table_column("numbered", "protocol_order")).add_order_by(ruvia::db_expr::table_column("numbered", "function_order")).add_order_by(ruvia::db_expr::table_column("numbered", "element_order"));
+    using Latest = persistence::DeviceLatestValueEntity;
+    pointsBuilder.with("configured", configured.query(), { .columns_ = sourceColumns6 })
+        .with("numbered", numbered)
+        .select({
+            { "device_id", ruvia::db_expr::table_column("numbered", "device_id").cast(Type::text) },
+            { "id", defaultText("id", "") },
+            { "name", elementText("name") },
+            { "value", ruvia::db_expr::call("to_jsonb", { displayValue }).cast(Type::text) },
+            { "access", defaultText("access", "ro") },
+            { "dataType", defaultText("dataType", "") },
+            { "unit", observedUnit },
+            { "visible", defaultText("visible", "true").cast(Type::boolean) },
+            { "quality", ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get_text(storedPoint, "quality"), ruvia::db_expr::value("missing") }) },
+            { "decimals", numericDecimals },
+            { "group", defaultText("group", "") },
+            { "encode", defaultText("encode", "") },
+            { "sort", ruvia::db_expr::table_column("numbered", "sort_order") },
+            { "protocol", ruvia::db_expr::table_column("numbered", "protocol") },
+            { "observedAt", observedAt },
+            { "sequence", Latest::column<"sequence">("point").to_expr() },
+            { "updatedAt", (ruvia::pg_expr::extract(ruvia::pg_date_part::epoch, ruvia::pg_expr::clock_timestamp()) * 1000).cast(Type::big_int) },
+            { "source", ruvia::db_expr::case_when({ { missing, ruvia::db_expr::value("empty").cast(Type::text) } }, ruvia::db_expr::value("database").cast(Type::text)) },
+        })
+        .from_cte("numbered")
+        .template join<Latest>(ruvia::db_join_type::left, "point", Latest::column<"device_id">("point").to_expr() == ruvia::db_expr::table_column("numbered", "device_id") && Latest::column<"element_id">("point").to_expr() == elementText("id"))
+        .add_order_by(ruvia::db_expr::table_column("numbered", "device_id"))
+        .add_order_by(ruvia::db_expr::table_column("numbered", "protocol_order"))
+        .add_order_by(ruvia::db_expr::table_column("numbered", "function_order"))
+        .add_order_by(ruvia::db_expr::table_column("numbered", "element_order"));
+}
+
+ruvia::task<void> refreshPointMetadata(const ruvia::redis_executor& redis, std::span<const persistence::PointMetadata* const> rows) {
+    struct Pending {
+        const persistence::PointMetadata* row;
+        std::string previous;
+        std::string next;
+    };
+
+    auto reads = redis.pipeline();
+    for (const auto* row : rows) {
+        reads.hget(message::telemetry::latestKey(row->get<"device_id">()), row->get<"id">());
+    }
+    auto existing = co_await std::move(reads).exec_each<std::optional<std::string>>();
+    std::vector<Pending> pending;
+    pending.reserve(rows.size());
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        pending.push_back({ rows[i], std::move(existing[i]).value_or(std::string{}), {} });
+    }
+    static const ruvia::redis_script script{ persistence::kRefreshElementMetadataScript };
+    // 只重新合并 CAS 明确返回了并发新值的点；失败、超时不重放。
+    for (int attempt = 0; !pending.empty(); ++attempt) {
+        if (attempt == 4) {
+            throw std::runtime_error("latest point metadata changed concurrently");
+        }
+        for (auto& item : pending) {
+            item.next = metadataJson(*item.row, item.previous);
+        }
+        auto replies = co_await service::infra::redis::evalShaPipeline(redis, script, "project latest elements", pending.size(), [&](auto& batch, std::string_view sha, std::size_t index) {
+            const auto& item = pending[index];
+            const auto key = message::telemetry::latestKey(item.row->get<"device_id">());
+            const std::string_view keys[]{ key };
+            const std::string_view args[]{ item.row->get<"id">(), item.previous, item.next };
+            batch.eval_sha(sha, keys, args);
+        });
+        std::size_t conflicts = 0;
+        for (std::size_t i = 0; i < replies.size(); ++i) {
+            if (replies[i].is_string()) {
+                pending[conflicts++] = { pending[i].row, std::move(replies[i]).take_string(), {} };
+            }
+        }
+        pending.resize(conflicts);
+    }
 }
 
 } // namespace detail

@@ -207,10 +207,15 @@ try {
     );
     await write('POST', '/v1/auth/refresh', { refresh_token: refreshed.refresh_token }, 11006);
 
-    // Force a database failure after the user update / membership deletion to
-    // verify that all three writes share the original transaction.
+    // Reject the second binding so a failed batch must also undo the first role.
     await sql.unsafe(
-        `CREATE FUNCTION orm_test_reject_binding() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected binding failure'; END $$`
+        `CREATE FUNCTION orm_test_reject_binding() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             IF EXISTS (SELECT 1 FROM sys_user_role WHERE user_id = NEW.user_id) THEN
+                 RAISE EXCEPTION 'injected binding failure';
+             END IF;
+             RETURN NEW;
+         END $$`
     );
     await sql.unsafe(
         'CREATE TRIGGER orm_test_reject_binding BEFORE INSERT ON sys_user_role FOR EACH ROW EXECUTE FUNCTION orm_test_reject_binding()'
@@ -222,7 +227,7 @@ try {
             {
                 username: `${tag}_rollback`,
                 password: 'orm-test-only-password',
-                role_ids: [roles[0]],
+                role_ids: roles,
             },
             10004
         );
@@ -236,7 +241,7 @@ try {
         await write(
             'PUT',
             `/v1/users/${user.id}`,
-            { nickname: 'must roll back', role_ids: [roles[0]] },
+            { nickname: 'must roll back', role_ids: roles },
             10004
         );
         const [retained] = await sql`SELECT nickname FROM sys_user WHERE id=${user.id}`;

@@ -1,17 +1,15 @@
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
 
+#include <ruvia/decimal_text.h>
 #include <ruvia/model_json.h>
 
-#include "service/common/http/http.h"
-#include "service/modules/alert/alert.error.h"
 #include "service/modules/alert/alert.types.h"
 #include "service/modules/alert/validation/validation.internal.h"
-#include "service/utils/number.h"
-#include "service/utils/text.h"
 
 namespace service::alert {
 
@@ -26,130 +24,95 @@ std::vector<std::string> uniqueAlertIds(const ruvia::model_array<ruvia::model_st
     return ids;
 }
 
-namespace alertRequest {
-
 namespace {
 
-bool decimalText(std::string_view raw, bool allowNegative) {
-    const auto value = service::utils::trim(raw);
-    if (value.empty() || value.size() > 64) {
+bool isConditionText(std::string_view text) {
+    return text.empty() || (!std::isspace(static_cast<unsigned char>(text.front())) && !std::isspace(static_cast<unsigned char>(text.back())) && text.find('\0') == std::string_view::npos);
+}
+
+// 与执行器的 PostgreSQL 数值守卫一致：不接受指数、正号或缺少整数/小数部分的写法。
+bool decimalText(std::string_view text, bool allowNegative) {
+    if (text.size() > 64) {
         return false;
     }
-    std::size_t index = 0;
-    if (allowNegative && value[index] == '-') {
-        if (++index == value.size()) {
-            return false;
-        }
+    if (allowNegative && text.starts_with('-')) {
+        text.remove_prefix(1);
     }
-    bool beforeDot = false, afterDot = false, dot = false;
-    for (; index < value.size(); ++index) {
-        const char c = value[index];
-        if (c >= '0' && c <= '9') {
-            if (dot) {
-                afterDot = true;
+    constexpr std::string_view digits = "0123456789";
+    const auto dot = text.find_first_not_of(digits);
+    return !text.empty() && (dot == std::string_view::npos || (dot > 0 && text[dot] == '.' && dot + 1 < text.size() && text.find_first_not_of(digits, dot + 1) == std::string_view::npos));
+}
+
+void validateScalar(const ruvia::json_value& value, std::string_view field, ruvia::model_issue_sink& issues, auto check) {
+    const auto decoded = value.is_string() ? value.get<ruvia::model_string>() : std::nullopt;
+    if (!decoded && !value.is_number() && !value.is_boolean()) {
+        issues.add(field, "invalid_type", "告警条件值必须是标量");
+        return;
+    }
+    const auto text = decoded ? decoded->view() : value.view();
+    if (text.size() > 128) {
+        issues.add(field, "too_big", "告警条件值过长");
+    } else if (decoded && !isConditionText(text)) {
+        issues.add(field, "invalid_format", "告警条件值不能包含空字符或首尾空白");
+    } else {
+        check(text);
+    }
+}
+
+void validateBit(const std::optional<ruvia::json_value>& bit, ruvia::model_issue_sink& issues) {
+    if (bit) {
+        validateScalar(*bit, "bitIndex", issues, [&](std::string_view text) {
+            const auto index = ruvia::parse_integer<std::uint32_t>(text);
+            if (!index || (text.size() > 1 && text.front() == '0')) {
+                issues.add("bitIndex", "invalid_format", "告警条件值必须是整数");
             } else {
-                beforeDot = true;
+                issues.range(*index, "bitIndex", 0, 62, "位索引超出允许范围");
             }
-        } else if (c == '.' && !dot) {
-            dot = true;
-        } else {
-            return false;
-        }
+        });
     }
-    return beforeDot && (!dot || afterDot);
-}
-
-std::optional<std::string> scalarText(const std::optional<ruvia::json_value>& value) {
-    if (!value || value->is_null()) {
-        return std::nullopt;
-    }
-    if (value->is_string()) {
-        const auto decoded = value->get<ruvia::model_string>();
-        auto text = service::utils::trim(decoded->view());
-        if (text.size() > 128) {
-            service::common::fail(kInvalidRequestErrorCode, "告警条件值过长", 400);
-        }
-        return text;
-    }
-    if (value->is_number() || value->is_boolean()) {
-        return service::utils::trim(value->view());
-    }
-    service::common::fail(kInvalidRequestErrorCode, "告警条件值必须是标量", 400);
-}
-
-std::optional<std::int64_t> integerValue(const std::optional<ruvia::json_value>& value) {
-    const auto text = scalarText(value);
-    if (!text || text->empty()) {
-        return std::nullopt;
-    }
-    const auto result = service::utils::parseInt64(*text);
-    if (!result) {
-        service::common::fail(kInvalidRequestErrorCode, "告警条件值必须是整数", 400);
-    }
-    return result;
 }
 
 } // namespace
 
-void validateConditions(const ruvia::json_value& conditions) {
-    std::size_t count = 0;
-    const bool valid = conditions.for_each_element([&](const ruvia::json_value& value) {
-        const auto condition = value.get<AlertCondition>();
-        if (!condition) {
-            service::common::fail(kInvalidRequestErrorCode, "告警条件字段类型无效", 400);
-        }
+bool isAlertElementKey(const ruvia::model_string& value) {
+    const auto key = value.view();
+    return !key.empty() && key.size() <= 128 && isConditionText(key);
+}
 
-        ++count;
-        const auto type = service::utils::trim(condition->get<"type">().view());
-        if (type == "offline") {
-            const auto duration = integerValue(condition->get<"duration">());
-            if (duration && (*duration < 1 || *duration > 86400)) {
-                service::common::fail(kInvalidRequestErrorCode, "离线检测时长超出允许范围", 400);
+void validateCondition(const OfflineCondition& condition, ruvia::model_issue_sink& issues) {
+    if (const auto& duration = condition.get<"duration">()) {
+        validateScalar(*duration, "duration", issues, [&](std::string_view text) {
+            const auto seconds = ruvia::parse_integer<std::uint32_t>(text);
+            if (!seconds || text.size() > 10) {
+                issues.add("duration", "invalid_format", "告警条件值必须是整数");
+            } else {
+                issues.range(*seconds, "duration", 1, 86400, "离线检测时长超出允许范围");
             }
-            return true;
-        }
-        const auto& element = condition->get<"elementKey">();
-        const auto key = element ? service::utils::trim(element->view()) : "";
-        if (key.empty() || key.size() > 128) {
-            service::common::fail(kInvalidRequestErrorCode, "请选择告警要素", 400);
-        }
-        if (type == "threshold") {
-            const auto& comparison = condition->get<"comparison">();
-            const auto op = comparison ? service::utils::trim(comparison->view()) : "";
-            if (op != ">" && op != ">=" && op != "<" && op != "<=" && op != "==" && op != "!=") {
-                service::common::fail(kInvalidRequestErrorCode, "告警比较符无效", 400);
-            }
-            const auto threshold = scalarText(condition->get<"value">());
-            if (!threshold || threshold->empty()) {
-                service::common::fail(kInvalidRequestErrorCode, "告警阈值不能为空", 400);
-            }
-            if (op != "==" && op != "!=" && !decimalText(*threshold, true)) {
-                service::common::fail(kInvalidRequestErrorCode, "告警阈值必须是数字", 400);
-            }
-        } else if (type == "rate_of_change") {
-            const auto& requested = condition->get<"changeDirection">();
-            const auto direction = requested ? service::utils::trim(requested->view()) : "any";
-            if (direction != "any" && direction != "rise" && direction != "fall") {
-                service::common::fail(kInvalidRequestErrorCode, "变化方向无效", 400);
-            }
-            const auto rate = scalarText(condition->get<"changeRate">());
-            if (rate && !rate->empty() && !decimalText(*rate, false)) {
-                service::common::fail(kInvalidRequestErrorCode, "变化率必须是非负数字", 400);
-            }
-        } else {
-            service::common::fail(kInvalidRequestErrorCode, "告警条件类型无效", 400);
-        }
-        const auto bit = integerValue(condition->get<"bitIndex">());
-        if (bit && (*bit < 0 || *bit > 62)) {
-            service::common::fail(kInvalidRequestErrorCode, "位索引超出允许范围", 400);
-        }
-        return true;
-    });
-    if (!valid || count == 0) {
-        service::common::fail(kInvalidRequestErrorCode, "至少配置一个告警条件", 400);
+        });
     }
 }
 
-} // namespace alertRequest
+void validateCondition(const ThresholdCondition& condition, ruvia::model_issue_sink& issues) {
+    const auto op = condition.get<"comparison">().view();
+    validateScalar(condition.get<"value">(), "value", issues, [&](std::string_view text) {
+        if (text.empty()) {
+            issues.add("value", "required", "告警阈值不能为空");
+        } else if (op != "==" && op != "!=" && !decimalText(text, true)) {
+            issues.add("value", "invalid_format", "告警阈值必须是数字");
+        }
+    });
+    validateBit(condition.get<"bitIndex">(), issues);
+}
+
+void validateCondition(const RateOfChangeCondition& condition, ruvia::model_issue_sink& issues) {
+    if (const auto& rate = condition.get<"changeRate">()) {
+        validateScalar(*rate, "changeRate", issues, [&](std::string_view text) {
+            if (!text.empty() && !decimalText(text, false)) {
+                issues.add("changeRate", "invalid_format", "变化率必须是非负数字");
+            }
+        });
+    }
+    validateBit(condition.get<"bitIndex">(), issues);
+}
 
 } // namespace service::alert

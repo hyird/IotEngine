@@ -134,8 +134,6 @@ RUVIA_MODEL(CapabilityDto, RUVIA_OPTIONAL_FIELD(derivedOutputTypes, bool), RUVIA
 
 RUVIA_MODEL(SerialDebugOpenRequest, RUVIA_REQUIRED_FIELD(path, ruvia::model_string, RUVIA_MAX_BYTES(96, "串口路径过长")));
 
-RUVIA_MODEL(SerialDebugCommandRequest, RUVIA_REQUIRED_FIELD(action, ruvia::model_string, RUVIA_ONE_OF("串口操作无效", "manual", "monitor", "write", "keepalive")), RUVIA_REQUIRED_FIELD(requestId, std::int64_t, RUVIA_MIN(2, "指令序号无效"), RUVIA_MAX(9007199254740991LL, "指令序号无效")), RUVIA_OPTIONAL_FIELD(baudRate, std::int64_t), RUVIA_OPTIONAL_FIELD(dataBits, std::int64_t), RUVIA_OPTIONAL_FIELD(stopBits, std::int64_t), RUVIA_OPTIONAL_FIELD(parity, ruvia::model_string), RUVIA_OPTIONAL_FIELD(rs485, bool), RUVIA_OPTIONAL_FIELD(hex, ruvia::model_string, RUVIA_MAX_BYTES(2048, "每次最多发送 1024 字节")));
-
 RUVIA_MODEL(NodeSerialOpenInput, RUVIA_REQUIRED_FIELD(id, ruvia::model_string, RUVIA_UUID("节点编号必须是 UUID")), RUVIA_REQUIRED_FIELD(path, ruvia::model_string, RUVIA_MAX_BYTES(96, "串口路径过长")));
 
 RUVIA_MODEL(TerminalOpenInput, RUVIA_REQUIRED_FIELD(id, ruvia::model_string, RUVIA_UUID("节点编号必须是 UUID")), RUVIA_REQUIRED_FIELD(columns, std::int64_t, RUVIA_MIN(1, "终端参数无效"), RUVIA_MAX(1000LL, "终端参数过大")), RUVIA_REQUIRED_FIELD(rows, std::int64_t, RUVIA_MIN(1, "终端参数无效"), RUVIA_MAX(1000LL, "终端参数过大")));
@@ -146,7 +144,7 @@ RUVIA_MODEL(TerminalAckInput, RUVIA_REQUIRED_FIELD(id, ruvia::model_string, RUVI
 
 RUVIA_MODEL(NodeSerialSessionInput, RUVIA_REQUIRED_FIELD(id, ruvia::model_string, RUVIA_UUID("节点编号必须是 UUID")), RUVIA_REQUIRED_FIELD(sessionId, ruvia::model_string, RUVIA_UUID("会话编号必须是 UUID")));
 
-RUVIA_MODEL(NodeSerialCommandInput, RUVIA_REQUIRED_FIELD(id, ruvia::model_string, RUVIA_UUID("节点编号必须是 UUID")), RUVIA_REQUIRED_FIELD(sessionId, ruvia::model_string, RUVIA_UUID("会话编号必须是 UUID")), RUVIA_REQUIRED_FIELD(command, SerialDebugCommandRequest));
+RUVIA_MODEL(NodeSerialCommandInput, RUVIA_REQUIRED_FIELD(id, ruvia::model_string, RUVIA_UUID("节点编号必须是 UUID")), RUVIA_REQUIRED_FIELD(sessionId, ruvia::model_string, RUVIA_UUID("会话编号必须是 UUID")), RUVIA_REQUIRED_FIELD(command, service::message::serial_debug::Command));
 
 RUVIA_MODEL(SignalDto, RUVIA_OPTIONAL_FIELD(csq, std::int64_t), RUVIA_OPTIONAL_FIELD_NAME("rssiDbm", rssiDbm, std::int64_t), RUVIA_OPTIONAL_FIELD(percent, std::int64_t));
 

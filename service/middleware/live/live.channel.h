@@ -3,19 +3,14 @@
 #include <functional>
 #include <optional>
 #include <string>
-#include <string_view>
 #include <vector>
 
-#include <ruvia/model_json.h>
 #include <ruvia/task.h>
 
 #include "service/common/live/live.message.h"
 #include "service/middleware/request_context.h"
 
 namespace service::middleware {
-
-// Wrap an already serialized database projection for SSE.
-std::string dataJson(std::string_view value);
 
 // One named event of a page connection. The owning module chooses which
 // changes matter and computes the authorized view for this connection only.

@@ -6,7 +6,11 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <set>
+#include <string_view>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 #include <ruvia/db_installer.h>
 #include <ruvia/http_error.h>
@@ -301,11 +305,23 @@ ruvia::task<void> SynchronizationProcessor::synchronize(ruvia::web_worker_contex
     // 只用采集配置栅栏判定样本是否属于当前配置，随后立即释放共享锁：
     // 写指令提交会锁定目标设备行，持有栅栏会与配置写入方互相等待。
     co_await service::configuration::fenceAcquisition(context, messages);
-    std::erase_if(messages, [](const auto& value) {
-        return value.historyOnly || service::telemetry::contract::isSl651EmptyReport(value);
-    });
+    namespace contract = service::telemetry::contract;
     std::set<std::string, std::less<>> deviceIds;
-    for (const auto& message : messages) {
+    std::vector<std::optional<message::PointReport>> reports;
+    for (std::size_t i = 0; i < messages.size(); ++i) {
+        const auto& message = messages[i];
+        if (message.historyOnly) {
+            continue;
+        }
+        if (message.protocol == "SL651") {
+            if (reports.empty()) {
+                reports.resize(messages.size());
+            }
+            reports[i] = contract::pointReport(message.valuesJson);
+            if (contract::emptyReport(*reports[i])) {
+                continue;
+            }
+        }
         deviceIds.insert(message.deviceId);
     }
     if (deviceIds.empty()) {
@@ -318,14 +334,29 @@ ruvia::task<void> SynchronizationProcessor::synchronize(ruvia::web_worker_contex
     const auto rules = co_await enabledRules(context, active);
     std::vector<std::string_view> targetDeviceIds;
     std::set<std::string_view, std::less<>> seenTargets;
-    for (const auto& message : messages) {
-        const auto matched = rules.find(message.deviceId);
-        if (matched == rules.end()) {
+
+    // Keep the selected scalar once per source point, not a JSON index per rule.
+    struct Sample {
+        const message::ParsedDeviceMessage& input;
+        const std::vector<Rule>& rules;
+        std::map<std::string_view, std::optional<SourceValue>> values;
+    };
+
+    std::vector<Sample> samples;
+    for (std::size_t i = 0; i < messages.size(); ++i) {
+        const auto& input = messages[i];
+        const auto matched = rules.find(input.deviceId);
+        if (input.historyOnly || matched == rules.end()) {
             continue;
         }
+        auto report = input.protocol == "SL651" ? std::move(*reports[i]) : contract::pointReport(input.valuesJson);
+        auto& sample = samples.emplace_back(Sample{ input, matched->second, {} });
         for (const auto& rule : matched->second) {
-            if (sourceValue(message.valuesJson, rule.sourcePointId) &&
-                seenTargets.insert(rule.targetDeviceId).second) {
+            auto [entry, inserted] = sample.values.try_emplace(rule.sourcePointId);
+            if (inserted) {
+                entry->second = sourceValue(report, rule.sourcePointId);
+            }
+            if (entry->second && seenTargets.insert(rule.targetDeviceId).second) {
                 targetDeviceIds.push_back(rule.targetDeviceId);
             }
         }
@@ -341,14 +372,10 @@ ruvia::task<void> SynchronizationProcessor::synchronize(ruvia::web_worker_contex
             modelsByTarget.insert_or_assign(std::move(id), std::move(model));
         }
     }
-    for (const auto& message : messages) {
-        const auto matched = rules.find(message.deviceId);
-        if (matched == rules.end()) {
-            continue;
-        }
-        for (const auto& rule : matched->second) {
-            if (const auto value = sourceValue(message.valuesJson, rule.sourcePointId)) {
-                co_await applyRule(context, rule, message, *value, stop, &modelsByTarget);
+    for (const auto& sample : samples) {
+        for (const auto& rule : sample.rules) {
+            if (const auto& value = sample.values.at(rule.sourcePointId)) {
+                co_await applyRule(context, rule, sample.input, *value, stop, &modelsByTarget);
             }
         }
     }

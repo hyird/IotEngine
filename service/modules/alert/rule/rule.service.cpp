@@ -142,7 +142,6 @@ ruvia::task<std::string> AlertRuleService::list(service::middleware::RequestCont
 }
 
 ruvia::task<void> AlertRuleService::create(service::middleware::RequestContext& c, const RuleInput& input) {
-    alertRequest::validateConditions(input.get<"conditions">());
     co_await ensureDevice(c, input.get<"deviceId">().view());
     const auto name = service::utils::trim(input.get<"name">().view());
     co_await ensureRuleName(c, name, input.get<"deviceId">().view());
@@ -155,7 +154,7 @@ ruvia::task<void> AlertRuleService::create(service::middleware::RequestContext& 
             ruvia::db_expr::value(name),
             ruvia::db_expr::value(input.get<"deviceId">().view()).cast(Type::uuid),
             ruvia::db_expr::value(input.get<"severity">().view()),
-            ruvia::db_expr::value(input.get<"conditions">().view()).cast(Type::jsonb),
+            ruvia::db_expr::value(ruvia::to_json(input.get<"conditions">())).cast(Type::jsonb),
             ruvia::db_expr::value(input.get<"logic">().view()),
             ruvia::db_expr::value(input.get<"silenceDuration">()).cast(Type::integer),
             ruvia::db_expr::value(service::utils::trim(input.get<"recoveryCondition">().view())),
@@ -178,7 +177,6 @@ ruvia::task<void> AlertRuleService::create(service::middleware::RequestContext& 
 }
 
 ruvia::task<void> AlertRuleService::update(service::middleware::RequestContext& c, std::string_view id, const RuleInput& input) {
-    alertRequest::validateConditions(input.get<"conditions">());
     service::common::requireUuid(kInvalidRequestErrorCode, id, "告警规则 ID 无效");
     co_await requireRule(c, id);
     co_await ensureDevice(c, input.get<"deviceId">().view());
@@ -188,7 +186,7 @@ ruvia::task<void> AlertRuleService::update(service::middleware::RequestContext& 
     queryBuilder.set(Rule::column<"name">().set(name))
         .set(Rule::column<"device_id">().set(ruvia::db_expr::value(input.get<"deviceId">().view()).cast(Type::uuid)))
         .set(Rule::column<"severity">().set(input.get<"severity">().view()))
-        .set(Rule::column<"conditions">().set(ruvia::db_expr::value(input.get<"conditions">().view()).cast(Type::jsonb)))
+        .set(Rule::column<"conditions">().set(ruvia::db_expr::value(ruvia::to_json(input.get<"conditions">())).cast(Type::jsonb)))
         .set(Rule::column<"logic">().set(input.get<"logic">().view()))
         .set(Rule::column<"silence_duration">().set(ruvia::db_expr::value(input.get<"silenceDuration">()).cast(Type::integer)))
         .set(Rule::column<"recovery_condition">().set(service::utils::trim(input.get<"recoveryCondition">().view())))

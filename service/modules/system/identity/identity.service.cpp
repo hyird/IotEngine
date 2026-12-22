@@ -1,6 +1,9 @@
 #include "service/modules/system/identity/identity.service.h"
 
+#include <algorithm>
 #include <array>
+#include <cstddef>
+#include <span>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -275,15 +278,24 @@ ruvia::task<void> replaceRoles(
     const ruvia::model_array<ruvia::model_string>& roleIds,
     service::common::UuidV7State& uuidState
 ) {
-    (void)co_await tx.repository<Membership>().delete_by(
-        Membership::column<"user_id">() == userId
-    );
-    for (const auto& roleId : roleIds) {
-        Membership binding;
-        binding.set<"id">(service::infra::nextUuidV7(uuidState));
-        binding.set<"user_id">(userId);
-        binding.set<"role_id">(roleId.view());
-        (void)co_await tx.repository<Membership>().upsert(binding, { .do_nothing_ = true });
+    const auto memberships = tx.repository<Membership>();
+    (void)co_await memberships.delete_by(Membership::column<"user_id">() == userId);
+
+    constexpr std::size_t batchSize = 1024;
+    std::vector<Membership> bindings;
+    bindings.reserve((std::min)(batchSize, roleIds.size()));
+    auto remaining = roleIds.items();
+    while (!remaining.empty()) {
+        const auto batch = remaining.first((std::min)(batchSize, remaining.size()));
+        bindings.clear();
+        for (const auto& roleId : batch) {
+            bindings.emplace_back()
+                .set<"id">(service::infra::nextUuidV7(uuidState))
+                .set<"user_id">(userId)
+                .set<"role_id">(roleId.view());
+        }
+        (void)co_await memberships.upsert(std::span<const Membership>{ bindings }, { .do_nothing_ = true });
+        remaining = remaining.subspan(batch.size());
     }
 }
 

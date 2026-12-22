@@ -54,6 +54,12 @@ RUVIA_MODEL(
 );
 
 RUVIA_MODEL(
+    ResourceGrantQuery,
+    RUVIA_REQUIRED_FIELD_NAME("resource_type", resourceType, ruvia::model_string, RUVIA_MIN_BYTES(1, "资源类型不能为空")),
+    RUVIA_REQUIRED_FIELD_NAME("resource_id", resourceId, ruvia::model_string, RUVIA_MIN_BYTES(1, "资源 ID 不能为空"), RUVIA_MAX_BYTES(128, "资源 ID 过长"))
+);
+
+RUVIA_MODEL(
     UpsertResourceGrantBody,
     RUVIA_REQUIRED_FIELD_NAME("subject_type", subjectType, ruvia::model_string, RUVIA_ONE_OF("授权主体类型仅支持 user 或 dept", "user", "dept")),
     RUVIA_REQUIRED_FIELD_NAME("subject_id", subjectId, ruvia::model_string, RUVIA_UUID("主体 ID 必须是 UUID")),

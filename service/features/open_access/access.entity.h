@@ -1,24 +1,34 @@
 #pragma once
 
 #include <cstdint>
-#include <map>
-#include <set>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include <ruvia/db_entity.h>
 #include <ruvia/db_query.h>
-#include <ruvia/model_json.h>
 #include <ruvia/redis_executor.h>
 
 #include "service/common/access/access.message.h"
-#include "service/common/telemetry/telemetry.message.h"
+#include "service/common/telemetry/latest.message.h"
 #include "service/features/open_access/access.types.h"
 #include "service/utils/number.h"
 
 namespace service::access::persistence {
+
+// 对外投递需要完整快照。任一点损坏时拒绝本次投递，不发布残缺的实时数据。
+inline message::telemetry::LatestPoints deliverySnapshot(std::span<const ruvia::redis_key_value> reply) {
+    message::telemetry::LatestPoints latest;
+    for (const auto& entry : reply) {
+        if (!latest.add(entry.key(), entry.value())) {
+            throw std::invalid_argument("invalid latest point value");
+        }
+    }
+    return latest;
+}
 
 // 访问会话投影激活：KEYS[1]=当前版本指针，KEYS[2]=新版本 Hash；ARGV[1]=新版本，ARGV[2]=版本键前缀，
 // ARGV[3..5]=旧版本保留秒数、读库前的版本、预期字段数。并发替换时丢弃候选并重新读库。
@@ -251,100 +261,6 @@ struct DeliveryRetryRecord final {
             record.id != retryId(record.delivery.eventType, record.delivery.id, record.targetId) ||
             record.attempts <= 0 || record.attempts > 2147483647) {
             throw std::runtime_error("read delivery retry: invalid target, event or attempts");
-        }
-        return record;
-    }
-};
-
-// Existing telemetry Hash uses dynamic point fields and JSON values. Redis ORM
-// cannot map this fixed key format and heterogeneous fields. Preserve missing
-// configuration, null values, and malformed-field handling when decoding.
-struct LatestValuesRecord final {
-    struct Point final {
-        std::int64_t sort{ 0 };
-        std::int64_t observedAt{ 0 };
-        std::string id;
-        std::string name;
-        ruvia::json_value value;
-        std::string unit;
-        std::string encode;
-        std::string access{ "ro" };
-    };
-
-    std::set<std::string, std::less<>> configured;
-    std::map<std::string, Point, std::less<>> latest;
-    bool hasConfigured{};
-
-    static LatestValuesRecord decode(std::span<const ruvia::redis_key_value> entries) {
-        LatestValuesRecord record;
-        auto& configured = record.configured;
-        auto& latest = record.latest;
-        auto& hasConfigured = record.hasConfigured;
-        for (const auto& entry : entries) {
-            const auto field = entry.key();
-            const auto raw = entry.value();
-            if (field == "_element_ids") {
-                hasConfigured = true;
-                const auto parsedValue = ruvia::json_value::parse(raw);
-                if (!parsedValue.has_value()) {
-                    throw std::invalid_argument("invalid latest values configuration");
-                }
-                const auto& parsed = parsedValue.value();
-                if (parsed.is_object()) {
-                    (void)parsed.for_each_field(
-                        [&](std::string_view name, const ruvia::json_value&) {
-                            if (!name.empty()) {
-                                configured.emplace(name);
-                            }
-                            return true;
-                        }
-                    );
-                }
-                continue;
-            }
-            if (field.empty() || field.front() == '_') {
-                continue;
-            }
-            const auto parsedValue = ruvia::json_value::parse(raw);
-            if (!parsedValue.has_value()) {
-                throw std::invalid_argument("invalid latest point value");
-            }
-            const auto& parsed = parsedValue.value();
-            if (!parsed.is_object()) {
-                continue;
-            }
-            Point point;
-            point.id.assign(field);
-            if (const auto value = parsed.get<ruvia::model_string>("id").take_value()) {
-                point.id.assign(value->view());
-            }
-            point.name = point.id;
-            if (const auto value = parsed.get<ruvia::model_string>("name").take_value()) {
-                point.name.assign(value->view());
-            }
-            if (const auto value = parsed.get<ruvia::model_string>("unit").take_value()) {
-                point.unit.assign(value->view());
-            }
-            if (const auto value = parsed.get<ruvia::model_string>("encode").take_value()) {
-                point.encode.assign(value->view());
-            }
-            if (const auto value = parsed.get<std::int64_t>("sort").take_value()) {
-                point.sort = *value;
-            }
-            if (const auto value = parsed.get<std::int64_t>("observedAt").take_value()) {
-                point.observedAt = *value;
-            }
-            if (auto value = parsed.get<ruvia::json_value>("value").take_value()) {
-                const auto dataType = parsed.get<ruvia::model_string>("dataType").take_value();
-                point.value = service::message::telemetry::canonicalPointValue(
-                    std::move(*value),
-                    dataType ? dataType->view() : std::string_view{}
-                );
-            }
-            if (const auto value = parsed.get<ruvia::model_string>("access").take_value(); value && value->view() == "rw") {
-                point.access = "rw";
-            }
-            latest.insert_or_assign(point.id, std::move(point));
         }
         return record;
     }

@@ -1,7 +1,6 @@
 #pragma once
 
-#include <array>
-#include <charconv>
+#include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -11,10 +10,12 @@
 #include <vector>
 
 #include <ruvia/binary_text_encoding.h>
+#include <ruvia/decimal_text.h>
 
 #include "service/features/collector/collector.protocol.h"
 #include "service/features/collector/dlt645/dlt645.types.h"
 #include "service/features/collector/polling/polling.protocol.h"
+#include "service/utils/hex.h"
 
 namespace service::collector::dlt645 {
 
@@ -31,15 +32,11 @@ class FrameCodec final {
         if (value.size() != length * 2) {
             throw std::invalid_argument("dlt645_identifier_invalid");
         }
-        std::uint32_t identifier = 0;
-        const auto result = std::from_chars(value.data(), value.data() + value.size(), identifier, 16);
-        if (result.ec != std::errc{} || result.ptr != value.data() + value.size()) {
+        auto bytes = utils::fromHex(value);
+        if (bytes.empty()) {
             throw std::invalid_argument("dlt645_identifier_invalid");
         }
-        std::vector<std::uint8_t> bytes;
-        for (std::size_t i = 0; i < length; ++i) {
-            bytes.push_back(static_cast<std::uint8_t>(identifier >> (i * 8)));
-        }
+        std::ranges::reverse(bytes);
         return bytes;
     }
 
@@ -59,14 +56,16 @@ class FrameCodec final {
         if (address.size() != 12 || data.size() > 200 || wakeupBytes > 4) {
             throw std::invalid_argument("dlt645_frame_argument_invalid");
         }
-        std::vector<std::uint8_t> bytes(wakeupBytes, 0xfe);
+        std::vector<std::uint8_t> bytes;
+        bytes.reserve(wakeupBytes + 12 + data.size());
+        bytes.insert(bytes.end(), wakeupBytes, 0xfe);
         bytes.push_back(0x68);
         for (std::size_t i = address.size(); i > 0; i -= 2) {
-            const auto high = address[i - 2], low = address[i - 1];
-            if (high < '0' || high > '9' || low < '0' || low > '9') {
+            const auto pair = ruvia::parse_integer<unsigned>(address.substr(i - 2, 2));
+            if (!pair) {
                 throw std::invalid_argument("dlt645_address_invalid");
             }
-            bytes.push_back(static_cast<std::uint8_t>((high - '0') * 16 + low - '0'));
+            bytes.push_back(static_cast<std::uint8_t>((*pair / 10) * 16 + *pair % 10));
         }
         bytes.insert(bytes.end(), { 0x68, control, static_cast<std::uint8_t>(data.size()) });
         for (auto value : data) {
@@ -164,11 +163,8 @@ class FrameCodec final {
     }
 
     static std::vector<std::uint8_t> hexBytes(std::string_view text) {
-        if (text.size() % 2 != 0) {
-            throw std::invalid_argument("dlt645_hex_invalid");
-        }
-        std::vector<std::uint8_t> result(text.size() / 2);
-        if (!ruvia::decode_hex(text, std::as_writable_bytes(std::span(result)))) {
+        auto result = utils::fromHex(text);
+        if (!text.empty() && result.empty()) {
             throw std::invalid_argument("dlt645_hex_invalid");
         }
         return result;
@@ -204,11 +200,12 @@ class Exchange final {
 
     void acceptHandshake(std::span<const std::uint8_t>) { throw std::invalid_argument("dlt645_unexpected_handshake"); }
 
-    void stripPrefix(std::vector<std::uint8_t>& bytes) const {
-        const auto first = std::find_if(bytes.begin(), bytes.end(), [](std::uint8_t byte) {
-            return byte != 0xfe;
-        });
-        bytes.erase(bytes.begin(), first);
+    static std::size_t prefixLength(std::span<const std::uint8_t> bytes) noexcept {
+        std::size_t length = 0;
+        while (length < bytes.size() && bytes[length] == 0xfe) {
+            ++length;
+        }
+        return length;
     }
 
     std::optional<std::size_t> frameLength(std::span<const std::uint8_t> bytes) const { return FrameCodec::frameLength(bytes); }
@@ -311,10 +308,7 @@ class SessionFactory final : public ProtocolSessionFactory {
 
     std::vector<std::uint8_t> packetForLogging(std::span<const std::uint8_t> bytes) const override {
         std::vector<std::uint8_t> result(bytes.begin(), bytes.end());
-        std::size_t start = 0;
-        while (start < bytes.size() && bytes[start] == 0xfe) {
-            ++start;
-        }
+        const auto start = Exchange::prefixLength(bytes);
         if (bytes.size() >= start + 10 && bytes[start] == 0x68 && bytes[start + 7] == 0x68 &&
             (bytes[start + 8] == 0x14 || bytes[start + 8] == 0x04)) {
             const auto first = start + 10 + (bytes[start + 8] == 0x14 ? 4 : 2);

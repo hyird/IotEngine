@@ -79,8 +79,11 @@ void testWebhookEnvelope() {
     event.eventType = "device.image.reported";
     require(data(R"({"values":{"camera":{"type":"JPEG","name":"Camera","value":"data:image/jpeg;base64,AQ=="}}})") == R"({"device":{"id":"device-1","code":"dev","name":"a\n\"b"},"image":{"id":"camera","name":"Camera","data":"data:image/jpeg;base64,AQ==","time":"1970-01-01T00:00:00Z"}})", "webhook image payload contract changed");
     require(data("invalid") == R"({"device":{"id":"device-1","code":"dev","name":"a\n\"b"}})", "malformed image event fallback changed");
+    require(data(R"({"values":{"not-an-image":{"value":5},"camera":{"value":"data:image/png;base64,AQ=="}}})") == R"({"device":{"id":"device-1","code":"dev","name":"a\n\"b"},"image":{"id":"camera","name":"image","data":"data:image/png;base64,AQ==","time":"1970-01-01T00:00:00Z"}})", "image detection lost the first data URL or exposed a different point");
+    require(data(R"({"values":{"missing":{"type":"JPEG"},"cleared":{"type":"JPEG","value":null}}})") == R"({"device":{"id":"device-1","code":"dev","name":"a\n\"b"},"image":{"id":"cleared","name":"image","data":null,"time":"1970-01-01T00:00:00Z"}})", "image event confused a missing field with an explicit null");
     event.eventType = "device.command.updated";
     require(data(R"({"commandId":"c","status":"done","actualValues":[ null,1.0 ]})") == R"({"device":{"id":"device-1","code":"dev","name":"a\n\"b"},"command":{"id":"c","status":"done","reason":null,"elements":[],"actual_values":[ null,1.0 ]}})", "command event lost nulls, fallback arrays, or actual_values");
+    require(data(R"({"commandId":"c","elements":[{"elementId":"switch","value":"001"}],"actualValues":null})") == R"({"device":{"id":"device-1","code":"dev","name":"a\n\"b"},"command":{"id":"c","status":null,"reason":null,"elements":[{"elementId":"switch","value":"001"}],"actual_values":null}})", "command payload changed element spelling or replaced explicit null with a default");
 }
 
 int main() {

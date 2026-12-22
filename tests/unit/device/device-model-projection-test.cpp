@@ -344,7 +344,13 @@ void testDerivedFunctionLevel() {
     require(rejection(1).find("between") != std::string::npos, "unit conditions must count toward the function level");
     model.derivedPoints.front().unitRules.clear();
     require(rejection(1).empty(), "basic formulas must still reach level 1 firmware");
-    require(service::derived::derivedFunctionLevel(ruvia::json_value::parse(R"({"derivedPoints":true})").value()) == 1 && service::derived::derivedFunctionLevel(ruvia::json_value::parse(R"({"derivedPoints":false})").value()) == 0 && service::derived::derivedFunctionLevel(ruvia::json_value::parse("{}").value()) == 0 && service::derived::derivedFunctionLevel(ruvia::json_value::parse(R"({"derivedPoints":true,"derivedFunctionLevel":2})").value()) == 2 && service::derived::derivedFunctionLevel(ruvia::json_value::parse(R"({"derivedPoints":false,"derivedFunctionLevel":0})").value()) == 0, "capability level decoding changed");
+    const auto levelFrom = [](std::string_view text) {
+        return service::common::derivedFunctionLevel(service::common::deviceConfigCapability(text));
+    };
+    require(levelFrom(R"({"derivedPoints":true})") == 1 && levelFrom(R"({"derivedPoints":false})") == 0 && levelFrom("{}") == 0 && levelFrom(R"({"derivedPoints":true,"derivedFunctionLevel":2})") == 2 && levelFrom(R"({"derivedPoints":false,"derivedFunctionLevel":0})") == 0, "capability level decoding changed");
+    require(levelFrom(R"({"derivedPoints":true,"derivedFunctionLevel":0})") == 0 && levelFrom(R"({"derivedFunctionLevel":-1})") == 0 && levelFrom(R"({"derivedFunctionLevel":1025})") == 1024, "explicit capability levels must override legacy support and stay bounded");
+    const auto legacy = service::common::deviceConfigCapability(R"({"derivedPoints":true,"derivedFunctionLevel":"2","dtu":false,"derivedOutputTypes":true,"externalIo":{"supported":true}})");
+    require(service::common::derivedFunctionLevel(legacy) == 1 && legacy.get<"derivedOutputTypes">().value_or(false) && legacy.get<"externalIo">() && legacy.get<"externalIo">()->get<"supported">().value_or(false), "legacy capability attributes must be independent of malformed fields and optional channel catalogs");
     require(item->derived_point().data_type().empty() && item->derived_point().rounding().empty(), "legacy nodes must not receive unsupported output fields");
     model.derivedPoints.front().dataType = "FLOAT64";
     require(rejection(1).empty(), "explicit standard FLOAT64 remains expressible by legacy Double");

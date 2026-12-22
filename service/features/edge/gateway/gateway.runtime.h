@@ -9,11 +9,13 @@
 #include <string_view>
 
 #include <ruvia/context.h>
+#include <ruvia/lane_lease.h>
 #include <ruvia/stop_token.h>
 #include <ruvia/task.h>
 #include <ruvia/task_group.h>
 #include <ruvia/web_worker.h>
 #include <ruvia/websocket.h>
+#include <ruvia/worker_timer.h>
 
 #include "service/features/edge/gateway/gateway.protocol.h"
 #include "service/features/edge/gateway/gateway.types.h"
@@ -25,25 +27,32 @@ class GatewayRuntime final {
   private:
     struct InFlight {
         std::string id;
-        std::shared_ptr<ruvia::stop_source> stop;
+        std::uint64_t generation{};
+        ruvia::worker_timer_registration timer;
 
-        void clear();
+        void clear() noexcept;
     };
 
     struct LiveSession {
-        ruvia::upgraded_context* context{};
-        ruvia::websocket* socket{};
-        GatewayProtocol::Session* session{};
-        ruvia::task_group* scope{};
-        bool active{ true };
+        ruvia::upgraded_context& context;
+        ruvia::websocket& socket;
+        GatewayProtocol::Session& session;
+        ruvia::task_group& scope;
+        const ruvia::stop_token connectionStop{ context.stop_token() };
+        const ruvia::stop_token workerStop{ context.worker_stop_token() };
         bool flushPending{};
         bool flushing{};
         std::uint64_t commandProbeNonce{};
         bool commandProbeReady{};
         std::chrono::steady_clock::time_point commandProbeConfirmedAt{};
-        std::shared_ptr<ruvia::stop_source> commandProbeStop;
+        ruvia::worker_timer_registration commandProbeTimer;
+        ruvia::worker_timer_registration renewalTimer;
         InFlight command;
         InFlight vpn;
+
+        [[nodiscard]] bool running() const noexcept;
+        void stop() noexcept;
+        void abort() noexcept;
     };
 
     static constexpr auto kProtocolError = ruvia::websocket_close_code(1002);
@@ -59,42 +68,31 @@ class GatewayRuntime final {
 
     static ruvia::task<void> send(ruvia::websocket& socket, const pb::Envelope& envelope);
 
-    static ruvia::task<void> sendSessionEnvelope(
-        ruvia::upgraded_context& c,
-        ruvia::websocket& socket,
-        pb::Envelope& envelope
-    );
+    static ruvia::task<void> sendSessionEnvelope(LiveSession& live, pb::Envelope& envelope);
 
     // This worker's SessionDispatcher wakes the worker-local session when one of its
     // reliable queues changes. Redis reads are non-blocking and reuse this
     // worker's ordinary pool; no callback or socket crosses worker boundaries.
     static void requestFlush(const std::shared_ptr<LiveSession>& live);
 
+    static void armTimer(
+        const std::shared_ptr<LiveSession>& live,
+        ruvia::worker_timer_registration& timer,
+        std::chrono::milliseconds delay,
+        auto onExpiry
+    );
+
+    static void scheduleRenewal(const std::shared_ptr<LiveSession>& live);
+
     static ruvia::task<void> maintainSession(std::shared_ptr<LiveSession> live);
 
-    static ruvia::task<void> expireInFlight(std::shared_ptr<LiveSession> live, InFlight& slot, std::chrono::milliseconds timeout, std::shared_ptr<ruvia::stop_source> stop);
-
-    static ruvia::task<int> drainSingleFlightQueue(const std::shared_ptr<LiveSession>& live, std::string_view key);
-
-    static ruvia::task<void> expireCommandProbe(
-        std::shared_ptr<LiveSession> live,
-        std::uint64_t nonce,
-        std::shared_ptr<ruvia::stop_source> stop
-    );
+    static void trackInFlight(const std::shared_ptr<LiveSession>& live, InFlight& slot, const pb::Envelope& envelope);
 
     static void startCommandProbe(const std::shared_ptr<LiveSession>& live);
 
-    static ruvia::task<void> flushEgress(std::shared_ptr<LiveSession> live);
+    static ruvia::task<void> flushEgress(std::shared_ptr<LiveSession> live, ruvia::lane_lease lease);
 
-    static ruvia::task<void> deliverQueuedItem(
-        ruvia::upgraded_context& c,
-        ruvia::websocket& socket,
-        GatewayProtocol::Session& session,
-        std::string_view key,
-        gateway::QueuedEnvelope& item
-    );
-
-    static ruvia::task<int> drainQueue(LiveSession& live, std::string_view key, int limit);
+    static ruvia::task<int> drainQueue(const std::shared_ptr<LiveSession>& live, std::string_view key, int limit, InFlight* slot = nullptr);
 
     static gateway::ConnectionIdentity connectionIdentity(const GatewayProtocol::Session& session);
 
@@ -133,7 +131,6 @@ class FirmwareCleanupRuntime final {
 
     const std::filesystem::path directory_;
     infra::WorkerTaskGroup<> tasks_;
-    std::unique_ptr<ruvia::stop_source> wake_;
 };
 
 } // namespace service::edge::gateway

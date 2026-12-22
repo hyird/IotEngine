@@ -49,7 +49,7 @@ std::string convert(std::string_view expression, const service::sync::SourceValu
 
 void testSourceValues() {
     using service::sync::sourceValue;
-    const auto values = R"json({"values":{
+    const auto values = ruvia::parse_json<service::message::PointReport>(R"json({"values":{
         "number":{"value":2500,"unit":"kPa"},
         "fraction":{"value":2.50},
         "text":{"value":"12.5"},
@@ -57,7 +57,8 @@ void testSourceValues() {
         "flag":{"value":true},
         "stale":{"value":null,"quality":"stale"},
         "scalar":7
-    }})json";
+    }})json")
+                            .value();
     require(sourceValue(values, "number")->text == "2500" && *sourceValue(values, "number")->number == 2500, "numeric sample was not parsed");
     require(sourceValue(values, "fraction")->text == "2.5", "numeric text was not canonicalized");
     require(*sourceValue(values, "text")->number == 12.5, "numeric string sample was not treated as a number");
@@ -72,7 +73,8 @@ void testSourceValues() {
     require(!sourceValue(values, "stale"), "null value must not be a sample");
     require(!sourceValue(values, "missing"), "absent point must not be a sample");
     require(sourceValue(values, "scalar")->text == "7", "bare scalar point was not read");
-    require(!sourceValue(R"({"values":{}})", "number"), "empty values produced a sample");
+    const auto empty = ruvia::parse_json<service::message::PointReport>(R"({"values":{}})").value();
+    require(!sourceValue(empty, "number"), "empty values produced a sample");
 }
 
 void testOrderingAndDeadband() {

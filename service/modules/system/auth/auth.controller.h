@@ -22,7 +22,7 @@ class AuthController final {
     RUVIA_POST("/refresh", refresh, ruvia::json_body<RefreshBody>);
     RUVIA_POST("/logout", logout);
     RUVIA_GET("/me", me, service::middleware::AuthMiddleware);
-    RUVIA_GET("/grants", listGrants, service::middleware::AuthMiddleware);
+    RUVIA_GET("/grants", listGrants, service::middleware::AuthMiddleware, ruvia::query_model<ResourceGrantQuery>);
     RUVIA_PUT("/grants", upsertGrant, service::middleware::AuthMiddleware, ruvia::json_body<UpsertResourceGrantBody>);
     RUVIA_DELETE("/grants", revokeGrant, service::middleware::AuthMiddleware, ruvia::json_body<RevokeResourceGrantBody>);
     RUVIA_ROUTES_END
@@ -93,11 +93,9 @@ class AuthController final {
         co_return c.json(service::common::ok<CurrentUserResponse>(co_await AuthService::current(c, principal.userId)));
     }
 
-    ruvia::task<ruvia::http_response> listGrants(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> listGrants(ruvia::context& c, const ResourceGrantQuery& query) {
         const auto principal = service::middleware::requireAuth(c);
-        const auto resourceType = c.request().query("resource_type").value_or("");
-        const auto resourceId = c.request().query("resource_id").value_or("");
-        co_return c.json(service::common::ok<ResourceGrantListResponse>(co_await ResourceAcl::listGrants(c, principal.userId, resourceType, resourceId)));
+        co_return c.json(service::common::ok<ResourceGrantListResponse>(co_await ResourceAcl::listGrants(c, principal.userId, query.get<"resourceType">().view(), query.get<"resourceId">().view())));
     }
 
     ruvia::task<ruvia::http_response> upsertGrant(ruvia::context& c, const UpsertResourceGrantBody& body) {

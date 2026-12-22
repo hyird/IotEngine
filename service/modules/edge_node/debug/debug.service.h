@@ -15,11 +15,11 @@
 
 #include <ruvia/context.h>
 #include <ruvia/model_json.h>
+#include <ruvia/pool_lease.h>
 #include <ruvia/stop_token.h>
 #include <ruvia/task.h>
 #include <ruvia/task_group.h>
 #include <ruvia/websocket.h>
-#include <ruvia/worker_signal.h>
 
 #include "service/common/live/live.port.h"
 #include "service/infra/worker/wake.h"
@@ -99,8 +99,8 @@ ruvia::task<EventResult> invokeEvent(void* handlers, EventContext& context) {
 // Registry invoker of one typed event (static-function form for stateless services).
 template <auto Handler, typename Body>
 ruvia::task<EventResult> invokeStaticEvent(void*, EventContext& context) {
-    const auto body = parseEventBody<Body>(context);
-    co_return co_await Handler(context, body);
+    auto body = parseEventBody<Body>(context);
+    co_return co_await Handler(context, std::move(body));
 }
 
 } // namespace service::edge_node::debug
@@ -141,7 +141,7 @@ class DebugConnection final {
 
     ruvia::upgraded_context& context_;
     ruvia::websocket& socket_;
-    ruvia::worker_signal writeFinished_;
+    ruvia::pool_lease_scheduler writes_;
     service::infra::WakeLatch authWake_;
     ruvia::task_group tasks_;
     // Connection and task cancellation for handles derived from context_.
@@ -151,7 +151,6 @@ class DebugConnection final {
     debug::SessionIdentity identity_;
     std::unordered_map<std::string, std::shared_ptr<debug::Operation>> operations_;
     std::unordered_set<std::string> seen_;
-    bool writing_{};
     bool closing_{};
 };
 

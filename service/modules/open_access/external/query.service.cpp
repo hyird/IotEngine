@@ -1,9 +1,10 @@
 #include "service/modules/open_access/external/query.service.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
-#include <map>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -19,6 +20,7 @@
 #include "service/common/configuration/configuration.message.h"
 #include "service/common/database/expression.h"
 #include "service/common/http/http.h"
+#include "service/common/telemetry/latest.message.h"
 #include "service/common/telemetry/telemetry.message.h"
 #include "service/common/types/timestamp.h"
 #include "service/modules/alert/alert.tables.entity.h"
@@ -125,34 +127,35 @@ ruvia::task<ruvia::json_value> ExternalQueryService::realtime(ruvia::context& c,
     if (!device) {
         service::common::fail(kNotFoundErrorCode, "设备不存在", 404);
     }
-    const auto latest = co_await ruvia::redis(c).hget_all(service::message::telemetry::latestKey(device->id));
-    std::map<std::string_view, std::string_view, std::less<>> latestFields;
-    for (const auto& entry : latest) {
-        latestFields.emplace(entry.key(), entry.value());
-    }
     service::message::access::RealtimeData data;
     data.set<"device">(service::message::access::deviceReference(deviceId, device->code, device->name));
     auto& points = data.ensure<"points">();
+    if (device->points.empty()) {
+        co_return ruvia::json_value(data);
+    }
+    // 只取当前运行版本对外公布的点，按目录顺序输出，名称和单位不信任缓存覆盖。
+    std::vector<std::string_view> fields;
+    fields.reserve(device->points.size());
+    for (const auto& point : device->points) {
+        fields.emplace_back(point.id);
+    }
+    const auto latest = co_await ruvia::redis(c).hmget(service::message::telemetry::latestKey(device->id), std::span<const std::string_view>(fields));
     points.reserve(device->points.size());
-    for (auto& point : device->points) {
+    for (std::size_t index = 0; index < device->points.size(); ++index) {
+        auto& point = device->points[index];
         auto& item = points.emplace_back();
-        const auto entry = latestFields.find(point.id);
         item.set<"id">(std::move(point.id)).set<"name">(std::move(point.name)).set<"unit">(std::move(point.unit));
-        item.set_null<"value">().set_null<"time">();
-        if (entry == latestFields.end()) {
+        if (!latest[index]) {
+            item.set_null<"value">().set_null<"time">();
             continue;
         }
-        const auto json = ruvia::json_value::parse(entry->second).value();
-        if (auto current = json.get<ruvia::json_value>("value").take_value()) {
-            const auto dataType = json.get<ruvia::model_string>("dataType").take_value();
-            item.set<"value">(service::message::telemetry::canonicalPointValue(
-                std::move(*current),
-                dataType ? dataType->view() : std::string_view{}
-            ));
-        }
-        if (const auto observed = json.get<std::int64_t>("observedAt").take_value()) {
+        auto current = ruvia::parse_json<service::message::telemetry::LatestPoint>(*latest[index]).value();
+        if (const auto observed = current.get<"observedAt">()) {
             item.set<"time">(service::common::utcTimestampFromMilliseconds(*observed));
+        } else {
+            item.set_null<"time">();
         }
+        item.set<"value">(service::message::telemetry::takeLatestPointValue(std::move(current)));
     }
     co_return ruvia::json_value(data);
 }

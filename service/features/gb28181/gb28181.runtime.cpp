@@ -327,9 +327,10 @@ ruvia::task<void> CollectorRuntime::shutdown() {
         LOG_WARN << "[GB28181] control shutdown: " << error.what();
     }
     if (projectionDrainRunning_) {
-        drainWaitStop_.emplace();
-        (void)co_await ruvia::sleep_for(worker_, std::chrono::seconds(5), drainWaitStop_->token());
-        drainWaitStop_.reset();
+        // Arm only for this final drain; earlier batches must not satisfy it.
+        drainWake_.emplace(worker_);
+        (void)co_await drainWake_->wait({ .timeout_ = std::chrono::seconds(5) });
+        drainWake_.reset();
     }
     projectionScope_.request_stop();
     try {
@@ -466,15 +467,10 @@ ruvia::task<void> CollectorRuntime::refreshOwnerLeases() {
     requireCurrentLoop();
     while (!scope_.stop_requested()) {
         if (ownerLeases_.empty()) {
-            ownerLeaseWake_.emplace();
-            const ruvia::stop_group wakeStop{ scope_.token(), ownerLeaseWake_->token() };
-            const auto sleep = co_await ruvia::sleep_for(
-                worker_,
-                std::chrono::steady_clock::duration::max(),
-                wakeStop.token()
-            );
+            ownerLeaseWake_.emplace(worker_);
+            const auto status = co_await ownerLeaseWake_->wait({ .stop_token_ = scope_.token() });
             ownerLeaseWake_.reset();
-            if (sleep == ruvia::sleep_status::worker_stopping) {
+            if (status != ruvia::wait_status::value) {
                 break;
             }
             continue;
@@ -650,7 +646,7 @@ ruvia::task<bool> CollectorRuntime::retainOwner(
         co_return false;
     }
     if (ownerLeaseWake_) {
-        ownerLeaseWake_->request_stop();
+        ownerLeaseWake_->notify();
     }
     co_return true;
 }
@@ -856,8 +852,8 @@ ruvia::task<void> CollectorRuntime::drainProjection(ruvia::lane_lease lease) {
             (void)co_await ruvia::sleep_for(worker_, std::chrono::milliseconds(250), projectionScope_.token());
         }
     }
-    if (drainWaitStop_) {
-        drainWaitStop_->request_stop();
+    if (drainWake_) {
+        drainWake_->notify();
     }
 }
 

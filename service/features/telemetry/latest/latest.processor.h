@@ -19,6 +19,7 @@
 #include <ruvia/db_installer.h>
 #include <ruvia/db_pg_query.h>
 #include <ruvia/db_repository.h>
+#include <ruvia/model_json.h>
 #include <ruvia/redis_executor.h>
 #include <ruvia/task.h>
 #include <ruvia/web_worker.h>
@@ -52,7 +53,7 @@ inline std::string onlineDeadlinesKey() {
     return std::string(kOnlineDeadlinesBase);
 }
 
-std::string jsonKeySet(const std::vector<std::string>& keys);
+std::string pointUpdatesJson(std::string_view valuesJson);
 
 std::string stateJson(std::string_view state, std::string_view reason, std::string_view lastReport, std::string_view onlineUntil, std::string_view updatedAt);
 
@@ -126,15 +127,11 @@ local latest_key = 'iot:v2:device:' .. ARGV[1] .. ':latest'
 if redis.call('HGET', runtime_key, 'device_id') ~= ARGV[1] then
   return 0
 end
-local configured_ids = {}
-local has_configured_ids = false
+local configured_ids
 local configured_json = redis.call('HGET', latest_key, '_element_ids')
-if configured_json ~= false and configured_json ~= nil and configured_json ~= '' then
-  local ok, decoded = pcall(cjson.decode, configured_json)
-  if ok and type(decoded) == 'table' then
-    configured_ids = decoded
-    has_configured_ids = true
-  end
+if configured_json then
+  configured_ids = cjson.decode(configured_json)
+  if type(configured_ids) ~= 'table' then return redis.error_reply('invalid latest point directory') end
 end
 local observed_at = number_or(ARGV[4], 0)
 local online_until = observed_at + number_or(ARGV[7], 300000)
@@ -169,59 +166,46 @@ if ARGV[6] ~= 'derived' and observed_at >= current_report then
     redis.call('PUBLISH', KEYS[2], '1')
   end
 end
-local count = 0
 local touched = false
-for element_id, point in pairs(payload.values or {}) do
-  if not (has_configured_ids and configured_ids[element_id] == nil) then
-    local value = '-'
+for element_id, update in pairs(payload.values) do
+  if not configured_ids or configured_ids[element_id] ~= nil then
     local existing = redis.call('HGET', latest_key, element_id)
     local previous = {}
-    if existing ~= false and existing ~= nil and existing ~= '' then
+    if existing then
       local ok, decoded = pcall(cjson.decode, existing)
       if ok and type(decoded) == 'table' then previous = decoded end
     end
-    local data_type = tostring(point.dataType or previous.dataType or '')
-    if point.derived == true and previous.dataType ~= nil and previous.dataType ~= '' then
-      data_type = tostring(previous.dataType)
-    end
-    if point.value ~= nil and point.value ~= cjson.null then
-      if point.derived == true and data_type ~= 'BOOL' and type(point.value_text) == 'string' then
-        value = point.value_text
-      else
-        value = point_value(point.value, data_type)
-      end
-    end
     local current = number_or(previous.observedAt, -1)
     if observed_at > current or (observed_at == current and ARGV[9] >= tostring(previous.sequence or '')) then
-      local elementName = tostring(point.name or previous.name or element_id)
-      local unit = tostring(point.unit or previous.unit or '')
-      local scale = previous.scale
-      local decimals = previous.decimals
-      local group = tostring(previous.group or '')
-      local encode = tostring(previous.encode or '')
-      local sort = number_or(previous.sort, 0)
-      local document = cjson.encode({
-        id = element_id,
-        name = elementName,
-        value = value,
-        dataType = data_type,
-        unit = unit,
-        access = previous.access == 'rw' and 'rw' or 'ro',
-        visible = point.visible ~= false and previous.visible ~= false,
-        quality = point.quality or 'good',
-        scale = scale,
-        decimals = decimals,
-        group = group,
-        encode = encode,
-        sort = sort,
-        protocol = ARGV[3],
-        observedAt = observed_at,
-        updatedAt = number_or(ARGV[5], observed_at),
-        source = ARGV[6],
-        sequence = ARGV[9]
-      })
-      redis.call('HSET', latest_key, element_id, document)
-      count = count + 1
+      local point = update.point
+      point.dataType = point.dataType or previous.dataType or ''
+      if update.derived and type(previous.dataType) == 'string' and previous.dataType ~= '' then
+        point.dataType = previous.dataType
+      end
+      if update.valueText and (point.value == nil or point.dataType ~= 'BOOL') then
+        point.value = update.valueText
+      end
+      if point.value ~= nil and point.value ~= cjson.null then
+        point.value = point_value(point.value, point.dataType)
+      else
+        point.value = '-'
+      end
+      point.id = element_id
+      point.name = point.name or previous.name or element_id
+      point.unit = point.unit or previous.unit or ''
+      point.access = previous.access == 'rw' and 'rw' or 'ro'
+      point.visible = point.visible ~= false and previous.visible ~= false
+      point.scale = previous.scale
+      point.decimals = previous.decimals
+      point.group = previous.group or ''
+      point.encode = previous.encode or ''
+      point.sort = number_or(previous.sort, 0)
+      point.protocol = ARGV[3]
+      point.observedAt = observed_at
+      point.updatedAt = now
+      point.source = ARGV[6]
+      point.sequence = ARGV[9]
+      redis.call('HSET', latest_key, element_id, cjson.encode(point))
       touched = true
     end
   end
@@ -241,11 +225,16 @@ ruvia::task<void> update(const Redis& redis, const service::message::RedisChanne
     const auto wakeChannel = service::message::wake::channel(scope, service::message::wake::kFreshness);
     const auto nowText = std::to_string(co_await service::infra::redis::clockMilliseconds(redis));
     const std::string_view keys[]{ deadlinesKey, wakeChannel };
+    std::vector<std::string> updates;
+    updates.reserve(messages.size());
+    for (const auto& message : messages) {
+        updates.push_back(pointUpdatesJson(message.valuesJson));
+    }
     const auto touched = co_await service::infra::redis::evalShaPipeline(redis, script, "device latest update", messages.size(), [&](auto& batch, std::string_view sha, std::size_t index) {
         const auto& parsed = messages[index];
         const auto observed = std::to_string(parsed.observedAtMs);
         const auto window = std::to_string(parsed.onlineWindowMs);
-        const std::string_view args[]{ parsed.deviceId, parsed.deviceCode, parsed.protocol, observed, nowText, parsed.source, window, parsed.valuesJson, parsed.sequence };
+        const std::string_view args[]{ parsed.deviceId, parsed.deviceCode, parsed.protocol, observed, nowText, parsed.source, window, updates[index], parsed.sequence };
         batch.eval_sha(sha, keys, args);
     });
     std::set<std::string, std::less<>> deviceIds;
@@ -377,6 +366,8 @@ namespace detail {
 
 void selectPointMetadata(ruvia::db_query_builder<persistence::DeviceLatestValueEntity>& pointsBuilder, const ruvia::db_predicate& selected);
 
+ruvia::task<void> refreshPointMetadata(const ruvia::redis_executor& redis, std::span<const persistence::PointMetadata* const> rows);
+
 } // namespace detail
 
 template <typename Context>
@@ -442,7 +433,7 @@ ruvia::task<void> project(Context& context, ProjectionScope scope, const std::ve
 
     auto metaPipeline = redisExecutor.pipeline();
     std::map<std::string, std::int64_t, std::less<>> onlineWindows;
-    std::map<std::string, std::vector<std::string>, std::less<>> elementIds;
+    std::map<std::string_view, ruvia::model_map<bool>, std::less<>> elementIds;
     for (const auto& row : devices) {
         const auto& deviceId = row.template get<"id">();
         const auto& deviceCode = row.template get<"device_code">();
@@ -453,7 +444,7 @@ ruvia::task<void> project(Context& context, ProjectionScope scope, const std::ve
             deviceId,
             row.template get<"online_window_ms">()
         );
-        elementIds.insert_or_assign(deviceId, std::vector<std::string>{});
+        elementIds.try_emplace(deviceId);
         if (recovering) {
             metaPipeline.del(latestKey);
             metaPipeline.del(runtimeKey);
@@ -476,59 +467,32 @@ ruvia::task<void> project(Context& context, ProjectionScope scope, const std::ve
     auto pointsBuilder = db(context).template repository<service::telemetry::latest::persistence::DeviceLatestValueEntity>().query_builder("numbered");
     detail::selectPointMetadata(pointsBuilder, selected);
     const auto elements = co_await pointsBuilder.template get_many<persistence::PointMetadata>();
-    static constexpr std::string_view kRefreshElementMetadataScript = R"lua(
-local element_id = ARGV[1]
-local ok, incoming = pcall(cjson.decode, ARGV[2])
-if not ok or type(incoming) ~= 'table' then
-  return redis.error_reply('invalid latest element metadata')
-end
-local existing = redis.call('HGET', KEYS[1], element_id)
-if existing ~= false and existing ~= nil and existing ~= '' then
-  local decoded_ok, previous = pcall(cjson.decode, existing)
-  if decoded_ok and type(previous) == 'table' then
-    if previous.value ~= nil then
-      incoming.value = previous.value
-      if incoming.dataType == 'BOOL' then
-        if previous.value == true or previous.value == 1 or previous.value == '1' or previous.value == 'true' then
-          incoming.value = '1'
-        elseif previous.value == false or previous.value == 0 or previous.value == '0' or previous.value == 'false' then
-          incoming.value = '0'
-        end
-      end
-    end
-    if previous.observedAt ~= nil then incoming.observedAt = previous.observedAt end
-    if previous.updatedAt ~= nil then incoming.updatedAt = previous.updatedAt end
-    if previous.source ~= nil then incoming.source = previous.source end
-    if previous.sequence ~= nil then incoming.sequence = previous.sequence end
-  end
-end
-redis.call('HSET', KEYS[1], element_id, cjson.encode(incoming))
-return 1
-)lua";
     std::map<std::string, std::int64_t, std::less<>> lastReports;
-
-    for (const auto& row : elements) {
+    std::vector<const persistence::PointMetadata*> selectedPoints;
+    selectedPoints.reserve(elements.size());
+    // SL651 的多个功能可复用同一 ID，保留查询顺序中最后一份配置。
+    for (std::size_t index = elements.size(); index != 0; --index) {
+        const auto& row = elements[index - 1];
         const auto& deviceId = row.template get<"device_id">();
-        elementIds[deviceId].push_back(row.template get<"element_id">());
-        if (row.template has_value<"observed_at_ms">()) {
+        const auto& id = row.template get<"id">();
+        auto& configured = elementIds[deviceId];
+        if (configured.contains(id)) {
+            continue;
+        }
+        configured.insert_or_assign(id, true);
+        selectedPoints.push_back(&row);
+        if (row.template has_value<"observedAt">()) {
             auto& lastReport = lastReports[deviceId];
-            lastReport = (std::max)(lastReport, row.template get<"observed_at_ms">());
+            lastReport = (std::max)(lastReport, row.template get<"observedAt">());
         }
     }
-    if (!elements.empty()) {
-        static const ruvia::redis_script script{ kRefreshElementMetadataScript };
-        (void)co_await service::infra::redis::evalShaPipeline(redisExecutor, script, "project latest elements", elements.size(), [&](auto& batch, std::string_view sha, std::size_t index) {
-            const auto& row = elements[index];
-            const auto key = service::message::telemetry::latestKey(row.template get<"device_id">());
-            const std::string_view keys[]{ key };
-            const std::string_view args[]{ row.template get<"element_id">(), row.template get<"payload">() };
-            batch.eval_sha(sha, keys, args);
-        });
+    if (!selectedPoints.empty()) {
+        co_await detail::refreshPointMetadata(redisExecutor, selectedPoints);
     }
     if (!elementIds.empty()) {
         auto pipeline = redisExecutor.pipeline();
         for (const auto& [deviceId, ids] : elementIds) {
-            pipeline.hset(service::message::telemetry::latestKey(deviceId), "_element_ids", jsonKeySet(ids));
+            pipeline.hset(service::message::telemetry::latestKey(deviceId), "_element_ids", ruvia::to_json(ids));
         }
         (void)co_await std::move(pipeline).template exec_each<std::int64_t>();
     }

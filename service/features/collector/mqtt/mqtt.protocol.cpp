@@ -14,6 +14,10 @@ using common::MqttReport;
 using common::MqttReportLayout;
 using common::MqttReportRecord;
 
+// 先按 reports 分流，points 留给对应的 Config / ReportDevice 强类型模型读取，
+// 避免单消息和多消息采用不同的点位约束时重复解码或误用旧字段。
+RUVIA_MODEL(ReportSelection, RUVIA_OPTIONAL_FIELD(reports, ruvia::model_array<MqttReport>));
+
 // 多消息配置的根只描述设备和控制能力，忽略遗留的根 Topic、载荷设置及点位 field。
 RUVIA_MODEL(ReportPoint, RUVIA_REQUIRED_FIELD(id, ruvia::model_string), RUVIA_REQUIRED_FIELD(name, ruvia::model_string), RUVIA_REQUIRED_FIELD(dataType, ruvia::model_string), RUVIA_OPTIONAL_FIELD(unit, ruvia::model_string), RUVIA_OPTIONAL_FIELD(writable, bool), RUVIA_OPTIONAL_FIELD(enumValues, ruvia::model_array<ValueMapping>));
 RUVIA_MODEL(ReportDevice, RUVIA_REQUIRED_FIELD(identityProperty, ruvia::model_string), RUVIA_OPTIONAL_FIELD(commandTopic, ruvia::model_string), RUVIA_OPTIONAL_FIELD(commandTemplate, ruvia::model_string), RUVIA_OPTIONAL_FIELD(commands, ruvia::model_array<CommandMessage>), RUVIA_REQUIRED_FIELD(points, ruvia::model_array<ReportPoint>));
@@ -87,13 +91,15 @@ std::string deviceTopic(std::string_view input, const ruvia::json_value& propert
 
 // 缺少 reports 表示旧版单条消息。存在时，每条消息必须有唯一的标识、名称和可区分的 Topic。
 ruvia::model_array<MqttReport> decodeMqttReports(const ruvia::json_value& config) {
-    const auto reports = config.get<ruvia::json_value>("reports").take_value();
-    if (!reports) {
+    auto selection = config.get<ReportSelection>();
+    if (!selection) {
+        throw std::invalid_argument("MQTT 上报消息须为 1–32 条，并定义设备属性");
+    }
+    auto decoded = std::move(*selection).take<"reports">();
+    if (!decoded) {
         return {};
     }
-    auto decoded = reports->get<ruvia::model_array<MqttReport>>();
-    const auto points = config.get<ruvia::json_value>("points").take_value();
-    if (!decoded || decoded->empty() || decoded->size() > 32 || !points || !points->is_array()) {
+    if (decoded->empty() || decoded->size() > 32) {
         throw std::invalid_argument("MQTT 上报消息须为 1–32 条，并定义设备属性");
     }
     std::set<std::string_view> reportIds, names;
@@ -258,18 +264,17 @@ std::string_view mqttReportTopicDeviceCode(const MqttReportLayout& layout, std::
 // 按上报配置解码一条消息：拆分记录、提取设备编码、解析设备时间、映射枚举并转换类型。
 // boundDeviceCode 为 identitySource=bound 时的设备编码；记录无设备时间时使用 receivedAtMs，
 // 设备时间无效时 timeValid=false。载荷或字段选择器无效时抛出 std::invalid_argument。
-std::vector<MqttReportRecord> decodeMqttReport(const MqttReportLayout& layout, std::string_view topic, std::string_view payload, std::string_view boundDeviceCode, std::string_view timezone, std::int64_t receivedAtMs) {
-    const auto records = utils::payloadRecords(payload, layout.format, layout.recordsPath, layout.recordDelimiter, layout.recordLength);
+std::vector<MqttReportRecord> decodeMqttReport(const MqttReportLayout& layout, std::string_view topic, utils::PayloadMessage& payload, std::string_view boundDeviceCode, std::string_view timezone, std::int64_t receivedAtMs) {
     std::vector<MqttReportRecord> result;
-    result.reserve(records.size());
-    for (const auto& input : records) {
-        const utils::PayloadRecord record(input, layout.format, layout.delimiter);
+    const auto defaultCode = layout.identitySource == "topic" ? mqttReportTopicDeviceCode(layout, topic) : boundDeviceCode;
+    payload.visitRecords(layout.format, layout.recordsPath, layout.recordDelimiter, layout.recordLength, layout.delimiter, [&](const utils::PayloadRecord& record) {
         auto& decoded = result.emplace_back();
         if (layout.identitySource == "payload") {
-            const auto code = record.field(layout.deviceCodeField);
-            decoded.deviceCode = code ? utils::payloadScalarText(*code) : std::string{};
+            if (auto code = record.field(layout.deviceCodeField)) {
+                decoded.deviceCode = utils::payloadScalarText(std::move(*code));
+            }
         } else {
-            decoded.deviceCode = layout.identitySource == "topic" ? mqttReportTopicDeviceCode(layout, topic) : boundDeviceCode;
+            decoded.deviceCode = defaultCode;
         }
         decoded.occurredAtMs = receivedAtMs;
         if (!layout.timeField.empty()) {
@@ -285,22 +290,27 @@ std::vector<MqttReportRecord> decodeMqttReport(const MqttReportLayout& layout, s
         for (const auto& point : layout.points) {
             auto value = record.field(point.field);
             if (value && !point.enums.empty()) {
-                const auto key = utils::payloadScalarText(*value);
+                const auto key = utils::payloadScalarText(std::move(*value));
                 const auto found = std::find_if(point.enums.begin(), point.enums.end(), [&](const auto& mapping) {
                     return mapping.first == key;
                 });
                 value = found == point.enums.end() ? std::nullopt : std::optional(utils::PayloadScalar{ found->second });
             }
-            decoded.values.push_back(value ? utils::convertPayloadValue(*value, point.dataType) : std::nullopt);
+            decoded.values.push_back(value ? utils::convertPayloadValue(std::move(*value), point.dataType) : std::nullopt);
         }
-    }
+    });
     return result;
+}
+
+std::vector<MqttReportRecord> decodeMqttPreview(const MqttReportLayout& layout, std::string_view topic, std::string_view input, std::string_view boundDeviceCode, std::string_view timezone, std::int64_t receivedAtMs) {
+    utils::PayloadMessage payload(input);
+    return decodeMqttReport(layout, topic, payload, boundDeviceCode, timezone, receivedAtMs);
 }
 
 } // namespace
 
 common::MqttReportPort reportPort() {
-    return { .deviceIdentifier = mqttDeviceIdentifier, .propertyTopic = mqttPropertyTopic, .reports = decodeMqttReports, .fields = mqttReportFields, .timeField = mqttReportTimeField, .layout = mqttReportLayout<common::MqttReportOptions, common::MqttPoint>, .decode = decodeMqttReport };
+    return { .deviceIdentifier = mqttDeviceIdentifier, .propertyTopic = mqttPropertyTopic, .reports = decodeMqttReports, .fields = mqttReportFields, .timeField = mqttReportTimeField, .layout = mqttReportLayout<common::MqttReportOptions, common::MqttPoint>, .decode = decodeMqttPreview };
 }
 
 Session::Session(const LinkDefinition& link, std::string connectionId, std::string_view targetId, std::shared_ptr<const RuntimeSnapshot> snapshot, std::vector<const DeviceDefinition*> devices)
@@ -780,7 +790,8 @@ auto Session::execute(ProtocolCommand request) -> std::vector<ProtocolAction> {
         Outbound pending{ request.id, request.deviceId, qos, false };
         if (selected && selected->response) {
             pending.response = selected->response;
-            const service::utils::PayloadRecord sent(payload, "json", ",");
+            utils::PayloadMessage message(payload);
+            const utils::PayloadRecord sent(message.json());
             for (const auto& field : pending.response->matchFields) {
                 const auto value = sent.field(field);
                 if (!value) {
@@ -1013,6 +1024,7 @@ auto Session::receive(std::uint8_t header, std::span<const std::uint8_t> body, c
 }
 
 auto Session::publish(Inbound& message, std::uint16_t id, std::vector<ProtocolAction>& actions) -> void {
+    utils::PayloadMessage payload(message.payload);
     // 保留消息不能作为新指令的执行回执；关联设备 Topic 与原指令字段。
     if (!(message.frame.front() & 1)) {
         for (auto pending = outbound_.begin(); pending != outbound_.end();) {
@@ -1022,7 +1034,7 @@ auto Session::publish(Inbound& message, std::uint16_t id, std::vector<ProtocolAc
                 continue;
             }
             try {
-                const service::utils::PayloadRecord received(message.payload, "json", ",");
+                const utils::PayloadRecord received(payload.json());
                 bool matches = !command.matches.empty();
                 for (const auto& [field, expected] : command.matches) {
                     const auto value = received.field(field);
@@ -1060,7 +1072,7 @@ auto Session::publish(Inbound& message, std::uint16_t id, std::vector<ProtocolAc
                 continue;
             }
             try {
-                for (const auto& record : decodeMqttReport(item.layout, message.topic, message.payload, item.identifier, item.device->timezone, message.time)) {
+                for (const auto& record : decodeMqttReport(item.layout, message.topic, payload, item.identifier, item.device->timezone, message.time)) {
                     publishRecord(item, record, message, id, actions);
                 }
             } catch (const std::invalid_argument&) { /* 无效业务负载不推进遥测，但仍确认 MQTT。 */

@@ -19,7 +19,7 @@ class LiveCollection final {
   public:
     struct Row {
         std::string id;
-        std::string json;
+        ruvia::json_value json;
     };
 
     struct Pagination {
@@ -33,7 +33,7 @@ class LiveCollection final {
         result.reserve(items.size());
         for (const auto& item : items) {
             const auto& id = item.template get<"id">();
-            result.push_back({ id ? std::string(id->view()) : std::string{}, ruvia::to_json(item) });
+            result.push_back({ id ? std::string(id->view()) : std::string{}, ruvia::json_value(item) });
         }
         return result;
     }
@@ -53,14 +53,14 @@ class LiveCollection final {
 
     explicit LiveCollection(bool paginated = false);
 
-    void assign(const std::vector<Row>& rows);
     // Emit the same canonical row bytes that seed subsequent delta comparisons.
+    [[nodiscard]] std::string assignList(std::vector<Row> rows);
     [[nodiscard]] std::string assignPage(std::vector<Row> rows, std::int64_t total, std::optional<Pagination> pagination = std::nullopt);
     [[nodiscard]] bool contains(std::string_view id) const;
 
     // `requested` contains changed ids; `rows` are those still visible in
     // this channel's scope, serialized in the snapshot row shape.
-    [[nodiscard]] Answer answer(const std::set<std::string, std::less<>>& requested, const std::vector<Row>& rows);
+    [[nodiscard]] Answer answer(const std::set<std::string, std::less<>>& requested, std::vector<Row> rows);
 
   private:
     bool paginated_;

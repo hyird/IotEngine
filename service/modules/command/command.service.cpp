@@ -1,6 +1,7 @@
 #include "service/modules/command/command.service.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <set>
@@ -14,7 +15,7 @@
 #include <ruvia/db_pg_query.h>
 #include <ruvia/db_query.h>
 #include <ruvia/db_repository.h>
-#include <ruvia/json_value.h>
+#include <ruvia/model_json.h>
 
 #include "service/common/command/command.message.h"
 #include "service/common/command/command.port.h"
@@ -161,7 +162,12 @@ ruvia::task<DeviceCommandStatusesDto> CommandService::statuses(
         .where(Operation::column<"id">().in(parsedIds));
     const auto rows = co_await statusQueryBuilder.get_many<entities::CommandStatus>();
 
-    std::map<std::string, DeviceCommandStatusDto, std::less<>> byId;
+    struct StatusEntry {
+        const entities::CommandStatus& row;
+        const DeviceCommandStatusDto* projected{};
+    };
+
+    std::map<std::string_view, StatusEntry> byId;
     std::vector<std::string> deviceIds;
     for (const auto& row : rows) {
         const auto& commandId = row.get<"id">();
@@ -173,9 +179,30 @@ ruvia::task<DeviceCommandStatusesDto> CommandService::statuses(
             deviceIds.emplace_back(deviceId);
         }
 
-        DeviceCommandStatusDto item;
-        item.set<"commandId">(commandId)
-            .set<"deviceId">(deviceId)
+        byId.emplace(commandId, StatusEntry{ row });
+    }
+    for (const auto id : parsedIds) {
+        if (!byId.contains(id)) {
+            service::common::fail(kNotFoundErrorCode, "下发记录不存在", 404);
+        }
+    }
+    co_await service::device::DeviceAccessService::requireAll(context, deviceIds, service::device::DeviceAccessLevel::operate);
+
+    ruvia::model_boxed_array<DeviceCommandStatusDto> statuses;
+    statuses.reserve(parsedIds.size());
+    bool complete = true;
+    for (const auto id : parsedIds) {
+        auto& entry = byId.at(id);
+        if (entry.projected) {
+            statuses.emplace_back(*entry.projected);
+            continue;
+        }
+        const auto& row = entry.row;
+        auto& item = statuses.emplace_back();
+        entry.projected = &item;
+        complete = complete && message::command::terminalState(row.get<"status">());
+        item.set<"commandId">(id)
+            .set<"deviceId">(row.get<"device_id">())
             .set<"deviceCode">(row.get<"device_code">())
             .set<"protocol">(row.get<"protocol">())
             .set<"status">(row.get<"status">());
@@ -188,56 +215,25 @@ ruvia::task<DeviceCommandStatusesDto> CommandService::statuses(
         if (!row.is_null<"completed_at_ms">() && row.get<"completed_at_ms">() != 0) {
             item.set<"completedAtMs">(row.get<"completed_at_ms">());
         }
-        if (const auto& actualJson = row.get<"actual_values">(); !actualJson.empty() && actualJson != "[]") {
-            if (auto parsed = ruvia::json_value::parse(actualJson); parsed.has_value() && parsed.value().is_array()) {
-                ruvia::model_boxed_array<DeviceCommandActualValueDto> actualValues;
-                std::size_t actualCount = 0;
-                (void)parsed.value().for_each_element([&](const ruvia::json_value& entry) {
-                    if (actualCount >= 8) {
-                        return false;
-                    }
-                    ++actualCount;
-                    if (!entry.is_object()) {
-                        return true;
-                    }
-                    const auto fieldText = [&](std::string_view key) -> ruvia::model_string {
-                        const auto value = entry.get<ruvia::json_value>(key).take_value();
-                        if (!value) {
-                            return {};
-                        }
-                        if (value->is_number() || value->is_boolean()) {
-                            return ruvia::model_string(value->view());
-                        }
-                        return value->get<ruvia::model_string>().value_or(ruvia::model_string{});
-                    };
-                    auto& actual = actualValues.emplace_back();
-                    actual.set<"elementId">(fieldText("elementId"))
-                        .set<"name">(fieldText("name"))
-                        .set<"kind">(fieldText("kind"))
-                        .set<"value">(fieldText("value"))
-                        .set<"unit">(fieldText("unit"));
-                    return true;
-                });
-                if (!actualValues.empty()) {
-                    item.set<"actualValues">(std::move(actualValues));
-                }
+        auto stored = ruvia::parse_json<ruvia::model_array<message::command::StoredActualValue>>(row.get<"actual_values">());
+        if (!stored) {
+            service::common::fail(kInternalErrorCode, "下发状态数据无效", 500);
+        }
+        if (!stored->empty()) {
+            const auto count = std::min(stored->size(), message::command::kMaxActualValues);
+            ruvia::model_boxed_array<DeviceCommandActualValueDto> actualValues;
+            actualValues.reserve(count);
+            for (std::size_t index = 0; index < count; ++index) {
+                auto& actual = (*stored)[index];
+                actualValues.emplace_back()
+                    .set<"elementId">(std::move(actual).take<"elementId">())
+                    .set<"name">(std::move(actual).take<"name">())
+                    .set<"kind">(std::move(actual).take<"kind">())
+                    .set<"value">(std::move(actual).take<"value">())
+                    .set<"unit">(std::move(actual).take<"unit">());
             }
+            item.set<"actualValues">(std::move(actualValues));
         }
-        byId.emplace(commandId, std::move(item));
-    }
-    for (const auto id : parsedIds) {
-        if (!byId.contains(id)) {
-            service::common::fail(kNotFoundErrorCode, "下发记录不存在", 404);
-        }
-    }
-    co_await service::device::DeviceAccessService::requireAll(context, deviceIds, service::device::DeviceAccessLevel::operate);
-
-    ruvia::model_boxed_array<DeviceCommandStatusDto> statuses;
-    bool complete = true;
-    for (const auto id : parsedIds) {
-        const auto found = byId.find(id);
-        complete = complete && service::message::command::terminalState(found->second.get<"status">()->view());
-        statuses.emplace_back(found->second);
     }
     DeviceCommandStatusesDto result;
     result.set<"complete">(complete).set<"statuses">(std::move(statuses));

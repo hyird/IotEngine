@@ -5,13 +5,13 @@ import {
     publishFixtureEvent,
     redisUrl,
 } from '../../fixtures/integration/architecture-fixture';
-import { openSnapshotSubscription } from '../../fixtures/live/sse-fixture';
 import {
     ADMIN_USER_ID,
     ensureAuthSession,
     signAccessToken,
     until,
 } from '../../fixtures/integration/integration-helpers-fixture';
+import { openSnapshotSubscription } from '../../fixtures/live/sse-fixture';
 
 const db = new Bun.SQL(databaseUrl);
 const streams: Awaited<ReturnType<typeof openSnapshotSubscription>>[] = [];
@@ -149,11 +149,40 @@ try {
         VALUES(${link},${prefix},'Modbus','{"transport":"tcp","mode":"TCP Server","ip":"0.0.0.0","port":55209,"targets":[]}'::jsonb,${admin},'collector','disabled')`;
     await db`INSERT INTO device(id,name,link_id,protocol_config_id,protocol_params,created_by)
         VALUES(${device},${prefix},${link},${model},'{"device_code":"1","slave_id":1,"modbus_mode":"TCP"}'::jsonb,${admin})`;
+    for (const conditions of [
+        [],
+        [{ type: 'unknown' }],
+        [{ type: 'offline', duration: ' 1' }],
+        [{ type: 'threshold', elementKey: point, operator: '>', value: '50 ' }],
+        [{ type: 'rate_of_change', elementKey: point, changeRate: -1 }],
+    ]) {
+        await request(
+            'POST',
+            '/v1/alerts/rules',
+            {
+                name: `${prefix}-invalid`,
+                device_id: device,
+                conditions,
+            },
+            20001
+        );
+        await request(
+            'POST',
+            '/v1/alerts/templates',
+            {
+                name: `${prefix}-invalid`,
+                protocol_config_id: model,
+                conditions,
+            },
+            20001
+        );
+    }
     const threshold = await rule('threshold', {
         type: 'threshold',
         elementKey: point,
         operator: '>',
-        value: '50',
+        value: 50,
+        extra: { nested: [true] },
     });
     const rate = await rule('rate', {
         type: 'rate_of_change',
@@ -166,7 +195,7 @@ try {
         elementKey: point,
         operator: '==',
         value: '1',
-        bitIndex: 0,
+        bitIndex: '0',
     });
     const timestamp = Date.now();
     await publish(10, timestamp);
@@ -253,10 +282,13 @@ try {
     const listing = await request('GET', `/v1/alerts/rules?keyword=${prefix}`);
     assert.equal(listing.total, 3);
     assert.equal(listing.list.length, 3);
+    assert.deepEqual(listing.list.find((row: { id: string }) => row.id === threshold).conditions, [
+        { type: 'threshold', elementKey: point, operator: '>', value: 50 },
+    ]);
     const recoveredStatsStream = await subscribe(`/v1/alerts/events?deviceId=${device}`);
     assert.equal(typeof (await snapshot(recoveredStatsStream, 'stats')).total, 'number');
     await recoveredStatsStream.close();
-    const offline = await rule('offline', { type: 'offline', duration: 1 });
+    const offline = await rule('offline', { type: 'offline', duration: '1' });
     await until(
         async () =>
             (
@@ -265,10 +297,16 @@ try {
         'offline rule did not fire after its deadline'
     );
     const templateName = `${prefix}-template`;
+    const templateConditions = [
+        { type: 'threshold', elementKey: point, operator: '>', value: '100' },
+        { type: 'rate_of_change', elementKey: point, changeRate: 5.5 },
+        { type: 'offline', duration: 300 },
+    ];
     await request('POST', '/v1/alerts/templates', {
         name: templateName,
         protocol_config_id: model,
-        conditions: [{ type: 'threshold', elementKey: point, operator: '>', value: '100' }],
+        applicable_protocols: ['Modbus'],
+        conditions: templateConditions.map((condition) => ({ ...condition, extra: 'ignored' })),
     });
     const template = (await db`SELECT id FROM alert_rule_template WHERE name=${templateName}`)[0]
         .id;
@@ -288,7 +326,15 @@ try {
         ).success,
         0
     );
-    assert.equal((await request('GET', `/v1/alerts/templates/${template}`)).name, templateName);
+    const detail = await request('GET', `/v1/alerts/templates/${template}`);
+    assert.equal(detail.name, templateName);
+    assert.deepEqual(detail.conditions, templateConditions);
+    assert.deepEqual(detail.applicable_protocols, ['Modbus']);
+    assert.deepEqual(
+        (await db`SELECT conditions FROM alert_rule WHERE id=${applied.createdIds[0]}`)[0]
+            .conditions,
+        templateConditions
+    );
     const offlineRecord = (
         await db`SELECT id FROM open_alert_record WHERE rule_id=${offline} AND status='active'`
     )[0] as { id: string } | undefined;
@@ -366,6 +412,9 @@ try {
         conditions: [{ type: 'offline', duration: 60 }],
     });
     assert.equal((await request('GET', `/v1/alerts/templates?category=${prefix}`)).total, 1);
+    const updated = await request('GET', `/v1/alerts/templates/${template}`);
+    assert.deepEqual(updated.conditions, [{ type: 'offline', duration: 60 }]);
+    assert.deepEqual(updated.applicable_protocols, []);
     await request('DELETE', `/v1/alerts/templates/${template}`);
     await request('GET', `/v1/alerts/templates/${template}`, undefined, 20002);
     await request('DELETE', `/v1/alerts/rules/${threshold}`);

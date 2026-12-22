@@ -45,6 +45,9 @@ int main() {
         require(duplicate && duplicate->code() == Code::duplicateId && duplicate->pointId() == "a", "duplicate id must be typed");
         const auto malformed = structuralError(R"json({"derivedPoints":[{"id":5}]})json");
         require(malformed && malformed->code() == Code::malformed && malformed->pointId().empty(), "malformed derived points must be typed");
+        const auto mixedCatalog = ruvia::json_value::parse(R"({"registers":"vendor","points":[null,{"id":3},{"id":"p"}],"funcs":[{"dir":"DOWN","elements":[{"id":"reserved"}]},{"dir":"UP","elements":[{"id":"r"}]}],"derivedPoints":[{"id":"reserved","inputs":[{"pointId":"p"},{"pointId":"r"}]}]})").value();
+        const auto mixedPoints = orderDerivedPoints(mixedCatalog);
+        require(mixedPoints.size() == 1 && mixedPoints.front().id == "reserved", "unrelated protocol fields and unbound entries must not hide physical inputs");
         // 结构排序不做业务校验：字段取值由 protocol 写入时校验，这里只解码。
         const auto ordered = ruvia::json_value::parse(R"json({"points":[{"id":"p"}],"derivedPoints":[{"id":"b","kind":"sum","expression":"x","inputs":[{"alias":"x","pointId":"a"}]},{"id":"a","kind":"average","sourceAlias":"x","windowSeconds":5,"inputs":[{"alias":"x","pointId":"p"}]}]})json").value();
         const auto points = orderDerivedPoints(ordered);
@@ -180,6 +183,11 @@ int main() {
         require(values.at("derived").value == 2, "different source units must not mix in window");
         const auto restored = StateCodec::decode(StateCodec::encode(window));
         require(restored.windows.at("derived").samples == window.windows.at("derived").samples && restored.latest.at("derived").unit == "kPa", "state persistence retains window and unit");
+        const auto legacyState = StateCodec::decode(R"({"latest":{"p":{"value":false,"quality":null,"unit":"V","sample_time_ms":"bad"},"q":{"value":null,"quality":"stale"}},"windows":{"derived":{"overflowUntil":50,"samples":[{"value":12,"sample_time_ms":10},{"value":null},{"value":true,"sample_time_ms":20}]}}})");
+        const auto& legacyPoint = legacyState.latest.at("p");
+        require(legacyPoint.value == 0 && legacyPoint.at == 0 && legacyPoint.quality == "good" && legacyPoint.unit == "V" && !legacyState.latest.at("q").value && legacyState.latest.at("q").quality == "stale", "legacy point fields must default independently");
+        const auto& legacyWindow = legacyState.windows.at("derived");
+        require(legacyWindow.overflowUntil == 50 && legacyWindow.samples.size() == 2 && legacyWindow.samples.front().first == 10 && legacyWindow.samples.back().first == 20 && legacyWindow.samples.back().second == 1, "legacy window samples must skip null values without losing time or overflow state");
         require(average.nextDeadline(window, 12000) == 22000, "next expiry must be event based");
         for (const auto kind : { "minimum", "maximum" }) {
             point.kind = kind;

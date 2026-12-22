@@ -304,7 +304,7 @@ auto ProjectionRuntime::projectBatch(ruvia::web_worker_context& context, ReadSet
         co_return false;
     }
     for (auto& expiry : co_await TelemetryProjection::publishTelemetry(context, projected)) {
-        scheduleDerivedExpiry(context, std::move(expiry.parsed), std::move(expiry.config), expiry.deadline);
+        scheduleDerivedExpiry(context, std::move(expiry));
     }
     if (leaseLost_) {
         co_return false;
@@ -326,18 +326,16 @@ auto ProjectionRuntime::lostLease(ruvia::web_worker_context& context, ReadSet& r
 }
 
 auto ProjectionRuntime::release(ruvia::web_worker_context& context, const ReadSet& reads) -> ruvia::task<void> {
-    for (const auto& [id, expiry] : derivedExpiry_) {
-        expiry.stop->request_stop();
-    }
+    // Retire timers and invalidate in-progress expiries before closing spawn admission.
     derivedExpiry_.clear();
     if (heartbeatStarted_ && leaseScope_) {
         leaseScope_->request_stop();
         try {
             co_await leaseScope_->join();
         } catch (const std::exception& error) {
-            LOG_WARN << "edge projector heartbeat stopped with error: " << error.what();
+            LOG_WARN << "edge projector task stopped with error: " << error.what();
         } catch (...) {
-            LOG_WARN << "edge projector heartbeat stopped with unknown error";
+            LOG_WARN << "edge projector task stopped with unknown error";
         }
     }
     heartbeatStarted_ = false;
@@ -362,6 +360,7 @@ auto ProjectionRuntime::markLeaseLost(ruvia::web_worker_context& context) noexce
     if (std::exchange(leaseLost_, true)) {
         return;
     }
+    derivedExpiry_.clear();
     constexpr std::string_view reason = "worker lease lost";
     context.worker_state<SessionDispatcher>().failSessions(reason);
     tasks_.fail(reason);
@@ -400,71 +399,74 @@ auto ProjectionRuntime::maintainLeases(ruvia::web_worker_context& context, Proje
 }
 
 auto ProjectionRuntime::cancelDerivedExpiries(std::string_view nodeId) -> void {
-    for (auto expiry = derivedExpiry_.begin(); expiry != derivedExpiry_.end();) {
-        if (expiry->second.nodeId == nodeId) {
-            expiry->second.stop->request_stop();
-            expiry = derivedExpiry_.erase(expiry);
-        } else {
-            ++expiry;
-        }
-    }
+    std::erase_if(derivedExpiry_, [nodeId](const auto& entry) {
+        return entry.second.nodeId == nodeId;
+    });
 }
 
-auto ProjectionRuntime::scheduleDerivedExpiry(ruvia::web_worker_context& context, service::message::ParsedDeviceMessage parsed, service::configuration::DerivedConfiguration config, std::optional<std::int64_t> deadline) -> void {
-    const auto id = parsed.deviceId;
-    if (const auto old = derivedExpiry_.find(id); old != derivedExpiry_.end()) {
-        old->second.stop->request_stop();
-        derivedExpiry_.erase(old);
+bool ProjectionRuntime::currentExpiry(const DerivedDeadline& expiry, std::uint64_t generation) const noexcept {
+    if (!canProject() || leaseScope_->stop_requested()) {
+        return false;
     }
-    if (!deadline || stop_.stop_requested() || leaseLost_) {
+    const auto current = derivedExpiry_.find(expiry.parsed.deviceId);
+    return current != derivedExpiry_.end() && current->second.generation == generation;
+}
+
+void ProjectionRuntime::scheduleDerivedExpiry(ruvia::web_worker_context& context, DerivedDeadline&& expiry) {
+    if (!expiry.deadline) {
+        derivedExpiry_.erase(expiry.parsed.deviceId);
         return;
     }
-    const auto delay = std::chrono::milliseconds((std::max)(std::int64_t{ 1 }, *deadline - service::message::utcNowMilliseconds()));
-    scheduleDerivedExpiryAfter(context, std::move(parsed), std::move(config), delay);
+    const auto now = service::message::utcNowMilliseconds();
+    const auto delay = std::chrono::milliseconds(*expiry.deadline > now ? *expiry.deadline - now : 1);
+    scheduleDerivedExpiryAfter(context, std::move(expiry), delay);
 }
 
-auto ProjectionRuntime::scheduleDerivedExpiryAfter(ruvia::web_worker_context& context, service::message::ParsedDeviceMessage parsed, service::configuration::DerivedConfiguration config, std::chrono::milliseconds delay) -> void {
-    const auto id = parsed.deviceId;
-    if (const auto old = derivedExpiry_.find(id); old != derivedExpiry_.end()) {
-        old->second.stop->request_stop();
-        derivedExpiry_.erase(old);
-    }
-    if (stop_.stop_requested() || leaseLost_) {
+void ProjectionRuntime::scheduleDerivedExpiryAfter(ruvia::web_worker_context& context, DerivedDeadline&& expiry, std::chrono::milliseconds delay) {
+    if (!canProject() || leaseScope_->stop_requested()) {
         return;
     }
-    const auto generation = ++derivedGeneration_;
-    auto stop = std::make_shared<ruvia::stop_source>();
-    derivedExpiry_[id] = { parsed.connectionId, generation, stop };
-    leaseScope_->spawn(expireDerived(context, std::move(parsed), std::move(config), (std::max)(std::chrono::milliseconds(1), delay), generation, std::move(stop)));
+    // Map nodes keep registrations stationary. Keep the generation visible during
+    // I/O so metadata invalidation can revoke a running expiry as well as a timer.
+    auto& entry = derivedExpiry_[expiry.parsed.deviceId];
+    entry.timer.cancel();
+    entry.nodeId = expiry.parsed.connectionId;
+    entry.generation = ++derivedGeneration_;
+    if (!entry.timer.schedule(context.worker(), ruvia::deadline_after(delay), [this, &context, generation = entry.generation, expiry = std::move(expiry)](ruvia::worker_timer_status status) mutable noexcept {
+            if (status != ruvia::worker_timer_status::expired || !currentExpiry(expiry, generation)) {
+                return;
+            }
+            try {
+                leaseScope_->spawn(expireDerived(context, std::move(expiry), generation));
+            } catch (...) {
+                tasks_.fail("edge derived expiry dispatch failed");
+            }
+        })) {
+        tasks_.fail("edge derived expiry timer queue stopped");
+    }
 }
 
-auto ProjectionRuntime::expireDerived(ruvia::web_worker_context& context, service::message::ParsedDeviceMessage parsed, service::configuration::DerivedConfiguration config, std::chrono::milliseconds delay, std::uint64_t generation, std::shared_ptr<ruvia::stop_source> stop) -> ruvia::task<void> {
-    const ruvia::stop_group expiryStop{ stop_, leaseScope_->token(), stop->token() };
-    (void)co_await ruvia::sleep_for(
-        context.worker(),
-        delay,
-        expiryStop.token()
-    );
-    if (expiryStop.token().stop_requested() || stop_.stop_requested() || leaseLost_) {
-        co_return;
-    }
-    const auto current = derivedExpiry_.find(parsed.deviceId);
-    if (current == derivedExpiry_.end() || current->second.generation != generation) {
-        co_return;
-    }
-    derivedExpiry_.erase(current);
+auto ProjectionRuntime::expireDerived(ruvia::web_worker_context& context, DerivedDeadline expiry, std::uint64_t generation) -> ruvia::task<void> {
+    bool retry = false;
     try {
-        const auto next = co_await TelemetryProjection::expireDerived(context, parsed, config);
-        if (!expiryStop.token().stop_requested() && !stop_.stop_requested() && !leaseLost_ &&
-            !derivedExpiry_.contains(parsed.deviceId)) {
-            scheduleDerivedExpiry(context, std::move(parsed), std::move(config), next);
-        }
+        expiry.deadline = co_await TelemetryProjection::expireDerived(context, expiry.parsed, expiry.config);
     } catch (const std::exception& error) {
         LOG_WARN << "edge derived expiry failed: " << error.what();
-        if (!expiryStop.token().stop_requested() && !stop_.stop_requested() && !leaseLost_ &&
-            !derivedExpiry_.contains(parsed.deviceId)) {
-            scheduleDerivedExpiryAfter(context, std::move(parsed), std::move(config), std::chrono::seconds(1));
+        retry = true;
+    }
+    if (!currentExpiry(expiry, generation)) {
+        co_return;
+    }
+    try {
+        if (retry) {
+            scheduleDerivedExpiryAfter(context, std::move(expiry), std::chrono::seconds(1));
+        } else {
+            scheduleDerivedExpiry(context, std::move(expiry));
         }
+    } catch (const std::exception& error) {
+        // An unobserved child failure would stop renewal without waking the reader.
+        LOG_ERROR << "edge derived expiry reschedule failed: " << error.what();
+        tasks_.fail("edge derived expiry reschedule failed");
     }
 }
 

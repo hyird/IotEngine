@@ -68,13 +68,6 @@ ruvia::task<void> ensureTemplateName(service::middleware::RequestContext& c, std
     }
 }
 
-void validateTemplate(const TemplateInput& input) {
-    alertRequest::validateConditions(input.get<"conditions">());
-    if (const auto& protocols = input.get<"applicableProtocols">(); protocols && !protocols->is_array()) {
-        service::common::fail(kInvalidRequestErrorCode, "applicable_protocols 必须是数组", 400);
-    }
-}
-
 } // namespace
 
 ruvia::task<std::string> AlertTemplateService::list(service::middleware::RequestContext& c, const AlertListQuery& parameters) {
@@ -133,7 +126,6 @@ ruvia::task<std::string> AlertTemplateService::detail(service::middleware::Reque
 }
 
 ruvia::task<void> AlertTemplateService::create(service::middleware::RequestContext& c, const TemplateInput& input) {
-    validateTemplate(input);
     const auto name = service::utils::trim(input.get<"name">().view());
     co_await ensureTemplateName(c, name);
     if (!input.get<"protocolConfigId">().view().empty()) {
@@ -163,12 +155,12 @@ ruvia::task<void> AlertTemplateService::create(service::middleware::RequestConte
         ruvia::db_expr::null_if(ruvia::db_expr::value(service::utils::trim(input.get<"category">().view())), ruvia::db_expr::value("")),
         ruvia::db_expr::null_if(ruvia::db_expr::value(service::utils::trim(input.get<"description">().view())), ruvia::db_expr::value("")),
         ruvia::db_expr::value(input.get<"severity">().view()),
-        ruvia::db_expr::value(input.get<"conditions">().view()).cast(Type::jsonb),
+        ruvia::db_expr::value(ruvia::to_json(input.get<"conditions">())).cast(Type::jsonb),
         ruvia::db_expr::value(input.get<"logic">().view()),
         ruvia::db_expr::value(input.get<"silenceDuration">()).cast(Type::integer),
         ruvia::db_expr::value(service::utils::trim(input.get<"recoveryCondition">().view())),
         ruvia::db_expr::value(input.get<"recoveryWaitSeconds">()).cast(Type::integer),
-        ruvia::db_expr::value(input.get<"applicableProtocols">() ? input.get<"applicableProtocols">()->view() : "[]").cast(Type::jsonb),
+        ruvia::db_expr::value(ruvia::to_json(input.get<"applicableProtocols">())).cast(Type::jsonb),
         ruvia::db_expr::null_if(ruvia::db_expr::value(input.get<"protocolConfigId">().view()), ruvia::db_expr::value("")).cast(Type::uuid),
         ruvia::db_expr::value(c.userId).cast(Type::uuid),
     });
@@ -178,7 +170,6 @@ ruvia::task<void> AlertTemplateService::create(service::middleware::RequestConte
 }
 
 ruvia::task<void> AlertTemplateService::update(service::middleware::RequestContext& c, std::string_view id, const TemplateInput& input) {
-    validateTemplate(input);
     service::common::requireUuid(kInvalidRequestErrorCode, id, "告警模板 ID 无效");
     co_await requireTemplate(c, id);
     const auto name = service::utils::trim(input.get<"name">().view());
@@ -191,12 +182,12 @@ ruvia::task<void> AlertTemplateService::update(service::middleware::RequestConte
         .set(Template::column<"category">().set_null_if_empty(service::utils::trim(input.get<"category">().view())))
         .set(Template::column<"description">().set_null_if_empty(service::utils::trim(input.get<"description">().view())))
         .set(Template::column<"severity">().set(input.get<"severity">().view()))
-        .set(Template::column<"conditions">().set(ruvia::db_expr::value(input.get<"conditions">().view()).cast(Type::jsonb)))
+        .set(Template::column<"conditions">().set(ruvia::db_expr::value(ruvia::to_json(input.get<"conditions">())).cast(Type::jsonb)))
         .set(Template::column<"logic">().set(input.get<"logic">().view()))
         .set(Template::column<"silence_duration">().set(ruvia::db_expr::value(input.get<"silenceDuration">()).cast(Type::integer)))
         .set(Template::column<"recovery_condition">().set(service::utils::trim(input.get<"recoveryCondition">().view())))
         .set(Template::column<"recovery_wait_seconds">().set(ruvia::db_expr::value(input.get<"recoveryWaitSeconds">()).cast(Type::integer)))
-        .set(Template::column<"applicable_protocols">().set(ruvia::db_expr::value(input.get<"applicableProtocols">() ? input.get<"applicableProtocols">()->view() : "[]").cast(Type::jsonb)))
+        .set(Template::column<"applicable_protocols">().set(ruvia::db_expr::value(ruvia::to_json(input.get<"applicableProtocols">())).cast(Type::jsonb)))
         .set(Template::column<"protocol_config_id">().set_null_if_empty(input.get<"protocolConfigId">().view()))
         .set(Template::column<"updated_at">().set_now())
         .and_where(ruvia::db_expr::column(Template::column_name<"id">()) == ruvia::db_expr::value(id).cast(Type::uuid))

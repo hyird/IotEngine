@@ -6,6 +6,8 @@
 #include <string_view>
 
 #include <ruvia/decimal_text.h>
+#include <ruvia/dns_resolver.h>
+#include <ruvia/http_authority.h>
 #include <ruvia/ip_address.h>
 
 namespace service::utils::network {
@@ -113,64 +115,16 @@ inline bool isPrivateIpv4(const Ipv4Cidr& cidr) noexcept {
         (private192.contains(cidr.network) && private192.contains(last));
 }
 
-enum class AuthorityError : std::uint8_t {
-    None = 0,
-    EmptyAuthority,
-    UnclosedIpv6,
-    InvalidPort,
-    EmptyHost,
-};
-
-struct HostPort final {
-    std::string host;
-    std::string port;
-};
-
-[[nodiscard]] inline AuthorityError parseAuthority(
-    std::string_view authority,
-    std::string_view defaultPort,
-    HostPort& output
-) {
-    if (authority.empty() || authority.find('@') != std::string_view::npos) {
-        return AuthorityError::EmptyAuthority;
+// URI 中的 IPv6 保留方括号；传给地址策略和解析器的主机名不带方括号。
+[[nodiscard]] inline std::optional<std::string_view> endpointHost(const ruvia::http_authority_view& authority) noexcept {
+    const auto host = authority.host();
+    if (authority.host_kind() == ruvia::http_host_kind::ipv6) {
+        return host.substr(1, host.size() - 2);
     }
-    output.port.assign(defaultPort);
-    std::string_view explicitPort;
-    if (authority.front() == '[') {
-        const auto closing = authority.find(']');
-        if (closing == std::string_view::npos) {
-            return AuthorityError::UnclosedIpv6;
-        }
-        output.host.assign(authority.substr(1, closing - 1));
-        if (closing + 1 < authority.size()) {
-            if (authority[closing + 1] != ':') {
-                return AuthorityError::InvalidPort;
-            }
-            explicitPort = authority.substr(closing + 2);
-            if (explicitPort.empty()) {
-                return AuthorityError::InvalidPort;
-            }
-        }
-    } else if (const auto colon = authority.rfind(':'); colon != std::string_view::npos) {
-        output.host.assign(authority.substr(0, colon));
-        explicitPort = authority.substr(colon + 1);
-        if (explicitPort.empty()) {
-            return AuthorityError::InvalidPort;
-        }
-    } else {
-        output.host.assign(authority);
+    if (authority.host_kind() == ruvia::http_host_kind::ipv4 || ruvia::is_valid_dns_host(host)) {
+        return host;
     }
-    if (output.host.empty()) {
-        return AuthorityError::EmptyHost;
-    }
-    if (!explicitPort.empty()) {
-        const auto value = ruvia::parse_integer<std::uint16_t>(explicitPort);
-        if (!value || *value == 0) {
-            return AuthorityError::InvalidPort;
-        }
-        output.port = std::to_string(*value);
-    }
-    return AuthorityError::None;
+    return std::nullopt;
 }
 
 // Rejects SSRF-risk targets (unspecified/0.0.0.0/8, link-local metadata 169.254/16 & fe80::/10,

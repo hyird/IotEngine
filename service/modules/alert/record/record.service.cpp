@@ -127,7 +127,7 @@ ruvia::task<AlertRecordPage> AlertRecordService::page(service::middleware::Reque
         for (auto& row : rows) {
             const auto& id = row.get<"id">();
             page.visibleIds.push_back(id);
-            page.rows.push_back({ id.to_string(), std::move(row).take<"json">() });
+            page.rows.push_back({ id.to_string(), ruvia::json_value::parse(std::move(row).take<"json">()).value() });
         }
     }
     co_return page;
@@ -172,7 +172,7 @@ ruvia::task<std::vector<LiveCollection::Row>> AlertRecordService::rows(
     auto rows = co_await rowsBuilder.get_many<entities::AlertRecordSnapshot>();
     result.reserve(rows.size());
     for (auto& row : rows) {
-        result.push_back({ std::move(row).take<"id">(), std::move(row).take<"json">() });
+        result.push_back({ std::move(row).take<"id">(), ruvia::json_value::parse(std::move(row).take<"json">()).value() });
     }
     co_return result;
 }

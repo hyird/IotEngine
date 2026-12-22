@@ -87,7 +87,6 @@ class ModelMigrationRoutes final {
         if (body.get<"silenceDuration">() != 300 || body.get<"recoveryWaitSeconds">() != 60 || body.is_present<"silenceDuration">()) {
             throw std::runtime_error("alert defaults or input presence changed");
         }
-        service::alert::alertRequest::validateConditions(body.get<"conditions">());
         co_return c.text(body.get<"severity">().view());
     }
 
@@ -163,6 +162,8 @@ void testAlert(ruvia::test_app& app) {
         expect(app, ruvia::test_request::post("/model-migration/rule").json("{" + fields + "," + invalid + "}"), 400);
     }
     expect(app, ruvia::test_request::post("/model-migration/template").json(R"({"name":"alarm","conditions":[{"type":"offline"}]})"), 200);
+    expect(app, ruvia::test_request::post("/model-migration/template").json(R"({"name":"alarm","conditions":[{"type":"offline","duration":" 60"}]})"), 400);
+    expect(app, ruvia::test_request::post("/model-migration/rule").json(R"({"name":"alarm","device_id":"00000000-0000-7000-8000-000000000001","conditions":[{"type":"threshold","elementKey":"a","operator":">","value":"12x"}]})"), 400);
     for (const auto invalid : { "{}", R"({"ids":[]})", R"({"ids":["bad"]})", R"({"ids":[1]})" }) {
         expect(app, ruvia::test_request::post("/model-migration/batch").json(invalid), 400);
     }

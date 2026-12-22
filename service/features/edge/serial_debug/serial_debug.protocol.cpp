@@ -8,8 +8,6 @@
 #include <ruvia/binary_text_encoding.h>
 #include <ruvia/model_json.h>
 
-#include "service/common/edge/edge.message.h"
-
 namespace service::edge::serial_debug {
 
 bool validSettings(const wire::SerialSettings& settings) {
@@ -32,29 +30,17 @@ std::optional<std::string> decodeHex(std::string_view hex) {
 }
 
 std::optional<wire::SerialDebugRequest> decodeRequest(
-    std::string_view json,
+    const service::message::serial_debug::Command& input,
     std::string_view path,
     std::uint64_t previous
 ) {
-    if (json.size() > 4096) {
-        return std::nullopt;
-    }
-    const auto parsed = ruvia::parse_json<service::message::serial_debug::Command>(json);
-    if (!parsed.has_value()) {
-        return std::nullopt;
-    }
-    const auto& input = parsed.value();
-    if (!input.get<"action">() || !input.get<"requestId">()) {
-        return std::nullopt;
-    }
-    const auto sequence = *input.get<"requestId">();
-    if (sequence <= 0 || sequence > 9007199254740991LL ||
-        static_cast<std::uint64_t>(sequence) <= previous) {
+    const auto sequence = static_cast<std::uint64_t>(input.get<"requestId">());
+    if (sequence <= previous) {
         return std::nullopt;
     }
     wire::SerialDebugRequest request;
-    request.set_action(input.get<"action">()->view());
-    request.set_request_sequence(static_cast<std::uint64_t>(sequence));
+    request.set_action(input.get<"action">().view());
+    request.set_request_sequence(sequence);
     request.mutable_settings()->set_channel(path);
     if (request.action() == "manual") {
         const auto baud = input.get<"baudRate">().value_or(0);
@@ -64,9 +50,9 @@ std::optional<wire::SerialDebugRequest> decodeRequest(
             return std::nullopt;
         }
         auto* settings = request.mutable_settings();
-        settings->set_baud_rate(static_cast<unsigned>(input.get<"baudRate">().value_or(0)));
-        settings->set_data_bits(static_cast<unsigned>(input.get<"dataBits">().value_or(0)));
-        settings->set_stop_bits(static_cast<unsigned>(input.get<"stopBits">().value_or(0)));
+        settings->set_baud_rate(static_cast<unsigned>(baud));
+        settings->set_data_bits(static_cast<unsigned>(bits));
+        settings->set_stop_bits(static_cast<unsigned>(stops));
         settings->set_parity(input.get<"parity">() ? input.get<"parity">()->view() : "");
         settings->set_rs485(input.get<"rs485">().value_or(false));
         if (!validSettings(*settings)) {

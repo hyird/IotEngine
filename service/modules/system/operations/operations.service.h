@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <optional>
 #include <set>
@@ -43,7 +44,7 @@ class OperationsService final {
         Snapshots snapshots;
         if (expectedWorkers != 0) {
             try {
-                snapshots = co_await loadSnapshots(context, expectedWorkers);
+                snapshots = co_await loadSnapshots(context, expectedWorkers, { "ready", "health" });
             } catch (...) {
                 // 无快照时仍返回可解析的 not_ready 响应。
             }
@@ -89,7 +90,7 @@ class OperationsService final {
             co_return fallbackMetrics();
         }
         try {
-            auto snapshots = co_await loadSnapshots(context, expectedWorkers);
+            auto snapshots = co_await loadSnapshots(context, expectedWorkers, { "metrics", "outbox_oldest_at_ms" });
             std::set<std::string, std::less<>> typeLines;
             std::string output;
             for (auto& snapshot : snapshots) {
@@ -134,14 +135,14 @@ class OperationsService final {
         }
     }
 
-    static ruvia::task<Snapshots> loadSnapshots(ruvia::context& context, std::size_t count) {
+    static ruvia::task<Snapshots> loadSnapshots(ruvia::context& context, std::size_t count, std::array<std::string_view, 2> fields) {
         const auto& identity = context.worker_state<std::optional<service::common::WorkerIdentity>>().value();
         auto snapshots = ruvia::redis(context).repository<entities::WorkerSnapshotEntity>();
         Snapshots result;
         result.reserve(count);
         for (std::size_t index = 0; index < count; ++index) {
             const auto snapshotId = service::message::worker_metrics::snapshotId(index, identity.instanceId);
-            result.emplace_back(co_await snapshots.find_by_id(snapshotId));
+            result.emplace_back(co_await snapshots.find_by_id(snapshotId, fields));
         }
         co_return result;
     }

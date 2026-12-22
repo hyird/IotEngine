@@ -16,6 +16,7 @@
 #include "service/common/live/live.message.h"
 #include "service/common/messaging/envelope.h"
 #include "service/common/messaging/redis_scope.h"
+#include "service/common/telemetry/latest.message.h"
 #include "service/common/telemetry/parsed.message.h"
 #include "service/common/telemetry/telemetry.message.h"
 #include "service/features/telemetry/latest/latest.processor.h"
@@ -190,6 +191,20 @@ ruvia::task<void> verifyLatest(const ruvia::redis_executor& redis) {
     co_await expectMessage(subscription, channel, "device-a");
     const auto replaced = ruvia::json_value::parse(co_await field(redis, service::message::telemetry::latestKey("device-a"), "sum")).value();
     require(replaced.get<ruvia::model_string>("value").take_value()->view() == "17", "a later publication at the same observation time did not replace the latest value");
+
+    // 普通采集点没有派生 value_text，仍须按原始数字文本写入，目录之外的点不应出现。
+    const auto latestKey = service::message::telemetry::latestKey("device-a");
+    (void)co_await redis.hset(latestKey, "_element_ids", R"({"counter":true,"level":true,"switch":true})", "switch", R"({"visible":false,"dataType":"BOOL","access":"rw","sort":4})");
+    auto raw = report("device-a", now + 7);
+    raw.valuesJson = R"({"values":{"counter":{"value":18446744073709551615},"level":{"value":1.230000000000000123e-20},"switch":{"value":false,"visible":true},"removed":{"value":2}}})";
+    co_await latest::update(redis, kChannels, { raw });
+    co_await expectMessage(subscription, channel, "device-a");
+    const auto counter = ruvia::parse_json<service::message::telemetry::LatestPoint>(co_await field(redis, latestKey, "counter")).value();
+    const auto level = ruvia::parse_json<service::message::telemetry::LatestPoint>(co_await field(redis, latestKey, "level")).value();
+    const auto flag = ruvia::parse_json<service::message::telemetry::LatestPoint>(co_await field(redis, latestKey, "switch")).value();
+    require(counter.get<"value">()->view() == R"("18446744073709551615")" && level.get<"value">()->view() == R"("1.230000000000000123e-20")", "non-derived values lost their original digits");
+    require(flag.get<"value">()->view() == R"("0")" && flag.get<"visible">() == false && flag.get<"access">()->view() == "rw" && flag.get<"sort">() == 4, "a report overrode configured visibility, access or BOOL type");
+    require(!(co_await redis.hget(latestKey, "removed")), "report restored an unconfigured point");
 
     // Due online deadline: claim, mark stale and publish the expired id once.
     (void)co_await redis.hset(service::message::telemetry::runtimeKey("device-a"), "online_until_ms", "1");

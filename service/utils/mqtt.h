@@ -7,6 +7,7 @@
 #include <string>
 #include <string_view>
 
+#include <ruvia/http_authority.h>
 #include <ruvia/utf8.h>
 
 #include "service/utils/network.h"
@@ -66,38 +67,23 @@ inline bool filtersOverlap(std::span<const std::string_view> left, std::span<con
 }
 
 inline BrokerAddress parseBroker(std::string_view url) {
-    BrokerAddress result;
-    std::string_view defaultPort;
-    if (url.starts_with("mqtts://")) {
-        result.tls = true;
-        defaultPort = "8883";
-        url.remove_prefix(8);
-    } else if (url.starts_with("mqtt://")) {
-        defaultPort = "1883";
-        url.remove_prefix(7);
-    } else {
+    const bool tls = url.starts_with("mqtts://");
+    if (!tls && !url.starts_with("mqtt://")) {
         throw std::invalid_argument("Broker 地址须使用 mqtt:// 或 mqtts://");
     }
+    url.remove_prefix(tls ? 8 : 7);
     if (url.ends_with('/')) {
         url.remove_suffix(1);
     }
-    if (url.empty() || url.find_first_of("/@?#\\ \t\r\n") != std::string_view::npos) {
-        throw std::invalid_argument("Broker 地址不能包含凭据、路径或查询参数");
+    const auto authority = ruvia::parse_http_authority(url, ruvia::http_authority_policy::endpoint);
+    if (!authority) {
+        throw std::invalid_argument("Broker 主机或端口无效");
     }
-    service::utils::network::HostPort parsed;
-    const auto error = service::utils::network::parseAuthority(url, defaultPort, parsed);
-    if (error == service::utils::network::AuthorityError::UnclosedIpv6) {
-        throw std::invalid_argument("Broker IPv6 地址无效");
-    }
-    if (error == service::utils::network::AuthorityError::InvalidPort) {
-        throw std::invalid_argument("Broker 端口须在 1 - 65535 之间");
-    }
-    if (error != service::utils::network::AuthorityError::None || !validText(parsed.host)) {
+    const auto host = service::utils::network::endpointHost(*authority);
+    if (!host) {
         throw std::invalid_argument("Broker 主机无效");
     }
-    result.host = std::move(parsed.host);
-    result.port = std::move(parsed.port);
-    return result;
+    return { tls, std::string(*host), std::to_string(authority->effective_port(tls ? 8883 : 1883).value()) };
 }
 
 inline void word(std::string& bytes, std::uint16_t value) {

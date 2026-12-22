@@ -2,6 +2,7 @@
 
 #include <bit>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <optional>
 #include <span>
@@ -19,19 +20,27 @@ namespace service::utils {
 
 using PayloadScalar = std::variant<std::string, double, bool>;
 
-inline std::vector<std::string_view> splitPayload(std::string_view input, std::string_view delimiter) {
+template <typename Visitor>
+inline void visitPayloadParts(std::string_view input, std::string_view delimiter, Visitor&& visitor) {
     if (delimiter.empty()) {
         throw std::invalid_argument("分隔符不能为空");
     }
-    std::vector<std::string_view> result;
     for (;;) {
         const auto position = input.find(delimiter);
-        result.push_back(input.substr(0, position));
+        visitor(input.substr(0, position));
         if (position == std::string_view::npos) {
-            return result;
+            return;
         }
         input.remove_prefix(position + delimiter.size());
     }
+}
+
+inline std::vector<std::string_view> splitPayload(std::string_view input, std::string_view delimiter) {
+    std::vector<std::string_view> result;
+    visitPayloadParts(input, delimiter, [&](std::string_view part) {
+        result.push_back(part);
+    });
+    return result;
 }
 
 inline std::size_t payloadIndex(std::string_view input) {
@@ -81,6 +90,13 @@ inline std::string payloadScalarText(const PayloadScalar& value) {
     return { buffer, parsed.ptr };
 }
 
+inline std::string payloadScalarText(PayloadScalar&& value) {
+    if (auto* text = std::get_if<std::string>(&value)) {
+        return std::move(*text);
+    }
+    return payloadScalarText(value);
+}
+
 inline std::string payloadScalarJson(const PayloadScalar& value) {
     if (const auto* text = std::get_if<std::string>(&value)) {
         return ruvia::to_json(ruvia::model_string(*text));
@@ -99,12 +115,12 @@ inline std::optional<double> payloadNumber(const PayloadScalar& value) {
     return text ? ruvia::parse_finite_float<double>(*text) : std::nullopt;
 }
 
-inline std::optional<PayloadScalar> convertPayloadValue(const PayloadScalar& input, std::string_view type) {
+inline std::optional<PayloadScalar> convertPayloadValue(PayloadScalar input, std::string_view type) {
     if (type == "STRING") {
-        return PayloadScalar{ payloadScalarText(input) };
+        return PayloadScalar{ payloadScalarText(std::move(input)) };
     }
     if (type == "BOOL") {
-        const auto text = payloadScalarText(input);
+        const auto text = payloadScalarText(std::move(input));
         if (text == "true" || text == "1") {
             return PayloadScalar{ true };
         }
@@ -129,114 +145,52 @@ inline std::optional<std::int64_t> payloadTimestamp(const PayloadScalar& value, 
         }
         return static_cast<std::int64_t>(ms);
     }
-    int zoneMinutes = 0;
-    if (timezone.size() == 6 && (timezone[0] == '+' || timezone[0] == '-') && timezone[3] == ':') {
-        const auto hours = ruvia::parse_integer<int>(timezone.substr(1, 2));
-        const auto minutes = ruvia::parse_integer<int>(timezone.substr(4, 2));
-        if (!hours || !minutes || *hours > 14 || *minutes > 59) {
-            return std::nullopt;
-        }
-        zoneMinutes = (*hours * 60 + *minutes) * (timezone[0] == '-' ? -1 : 1);
-    } else {
+    const auto* text = std::get_if<std::string>(&value);
+    if (!text || timezone.size() != 6 || (timezone[0] != '+' && timezone[0] != '-') || timezone[3] != ':') {
         return std::nullopt;
     }
-    const auto text = payloadScalarText(value);
-    const auto time = service::common::parseUtcTimestamp(text, zoneMinutes);
+    const auto hours = ruvia::parse_integer<unsigned>(timezone.substr(1, 2));
+    const auto minutes = ruvia::parse_integer<unsigned>(timezone.substr(4, 2));
+    if (!hours || !minutes || *hours > 14 || *minutes > 59) {
+        return std::nullopt;
+    }
+    const int zoneMinutes = static_cast<int>(*hours * 60 + *minutes) * (timezone[0] == '-' ? -1 : 1);
+    const auto time = service::common::parseUtcTimestampMicros(*text, zoneMinutes);
     if (!time) {
         return std::nullopt;
     }
-    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(time->time_since_epoch()).count();
-    if (text.size() > 20 && text[19] == '.') {
-        for (std::size_t i = 20, multiplier = 100; i < text.size() && multiplier && text[i] >= '0' && text[i] <= '9'; ++i, multiplier /= 10) {
-            ms += (text[i] - '0') * multiplier;
-        }
-    }
+    const auto ms = std::chrono::floor<std::chrono::milliseconds>(*time).time_since_epoch().count();
     return ms >= 0 && ms <= 253402300799999LL ? std::optional<std::int64_t>(ms) : std::nullopt;
 }
 
-inline std::vector<std::string> payloadRecords(std::string_view input, std::string_view format, std::string_view recordsPath, std::string_view recordDelimiter, std::size_t recordLength) {
-    std::vector<std::string> result;
-    if (format == "json") {
-        const auto parsed = ruvia::json_value::parse(input);
-        if (!parsed.has_value()) {
-            throw std::invalid_argument("JSON 无效或记录路径不存在");
-        }
-        const bool found = visitJsonField(parsed.value(), recordsPath, [&](const ruvia::json_value& records) {
-            if (records.is_array()) {
-                (void)records.for_each_element([&](const auto& record) {
-                    if (result.size() >= 256) {
-                        throw std::invalid_argument("单条消息最多 256 条设备记录");
-                    }
-                    result.emplace_back(record.view());
-                    return true;
-                });
-            } else {
-                result.emplace_back(records.view());
-            }
-        });
-        if (!found) {
-            throw std::invalid_argument("JSON 无效或记录路径不存在");
-        }
-    } else if (format == "text") {
-        for (const auto record : splitPayload(input, recordDelimiter)) {
-            if (record.empty()) {
-                continue;
-            }
-            if (result.size() >= 256) {
-                throw std::invalid_argument("单条消息最多 256 条设备记录");
-            }
-            result.emplace_back(record);
-        }
-    } else if (format == "binary") {
-        if (!recordLength) {
-            recordLength = input.size();
-        }
-        if (!recordLength || input.size() % recordLength || input.size() / recordLength > 256) {
-            throw std::invalid_argument("二进制记录长度不匹配");
-        }
-        for (std::size_t i = 0; i < input.size(); i += recordLength) {
-            result.emplace_back(input.substr(i, recordLength));
-        }
-    } else {
-        throw std::invalid_argument("负载格式无效");
-    }
-    return result;
-}
-
+// A record borrows its token or bytes for the duration of field extraction.
 class PayloadRecord {
   public:
-    PayloadRecord(std::string_view input, std::string_view format, std::string_view delimiter)
-        : input_(input), format_(format) {
-        if (format == "json") {
-            auto parsed = ruvia::json_value::parse(input);
-            if (!parsed.has_value()) {
-                throw std::invalid_argument("JSON 无效");
-            }
-            json_.emplace(std::move(parsed).value().take_owned());
-        }
-        if (format == "text") {
-            columns_ = splitPayload(input, delimiter);
-        }
-    }
+    explicit PayloadRecord(const ruvia::json_value& json) : json_(&json) {}
+
+    PayloadRecord(ruvia::json_value&&) = delete;
+
+    explicit PayloadRecord(std::string_view bytes) : input_(bytes) {}
+
+    PayloadRecord(std::string_view text, std::string_view delimiter) : columns_(splitPayload(text, delimiter)) {}
 
     std::optional<PayloadScalar> field(std::string_view selector) const {
-        if (format_ == "json") {
-            if (!json_) {
-                return std::nullopt;
-            }
+        if (json_) {
             std::optional<PayloadScalar> result;
             visitJsonField(*json_, selector, [&](const ruvia::json_value& value) {
                 if (value.is_string()) {
-                    result.emplace((*value.get<ruvia::model_string>()).take_string());
+                    if (auto text = value.get<ruvia::model_string>()) {
+                        result.emplace(std::move(*text).take_string());
+                    }
                 } else if (value.is_boolean()) {
-                    result.emplace(*value.get<bool>());
+                    result = value.get<bool>();
                 } else if (value.is_number()) {
-                    result.emplace(*value.get<double>());
+                    result = value.get<double>();
                 }
             });
             return result;
         }
-        if (format_ == "text") {
+        if (!columns_.empty()) {
             const auto index = payloadIndex(selector);
             return index < columns_.size() ? std::optional(PayloadScalar{ std::string(columns_[index]) }) : std::nullopt;
         }
@@ -269,9 +223,76 @@ class PayloadRecord {
     }
 
   private:
-    std::string_view input_, format_;
-    std::optional<ruvia::json_value> json_;
+    const ruvia::json_value* json_ = nullptr;
+    std::string_view input_;
     std::vector<std::string_view> columns_;
+};
+
+// One borrowed payload per publication. All matching subscriptions and command
+// responses share its lazy JSON index, including the result of a failed parse.
+class PayloadMessage {
+  public:
+    explicit PayloadMessage(std::string_view input) : input_(input) {}
+
+    const ruvia::json_value& json(const char* error = "JSON 无效") & {
+        if (!parsed_) {
+            parsed_.emplace(ruvia::json_value::parse(input_));
+        }
+        if (!*parsed_) {
+            throw std::invalid_argument(error);
+        }
+        return **parsed_;
+    }
+
+    template <typename Visitor>
+    void visitRecords(std::string_view format, std::string_view recordsPath, std::string_view recordDelimiter, std::size_t recordLength, std::string_view delimiter, Visitor&& visitor) {
+        constexpr std::size_t maxRecords = 256;
+        std::size_t count = 0;
+        const auto emit = [&](const PayloadRecord& record) {
+            if (++count > maxRecords) {
+                throw std::invalid_argument("单条消息最多 256 条设备记录");
+            }
+            visitor(record);
+        };
+        if (format == "json") {
+            constexpr auto invalid = "JSON 无效或记录路径不存在";
+            const bool found = visitJsonField(json(invalid), recordsPath, [&](const ruvia::json_value& records) {
+                if (records.is_array()) {
+                    (void)records.for_each_element([&](const ruvia::json_value& record) {
+                        emit(PayloadRecord(record));
+                        return true;
+                    });
+                } else {
+                    emit(PayloadRecord(records));
+                }
+            });
+            if (!found) {
+                throw std::invalid_argument(invalid);
+            }
+        } else if (format == "text") {
+            visitPayloadParts(input_, recordDelimiter, [&](std::string_view row) {
+                if (!row.empty()) {
+                    emit(PayloadRecord(row, delimiter));
+                }
+            });
+        } else if (format == "binary") {
+            if (!recordLength) {
+                recordLength = input_.size();
+            }
+            if (!recordLength || input_.size() % recordLength || input_.size() / recordLength > maxRecords) {
+                throw std::invalid_argument("二进制记录长度不匹配");
+            }
+            for (std::size_t i = 0; i < input_.size(); i += recordLength) {
+                visitor(PayloadRecord(input_.substr(i, recordLength)));
+            }
+        } else {
+            throw std::invalid_argument("负载格式无效");
+        }
+    }
+
+  private:
+    std::string_view input_;
+    std::optional<decltype(ruvia::json_value::parse(input_))> parsed_;
 };
 
 inline void writeBinaryPayloadField(std::string& output, std::vector<bool>& occupied, std::string_view selector, const PayloadScalar& input) {

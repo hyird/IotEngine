@@ -50,9 +50,6 @@
 namespace service::edge::projection {
 namespace {
 
-RUVIA_MODEL(ExternalIoChannelCapability, RUVIA_REQUIRED_FIELD(channel, ruvia::model_string), RUVIA_REQUIRED_FIELD(kind, ruvia::model_string), RUVIA_REQUIRED_FIELD(available, bool), RUVIA_REQUIRED_FIELD(controllable, bool));
-RUVIA_MODEL(ExternalIoCapability, RUVIA_REQUIRED_FIELD(supported, bool), RUVIA_REQUIRED_FIELD(channels, ruvia::model_array<ExternalIoChannelCapability>));
-
 std::string_view simState(pb::ModemSimState state) {
     switch (state) {
         case pb::MODEM_SIM_READY:
@@ -121,8 +118,8 @@ ruvia::db_expr bridgePorts(const google::protobuf::RepeatedPtrField<std::string>
 }
 
 ruvia::db_expr unsupportedExternalIo() {
-    ExternalIoCapability io;
-    io.set<"supported">(false).set<"channels">(ruvia::model_array<ExternalIoChannelCapability>{});
+    message::edge::ExternalIoCapability io;
+    io.set<"supported">(false).set<"channels">(ruvia::model_array<message::edge::ExternalIoChannelCapability>{});
     return ruvia::db_expr::value(ruvia::to_json(io)).cast(ruvia::db_data_type::jsonb);
 }
 
@@ -446,8 +443,8 @@ ruvia::task<void> NodeSnapshotProjection::saveCapabilities(
         }
         // Firmware without the level field reports 0: derived support means level 1.
         const std::int64_t derivedLevel = report.supports_derived_points() ? (std::max)(report.derived_function_level(), std::uint32_t{ service::utils::Expression::kBasicFunctionLevel }) : 0;
-        ExternalIoCapability io;
-        ruvia::model_array<ExternalIoChannelCapability> channels;
+        message::edge::ExternalIoCapability io;
+        ruvia::model_array<message::edge::ExternalIoChannelCapability> channels;
         std::set<std::string> channelNames;
         if (report.external_io_channels_size() > 15) {
             throw std::runtime_error("too many external IO channels");

@@ -1,5 +1,6 @@
 #include "service/modules/protocol/validation/validation.service.h"
 
+#include <optional>
 #include <set>
 #include <string_view>
 
@@ -16,6 +17,24 @@ namespace internal {
 namespace {
 
 constexpr std::string_view kStorageIntervalRetired = "配置不允许 storageInterval，请使用 storageIntervalSeconds";
+
+RUVIA_MODEL(RetiredPointConversion, RUVIA_OPTIONAL_FIELD(scale, ruvia::json_value, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(offset, ruvia::json_value, RUVIA_NULLABLE));
+
+// 非数组或非对象元素由所属协议判断；退役字段即使为 null 也不允许。
+void validateNativePoints(const std::optional<ruvia::json_value>& points) {
+    if (!points) {
+        return;
+    }
+    (void)points->for_each_element([](const ruvia::json_value& point) {
+        if (point.is_object()) {
+            const auto fields = ruvia::from_json<RetiredPointConversion>(point);
+            if (!fields || fields->is_present<"scale">() || fields->is_present<"offset">()) {
+                fail("原生点位不支持倍率和偏移，请使用派生值表达式");
+            }
+        }
+        return true;
+    });
+}
 
 void validateDeviceParameterDefinitions(const ruvia::model_array<DeviceParameterDefinition>& definitions) {
     if (definitions.size() > 256) {
@@ -61,12 +80,10 @@ void validateCommonFields(const ruvia::json_value& config, bool complete) {
     if (!config.is_object()) {
         fail("config 必须是对象");
     }
-    for (const auto field : { "registers", "areas", "points" }) {
-        if (const auto points = config.get<ruvia::json_value>(field).take_value(); points && !nativePointsWithoutConversion(*points)) {
-            fail("原生点位不支持倍率和偏移，请使用派生值表达式");
-        }
-    }
     const auto common = parseConfig<ProtocolConfigCommon>(config, { { "storageInterval", kStorageIntervalRetired }, { "storagePolicy", kStoragePolicyInvalid.view() }, { "deviceParameters", "固有属性请在设备管理中配置" } }, "config 必须是对象");
+    validateNativePoints(common.get<"registers">());
+    validateNativePoints(common.get<"areas">());
+    validateNativePoints(common.get<"points">());
     if (common.is_present<"storageInterval">()) {
         fail(kStorageIntervalRetired);
     }

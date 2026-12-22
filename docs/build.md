@@ -170,6 +170,8 @@ SQL 实体使用 `column<"字段">()` 构造条件和赋值，纯列名通过 `c
 `event_loop_ref::submit()` 返回提交结果，接受后提取 `root_task`，完成或异常通过 `std::move(task).take_value()` 消费。应用通过 `set_workers(config)` 配置 Worker 数量，`worker_refs()` 取得 Worker 列表，并显式安装进程信号处理。Worker 内合并唤醒与单次完成通知通过 `service/infra/worker/` 的 `WakeLatch` / `makeWorkerCompletion`（基于公开 `ruvia::pool_lease_scheduler`）实现，不再使用已移除的 `channel` / `one_shot`。
 JWT 通过 `verify_jwt_claims` 校验签名和自定义字段；失败保持既有认证错误契约。固件上传通过 `context::body_stream()` 分块读取；媒体 POST 用 `read_body()` 获取正文。HTTP 客户端通过 `send()`、`bytes()` 和 `body().pipe_to()` 的结果判断发送、缓冲读取和流式转发是否成功。WebSocket 升级后，处理器接收 `upgraded_context&` 与 `websocket&`，继续在接入 Worker 上复核权限。
 
+`PUBLIC_IP_ENDPOINT` 和 MQTT Broker URL 中的 IPv6 地址须加方括号。显式端口须为 1–65535 的十进制整数，不能留空或带前导零。升级前请将 `mqtt://broker.example:01883` 这类地址改为 `mqtt://broker.example:1883`。
+
 `PUBLIC_IP_ENDPOINT`、开放接入 Webhook 与 MQTT 推送在连接前逐个校验 DNS 解析地址。默认禁止私网、回环、CGNAT 和 IPv6 ULA；内网部署须显式设置 `IOT_ALLOW_PRIVATE_OUTBOUND=true`。此开关不放行未指定地址、链路本地或组播地址。Webhook 不跟随重定向。自定义请求头不得重名（忽略大小写），值不得含制表符。
 
 认证入口拒绝重复凭证。Edge 调试 WebSocket 单条消息上限为 64 KiB，分片合并或解压后超限以 `1009` 断开。调试信封拒绝未知字段和重复字段。

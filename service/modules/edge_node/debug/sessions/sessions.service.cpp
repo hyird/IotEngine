@@ -18,6 +18,7 @@
 #include <ruvia/db_pg_repository.h>
 #include <ruvia/db_query.h>
 #include <ruvia/db_repository.h>
+#include <ruvia/lane_lease.h>
 #include <ruvia/operation_options.h>
 #include <ruvia/redis_executor.h>
 #include <ruvia/worker_timer.h>
@@ -82,6 +83,10 @@ namespace service::edge_node {
 using Type = ruvia::db_data_type;
 
 namespace {
+
+// Only large envelopes need the indexed wire span: escapes and whitespace
+// inside the command count against the limit, the surrounding session does not.
+RUVIA_MODEL(SerialCommandWire, RUVIA_REQUIRED_FIELD(id, ruvia::model_string), RUVIA_REQUIRED_FIELD(sessionId, ruvia::model_string), RUVIA_REQUIRED_FIELD(command, ruvia::json_object));
 
 template <typename Fill = void (*)(service::message::serial_debug::Request&)>
 ruvia::task<std::string> serialOperation(
@@ -317,15 +322,18 @@ ruvia::task<debug::EventResult> DebugSessionService::openSerial(debug::EventCont
     std::rethrow_exception(failure);
 }
 
-ruvia::task<debug::EventResult> DebugSessionService::sendSerialCommand(debug::EventContext& c, const NodeSerialCommandInput& body) {
-    auto command = c.request.data.get<ruvia::json_value>("command").take_value();
-    if (!command || command->view().size() > 4096) {
-        throw debug::EventError(10001, "串口指令过大");
+ruvia::task<debug::EventResult> DebugSessionService::sendSerialCommand(debug::EventContext& c, NodeSerialCommandInput&& body) {
+    constexpr std::size_t maxCommandBytes = 4096;
+    if (c.request.data.view().size() > maxCommandBytes) {
+        const auto wire = ruvia::from_json<SerialCommandWire>(c.request.data);
+        if (!wire || wire->get<"command">().view().size() > maxCommandBytes) {
+            throw debug::EventError(10001, "串口指令过大");
+        }
     }
     const auto session = serialSession(c, body.get<"id">().view(), body.get<"sessionId">().view());
     c.bindLifetime(session->lifetime);
-    (void)co_await serialOperation(c, session->node, session->id, session->connection, "serial-command", [&command](service::message::serial_debug::Request& request) {
-        request.set<"command">(std::move(*command));
+    (void)co_await serialOperation(c, session->node, session->id, session->connection, "serial-command", [&body](service::message::serial_debug::Request& request) {
+        request.set<"command">(std::move(body).take<"command">());
     });
     co_return debug::EventResult{};
 }
@@ -435,24 +443,23 @@ ruvia::task<debug::EventResult> DebugSessionService::terminalEvents(debug::Event
 
 ruvia::task<debug::EventResult> DebugSessionService::writeTerminal(debug::EventContext& c, const TerminalWriteInput& body) {
     const auto session = terminalSession(c, body);
-    if (session->writing) {
-        throw debug::EventError(kTerminalConflictErrorCode, "上一笔终端输入尚未确认");
-    }
-    session->writing = true;
     std::exception_ptr failure;
-    try {
-        co_await writeTerminalInput(c, *session, body.get<"content">().view());
-    } catch (...) {
-        failure = std::current_exception();
+    {
+        const ruvia::lane_lease writing{ session->writing };
+        if (!writing) {
+            throw debug::EventError(kTerminalConflictErrorCode, "上一笔终端输入尚未确认");
+        }
+        try {
+            co_await writeTerminalInput(c, *session, body.get<"content">().view());
+            co_return debug::EventResult{};
+        } catch (...) {
+            failure = std::current_exception();
+        }
     }
-    session->writing = false;
-    if (failure) {
-        session->lifetime.request_stop();
-        c.stop = {};
-        co_await releaseResource(c, "terminal:" + session->id, *session);
-        std::rethrow_exception(failure);
-    }
-    co_return debug::EventResult{};
+    session->lifetime.request_stop();
+    c.stop = {};
+    co_await releaseResource(c, "terminal:" + session->id, *session);
+    std::rethrow_exception(failure);
 }
 
 ruvia::task<debug::EventResult> DebugSessionService::resizeTerminal(debug::EventContext& c, const TerminalResizeInput& body) {

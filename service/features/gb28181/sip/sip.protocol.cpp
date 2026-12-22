@@ -1,6 +1,5 @@
 #include "service/features/gb28181/sip/sip.protocol.h"
 
-#include <algorithm>
 #include <array>
 #include <cctype>
 #include <charconv>
@@ -15,6 +14,7 @@
 #include <unordered_map>
 
 #include <ruvia/binary_text_encoding.h>
+#include <ruvia/borrowed_text.h>
 #include <ruvia/crypto.h>
 #include <ruvia/decimal_text.h>
 
@@ -115,20 +115,51 @@ std::optional<std::int64_t> nonceTimestamp(std::string_view nonce, std::string_v
     return timestamp;
 }
 
-std::string trim(std::string value) {
-    const auto notSpace = [](unsigned char c) {
-        return !std::isspace(c);
-    };
-    value.erase(value.begin(), std::find_if(value.begin(), value.end(), notSpace));
-    value.erase(std::find_if(value.rbegin(), value.rend(), notSpace).base(), value.end());
+std::string_view trim(std::string_view value) {
+    while (!value.empty() && std::isspace(static_cast<unsigned char>(value.front()))) {
+        value.remove_prefix(1);
+    }
+    while (!value.empty() && std::isspace(static_cast<unsigned char>(value.back()))) {
+        value.remove_suffix(1);
+    }
     return value;
 }
 
-std::string lower(std::string value) {
-    std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) {
-        return static_cast<char>(std::tolower(c));
-    });
-    return value;
+std::string_view takeLine(std::string_view& lines) {
+    const auto end = lines.find('\n');
+    auto line = lines.substr(0, end);
+    lines.remove_prefix(end == std::string_view::npos ? lines.size() : end + 1);
+    if (line.ends_with('\r')) {
+        line.remove_suffix(1);
+    }
+    return line;
+}
+
+// Framing and decoding must agree on both spellings and duplicate lengths.
+// While framing, inspect the borrowed head without materializing any fields.
+std::optional<std::size_t> parseFields(std::string_view lines, std::size_t implicitLength, SipMessage* message) {
+    std::optional<std::size_t> contentLength;
+    while (!lines.empty()) {
+        const auto line = takeLine(lines);
+        const auto colon = line.find(':');
+        if (colon == std::string_view::npos) {
+            continue;
+        }
+        const auto name = trim(line.substr(0, colon));
+        const auto value = trim(line.substr(colon + 1));
+        if (ruvia::http_ascii_equals_ignore_case(name, "Content-Length") ||
+            ruvia::http_ascii_equals_ignore_case(name, "l")) {
+            const auto parsed = ruvia::parse_integer<std::size_t>(value);
+            if (!parsed || (contentLength && *contentLength != *parsed)) {
+                return std::nullopt;
+            }
+            contentLength = parsed;
+        }
+        if (message) {
+            message->headers[ruvia::http_ascii_lowercase(name)].assign(value);
+        }
+    }
+    return contentLength.value_or(implicitLength);
 }
 
 std::string sipUriHost(std::string_view host) {
@@ -230,21 +261,20 @@ DigestAuth::verifyRegister(const SipMessage& message, const std::string& realm, 
     };
 }
 
-std::optional<SipMessage> SipMessage::parse(const std::string& raw) {
+std::optional<std::size_t> SipMessage::tcpBodyLength(std::string_view head) {
+    takeLine(head);
+    return parseFields(head, 0, nullptr);
+}
+
+std::optional<SipMessage> SipMessage::parse(std::string_view raw) {
     const auto headerEnd = raw.find("\r\n\r\n");
-    if (headerEnd == std::string::npos) {
+    if (headerEnd == std::string_view::npos) {
         return std::nullopt;
     }
 
     SipMessage message;
-
-    std::istringstream lines(raw.substr(0, headerEnd));
-    if (!std::getline(lines, message.startLine)) {
-        return std::nullopt;
-    }
-    if (!message.startLine.empty() && message.startLine.back() == '\r') {
-        message.startLine.pop_back();
-    }
+    auto lines = raw.substr(0, headerEnd);
+    message.startLine.assign(takeLine(lines));
 
     std::istringstream start(message.startLine);
     if (message.startLine.rfind("SIP/2.0", 0) == 0) {
@@ -271,30 +301,8 @@ std::optional<SipMessage> SipMessage::parse(const std::string& raw) {
         return std::nullopt;
     }
 
-    std::optional<std::size_t> contentLength;
-    std::string line;
-    while (std::getline(lines, line)) {
-        if (!line.empty() && line.back() == '\r') {
-            line.pop_back();
-        }
-        const auto colon = line.find(':');
-        if (colon == std::string::npos) {
-            continue;
-        }
-        auto name = lower(trim(line.substr(0, colon)));
-        auto value = trim(line.substr(colon + 1));
-        if (name == "content-length" || name == "l") {
-            const auto parsed = ruvia::parse_integer<std::size_t>(value);
-            if (!parsed || (contentLength && *contentLength != *parsed)) {
-                return std::nullopt;
-            }
-            contentLength = parsed;
-        }
-        message.headers[name] = value;
-    }
-
-    const auto body = std::string_view(raw).substr(headerEnd + 4);
-    if (contentLength && body.size() != *contentLength) {
+    const auto body = raw.substr(headerEnd + 4);
+    if (parseFields(lines, body.size(), &message) != body.size()) {
         return std::nullopt;
     }
     message.body.assign(body);
@@ -303,8 +311,7 @@ std::optional<SipMessage> SipMessage::parse(const std::string& raw) {
 }
 
 std::string SipMessage::header(const std::string& name) const {
-    auto key = lower(name);
-    const auto iter = headers.find(key);
+    const auto iter = headers.find(ruvia::http_ascii_lowercase(name));
     if (iter == headers.end()) {
         return {};
     }

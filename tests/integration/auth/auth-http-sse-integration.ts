@@ -1,16 +1,16 @@
-import { sharedChannel } from '../../fixtures/redis/redis_channel.fixture';
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import { apiBase, databaseUrl, redisUrl } from '../../fixtures/integration/architecture-fixture';
-import {
-    openSnapshotSubscription,
-    type SnapshotSubscription,
-} from '../../fixtures/live/sse-fixture';
 import {
     ADMIN_USER_ID,
     ensureAuthSession,
     signAccessToken,
 } from '../../fixtures/integration/integration-helpers-fixture';
+import {
+    openSnapshotSubscription,
+    type SnapshotSubscription,
+} from '../../fixtures/live/sse-fixture';
+import { sharedChannel } from '../../fixtures/redis/redis_channel.fixture';
 
 const sql = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
@@ -166,6 +166,19 @@ try {
     });
     const [user] = await sql`SELECT id FROM sys_user WHERE username=${tag}`;
     await ensureAuthSession(sql, user.id);
+    const grants = `/v1/auth/grants?resource_type=device&resource_id=${tag}`;
+    assert.deepEqual((await request('GET', grants)).data, []);
+    await request('GET', grants, undefined, token(user.id), 403);
+    for (const path of [
+        `${grants}&resource_type=device`,
+        `${grants}&resource_id=another`,
+        '/v1/auth/grants?resource_type=device',
+        '/v1/auth/grants?resource_type=device&resource_id=',
+        `/v1/auth/grants?resource_type=device&resource_id=${'a'.repeat(129)}`,
+    ]) {
+        await request('GET', path, undefined, token(admin), 400);
+    }
+    await request('GET', `${grants}&resource_id=another`, undefined, token(user.id, -60), 401);
     const login = (
         await request('POST', '/v1/auth/login', { username: tag, password: 'local-sse-password' })
     ).data;

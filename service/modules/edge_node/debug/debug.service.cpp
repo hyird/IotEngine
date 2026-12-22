@@ -2,6 +2,7 @@
 
 #include <any>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <memory>
@@ -31,6 +32,21 @@ namespace service::edge_node {
 namespace {
 
 RUVIA_MODEL(ErrorEnvelope, RUVIA_REQUIRED_FIELD(id, ruvia::model_string), RUVIA_REQUIRED_FIELD(error, service::common::ErrorResponse));
+
+class WriteSlot final {
+  public:
+    WriteSlot(ruvia::pool_lease_scheduler& scheduler, std::size_t slot) noexcept
+        : scheduler_(scheduler), slot_(slot) {}
+
+    WriteSlot(const WriteSlot&) = delete;
+    WriteSlot& operator=(const WriteSlot&) = delete;
+
+    ~WriteSlot() { scheduler_.release(slot_); }
+
+  private:
+    ruvia::pool_lease_scheduler& scheduler_;
+    std::size_t slot_;
+};
 
 const service::middleware::AuthPort& debugAuth(ruvia::upgraded_context& context) {
     const auto& auth = service::middleware::authPort(context);
@@ -72,7 +88,7 @@ ruvia::task<debug::EventResult> DebugService::authenticateDebugConnection(debug:
 }
 
 DebugConnection::DebugConnection(ruvia::upgraded_context& context, ruvia::websocket& socket, const debug::EventRegistry<debug::EventContext>& registry)
-    : context_(context), socket_(socket), writeFinished_(context.worker()), authWake_(context.worker()), tasks_(context.worker()), stop_({ context.stop_token(), tasks_.token() }),
+    : context_(context), socket_(socket), writes_(1, context.worker()), authWake_(context.worker()), tasks_(context.worker()), stop_({ context.stop_token(), tasks_.token() }),
       registry_(registry),
       identity_{ service::infra::nextUuidV7(context.worker_state<service::common::UuidV7State>()) } {}
 
@@ -105,11 +121,12 @@ ruvia::task<void> DebugConnection::run() {
             authWake_.notify();
         }
     );
+    const auto stop = stop_.token();
     while (!authWatcher->confirmed()) {
-        if (stop_.token().stop_requested()) {
+        if (stop.stop_requested()) {
             co_return;
         }
-        const auto status = co_await authConfirm.wait({ .stop_token_ = stop_.token() });
+        const auto status = co_await authConfirm.wait({ .stop_token_ = stop });
         if (status != ruvia::wait_status::value) {
             co_return;
         }
@@ -117,9 +134,9 @@ ruvia::task<void> DebugConnection::run() {
     bool malformed = false;
     try {
         tasks_.spawn(watchResourceAuthorization(authConfirm, *authWatcher));
-        while (!closing_) {
-            auto frame = co_await socket_.read();
-            if (!frame || closing_) {
+        while (!stop.stop_requested()) {
+            auto frame = co_await socket_.read({ .stop_token_ = stop });
+            if (!frame || stop.stop_requested()) {
                 break;
             }
             if (!frame->is_text()) {
@@ -129,8 +146,10 @@ ruvia::task<void> DebugConnection::run() {
             co_await accept(debug::Request::parse(frame->text()));
         }
     } catch (const std::exception& error) {
-        LOG_DEBUG << "edge debug connection closed after invalid frame: " << error.what();
-        malformed = true;
+        if (!stop.stop_requested()) {
+            LOG_DEBUG << "edge debug connection closed after invalid frame: " << error.what();
+            malformed = true;
+        }
     }
     co_await close({ .code_ = malformed ? ruvia::websocket_close_code(1002) : ruvia::websocket_close_status::normal_closure, .reason_ = "debug session ended" });
     try {
@@ -150,15 +169,19 @@ ruvia::task<void> DebugConnection::close(ruvia::websocket_close_options options)
         operation->stop.request_stop();
     }
     tasks_.request_stop();
-    while (writing_) {
-        co_await writeFinished_.wait();
-    }
-    // The protocol layer has already sent Close for rejected frames (including 1009).
-    if (socket_.termination() != ruvia::websocket_termination::none) {
-        co_return;
-    }
     try {
-        co_await socket_.close(options);
+        // Close queues behind the active frame, never behind a cancelled reply.
+        // If the Worker is stopping, run() still joins the outstanding writer.
+        const auto slot = co_await writes_.acquire();
+        (void)writes_.close();
+        if (!slot.has_value()) {
+            co_return;
+        }
+        const WriteSlot held(writes_, slot.value());
+        // The protocol layer already sent Close for rejected frames (including 1009).
+        if (socket_.termination() == ruvia::websocket_termination::none) {
+            co_await socket_.close(options);
+        }
     } catch (const std::exception& error) {
         LOG_DEBUG << "edge debug connection close handshake failed: " << error.what();
         socket_.abort();
@@ -166,24 +189,19 @@ ruvia::task<void> DebugConnection::close(ruvia::websocket_close_options options)
 }
 
 ruvia::task<void> DebugConnection::reply(std::string wire, ruvia::stop_token stop) {
-    // Reauthentication can cancel a queued reply. Never interrupt a partial
-    // frame: Ruvia shares one write lane between replies and the close handshake.
-    while (writing_ && !closing_ && !stop.stop_requested()) {
-        co_await writeFinished_.wait();
+    if (!stop.has_state()) {
+        stop = stop_.token();
     }
-    if (closing_ || stop.stop_requested()) {
+    const auto slot = co_await writes_.acquire({ .stop_token_ = stop });
+    if (!slot.has_value()) {
         co_return;
     }
-    writing_ = true;
-    try {
+    const WriteSlot held(writes_, slot.value());
+    // A handoff may precede cancellation but resume after it. Once started,
+    // the frame must finish: passing this token to text() could abort the socket.
+    if (!closing_ && !stop.stop_requested()) {
         co_await socket_.text(std::move(wire));
-    } catch (...) {
-        writing_ = false;
-        writeFinished_.notify();
-        throw;
     }
-    writing_ = false;
-    writeFinished_.notify();
 }
 
 ruvia::task<void> DebugConnection::reject(std::string_view id, std::int64_t code, std::string_view message, ruvia::stop_token stop) {

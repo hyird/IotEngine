@@ -218,7 +218,18 @@ try {
     );
     for (const [event, code] of Object.entries(expected))
         assert.equal(answers.get(sent[event]), code, event);
-    anonymous.close();
+    let closeCode: number | undefined;
+    anonymous.onclose = (event) => {
+        closeCode = event.code;
+    };
+    for (let i = 0; i < 32; ++i) {
+        anonymous.send(
+            JSON.stringify({ id: crypto.randomUUID(), event: 'edge.serial.open', data: {} })
+        );
+    }
+    anonymous.send(new Uint8Array([0]));
+    await until(async () => closeCode !== undefined, 'debug replies blocked the close handshake');
+    assert.equal(closeCode, 1002, 'a data write raced the debug protocol close');
     const sessionId = (
         await channel.request<{ id: string }>('edge.serial.open', { id: node, path: '/dev/ttyS1' })
     ).id;
@@ -343,7 +354,12 @@ try {
         'event cursor replayed old serial data'
     );
     assert.equal(connections, 1, 'serial control and events opened more than one connection');
-    await sendCommand({ action: 'monitor', requestId: 4 });
+    // Monitor ignores parity. Pad this known field to exercise the nested
+    // command limit independently of the larger request and session envelope.
+    const monitor = { action: 'monitor', requestId: 4, parity: '' };
+    monitor.parity = 'x'.repeat(4096 - JSON.stringify(monitor).length);
+    await rejected(sendCommand({ ...monitor, parity: monitor.parity + 'x' }), 10001);
+    await sendCommand(monitor);
     await until(async () => commands.some((c) => c.get(2) === 4n), 'resume not delivered');
     emit('state', 4, false);
     await until(

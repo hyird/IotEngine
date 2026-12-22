@@ -21,6 +21,7 @@
 #include <ruvia/decimal_text.h>
 #include <ruvia/model_json.h>
 
+#include "service/common/telemetry/parsed.message.h"
 #include "service/features/collector/collector.config.h"
 #include "service/features/collector/collector.types.h"
 #include "service/features/collector/mqtt/mqtt.types.h"
@@ -69,17 +70,14 @@ class AcquisitionCycle final {
         auto& combined = collected_->parsed;
         combined.rawPayloads.insert(combined.rawPayloads.end(), response.parsed.rawPayloads.begin(), response.parsed.rawPayloads.end());
         combined.rawPacketIds.insert(combined.rawPacketIds.end(), response.parsed.rawPacketIds.begin(), response.parsed.rawPacketIds.end());
-        const auto report = ruvia::json_value::parse(response.parsed.valuesJson);
+        const auto report = ruvia::parse_json<message::PointReport>(response.parsed.valuesJson);
         if (!report) {
             throw std::invalid_argument("invalid acquisition values");
         }
-        const auto points = report->get<ruvia::json_value>("values").take_value();
-        if (!points || !points->for_each_field([&](std::string_view id, const ruvia::json_value& point) {
-                values_.insert_or_assign(id, point);
-                return true;
-            })) {
-            throw std::invalid_argument("invalid acquisition values");
-        }
+        (void)report->get<"values">().for_each_field([&](std::string_view id, const ruvia::json_value& point) {
+            values_.insert_or_assign(id, point);
+            return true;
+        });
         response.kind = ProtocolActionKind::ObserveParsed;
         actions.push_back(std::move(response));
     }

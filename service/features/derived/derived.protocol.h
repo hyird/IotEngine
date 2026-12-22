@@ -26,7 +26,6 @@ namespace service::derived {
 [[nodiscard]] std::string_view derivedDataType(const common::DerivedPoint& point);
 [[nodiscard]] bool derivedIntegerType(std::string_view type);
 [[nodiscard]] bool hasExtendedDerivedOutput(const common::DerivedPoint& point);
-[[nodiscard]] unsigned derivedFunctionLevel(const ruvia::json_value& capability);
 [[nodiscard]] common::DerivedFunctionRequirements derivedFunctionRequirements(const common::DerivedPoint& point, unsigned level);
 
 using DerivedScalar = std::variant<bool, std::int64_t, std::uint64_t, double>;

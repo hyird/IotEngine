@@ -77,18 +77,18 @@ class VpnController final {
 
     ruvia::task<ruvia::http_response> desktopCreatePeer(ruvia::context& c, const VpnDesktopPeerBody& body) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_return c.json(service::common::jsonResponse(co_await VpnDesktopService::enroll(request, body)));
+        co_return c.json(service::common::dataResponse(co_await VpnDesktopService::enroll(request, body)));
     }
 
     ruvia::task<ruvia::http_response> desktopUpdatePeer(ruvia::context& c, const VpnIdParams& params, const VpnDesktopSelectionBody& body) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_return c.json(service::common::jsonResponse(co_await VpnDesktopService::updateSelection(request, params.get<"id">().view(), body)));
+        co_return c.json(service::common::dataResponse(co_await VpnDesktopService::updateSelection(request, params.get<"id">().view(), body)));
     }
 
     ruvia::task<ruvia::http_response> desktopPeerConfig(ruvia::context& c, const VpnIdParams& params) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         auto config = co_await VpnDesktopConfigService::config(request, params.get<"id">().view());
-        co_return c.json(service::common::jsonResponse(std::move(config.document)));
+        co_return c.json(service::common::dataResponse(std::move(config.document)));
     }
 
     ruvia::task<void> desktopPeerConfigEvents(ruvia::context& c, const VpnIdParams& params) {

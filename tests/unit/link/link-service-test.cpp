@@ -81,6 +81,31 @@ void verifyMqttTargetPasswordEncryptionAndMasking() {
     require(masked.get<"targets">()->front().get<"mqtt">()->get<"hasPassword">() == true, "long MQTT passwords must remain visible only as presence flags");
 }
 
+void verifyTargetHosts() {
+    using namespace service::link;
+    ruvia::model_array<LinkTargetBody> targets;
+    auto& target = targets.emplace_back();
+    target.set<"id">("broker").set<"name">("broker").set<"port">(1883);
+    target.ensure<"mqtt">().set<"clientId">("collector");
+    const auto accepts = [&](std::string_view protocol, std::string_view host) {
+        target.set<"ip">(host);
+        try {
+            LinkTargetService::validateConfiguration("TCP Client", protocol, "", 0, targets);
+            return true;
+        } catch (const service::common::HttpError& error) {
+            require(error.view().status().value() == 400 && error.view().code() == "15003", "invalid host returned an unexpected error");
+            return false;
+        }
+    };
+    for (const auto host : { "localhost", "broker-1.example.", "192.0.2.1", "2001:db8::1" }) {
+        require(accepts("MQTT", host), "valid MQTT host rejected");
+    }
+    for (const auto host : { "broker..example", "-bad.example", "host-.", "bad_name", "999.10.0.1", "[::1]", "host:1883" }) {
+        require(!accepts("MQTT", host), "malformed MQTT host accepted");
+    }
+    require(accepts("Modbus", "192.0.2.1") && !accepts("Modbus", "host.example") && !accepts("Modbus", "::1"), "non-MQTT targets must remain IPv4 only");
+}
+
 void verifyEndpointShapes() {
     using namespace service::link;
     const auto submitted = ruvia::parse_json<ruvia::model_array<LinkTargetBody>>(
@@ -104,6 +129,7 @@ void verifyEndpointShapes() {
 int main() {
     try {
         verifyMqttTargetPasswordEncryptionAndMasking();
+        verifyTargetHosts();
         verifyEndpointShapes();
         std::cout << "link service tests passed\n";
         return 0;

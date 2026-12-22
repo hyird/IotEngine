@@ -9,6 +9,7 @@
 #include "service/features/collector/scheduling/scheduling.runtime.h"
 #include "service/features/collector/tcp/tcp.transport.h"
 #include "service/infra/worker/uuid_v7.h"
+#include "service/utils/mqtt.h"
 
 namespace {
 using namespace service::collector;
@@ -16,6 +17,24 @@ using namespace service::collector;
 void require(bool value, const char* message) {
     if (!value) {
         throw std::runtime_error(message);
+    }
+}
+
+void testBrokerAddress() {
+    using service::utils::mqtt::parseBroker;
+    const auto tls = parseBroker("mqtts://[2001:db8::1]/");
+    require(tls.tls && tls.host == "2001:db8::1" && tls.port == "8883", "MQTTS IPv6 or default port changed");
+    const auto plain = parseBroker("mqtt://broker.example./");
+    require(!plain.tls && plain.host == "broker.example." && plain.port == "1883", "MQTT DNS host or default port changed");
+    const auto mapped = parseBroker("mqtt://[::ffff:192.0.2.1]:65535");
+    require(mapped.host == "::ffff:192.0.2.1" && mapped.port == "65535", "explicit IPv6 broker port lost");
+    for (const auto url : { "mqtt://host:", "mqtt://host:01883", "mqtt://[::1]:", "mqtt://[::1]:0", "mqtt://[::1]:65536", "mqtt://[broker]", "mqtt://[127.0.0.1]", "mqtt://[::1", "mqtt://[::1]junk", "mqtt://::1", "mqtt://[v1.host]", "mqtt://bad..name", "mqtt://host//", "mqtt://host/#" }) {
+        try {
+            (void)parseBroker(url);
+        } catch (const std::invalid_argument&) {
+            continue;
+        }
+        throw std::runtime_error("malformed broker URL accepted");
     }
 }
 
@@ -174,6 +193,7 @@ void testBrokerReconnect() {
 
 int main() {
     try {
+        testBrokerAddress();
         testBrokerReconnect();
         std::cout << "MQTT transport tests passed\n";
     } catch (const std::exception& error) {

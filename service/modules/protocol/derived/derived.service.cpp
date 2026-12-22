@@ -27,6 +27,9 @@ using internal::fail;
 
 namespace {
 
+// 写入模型拒绝后，仅投影数组形状以保留原有的字段级错误。
+RUVIA_MODEL(DerivedShape, RUVIA_OPTIONAL_FIELD(derivedPoints, ruvia::json_value, RUVIA_NULLABLE));
+
 void validateDerivedPoint(const common::DerivedPointPort& derived, const DerivedPointDefinition& point, std::set<std::string, std::less<>>& ids) {
     const auto& id = point.get<"id">();
     if (!id) {
@@ -147,9 +150,9 @@ ruvia::task<ruvia::entity_rows<entities::EdgeDerivedDevice>> edgeDerivedDevices(
 }
 
 std::optional<ProtocolDerivedService::EdgeDerivedGap> edgeDerivedGap(const common::DerivedPointPort& derived, const entities::EdgeDerivedDevice& row, const std::vector<service::common::DerivedPoint>& points) {
-    const auto capability = std::move(ruvia::json_value::parse(row.get<"capability">())).value();
-    const auto level = derived.functionLevel(capability);
-    const bool outputTypes = static_cast<bool>(capability.get<bool>("derivedOutputTypes").take_value().value_or(false));
+    const auto capability = common::deviceConfigCapability(row.get<"capability">());
+    const auto level = common::derivedFunctionLevel(capability);
+    const bool outputTypes = capability.get<"derivedOutputTypes">().value_or(false);
     const auto gap = [&](const std::string& reason) {
         return ProtocolDerivedService::EdgeDerivedGap{ level, "设备「" + row.get<"device">() + "」所在边缘节点「" + row.get<"node">() + "」" + reason };
     };
@@ -173,19 +176,16 @@ std::optional<ProtocolDerivedService::EdgeDerivedGap> edgeDerivedGap(const commo
 bool ProtocolDerivedService::validateDerivedPoints(const common::DerivedPointPort& derived, const ruvia::json_value& config, std::span<const ruvia::json_value> sources) {
     const auto parsed = internal::parseLastValue<DerivedPointsConfig>(config);
     if (!parsed) {
-        const auto points = config.get<ruvia::json_value>("derivedPoints").take_value();
-        if (points && !points->is_array()) {
-            fail("derivedPoints 必须是数组");
-        }
-        bool objects = true;
-        if (points) {
-            (void)points->for_each_element([&](const ruvia::json_value& point) {
-                objects = point.is_object();
-                return objects;
-            });
-        }
-        if (!objects) {
-            fail(kDerivedPointsLimit);
+        if (const auto shape = config.get<DerivedShape>(); shape && shape->is_present<"derivedPoints">()) {
+            const auto& points = shape->get<"derivedPoints">();
+            if (!points || !points->is_array()) {
+                fail("derivedPoints 必须是数组");
+            }
+            if (!points->for_each_element([](const ruvia::json_value& point) {
+                    return point.is_object();
+                })) {
+                fail(kDerivedPointsLimit);
+            }
         }
         fail(internal::structureMessage(parsed.error(), { { "pointVisibility", "点位显示设置必须是标识到布尔值的映射" } }, "派生点字段无效"));
     }

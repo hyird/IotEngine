@@ -48,7 +48,7 @@ std::vector<LiveCollection::Row> nodeRows(const ruvia::model_boxed_array<EdgeNod
         if (cidrs && cidrs->begin() != cidrs->end()) {
             vpnNodes.insert(id);
         }
-        rows.push_back({ std::move(id), ruvia::to_json(node) });
+        rows.push_back({ std::move(id), ruvia::json_value(node) });
     }
     return rows;
 }
@@ -192,9 +192,10 @@ LiveChannel EdgeLiveQuery::nodeChannel(std::string event, std::string_view topic
 ruvia::task<std::string> EdgeLiveQuery::inventory(RequestContext& request) {
     co_await requireQuery(request);
     auto nodes = co_await EdgeInventoryService::inventory(request);
-    vpnNodes_.clear();
-    inventory_.assign(nodeRows(nodes, vpnNodes_));
-    co_return ruvia::to_json(service::common::dataResponse(std::move(nodes)));
+    ChangeSet::Ids withRoutes;
+    auto payload = inventory_.assignList(nodeRows(nodes, withRoutes));
+    vpnNodes_ = std::move(withRoutes);
+    co_return payload;
 }
 
 ruvia::task<std::optional<std::string>> EdgeLiveQuery::updateInventory(RequestContext& request, const ChangeSet& changes) {
@@ -208,8 +209,7 @@ ruvia::task<std::optional<std::string>> EdgeLiveQuery::updateInventory(RequestCo
     }
     const auto changed = co_await EdgeInventoryService::inventory(request, *ids);
     ChangeSet::Ids withRoutes;
-    const auto rows = nodeRows(changed, withRoutes);
-    auto answer = inventory_.answer(*ids, rows);
+    auto answer = inventory_.answer(*ids, nodeRows(changed, withRoutes));
     if (answer.outcome == LiveCollection::Outcome::Snapshot) {
         co_return co_await inventory(request);
     }

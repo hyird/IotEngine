@@ -8,6 +8,7 @@
 #include <limits>
 #include <map>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -77,22 +78,42 @@ ruvia::task<std::int64_t> acquisitionEpoch(Database& database, std::string_view 
 // consumer under the epoch lock: it may await Redis or a separate database.
 template <typename Context>
 ruvia::task<void> fenceAcquisition(Context& context, std::vector<service::message::ParsedDeviceMessage>& messages) {
-    if (std::ranges::none_of(messages, [](const auto& value) {
-            return !value.historyOnly && !value.configurationDigest.empty();
-        })) {
+    std::map<ruvia::uuid, std::int64_t> epochs;
+    std::vector<ruvia::uuid> nodeIds;
+    for (auto& value : messages) {
+        if (value.historyOnly || value.configurationDigest.empty()) {
+            continue;
+        }
+        if (value.configurationEpoch < 0) {
+            value.historyOnly = true;
+            continue;
+        }
+        // PostgreSQL returns canonical UUIDs even when a stream used upper-case hex.
+        const ruvia::uuid nodeId{ value.connectionId };
+        if (epochs.try_emplace(nodeId, -1).second) {
+            nodeIds.push_back(nodeId);
+        }
+    }
+    if (nodeIds.empty()) {
         co_return;
     }
-    co_await lockAcquisition(context, [&messages](ruvia::db_transaction& transaction) -> ruvia::task<void> {
-        std::map<std::string, std::int64_t, std::less<>> epochs;
+    co_await lockAcquisition(context, [&messages, &epochs, &nodeIds](ruvia::db_transaction& transaction) -> ruvia::task<void> {
+        using Epoch = service::edge_node::entities::AcquisitionEpochEntity;
+        const auto repository = transaction.repository<Epoch>();
+        constexpr std::size_t batchSize = 1024;
+        auto remaining = std::span<const ruvia::uuid>{ nodeIds };
+        while (!remaining.empty()) {
+            const auto batch = remaining.first((std::min)(batchSize, remaining.size()));
+            const auto rows = co_await repository.find({ .where_ = Epoch::column<"node_id">().in(batch) });
+            for (const auto& row : rows) {
+                epochs.at(ruvia::uuid{ row.template get<"node_id">() }) = row.template get<"epoch">();
+            }
+            remaining = remaining.subspan(batch.size());
+        }
         for (auto& value : messages) {
-            if (value.configurationDigest.empty() || value.historyOnly) {
-                continue;
+            if (!value.historyOnly && !value.configurationDigest.empty()) {
+                value.historyOnly = value.configurationEpoch != epochs.at(ruvia::uuid{ value.connectionId });
             }
-            auto found = epochs.find(value.connectionId);
-            if (found == epochs.end()) {
-                found = epochs.emplace(value.connectionId, co_await acquisitionEpoch(transaction, value.connectionId)).first;
-            }
-            value.historyOnly = value.configurationEpoch < 0 || value.configurationEpoch != found->second;
         }
     });
 }

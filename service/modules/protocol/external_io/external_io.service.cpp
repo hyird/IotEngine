@@ -22,6 +22,8 @@ namespace service::protocol {
 
 namespace {
 
+RUVIA_MODEL(ExternalIoModelRef, RUVIA_OPTIONAL_FIELD(edgeNodeModel, ruvia::model_string));
+
 std::string_view externalIoModel(const ExternalIoConfig& config) {
     const auto& model = config.get<"edgeNodeModel">();
     return model ? model->view() : kLegacyExternalIoModel;
@@ -30,7 +32,7 @@ std::string_view externalIoModel(const ExternalIoConfig& config) {
 } // namespace
 
 ruvia::json_value ProtocolExternalIoService::externalIoConfigJson(ruvia::json_value config) {
-    if (const auto model = config.get<ruvia::json_value>("edgeNodeModel").take_value(); model && model->is_string()) {
+    if (const auto model = ruvia::from_json<ExternalIoModelRef>(config); model && model->get<"edgeNodeModel">()) {
         return config;
     }
     ruvia::model_map<ruvia::json_value> fields;
@@ -54,25 +56,19 @@ ruvia::model_array<ExternalIoHardwareModel> ProtocolExternalIoService::externalI
     return result;
 }
 
-void ProtocolExternalIoService::validateExternalIoCapability(const ExternalIoConfig& model, std::string_view nodeModel, const ruvia::json_value& capability) {
+void ProtocolExternalIoService::validateExternalIoCapability(const ExternalIoConfig& model, std::string_view nodeModel, const message::edge::ExternalIoCapability& io) {
     if (externalIoModel(model) != nodeModel) {
         service::common::fail(16010, "外部 IO 方案的边缘节点型号不匹配", 400);
     }
-    const auto io = capability.get<ruvia::json_value>("externalIo").take_value();
-    const auto channels = io ? io->get<ruvia::json_value>("channels").take_value() : std::nullopt;
+    const auto& channels = io.get<"channels">();
     const auto& points = model.get<"points">();
-    if (!io || !static_cast<bool>(io->get<bool>("supported").take_value().value_or(false)) || !channels || !points || points->empty()) {
+    if (!io.get<"supported">() || !points || points->empty()) {
         service::common::fail(16010, "节点不支持该外部 IO 方案，请检查固件能力和方案点位", 400);
     }
     for (const auto& point : *points) {
-        bool supported = false;
-        (void)channels->for_each_element([&](const ruvia::json_value& channel) {
-            const auto name = channel.get<ruvia::model_string>("channel").take_value();
-            const auto kind = channel.get<ruvia::model_string>("kind").take_value();
-            if (name && kind && name->view() == point.get<"channel">().view() && kind->view() == point.get<"kind">().view()) {
-                supported = kind->view() != "DO" || static_cast<bool>(channel.get<bool>("controllable").take_value().value_or(false));
-            }
-            return true;
+        const auto supported = std::ranges::any_of(channels, [&point](const message::edge::ExternalIoChannelCapability& channel) {
+            const auto kind = channel.get<"kind">().view();
+            return channel.get<"channel">().view() == point.get<"channel">().view() && kind == point.get<"kind">().view() && (kind != "DO" || channel.get<"controllable">());
         });
         if (!supported) {
             service::common::fail(16010, "节点不支持方案中的 IO 通道或输出控制能力", 400);
@@ -144,7 +140,11 @@ ruvia::task<void> ProtocolExternalIoService::validateNodes(ruvia::db_transaction
         service::common::fail(16009, "关联边缘节点不存在", 409);
     }
     for (const auto& node : fetchedNodes) {
-        validateExternalIoCapability(io, node.get<"model">(), std::move(ruvia::json_value::parse(node.get<"capability">())).value());
+        const auto capability = ruvia::parse_json<message::edge::ExternalIoNodeCapability>(node.get<"capability">());
+        if (!capability) {
+            service::common::fail(16010, "节点未声明有效的外部 IO 能力", 400);
+        }
+        validateExternalIoCapability(io, node.get<"model">(), capability->get<"externalIo">());
     }
 }
 

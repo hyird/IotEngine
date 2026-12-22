@@ -1,10 +1,8 @@
 #include "service/features/command/result/result_projector.h"
 
 #include <algorithm>
-#include <charconv>
 #include <cstddef>
 #include <string>
-#include <system_error>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -12,6 +10,7 @@
 #include <ruvia/db_installer.h>
 #include <ruvia/db_pg_repository.h>
 #include <ruvia/db_repository.h>
+#include <ruvia/decimal_text.h>
 #include <ruvia/model_json.h>
 
 #include "service/common/command/command.message.h"
@@ -23,37 +22,19 @@
 namespace service::command {
 namespace {
 
-std::size_t actualValueCount(const message::StreamMessage& message) {
-    const auto value = message.get("actual_value_count");
-    if (value.empty()) {
-        return 0;
-    }
-    std::size_t count{};
-    const auto [end, error] =
-        std::from_chars(value.data(), value.data() + value.size(), count);
-    if (error != std::errc{} || end != value.data() + value.size()) {
-        return 0;
-    }
-    return std::min<std::size_t>(count, 8);
-}
-
-std::string actualValueField(std::size_t index, std::string_view name) {
-    return "actual_value_" + std::to_string(index) + "_" + std::string(name);
-}
-
-RUVIA_MODEL(StoredActualValue, RUVIA_REQUIRED_FIELD(elementId, ruvia::model_string), RUVIA_REQUIRED_FIELD(name, ruvia::model_string), RUVIA_REQUIRED_FIELD(kind, ruvia::model_string), RUVIA_REQUIRED_FIELD(value, ruvia::model_string), RUVIA_REQUIRED_FIELD(unit, ruvia::model_string));
-
 std::string actualValuesJson(const message::StreamMessage& message) {
-    ruvia::model_array<StoredActualValue> output;
-    const auto count = actualValueCount(message);
+    const auto reported = ruvia::parse_integer<std::size_t>(message.get("actual_value_count"));
+    const auto count = std::min(reported.value_or(0), service::message::command::kMaxActualValues);
+    ruvia::model_array<service::message::command::StoredActualValue> output;
     output.reserve(count);
     for (std::size_t index = 0; index < count; ++index) {
+        const auto prefix = "actual_value_" + std::to_string(index) + "_";
         output.emplace_back()
-            .set<"elementId">(message.get(actualValueField(index, "element_id")))
-            .set<"name">(message.get(actualValueField(index, "name")))
-            .set<"kind">(message.get(actualValueField(index, "kind")))
-            .set<"value">(message.get(actualValueField(index, "value")))
-            .set<"unit">(message.get(actualValueField(index, "unit")));
+            .set<"elementId">(message.get(prefix + "element_id"))
+            .set<"name">(message.get(prefix + "name"))
+            .set<"kind">(message.get(prefix + "kind"))
+            .set<"value">(message.get(prefix + "value"))
+            .set<"unit">(message.get(prefix + "unit"));
     }
     return ruvia::to_json(output);
 }

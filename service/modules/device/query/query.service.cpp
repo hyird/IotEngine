@@ -29,6 +29,7 @@
 #include "service/common/edge/edge.message.h"
 #include "service/common/http/http.h"
 #include "service/common/telemetry/defaults.h"
+#include "service/common/telemetry/latest.message.h"
 #include "service/common/telemetry/telemetry.message.h"
 #include "service/common/types/timestamp.h"
 #include "service/common/types/uuid.h"
@@ -303,8 +304,6 @@ DeviceItemDto deviceItem(const entities::DeviceDetails& row, const DeviceActor& 
     return item;
 }
 
-RUVIA_MODEL(LatestElement, RUVIA_OPTIONAL_FIELD(id, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(name, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(value, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(unit, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(dataType, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(visible, bool, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(quality, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(group, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(encode, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(scale, double, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(decimals, std::int64_t, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(sort, std::int64_t, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(observedAt, std::int64_t, RUVIA_NULLABLE));
-
 template <typename Item>
 void applyRuntime(Item& item, const ruvia::redis_value& reply) {
     const auto reportTime = redisArrayField(reply, 1);
@@ -392,9 +391,7 @@ void applyLatestElements(Item& item, const ruvia::redis_value& reply) {
     if (reply.kind() != ruvia::redis_value::kind_type::array) {
         return;
     }
-    bool hasElementIds = false;
-    std::set<std::string, std::less<>> elementIds;
-    std::map<std::string, LatestElement, std::less<>> latest;
+    service::message::telemetry::LatestPoints latest;
 
     const auto entries = reply.array();
     for (std::size_t index = 0; index + 1 < entries.size(); index += 2) {
@@ -402,45 +399,11 @@ void applyLatestElements(Item& item, const ruvia::redis_value& reply) {
             !entries[index + 1].is_string()) {
             continue;
         }
-        const auto field = entries[index].string();
-        if (field == "_element_ids") {
-            hasElementIds = true;
-            const auto parsed = std::move(ruvia::json_value::parse(entries[index + 1].string())).value();
-            if (parsed.is_object()) {
-                (void)parsed.for_each_field(
-                    [&](std::string_view key, const ruvia::json_value&) {
-                        if (!key.empty()) {
-                            elementIds.emplace(key);
-                        }
-                        return true;
-                    }
-                );
-            }
-            continue;
-        }
-        if (field.empty() || field.front() == '_') {
-            continue;
-        }
-        auto parsed = ruvia::parse_json<LatestElement>(entries[index + 1].string());
-        if (!parsed) {
-            continue;
-        }
-        auto id = std::move(*parsed).take<"id">();
-        latest.insert_or_assign(id ? std::move(*id).take_string() : std::string(field), std::move(*parsed));
+        // 单个损坏的点不影响同设备其他点；目录损坏不能放开过滤。
+        (void)latest.add(entries[index].string(), entries[index + 1].string());
     }
 
-    std::vector<decltype(latest)::value_type*> elements;
-    elements.reserve(latest.size());
-    for (auto& entry : latest) {
-        if (!hasElementIds || elementIds.contains(entry.first)) {
-            elements.push_back(&entry);
-        }
-    }
-    std::sort(elements.begin(), elements.end(), [](const auto* left, const auto* right) {
-        const auto lhs = left->second.template get<"sort">().value_or(0);
-        const auto rhs = right->second.template get<"sort">().value_or(0);
-        return lhs != rhs ? lhs < rhs : left->first < right->first;
-    });
+    const auto elements = latest.ordered();
     ruvia::model_boxed_array<DeviceElementDto> dtos{};
     dtos.reserve(elements.size());
     std::int64_t reportTime = 0;
@@ -448,12 +411,8 @@ void applyLatestElements(Item& item, const ruvia::redis_value& reply) {
         auto& [id, element] = *entry;
         auto& dto = dtos.emplace_back();
         const auto& dataType = element.get<"dataType">();
-        const auto& value = element.get<"value">();
         dto.set<"id">(id)
-            .set<"value">(service::message::telemetry::canonicalPointText(
-                value ? value->view() : "-",
-                dataType ? dataType->view() : std::string_view{}
-            ))
+            .set<"value">(service::message::telemetry::latestPointText(element))
             .set<"visible">(element.get<"visible">().value_or(true))
             .set<"scale">(element.get<"scale">().value_or(1.0))
             .set<"decimals">(element.get<"decimals">().value_or(-1));

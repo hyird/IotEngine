@@ -181,8 +181,6 @@ class Exchange final {
 
     void acceptHandshake(std::span<const std::uint8_t>) { throw std::invalid_argument("mc_unexpected_handshake"); }
 
-    void stripPrefix(std::vector<std::uint8_t>&) const {}
-
     std::optional<std::size_t> frameLength(std::span<const std::uint8_t> bytes) const {
         return FrameCodec::frameLength(bytes, connection_.frame);
     }

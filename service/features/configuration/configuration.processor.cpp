@@ -15,6 +15,12 @@
 
 namespace service::configuration {
 
+namespace {
+RUVIA_MODEL(TargetMqttPassword, RUVIA_REQUIRED_FIELD(password, ruvia::model_string));
+RUVIA_MODEL(ExternalIoName, RUVIA_REQUIRED_FIELD(name, ruvia::model_string));
+RUVIA_MODEL(ExternalIoVisibility, RUVIA_REQUIRED_FIELD(visible, bool));
+} // namespace
+
 std::vector<std::uint8_t> packetBytes(std::string_view mode, std::string_view content) {
     if (mode == "OFF" || content.empty()) {
         return {};
@@ -99,44 +105,43 @@ void selectDeviceModels(ruvia::db_query_builder<service::device::entities::Devic
 }
 
 void applyExternalIo(DeviceModel& model) {
-    const auto parsedIo = ruvia::json_value::parse(model.externalIoConfig);
+    auto parsedIo = ruvia::json_value::parse(model.externalIoConfig);
     if (!parsedIo.has_value()) {
         throw std::invalid_argument("invalid external IO configuration");
     }
-    const auto& io = parsedIo.value();
-    const auto ioPoints = io.template get<ruvia::json_value>("points").take_value();
-    if (!ioPoints) {
+    const bool hasPoints = visitExternalIoPoints(*parsedIo, [&](std::string_view id, const ruvia::json_value& point) {
+        for (auto& bound : model.externalIo) {
+            if (bound.id != id) {
+                continue;
+            }
+            const auto name = point.get<ExternalIoName>();
+            const auto visibility = point.get<ExternalIoVisibility>();
+            bound.name = name ? name->get<"name">().view() : id;
+            bound.unit = externalIoUnit(point, bound.kind == "AI");
+            bound.visible = !visibility || visibility->get<"visible">();
+            model.points.push_back({ bound.id, bound.name, bound.unit });
+        }
+    });
+    if (!hasPoints) {
         throw std::runtime_error("external IO model has no points");
     }
-    (void)ioPoints->for_each_element([&](const ruvia::json_value& point) {
-        const auto id = point.get<ruvia::model_string>("id").take_value();
-        for (auto& bound : model.externalIo) {
-            if (id && bound.id == id->view()) {
-                const auto name = point.get<ruvia::model_string>("name").take_value();
-                const auto unit = point.get<ruvia::model_string>("unit").take_value();
-                bound.name = name ? std::string(name->view()) : bound.id;
-                bound.unit = bound.kind == "AI"
-                    ? unit && !unit->view().empty() ? std::string(unit->view()) : "uA"
-                    : unit ? std::string(unit->view())
-                           : std::string{};
-                bound.visible = point.get<bool>("visible").take_value().value_or(true);
-                model.points.push_back({ bound.id, bound.name, bound.unit });
-            }
-        }
-        return true;
-    });
     model.calculation.config = model.deviceDerivedConfig;
-    model.calculation.sources = model.device.protocol == "ExternalIO"
-        ? std::vector<std::string>{ model.externalIoConfig }
-        : std::vector<std::string>{ model.device.calculationConfig, model.externalIoConfig };
+    auto& documents = model.calculation.sources;
+    documents.clear();
+    const auto sourceCount = model.device.protocol == "ExternalIO" ? 1U : 2U;
+    documents.reserve(sourceCount);
     std::vector<ruvia::json_value> sources;
-    for (const auto& source : model.calculation.sources) {
-        auto parsedSource = ruvia::json_value::parse(source);
+    sources.reserve(sourceCount);
+    if (model.device.protocol != "ExternalIO") {
+        auto parsedSource = ruvia::json_value::parse(model.device.calculationConfig);
         if (!parsedSource.has_value()) {
             throw std::invalid_argument("invalid derived source configuration");
         }
+        documents.push_back(model.device.calculationConfig);
         sources.push_back(std::move(parsedSource).value());
     }
+    documents.push_back(model.externalIoConfig);
+    sources.push_back(std::move(parsedIo).value());
     const auto parsedDerivedConfig = ruvia::json_value::parse(model.deviceDerivedConfig);
     if (!parsedDerivedConfig.has_value()) {
         throw std::invalid_argument("invalid derived configuration");
@@ -249,18 +254,24 @@ std::string decryptTargetMqttConfig(
     if (rawMqttJson.empty() || rawMqttJson == "{}") {
         return std::string(rawMqttJson);
     }
-    auto config = ruvia::parse_json<ruvia::model_map<ruvia::json_value>>(rawMqttJson);
-    auto* field = config ? config->find("password") : nullptr;
-    const auto password = field ? field->get<ruvia::model_string>() : std::nullopt;
-    if (!password || password->view().empty()) {
+    const auto document = ruvia::json_value::parse(rawMqttJson);
+    auto credentials = document ? document->get<TargetMqttPassword>() : std::nullopt;
+    if (!credentials || credentials->get<"password">().view().empty()) {
         return std::string(rawMqttJson);
     }
-    auto decrypted = service::common::decryptPersistedSecret(
+    // 只改写密码；保留目标自带的扩展字段及其原始数值。
+    auto fields = document->get<ruvia::model_map<ruvia::json_value>>();
+    if (!fields) {
+        return std::string(rawMqttJson);
+    }
+    credentials->set<"password">(service::common::decryptPersistedSecret(
         masterKey,
         "link:mqtt_password:" + std::string(linkId) + ":" + std::string(targetId),
-        password->view()
-    );
-    *field = ruvia::json_value::parse(ruvia::to_json(ruvia::model_string(std::move(decrypted)))).value();
-    return ruvia::to_json(*config);
+        credentials->get<"password">().view()
+    ));
+    ruvia::visit_model_fields(*credentials, [&](const auto&, const auto& slot) {
+        fields->insert_or_assign(slot.wire_name(), ruvia::json_value::parse(ruvia::to_json(*slot.value())).value());
+    });
+    return ruvia::to_json(*fields);
 }
 } // namespace service::configuration

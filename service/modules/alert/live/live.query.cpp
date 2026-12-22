@@ -2,6 +2,7 @@
 
 #include <utility>
 
+#include "service/common/http/http.h"
 #include "service/common/types/uuid.h"
 #include "service/middleware/permission.h"
 #include "service/modules/alert/record/record.service.h"
@@ -65,9 +66,9 @@ ruvia::task<std::optional<std::string>> AlertLiveQuery::update(RequestContext& r
             affected.devices = service::common::changeUuids(*ids);
         }
     }
-    const auto changed = co_await AlertRecordService::rows(request, parameters_, affected, visibleIds_);
+    auto changed = co_await AlertRecordService::rows(request, parameters_, affected, visibleIds_);
     // Related rows are present by construction; only direct record changes can remove an id.
-    auto answer = records_.answer(*requested, changed);
+    auto answer = records_.answer(*requested, std::move(changed));
     if (answer.outcome == LiveCollection::Outcome::Snapshot) {
         co_return co_await snapshot(request);
     }
@@ -79,7 +80,7 @@ ruvia::task<std::optional<std::string>> AlertLiveQuery::update(RequestContext& r
 
 ruvia::task<std::string> AlertLiveQuery::stats(RequestContext& request) {
     co_await service::middleware::requirePermission(request, "iot:alert:query");
-    co_return service::middleware::dataJson(co_await AlertRecordService::stats(request));
+    co_return ruvia::to_json(service::common::jsonResponse(co_await AlertRecordService::stats(request)));
 }
 
 } // namespace service::alert

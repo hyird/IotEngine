@@ -1,7 +1,11 @@
 #pragma once
 
+#include <algorithm>
+#include <cstdint>
 #include <deque>
+#include <span>
 
+#include <ruvia/http_io_buffer.h>
 #include <ruvia/operation_options.h>
 
 #include "service/common/telemetry/parsed.message.h"
@@ -53,11 +57,10 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
         std::vector<ProtocolAction> actions;
         try {
             constexpr std::size_t kMaximumReceiveBuffer = 65536;
-            if (buffer_.size() > kMaximumReceiveBuffer ||
-                input.bytes.size() > kMaximumReceiveBuffer - buffer_.size()) {
+            if (input.bytes.size() > kMaximumReceiveBuffer - buffer_.size()) {
                 throw std::invalid_argument("polling_receive_buffer_overflow");
             }
-            buffer_.insert(buffer_.end(), input.bytes.begin(), input.bytes.end());
+            buffer_.append(std::as_bytes(input.bytes));
             if (devices_.empty()) {
                 if (!bindRegistration(actions)) {
                     return actions;
@@ -74,24 +77,30 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
                 if (!pending_) {
                     throw std::invalid_argument("polling_unsolicited_response");
                 }
-                auto& exchange = devices_[pending_->device].exchange;
-                exchange.stripPrefix(buffer_);
-                if (buffer_.empty()) {
+                if constexpr (requires { Exchange::prefixLength(received()); }) {
+                    buffer_.consume(Exchange::prefixLength(received()));
+                    if (buffer_.empty()) {
+                        break;
+                    }
+                }
+                const auto bytes = received();
+                const auto length = devices_[pending_->device].exchange.frameLength(bytes);
+                if (!length || bytes.size() < *length) {
                     break;
                 }
-                const auto length = exchange.frameLength(buffer_);
-                if (!length || buffer_.size() < *length) {
-                    break;
-                }
-                std::vector<std::uint8_t> frame(buffer_.begin(), buffer_.begin() + *length);
-                buffer_.erase(buffer_.begin(), buffer_.begin() + *length);
-                // 下一请求尚未发送，剩余完整帧不能用来确认下一次操作。
-                while (consumeHeartbeat()) {
+                // consume 只移动读窗口，下一次追加或释放存储前帧视图仍然有效。
+                const auto frame = bytes.first(*length);
+                buffer_.consume(*length);
+                // 下一请求尚未发送，除完整心跳外不能有任何尾随数据。
+                while (!buffer_.empty() && consumeHeartbeat()) {
                 }
                 if (!buffer_.empty()) {
                     throw std::invalid_argument("polling_unexpected_trailing_response");
                 }
                 receiveFrame(input, frame, actions);
+            }
+            if (buffer_.empty()) {
+                buffer_.clear_retaining_small();
             }
             advance(actions);
         } catch (const std::exception& error) {
@@ -222,7 +231,12 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
         }
     }
 
+    [[nodiscard]] std::span<const std::uint8_t> received() const noexcept {
+        return { reinterpret_cast<const std::uint8_t*>(buffer_.data()), buffer_.size() };
+    }
+
     bool bindRegistration(std::vector<ProtocolAction>& actions) {
+        const auto bytes = received();
         std::vector<const DeviceDefinition*> matched;
         std::size_t length = 0;
         bool partial = false;
@@ -231,11 +245,11 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
             if (device->registrationMode == "OFF" || registration.empty()) {
                 continue;
             }
-            const auto prefix = std::min(buffer_.size(), registration.size());
-            if (!std::equal(buffer_.begin(), buffer_.begin() + prefix, registration.begin())) {
+            const auto prefix = bytes.first(std::min(bytes.size(), registration.size()));
+            if (!std::equal(prefix.begin(), prefix.end(), registration.begin())) {
                 continue;
             }
-            if (buffer_.size() < registration.size()) {
+            if (bytes.size() < registration.size()) {
                 partial = true;
                 continue;
             }
@@ -251,19 +265,20 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
         if (matched.empty()) {
             throw std::invalid_argument("polling_registration_unknown");
         }
-        buffer_.erase(buffer_.begin(), buffer_.begin() + length);
+        buffer_.consume(length);
         bind(matched, actions);
         return true;
     }
 
     bool consumeHeartbeat() {
+        const auto bytes = received();
         for (const auto& state : devices_) {
             const auto& heartbeat = state.device->heartbeatBytes;
-            if (state.device->heartbeatMode == "OFF" || heartbeat.empty() || buffer_.size() < heartbeat.size()) {
+            if (state.device->heartbeatMode == "OFF" || heartbeat.empty() || bytes.size() < heartbeat.size()) {
                 continue;
             }
-            if (std::equal(heartbeat.begin(), heartbeat.end(), buffer_.begin())) {
-                buffer_.erase(buffer_.begin(), buffer_.begin() + heartbeat.size());
+            if (std::equal(heartbeat.begin(), heartbeat.end(), bytes.begin())) {
+                buffer_.consume(heartbeat.size());
                 return true;
             }
         }
@@ -271,10 +286,11 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
     }
 
     bool partialHeartbeat() const {
+        const auto bytes = received();
         for (const auto& state : devices_) {
             const auto& heartbeat = state.device->heartbeatBytes;
-            if (state.device->heartbeatMode != "OFF" && buffer_.size() < heartbeat.size() &&
-                std::equal(buffer_.begin(), buffer_.end(), heartbeat.begin())) {
+            if (state.device->heartbeatMode != "OFF" && bytes.size() < heartbeat.size() &&
+                std::equal(bytes.begin(), bytes.end(), heartbeat.begin())) {
                 return true;
             }
         }
@@ -362,7 +378,7 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
         }
     }
 
-    void receiveFrame(const ProtocolInput& input, const std::vector<std::uint8_t>& frame, std::vector<ProtocolAction>& actions) {
+    void receiveFrame(const ProtocolInput& input, std::span<const std::uint8_t> frame, std::vector<ProtocolAction>& actions) {
         auto& operation = *pending_;
         auto& state = devices_[operation.device];
         if (operation.phase == Phase::Handshake) {
@@ -385,7 +401,7 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
             pending_.reset();
             return;
         }
-        operation.rawFrames.push_back(frame);
+        operation.rawFrames.emplace_back(frame.begin(), frame.end());
         operation.rawPacketIds.push_back(std::string(input.messageId) + ":frame:" + std::to_string(nextPacket_++));
         if (!reply.nextRequest.empty()) {
             send(std::move(reply.nextRequest), actions);
@@ -396,9 +412,7 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
             send(state.exchange.read(*operation.element), actions);
             return;
         }
-        auto parsed = parsedAction(input, state, *operation.element, reply.data, frame, operation.command.id);
-        parsed.parsed.rawPayloads = std::move(operation.rawFrames);
-        parsed.parsed.rawPacketIds = std::move(operation.rawPacketIds);
+        auto parsed = parsedAction(input, state, operation, reply.data);
         if (operation.phase == Phase::Readback) {
             state.fastRead.open(state.device->commandFastReadDuration);
             actions.push_back(std::move(parsed));
@@ -410,10 +424,11 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
         pending_.reset();
     }
 
-    ProtocolAction parsedAction(const ProtocolInput& input, DeviceState& state, const ElementDefinition& element, const std::vector<std::uint8_t>& data, const std::vector<std::uint8_t>& frame, const std::string& commandId) {
+    ProtocolAction parsedAction(const ProtocolInput& input, const DeviceState& state, Operation& operation, std::span<const std::uint8_t> data) {
         const auto& device = *state.device;
+        const auto& element = *operation.element;
         message::ParsedDeviceMessage message;
-        message.causationId = commandId.empty() ? std::string(input.messageId) : commandId;
+        message.causationId = operation.command.id.empty() ? std::string(input.messageId) : operation.command.id;
         message.linkId = link_.id;
         message.deviceId = device.id;
         message.modelId = device.modelId;
@@ -426,11 +441,14 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
         message.storageIntervalSeconds = device.storageIntervalSeconds;
         message.onlineWindowMs = std::clamp<std::int64_t>(device.onlineTimeout, 1, 86400) * 1000;
         message.source = "query";
-        message.rawPayloads = { frame };
-        message.rawPacketIds = { std::string(input.messageId) + ":frame:" + std::to_string(nextPacket_++) };
+        message.rawPayloads = std::move(operation.rawFrames);
+        message.rawPacketIds = std::move(operation.rawPacketIds);
         SampleValues report;
         report.set<"functionCode">("POLL");
-        report.ensure<"values">().insert_or_assign(element.id).set<"name">(element.name).set<"unit">(element.unit).set<"value">(ruvia::json_value::parse(state.exchange.decode(element, data)).value());
+        SamplePoint& sample = report.ensure<"values">().insert_or_assign(element.id);
+        sample.set<"name">(element.name);
+        sample.set<"unit">(element.unit);
+        sample.set<"value">(ruvia::json_value::parse(state.exchange.decode(element, data)).value());
         message.valuesJson = ruvia::to_json(report);
         return { .kind = ProtocolActionKind::PublishParsed, .connectionId = connectionId_, .deviceId = device.id, .deviceCode = device.code, .parsed = std::move(message), .responseSuccess = true };
     }
@@ -467,7 +485,7 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
         }
         pending_.reset();
         commands_.clear();
-        buffer_.clear();
+        buffer_.clear_retaining_small(0);
     }
 
     void close(std::string_view reason, std::vector<ProtocolAction>& actions) {
@@ -485,7 +503,7 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
     std::vector<DeviceState> devices_;
     std::deque<Operation> commands_;
     std::optional<Operation> pending_;
-    std::vector<std::uint8_t> buffer_;
+    ruvia::http_io_buffer buffer_;
     std::uint64_t nextToken_ = 1, requestDeadline_ = 0, nextPacket_ = 0;
     std::size_t roundRobin_ = 0;
     bool closed_ = false;

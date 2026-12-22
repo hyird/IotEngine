@@ -265,16 +265,6 @@ struct HexText {
     }
 };
 
-// registers/areas/points 中的原生点位不再支持 scale/offset；非数组或非对象元素交给各协议模型判断。
-inline bool nativePointsWithoutConversion(const ruvia::json_value& points) {
-    bool valid = true;
-    (void)points.for_each_element([&](const ruvia::json_value& point) {
-        valid = !point.get<ruvia::json_value>("scale").take_value() && !point.get<ruvia::json_value>("offset").take_value();
-        return valid;
-    });
-    return valid;
-}
-
 // pointVisibility：点位 UUID 到布尔值的映射。
 inline bool pointVisibilityValid(const ruvia::json_value& visibility) {
     return visibility.is_object() && visibility.for_each_field([](std::string_view id, const ruvia::json_value& visible) {
@@ -376,7 +366,7 @@ inline bool deviceParameterValueMatches(std::string_view type, const ruvia::json
 
 // 所有协议共用的顶层配置字段；storageInterval、deviceParameters 为已退役字段，出现即拒绝。
 // parameters 按 DeviceParameterConfiguration 单独解析。
-RUVIA_MODEL(ProtocolConfigCommon, RUVIA_OPTIONAL_FIELD(storageInterval, ruvia::json_value), RUVIA_OPTIONAL_FIELD(storagePolicy, ruvia::model_string, RUVIA_ONE_OF(kStoragePolicyInvalid, "report", "change")), RUVIA_OPTIONAL_FIELD(deviceParameters, ruvia::json_value));
+RUVIA_MODEL(ProtocolConfigCommon, RUVIA_OPTIONAL_FIELD(registers, ruvia::json_value, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(areas, ruvia::json_value, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(points, ruvia::json_value, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(storageInterval, ruvia::json_value), RUVIA_OPTIONAL_FIELD(storagePolicy, ruvia::model_string, RUVIA_ONE_OF(kStoragePolicyInvalid, "report", "change")), RUVIA_OPTIONAL_FIELD(deviceParameters, ruvia::json_value));
 // 基础设置中的采集与存储时间字段；适用协议见 Service 的协议能力表，同一份规则校验全部协议。
 RUVIA_MODEL(ProtocolTimingConfig, RUVIA_OPTIONAL_FIELD(readInterval, ruvia::json_value), RUVIA_OPTIONAL_FIELD(commandFastReadDuration, ruvia::json_value), RUVIA_OPTIONAL_FIELD(commandFastReadInterval, ruvia::json_value), RUVIA_OPTIONAL_FIELD(storageIntervalSeconds, ruvia::json_value));
 

@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
-#include <charconv>
 #include <cstdint>
 #include <optional>
 #include <stdexcept>
@@ -14,6 +13,7 @@
 #include <ruvia/db_executor.h>
 #include <ruvia/db_pg_query.h>
 #include <ruvia/db_pg_schema.h>
+#include <ruvia/decimal_text.h>
 #include <ruvia/env.h>
 #include <ruvia/task.h>
 
@@ -47,15 +47,12 @@ inline bool parseStoragePolicyFlag(std::string_view name, std::string_view value
 }
 
 inline std::int64_t parseStoragePolicyHours(std::string_view name, std::string_view value, bool allowZero = false) {
-    std::int64_t hours{};
-    const auto [end, error] =
-        std::from_chars(value.data(), value.data() + value.size(), hours);
+    const auto hours = ruvia::parse_integer<std::int64_t>(value);
     const auto minimum = allowZero ? 0 : 1;
-    if (error != std::errc{} || end != value.data() + value.size() ||
-        hours < minimum || hours > kMaximumStoragePolicyHours) {
+    if (!hours || *hours < minimum || *hours > kMaximumStoragePolicyHours) {
         throw std::invalid_argument(std::string(name) + " must be an integer between " + std::to_string(minimum) + " and " + std::to_string(kMaximumStoragePolicyHours));
     }
-    return hours;
+    return *hours;
 }
 
 inline void validateDeviceDataStoragePolicy(const DeviceDataStoragePolicy& policy) {

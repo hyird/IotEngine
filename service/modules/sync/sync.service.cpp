@@ -24,6 +24,8 @@
 #include "service/common/database/advisory_lock.h"
 #include "service/common/http/http.h"
 #include "service/common/sync/sync.port.h"
+#include "service/common/telemetry/derived_point.h"
+#include "service/common/telemetry/latest.message.h"
 #include "service/common/telemetry/telemetry.message.h"
 #include "service/common/types/timestamp.h"
 #include "service/common/types/uuid.h"
@@ -93,48 +95,33 @@ ruvia::task<std::map<std::string, CatalogPoint, std::less<>>> pointCatalog(servi
     const auto key = service::message::telemetry::latestKey(deviceId);
     const auto entries = co_await redis(c).hget_all(key);
     std::map<std::string, CatalogPoint, std::less<>> result;
-    std::set<std::string, std::less<>> configured;
-    bool hasConfigured = false;
+    const auto ids = std::ranges::find_if(entries, [](const auto& entry) {
+        return entry.key() == "_element_ids";
+    });
+    if (ids == entries.end()) {
+        co_return result;
+    }
+    const auto configured = ruvia::parse_json<ruvia::model_map<bool>>(ids->value()).value();
     for (const auto& entry : entries) {
         const auto field = entry.key();
-        if (field == "_element_ids") {
-            hasConfigured = true;
-            const auto parsed = ruvia::json_value::parse(entry.value()).value();
-            (void)parsed.for_each_field([&configured](std::string_view id, const ruvia::json_value&) {
-                configured.emplace(id);
-                return true;
-            });
+        if (field.empty() || field.front() == '_' || !configured.contains(field)) {
             continue;
         }
-        if (field.empty() || field.front() == '_') {
-            continue;
-        }
-        const auto parsed = ruvia::json_value::parse(entry.value()).value();
-        if (!parsed.is_object()) {
-            continue;
-        }
-        const auto text = [&parsed](std::string_view name) {
-            const auto value = parsed.get<ruvia::model_string>(name).take_value();
-            return value ? std::string(value->view()) : std::string{};
-        };
+        auto parsed = ruvia::parse_json<service::message::telemetry::LatestPoint>(entry.value()).value();
         CatalogPoint point;
-        point.id = std::string(field);
-        auto name = text("name");
-        point.name = name.empty() ? point.id : std::move(name);
-        point.dataType = text("dataType");
-        point.unit = text("unit");
-        point.writable = text("access") == "rw";
-        if (const auto sort = parsed.get<std::int64_t>("sort").take_value()) {
-            point.sort = *sort;
+        point.id = field;
+        auto name = std::move(parsed).take<"name">();
+        point.name = name && !name->empty() ? std::move(*name).take_string() : point.id;
+        if (auto type = std::move(parsed).take<"dataType">()) {
+            point.dataType = std::move(*type).take_string();
         }
+        if (auto unit = std::move(parsed).take<"unit">()) {
+            point.unit = std::move(*unit).take_string();
+        }
+        const auto& access = parsed.get<"access">();
+        point.writable = access && access->view() == "rw";
+        point.sort = parsed.get<"sort">().value_or(0);
         result.insert_or_assign(point.id, std::move(point));
-    }
-    if (!hasConfigured) {
-        result.clear();
-    } else {
-        std::erase_if(result, [&configured](const auto& entry) {
-            return !configured.contains(entry.first);
-        });
     }
     co_return result;
 }
@@ -160,18 +147,17 @@ ruvia::task<std::map<std::string, DerivedInputs, std::less<>>> derivedPoints(Dat
         .where(Device::column<"id">("d").in(ids));
     std::map<std::string, DerivedInputs, std::less<>> result;
     for (auto& row : co_await builder.template get_many<entities::DerivedPointConfig>()) {
-        const auto& text = row.template get<"derived">();
-        SyncDerivedPoints parsed;
-        try {
-            parsed = ruvia::parse_json<SyncDerivedPoints>(text).value();
-        } catch (const std::exception&) {
+        const std::string_view text = row.template get<"derived">();
+        const auto parsed = ruvia::parse_json<service::common::DerivedElements>(text);
+        if (!parsed) {
             service::common::fail(kSyncPointInvalid, "设备派生点配置无效", 400);
         }
         auto& inputs = result[std::move(row).template take<"id">()];
-        if (!parsed.get<"derivedPoints">()) {
+        const auto& points = parsed->get<"derivedPoints">();
+        if (!points) {
             continue;
         }
-        for (const auto& point : *parsed.get<"derivedPoints">()) {
+        for (const auto& point : *points) {
             if (!point.get<"id">()) {
                 continue;
             }
@@ -200,14 +186,14 @@ ruvia::task<std::vector<std::string>> pointNames(service::middleware::RequestCon
     }
     const auto replies = co_await std::move(pipeline).exec_each<std::optional<std::string>>();
     for (std::size_t index = 0; index < points.size(); ++index) {
-        std::string name = points[index].second;
         if (replies[index]) {
-            const auto parsed = ruvia::json_value::parse(*replies[index]).value();
-            if (const auto value = parsed.get<ruvia::model_string>("name").take_value(); value && !value->view().empty()) {
-                name = std::string(value->view());
+            auto parsed = ruvia::parse_json<service::message::telemetry::LatestPoint>(*replies[index]).value();
+            if (auto name = std::move(parsed).take<"name">(); name && !name->empty()) {
+                names.push_back(std::move(*name).take_string());
+                continue;
             }
         }
-        names.push_back(std::move(name));
+        names.push_back(points[index].second);
     }
     co_return names;
 }

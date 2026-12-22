@@ -17,6 +17,9 @@ const device = id(),
     event = id(),
     point = id();
 const admin = ADMIN_USER_ID;
+const node = `a${id().slice(1)}`,
+    otherNode = id(),
+    platform = id();
 const slDevice = id(),
     slLink = id(),
     slModel = id();
@@ -140,6 +143,56 @@ try {
         1
     );
     console.log('PASS history recovery, typed provenance and duplicate ingestion');
+
+    await db`INSERT INTO edge_node(id,platform_id,imei) VALUES
+        (${node},${platform},'100000000000001'),(${otherNode},${platform},'100000000000002')`;
+    await db`INSERT INTO edge_acquisition_epoch(node_id,epoch) VALUES (${node},7),(${otherNode},0)`;
+    const latestQueue = `${stream}:latest`;
+    const sample: Record<string, string> = {};
+    for (let i = 0; i < fields.length; i += 2) sample[fields[i]] = fields[i + 1];
+    // All stale samples have later observation times than the valid ones, so
+    // admitting even one of them would overwrite the expected current value.
+    const entries: string[] = [];
+    const missing = id();
+    for (const [connection, epoch, offset, historyOnly] of [
+        [otherNode, 0, 1, false],
+        [node, 0, 3, false],
+        [otherNode, 7, 4, false],
+        [missing, 0, 5, false],
+        [missing, -1, 6, false],
+        [node, 7, 7, true],
+        [node.toUpperCase(), 7, 2, false],
+    ] as const) {
+        const acquisition = id();
+        const report = {
+            ...sample,
+            acquisition_id: acquisition,
+            message_id: acquisition,
+            causation_id: acquisition,
+            connection_id: connection,
+            source: 'edge',
+            configuration_digest: 'a'.repeat(64),
+            configuration_epoch: String(epoch),
+            history_only: historyOnly ? '1' : '0',
+            occurred_at_ms: String(Number(now) + offset),
+            observed_at_ms: String(Number(now) + offset),
+            values_json: JSON.stringify({ values: { [point]: { value: offset } } }),
+        };
+        entries.push(
+            String(await publishFixtureEvent(redis, latestQueue, Object.entries(report).flat()))
+        );
+    }
+    await until(async () => {
+        const pending = (await redis.send('XRANGE', [
+            latestQueue,
+            entries[0],
+            entries[entries.length - 1],
+        ])) as [string, string[]][];
+        return pending.every(([entry]) => !entries.includes(entry));
+    }, 'versioned telemetry was not drained');
+    const latest = await redis.send('HGET', [`iot:v2:device:${device}:latest`, point]);
+    assert.equal(JSON.parse(String(latest)).value, '2');
+    console.log('PASS per-node epoch fencing, UUID case, missing epochs and historical samples');
 
     await db`INSERT INTO protocol_config(id,name,protocol,config,created_by)
         VALUES(${slModel},${slModel},'SL651','{"storagePolicy":"report","elements":[]}'::jsonb,${admin})`;
@@ -382,6 +435,7 @@ try {
 } finally {
     unlock?.();
     if (blocking) await blocking;
+    await db`DELETE FROM edge_node WHERE id IN (${node},${otherNode})`;
     await db`UPDATE device SET deleted_at=NOW() WHERE id=${slDevice}`;
     await db`UPDATE link SET deleted_at=NOW() WHERE id=${slLink}`;
     await db`UPDATE protocol_config SET deleted_at=NOW() WHERE id=${slModel}`;

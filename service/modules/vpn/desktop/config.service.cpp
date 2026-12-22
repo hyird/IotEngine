@@ -164,7 +164,7 @@ ruvia::task<VpnDesktopConfigService::Config> VpnDesktopConfigService::config(ser
     queryBuilder.add_select({ { "document", ruvia::pg_expr::jsonb_build_object({ jsonKey("peerId"), entities::VpnPeerEntity::column<"id">("peer").to_expr(), jsonKey("name"), entities::VpnPeerEntity::column<"name">("peer").to_expr(), jsonKey("publicKey"), entities::VpnPeerEntity::column<"public_key">("peer").to_expr(), jsonKey("networkEnabled"), networkEnabled, jsonKey("assignedIpv4"), ruvia::db_expr::call("host", { entities::VpnPeerEntity::column<"assigned_ipv4">("peer").to_expr() }), jsonKey("hubPublicKey"), entities::VpnNetworkEntity::column<"hub_public_key">("network").to_expr(), jsonKey("hubEndpoint"), entities::VpnNetworkEntity::column<"hub_endpoint">("network").to_expr(), jsonKey("hubListenPort"), entities::VpnNetworkEntity::column<"hub_listen_port">("network").to_expr(), jsonKey("mtu"), ruvia::db_expr::value(1280).cast(ruvia::db_data_type::integer), jsonKey("persistentKeepalive"), ruvia::db_expr::value(30).cast(ruvia::db_data_type::integer), jsonKey("configRevision"), entities::VpnPeerEntity::column<"config_revision">("peer").to_expr(), jsonKey("edgeNodeIds"), ruvia::db_expr::coalesce({ ruvia::db_expr::subquery(selectionQuery), emptyRoutes }), jsonKey("allowedRoutes"), allowedRoutes, jsonKey("edgeAddresses"), edgeAddresses }) } });
     auto config = co_await queryBuilder.get_first<entities::DesktopPeerConfig>();
     requireUsableConfig(config);
-    co_return Config{ std::move(*config).take<"document">(), std::move(*config).take<"network_id">() };
+    co_return Config{ ruvia::parse_json<VpnDesktopConfig>(config->get<"document">()).value(), std::move(*config).take<"network_id">() };
 }
 
 } // namespace service::vpn

@@ -109,6 +109,15 @@ void testDlt645Frames() {
     Connection connection{ .version = Version::V2007, .wakeupBytes = 0 };
     const std::vector<std::uint8_t> expected{ 0x68, 1, 0, 0, 0, 0, 0, 0x68, 0x11, 4, 0x33, 0x33, 0x33, 0x33, 0xb2, 0x16 };
     require(FrameCodec::read(connection, "000000000001", "00000000") == expected, "645-2007 read golden mismatch");
+    require(FrameCodec::identifier("01Ab00fF", Version::V2007) == std::vector<std::uint8_t>{ 0xff, 0, 0xab, 1 }, "645 changed mixed-case identifier byte order");
+    rejects([&] {
+        FrameCodec::read(connection, "000000000001", "00AABB0G");
+    },
+            "645 accepted a partial hex identifier");
+    rejects([&] {
+        FrameCodec::read(connection, "0000000000+1", "00000000");
+    },
+            "645 accepted a signed address pair");
     connection.version = Version::V1997;
     const auto legacy = FrameCodec::read(connection, "000000000001", "9010");
     require(legacy[8] == 1 && legacy[9] == 2 && legacy[10] == 0x43 && legacy[11] == 0xc3, "645-1997 identifier mismatch");
@@ -186,11 +195,42 @@ void testMcSession() {
     readback[12] = 0;
     actions = receive(*session, readback);
     require(action(actions, ProtocolActionKind::CompleteCommand).commandId == "write", "MC readback did not complete write");
+    const auto& parsed = action(actions, ProtocolActionKind::PublishParsed).parsed;
+    require(parsed.rawPayloads == std::vector{ ack, readback } && parsed.rawPacketIds.size() == 2 && parsed.rawPacketIds[0] != parsed.rawPacketIds[1], "MC lost write acknowledgement or readback identity");
     const auto token = action(actions, ProtocolActionKind::ScheduleDeadline).deadlineToken;
     auto* deadlines = dynamic_cast<DeadlineCapabilitySession*>(session.get());
     actions = deadlines->deadline(token);
     require(contains(actions, ProtocolActionKind::Close), "MC timed-out request retained ambiguous connection");
     require(receive(*session, response).empty(), "MC closed session accepted stale frame");
+}
+
+void testPollingReceiveWindow() {
+    auto config = snapshot("MC");
+    config->links[0].mode = "TCP Server";
+    auto& device = config->devices[0];
+    device.registrationMode = "HEX";
+    device.registrationBytes = { 0xff, 0, 1 };
+    device.heartbeatMode = "HEX";
+    device.heartbeatBytes = { 0xab, 0 };
+    auto session = mc::SessionFactory{}.createSession(config->links[0], "connection", "", config);
+    require(session->connected().empty(), "polling bound before registration");
+    require(receive(*session, std::array<std::uint8_t, 2>{ 0xff, 0 }).empty(), "polling rejected partial registration");
+    auto actions = receive(*session, std::array<std::uint8_t, 4>{ 1, 0xab, 0, 0xab });
+    require(contains(actions, ProtocolActionKind::BindDevice) && contains(actions, ProtocolActionKind::Send), "polling lost registration before split heartbeat");
+    const std::vector<std::uint8_t> response{ 0xd0, 0, 0, 0xff, 0xff, 3, 0, 4, 0, 0, 0, 0x34, 0x12 };
+    require(receive(*session, std::array<std::uint8_t, 3>{ 0, 0xd0, 0 }).empty(), "polling lost split heartbeat or partial header");
+    std::vector<std::uint8_t> tail(response.begin() + 2, response.end());
+    tail.insert(tail.end(), { 0xab, 0, 0xab, 0 });
+    actions = receive(*session, tail);
+    const auto& parsed = action(actions, ProtocolActionKind::PublishParsed).parsed;
+    require(parsed.rawPayloads.size() == 1 && parsed.rawPayloads.front() == response, "polling included registration or heartbeat in raw frame");
+
+    actions = session->commandCapability()->execute({ .id = "write", .deviceId = "device", .elements = { { "point", "4660" } } });
+    require(contains(actions, ProtocolActionKind::Send), "polling did not issue write");
+    std::vector<std::uint8_t> unsolicited{ 0xd0, 0, 0, 0xff, 0xff, 3, 0, 2, 0, 0, 0, 0xab, 0 };
+    unsolicited.insert(unsolicited.end(), response.begin(), response.end());
+    actions = receive(*session, unsolicited);
+    require(action(actions, ProtocolActionKind::Close).reason == "polling_unexpected_trailing_response" && action(actions, ProtocolActionKind::FailCommand).commandId == "write" && !contains(actions, ProtocolActionKind::Send) && !contains(actions, ProtocolActionKind::CompleteCommand), "polling accepted readback before its request");
 }
 
 void testFinsSession() {
@@ -199,7 +239,8 @@ void testFinsSession() {
     auto actions = session->connected();
     require(action(actions, ProtocolActionKind::Send).bytes.size() == 20, "FINS did not negotiate nodes first");
     const std::vector<std::uint8_t> handshake{ 'F', 'I', 'N', 'S', 0, 0, 0, 16, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 10, 0, 0, 0, 20 };
-    actions = receive(*session, handshake);
+    require(receive(*session, std::span(handshake).first(3)).empty(), "FINS accepted a partial handshake");
+    actions = receive(*session, std::span(handshake).subspan(3));
     const auto request = action(actions, ProtocolActionKind::Send).bytes;
     require(request[20] == 20 && request[23] == 10, "FINS session ignored negotiated nodes");
     const std::vector<std::uint8_t> response{ 'F', 'I', 'N', 'S', 0, 0, 0, 24, 0, 0, 0, 2, 0, 0, 0, 0, 0xc0, 0, 2, 0, 10, 0, 0, 20, 0, request[25], 1, 1, 0, 0, 0x12, 0x34 };
@@ -280,15 +321,26 @@ void testDlt645Session() {
     auto session = dlt645::SessionFactory{}.createSession(config->links[0], "connection", "target", config);
     (void)session->connected();
     const std::vector<std::uint8_t> firstData{ 0, 0, 0, 0, 0x78, 0x56 };
-    auto actions = receive(*session, dlt645::FrameCodec::frame("000000000001", 0xb1, firstData));
+    const auto firstFrame = dlt645::FrameCodec::frame("000000000001", 0xb1, firstData);
+    std::vector<std::uint8_t> wakeup(65536, 0xfe);
+    wakeup.back() = firstFrame.front();
+    require(receive(*session, wakeup).empty(), "645 rejected a full receive window ending in a partial frame");
+    auto actions = receive(*session, std::span(firstFrame).subspan(1));
     require(!contains(actions, ProtocolActionKind::PublishParsed), "645 published unfinished segmented data");
     const auto& next = action(actions, ProtocolActionKind::Send).bytes;
     const auto parsed = dlt645::FrameCodec::parse(std::span(next).subspan(4));
     require(parsed.control == 0x12 && parsed.data.back() == 1, "645 subsequent request sequence wrong");
     const std::vector<std::uint8_t> lastData{ 0, 0, 0, 0, 0x34, 0x12, 1 };
-    actions = receive(*session, dlt645::FrameCodec::frame("000000000001", 0x92, lastData));
+    const auto lastFrame = dlt645::FrameCodec::frame("000000000001", 0x92, lastData);
+    actions = receive(*session, lastFrame);
     const auto& published = action(actions, ProtocolActionKind::PublishParsed).parsed;
-    require(published.valuesJson.find("123456.78") != std::string::npos && published.rawPayloads.size() == 2, "645 segmented value or packet lineage lost");
+    require(published.valuesJson.find("123456.78") != std::string::npos && published.rawPayloads == std::vector{ firstFrame, lastFrame }, "645 segmented value or raw frame boundaries lost");
+
+    auto overflow = dlt645::SessionFactory{}.createSession(config->links[0], "connection", "target", config);
+    (void)overflow->connected();
+    require(receive(*overflow, std::span(firstFrame).first(1)).empty(), "645 rejected partial header");
+    actions = receive(*overflow, wakeup);
+    require(action(actions, ProtocolActionKind::Close).reason == "polling_receive_buffer_overflow", "645 ignored retained bytes in receive limit");
     require(dlt645::FrameCodec::bcdBytes("-1.23", 2, 2, true) == std::vector<std::uint8_t>({ 0x23, 0x81 }), "645 signed BCD encoding incorrect");
     rejects([] {
         dlt645::FrameCodec::bcdBytes("8000", 2, 0, true);
@@ -311,6 +363,7 @@ int main() {
         testFinsFrames();
         testDlt645Frames();
         testMcSession();
+        testPollingReceiveWindow();
         testFinsSession();
         testDlt645Session();
         std::cout << "industrial protocol frame tests passed\n";

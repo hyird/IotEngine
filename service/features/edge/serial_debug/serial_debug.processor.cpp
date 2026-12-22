@@ -199,7 +199,7 @@ ruvia::task<std::string> SerialDebugProcessor::executeBrowserOperation(ruvia::up
         service::common::fail(17021, "未知串口操作", 400);
     }
     const auto& command = input.get<"command">();
-    auto request = command ? decodeRequest(command->view(), ticket.path, 1) : std::nullopt;
+    auto request = command ? decodeRequest(*command, ticket.path, 1) : std::nullopt;
     if (!request) {
         service::common::fail(17021, "串口指令或参数无效", 400);
     }

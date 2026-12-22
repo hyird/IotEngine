@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <span>
 #include <stdexcept>
@@ -42,6 +43,56 @@ RUVIA_MODEL(DerivedPointUnitRuleConfig, RUVIA_OPTIONAL_FIELD(condition, ruvia::m
 
 RUVIA_MODEL(DerivedPointConfig, RUVIA_OPTIONAL_FIELD(id, ruvia::model_string), RUVIA_OPTIONAL_FIELD(name, ruvia::model_string), RUVIA_OPTIONAL_FIELD(unit, ruvia::model_string), RUVIA_OPTIONAL_FIELD(unitMode, ruvia::model_string), RUVIA_OPTIONAL_FIELD(unitRules, ruvia::model_array<DerivedPointUnitRuleConfig>), RUVIA_OPTIONAL_FIELD(sourceAlias, ruvia::model_string), RUVIA_OPTIONAL_FIELD(kind, ruvia::model_string), RUVIA_OPTIONAL_FIELD(expression, ruvia::model_string), RUVIA_OPTIONAL_FIELD(valueType, ruvia::model_string), RUVIA_OPTIONAL_FIELD(dataType, ruvia::model_string), RUVIA_OPTIONAL_FIELD(rounding, ruvia::model_string), RUVIA_OPTIONAL_FIELD(inputs, ruvia::model_array<DerivedPointInputConfig>), RUVIA_OPTIONAL_FIELD(windowSeconds, std::int64_t), RUVIA_OPTIONAL_FIELD(maxAgeSeconds, std::int64_t), RUVIA_OPTIONAL_FIELD(visible, bool));
 
+RUVIA_MODEL(DerivedElements, RUVIA_OPTIONAL_FIELD(derivedPoints, ruvia::model_array<DerivedPointConfig>));
+
+// 旧固件的外部 IO 能力可以只包含支持标志，不要求完整的通道目录。
+RUVIA_MODEL(ExternalIoSupport, RUVIA_OPTIONAL_FIELD(supported, bool, RUVIA_NULLABLE));
+RUVIA_MODEL(DeviceConfigCapability, RUVIA_OPTIONAL_FIELD(dtu, bool, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(derivedPoints, bool, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(derivedFunctionLevel, std::int64_t, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(derivedOutputTypes, bool, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(externalIo, ExternalIoSupport, RUVIA_NULLABLE));
+
+// 历史记录的可选属性独立取值：某个属性类型不符或重复，不得掩盖同一条记录的其他属性。
+// 仅用于全可选的读取投影，不用于写入校验或派生点定义。
+template <ruvia::ruvia_model Projection>
+Projection derivedRecord(const ruvia::json_value& value) {
+    if (!value.is_object()) {
+        return {};
+    }
+    auto parsed = ruvia::from_json<Projection>(value);
+    if (parsed) {
+        return std::move(*parsed);
+    }
+    const auto& issues = parsed.error().issues();
+    if (issues.empty()) {
+        throw std::invalid_argument("invalid derived record");
+    }
+    ruvia::model_map<ruvia::json_value> fields;
+    (void)value.for_each_field([&](std::string_view key, const ruvia::json_value& field) {
+        if (std::ranges::none_of(issues, [key](const auto& issue) {
+                const auto path = issue.field();
+                return path.substr(0, path.find_first_of(".[")) == key;
+            })) {
+            fields.insert_or_assign(key, field);
+        }
+        return true;
+    });
+    return ruvia::parse_json<Projection>(ruvia::to_json(fields)).value();
+}
+
+inline DeviceConfigCapability deviceConfigCapability(std::string_view wire) {
+    const auto raw = ruvia::json_value::parse(wire);
+    if (!raw) {
+        throw std::runtime_error("invalid edge capability");
+    }
+    return derivedRecord<DeviceConfigCapability>(*raw);
+}
+
+// 显式的 0 表示不支持；旧固件只上报 derivedPoints，true 表示基础函数级别 1。
+inline unsigned derivedFunctionLevel(const DeviceConfigCapability& capability) {
+    if (const auto& level = capability.get<"derivedFunctionLevel">()) {
+        return static_cast<unsigned>(std::clamp<std::int64_t>(*level, 0, 1024));
+    }
+    return capability.get<"derivedPoints">().value_or(false) ? 1U : 0U;
+}
+
 enum class DerivedPointErrorCode {
     malformed,          // derivedPoints 不是派生点对象数组
     duplicateId,        // 派生点标识重复
@@ -79,12 +130,11 @@ struct DerivedPointPort final {
     std::vector<DerivedPoint> (*decode)(const ruvia::json_value&){};
     std::vector<DerivedPoint> (*order)(const ruvia::json_value&, std::span<const ruvia::json_value>){};
     bool (*integerType)(std::string_view){};
-    unsigned (*functionLevel)(const ruvia::json_value&){};
     DerivedFunctionRequirements (*requirements)(const DerivedPoint&, unsigned){};
     bool (*extendedOutput)(const DerivedPoint&){};
 
     [[nodiscard]] explicit operator bool() const noexcept {
-        return decode && order && integerType && functionLevel && requirements && extendedOutput;
+        return decode && order && integerType && requirements && extendedOutput;
     }
 };
 

@@ -19,9 +19,9 @@
 #include "service/common/edge/snapshot.port.h"
 #include "service/common/http/http.h"
 #include "service/common/messaging/envelope.h"
+#include "service/common/telemetry/derived_point.h"
 #include "service/common/worker/identity.h"
 #include "service/features/configuration/configuration.processor.h"
-#include "service/features/derived/derived.protocol.h"
 #include "service/features/edge/config_snapshot/config_snapshot.protocol.h"
 #include "service/features/edge/config_snapshot/revision.processor.h"
 #include "service/features/edge/edge.config.h"
@@ -517,20 +517,12 @@ ConfigSnapshotPublisher::loadItems(Database& database, std::string_view nodeId, 
     auto capabilityBuilder = database.template repository<Node>().query_builder();
     capabilityBuilder.select({ Node::column<"capability">().select() }).where(Node::column<"id">().to_expr() == service::common::database::uuid(nodeId));
     const auto supported = co_await capabilityBuilder.template get_scalar<std::string>();
-    ruvia::json_value capabilityJson;
-    if (supported) {
-        auto parsedCapability = ruvia::json_value::parse(*supported);
-        if (!parsedCapability) {
-            throw std::runtime_error("invalid edge capability");
-        }
-        capabilityJson = std::move(*parsedCapability);
-    }
-    const auto dtuSupported = capabilityJson.template get<bool>("dtu").take_value();
-    const unsigned derivedFunctionLevel = supported ? service::derived::derivedFunctionLevel(capabilityJson) : 0U;
-    const bool derivedOutputTypes = capabilityJson.template get<bool>("derivedOutputTypes").take_value().value_or(false);
-    const auto externalIo = capabilityJson.template get<ruvia::json_value>("externalIo").take_value();
-    const auto externalIoSupportedValue = externalIo ? externalIo->template get<bool>("supported").take_value() : std::nullopt;
-    const bool externalIoSupported = externalIoSupportedValue.value_or(false);
+    const auto capability = supported ? service::common::deviceConfigCapability(*supported) : service::common::DeviceConfigCapability{};
+    const auto dtuSupported = capability.template get<"dtu">();
+    const auto derivedFunctionLevel = service::common::derivedFunctionLevel(capability);
+    const bool derivedOutputTypes = capability.template get<"derivedOutputTypes">().value_or(false);
+    const auto& externalIo = capability.template get<"externalIo">();
+    const bool externalIoSupported = externalIo && externalIo->template get<"supported">().value_or(false);
     using Dtu = service::edge_node::entities::EdgeDtuEntity;
     auto dtuBuilder = database.template repository<Dtu>().query_builder();
     dtuBuilder.select({ Dtu::column<"wire_hex">().select() })

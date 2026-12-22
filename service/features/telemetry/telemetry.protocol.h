@@ -37,37 +37,23 @@ inline std::string streamSequence(std::string_view entryId) {
     return result;
 }
 
+inline message::PointReport pointReport(std::string_view json) {
+    auto report = ruvia::parse_json<message::PointReport>(json);
+    if (!report) {
+        throw std::runtime_error("Invalid telemetry object");
+    }
+    return std::move(*report);
+}
+
 // 无要素的 SL651 报文只表示设备活动，不能作为指标样本。
-inline bool isSl651EmptyReport(const message::ParsedDeviceMessage& input) {
-    if (input.protocol != "SL651") {
+inline bool emptyReport(const message::PointReport& report) {
+    return report.get<"values">().for_each_field([](std::string_view, const ruvia::json_value&) {
         return false;
-    }
-    const auto parsedRoot = ruvia::json_value::parse(input.valuesJson);
-    if (!parsedRoot.has_value()) {
-        throw std::runtime_error("Invalid telemetry object");
-    }
-    const auto& root = parsedRoot.value();
-    std::optional<bool> empty;
-    if (!root.for_each_field([&](std::string_view name, const ruvia::json_value& value) {
-            if (name != "values") {
-                return true;
-            }
-            if (!value.is_object()) {
-                empty.reset();
-                return true;
-            }
-            bool found = false;
-            (void)value.for_each_field([&](std::string_view, const ruvia::json_value&) {
-                found = true;
-                return false;
-            });
-            empty = !found;
-            return true;
-        }) ||
-        !empty) {
-        throw std::runtime_error("Invalid telemetry object");
-    }
-    return *empty;
+    });
+}
+
+inline bool isSl651EmptyReport(const message::ParsedDeviceMessage& input) {
+    return input.protocol == "SL651" && emptyReport(pointReport(input.valuesJson));
 }
 
 namespace detail {
@@ -79,8 +65,8 @@ RUVIA_MODEL(SampleMetadata, RUVIA_REQUIRED_FIELD(value_type, ruvia::model_string
 
 // 协议自定义字段与历史字段同级。直接借用 Ruvia 建立的索引，不再解析生成的 JSON。
 inline void mergeMetadata(Fields& fields, const ruvia::json_value& metadata) {
-    (void)metadata.for_each_field([&](std::string_view key, const ruvia::json_value&) {
-        fields.insert_or_assign(key, metadata.get<ruvia::json_value>(key).take_value().value());
+    (void)metadata.for_each_field([&](std::string_view key, const ruvia::json_value& value) {
+        fields.insert_or_assign(key, value);
         return true;
     });
 }

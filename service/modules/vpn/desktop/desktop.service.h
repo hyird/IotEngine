@@ -12,8 +12,8 @@ namespace service::vpn {
 
 class VpnDesktopService final {
   public:
-    static ruvia::task<std::string> enroll(service::middleware::RequestContext& c, const VpnDesktopPeerBody& payload);
-    static ruvia::task<std::string> updateSelection(service::middleware::RequestContext& c, std::string_view id, const VpnDesktopSelectionBody& payload);
+    static ruvia::task<VpnDesktopConfig> enroll(service::middleware::RequestContext& c, const VpnDesktopPeerBody& payload);
+    static ruvia::task<VpnDesktopConfig> updateSelection(service::middleware::RequestContext& c, std::string_view id, const VpnDesktopSelectionBody& payload);
     static ruvia::task<void> revoke(service::middleware::RequestContext& c, std::string_view id);
 };
 

@@ -33,6 +33,24 @@ inline bool validVpnNodeSelection(const ruvia::model_array<ruvia::model_string>&
 }
 
 RUVIA_MODEL(VpnDesktopDevice, RUVIA_REQUIRED_FIELD(id, ruvia::model_string), RUVIA_REQUIRED_FIELD(name, ruvia::model_string), RUVIA_REQUIRED_FIELD(imei, ruvia::model_string), RUVIA_REQUIRED_FIELD(virtualCidrs, ruvia::json_value), RUVIA_REQUIRED_FIELD(assignedIpv4, ruvia::model_string), RUVIA_REQUIRED_FIELD(online, bool));
+
+RUVIA_MODEL(
+    VpnDesktopConfig,
+    RUVIA_REQUIRED_FIELD(peerId, ruvia::model_string),
+    RUVIA_REQUIRED_FIELD(name, ruvia::model_string),
+    RUVIA_REQUIRED_FIELD(publicKey, ruvia::model_string),
+    RUVIA_REQUIRED_FIELD(networkEnabled, bool),
+    RUVIA_REQUIRED_FIELD(assignedIpv4, ruvia::model_string),
+    RUVIA_REQUIRED_FIELD(hubPublicKey, ruvia::model_string),
+    RUVIA_REQUIRED_FIELD(hubEndpoint, ruvia::model_string),
+    RUVIA_REQUIRED_FIELD(hubListenPort, std::int32_t),
+    RUVIA_REQUIRED_FIELD(mtu, std::int32_t),
+    RUVIA_REQUIRED_FIELD(persistentKeepalive, std::int32_t),
+    RUVIA_REQUIRED_FIELD(configRevision, std::int64_t),
+    RUVIA_REQUIRED_FIELD(edgeNodeIds, ruvia::model_array<ruvia::model_string>),
+    RUVIA_REQUIRED_FIELD(allowedRoutes, ruvia::model_array<ruvia::model_string>),
+    RUVIA_REQUIRED_FIELD(edgeAddresses, ruvia::model_array<ruvia::model_string>)
+);
 RUVIA_MODEL(VpnIdParams, RUVIA_REQUIRED_FIELD(id, ruvia::model_string, RUVIA_UUID("VPN ID 必须是 UUID")));
 RUVIA_MODEL(VpnListQuery, RUVIA_OPTIONAL_FIELD(page, std::int64_t, decltype(kDefaultPage), RUVIA_MIN(1, "page 必须大于 0")), RUVIA_OPTIONAL_FIELD_NAME("pageSize", pageSize, std::int64_t, decltype(kDefaultPageSize), RUVIA_MIN(1, "pageSize 必须在 1 - 100 之间"), RUVIA_MAX(100, "pageSize 必须在 1 - 100 之间")), RUVIA_OPTIONAL_FIELD(keyword, ruvia::model_string), RUVIA_OPTIONAL_FIELD(status, ruvia::model_string, RUVIA_ONE_OF("VPN 状态无效", "enabled", "disabled")));
 RUVIA_MODEL(VpnRoutePatchBody, RUVIA_OPTIONAL_FIELD(targetCidr, ruvia::model_string, RUVIA_MAX_BYTES(18, "targetCidr 长度超出限制")), RUVIA_OPTIONAL_FIELD(lanInterface, ruvia::model_string, RUVIA_MAX_BYTES(64, "lanInterface 长度超出限制")), RUVIA_OPTIONAL_FIELD(mode, ruvia::model_string, RUVIA_MAX_BYTES(32, "mode 长度超出限制")), RUVIA_OPTIONAL_FIELD(enabled, bool), RUVIA_OPTIONAL_FIELD(virtualCidr, ruvia::model_string, RUVIA_MAX_BYTES(18, "virtualCidr 长度超出限制")));

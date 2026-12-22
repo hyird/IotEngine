@@ -54,14 +54,28 @@ common::DerivedPointError pointError(DerivedPointErrorCode code, std::string poi
     return { code, std::move(pointId), std::move(message) };
 }
 
+// 不同协议的采集项只共享 id。逐项投影，忽略没有标识的旧项和下行报文。
+using SourceItems = ruvia::model_array<ruvia::json_value>;
+RUVIA_MODEL(SourceCatalog, RUVIA_OPTIONAL_FIELD(registers, SourceItems, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(areas, SourceItems, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(points, SourceItems, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(funcs, SourceItems, RUVIA_NULLABLE));
+RUVIA_MODEL(SourcePoint, RUVIA_REQUIRED_FIELD(id, ruvia::model_string));
+RUVIA_MODEL(SourceFunction, RUVIA_REQUIRED_FIELD(dir, ruvia::model_string), RUVIA_REQUIRED_FIELD(elements, SourceItems));
+
 std::vector<DerivedPoint> decodeDerivedPoints(const ruvia::json_value& config) {
-    const auto raw = config.get<ruvia::json_value>("derivedPoints").take_value();
-    if (!raw) {
+    if (!config.is_object()) {
         return {};
     }
-    const auto decoded = raw->get<ruvia::model_array<common::DerivedPointConfig>>();
-    if (!decoded) {
+    const auto fields = ruvia::from_json<common::DerivedElements>(config);
+    if (!fields) {
+        if (std::ranges::any_of(fields.error().issues(), [](const auto& issue) {
+                return issue.field() == "derivedPoints" && issue.code() == "duplicate";
+            })) {
+            return {};
+        }
         throw pointError(DerivedPointErrorCode::malformed, {});
+    }
+    const auto& decoded = fields->get<"derivedPoints">();
+    if (!decoded) {
+        return {};
     }
     const auto text = [](const std::optional<ruvia::model_string>& value, std::string_view fallback = {}) {
         return value ? std::string(value->view()) : std::string(fallback);
@@ -118,16 +132,6 @@ bool hasExtendedDerivedOutput(const DerivedPoint& point) {
     return derivedDataType(point) != defaultDerivedDataType(point.valueType) || !point.rounding.empty();
 }
 
-// EdgeNode 计算派生点的公式函数级别：能力上报写入 edge_node.capability.derivedFunctionLevel；
-// 该键缺失的历史记录按 derivedPoints=true 视为级别 1。0 表示固件不支持派生点。
-unsigned derivedFunctionLevel(const ruvia::json_value& capability) {
-    if (const auto level = capability.get<std::int64_t>("derivedFunctionLevel").take_value()) {
-        return *level > 0 ? static_cast<unsigned>((std::min)(*level, std::int64_t{ 1024 })) : 0U;
-    }
-    const auto supported = capability.get<bool>("derivedPoints").take_value();
-    return supported.value_or(false) ? service::utils::Expression::kBasicFunctionLevel : 0U;
-}
-
 // 汇总公式与单位条件的最低函数级别，以及高于指定级别的函数名（按出现顺序去重）。
 DerivedFunctionRequirements derivedFunctionRequirements(const DerivedPoint& point, unsigned level) {
     DerivedFunctionRequirements required{ .level = utils::Expression::kBasicFunctionLevel };
@@ -169,29 +173,25 @@ std::vector<DerivedPoint> orderDerivedPoints(const ruvia::json_value& config, st
     const auto collectSource = [&](const ruvia::json_value& source) {
         std::set<std::string, std::less<>> sourceIds;
         std::set<std::string, std::less<>> canonicalSourceIds;
-        const auto collect = [&](const ruvia::json_value& array) {
-            (void)array.for_each_element([&](const ruvia::json_value& value) {
-                if (const auto id = value.get<ruvia::model_string>("id").take_value()) {
-                    sourceIds.emplace(id->view());
+        const auto catalog = common::derivedRecord<SourceCatalog>(source);
+        const auto collect = [&](const SourceItems& items) {
+            for (const auto& item : items) {
+                if (const auto point = item.get<SourcePoint>()) {
+                    sourceIds.emplace(point->get<"id">().view());
                 }
-                return true;
-            });
+            }
         };
-        for (auto name : { "registers", "areas", "points" }) {
-            if (auto array = source.get<ruvia::json_value>(name).take_value()) {
-                collect(*array);
+        for (const auto* items : { &catalog.get<"registers">(), &catalog.get<"areas">(), &catalog.get<"points">() }) {
+            if (*items) {
+                collect(**items);
             }
         }
-        if (const auto functions = source.get<ruvia::json_value>("funcs").take_value()) {
-            (void)functions->for_each_element([&](const ruvia::json_value& function) {
-                const auto direction = function.get<ruvia::model_string>("dir").take_value();
-                if (direction && direction->view() == "UP") {
-                    if (auto elements = function.get<ruvia::json_value>("elements").take_value()) {
-                        collect(*elements);
-                    }
+        if (const auto& functions = catalog.get<"funcs">()) {
+            for (const auto& item : *functions) {
+                if (const auto function = item.get<SourceFunction>(); function && function->get<"dir">().view() == "UP") {
+                    collect(function->get<"elements">());
                 }
-                return true;
-            });
+            }
         }
         for (const auto& id : sourceIds) {
             if (!physical.insert(id).second) {
@@ -255,7 +255,7 @@ std::vector<DerivedPoint> orderDerivedPoints(const ruvia::json_value& config, st
 }
 
 common::DerivedPointPort pointPort() {
-    return { .decode = decodeDerivedPoints, .order = orderDerivedPoints, .integerType = derivedIntegerType, .functionLevel = derivedFunctionLevel, .requirements = derivedFunctionRequirements, .extendedOutput = hasExtendedDerivedOutput };
+    return { .decode = decodeDerivedPoints, .order = orderDerivedPoints, .integerType = derivedIntegerType, .requirements = derivedFunctionRequirements, .extendedOutput = hasExtendedDerivedOutput };
 }
 
 namespace {
@@ -264,6 +264,12 @@ struct PointWire final : ruvia::model_base<PointWire<Scalar>, RUVIA_REQUIRED_FIE
 
 RUVIA_MODEL(WindowWire, RUVIA_REQUIRED_FIELD(unit, ruvia::model_string), RUVIA_REQUIRED_FIELD(overflowUntil, std::int64_t), RUVIA_REQUIRED_FIELD(samples, ruvia::model_array<PointWire<double>>));
 RUVIA_MODEL(StateWire, RUVIA_REQUIRED_FIELD(latest, ruvia::model_map<ruvia::json_value>), RUVIA_REQUIRED_FIELD(windows, ruvia::model_map<WindowWire>));
+
+// 采集值和旧检查点都可能缺少元数据；新检查点的写入字段仍然必填。
+// value 保留原始 token，scalarType 用于还原数值的符号和浮点类型。
+RUVIA_MODEL(SampleRecord, RUVIA_OPTIONAL_FIELD(value, ruvia::json_value, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(unit, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(quality, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(sample_time_ms, std::int64_t, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(scalarType, std::int64_t, RUVIA_NULLABLE));
+RUVIA_MODEL(WindowRecord, RUVIA_OPTIONAL_FIELD(unit, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(overflowUntil, std::int64_t, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(samples, ruvia::model_array<ruvia::json_value>, RUVIA_NULLABLE));
+RUVIA_MODEL(StateRecordView, RUVIA_OPTIONAL_FIELD(latest, ruvia::json_object, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(windows, ruvia::json_object, RUVIA_NULLABLE));
 
 template <typename Scalar>
 PointWire<Scalar> pointWire(const common::DerivedPoint& definition, const Sample& sample, Scalar value) {
@@ -325,19 +331,16 @@ std::string StateCodec::encode(const State& state) {
 
 Sample StateCodec::sample(const ruvia::json_value& value, std::int64_t timestamp) {
     Sample result;
-    result.at = timestamp;
-    if (const auto at = value.get<std::int64_t>("sample_time_ms").take_value()) {
-        result.at = *at;
-    }
-    // 只读取一次动态 value；整数和布尔按原类型保留，链式公式仍使用 double。
-    if (const auto raw = value.get<ruvia::json_value>("value").take_value()) {
+    const auto record = common::derivedRecord<SampleRecord>(value);
+    result.at = record.get<"sample_time_ms">().value_or(timestamp);
+    if (const auto& raw = record.get<"value">()) {
         if (const auto boolean = raw->get<bool>()) {
             result.value = *boolean ? 1 : 0;
             result.scalar = *boolean;
         } else if (const auto number = raw->get<double>(); number && std::isfinite(*number)) {
             result.value = *number;
             result.scalar = *number;
-            const auto type = value.get<std::int64_t>("scalarType").take_value();
+            const auto& type = record.get<"scalarType">();
             if (type != 3) {
                 if (const auto integer = raw->get<std::int64_t>(); integer && type != 2) {
                     result.scalar = *integer;
@@ -347,12 +350,13 @@ Sample StateCodec::sample(const ruvia::json_value& value, std::int64_t timestamp
             }
         }
     }
-    if (const auto unit = value.get<ruvia::model_string>("unit").take_value()) {
+    if (const auto& unit = record.get<"unit">()) {
         result.unit = unit->view();
     }
-    result.quality = result.value ? "good" : "missing";
-    if (const auto quality = value.get<ruvia::model_string>("quality").take_value()) {
+    if (const auto& quality = record.get<"quality">()) {
         result.quality = quality->view();
+    } else if (result.value) {
+        result.quality = "good";
     }
     return result;
 }
@@ -362,38 +366,57 @@ State StateCodec::decode(std::string_view wire) {
     if (wire.empty()) {
         return state;
     }
+    const auto restoreSample = [](Window& window, std::int64_t at, const std::optional<double>& value) {
+        if (!value) {
+            return;
+        }
+        if (window.samples.size() == 4096) {
+            throw std::runtime_error("derived window capacity exceeded");
+        }
+        window.samples.emplace_back(at, *value);
+    };
+    // 当前检查点直接按写入模型读取；窗口中的数值无需再为每个样本建立 JSON 文档。
+    if (const auto current = ruvia::parse_json<StateWire>(wire)) {
+        for (const auto& entry : current->get<"latest">()) {
+            state.latest.emplace(entry.key_.view(), StateCodec::sample(entry.value_, 0));
+        }
+        for (const auto& entry : current->get<"windows">()) {
+            auto& window = state.windows[std::string(entry.key_.view())];
+            window.unit = entry.value_.get<"unit">().view();
+            window.overflowUntil = entry.value_.get<"overflowUntil">();
+            for (const auto& point : entry.value_.get<"samples">()) {
+                restoreSample(window, point.get<"sample_time_ms">(), point.get<"value">());
+            }
+        }
+        return state;
+    }
+    // 老检查点可缺少记录或窗口属性，也可能保存未转换成 double 的布尔样本。
     const auto parsedValue = ruvia::json_value::parse(wire);
     if (!parsedValue.has_value()) {
         throw std::invalid_argument("invalid derived state");
     }
-    const auto& value = parsedValue.value();
-
-    if (const auto latest = value.get<ruvia::json_value>("latest").take_value()) {
+    const auto record = common::derivedRecord<StateRecordView>(*parsedValue);
+    if (const auto& latest = record.get<"latest">()) {
         (void)latest->for_each_field([&](std::string_view id, const ruvia::json_value& raw) {
             state.latest[std::string(id)] = StateCodec::sample(raw, 0);
             return true;
         });
     }
-    if (const auto windows = value.get<ruvia::json_value>("windows").take_value()) {
+    if (const auto& windows = record.get<"windows">()) {
         (void)windows->for_each_field([&](std::string_view id, const ruvia::json_value& item) {
+            const auto stored = common::derivedRecord<WindowRecord>(item);
             auto& window = state.windows[std::string(id)];
-            if (const auto unit = item.get<ruvia::model_string>("unit").take_value()) {
+            if (const auto& unit = stored.get<"unit">()) {
                 window.unit = unit->view();
             }
-            if (const auto overflow = item.get<std::int64_t>("overflowUntil").take_value()) {
+            if (const auto& overflow = stored.get<"overflowUntil">()) {
                 window.overflowUntil = *overflow;
             }
-            if (const auto samples = item.get<ruvia::json_value>("samples").take_value()) {
-                (void)samples->for_each_element([&](const ruvia::json_value& point) {
+            if (const auto& samples = stored.get<"samples">()) {
+                for (const auto& point : *samples) {
                     const auto parsed = StateCodec::sample(point, 0);
-                    if (parsed.value) {
-                        window.samples.emplace_back(parsed.at, *parsed.value);
-                    }
-                    if (window.samples.size() > 4096) {
-                        throw std::runtime_error("derived window capacity exceeded");
-                    }
-                    return true;
-                });
+                    restoreSample(window, parsed.at, parsed.value);
+                }
             }
             return true;
         });

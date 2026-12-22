@@ -187,8 +187,6 @@ class Exchange final {
 
     void acceptHandshake(std::span<const std::uint8_t> bytes) { connection_ = FrameCodec::nodeResponse(connection_, bytes); }
 
-    void stripPrefix(std::vector<std::uint8_t>&) const {}
-
     std::optional<std::size_t> frameLength(std::span<const std::uint8_t> bytes) const { return FrameCodec::frameLength(bytes); }
 
     std::vector<std::uint8_t> read(const ElementDefinition& element) {

@@ -19,6 +19,7 @@
 #include <ruvia/model_json.h>
 #include <ruvia/redis_executor.h>
 
+#include "service/common/command/command.message.h"
 #include "service/common/database/expression.h"
 #include "service/common/edge/edge.message.h"
 #include "service/common/messaging/envelope.h"
@@ -499,19 +500,15 @@ ruvia::task<void> TaskResultProjection::saveCommandResult(ruvia::web_worker_cont
     // Only readings for the submitted command may enter device telemetry.
     // Envelope decoding bounds UUID bytes but does not require exactly 16.
     pb::CommandResult verified;
-    if (readbackIdBytes.size() == 16) {
-        const auto parsedSubmitted = ruvia::json_value::parse(operation->get<"elements">());
-        if (!parsedSubmitted.has_value()) {
+    if (readbackIdBytes.size() == 16 && !result.actual_values().empty()) {
+        const auto submitted = ruvia::parse_json<ruvia::model_array<message::command::StoredCommandElement>>(operation->get<"elements">());
+        if (!submitted) {
             throw std::runtime_error("invalid submitted command elements");
         }
-        const auto& submitted = parsedSubmitted.value();
-        std::set<std::string, std::less<>> allowed;
-        (void)submitted.for_each_element([&](const ruvia::json_value& element) {
-            if (const auto id = element.get<ruvia::model_string>("elementId").take_value()) {
-                allowed.emplace(id->view());
-            }
-            return true;
-        });
+        std::set<std::string_view> allowed;
+        for (const auto& element : *submitted) {
+            allowed.emplace(element.get<"elementId">().view());
+        }
         for (const auto& actual : result.actual_values()) {
             if (!allowed.erase(actual.element_id()) || actual.derived() ||
                 (actual.has_value() && actual.value().value_case() == pb::ScalarValue::kDoubleValue && !std::isfinite(actual.value().double_value())) ||

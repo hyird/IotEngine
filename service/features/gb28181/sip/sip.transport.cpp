@@ -19,6 +19,7 @@
 
 #include <ruvia/asio_bridge.h>
 #include <ruvia/binary_text_encoding.h>
+#include <ruvia/borrowed_text.h>
 #include <ruvia/decimal_text.h>
 #include <ruvia/task.h>
 #include <ruvia/timeout_duration.h>
@@ -39,7 +40,9 @@ namespace {
 
 constexpr std::size_t kMaxSipHeaderBytes = 64 * 1024;
 constexpr std::size_t kMaxSipBodyBytes = 8 * 1024 * 1024;
-constexpr std::size_t kMaxPendingSipBytes = kMaxSipHeaderBytes + 4 + kMaxSipBodyBytes;
+constexpr std::string_view kSipHeaderSeparator = "\r\n\r\n";
+constexpr std::size_t kMaxPendingSipBytes = kMaxSipHeaderBytes + kSipHeaderSeparator.size() + kMaxSipBodyBytes;
+constexpr std::size_t kTcpReadBytes = 8192;
 constexpr std::size_t kMaxTcpConnections = 2048;
 constexpr std::size_t kMaxDigestNonceCounts = 16384;
 constexpr auto kTcpIdleTimeout = std::chrono::seconds(180);
@@ -85,32 +88,22 @@ std::string extractTag(const std::string& value) {
 
 std::optional<int> registrationExpires(const SipMessage& message) {
     auto value = message.header("Expires");
+    std::string_view seconds = value;
     if (value.empty()) {
-        const auto contact = message.header("Contact");
-        auto marker = contact;
-        std::transform(marker.begin(), marker.end(), marker.begin(), [](unsigned char character) {
-            return static_cast<char>(std::tolower(character));
-        });
-        const auto position = marker.find("expires=");
-        if (position != std::string::npos) {
-            const auto begin = position + 8;
-            const auto end = marker.find_first_of(";> \t\r\n", begin);
-            value = marker.substr(begin, end - begin);
-        }
-    }
-    if (value.empty()) {
-        return std::nullopt;
-    }
-    try {
-        std::size_t consumed{};
-        const auto result = std::stoi(value, &consumed);
-        if (consumed != value.size() || result < 0) {
+        value = message.header("Contact");
+        constexpr std::string_view marker = "expires=";
+        const auto match = std::ranges::search(value, marker, {}, ruvia::http_ascii_to_lower);
+        if (match.empty()) {
             return std::nullopt;
         }
-        return result;
-    } catch (...) {
+        seconds = std::string_view(match.end(), value.end());
+        seconds = seconds.substr(0, seconds.find_first_of(";> \t\r\n"));
+    }
+    const auto parsed = ruvia::parse_integer<unsigned int>(seconds);
+    if (!parsed || !std::in_range<int>(*parsed)) {
         return std::nullopt;
     }
+    return static_cast<int>(*parsed);
 }
 
 struct CSeqValue {
@@ -185,36 +178,9 @@ std::optional<unsigned int> parseUnsigned(std::string value) {
     return ruvia::parse_integer<unsigned int>(trim(std::move(value)));
 }
 
-std::optional<std::size_t> contentLengthOf(const std::string& headerText) {
-    std::istringstream lines(headerText);
-    std::string line;
-    std::optional<std::size_t> contentLength;
-    while (std::getline(lines, line)) {
-        if (!line.empty() && line.back() == '\r') {
-            line.pop_back();
-        }
-        const auto colon = line.find(':');
-        if (colon == std::string::npos) {
-            continue;
-        }
-        const auto name = lower(trim(line.substr(0, colon)));
-        if (name == "content-length" || name == "l") {
-            const auto value = trim(line.substr(colon + 1));
-            const auto parsed = ruvia::parse_integer<std::size_t>(value);
-            if (!parsed || (contentLength && *contentLength != *parsed)) {
-                return std::nullopt;
-            }
-            contentLength = parsed;
-        }
-    }
-    return contentLength.value_or(0);
-}
-
-std::string compactForLog(std::string value, std::size_t limit = 512) {
+std::string compactForLog(std::string_view value, std::size_t limit = 512) {
     const auto truncated = value.size() > limit;
-    if (truncated) {
-        value.resize(limit);
-    }
+    value = value.substr(0, limit);
 
     std::string output;
     output.reserve(value.size());
@@ -800,7 +766,7 @@ void SipServer::receiveUdp() {
                 LOG_DEBUG << "[GB28181][SIP][UDP_RX] remote=" << peerToString(peer)
                           << ", bytes=" << size;
             }
-            self->handlePacket(std::string(self->udpBuffer_.data(), size), peer);
+            self->handlePacket({ self->udpBuffer_.data(), size }, peer);
             self->receiveUdp();
         }
     );
@@ -858,9 +824,20 @@ void SipServer::readTcp(const TcpConnectionPtr& connection) {
     if (!running() || !connection || !connection->socket.is_open()) {
         return;
     }
+    auto& pending = connection->pending;
+    if (pending.empty()) {
+        pending.clear_retaining_small(kTcpReadBytes);
+    }
+    // Only an incomplete frame remains. Leave bytes beyond the maximum
+    // frame in the socket for the next read, even for pipelined requests.
+    const auto limit = std::min(kTcpReadBytes, kMaxPendingSipBytes - pending.size());
+    auto writable = pending.prepare_spare();
+    if (writable.empty()) {
+        writable = pending.prepare(limit);
+    }
     const auto weak = weak_from_this();
     connection->socket.async_read_some(
-        asio::buffer(connection->readBuffer),
+        asio::buffer(writable.data(), std::min(writable.size(), limit)),
         [weak, connection](const std::error_code& error, std::size_t size) {
             const auto self = weak.lock();
             if (!self || !self->running() || !connection->socket.is_open()) {
@@ -875,16 +852,8 @@ void SipServer::readTcp(const TcpConnectionPtr& connection) {
                 self->removeTcpConnection(connection);
                 return;
             }
-            if (connection->pending.size() > kMaxPendingSipBytes ||
-                size > kMaxPendingSipBytes - connection->pending.size()) {
-                LOG_WARN << "[GB28181][SIP] Closing TCP connection exceeding pending buffer limit from "
-                         << connection->key << ", pending_bytes=" << connection->pending.size()
-                         << ", chunk_bytes=" << size;
-                self->removeTcpConnection(connection);
-                return;
-            }
+            connection->pending.commit(size);
             self->scheduleDeadline(DeadlineKind::TcpIdle, connection->key, kTcpIdleTimeout);
-            connection->pending.append(connection->readBuffer.data(), size);
             self->processTcpPending(connection);
             self->readTcp(connection);
         }
@@ -928,18 +897,24 @@ void SipServer::processTcpPending(const TcpConnectionPtr& connection) {
         LOG_DEBUG << "[GB28181][SIP][TCP_RX] remote=" << connection->key
                   << ", pending_bytes=" << connection->pending.size();
     }
-    while (true) {
-        if (!connection->headerEnd.has_value()) {
-            const auto headerEnd = connection->pending.find("\r\n\r\n", connection->headerScanOffset);
-            if (headerEnd == std::string::npos) {
-                if (connection->pending.size() > kMaxSipHeaderBytes) {
+    while (!connection->pending.empty()) {
+        const auto pending = connection->pending.view();
+        if (!connection->packetSize) {
+            const auto headerEnd = pending.find(kSipHeaderSeparator, connection->headerScanOffset);
+            if (headerEnd == std::string_view::npos) {
+                // A split delimiter is not part of the header byte budget.
+                constexpr auto overlap = kSipHeaderSeparator.size() - 1;
+                auto offset = pending.size() > overlap ? pending.size() - overlap : 0;
+                while (!kSipHeaderSeparator.starts_with(pending.substr(offset))) {
+                    ++offset;
+                }
+                if (offset > kMaxSipHeaderBytes) {
                     LOG_WARN << "[GB28181][SIP] Closing TCP connection with oversized SIP header from "
-                             << connection->key << ", pending_bytes=" << connection->pending.size();
+                             << connection->key << ", pending_bytes=" << pending.size();
                     removeTcpConnection(connection);
                     return;
                 }
-                connection->headerScanOffset =
-                    connection->pending.size() > 3 ? connection->pending.size() - 3 : 0;
+                connection->headerScanOffset = offset;
                 break;
             }
             if (headerEnd > kMaxSipHeaderBytes) {
@@ -948,12 +923,12 @@ void SipServer::processTcpPending(const TcpConnectionPtr& connection) {
                 removeTcpConnection(connection);
                 return;
             }
-            const auto contentLength =
-                contentLengthOf(connection->pending.substr(0, headerEnd));
+            const auto head = pending.substr(0, headerEnd);
+            const auto contentLength = SipMessage::tcpBodyLength(head);
             if (!contentLength.has_value()) {
                 LOG_WARN << "[GB28181][SIP] Closing TCP connection with invalid Content-Length from "
                          << connection->key << ", header=\""
-                         << compactForLog(connection->pending.substr(0, headerEnd), 300)
+                         << compactForLog(head, 300)
                          << "\"";
                 removeTcpConnection(connection);
                 return;
@@ -964,18 +939,16 @@ void SipServer::processTcpPending(const TcpConnectionPtr& connection) {
                 removeTcpConnection(connection);
                 return;
             }
-            connection->headerEnd = headerEnd;
-            connection->contentLength = *contentLength;
+            connection->packetSize = headerEnd + kSipHeaderSeparator.size() + *contentLength;
         }
-        const auto packetSize = *connection->headerEnd + 4 + *connection->contentLength;
-        if (connection->pending.size() < packetSize) {
+        if (pending.size() < *connection->packetSize) {
             break;
         }
-        auto packet = connection->pending.substr(0, packetSize);
-        connection->pending.erase(0, packetSize);
+        const auto packet = pending.substr(0, *connection->packetSize);
+        // consume() preserves the view until readTcp prepares the next read.
+        connection->pending.consume(packet.size());
         connection->headerScanOffset = 0;
-        connection->headerEnd.reset();
-        connection->contentLength.reset();
+        connection->packetSize.reset();
         SipPeer peer;
         peer.transport = SipTransport::Tcp;
         peer.tcp = connection;
@@ -990,7 +963,7 @@ void SipServer::processTcpPending(const TcpConnectionPtr& connection) {
     }
 }
 
-void SipServer::handlePacket(const std::string& packet, const SipPeer& remote) {
+void SipServer::handlePacket(std::string_view packet, const SipPeer& remote) {
     const auto floodDecision = unsupportedRequestGuard_.inspect(packet);
     if (!floodDecision.allowed) {
         if (sipConfig_.logging && floodDecision.suppressedToReport > 0) {

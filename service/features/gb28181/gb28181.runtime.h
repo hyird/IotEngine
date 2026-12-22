@@ -32,6 +32,7 @@
 #include "service/features/gb28181/projection/projection_queue.h"
 #include "service/features/gb28181/sip/sip.transport.h"
 #include "service/infra/worker/task_group.h"
+#include "service/infra/worker/wake.h"
 
 namespace service::gb28181 {
 
@@ -93,13 +94,13 @@ class CollectorRuntime final {
     std::unordered_map<std::string, std::string> previewOwners_;
     ProjectionQueue projectionQueue_{ kProjectionBarrierCapacity };
     bool projectionDrainRunning_{ false };
-    std::optional<ruvia::stop_source> drainWaitStop_;
+    std::optional<infra::WakeLatch> drainWake_;
     bool acceptingProjection_{ true };
     bool projectionBackpressure_{ false };
     std::uint64_t lastSipBarrierSequence_{ 0 };
     std::optional<std::uint64_t> activeControlProjection_;
     std::unordered_map<std::string, OwnerLease> ownerLeases_;
-    std::optional<ruvia::stop_source> ownerLeaseWake_;
+    std::optional<infra::WakeLatch> ownerLeaseWake_;
     std::unordered_map<std::string, std::string> retiredOwnerTokens_;
 
     [[nodiscard]] ruvia::task<std::string>

@@ -17,6 +17,7 @@
 #include <utility>
 
 #include <ruvia/event_loop_ref.h>
+#include <ruvia/http_io_buffer.h>
 #include <ruvia/worker_timer.h>
 
 #include "service/common/types/uuid.h"
@@ -94,11 +95,9 @@ class SipServer : public std::enable_shared_from_this<SipServer> {
         std::string key;
         std::string address;
         std::uint16_t port{ 0 };
-        std::array<char, 8192> readBuffer{};
-        std::string pending;
+        ruvia::http_io_buffer pending;
         std::size_t headerScanOffset{ 0 };
-        std::optional<std::size_t> headerEnd;
-        std::optional<std::size_t> contentLength;
+        std::optional<std::size_t> packetSize;
         std::deque<std::shared_ptr<std::string>> writes;
         bool writeInProgress{ false };
     };
@@ -197,7 +196,7 @@ class SipServer : public std::enable_shared_from_this<SipServer> {
     void processTcpPending(const TcpConnectionPtr& connection);
     void writeTcp(const TcpConnectionPtr& connection, std::shared_ptr<std::string> data);
     void continueTcpWrite(const TcpConnectionPtr& connection);
-    void handlePacket(const std::string& packet, const SipPeer& remote);
+    void handlePacket(std::string_view packet, const SipPeer& remote);
     void handleRegister(const SipMessage& message, const SipPeer& remote);
     void handleMessage(const SipMessage& message, const SipPeer& remote);
     void handleResponse(const SipMessage& message, const SipPeer& remote);

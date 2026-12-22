@@ -42,6 +42,10 @@ inline std::string ioStateKey(std::string_view nodeId) {
     return std::string(kIoStatePrefix) + std::string(nodeId);
 }
 
+RUVIA_MODEL(ExternalIoChannelCapability, RUVIA_REQUIRED_FIELD(channel, ruvia::model_string), RUVIA_REQUIRED_FIELD(kind, ruvia::model_string), RUVIA_REQUIRED_FIELD(available, bool), RUVIA_REQUIRED_FIELD(controllable, bool));
+RUVIA_MODEL(ExternalIoCapability, RUVIA_REQUIRED_FIELD(supported, bool), RUVIA_REQUIRED_FIELD(channels, ruvia::model_array<ExternalIoChannelCapability>));
+RUVIA_MODEL(ExternalIoNodeCapability, RUVIA_REQUIRED_FIELD(externalIo, ExternalIoCapability), RUVIA_OPTIONAL_FIELD(protocols, ruvia::model_array<ruvia::model_string>));
+
 RUVIA_MODEL(IoChannelState, RUVIA_REQUIRED_FIELD(channel, ruvia::model_string), RUVIA_REQUIRED_FIELD(kind, ruvia::model_string), RUVIA_REQUIRED_FIELD(available, bool), RUVIA_REQUIRED_FIELD(controllable, bool), RUVIA_OPTIONAL_FIELD(value, ruvia::model_string));
 RUVIA_MODEL(IoSnapshot, RUVIA_REQUIRED_FIELD(channels, ruvia::model_array<IoChannelState>));
 RUVIA_MODEL(IoTaskRequest, RUVIA_REQUIRED_FIELD(channel, ruvia::model_string), RUVIA_REQUIRED_FIELD(value, bool), RUVIA_REQUIRED_FIELD(startBeforeMs, std::int64_t), RUVIA_REQUIRED_FIELD(session, ruvia::model_string));
@@ -149,11 +153,10 @@ RUVIA_MODEL(Capability, RUVIA_OPTIONAL_FIELD(uplinkPreference, ruvia::model_stri
 
 namespace service::message::serial_debug {
 
-// edge-serial: browser serial debug operations relayed by the edge node module.
-RUVIA_MODEL(Request, RUVIA_REQUIRED_FIELD(nodeId, ruvia::model_string), RUVIA_REQUIRED_FIELD(userId, ruvia::model_string), RUVIA_REQUIRED_FIELD(connectionId, ruvia::model_string), RUVIA_REQUIRED_FIELD(sessionId, ruvia::model_string), RUVIA_OPTIONAL_FIELD(path, ruvia::model_string), RUVIA_OPTIONAL_FIELD(after, std::int64_t), RUVIA_OPTIONAL_FIELD(command, ruvia::json_value));
+// The same command is validated on the debug socket and relayed to the node processor.
+RUVIA_MODEL(Command, RUVIA_REQUIRED_FIELD(action, ruvia::model_string, RUVIA_ONE_OF("串口操作无效", "manual", "monitor", "write", "keepalive")), RUVIA_REQUIRED_FIELD(requestId, std::int64_t, RUVIA_MIN(2, "指令序号无效"), RUVIA_MAX(9007199254740991LL, "指令序号无效")), RUVIA_OPTIONAL_FIELD(baudRate, std::int64_t), RUVIA_OPTIONAL_FIELD(dataBits, std::int64_t), RUVIA_OPTIONAL_FIELD(stopBits, std::int64_t), RUVIA_OPTIONAL_FIELD(parity, ruvia::model_string), RUVIA_OPTIONAL_FIELD(rs485, bool), RUVIA_OPTIONAL_FIELD(hex, ruvia::model_string, RUVIA_MAX_BYTES(2048, "每次最多发送 1024 字节")));
 
-// The browser command carried in Request.command.
-RUVIA_MODEL(Command, RUVIA_OPTIONAL_FIELD(action, ruvia::model_string), RUVIA_OPTIONAL_FIELD(requestId, std::int64_t), RUVIA_OPTIONAL_FIELD(baudRate, std::int64_t), RUVIA_OPTIONAL_FIELD(dataBits, std::int64_t), RUVIA_OPTIONAL_FIELD(stopBits, std::int64_t), RUVIA_OPTIONAL_FIELD(parity, ruvia::model_string), RUVIA_OPTIONAL_FIELD(rs485, bool), RUVIA_OPTIONAL_FIELD(hex, ruvia::model_string));
+RUVIA_MODEL(Request, RUVIA_REQUIRED_FIELD(nodeId, ruvia::model_string), RUVIA_REQUIRED_FIELD(userId, ruvia::model_string), RUVIA_REQUIRED_FIELD(connectionId, ruvia::model_string), RUVIA_REQUIRED_FIELD(sessionId, ruvia::model_string), RUVIA_OPTIONAL_FIELD(path, ruvia::model_string), RUVIA_OPTIONAL_FIELD(after, std::int64_t), RUVIA_OPTIONAL_FIELD(command, Command));
 
 RUVIA_MODEL(OpenReply, RUVIA_REQUIRED_FIELD(id, ruvia::model_string));
 

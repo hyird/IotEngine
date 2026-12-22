@@ -14,7 +14,7 @@
 #include <ruvia/db_config.h>
 #include <ruvia/env.h>
 #include <ruvia/http_client_ip.h>
-#include <ruvia/ip_address.h>
+#include <ruvia/http_uri.h>
 #include <ruvia/redis_config.h>
 
 #include "service/utils/network.h"
@@ -75,38 +75,24 @@ struct ProcessConfig final {
         if (trimmed.empty()) {
             return {};
         }
-        for (const unsigned char ch : trimmed) {
-            if (ch <= 0x20 || ch == 0x7f) {
-                throw std::invalid_argument("PUBLIC_IP_ENDPOINT contains invalid whitespace or control characters");
-            }
+        const auto parsed = ruvia::parse_http_url(trimmed, ruvia::http_authority_policy::endpoint);
+        if (!parsed || (parsed->scheme() != "https" && parsed->scheme() != "http")) {
+            throw std::invalid_argument("PUBLIC_IP_ENDPOINT must be a valid HTTP(S) URL");
         }
-        bool isHttps = false;
-        std::string_view rest;
-        if (trimmed.starts_with("https://")) {
-            isHttps = true;
-            rest = std::string_view(trimmed).substr(8);
-        } else if (trimmed.starts_with("http://")) {
-            if (!allowPrivateOutbound) {
-                throw std::invalid_argument("PUBLIC_IP_ENDPOINT requires https:// unless IOT_ALLOW_PRIVATE_OUTBOUND=true");
-            }
-            rest = std::string_view(trimmed).substr(7);
-        } else {
-            throw std::invalid_argument("PUBLIC_IP_ENDPOINT must use https:// scheme");
+        if (parsed->scheme() == "http" && !allowPrivateOutbound) {
+            throw std::invalid_argument("PUBLIC_IP_ENDPOINT requires https:// unless IOT_ALLOW_PRIVATE_OUTBOUND=true");
         }
-        if (rest.find('?') != std::string_view::npos || rest.find('#') != std::string_view::npos) {
+        if (parsed->query() || parsed->fragment()) {
             throw std::invalid_argument("PUBLIC_IP_ENDPOINT must not include query or fragment");
         }
-        const auto slash = rest.find('/');
-        const auto authority = slash == std::string_view::npos ? rest : rest.substr(0, slash);
-        service::utils::network::HostPort hostPort;
-        if (service::utils::network::parseAuthority(authority, isHttps ? "443" : "80", hostPort) !=
-            service::utils::network::AuthorityError::None) {
-            throw std::invalid_argument("PUBLIC_IP_ENDPOINT has invalid host or port");
+        const auto& authority = parsed->authority();
+        const auto host = service::utils::network::endpointHost(authority);
+        if (!host) {
+            throw std::invalid_argument("PUBLIC_IP_ENDPOINT has invalid host");
         }
-        if (const auto ip = ruvia::ip_address::try_parse(hostPort.host)) {
-            if (!service::utils::network::isAllowedOutboundAddress(*ip, allowPrivateOutbound)) {
-                throw std::invalid_argument("PUBLIC_IP_ENDPOINT target IP is forbidden by outbound SSRF policy");
-            }
+        if (authority.host_kind() != ruvia::http_host_kind::reg_name &&
+            !service::utils::network::isAllowedOutboundAddress(*host, allowPrivateOutbound)) {
+            throw std::invalid_argument("PUBLIC_IP_ENDPOINT target IP is forbidden by outbound SSRF policy");
         }
         return trimmed;
     }

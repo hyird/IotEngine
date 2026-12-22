@@ -2,16 +2,15 @@
 
 #include <algorithm>
 #include <array>
-#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
-#include <system_error>
 #include <utility>
 
 #include <ruvia/context.h>
 #include <ruvia/db_pg_repository.h>
 #include <ruvia/db_repository.h>
+#include <ruvia/decimal_text.h>
 #include <ruvia/model_json.h>
 
 #include "service/common/collector/collector.message.h"
@@ -41,8 +40,6 @@
 
 namespace service::command {
 namespace {
-
-RUVIA_MODEL(StoredCommandElement, RUVIA_REQUIRED_FIELD(elementId, ruvia::model_string), RUVIA_REQUIRED_FIELD(value, ruvia::model_string));
 
 using ElementPairs = ruvia::model_array<ruvia::model_array<ruvia::model_string>>;
 RUVIA_MODEL(MqttRequestPayload, RUVIA_REQUIRED_FIELD(elements, ElementPairs), RUVIA_REQUIRED_FIELD(mqttMessageId, ruvia::model_string));
@@ -83,36 +80,30 @@ ruvia::task<std::optional<DeviceRoute>> deviceRoute(const ruvia::redis_executor&
     const std::string_view keys[]{ key };
     const std::string_view args[]{ message::collector::kLinkOwnerPrefix, presence };
     static const ruvia::redis_script script{ persistence::kDeviceRouteReadScript };
-    const auto reply = co_await redis.eval_script(script, keys, args);
+    auto reply = co_await redis.eval_script(script, keys, args);
     if (reply.kind() != ruvia::redis_value::kind_type::array) {
         infra::redis::throwReplyError("read device collector route", reply);
     }
-    if (reply.array().size() != 6) {
+    auto fields = std::move(reply).take_array();
+    if (fields.size() != 6) {
         co_return std::nullopt;
     }
-    for (const auto& value : reply.array()) {
+    for (const auto& value : fields) {
         if (!value.is_string() || value.string().empty()) {
             co_return std::nullopt;
         }
     }
-    const auto& worker = reply.array()[0].string();
-    const auto& instance = reply.array()[1].string();
-    const auto& connection = reply.array()[2].string();
-    const auto& epoch = reply.array()[3].string();
-
-    DeviceRoute route;
-    const auto [workerEnd, workerError] =
-        std::from_chars(worker.data(), worker.data() + worker.size(), route.workerIndex);
-    const auto [epochEnd, epochError] =
-        std::from_chars(epoch.data(), epoch.data() + epoch.size(), route.sessionEpoch);
-    if (workerError != std::errc{} || workerEnd != worker.data() + worker.size() ||
-        epochError != std::errc{} || epochEnd != epoch.data() + epoch.size() ||
-        route.sessionEpoch == 0) {
+    const auto worker = ruvia::parse_integer<std::size_t>(fields[0].string());
+    const auto epoch = ruvia::parse_integer<std::uint64_t>(fields[3].string());
+    if (!worker || !epoch || *epoch == 0) {
         co_return std::nullopt;
     }
-    route.connectionId = connection;
-    route.instanceId = instance;
-    co_return route;
+    co_return DeviceRoute{
+        .workerIndex = *worker,
+        .instanceId = std::move(fields[1]).take_string(),
+        .connectionId = std::move(fields[2]).take_string(),
+        .sessionEpoch = *epoch
+    };
 }
 
 ruvia::task<std::vector<std::string>> appendPrepared(service::common::UuidV7State& uuidState, ruvia::db_transaction& transaction, const Prepared& prepared, std::string_view requestId, const CommandSubmission& submission) {
@@ -137,7 +128,7 @@ ruvia::task<std::vector<std::string>> appendPrepared(service::common::UuidV7Stat
         if (!ruvia::uuid::try_parse(task.messageId) || task.deviceId != submission.deviceId) {
             common::fail(service::common::kBadGatewayErrorCode, "Invalid prepared command", 502);
         }
-        ruvia::model_array<StoredCommandElement> elements;
+        ruvia::model_array<message::command::StoredCommandElement> elements;
         elements.reserve(task.elements.size());
         for (const auto& [elementId, value] : task.elements) {
             elements.emplace_back().set<"elementId">(elementId).set<"value">(value);
@@ -353,24 +344,13 @@ ruvia::task<Prepared> compileEdgeDevice(service::common::UuidV7State& uuidState,
         if (!capability) {
             service::common::fail(24001, "边缘节点不存在", 400);
         }
-        const auto parsedRoot = ruvia::json_value::parse(*capability);
-        if (!parsedRoot.has_value()) {
-            throw std::runtime_error("invalid external IO capability");
-        }
-        const auto& root = parsedRoot.value();
-        const auto io = root.get<ruvia::json_value>("externalIo").take_value();
-        bool allowed = false;
-        if (io && io->get<bool>("supported").take_value().value_or(false)) {
-            if (const auto channels = io->get<ruvia::json_value>("channels").take_value()) {
-                (void)channels->for_each_element([&](const ruvia::json_value& channel) {
-                    const auto name = channel.get<ruvia::model_string>("channel").take_value();
-                    const auto kind = channel.get<ruvia::model_string>("kind").take_value();
-                    allowed = allowed || (name && kind && name->view() == ioPoint->channel && kind->view() == "DO" && channel.get<bool>("available").take_value().value_or(false) && channel.get<bool>("controllable").take_value().value_or(false));
-                    return true;
-                });
-            }
-        }
-        if (!allowed) {
+        const auto node = ruvia::parse_json<message::edge::ExternalIoNodeCapability>(*capability);
+        const auto writable = [&](const message::edge::ExternalIoChannelCapability& channel) {
+            return channel.get<"channel">().view() == ioPoint->channel && channel.get<"kind">().view() == "DO" &&
+                channel.get<"available">() && channel.get<"controllable">();
+        };
+        if (!node || !node->get<"externalIo">().get<"supported">() ||
+            std::ranges::none_of(node->get<"externalIo">().get<"channels">(), writable)) {
             service::common::fail(24005, "节点未声明可用的外部 IO 输出", 409);
         }
         PendingDispatch dispatch;

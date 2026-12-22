@@ -72,7 +72,7 @@ class ProjectionRuntime final {
     struct DerivedExpiry final {
         std::string nodeId;
         std::uint64_t generation = 0;
-        std::shared_ptr<ruvia::stop_source> stop;
+        ruvia::worker_timer_registration timer;
     };
 
     bool canProject() const noexcept;
@@ -119,11 +119,13 @@ class ProjectionRuntime final {
 
     void cancelDerivedExpiries(std::string_view nodeId);
 
-    void scheduleDerivedExpiry(ruvia::web_worker_context& context, service::message::ParsedDeviceMessage parsed, service::configuration::DerivedConfiguration config, std::optional<std::int64_t> deadline);
+    bool currentExpiry(const DerivedDeadline& expiry, std::uint64_t generation) const noexcept;
 
-    void scheduleDerivedExpiryAfter(ruvia::web_worker_context& context, service::message::ParsedDeviceMessage parsed, service::configuration::DerivedConfiguration config, std::chrono::milliseconds delay);
+    void scheduleDerivedExpiry(ruvia::web_worker_context& context, DerivedDeadline&& expiry);
 
-    ruvia::task<void> expireDerived(ruvia::web_worker_context& context, service::message::ParsedDeviceMessage parsed, service::configuration::DerivedConfiguration config, std::chrono::milliseconds delay, std::uint64_t generation, std::shared_ptr<ruvia::stop_source> stop);
+    void scheduleDerivedExpiryAfter(ruvia::web_worker_context& context, DerivedDeadline&& expiry, std::chrono::milliseconds delay);
+
+    ruvia::task<void> expireDerived(ruvia::web_worker_context& context, DerivedDeadline expiry, std::uint64_t generation);
 
     ProjectionState state_;
     std::map<std::string, DerivedExpiry> derivedExpiry_;

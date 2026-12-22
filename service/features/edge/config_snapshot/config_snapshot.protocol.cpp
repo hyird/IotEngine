@@ -13,6 +13,7 @@
 
 #include "service/common/edge/edge.message.h"
 #include "service/common/types/uuid.h"
+#include "service/features/configuration/configuration.protocol.h"
 #include "service/features/derived/derived.protocol.h"
 #include "service/features/edge/metadata/metadata.protocol.h"
 #include "service/utils/base64.h"
@@ -222,12 +223,12 @@ metadata::NodeSnapshot ConfigSnapshotCodec::snapshotCatalog(const AcquisitionSna
             throw std::runtime_error("invalid snapshot device policy");
         }
         const auto& config = parsedConfig.value();
-        const auto policy = config.get<ruvia::model_string>("storagePolicy").take_value();
+        const auto policy = config.get<service::configuration::StoragePolicyConfig>();
         const auto protocol = protocol::TelemetryValues::protocolName(device.protocol());
-        if (!policy || (policy->view() != "report" && policy->view() != "change") || protocol.empty()) {
+        if (!policy || protocol.empty()) {
             throw std::runtime_error("invalid snapshot device policy");
         }
-        result.emplace(id, metadata::Device{ service::common::uuidText(device.endpoint_id()), device.device_code(), protocol, std::string(policy->view()), metadata::onlineWindowMilliseconds(device.online_timeout_sec()), metadata::storageIntervalSeconds(config) });
+        result.emplace(id, metadata::Device{ service::common::uuidText(device.endpoint_id()), device.device_code(), protocol, std::string(policy->get<"storagePolicy">().view()), metadata::onlineWindowMilliseconds(device.online_timeout_sec()), metadata::storageIntervalSeconds(config) });
     }
     return result;
 }

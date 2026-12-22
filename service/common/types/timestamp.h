@@ -1,14 +1,11 @@
 #pragma once
 
-#include <charconv>
 #include <chrono>
 #include <cstdint>
-#include <ctime>
 #include <optional>
 #include <string>
 #include <string_view>
 
-#include <ruvia/decimal_text.h>
 #include <ruvia/http_date.h>
 
 namespace service::common {
@@ -29,116 +26,57 @@ inline std::string utcTimestampNow() {
     return utcTimestamp(std::chrono::system_clock::now());
 }
 
-// Parses RFC 3339 and the GB28181 date-time form without a zone. A missing
-// zone is interpreted using defaultOffsetMinutes instead of the host timezone,
-// so protocol input is deterministic on every deployment host.
+// Keep the full four-digit year range until a consumer needs a native clock.
+// Only normalize device/DB zone suffixes; Ruvia validates the entire timestamp.
+inline std::optional<std::chrono::sys_time<std::chrono::microseconds>>
+parseUtcTimestampMicros(std::string_view input, int defaultOffsetMinutes = 0) {
+    constexpr std::size_t dateTimeSize = 19;
+    if (input.size() < dateTimeSize) {
+        return std::nullopt;
+    }
+    const auto hasOffset = [&](std::size_t width) {
+        if (input.size() < dateTimeSize + width) {
+            return false;
+        }
+        const auto sign = input[input.size() - width];
+        return sign == '+' || sign == '-';
+    };
+    if (input.ends_with('Z') || input.ends_with('z') || hasOffset(6)) {
+        return ruvia::parse_rfc3339_utc(input);
+    }
+
+    std::string normalized;
+    normalized.reserve(input.size() + 3);
+    if (hasOffset(3)) {
+        normalized.append(input).append(":00");
+    } else if (hasOffset(5)) {
+        normalized.append(input.substr(0, input.size() - 2)).append(":").append(input.substr(input.size() - 2));
+    } else {
+        // GB28181 and MQTT local time must not depend on the server timezone.
+        normalized.append(input).push_back('Z');
+        auto parsed = ruvia::parse_rfc3339_utc(normalized);
+        if (parsed) {
+            *parsed -= std::chrono::minutes(defaultOffsetMinutes);
+        }
+        return parsed;
+    }
+    return ruvia::parse_rfc3339_utc(normalized);
+}
+
 inline std::optional<std::chrono::system_clock::time_point>
 parseUtcTimestamp(std::string_view input, int defaultOffsetMinutes = 0) {
-    if (input.size() < 19 || input[4] != '-' || input[7] != '-' ||
-        (input[10] != 'T' && input[10] != ' ') || input[13] != ':' ||
-        input[16] != ':') {
+    using namespace std::chrono;
+    const auto parsed = parseUtcTimestampMicros(input, defaultOffsetMinutes);
+    if (!parsed || *parsed < ceil<microseconds>(system_clock::time_point::min()) ||
+        *parsed > floor<microseconds>(system_clock::time_point::max())) {
         return std::nullopt;
     }
-    const auto number = [&](std::size_t offset,
-                            std::size_t length) -> std::optional<int> {
-        return ruvia::parse_integer<int>(input.substr(offset, length));
-    };
-    const auto year = number(0, 4);
-    const auto month = number(5, 2);
-    const auto day = number(8, 2);
-    const auto hour = number(11, 2);
-    const auto minute = number(14, 2);
-    const auto second = number(17, 2);
-    if (!year || !month || !day || !hour || !minute || !second ||
-        *month < 1 || *month > 12 || *day < 1 || *day > 31 ||
-        *hour > 23 || *minute > 59 || *second > 59) {
-        return std::nullopt;
-    }
-
-    std::size_t position = 19;
-    if (position < input.size() && input[position] == '.') {
-        ++position;
-        const auto fractionalStart = position;
-        while (position < input.size() && input[position] >= '0' &&
-               input[position] <= '9') {
-            ++position;
-        }
-        if (position == fractionalStart) {
-            return std::nullopt;
-        }
-    }
-
-    int offsetMinutes = defaultOffsetMinutes;
-    if (position < input.size()) {
-        if (input[position] == 'Z' || input[position] == 'z') {
-            offsetMinutes = 0;
-            ++position;
-        } else if (input[position] == '+' || input[position] == '-') {
-            const auto sign = input[position] == '+' ? 1 : -1;
-            ++position;
-            if (position + 2 > input.size()) {
-                return std::nullopt;
-            }
-            int zoneHour{};
-            const auto parsedHour =
-                std::from_chars(input.data() + position, input.data() + position + 2, zoneHour);
-            if (parsedHour.ec != std::errc{}) {
-                return std::nullopt;
-            }
-            position += 2;
-            int zoneMinute{};
-            if (position < input.size() && input[position] == ':') {
-                ++position;
-            }
-            if (position + 2 <= input.size()) {
-                const auto parsedMinute =
-                    std::from_chars(input.data() + position, input.data() + position + 2, zoneMinute);
-                if (parsedMinute.ec != std::errc{}) {
-                    return std::nullopt;
-                }
-                position += 2;
-            }
-            if (zoneHour > 23 || zoneMinute > 59) {
-                return std::nullopt;
-            }
-            offsetMinutes = sign * (zoneHour * 60 + zoneMinute);
-        } else {
-            return std::nullopt;
-        }
-    }
-    if (position != input.size()) {
-        return std::nullopt;
-    }
-
-    std::tm fields{};
-    fields.tm_year = *year - 1900;
-    fields.tm_mon = *month - 1;
-    fields.tm_mday = *day;
-    fields.tm_hour = *hour;
-    fields.tm_min = *minute;
-    fields.tm_sec = *second;
-#ifdef _WIN32
-    const auto seconds = _mkgmtime(&fields);
-#else
-    const auto seconds = timegm(&fields);
-#endif
-    if (seconds == static_cast<std::time_t>(-1)) {
-        return std::nullopt;
-    }
-    // mktime-family functions normalize invalid calendar input (for example
-    // 2026-02-31). Reject it instead of silently changing the protocol fact.
-    if (fields.tm_year != *year - 1900 || fields.tm_mon != *month - 1 ||
-        fields.tm_mday != *day || fields.tm_hour != *hour ||
-        fields.tm_min != *minute || fields.tm_sec != *second) {
-        return std::nullopt;
-    }
-    return std::chrono::system_clock::from_time_t(seconds) -
-        std::chrono::minutes(offsetMinutes);
+    return time_point_cast<system_clock::duration>(*parsed);
 }
 
 inline std::string canonicalUtcTimestamp(std::string_view input, int defaultOffsetMinutes = 0) {
-    const auto parsed = parseUtcTimestamp(input, defaultOffsetMinutes);
-    return parsed ? utcTimestamp(*parsed) : std::string{};
+    const auto parsed = parseUtcTimestampMicros(input, defaultOffsetMinutes);
+    return parsed ? ruvia::format_rfc3339_utc(*parsed).value_or("") : std::string{};
 }
 
 } // namespace service::common

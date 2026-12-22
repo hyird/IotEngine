@@ -8,6 +8,7 @@
 #include <ruvia/model_json.h>
 #include <ruvia/task.h>
 
+#include "service/common/edge/edge.message.h"
 #include "service/modules/protocol/protocol.types.h"
 
 namespace service::protocol {
@@ -22,7 +23,7 @@ class ProtocolExternalIoService final {
 
     static void validateConfig(const ruvia::json_value& config, bool complete);
 
-    static void validateExternalIoCapability(const ExternalIoConfig& model, std::string_view nodeModel, const ruvia::json_value& capability);
+    static void validateExternalIoCapability(const ExternalIoConfig& model, std::string_view nodeModel, const message::edge::ExternalIoCapability& io);
 
     static ruvia::task<void> validateNodes(ruvia::db_transaction& transaction, const std::vector<std::string>& nodeIds, const ruvia::json_value& config);
 

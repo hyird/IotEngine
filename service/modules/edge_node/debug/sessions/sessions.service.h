@@ -10,7 +10,7 @@ class DebugSessionService final {
   public:
     static ruvia::task<debug::EventResult> openSerial(debug::EventContext& c, const NodeSerialOpenInput& body);
 
-    static ruvia::task<debug::EventResult> sendSerialCommand(debug::EventContext& c, const NodeSerialCommandInput& body);
+    static ruvia::task<debug::EventResult> sendSerialCommand(debug::EventContext& c, NodeSerialCommandInput&& body);
 
     static ruvia::task<debug::EventResult> serialEvents(debug::EventContext& c, const NodeSerialSessionInput& body);
 

@@ -15,6 +15,7 @@
 #include <ruvia/model_json.h>
 
 #include "service/common/database/expression.h"
+#include "service/common/edge/edge.message.h"
 #include "service/common/http/http.h"
 #include "service/modules/device/device.entity.h"
 #include "service/modules/edge_node/edge_node.tables.entity.h"
@@ -68,9 +69,8 @@ ruvia::task<void> DeviceExternalIoService::save(const common::DerivedPointPort& 
         service::common::fail(18002, "外部 IO 必须与设备采集链路属于同一边缘节点", 400);
     }
     const auto& nodeId = node->get<"node">();
-    const auto capability = std::move(ruvia::json_value::parse(node->get<"capability">())).value();
-    const auto ioCapability = capability.get<ruvia::json_value>("externalIo").take_value();
-    if (!ioCapability || !static_cast<bool>(ioCapability->get<bool>("supported").take_value().value_or(false))) {
+    const auto capability = ruvia::parse_json<message::edge::ExternalIoNodeCapability>(node->get<"capability">());
+    if (!capability || !capability->get<"externalIo">().get<"supported">()) {
         service::common::fail(18002, "该边缘节点固件未声明外部 IO 能力，请先升级固件", 400);
     }
     auto modelsBuilder = transaction.repository<Model>().query_builder();
@@ -91,7 +91,7 @@ ruvia::task<void> DeviceExternalIoService::save(const common::DerivedPointPort& 
         service::common::fail(18002, "采集协议或外部 IO 配置不存在或未启用", 400);
     }
     if (primaryModelId == ioModelId) {
-        const auto protocols = capability.get<ruvia::model_array<ruvia::model_string>>("protocols").take_value();
+        const auto& protocols = capability->get<"protocols">();
         if (!protocols || std::ranges::none_of(*protocols, [](const auto& protocol) {
                 return protocol.view() == "ExternalIO";
             })) {
@@ -100,7 +100,7 @@ ruvia::task<void> DeviceExternalIoService::save(const common::DerivedPointPort& 
     }
     const std::array sources{ ruvia::json_value::parse(primaryConfig).value(), ruvia::json_value::parse(ioConfig).value() };
     const auto io = ruvia::from_json<service::protocol::ExternalIoConfig>(sources[1]).value();
-    service::protocol::ProtocolExternalIoService::validateExternalIoCapability(io, node->get<"model">(), capability);
+    service::protocol::ProtocolExternalIoService::validateExternalIoCapability(io, node->get<"model">(), capability->get<"externalIo">());
     co_await service::protocol::ProtocolExternalIoService::requireExternalIoOutputs(transaction, nodeId, id, ioModelId, io);
     service::protocol::DerivedPointsConfig derived{};
     if (input.get<"derivedPoints">()) {

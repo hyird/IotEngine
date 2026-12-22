@@ -156,6 +156,34 @@ void testDataTimeSelection() {
     }
 }
 
+void testIsoReportTime() {
+    Fixture fixture;
+    auto& device = fixture.snapshot->devices.front();
+    device.timezone = "+08:00";
+    auto config = ruvia::parse_json<mqtt::Config>(device.calculationConfig).value();
+    config.set<"timeFormat">("iso8601").set<"timeSource">("payload").set<"reportTemplate">(R"({"temperature":"$point:温度","clock":"$time"})");
+    device.calculationConfig = ruvia::to_json(config);
+    fixture.session = userSession(fixture.snapshot);
+    fixture.start();
+    const auto batch = fixture.receive(publication("devices/0", R"([
+        {"temperature":1,"clock":"2026-01-01 08:00:00.1239999"},
+        {"temperature":2,"clock":"2026-01-01T08:00:00.4+08"},
+        {"temperature":3,"clock":"2025-12-31T20:30:00.05-0330"},
+        {"temperature":4,"clock":"2026-01-01T00:00:00.999Z"},
+        {"temperature":5,"clock":"9999-12-31T23:59:59.999999Z"},
+        {"temperature":6,"clock":"1969-12-31T23:59:59.999999Z"},
+        {"temperature":7,"clock":"9999-12-31T23:59:59-00:01"}
+    ])",
+                                                   0));
+    require(batch.size() == 10, "invalid or out-of-range ISO times were published");
+    require(batch[0].parsed.occurredAtMs == 1767225600123LL && batch[2].parsed.occurredAtMs == 1767225600400LL && batch[4].parsed.occurredAtMs == 1767225600050LL && batch[6].parsed.occurredAtMs == 1767225600999LL && batch[8].parsed.occurredAtMs == 253402300799999LL, "ISO report lost precision, ignored a zone or overflowed the host clock");
+    for (const auto bad : { "2026-02-29T08:00:00Z", "2026-01-01T08:00:00.", "2026-01-01T08:00:00+08:", "2026-01-01T08:00:00+0x", "2026-01-01T08:00:00+080x", "2026-01-01T08:00:00+08:0x", "2026-01-01T08:00:00+08:60", "2026-01-01T08:00:00Zjunk", "2026-01-01T-1:00:00Z" }) {
+        require(!service::utils::payloadTimestamp(std::string(bad), "iso8601", "+08:00"), "partial ISO field accepted");
+    }
+    require(!service::utils::payloadTimestamp(std::string("2026-01-01T08:00:00"), "iso8601", "+-1:00"), "signed device zone hour accepted");
+    require(service::common::canonicalUtcTimestamp("2026-01-01 08:00:00.999+0800") == "2026-01-01T00:00:00Z", "public timestamp must omit fractions");
+}
+
 void testFailuresAndKeepAlive() {
     Fixture fixture;
     fixture.start();
@@ -206,11 +234,14 @@ void testBatchPathsAndRetries() {
     require(selected && selected->view() == "42", "JSON Pointer escape or index failed");
     const auto rootSelection = service::utils::jsonField(object, "");
     require(rootSelection && rootSelection->view() == json, "empty selector did not select the root");
-    const service::utils::PayloadRecord literal(R"({"a/b~1~x":"literal"})", "json", ",");
+    const auto literalRoot = ruvia::json_value::parse(R"({"a/b~1~x":"literal"})").value();
+    const service::utils::PayloadRecord literal(literalRoot);
     require(literal.field("a/b~1~x") == service::utils::PayloadScalar{ std::string("literal") }, "bare key was split or unescaped");
-    const service::utils::PayloadRecord numbers("[0,42]", "json", ",");
+    const auto numbersRoot = ruvia::json_value::parse("[0,42]").value();
+    const service::utils::PayloadRecord numbers(numbersRoot);
     require(numbers.field("1") == service::utils::PayloadScalar{ 42.0 } && !numbers.field("01") && !numbers.field("2"), "bare array index handling changed");
-    const service::utils::PayloadRecord nested(R"([{"x":42}])", "json", ",");
+    const auto nestedRoot = ruvia::json_value::parse(R"([{"x":42}])").value();
+    const service::utils::PayloadRecord nested(nestedRoot);
     require(!nested.field("0/x") && nested.field("/0/x") == service::utils::PayloadScalar{ 42.0 }, "bare array index accepted a nested path");
     const auto reject = [&](std::string_view path, std::string_view message) {
         try {
@@ -240,7 +271,7 @@ void testTextAndBinaryCommands() {
     std::vector<bool> occupied;
     service::utils::writeBinaryPayloadField(bytes, occupied, "1:2:HEX", std::string("0aff"));
     require(bytes == std::string("\0\x0a\xff", 3), "MQTT HEX command did not write bytes at the selected offset");
-    const service::utils::PayloadRecord hex(bytes, "binary", "");
+    const service::utils::PayloadRecord hex(bytes);
     require(hex.field("1:2:HEX") == service::utils::PayloadScalar{ std::string("0AFF") }, "MQTT HEX field did not use uppercase digits");
     for (const bool binary : { false, true }) {
         Fixture fixture;
@@ -446,7 +477,8 @@ void testConfiguredCommandResponses() {
         const std::string frame(actions.front().bytes.begin(), actions.front().bytes.end());
         require((actions.front().bytes.front() & 1) == 0, "control message must never be retained");
         const auto payload = frame.substr(frame.find('{'));
-        const service::utils::PayloadRecord sent(payload, "json", ",");
+        const auto root = ruvia::json_value::parse(payload).value();
+        const service::utils::PayloadRecord sent(root);
         const auto id = sent.field("id");
         require(id && std::holds_alternative<double>(*id) && std::get<double>(*id) > 0 && std::get<double>(*id) <= 9007199254740991., "command ID is not a safe positive JSON integer");
         require(sent.field("uuid") == service::utils::PayloadScalar{ "0" } && sent.field("code") == service::utils::PayloadScalar{ "0" }, "device identity was not substituted");
@@ -495,7 +527,8 @@ void testConfiguredCommandResponses() {
     const auto other = issue("device-two", "1");
     const std::string frame(other.front().bytes.begin(), other.front().bytes.end());
     const auto payload = frame.substr(frame.find('{'));
-    const service::utils::PayloadRecord otherSent(payload, "json", ",");
+    const auto root = ruvia::json_value::parse(payload).value();
+    const service::utils::PayloadRecord otherSent(root);
     require(otherSent.field("route") == service::utils::PayloadScalar{ "A1" } && otherSent.field("uuid") == service::utils::PayloadScalar{ "1" }, "another device reused parameters or identity");
     fixture.snapshot->devices.front().parameters = "{}";
     fixture.session = userSession(fixture.snapshot);
@@ -574,6 +607,7 @@ int main() {
         testFramingAndRouting();
         testQos2AndCommand();
         testDataTimeSelection();
+        testIsoReportTime();
         testFailuresAndKeepAlive();
         testBatchPathsAndRetries();
         testSparseCommandPaths();

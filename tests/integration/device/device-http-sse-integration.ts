@@ -1,15 +1,15 @@
-import { sharedChannel } from '../../fixtures/redis/redis_channel.fixture';
 import assert from 'node:assert/strict';
 import { apiBase, databaseUrl, redisUrl } from '../../fixtures/integration/architecture-fixture';
-import {
-    openSnapshotSubscription,
-    type SnapshotSubscription,
-} from '../../fixtures/live/sse-fixture';
 import {
     ADMIN_USER_ID,
     ensureAuthSession,
     signAccessToken,
 } from '../../fixtures/integration/integration-helpers-fixture';
+import {
+    openSnapshotSubscription,
+    type SnapshotSubscription,
+} from '../../fixtures/live/sse-fixture';
+import { sharedChannel } from '../../fixtures/redis/redis_channel.fixture';
 
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
@@ -480,6 +480,7 @@ try {
     assert.equal(initialCommandPage.get('commands').data.statuses.length, 256);
     assert.equal(initialCommandPage.get('commands').data.complete, false);
     assert.equal(initialCommandPage.get('commands').data.statuses[0].status, 'ACCEPTED');
+    assert.equal(initialCommandPage.get('commands').data.statuses[0].actual_values, undefined);
     await commands.expectQuiet();
     // No telemetry event: a command-only change must not query the metrics channel.
     await redis.send('HSET', [
@@ -487,7 +488,16 @@ try {
         'last_report_at_ms',
         String(reported + 30000),
     ]);
-    await db`UPDATE command_operation SET status='SUCCEEDED',completed_at=NOW(),actual_values='[{"elementId":"reading","name":"读数","kind":"DOUBLE","value":"12.5","unit":"V"}]'::jsonb WHERE request_id=${commandRequest}`;
+    const readings = Array.from({ length: 9 }, (_, index) => ({
+        elementId: `reading-${index}`,
+        name: `读数 "${index}"`,
+        kind: 'DOUBLE',
+        value: `${12 + index}.5`,
+        unit: 'V',
+    }));
+    await db`UPDATE command_operation SET status='SUCCEEDED',completed_at=NOW(),
+        actual_values=CASE WHEN id=${commandIds[0]} THEN ${JSON.stringify(readings)}::text::jsonb
+        ELSE ${JSON.stringify([readings[0]])}::text::jsonb END WHERE request_id=${commandRequest}`;
     await notifyOutbox();
     console.log('device integration: command batch completion');
     const completion = await commands.next();
@@ -495,7 +505,13 @@ try {
     const completed = JSON.parse(completion.data).data;
     assert.equal(completed.complete, true);
     assert.equal(completed.statuses.length, 256);
-    assert.equal(completed.statuses[0].actual_values[0].value, '12.5');
+    assert.deepEqual(
+        completed.statuses[0].actual_values,
+        readings
+            .slice(0, 8)
+            .map(({ elementId, ...reading }) => ({ element_id: elementId, ...reading }))
+    );
+    assert.equal(completed.statuses[1].actual_values[0].value, '12.5');
     await commands.expectQuiet(1000);
     await commands.close();
     await db`DELETE FROM command_operation WHERE request_id=${commandRequest}`;
