@@ -43,7 +43,7 @@ void addDeviceFilters(auto& query, std::string_view deviceId) {
     query.where(Device::column<"deleted_at">("d").is_null() && DeviceModel::column<"deleted_at">("p").is_null() && DeviceModel::column<"enabled">("p").is_true() && (Device::column<"id">("d").to_expr() == sql::uuid(deviceId)));
 }
 
-void appendElement(Elements& elements, const entities::CommandElement& row, Options options) {
+void appendElement(Elements& elements, const entities::CommandElement& row) {
     auto& element = elements.emplace_back();
     element.set<"elementId">(row.get<"element_id">()).set<"name">(row.get<"element_name">()).set<"value">("");
     if (!row.get<"unit">().empty()) {
@@ -67,22 +67,14 @@ void appendElement(Elements& elements, const entities::CommandElement& row, Opti
     if (!row.is_null<"digits_text">()) {
         element.set<"digits">(service::utils::parseInt64(row.get<"digits_text">()).value_or(0));
     }
-    if (!options.empty()) {
-        element.set<"options">(std::move(options));
-    }
 }
 
 // 同一要素的多个预设共用首行的元数据；按首次出现的顺序保留操作和要素。
 Operations groupElements(const ruvia::entity_rows<entities::CommandElement>& rows, std::string_view deviceId) {
-    struct Element {
-        const entities::CommandElement* row;
-        Options options;
-    };
-
     struct Operation {
         std::string_view key;
         std::string_view name;
-        std::vector<Element> elements;
+        Elements elements;
         std::map<std::string_view, std::size_t> byId;
     };
 
@@ -99,22 +91,17 @@ Operations groupElements(const ruvia::entity_rows<entities::CommandElement>& row
         }
         const auto [slot, inserted] = operation->byId.try_emplace(row.get<"element_id">(), operation->elements.size());
         if (inserted) {
-            operation->elements.push_back({ &row, {} });
+            appendElement(operation->elements, row);
         }
         if (!row.is_null<"preset_label">() && !row.is_null<"preset_value">()) {
-            auto& options = operation->elements[slot->second].options;
+            auto& options = operation->elements[slot->second].ensure<"options">();
             options.emplace_back().set<"label">(row.get<"preset_label">()).set<"value">(row.get<"preset_value">());
         }
     }
     Operations result;
     result.reserve(grouped.size());
     for (auto& operation : grouped) {
-        Elements elements;
-        elements.reserve(operation.elements.size());
-        for (auto& element : operation.elements) {
-            appendElement(elements, *element.row, std::move(element.options));
-        }
-        result.emplace_back().set<"name">(operation.name).set<"elements">(std::move(elements));
+        result.emplace_back().set<"name">(operation.name).set<"elements">(std::move(operation.elements));
     }
     return result;
 }
