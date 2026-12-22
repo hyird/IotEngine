@@ -142,7 +142,7 @@ struct ProcessConfig final {
         }
         config.redis.port_ = env.get<std::uint16_t>("REDIS_PORT").value_or(6379);
         config.redis.database_ = env.get<std::uint32_t>("REDIS_DATABASE").value_or(0);
-        const auto poolSize = env.get<unsigned>("REDIS_POOL_SIZE_PER_WORKER").value_or(2U);
+        const auto poolSize = env.get<unsigned>("REDIS_POOL_SIZE_PER_WORKER").value_or(1U);
         if (poolSize == 0 || poolSize > 16) {
             throw std::invalid_argument("REDIS_POOL_SIZE_PER_WORKER must be between 1 and 16");
         }
