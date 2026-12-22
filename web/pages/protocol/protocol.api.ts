@@ -1,12 +1,7 @@
 import request, { type RequestConfig } from '@/lib/http';
 import type { PaginatedResult } from '@/types/pagination';
-import {
-    dlt645PointCreateSchema,
-    protocolCreateSchema,
-    protocolIdSchema,
-    protocolTypeSchema,
-    protocolUpdateSchema,
-} from './protocol.schema';
+import { dlt645PointCreateSchema } from './industrial/industrial.schema';
+import { protocolCreateSchema, protocolUpdateSchema } from './protocol.schema';
 import type {
     Dlt645PointCreateDto,
     ExpressionTestRequest,
@@ -18,6 +13,7 @@ import type {
     MqttPreviewResult,
     Protocol,
 } from './protocol.types';
+import { protocolIdSchema, protocolTypeSchema } from './shared/common.schema';
 
 export const getExternalIoModels = (signal?: AbortSignal) =>
     request.get<ExternalIoHardwareModel[]>('/v1/protocols/external-io-models', { signal });

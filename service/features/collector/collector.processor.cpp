@@ -19,8 +19,8 @@
 #include "service/common/types/uuid.h"
 #include "service/features/collector/collector.config.h"
 #include "service/features/collector/snapshot/snapshot.protocol.h"
-#include "service/utils/redis.h"
-#include "service/utils/uuid.h"
+#include "service/infra/redis/commands.h"
+#include "service/infra/worker/uuid_v7.h"
 
 namespace service::collector::config {
 
@@ -130,7 +130,7 @@ class SnapshotWriter final {
             const auto replies = co_await std::move(*pipeline_).exec();
             for (const auto& reply : replies) {
                 if (!reply.is_integer()) {
-                    utils::redis::throwValue("runtime projection pipeline", reply);
+                    infra::redis::throwReplyError("runtime projection pipeline", reply);
                 }
             }
         } else {
@@ -204,7 +204,7 @@ ruvia::task<void> eraseExpiredSnapshots(const ruvia::redis_executor& redis, std:
         const std::string_view args[]{ candidate, cutoff };
         const auto result = co_await redis.eval_script(retire, keys, args);
         if (result.kind() != ruvia::redis_value::kind_type::integer) {
-            service::utils::redis::throwValue("retire runtime generation", result);
+            service::infra::redis::throwReplyError("retire runtime generation", result);
         }
         if (!result.integer()) {
             continue;
@@ -217,7 +217,7 @@ ruvia::task<void> eraseExpiredSnapshots(const ruvia::redis_executor& redis, std:
 // Service projection. The version pointer is switched only after every readable
 // Hash/Set/List has been written, so readers never observe a partial snapshot.
 ruvia::task<std::optional<std::string>> project(const ruvia::redis_executor& redis, const RuntimeSnapshot& snapshot, service::common::UuidV7State& uuidState, std::string_view expectedPublication) {
-    const auto version = service::utils::nextUuid(uuidState);
+    const auto version = service::infra::nextUuidV7(uuidState);
     const auto activate = [&redis, &version, expectedPublication](std::string_view target) -> ruvia::task<bool> {
         static const ruvia::redis_script script(kActivateRuntimeScript);
         const std::string_view keys[]{ message::projection::kRuntimePublicationKey, message::projection::kRuntimeActiveVersionKey, message::projection::kRuntimeVersionsKey };
@@ -225,7 +225,7 @@ ruvia::task<std::optional<std::string>> project(const ruvia::redis_executor& red
         const std::string_view args[]{ expectedPublication, version, target, switchedAt };
         const auto result = co_await redis.eval_script(script, keys, args);
         if (result.kind() != ruvia::redis_value::kind_type::integer) {
-            service::utils::redis::throwValue("activate runtime generation", result);
+            service::infra::redis::throwReplyError("activate runtime generation", result);
         }
         co_return result.integer() == 1;
     };

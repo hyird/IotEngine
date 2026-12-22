@@ -1,7 +1,8 @@
 #pragma once
 
 #include <cstdint>
-#include <set>
+#include <functional>
+#include <map>
 #include <span>
 #include <string>
 #include <string_view>
@@ -36,6 +37,8 @@ struct ProtocolSessionRefresh {
     std::vector<ProtocolAction> startedActions;
 };
 
+using DeviceRoutes = std::map<std::string, std::uint64_t, std::less<>>;
+
 struct DebugPacketIdentity {
     std::string_view linkId;
     std::string_view targetId;
@@ -43,7 +46,7 @@ struct DebugPacketIdentity {
     std::string_view knownDevice;
     bool deviceOnly = false;
     std::span<const std::uint8_t> bytes;
-    const std::set<std::string>* boundDevices = nullptr;
+    const DeviceRoutes* boundDevices = nullptr;
 };
 
 } // namespace service::collector

@@ -32,7 +32,7 @@
 #include "service/common/messaging/stream.h"
 #include "service/common/worker/identity.h"
 #include "service/features/access/access.types.h"
-#include "service/utils/worker_task.h"
+#include "service/infra/worker/task_group.h"
 
 namespace service::access {
 
@@ -42,17 +42,17 @@ namespace delivery {
 struct DeliveryRetryRecord;
 }
 
-class DeliveryRuntime final {
+class WebhookDeliveryRuntime final {
   public:
-    DeliveryRuntime() = default;
-    DeliveryRuntime(const DeliveryRuntime&) = delete;
-    DeliveryRuntime& operator=(const DeliveryRuntime&) = delete;
+    WebhookDeliveryRuntime() = default;
+    WebhookDeliveryRuntime(const WebhookDeliveryRuntime&) = delete;
+    WebhookDeliveryRuntime& operator=(const WebhookDeliveryRuntime&) = delete;
 
-    ~DeliveryRuntime() { stop(); }
+    ~WebhookDeliveryRuntime() { stop(); }
 
-    void start(ruvia::web_worker_ref worker);
+    void start(const infra::WorkerLaunch& launch);
 
-    void stop() noexcept;
+    void stop() noexcept { tasks_.stop(); }
 
   private:
     static constexpr std::string_view kGroup = "iot-engine:open-webhook";
@@ -73,7 +73,7 @@ class DeliveryRuntime final {
         Event
     };
 
-    ruvia::task<void> run(ruvia::web_worker_context& context, utils::WorkerReady& ready, ruvia::stop_token stop);
+    ruvia::task<void> run(ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop);
 
     struct DeliveryAttempt final {
         bool succeeded{ false };
@@ -137,8 +137,7 @@ class DeliveryRuntime final {
 
     static std::vector<std::pair<std::string, std::string>> parseHeaders(std::string_view json);
 
-    std::unique_ptr<ruvia::stop_source> stop_;
-    std::optional<ruvia::root_task<void>> stopped_;
+    infra::WorkerTaskGroup<> tasks_;
 };
 
 } // namespace service::access

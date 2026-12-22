@@ -33,9 +33,9 @@
 #include "service/features/live/live.processor.h"
 #include "service/features/messaging/messaging.transport.h"
 #include "service/features/telemetry/latest/latest.entity.h"
+#include "service/infra/redis/commands.h"
 #include "service/modules/device/device.tables.entity.h"
 #include "service/utils/number.h"
-#include "service/utils/redis.h"
 
 namespace service::telemetry::latest {
 
@@ -59,12 +59,12 @@ std::string stateJson(std::string_view state, std::string_view reason, std::stri
 template <typename Pipeline>
 ruvia::task<void> executeProjectionPipeline(Pipeline pipeline, std::string_view operation) {
     const auto replies = co_await std::move(pipeline).exec();
-    service::utils::redis::requirePipelineSuccess(operation, replies);
+    service::infra::redis::requirePipelineSuccess(operation, replies);
 }
 
 template <typename Redis>
 ruvia::task<void> initializeDevice(const Redis& redis, const service::message::RedisChannelScope& scope, std::string_view deviceId, std::string_view deviceCode) {
-    const auto now = std::to_string(co_await service::utils::redis::clockMilliseconds(redis));
+    const auto now = std::to_string(co_await service::infra::redis::clockMilliseconds(redis));
     const std::vector<message::StreamField> runtimeFields{
         { "device_id", std::string(deviceId) },
         { "device_code", std::string(deviceCode) },
@@ -72,14 +72,14 @@ ruvia::task<void> initializeDevice(const Redis& redis, const service::message::R
         { "state_reason", "no_connection" },
         { "updated_at_ms", now }
     };
-    co_await service::utils::redis::setHash(redis, service::message::telemetry::runtimeKey(deviceId), runtimeFields);
+    co_await service::infra::redis::writeHashFields(redis, service::message::telemetry::runtimeKey(deviceId), runtimeFields);
     const std::vector<message::StreamField> latestFields{
         { "_device_id", std::string(deviceId) },
         { "_device_code", std::string(deviceCode) },
         { "_state", stateJson("offline", "no_connection", {}, {}, now) },
         { "_updated_at_ms", now }
     };
-    co_await service::utils::redis::setHash(redis, service::message::telemetry::latestKey(deviceId), latestFields);
+    co_await service::infra::redis::writeHashFields(redis, service::message::telemetry::latestKey(deviceId), latestFields);
     const std::string ids[]{ std::string(deviceId) };
     co_await publishRealtimeChange(redis, scope, ids);
 }
@@ -93,7 +93,7 @@ ruvia::task<void> eraseDevice(const Redis& redis, const service::message::RedisC
     static const ruvia::redis_script script{ persistence::DeviceConnectionDeadline::eraseScript };
     const auto reply = co_await redis.eval_script(script, keys, arguments);
     if (reply.kind() != ruvia::redis_value::kind_type::integer || reply.integer() != 1) {
-        service::utils::redis::throwValue("erase device connection deadline", reply);
+        service::infra::redis::throwReplyError("erase device connection deadline", reply);
     }
     (void)co_await redis.del(service::message::telemetry::runtimeKey(deviceId));
     (void)co_await redis.del(service::message::telemetry::latestKey(deviceId));
@@ -250,9 +250,9 @@ ruvia::task<void> update(const Redis& redis, const service::message::RedisChanne
     static const ruvia::redis_script script{ kUpdateLatestScript };
     const auto deadlinesKey = onlineDeadlinesKey();
     const auto wakeChannel = service::message::wake::channel(scope, service::message::wake::kFreshness);
-    const auto nowText = std::to_string(co_await service::utils::redis::clockMilliseconds(redis));
+    const auto nowText = std::to_string(co_await service::infra::redis::clockMilliseconds(redis));
     const std::string_view keys[]{ deadlinesKey, wakeChannel };
-    const auto touched = co_await service::utils::redis::evalShaPipeline(redis, script, "device latest update", messages.size(), [&](auto& batch, std::string_view sha, std::size_t index) {
+    const auto touched = co_await service::infra::redis::evalShaPipeline(redis, script, "device latest update", messages.size(), [&](auto& batch, std::string_view sha, std::size_t index) {
         const auto& parsed = messages[index];
         const auto observed = std::to_string(parsed.observedAtMs);
         const auto window = std::to_string(parsed.onlineWindowMs);
@@ -305,14 +305,14 @@ return 0
 
 template <typename Redis>
 ruvia::task<void> expireStaleForKey(const Redis& redis, const service::message::RedisChannelScope& scope, std::string_view deadlineKey) {
-    const auto now = std::to_string(co_await service::utils::redis::clockMilliseconds(redis));
+    const auto now = std::to_string(co_await service::infra::redis::clockMilliseconds(redis));
     auto due = co_await redis.template command<std::vector<std::string>>("ZRANGEBYSCORE", deadlineKey, "-inf", now, "LIMIT", "0", "1000");
     if (due.empty()) {
         co_return;
     }
     static const ruvia::redis_script script{ kExpireStaleScript };
     const std::string_view keys[]{ deadlineKey };
-    const auto expired = co_await service::utils::redis::evalShaPipeline(redis, script, "expire device online deadline", due.size(), [&](auto& batch, std::string_view sha, std::size_t index) {
+    const auto expired = co_await service::infra::redis::evalShaPipeline(redis, script, "expire device online deadline", due.size(), [&](auto& batch, std::string_view sha, std::size_t index) {
         const std::string_view args[]{ due[index], now };
         batch.eval_sha(sha, keys, args);
     });
@@ -346,7 +346,7 @@ ruvia::task<void> expireConnections(const Redis& redis, const service::message::
     static const ruvia::redis_script script{ persistence::DeviceConnectionDeadline::expireScript };
     const auto reply = co_await redis.eval_script(script, keys, arguments);
     if (reply.kind() != ruvia::redis_value::kind_type::integer || reply.integer() < 0) {
-        service::utils::redis::throwValue("expire device connection deadlines", reply);
+        service::infra::redis::throwReplyError("expire device connection deadlines", reply);
     }
 }
 
@@ -359,7 +359,7 @@ ruvia::task<std::optional<std::int64_t>> nextDeadlineForKey(
     if (entries.empty()) {
         co_return std::nullopt;
     }
-    co_return service::utils::redis::deadlineScore(entries.front().score());
+    co_return service::infra::redis::deadlineScore(entries.front().score());
 }
 
 template <typename Redis>
@@ -409,7 +409,7 @@ ruvia::task<void> project(Context& context, ProjectionScope scope, const std::ve
         return Device::column<"protocol_config_id">("d").in(ids) || Device::column<"id">("d").in(sources);
     }();
     const auto redisExecutor = redis(context);
-    const auto nowMs = co_await service::utils::redis::clockMilliseconds(redisExecutor);
+    const auto nowMs = co_await service::infra::redis::clockMilliseconds(redisExecutor);
     const auto now = std::to_string(nowMs);
     const auto timeout = ruvia::pg_expr::json_get_text(service::device::entities::DeviceEntity::column<"protocol_params">("d").to_expr(), "online_timeout");
     const auto parsedTimeout = ruvia::db_expr::case_when({ { ruvia::pg_expr::regex(ruvia::db_expr::coalesce({ timeout, ruvia::db_expr::value("") }), "^[0-9]{1,8}$"), ruvia::db_expr::least({ ruvia::db_expr::greatest({ (timeout).cast(Type::big_int), ruvia::db_expr::value(std::int64_t{ 1 }) }), ruvia::db_expr::value(std::int64_t{ 31536000 }) }) } });
@@ -528,7 +528,7 @@ return 1
     }
     if (!elements.empty()) {
         static const ruvia::redis_script script{ kRefreshElementMetadataScript };
-        (void)co_await service::utils::redis::evalShaPipeline(redisExecutor, script, "project latest elements", elements.size(), [&](auto& batch, std::string_view sha, std::size_t index) {
+        (void)co_await service::infra::redis::evalShaPipeline(redisExecutor, script, "project latest elements", elements.size(), [&](auto& batch, std::string_view sha, std::size_t index) {
             const auto& row = elements[index];
             const auto key = service::message::telemetry::latestKey(row.template get<"device_id">());
             const std::string_view keys[]{ key };

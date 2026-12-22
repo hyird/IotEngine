@@ -8,8 +8,8 @@
 
 #include "service/common/database/expression.h"
 #include "service/common/http/http.h"
-#include "service/modules/device/access/access.service.h"
 #include "service/modules/device/device.tables.entity.h"
+#include "service/modules/device_access/device_access.service.h"
 #include "service/modules/open_access/authorization/authorization.internal.h"
 #include "service/modules/open_access/catalog/catalog.internal.h"
 #include "service/modules/open_access/open_access.error.h"

@@ -14,8 +14,8 @@
 #include "service/common/telemetry/parsed.message.h"
 #include "service/common/telemetry/telemetry.message.h"
 #include "service/features/derived/derived.entity.h"
+#include "service/infra/redis/commands.h"
 #include "service/utils/json.h"
-#include "service/utils/redis.h"
 
 namespace service::derived {
 
@@ -96,7 +96,7 @@ ruvia::task<Result> runCasTransition(
         const std::vector<std::string_view> args(store.begin(), store.end());
         const auto reply = co_await redis.eval_script(script, keys, args);
         if (reply.kind() != ruvia::redis_value::kind_type::integer) {
-            utils::redis::throwValue("derived state CAS", reply);
+            infra::redis::throwReplyError("derived state CAS", reply);
         }
         if (reply.integer() == 0) {
             continue;

@@ -8,8 +8,8 @@
 
 #include "service/common/collector/collector.message.h"
 #include "service/common/packet_log/packet_log.message.h"
+#include "service/infra/redis/commands.h"
 #include "service/modules/debug/debug.entity.h"
-#include "service/utils/redis.h"
 
 namespace service::debug {
 
@@ -37,7 +37,7 @@ ruvia::task<ruvia::model_boxed_array<DebugAcquisitionDto>> packets(ruvia::redis_
     };
     auto reply = co_await redisExec.eval_script(readPackets, keys, args);
     if (reply.kind() != ruvia::redis_value::kind_type::array) {
-        service::utils::redis::throwValue("read debug packets", reply);
+        service::infra::redis::throwReplyError("read debug packets", reply);
     }
 
     ruvia::model_boxed_array<DebugAcquisitionDto> result{};

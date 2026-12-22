@@ -4,6 +4,8 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <map>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -21,7 +23,47 @@
 #include "service/features/edge/session/session.entity.h"
 #include "service/features/edge/stream.protocol.h"
 #include "service/features/messaging/messaging.transport.h"
-#include "service/utils/redis.h"
+#include "service/infra/redis/commands.h"
+#include "service/infra/redis/streams.h"
+
+namespace service::edge {
+
+// Worker-local socket targets. Redis consumption is driven by the runtime.
+class SessionDispatcher final {
+  public:
+    using SessionWake = std::function<void()>;
+    using SessionFailure = std::function<void(std::string_view)>;
+
+    void activate(std::size_t index);
+
+    void clear() noexcept;
+
+    [[nodiscard]] std::size_t workerIndex() const;
+
+    void registerSession(std::string nodeId, std::uint64_t epoch, SessionWake wake, SessionFailure failure = {});
+
+    void unregisterSession(std::string_view nodeId, std::uint64_t epoch) noexcept;
+
+    [[nodiscard]] bool failed() const noexcept;
+
+    void failSessions(std::string_view reason) noexcept;
+
+    bool deliver(std::string_view nodeId);
+
+  private:
+    struct SessionTarget final {
+        std::uint64_t epoch;
+        SessionWake wake;
+        SessionFailure failure;
+    };
+
+    std::map<std::string, SessionTarget, std::less<>> sessions_;
+    std::optional<std::size_t> workerIndex_;
+    bool running_ = false;
+    bool failed_ = false;
+};
+
+} // namespace service::edge
 
 namespace service::edge::session_state {
 
@@ -34,7 +76,7 @@ ruvia::task<void> expireSessions(const Redis& redis, const service::message::Red
     static const ruvia::redis_script script{ kExpireScript };
     const auto reply = co_await redis.eval_script(script, keys, args);
     if (reply.kind() != ruvia::redis_value::kind_type::integer) {
-        service::utils::redis::throwValue("expire edge sessions", reply);
+        service::infra::redis::throwReplyError("expire edge sessions", reply);
     }
 }
 
@@ -48,7 +90,7 @@ ruvia::task<std::optional<std::int64_t>> nextDeadline(const Redis& redis) {
     if (first.size() != 1) {
         throw std::runtime_error("invalid edge session deadline count");
     }
-    co_return service::utils::redis::deadlineScore(first.front().score());
+    co_return service::infra::redis::deadlineScore(first.front().score());
 }
 
 // Session deadlines can only be inserted at now + 930s. After atomically
@@ -62,7 +104,7 @@ ruvia::task<std::chrono::milliseconds> expireDueSessions(const Redis& redis, con
     if (!deadline) {
         co_return lifetime;
     }
-    const auto now = co_await service::utils::redis::clockMilliseconds(redis);
+    const auto now = co_await service::infra::redis::clockMilliseconds(redis);
     if (*deadline <= now) {
         co_return std::chrono::milliseconds::zero();
     }
@@ -79,7 +121,7 @@ ruvia::task<bool> mutate(const Redis& redis, const service::message::RedisChanne
     const std::string_view args[]{ expected, nodeId };
     const auto reply = co_await redis.eval_script(script, keys, args);
     if (reply.kind() != ruvia::redis_value::kind_type::integer) {
-        service::utils::redis::throwValue("edge session transition", reply);
+        service::infra::redis::throwReplyError("edge session transition", reply);
     }
     co_return reply.integer() == 1;
 }
@@ -124,7 +166,7 @@ ruvia::task<void> notifyNode(const Redis& redis, const service::message::RedisCh
         { "kind", std::string(service::edge::dispatch::kNodeKind) },
         { "node_id", std::string(nodeId) }
     };
-    (void)co_await service::utils::redis::add(
+    (void)co_await service::infra::redis::appendStreamEntry(
         redis,
         scope,
         service::edge::dispatch::stream(owner->workerIndex, owner->instanceId),

@@ -1,5 +1,7 @@
 #include "service/features/collector/scheduling/scheduling.runtime.h"
 
+#include "service/common/messaging/envelope.h"
+
 namespace service::collector {
 
 TcpDeadlineCallbacks DeadlineScheduler::borrowTcpDeadlines() {
@@ -120,6 +122,77 @@ void DeadlineScheduler::runExpired() {
     dispatching_ = false;
     // Worker timers registered during expiry run in a later round, even if already due.
     arm();
+}
+
+SessionDeadlines::SessionDeadlines(DeadlineScheduler& scheduler, ProtocolDue protocolDue, DerivedDue derivedDue)
+    : scheduler_(scheduler), protocolDue_(std::move(protocolDue)), derivedDue_(std::move(derivedDue)) {}
+
+void SessionDeadlines::schedule(const std::string& connectionId, std::uint64_t token, std::chrono::milliseconds delay) {
+    if (stopped_) {
+        return;
+    }
+    auto& registration = protocol_[{ connectionId, token }];
+    scheduler_.cancel(registration);
+    registration = scheduler_.scheduleAfter(delay, [this, connectionId, token]() mutable {
+        protocol_.erase({ connectionId, token });
+        protocolDue_(std::move(connectionId), token);
+    });
+}
+
+void SessionDeadlines::cancel(const std::string& connectionId, std::uint64_t token) {
+    auto removed = protocol_.extract({ connectionId, token });
+    if (removed) {
+        scheduler_.cancel(removed.mapped());
+    }
+}
+
+void SessionDeadlines::scheduleDerived(const std::string& deviceId, const std::string& connectionId, std::uint64_t revision, std::optional<std::int64_t> at) {
+    auto removed = derived_.extract(deviceId);
+    if (removed) {
+        scheduler_.cancel(removed.mapped().token);
+    }
+    if (stopped_ || !at) {
+        return;
+    }
+    const auto delay = std::chrono::milliseconds((std::max)(std::int64_t{ 1 }, *at - message::utcNowMilliseconds()));
+    const auto token = scheduler_.scheduleAfter(delay, [this, deviceId, revision]() mutable {
+        auto expired = derived_.extract(deviceId);
+        derivedDue_(std::move(expired.key()), std::move(expired.mapped().connectionId), revision);
+    });
+    derived_.emplace(deviceId, Expiry{ connectionId, token });
+}
+
+void SessionDeadlines::disconnect(std::string_view connectionId) {
+    std::erase_if(protocol_, [&](const auto& item) {
+        if (item.first.first != connectionId) {
+            return false;
+        }
+        scheduler_.cancel(item.second);
+        return true;
+    });
+}
+
+void SessionDeadlines::refresh(std::string_view connectionId) {
+    disconnect(connectionId);
+    std::erase_if(derived_, [&](const auto& item) {
+        if (item.second.connectionId != connectionId) {
+            return false;
+        }
+        scheduler_.cancel(item.second.token);
+        return true;
+    });
+}
+
+void SessionDeadlines::stop() noexcept {
+    stopped_ = true;
+    for (const auto& [key, token] : protocol_) {
+        scheduler_.cancel(token);
+    }
+    protocol_.clear();
+    for (const auto& [deviceId, expiry] : derived_) {
+        scheduler_.cancel(expiry.token);
+    }
+    derived_.clear();
 }
 
 } // namespace service::collector

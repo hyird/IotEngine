@@ -40,10 +40,10 @@
 #include "service/features/gb28181/gb28181.entity.h"
 #include "service/features/gb28181/gb28181.protocol.h"
 #include "service/features/gb28181/gb28181.types.h"
-#include "service/utils/log.h"
-#include "service/utils/redis.h"
-#include "service/utils/uuid.h"
-#include "service/utils/worker_task.h"
+#include "service/infra/logging/log.h"
+#include "service/infra/redis/commands.h"
+#include "service/infra/worker/uuid_v7.h"
+#include "service/infra/worker/wake.h"
 
 namespace service::gb28181 {
 
@@ -303,7 +303,7 @@ class GbProjector {
         ConfigProjectionRecord record{ .enabled = config.enabled, .mediaStarted = media.started };
         record.mediaPorts = ruvia::to_json(control_protocol::mediaPortsJson(media.ports));
         record.mediaCapabilities = ruvia::to_json(control_protocol::mediaCapabilitiesJson(media.capabilities));
-        co_await service::utils::redis::setHash(redis, service::message::gb28181::kStateKey, record.encode());
+        co_await service::infra::redis::writeHashFields(redis, service::message::gb28181::kStateKey, record.encode());
         co_return;
     }
 
@@ -834,7 +834,7 @@ class GbControlProcessor final {
             hub = context.template worker_state<std::shared_ptr<service::common::LivePort>>();
         }
         if (hub) {
-            service::utils::WorkerWake wake(context.worker());
+            service::infra::WakeLatch wake(context.worker());
             const auto watcher = hub->watch(
                 std::vector<std::string>{ std::string(topic) },
                 [&wake](std::string_view, std::string_view) {
@@ -960,7 +960,7 @@ class GbControlProcessor final {
             }
         }
 
-        const auto requestId = service::utils::nextUuid(context.template worker_state<service::common::UuidV7State>());
+        const auto requestId = service::infra::nextUuidV7(context.template worker_state<service::common::UuidV7State>());
         const auto replyTopic = control_protocol::stream::reply(context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, requestId);
         const auto resultKey = control_protocol::stream::result(requestId);
         const auto cancelKey = control_protocol::stream::cancel(requestId);

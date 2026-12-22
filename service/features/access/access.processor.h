@@ -40,10 +40,11 @@
 #include "service/features/access/access.types.h"
 #include "service/features/live/live.processor.h"
 #include "service/features/messaging/messaging.transport.h"
+#include "service/infra/redis/commands.h"
+#include "service/infra/redis/streams.h"
+#include "service/infra/worker/uuid_v7.h"
 #include "service/modules/open_access/open_access.tables.entity.h"
 #include "service/utils/json.h"
-#include "service/utils/redis.h"
-#include "service/utils/uuid.h"
 
 namespace service::access::session {
 
@@ -67,7 +68,7 @@ ruvia::task<void> refresh(Context& context, bool onlyIfMissing = false) {
         snapshotBuilder.select({ service::open_access::entities::OpenAccessKeyEntity::column<"access_key_hash">("key").select(), { "id", (service::open_access::entities::OpenAccessKeyEntity::column<"id">("key").to_expr()).cast(ruvia::db_data_type::text) }, service::open_access::entities::OpenAccessKeyEntity::column<"name">("key").select(), { "status", (service::open_access::entities::OpenAccessKeyEntity::column<"status">("key").to_expr()).cast(ruvia::db_data_type::text) }, { "expires_at_ms", expiresAtMs }, { "scopes", (service::open_access::entities::OpenAccessKeyEntity::column<"scopes">("key").to_expr()).cast(ruvia::db_data_type::text) }, { "device_ids", (bindingIdsOrEmpty).cast(ruvia::db_data_type::text) } }).template join<service::open_access::entities::OpenAccessKeyDeviceEntity>(ruvia::db_join_type::left, "binding", service::open_access::entities::OpenAccessKeyDeviceEntity::column<"access_key_id">("binding") == service::open_access::entities::OpenAccessKeyEntity::column<"id">("key")).where(service::open_access::entities::OpenAccessKeyEntity::column<"deleted_at">("key").is_null()).group_by({ service::open_access::entities::OpenAccessKeyEntity::column<"id">("key").to_expr() }).order_by(service::open_access::entities::OpenAccessKeyEntity::column<"id">("key").asc());
         const auto rows = co_await snapshotBuilder.template get_many<persistence::SessionSnapshot>();
 
-        const auto version = service::utils::nextUuid(context.template worker_state<service::common::UuidV7State>());
+        const auto version = service::infra::nextUuidV7(context.template worker_state<service::common::UuidV7State>());
         const auto versionKey = std::string(service::message::access::session::kVersionPrefix) + version;
         constexpr std::size_t chunkSize = 128;
         for (std::size_t offset = 0; offset < rows.size(); offset += chunkSize) {
@@ -84,7 +85,7 @@ ruvia::task<void> refresh(Context& context, bool onlyIfMissing = false) {
             auto batch = redis(context).pipeline();
             batch.hset(versionKey, fields);
             batch.expire(versionKey, std::chrono::seconds(600));
-            service::utils::redis::requirePipelineSuccess("stage session projection", co_await std::move(batch).exec());
+            service::infra::redis::requirePipelineSuccess("stage session projection", co_await std::move(batch).exec());
         }
         if (rows.empty()) {
             (void)co_await redis(context).hset(versionKey, "__ready", "1");
@@ -99,7 +100,7 @@ ruvia::task<void> refresh(Context& context, bool onlyIfMissing = false) {
             continue;
         }
         if (!reply.is_string()) {
-            service::utils::redis::throwValue("activate access-session projection", reply);
+            service::infra::redis::throwReplyError("activate access-session projection", reply);
         }
         co_await service::live::publish(redis(context), context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, service::message::live::topic::kAccess);
         co_return;
@@ -235,7 +236,7 @@ ruvia::task<void> publishMany(
     if (messages.empty()) {
         co_return;
     }
-    (void)co_await service::utils::redis::evalShaPipeline(
+    (void)co_await service::infra::redis::evalShaPipeline(
         redis,
         service::messaging::stream::publishEventScript(),
         "publish open-access events",
@@ -255,21 +256,21 @@ namespace service::access::audit {
 inline constexpr std::size_t kCapacity = 100000;
 
 template <typename Redis>
-ruvia::task<void> publish(const Redis& redis, const service::message::RedisChannelScope& scope, std::string_view logId, std::string_view action, std::string_view accessKeyId, std::string_view method, std::string_view target, std::string_view requestIp, std::int64_t httpStatus, std::string_view deviceId = {}, std::string_view requestPayload = "{}", std::string_view responsePayload = "{}") {
-    const std::vector<service::message::StreamField> fields{
-        { "log_id", std::string(logId) },
-        { "access_key_id", std::string(accessKeyId) },
-        { "action", std::string(action) },
-        { "http_method", std::string(method) },
-        { "target", std::string(target) },
-        { "request_ip", std::string(requestIp) },
-        { "http_status", std::to_string(httpStatus) },
-        { "device_id", std::string(deviceId) },
-        { "request_payload", std::string(requestPayload) },
-        { "response_payload", std::string(responsePayload) },
-        { "used_at_ms", std::to_string(service::message::utcNowMilliseconds()) },
-    };
-    (void)co_await service::utils::redis::add(
+ruvia::task<void> publish(const Redis& redis, const service::message::RedisChannelScope& scope, std::string_view logId, const service::message::access::AuditRequest& request) {
+    std::vector<service::message::StreamField> fields;
+    fields.reserve(11);
+    fields.emplace_back("log_id", std::string(logId));
+    fields.emplace_back("access_key_id", std::string(request.accessKeyId));
+    fields.emplace_back("action", std::string(request.action));
+    fields.emplace_back("http_method", std::string(request.method));
+    fields.emplace_back("target", std::string(request.target));
+    fields.emplace_back("request_ip", std::string(request.requestIp));
+    fields.emplace_back("http_status", std::to_string(request.httpStatus));
+    fields.emplace_back("device_id", std::string(request.deviceId));
+    fields.emplace_back("request_payload", std::string(request.requestPayload));
+    fields.emplace_back("response_payload", std::string(request.responsePayload));
+    fields.emplace_back("used_at_ms", std::to_string(service::message::utcNowMilliseconds()));
+    (void)co_await service::infra::redis::appendStreamEntry(
         redis,
         scope,
         service::message::access::stream::audit(),
@@ -286,36 +287,12 @@ class AccessAuditor final {
   public:
     template <typename Context>
     static ruvia::task<void> audit(Context& context, const service::message::access::AuditRequest& request) {
-        const auto text = [](const std::optional<ruvia::model_string>& value) {
-            return value ? std::string(value->view()) : std::string{};
-        };
-        const auto json = [](const std::optional<ruvia::json_value>& value) {
-            return value ? std::string(value->view()) : std::string("{}");
-        };
-        const auto& httpStatus = request.get<"httpStatus">();
-        const auto status = httpStatus.value_or(200);
-        const auto action = text(request.get<"action">());
-        const auto accessKeyId = text(request.get<"accessKeyId">());
-        const auto method = text(request.get<"method">());
-        const auto target = text(request.get<"target">());
-        const auto requestIp = text(request.get<"requestIp">());
-        const auto deviceId = text(request.get<"deviceId">());
-        const auto requestPayload = json(request.get<"requestPayload">());
-        const auto responsePayload = json(request.get<"responsePayload">());
         const auto& identity = context.template worker_state<std::optional<service::common::WorkerIdentity>>().value();
         co_await audit::publish(
             ruvia::redis(context),
             identity.channels,
-            service::utils::nextUuid(context.template worker_state<service::common::UuidV7State>()),
-            action,
-            accessKeyId,
-            method,
-            target,
-            requestIp,
-            status,
-            deviceId,
-            requestPayload,
-            responsePayload
+            service::infra::nextUuidV7(context.template worker_state<service::common::UuidV7State>()),
+            request
         );
     }
 };

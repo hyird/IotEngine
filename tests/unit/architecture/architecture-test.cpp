@@ -16,9 +16,6 @@
 #include <utility>
 #include <vector>
 
-#include "service/assembly/assembly.lifecycle.h"
-#include "service/common/collector/protocol_task.h"
-
 namespace {
 
 void require(bool condition, std::string_view message) {
@@ -96,11 +93,12 @@ std::string pathKey(const std::filesystem::path& path) {
 
 void testServiceTopLevelLayout() {
     const auto root = repositoryRoot() / "service";
-    static constexpr std::array<std::string_view, 8> allowed{
+    static constexpr std::array<std::string_view, 9> allowed{
         "assembly",
         "common",
         "config",
         "features",
+        "infra",
         "middleware",
         "modules",
         "utils",
@@ -110,7 +108,7 @@ void testServiceTopLevelLayout() {
     for (const auto& entry : std::filesystem::directory_iterator(root)) {
         requireFeatureRule(contains(allowed, entry.path().filename().string()), entry.path(), "service top-level entry is not whitelisted");
     }
-    for (const auto requiredDirectory : { "assembly", "common", "config", "features", "middleware", "modules", "utils" }) {
+    for (const auto requiredDirectory : { "assembly", "common", "config", "features", "infra", "middleware", "modules", "utils" }) {
         requireFeatureRule(std::filesystem::is_directory(root / requiredDirectory), root / requiredDirectory, "required service top-level directory is missing");
     }
     requireFeatureRule(std::filesystem::is_regular_file(root / "server.cpp"), root / "server.cpp", "service/server.cpp is missing");
@@ -845,6 +843,42 @@ Dependencies businessDependencies(const Dependencies& includes) {
     return edges;
 }
 
+// Merge each implementation with its declarations. A.cc -> B.h and B.cc -> A.h
+// form an implementation cycle even when both public headers are leaves.
+Dependencies implementationDependencies(const Dependencies& includes) {
+    const auto unit = [](std::string_view path) {
+        return path.substr(0, path.rfind('.'));
+    };
+    Dependencies edges;
+    for (const auto& [file, imports] : includes) {
+        const auto owner = businessOwner(file);
+        if (owner.empty() || !isImplementationPath(file)) {
+            continue;
+        }
+        const auto source = unit(file);
+        for (const auto& target : imports) {
+            if (businessOwner(target) == owner && isImplementationPath(target) && unit(target) != source) {
+                edges[std::string(source)].emplace_back(unit(target));
+            }
+        }
+    }
+    return edges;
+}
+
+void testImplementationDependencies() {
+    const Dependencies includes{
+        { "service/modules/device/group/group.service.cpp", { "service/modules/device/query/query.service.h" } },
+        { "service/modules/device/query/query.service.cpp", { "service/modules/device/group/group.service.h" } }
+    };
+    requireAcyclic(includes);
+    try {
+        requireAcyclic(implementationDependencies(includes));
+    } catch (const std::runtime_error&) {
+        return;
+    }
+    throw std::runtime_error("a cycle between subdomain implementations was missed");
+}
+
 void testBusinessDependencies() {
     require(businessOwner("service/modules/device/history/history.service.cpp") == "service/modules/device", "nested module lost its owner");
     require(businessOwner("service/modules/system/auth/session/session.service.cpp") == "service/modules/system/auth", "system module lost its owner");
@@ -864,6 +898,12 @@ void testBusinessDependencies() {
 }
 
 std::optional<std::string_view> directIncludeViolation(std::string_view owner, std::string_view target) {
+    if (target.starts_with("service/infra/") && (owner.starts_with("service/common/") || owner.starts_with("service/utils/"))) {
+        return "contracts and stateless utilities cannot depend on runtime infrastructure";
+    }
+    if (owner.starts_with("service/infra/") && target.starts_with("service/middleware/")) {
+        return "runtime infrastructure cannot depend on request middleware";
+    }
     if (target.starts_with("service/assembly/") && !owner.starts_with("service/assembly/") && owner != "service/server.cpp") {
         return "only the application entry and assembly may depend on assembly";
     }
@@ -906,6 +946,9 @@ std::optional<std::string_view> directIncludeViolation(std::string_view owner, s
 void testDirectIncludeBoundaryDetection() {
     for (const auto& [owner, target] : {
              std::pair{ "service/modules/alpha/alpha.service.cpp", "service/modules/beta/beta.entity.h" },
+             std::pair{ "service/common/a/a.message.h", "service/infra/worker/wake.h" },
+             std::pair{ "service/utils/text.h", "service/infra/logging/log.h" },
+             std::pair{ "service/infra/redis/streams.h", "service/middleware/auth.h" },
              std::pair{ "service/features/a/a.processor.h", "service/features/b/b.entity.h" },
              std::pair{ "service/features/a/a.processor.cpp", "service/modules/b/b.controller.h" },
              std::pair{ "service/features/a/a.processor.h", "service/modules/b/b.types.h" },
@@ -967,7 +1010,7 @@ void requireTransitiveBoundaries(const Dependencies& includes) {
                 if (module && isFeaturePath(target)) {
                     throw std::runtime_error("modules include graph reaches features: " + start + " -> " + target);
                 }
-                if (pureDefinition && isImplementationPath(target)) {
+                if (pureDefinition && (isImplementationPath(target) || target.starts_with("service/infra/"))) {
                     throw std::runtime_error("pure definition transitively includes I/O implementation: " + start + " -> " + target);
                 }
                 if (service && isRuntimePath(target)) {
@@ -1034,6 +1077,7 @@ void testIncludeGraphBoundaries(const IncludeGraph& graph) {
     for (const auto& [owner, imports] : graph.includes) {
         const bool infrastructure = owner.starts_with("service/common/") ||
             owner.starts_with("service/utils/") ||
+            owner.starts_with("service/infra/") ||
             owner.starts_with("service/middleware/") ||
             owner.starts_with("service/config/");
         for (const auto& target : imports) {
@@ -1048,6 +1092,7 @@ void testIncludeGraphBoundaries(const IncludeGraph& graph) {
 
     requireAcyclic(graph.includes);
     requireAcyclic(businessDependencies(graph.includes));
+    requireAcyclic(implementationDependencies(graph.includes));
 }
 
 std::string withoutEntityScriptDefinitions(const std::string& content) {
@@ -1148,7 +1193,7 @@ bool hasHashAccess(std::string_view content) {
         if (content[i] == ':' && i + 1 < content.size() && content[i + 1] == ':') {
             std::size_t cur = i + 2;
             skipSpaces(content, cur);
-            for (const std::string_view name : { std::string_view{ "setHash" }, std::string_view{ "getHash" }, std::string_view{ "eraseHash" } }) {
+            for (const std::string_view name : { std::string_view{ "writeHashFields" }, std::string_view{ "getHash" }, std::string_view{ "eraseHash" } }) {
                 std::size_t next = cur;
                 if (consumeWord(content, next, name)) {
                     skipSpaces(content, next);
@@ -1273,7 +1318,7 @@ bool hasImplicitIdentityGeneration(std::string_view content) {
         if (i > 0 && isIdentChar(content[i - 1])) {
             continue;
         }
-        for (const std::string_view fn : { std::string_view{ "nextUuid" }, std::string_view{ "nextUuidV7" }, std::string_view{ "nextMessageId" } }) {
+        for (const std::string_view fn : { std::string_view{ "nextUuidV7" }, std::string_view{ "nextMessageId" } }) {
             std::size_t cur = i;
             if (consumeWord(content, cur, fn)) {
                 skipSpaces(content, cur);
@@ -1415,128 +1460,6 @@ void testStorageOwnership(const IncludeGraph& graph) {
     }
 }
 
-void testLifecycleOrder() {
-    service::observability::RuntimeDiagnostics metrics;
-    service::assembly::ComponentLifecycle runtime(metrics);
-    std::vector<std::string> calls;
-    runtime.add({ .name = "database", .start = [&] {
-                     calls.emplace_back("start-database");
-                 },
-                  .stop = [&] {
-                      calls.emplace_back("stop-database");
-                  } });
-    runtime.add({ .name = "consumer", .dependencies = { "database" }, .start = [&] {
-                     calls.emplace_back("start-consumer");
-                 },
-                  .stop = [&] {
-                      calls.emplace_back("stop-consumer");
-                  } });
-    runtime.start();
-    require(metrics.areComponentsReady(), "runtime did not become ready");
-    runtime.stop();
-    const std::vector<std::string> expected{ "start-database", "start-consumer", "stop-consumer", "stop-database" };
-    require(calls == expected, "runtime lifecycle order is incorrect");
-}
-
-void testLifecycleSealing() {
-    service::observability::RuntimeDiagnostics metrics;
-    service::assembly::ComponentLifecycle lifecycle(metrics);
-    int stopped = 0;
-    const auto rejectLateRegistration = [&] {
-        try {
-            lifecycle.add({ .name = "late", .start = [] {
-                           },
-                            .stop = [] {
-                            } });
-        } catch (const std::logic_error&) {
-            return;
-        }
-        throw std::runtime_error("registration reopened after start");
-    };
-    lifecycle.add({ .name = "first", .start = rejectLateRegistration, .stop = [&] {
-                       ++stopped;
-                       lifecycle.stop();
-                   } });
-    lifecycle.start();
-    rejectLateRegistration();
-    lifecycle.stop();
-    lifecycle.stop();
-    rejectLateRegistration();
-    require(stopped == 1, "shutdown must release each component exactly once");
-
-    service::assembly::ComponentLifecycle interrupted(metrics);
-    interrupted.add({ .name = "interrupt", .start = [&] {
-                         interrupted.stop();
-                     },
-                      .stop = [&] {
-                          ++stopped;
-                      } });
-    bool cancelled = false;
-    try {
-        interrupted.start();
-    } catch (const std::runtime_error&) {
-        cancelled = true;
-    }
-    require(cancelled && stopped == 2, "stop during startup did not roll back the admitted component");
-}
-
-void testLifecycleRollback() {
-    service::observability::RuntimeDiagnostics metrics;
-    service::assembly::ComponentLifecycle runtime(metrics);
-    bool stopped = false;
-    runtime.add({ .name = "first", .start = [] {
-                 },
-                  .stop = [&] {
-                      stopped = true;
-                  } });
-    runtime.add({ .name = "broken", .dependencies = { "first" }, .start = [] {
-                     throw std::runtime_error("expected");
-                 },
-                  .stop = [] {
-                  } });
-    try {
-        runtime.start();
-        require(false, "runtime accepted a failed component");
-    } catch (const std::runtime_error&) {
-    }
-    require(stopped, "runtime did not roll back started components");
-    require(!metrics.areComponentsReady(), "failed runtime reported ready");
-}
-
-void testMessageEnvelope() {
-    service::message::ProtocolTask task;
-    task.messageId = "event-1";
-    task.groupKey = "group-1";
-    task.protocol = "Modbus";
-    task.transport = "TCP";
-    task.kind = "command";
-    task.linkId = "link-1";
-    task.connectionId = "connection-1";
-    task.payload = "01";
-    const auto fields = service::message::protocolTaskFields(task);
-    const auto field = [&](std::string_view name) {
-        for (const auto& item : fields) {
-            if (item.name == name) {
-                return item.value;
-            }
-        }
-        return std::string{};
-    };
-    require(field("event_id") == task.messageId, "message envelope has no event id");
-    require(field("schema_version") == "2", "message envelope has no schema version");
-    require(field("event_type") == "protocol.task", "message envelope has no event type");
-}
-
-void testOperationalAlerts() {
-    service::observability::RuntimeDiagnostics metrics;
-    metrics.setComponentStatus("outbox", service::observability::ComponentState::Ready);
-    require(metrics.setAlertState("outbox_dead_lettered", true, "value=1, threshold=1"), "activating an alert did not report a transition");
-    require(metrics.healthJson().find("\"status\":\"degraded\"") != std::string::npos, "active operational alert does not degrade health status");
-    require(metrics.prometheus().find("iot_engine_alert_active{alert=\"outbox_dead_lettered\"} 1") != std::string::npos, "active operational alert is missing from metrics");
-    require(metrics.setAlertState("outbox_dead_lettered", false, "value=0, threshold=1"), "clearing an alert did not report a transition");
-    require(metrics.healthJson().find("\"status\":\"ready\"") != std::string::npos, "cleared operational alert did not restore health status");
-}
-
 } // namespace
 
 int main() {
@@ -1549,15 +1472,11 @@ int main() {
         testIncludeResolution();
         testDirectIncludeBoundaryDetection();
         testBusinessDependencies();
+        testImplementationDependencies();
         testLayerDependencies();
         const auto graph = buildIncludeGraph();
         testIncludeGraphBoundaries(graph);
         testStorageOwnership(graph);
-        testLifecycleOrder();
-        testLifecycleSealing();
-        testLifecycleRollback();
-        testMessageEnvelope();
-        testOperationalAlerts();
         std::cout << "architecture tests passed\n";
         return EXIT_SUCCESS;
     } catch (const std::exception& error) {

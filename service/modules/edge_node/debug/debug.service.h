@@ -21,11 +21,11 @@
 #include <ruvia/worker_signal.h>
 
 #include "service/common/live/live.port.h"
+#include "service/infra/worker/wake.h"
 #include "service/middleware/auth.h"
 #include "service/middleware/request_context.h"
-#include "service/modules/edge_node/debug/debug.types.h"
+#include "service/modules/edge_node/debug/events.internal.h"
 #include "service/modules/edge_node/edge_node.types.h"
-#include "service/utils/worker_task.h"
 
 namespace service::edge_node::debug {
 
@@ -125,14 +125,14 @@ class DebugConnection final {
     ruvia::task<void> closeResources(std::string_view retainedOwner);
 
     ruvia::task<void> watchResourceAuthorization(
-        service::utils::WorkerWake& confirmWake,
+        service::infra::WakeLatch& confirmWake,
         const service::common::LivePort::Watcher& watcher
     );
 
     ruvia::upgraded_context& context_;
     ruvia::websocket& socket_;
     ruvia::worker_signal writeFinished_;
-    service::utils::WorkerWake authWake_;
+    service::infra::WakeLatch authWake_;
     ruvia::task_group tasks_;
     // Connection and task cancellation for handles derived from context_.
     const ruvia::stop_group stop_;

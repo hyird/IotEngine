@@ -1,10 +1,7 @@
 import { keepPreviousData, useQuery } from '@tanstack/react-query';
 import { useMutationWithMessage, useSaveMutation } from '@/hooks/use_mutation';
-import { HttpRequestError } from '@/lib/http';
 import { createQueryKeys } from '@/utils/query';
-import { validateProtocolExpression } from '../protocol/protocol.service';
 import * as syncApi from './sync.api';
-import { SYNC_FORMULA_VARIABLES } from './sync.schema';
 import type { Sync } from './sync.types';
 
 const keys = createQueryKeys('sync');
@@ -20,14 +17,6 @@ export function useSyncRuleList(params: Sync.RuleQuery, options?: { enabled?: bo
         queryFn: ({ signal }) => syncApi.getRules(params, signal),
         placeholderData: keepPreviousData,
         enabled: options?.enabled ?? true,
-    });
-}
-export function useSyncPoints(deviceId: string | undefined, options?: { enabled?: boolean }) {
-    return useQuery({
-        queryKey: syncKeys.points(deviceId ?? ''),
-        queryFn: ({ signal }) => syncApi.getPoints(deviceId ?? '', signal),
-        enabled: !!deviceId && (options?.enabled ?? true),
-        refetchOnWindowFocus: false,
     });
 }
 export function useSyncRuleSave() {
@@ -46,16 +35,4 @@ export function useSyncRuleDelete() {
         successMessage: '删除成功',
         invalidateKeys: [syncKeys.ruleLists],
     });
-}
-
-/**
- * 用后端表达式解析器校验同步公式（validate-expression）。只有公式被拒绝（400）才抛出；
- * 无协议查询权限或网络错误不阻止编辑，保存接口仍做最终校验。
- */
-export async function validateSyncFormula(expression: string, signal?: AbortSignal): Promise<void> {
-    try {
-        await validateProtocolExpression(expression, SYNC_FORMULA_VARIABLES, signal);
-    } catch (error) {
-        if (error instanceof HttpRequestError && error.status === 400) throw error;
-    }
 }

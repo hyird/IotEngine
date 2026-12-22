@@ -21,6 +21,8 @@
 #include "service/common/http/http.h"
 #include "service/common/live/live.message.h"
 #include "service/common/types/uuid.h"
+#include "service/infra/security/password.h"
+#include "service/infra/worker/uuid_v7.h"
 #include "service/modules/system/auth/auth.entity.h"
 #include "service/modules/system/dept/dept.service.h"
 #include "service/modules/system/identity/identity.service.h"
@@ -28,9 +30,6 @@
 #include "service/modules/system/outbox/outbox.tables.entity.h"
 #include "service/modules/system/role/role.service.h"
 #include "service/utils/crypto.h"
-#include "service/utils/password.h"
-#include "service/utils/redis.h"
-#include "service/utils/uuid.h"
 
 namespace service::auth {
 
@@ -79,7 +78,7 @@ using Revocation = service::system::entities::OutboxEventEntity;
 
 Revocation sessionRevocation(service::common::UuidV7State& state, std::string_view id) {
     Revocation event;
-    event.set<"id">(service::utils::nextUuid(state));
+    event.set<"id">(service::infra::nextUuidV7(state));
     event.set<"event_type">(service::message::live::kAuthRevoked);
     event.set<"aggregate_type">("session");
     event.set<"aggregate_id">(id);
@@ -326,7 +325,7 @@ ruvia::task<void> upsertGrantRow(
 ) {
     using Grant = entities::ResourceGrantEntity;
     using Type = ruvia::db_data_type;
-    const auto grantId = service::utils::nextUuid(uuidState);
+    const auto grantId = service::infra::nextUuidV7(uuidState);
     const std::array<std::string_view, 7> cols{
         Grant::column_name<"id">(),
         Grant::column_name<"subject_type">(),
@@ -620,7 +619,7 @@ ruvia::task<LoginResultDto> AuthService::login(ruvia::context& c, const LoginBod
     }
 
     auto user = co_await identity::loginCredentials(ruvia::db(c), username);
-    if (!user || !(co_await service::utils::comparePasswordAsync(c.worker(), password, std::move(user->passwordHash), c.stop_token()))) {
+    if (!user || !(co_await service::infra::comparePasswordAsync(c.worker(), password, std::move(user->passwordHash), c.stop_token()))) {
         const auto ipFailures = co_await LoginRateLimiter::failure(c, ipScope);
         const auto pairFailures = co_await LoginRateLimiter::failure(c, pairScope);
         const auto remaining = (std::min)(LoginRateLimiter::ipLimit - ipFailures, LoginRateLimiter::limit - pairFailures);
@@ -640,7 +639,7 @@ ruvia::task<LoginResultDto> AuthService::login(ruvia::context& c, const LoginBod
 
     const auto& userId = user->id;
     const auto tokenVersion = user->tokenVersion;
-    const auto sessionId = service::utils::nextUuid(c.worker_state<service::common::UuidV7State>());
+    const auto sessionId = service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>());
     const JwtPayload payload{ userId, username, {}, sessionId, tokenVersion };
     const auto accessToken = AuthTokenService::signAccessToken(c, payload);
     const auto refreshToken = AuthTokenService::signRefreshToken(c, payload);

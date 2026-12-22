@@ -15,8 +15,9 @@
 #include "service/common/worker/identity.h"
 #include "service/features/edge/gateway/gateway.processor.h"
 #include "service/features/edge/gateway/gateway.transport.h"
-#include "service/utils/log.h"
-#include "service/utils/uuid.h"
+#include "service/infra/logging/log.h"
+#include "service/infra/worker/task_group.h"
+#include "service/infra/worker/uuid_v7.h"
 
 namespace service::edge::gateway {
 
@@ -269,7 +270,7 @@ auto GatewayRuntime::makeEnvelope(ruvia::upgraded_context& c, GatewayProtocol::S
     GatewayProtocol::stampEnvelope(
         session,
         result,
-        service::utils::nextUuid(c.worker_state<service::common::UuidV7State>()),
+        service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>()),
         service::message::utcNowMilliseconds()
     );
     return result;
@@ -568,7 +569,7 @@ auto GatewayRuntime::handle(ruvia::upgraded_context& c, GatewayProtocol::Session
         GatewayProtocol::stampEnvelope(
             session,
             reply,
-            service::utils::nextUuid(c.worker_state<service::common::UuidV7State>()),
+            service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>()),
             service::message::utcNowMilliseconds()
         );
         GatewayProtocol::enqueue(session, reply);
@@ -601,43 +602,20 @@ FirmwareCleanupRuntime::~FirmwareCleanupRuntime() {
     stop();
 }
 
-auto FirmwareCleanupRuntime::start(ruvia::web_worker_ref worker) -> void {
-    if (stop_) {
-        return;
-    }
-    stop_ = std::make_unique<ruvia::stop_source>();
-    try {
-        service::utils::startWorkerTask(
-            worker,
-            stop_->token(),
-            stopped_,
-            [this](ruvia::web_worker_context& context, service::utils::WorkerReady& ready, ruvia::stop_token stop) {
-                return run(context, ready, stop);
-            }
-        );
-    } catch (...) {
-        stop_.reset();
-        throw;
-    }
+void FirmwareCleanupRuntime::start(const infra::WorkerLaunch& launch) {
+    tasks_.start(launch, [this](ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop, std::size_t) {
+        return run(context, ready, stop);
+    });
 }
 
-auto FirmwareCleanupRuntime::stop() -> void {
-    if (!stop_) {
-        return;
-    }
-    stop_->request_stop();
-    service::utils::joinWorkerTask(stopped_);
-    stop_.reset();
-}
-
-auto FirmwareCleanupRuntime::run(ruvia::web_worker_context& context, service::utils::WorkerReady& ready, ruvia::stop_token stop) -> ruvia::task<void> {
+auto FirmwareCleanupRuntime::run(ruvia::web_worker_context& context, service::infra::StartupSignal& ready, ruvia::stop_token stop) -> ruvia::task<void> {
     auto& signal = context.worker_state<FirmwareCleanupSignal>();
     signal.bind([this] {
         if (wake_) {
             wake_->request_stop();
         }
     });
-    ready.set_value();
+    ready.markReady();
     try {
         std::optional<std::chrono::steady_clock::time_point> due;
         bool recompute = true;

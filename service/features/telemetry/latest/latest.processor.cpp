@@ -3,10 +3,10 @@
 #include <tuple>
 
 #include "service/common/telemetry/telemetry.message.h"
+#include "service/infra/redis/startup_barrier.h"
 #include "service/modules/device/device.tables.entity.h"
 #include "service/modules/protocol/protocol.tables.entity.h"
 #include "service/utils/json.h"
-#include "service/utils/startup.h"
 
 namespace service::telemetry::latest {
 
@@ -191,7 +191,7 @@ void selectPointMetadata(ruvia::db_query_builder<persistence::DeviceLatestValueE
 
 ruvia::task<void> hydrate(ruvia::web_worker_context& context) {
     const auto& identity = context.worker_state<std::optional<service::common::WorkerIdentity>>().value();
-    co_await service::utils::initializeOnce(
+    co_await service::infra::initializeOncePerInstance(
         context,
         identity.channels,
         "iot:v3:startup:latest:" + identity.instanceId,

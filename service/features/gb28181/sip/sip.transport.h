@@ -24,7 +24,7 @@
 #include "service/features/gb28181/media/media.transport.h"
 #include "service/features/gb28181/sip/sip.protocol.h"
 #include "service/features/gb28181/sip/sip.types.h"
-#include "service/utils/uuid.h"
+#include "service/infra/worker/uuid_v7.h"
 
 #ifdef GetMessage
 #undef GetMessage

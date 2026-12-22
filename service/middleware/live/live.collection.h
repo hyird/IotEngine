@@ -1,11 +1,15 @@
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
 #include <vector>
+
+#include <ruvia/model_json.h>
 
 namespace service::middleware {
 
@@ -17,6 +21,22 @@ class LiveCollection final {
         std::string id;
         std::string json;
     };
+
+    struct Pagination {
+        std::int64_t page;
+        std::int64_t pageSize;
+    };
+
+    template <typename Model>
+    static std::vector<Row> modelRows(const ruvia::model_boxed_array<Model>& items) {
+        std::vector<Row> result;
+        result.reserve(items.size());
+        for (const auto& item : items) {
+            const auto& id = item.template get<"id">();
+            result.push_back({ id ? std::string(id->view()) : std::string{}, ruvia::to_json(item) });
+        }
+        return result;
+    }
 
     enum class Outcome {
         Unchanged,
@@ -34,6 +54,8 @@ class LiveCollection final {
     explicit LiveCollection(bool paginated = false);
 
     void assign(const std::vector<Row>& rows);
+    // Emit the same canonical row bytes that seed subsequent delta comparisons.
+    [[nodiscard]] std::string assignPage(std::vector<Row> rows, std::int64_t total, std::optional<Pagination> pagination = std::nullopt);
     [[nodiscard]] bool contains(std::string_view id) const;
 
     // `requested` contains changed ids; `rows` are those still visible in

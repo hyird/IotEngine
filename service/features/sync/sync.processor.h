@@ -21,10 +21,10 @@
 #include "service/common/messaging/stream.h"
 #include "service/common/types/uuid.h"
 #include "service/features/sync/sync.entity.h"
+#include "service/infra/redis/commands.h"
+#include "service/infra/worker/uuid_v7.h"
 #include "service/modules/device/device.tables.entity.h"
 #include "service/modules/sync/sync.tables.entity.h"
-#include "service/utils/redis.h"
-#include "service/utils/uuid.h"
 
 namespace service::sync::projection {
 
@@ -49,7 +49,7 @@ ruvia::task<void> refresh(Context& context) {
             .and_where(Device::column<"deleted_at">("s").is_null())
             .and_where(Device::column<"deleted_at">("t").is_null());
         const auto devices = co_await builder.template get_scalars<std::string>();
-        const auto generation = service::utils::nextUuid(context.template worker_state<service::common::UuidV7State>());
+        const auto generation = service::infra::nextUuidV7(context.template worker_state<service::common::UuidV7State>());
         std::vector<std::string_view> arguments;
         arguments.reserve(devices.size() + 2);
         arguments.push_back(expected);
@@ -59,7 +59,7 @@ ruvia::task<void> refresh(Context& context) {
         static const ruvia::redis_script script(persistence::kRefreshScript);
         const auto reply = co_await redis(context).eval_script(script, keys, arguments);
         if (reply.kind() != ruvia::redis_value::kind_type::integer) {
-            service::utils::redis::throwValue("refresh data sync source devices", reply);
+            service::infra::redis::throwReplyError("refresh data sync source devices", reply);
         }
         if (reply.integer()) {
             co_return;

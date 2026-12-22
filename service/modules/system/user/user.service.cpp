@@ -8,14 +8,14 @@
 
 #include "service/common/http/http.h"
 #include "service/common/types/uuid.h"
+#include "service/infra/security/password.h"
+#include "service/infra/worker/uuid_v7.h"
 #include "service/modules/system/auth/auth.service.h"
 #include "service/modules/system/dept/dept.service.h"
 #include "service/modules/system/identity/identity.service.h"
 #include "service/modules/system/outbox/outbox.service.h"
 #include "service/modules/system/role/role.service.h"
 #include "service/modules/system/user/user.error.h"
-#include "service/utils/password.h"
-#include "service/utils/uuid.h"
 
 namespace service::user {
 
@@ -109,7 +109,7 @@ ruvia::task<ruvia::model_boxed_array<identity::UserOptionDto>> UserService::opti
 ruvia::task<void> UserService::create(ruvia::context& c, const CreateUserBody& body, std::string_view operatorId) {
     const auto username = body.get<"username">().view();
     const std::string passwordHash =
-        co_await service::utils::hashPasswordAsync(c.worker(), std::string(body.get<"password">().view()), c.stop_token());
+        co_await service::infra::hashPasswordAsync(c.worker(), std::string(body.get<"password">().view()), c.stop_token());
     const auto nickname =
         body.get<"nickname">() ? body.get<"nickname">()->view() : std::string_view{};
     const auto phone =
@@ -120,7 +120,7 @@ ruvia::task<void> UserService::create(ruvia::context& c, const CreateUserBody& b
         body.get<"status">() ? body.get<"status">()->view() : std::string_view{ "enabled" };
     const auto departmentId =
         body.get<"departmentId">() ? body.get<"departmentId">()->view() : std::string_view{};
-    const auto id = service::utils::nextUuid(c.worker_state<service::common::UuidV7State>());
+    const auto id = service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>());
     const identity::NewAccount account{ username, passwordHash, nickname, phone, email, status, departmentId };
     co_await ruvia::db(c).in_transaction([&c, &account, &id, &body, operatorId](ruvia::db_transaction& tx) -> ruvia::task<void> {
         const auto actor = co_await writer(tx, operatorId, "system:user:add");
@@ -145,7 +145,7 @@ ruvia::task<void> UserService::update(ruvia::context& c, std::string_view id, co
     }
     changes.status = fieldValue(body.get<"status">());
     if (body.get<"password">()) {
-        changes.passwordHash = co_await service::utils::hashPasswordAsync(c.worker(), std::string(body.get<"password">()->view()), c.stop_token());
+        changes.passwordHash = co_await service::infra::hashPasswordAsync(c.worker(), std::string(body.get<"password">()->view()), c.stop_token());
     }
     if (body.is_present<"departmentId">()) {
         changes.departmentId = fieldValue(body.get<"departmentId">()).value_or("");

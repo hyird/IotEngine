@@ -11,9 +11,9 @@
 #include "service/common/types/uuid.h"
 #include "service/features/live/live.processor.h"
 #include "service/features/packet_log/packet_log.entity.h"
+#include "service/infra/redis/commands.h"
+#include "service/infra/worker/uuid_v7.h"
 #include "service/utils/json.h"
-#include "service/utils/redis.h"
-#include "service/utils/uuid.h"
 
 namespace service::packet_log {
 class DebugPacketProcessor {
@@ -37,7 +37,7 @@ return 1
         static const ruvia::redis_script script{ kScript };
         const auto result = co_await redis.eval_script(script, keys, args);
         if (result.is_error()) {
-            utils::redis::throwValue("finish debug acquisition", result);
+            infra::redis::throwReplyError("finish debug acquisition", result);
         }
         co_await service::live::publish(redis, scope, service::message::live::topic::kPacketDebug);
     }
@@ -248,7 +248,7 @@ return changed and 1 or 0
                 throw std::invalid_argument("invalid debug parsed fields");
             }
         }
-        const auto identity = eventId.empty() ? service::utils::nextUuid(uuidState) : std::string(eventId);
+        const auto identity = eventId.empty() ? service::infra::nextUuidV7(uuidState) : std::string(eventId);
         static const ruvia::redis_script script{ kScript };
         const auto timestamp = std::to_string(time);
         for (std::size_t offset = 0; offset < std::max<std::size_t>(1, payload.size()); offset += 4096) {
@@ -316,7 +316,7 @@ return changed and 1 or 0
             }
             const auto result = co_await redis.eval_script(script, keys, args);
             if (result.is_error()) {
-                utils::redis::throwValue("append debug packet", result);
+                infra::redis::throwReplyError("append debug packet", result);
             }
         }
         std::vector<std::string> changedIds{ std::string(linkId) };

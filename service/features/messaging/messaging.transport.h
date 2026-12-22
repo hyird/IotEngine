@@ -13,7 +13,8 @@
 #include "service/common/messaging/redis_scope.h"
 #include "service/common/messaging/stream.h"
 #include "service/features/messaging/messaging.types.h"
-#include "service/utils/redis.h"
+#include "service/infra/redis/commands.h"
+#include "service/infra/redis/streams.h"
 
 namespace service::messaging::stream {
 
@@ -36,7 +37,7 @@ inline const ruvia::redis_script& publishEventScript() {
     return script;
 }
 
-inline const ruvia::redis_script kAddStreamScript{ service::utils::redis::kAddStreamScript };
+inline const ruvia::redis_script kAddStreamScript{ service::infra::redis::kAddStreamScript };
 
 // Ruvia 在返回任务或加入管道前同步编码所有视图。
 template <typename Encode>
@@ -161,7 +162,7 @@ return 1
     static const ruvia::redis_script script{ kPublishAllAndAcknowledgeScript };
     const auto reply = co_await redis.eval_script(script, keys, arguments);
     if (reply.kind() != ruvia::redis_value::kind_type::integer) {
-        service::utils::redis::throwValue("atomic XPENDING/XADD/XACK/XDEL", reply);
+        service::infra::redis::throwReplyError("atomic XPENDING/XADD/XACK/XDEL", reply);
     }
     co_return reply.integer() == 1;
 }

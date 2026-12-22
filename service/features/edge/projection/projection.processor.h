@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <span>
 #include <string>
@@ -16,7 +17,7 @@
 #include "service/common/messaging/redis_scope.h"
 #include "service/common/messaging/stream.h"
 #include "service/features/edge/projection/projection.types.h"
-#include "service/utils/worker_task.h"
+#include "service/infra/worker/wake.h"
 
 namespace service::observability {
 class RuntimeDiagnostics;
@@ -28,7 +29,7 @@ inline constexpr std::string_view kIngressGroup{ "iot-engine:edge-projector" };
 // Lease, fencing and dead-Stream recovery of the projector Streams in Redis.
 class ProjectorStreams final {
   public:
-    static ruvia::task<void> withNotifications(ruvia::web_worker_context& context, std::span<const std::string> streams, ruvia::stop_token stop, std::function<ruvia::task<void>(utils::WorkerWake&)> consume);
+    static ruvia::task<void> withNotifications(ruvia::web_worker_context& context, std::span<const std::string> streams, ruvia::stop_token stop, std::function<ruvia::task<void>(infra::WakeLatch&)> consume);
     static ProjectorStreamOwner current(std::size_t workerIndex, std::string_view instance);
     static ruvia::task<bool> claimLease(const ruvia::redis_executor& redis, std::string_view key, std::string_view token);
     static ruvia::task<bool> renewLease(const ruvia::redis_executor& redis, std::string_view key, std::string_view token);

@@ -1,7 +1,6 @@
 #pragma once
 
 #include <algorithm>
-#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -27,9 +26,10 @@
 #include "service/common/telemetry/parsed.message.h"
 #include "service/common/worker/identity.h"
 #include "service/features/edge/projection/projection.processor.h"
-#include "service/utils/log.h"
-#include "service/utils/redis.h"
-#include "service/utils/worker_task.h"
+#include "service/infra/logging/log.h"
+#include "service/infra/redis/streams.h"
+#include "service/infra/worker/task_group.h"
+#include "service/infra/worker/wake.h"
 
 namespace service::edge::projection {
 
@@ -45,11 +45,9 @@ class ProjectionRuntime final {
 
     ~ProjectionRuntime();
 
-    void start(ruvia::web_worker_ref worker);
+    void start(const infra::WorkerLaunch& launch);
 
     void stop() noexcept;
-
-    [[nodiscard]] bool failed() const noexcept;
 
   private:
     static constexpr std::size_t kBatchSize = 512;
@@ -77,11 +75,11 @@ class ProjectionRuntime final {
         std::shared_ptr<ruvia::stop_source> stop;
     };
 
-    bool active(ruvia::web_worker_context& context) const;
+    bool canProject() const noexcept;
 
     ruvia::task<void> pause(ruvia::web_worker_context& context);
 
-    ruvia::task<void> run(ruvia::web_worker_context& context, service::utils::WorkerReady& ready);
+    ruvia::task<void> run(ruvia::web_worker_context& context, service::infra::StartupSignal& ready);
 
     // Takes this Worker's lease, starts its renewal, adopts dead Streams and
     // hydrates the Worker-local catalog before the first read.
@@ -91,11 +89,11 @@ class ProjectionRuntime final {
     // is held before its consumer group is created or its first entry is read.
     ruvia::task<void> adoptDeadStreams(const ruvia::redis_executor& redis, ReadSet& reads);
 
-    ruvia::task<void> consume(ruvia::web_worker_context& context, ReadSet& reads, service::utils::WorkerWake& notifications, std::size_t revision);
+    ruvia::task<void> consume(ruvia::web_worker_context& context, ReadSet& reads, service::infra::WakeLatch& notifications, std::size_t revision);
 
     // Reads the next batches; std::nullopt means the read failed and was retried later.
-    ruvia::task<std::optional<std::vector<service::utils::redis::StreamBatch>>>
-    read(ruvia::web_worker_context& context, ReadSet& reads, const std::string& consumer, service::utils::WorkerWake& notifications);
+    ruvia::task<std::optional<std::vector<service::infra::redis::StreamBatch>>>
+    read(ruvia::web_worker_context& context, ReadSet& reads, const std::string& consumer, service::infra::WakeLatch& notifications);
 
     // Releases recovered Streams that are fully drained. Returns false after a failure.
     ruvia::task<bool> eraseDrainedStreams(ruvia::web_worker_context& context, ReadSet& reads);
@@ -106,7 +104,7 @@ class ProjectionRuntime final {
 
     // Projects and acknowledges one Stream batch under its lease. Returns false
     // when the lease is gone and the remaining batches must not be processed.
-    ruvia::task<bool> projectBatch(ruvia::web_worker_context& context, ReadSet& reads, const service::utils::redis::StreamBatch& batch);
+    ruvia::task<bool> projectBatch(ruvia::web_worker_context& context, ReadSet& reads, const service::infra::redis::StreamBatch& batch);
 
     void lostLease(ruvia::web_worker_context& context, ReadSet& reads, const ProjectorStreamOwner& owner);
 
@@ -132,14 +130,11 @@ class ProjectionRuntime final {
     std::map<std::string, DerivedExpiry> derivedExpiry_;
     std::uint64_t derivedGeneration_ = 0;
     std::string instance_;
-    std::optional<ruvia::stop_source> stopSource_;
+    infra::WorkerTaskGroup<> tasks_;
     ruvia::stop_token stop_;
-    std::optional<ruvia::root_task<void>> stopped_;
     std::unique_ptr<ruvia::task_group> leaseScope_;
     std::size_t workerIndex_ = 0;
-    std::atomic_bool running_{ false };
-    std::atomic_bool leaseLost_{ false };
-    std::atomic_bool failed_{ false };
+    bool leaseLost_ = false;
     bool leaseAcquired_{ false };
     bool heartbeatStarted_{ false };
     std::map<std::string, std::string, std::less<>> recoveryLeases_;

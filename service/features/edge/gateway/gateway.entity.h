@@ -9,6 +9,8 @@
 
 namespace service::edge::persistence {
 
+RUVIA_DB_PROJECTION(DebugLink, RUVIA_DB_COLUMN(debug_enabled, bool), RUVIA_DB_COLUMN(node_name, std::string, ruvia::db_column_options{ .nullable_ = true }));
+
 RUVIA_DB_PROJECTION(FirmwareCleanupSchedule, RUVIA_DB_COLUMN(storage_path, std::string), RUVIA_DB_COLUMN(active_tasks, std::int64_t), RUVIA_DB_COLUMN(delay_ms, std::int64_t));
 
 } // namespace service::edge::persistence

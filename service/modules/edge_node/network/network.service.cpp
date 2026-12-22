@@ -22,13 +22,13 @@
 #include "service/common/edge/edge.message.h"
 #include "service/common/http/http.h"
 #include "service/common/types/uuid.h"
+#include "service/infra/worker/uuid_v7.h"
 #include "service/modules/edge_node/access/access.service.h"
 #include "service/modules/edge_node/edge_node.entity.h"
 #include "service/modules/edge_node/expression.internal.h"
 #include "service/modules/edge_node/network/network.internal.h"
 #include "service/modules/edge_node/operations/operations.service.h"
 #include "service/modules/system/outbox/outbox.service.h"
-#include "service/utils/uuid.h"
 
 namespace service::edge_node {
 
@@ -336,7 +336,7 @@ ruvia::task<void> NetworkService::queueNetwork(service::middleware::RequestConte
             devices.insert(port);
         }
     }
-    const auto taskId = service::utils::nextUuid(c.worker_state<service::common::UuidV7State>());
+    const auto taskId = service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>());
     module_pb::NetworkConfigRequest request;
     std::uint8_t requestId[16]{};
     if (!service::common::uuidBytes(taskId, requestId)) {

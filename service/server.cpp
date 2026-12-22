@@ -34,13 +34,13 @@
 #include "service/features/messaging/messaging.config.h"
 #include "service/features/packet_log/packet_log.transport.h"
 #include "service/features/vpn/vpn.config.h"
+#include "service/infra/logging/log.h"
+#include "service/infra/worker/uuid_v7.h"
 #include "service/middleware/auth.h"
 #include "service/middleware/request_context.h"
 #include "service/middleware/validation.h"
 #include "service/modules/system/auth/auth.controller.h"
 #include "service/modules/system/identity/identity.service.h"
-#include "service/utils/log.h"
-#include "service/utils/uuid.h"
 
 namespace {
 
@@ -368,7 +368,7 @@ int main(int argc, char* argv[]) {
         components->firmwareDirectory = edge.firmwareDirectory;
         components->collectorRedis = process.redis;
         service::common::UuidV7State processUuid;
-        components->instanceId = service::utils::nextUuid(processUuid);
+        components->instanceId = service::infra::nextUuidV7(processUuid);
         components->workers = service::assembly::createServiceWorkers(
             process,
             budget,

@@ -14,6 +14,7 @@
 #include "service/common/http/http.h"
 #include "service/common/security/secret_key.h"
 #include "service/common/types/uuid.h"
+#include "service/infra/worker/uuid_v7.h"
 #include "service/modules/open_access/authorization/authorization.internal.h"
 #include "service/modules/open_access/catalog/catalog.internal.h"
 #include "service/modules/open_access/open_access.entity.h"
@@ -21,7 +22,6 @@
 #include "service/modules/system/outbox/outbox.service.h"
 #include "service/utils/mqtt.h"
 #include "service/utils/text.h"
-#include "service/utils/uuid.h"
 
 namespace service::open_access {
 
@@ -114,7 +114,7 @@ ruvia::task<void> MqttService::save(service::middleware::RequestContext& c, std:
     if (co_await duplicateBuilder.get_exists()) {
         service::common::fail(kConflictErrorCode, "同一调用配置下的 MQTT 名称已存在", 409);
     }
-    const auto targetId = id ? std::string(*id) : service::utils::nextUuid(c.worker_state<service::common::UuidV7State>());
+    const auto targetId = id ? std::string(*id) : service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>());
     const auto encryptedPassword = password.empty()
         ? std::string{}
         : (!passwordProvided && !existingCiphertext.empty()
@@ -141,7 +141,7 @@ ruvia::task<void> MqttService::save(service::middleware::RequestContext& c, std:
             qBuilder.insert_from(qColumns, qValues.query());
             (void)co_await qBuilder.execute();
         }
-        co_await service::system::OutboxService::enqueueConfigEvent(transaction, "mqtt", id ? "updated" : "created", targetId, service::utils::nextUuid(c.worker_state<service::common::UuidV7State>()));
+        co_await service::system::OutboxService::enqueueConfigEvent(transaction, "mqtt", id ? "updated" : "created", targetId, service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>()));
     });
     co_await notifyCatalogCommitted(c);
 }
@@ -160,7 +160,7 @@ ruvia::task<void> MqttService::remove(service::middleware::RequestContext& c, st
         if ((co_await qBuilder.execute()).affected_rows() == 0) {
             service::common::fail(kNotFoundErrorCode, "MQTT 配置不存在", 404);
         }
-        co_await service::system::OutboxService::enqueueConfigEvent(transaction, "mqtt", "deleted", id, service::utils::nextUuid(c.worker_state<service::common::UuidV7State>()));
+        co_await service::system::OutboxService::enqueueConfigEvent(transaction, "mqtt", "deleted", id, service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>()));
     });
     co_await notifyCatalogCommitted(c);
 }

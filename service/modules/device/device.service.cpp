@@ -26,15 +26,17 @@
 
 #include "service/common/database/advisory_lock.h"
 #include "service/common/database/expression.h"
-#include "service/common/edge/edge.port.h"
+#include "service/common/edge/snapshot.port.h"
 #include "service/common/http/http.h"
 #include "service/common/telemetry/defaults.h"
 #include "service/common/telemetry/telemetry.port.h"
 #include "service/common/types/uuid.h"
 #include "service/common/worker/port.h"
-#include "service/modules/device/access/access.service.h"
+#include "service/infra/logging/log.h"
+#include "service/infra/worker/uuid_v7.h"
 #include "service/modules/device/device.entity.h"
 #include "service/modules/device/external_io/external_io.service.h"
+#include "service/modules/device_access/device_access.service.h"
 #include "service/modules/edge_node/edge_node.tables.entity.h"
 #include "service/modules/link/endpoint/endpoint.service.h"
 #include "service/modules/link/link.tables.entity.h"
@@ -45,8 +47,6 @@
 #include "service/modules/system/auth/auth.service.h"
 #include "service/modules/system/outbox/outbox.service.h"
 #include "service/utils/json.h"
-#include "service/utils/log.h"
-#include "service/utils/uuid.h"
 
 namespace service::device {
 
@@ -428,7 +428,7 @@ ruvia::task<void> DeviceService::create(service::middleware::RequestContext& c, 
         co_await validate(c, transaction, resolvedLinkId, body, true);
         co_await ensureUnique(transaction, resolvedLinkId, body, std::nullopt);
         co_await validateRuntimeIdentity(transaction, resolvedLinkId, body, std::nullopt);
-        auto id = service::utils::nextUuid(c.worker_state<service::common::UuidV7State>());
+        auto id = service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>());
         const std::string name(body.get<"name">().view());
         const std::string linkId = resolvedLinkId;
         auto channelQueryBuilder = transaction.repository<service::link::entities::LinkEntity>().query_builder();
@@ -489,7 +489,7 @@ ruvia::task<void> DeviceService::create(service::middleware::RequestContext& c, 
             "device",
             id
         );
-        co_await service::system::OutboxService::enqueueConfigEvent(transaction, "device", "created", id, service::utils::nextUuid(c.worker_state<service::common::UuidV7State>()));
+        co_await service::system::OutboxService::enqueueConfigEvent(transaction, "device", "created", id, service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>()));
         auto eventId = co_await service::common::stageEdgeSnapshot(c, transaction, edgeNodeId, c.userId);
         co_return std::pair{ std::move(id), std::move(eventId) };
     });
@@ -696,7 +696,7 @@ ruvia::task<void> DeviceService::update(service::middleware::RequestContext& c, 
             }
             co_await requireEdgeDerivedFunctions(derivedRules, transaction, id);
         }
-        co_await service::system::OutboxService::enqueueConfigEvent(transaction, "device", "updated", id, service::utils::nextUuid(c.worker_state<service::common::UuidV7State>()));
+        co_await service::system::OutboxService::enqueueConfigEvent(transaction, "device", "updated", id, service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>()));
         if (connectionChanged && currentExecution == "edge") {
             co_await service::link::LinkEndpointService::retireUnused(transaction, currentLinkId);
         }
@@ -732,7 +732,7 @@ ruvia::task<void> DeviceService::remove(service::middleware::RequestContext& c, 
         auto removeQueryBuilder = transaction.repository<entities::DeviceEntity>().update_builder();
         removeQueryBuilder.set(entities::DeviceEntity::column<"deleted_at">().set_now()).set(entities::DeviceEntity::column<"updated_at">().set_now()).where(ruvia::db_expr::column(entities::DeviceEntity::column_name<"id">()) == sql::uuid(id));
         (void)co_await removeQueryBuilder.execute();
-        co_await service::system::OutboxService::enqueueConfigEvent(transaction, "device", "deleted", id, service::utils::nextUuid(c.worker_state<service::common::UuidV7State>()));
+        co_await service::system::OutboxService::enqueueConfigEvent(transaction, "device", "deleted", id, service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>()));
         if (!edgeNodeId.empty()) {
             co_await service::link::LinkEndpointService::retireUnused(transaction, current.get<"link_id">());
         }

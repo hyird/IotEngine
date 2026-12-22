@@ -25,8 +25,8 @@
 #include "service/features/telemetry/latest/latest.processor.h"
 #include "service/features/telemetry/telemetry.entity.h"
 #include "service/features/telemetry/telemetry.protocol.h"
+#include "service/infra/redis/commands.h"
 #include "service/modules/device/device.tables.entity.h"
-#include "service/utils/redis.h"
 
 namespace service::telemetry {
 
@@ -140,7 +140,7 @@ ruvia::task<void> fanout(const Redis& redis, const service::message::RedisChanne
     static const ruvia::redis_script script{ kFanoutScript };
     const auto reply = co_await redis.eval_script(script, keys, arguments);
     if (reply.kind() != ruvia::redis_value::kind_type::integer) {
-        utils::redis::throwValue("telemetry fanout", reply);
+        infra::redis::throwReplyError("telemetry fanout", reply);
     }
 }
 

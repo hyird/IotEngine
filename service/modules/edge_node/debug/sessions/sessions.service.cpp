@@ -23,20 +23,20 @@
 #include <ruvia/worker_timer.h>
 
 #include "service/common/edge/edge.message.h"
-#include "service/common/edge/edge.port.h"
+#include "service/common/edge/operations.port.h"
 #include "service/common/http/http.h"
 #include "service/common/live/live.port.h"
 #include "service/common/types/uuid.h"
 #include "service/common/worker/identity.h"
+#include "service/infra/logging/log.h"
+#include "service/infra/worker/uuid_v7.h"
+#include "service/infra/worker/wake.h"
 #include "service/modules/edge_node/access/access.service.h"
 #include "service/modules/edge_node/edge_node.entity.h"
 #include "service/modules/edge_node/edge_node.error.h"
 #include "service/modules/edge_node/expression.internal.h"
 #include "service/utils/base64.h"
 #include "service/utils/json.h"
-#include "service/utils/log.h"
-#include "service/utils/uuid.h"
-#include "service/utils/worker_task.h"
 
 namespace service::edge_node::debug {
 
@@ -104,7 +104,7 @@ ruvia::task<std::string> serialOperation(
     service::message::serial_debug::Request request{};
     request.set<"nodeId">(nodeId).set<"userId">(c.userId).set<"connectionId">(connectionId).set<"sessionId">(sessionId);
     fill(request);
-    co_return co_await service::common::requirePort<service::common::EdgeControlPort>(c, "Edge control port is not registered")
+    co_return co_await service::common::requirePort<service::common::EdgeSerialPort>(c, "Edge operation port is not registered")
         .executeSerialOperation(c.connection, operation, request);
 }
 
@@ -124,7 +124,7 @@ ruvia::task<std::string> terminalOperation(
     service::message::terminal::Request request{};
     request.set<"nodeId">(nodeId).set<"sessionId">(sessionId).set<"connectionId">(connectionId).set<"userId">(c.userId);
     fill(request);
-    co_return co_await service::common::requirePort<service::common::EdgeControlPort>(c, "Edge control port is not registered")
+    co_return co_await service::common::requirePort<service::common::EdgeTerminalPort>(c, "Edge operation port is not registered")
         .executeTerminalOperation(c.connection, operation, request);
 }
 
@@ -178,8 +178,8 @@ ruvia::task<void> writeTerminalChunk(debug::EventContext& c, debug::TerminalSess
     }
     const auto topic = service::message::terminal::terminalAckTopic(c.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, session.node, session.id);
     const ruvia::operation_deadline deadline{ std::chrono::seconds(15) };
-    service::utils::WorkerWake wake(c.worker());
-    service::utils::WorkerWake confirmWake(c.worker());
+    service::infra::WakeLatch wake(c.worker());
+    service::infra::WakeLatch confirmWake(c.worker());
     const auto watcher = hub->watch(
         std::vector<std::string>{ topic },
         [&wake](std::string_view, std::string_view) {
@@ -285,7 +285,7 @@ ruvia::task<debug::EventResult> DebugSessionService::openSerial(debug::EventCont
         throw debug::EventError(17021, "当前连接的调试会话过多");
     }
     co_await EdgeAccessService::requireNodeAccess(c, body.get<"id">().view(), "control");
-    const auto session = std::make_shared<debug::SerialSession>(service::utils::nextUuid(c.worker_state<service::common::UuidV7State>()), c.userId, std::string(body.get<"id">().view()), c.identity.connectionId);
+    const auto session = std::make_shared<debug::SerialSession>(service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>()), c.userId, std::string(body.get<"id">().view()), c.identity.connectionId);
     const auto key = "serial:" + session->id;
     c.resources.emplace(key, session);
     c.bindLifetime(session->lifetime);
@@ -383,7 +383,7 @@ ruvia::task<debug::EventResult> DebugSessionService::openTerminal(debug::EventCo
         throw debug::EventError(17018, "当前连接的调试会话过多");
     }
     co_await EdgeAccessService::requireNodeAccess(c, body.get<"id">().view(), "control");
-    const auto session = std::make_shared<debug::TerminalSession>(service::utils::nextUuid(c.worker_state<service::common::UuidV7State>()), c.userId, std::string(body.get<"id">().view()), c.identity.connectionId, static_cast<unsigned>(body.get<"columns">()), static_cast<unsigned>(body.get<"rows">()));
+    const auto session = std::make_shared<debug::TerminalSession>(service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>()), c.userId, std::string(body.get<"id">().view()), c.identity.connectionId, static_cast<unsigned>(body.get<"columns">()), static_cast<unsigned>(body.get<"rows">()));
     const auto key = "terminal:" + session->id;
     c.resources.emplace(key, session);
     c.bindLifetime(session->lifetime);

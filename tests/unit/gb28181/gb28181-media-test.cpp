@@ -21,8 +21,8 @@
 #include "service/common/types/uuid.h"
 #include "service/features/gb28181/media/media.transport.h"
 #include "service/features/packet_log/packet_log.transport.h"
-#include "service/utils/log.h"
-#include "service/utils/uuid.h"
+#include "service/infra/logging/log.h"
+#include "service/infra/worker/uuid_v7.h"
 
 #include "tests/fixtures/network/port_reservation.fixture.h"
 
@@ -72,7 +72,7 @@ MediaHandle publishPcm(const char* app, const std::string& stream) {
 ruvia::task<OpenRtpServerResult> openOwnedRtp(std::shared_ptr<ZlmSdk> sdk, std::size_t owner) {
     service::common::UuidV7State uuidState;
     ZlmSdk::OwnerScope scope(owner);
-    auto result = sdk->openRtpServer("callback-device", "channel", "2000000001", service::utils::nextUuid(uuidState));
+    auto result = sdk->openRtpServer("callback-device", "channel", "2000000001", service::infra::nextUuidV7(uuidState));
     require(result.has_value(), "owned callback test RTP server did not open");
     co_return std::move(*result);
 }
@@ -246,7 +246,7 @@ int main() {
         }
         const bool holdsFirstPort = !occupiedError;
 
-        const auto sessionId = service::utils::nextUuid(uuidState);
+        const auto sessionId = service::infra::nextUuidV7(uuidState);
         const auto opened = sdk.openRtpServer("34020000002000000001", "34020000001320000001", "2000000001", sessionId);
         require(opened.has_value(), "embedded ZLM RTP server did not open");
         require(opened->streamId == "gb_34020000002000000001_34020000001320000001_2000000001_" + sessionId, "RTP stream did not preserve the caller session identity");
@@ -273,11 +273,11 @@ int main() {
         std::optional<OpenRtpServerResult> firstOwned, secondOwned;
         {
             ZlmSdk::OwnerScope owner(0);
-            firstOwned = sdk.openRtpServer("same-device", "same-channel", "2000000001", service::utils::nextUuid(uuidState));
+            firstOwned = sdk.openRtpServer("same-device", "same-channel", "2000000001", service::infra::nextUuidV7(uuidState));
         }
         {
             ZlmSdk::OwnerScope owner(1);
-            secondOwned = sdk.openRtpServer("same-device", "same-channel", "2000000001", service::utils::nextUuid(uuidState));
+            secondOwned = sdk.openRtpServer("same-device", "same-channel", "2000000001", service::infra::nextUuidV7(uuidState));
             require(firstOwned && secondOwned && firstOwned->streamId != secondOwned->streamId, "different Collector sessions collided in the SDK");
             require(!sdk.closeRtpServer(firstOwned->streamId), "a Collector closed another Collector's RTP server");
             require(sdk.closeRtpServer(secondOwned->streamId), "the calling Collector could not close its RTP server");

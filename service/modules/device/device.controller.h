@@ -14,6 +14,7 @@
 #include "service/modules/device/group/group.service.h"
 #include "service/modules/device/history/history.service.h"
 #include "service/modules/device/live/live.query.h"
+#include "service/modules/device/query/detail.query.h"
 #include "service/modules/device/query/query.service.h"
 #include "service/modules/device/share/share.service.h"
 
@@ -85,7 +86,7 @@ class DeviceController final {
 
     ruvia::task<ruvia::http_response> detail(ruvia::context& c, const DeviceIdParams& params) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_return c.json(service::common::ok<DeviceDetailResponse>(co_await DeviceQueryService::detail(request, params.get<"id">().view())));
+        co_return c.json(service::common::ok<DeviceDetailResponse>(co_await DeviceDetailQuery::detail(request, params.get<"id">().view())));
     }
 
     ruvia::task<ruvia::http_response> history(ruvia::context& c, const DeviceIdParams& params, const DeviceHistoryQuery& query) {
@@ -171,7 +172,7 @@ class ModbusDeviceController final {
     RUVIA_GET("/devices", devices, service::middleware::PermissionMiddleware<"iot:device:query">);
     RUVIA_GET("/devices/:id/points", points, service::middleware::PermissionMiddleware<"iot:device:query">, ruvia::path_model<DeviceIdParams>);
     RUVIA_GET("/events", events, service::middleware::PermissionMiddleware<"iot:device:query">, ruvia::query_model<ModbusDevicesQuery>);
-    RUVIA_GET("/commands/events", commandEvents, service::middleware::PermissionMiddleware<"iot:device:query">, service::middleware::PermissionMiddleware<"iot:device:command">, ruvia::query_model<ModbusCommandEventsQuery>);
+    RUVIA_GET("/commands/events", commandEvents, service::middleware::PermissionMiddleware<"iot:device:query">, service::middleware::PermissionMiddleware<"iot:device:command">, ruvia::query_model<service::command::ModbusCommandEventsQuery>);
     RUVIA_ROUTES_END
 
   private:
@@ -182,14 +183,14 @@ class ModbusDeviceController final {
 
     ruvia::task<ruvia::http_response> points(ruvia::context& c, const DeviceIdParams& params) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
-        co_return c.json(service::common::ok<ModbusPointsResponse>(co_await DeviceQueryService::modbusPoints(request, params.get<"id">().view())));
+        co_return c.json(service::common::ok<ModbusPointsResponse>(co_await DeviceDetailQuery::modbusPoints(request, params.get<"id">().view())));
     }
 
     ruvia::task<void> events(ruvia::context& c, const ModbusDevicesQuery& query) {
         return ModbusDeviceLiveQuery::serve(c, query);
     }
 
-    ruvia::task<void> commandEvents(ruvia::context& c, const ModbusCommandEventsQuery& query) {
+    ruvia::task<void> commandEvents(ruvia::context& c, const service::command::ModbusCommandEventsQuery& query) {
         return ModbusDeviceLiveQuery::serveCommands(c, query);
     }
 };

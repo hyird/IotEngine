@@ -11,8 +11,8 @@
 #include "service/modules/alert/alert.error.h"
 #include "service/modules/alert/alert.tables.entity.h"
 #include "service/modules/alert/listing/listing.internal.h"
-#include "service/modules/device/access/access.service.h"
 #include "service/modules/device/device.tables.entity.h"
+#include "service/modules/device_access/device_access.service.h"
 
 namespace service::alert::listing {
 
@@ -55,6 +55,23 @@ ruvia::db_expr fieldJson(std::span<const std::string_view> fields) {
     return ruvia::pg_expr::jsonb_build_object(values);
 }
 
+ruvia::db_query countRows() {
+    ruvia::db_query counted;
+    counted.select(ruvia::db_expr::count().as("total")).from("filtered");
+    return counted;
+}
+
+ruvia::db_query pageRows(const AlertListQuery& parameters, std::string_view timeColumn) {
+    const auto number = parameters.get<"page">();
+    const auto size = parameters.get<"pageSize">();
+    if (number > INT64_MAX / size) {
+        service::common::fail(kInvalidRequestErrorCode, "分页超出范围", 400);
+    }
+    ruvia::db_query query;
+    query.select(ruvia::db_selection::star()).from("filtered").order_by(ruvia::db_expr::column(timeColumn), ruvia::order_direction::desc).add_order_by(ruvia::db_expr::column("id"), ruvia::order_direction::desc).limit(static_cast<std::uint64_t>(size)).offset(static_cast<std::uint64_t>((number - 1) * size));
+    return query;
+}
+
 ruvia::task<std::string> pageResult(
     service::middleware::RequestContext& c,
     const AlertListQuery& parameters,
@@ -64,17 +81,6 @@ ruvia::task<std::string> pageResult(
     std::string_view timeColumn,
     const service::device::DeviceActor* scopeActor
 ) {
-    service::common::Page pagination;
-    pagination.page = parameters.get<"page">();
-    pagination.pageSize = parameters.get<"pageSize">();
-    if (pagination.page > INT64_MAX / pagination.pageSize) {
-        service::common::fail(kInvalidRequestErrorCode, "分页超出范围", 400);
-    }
-    pagination.offset = (pagination.page - 1) * pagination.pageSize;
-    ruvia::db_query counted;
-    counted.select(ruvia::db_expr::count().as("total")).from("filtered");
-    ruvia::db_query page;
-    page.select(ruvia::db_selection::star()).from("filtered").add_order_by(ruvia::db_expr::column(timeColumn), ruvia::order_direction::desc).add_order_by(ruvia::db_expr::column("id"), ruvia::order_direction::desc).limit(static_cast<std::uint64_t>(pagination.pageSize)).offset(static_cast<std::uint64_t>(pagination.offset));
     ruvia::db_query rows;
     const std::vector<ruvia::db_order_term> order{ { ruvia::db_expr::column(timeColumn), ruvia::order_direction::desc }, { ruvia::db_expr::column("id"), ruvia::order_direction::desc } };
     rows.select(ruvia::pg_expr::jsonb_agg(fieldJson(fields), order)).from("listed");
@@ -84,10 +90,13 @@ ruvia::task<std::string> pageResult(
         service::device::DeviceAccessService::addScopedDevicesCtes(resultBuilder, *scopeActor);
     }
     const auto total = ruvia::db_expr::table_column("counted", "total");
-    const auto pageSize = ruvia::db_expr::value(pagination.pageSize).cast(Type::big_int);
-    const auto pages = ruvia::db_expr::case_when({ { pageSize == 0, ruvia::db_expr::value(0) } }, ruvia::db_expr::call("ceil", { ruvia::db_expr(total).cast(Type::numeric) / pageSize }).cast(Type::big_int));
-    resultBuilder.with("filtered", filtered).with("counted", counted).with("page_rows", page).with("listed", listed).select({ { "value0", ruvia::pg_expr::jsonb_build_object({ ruvia::db_expr::value("list").cast(Type::text), ruvia::db_expr::coalesce({ ruvia::db_expr::subquery(rows), ruvia::db_expr::value("[]").cast(Type::jsonb) }), ruvia::db_expr::value("total").cast(Type::text), total, ruvia::db_expr::value("page").cast(Type::text), ruvia::db_expr::value(pagination.page).cast(Type::big_int), ruvia::db_expr::value("pageSize").cast(Type::text), pageSize, ruvia::db_expr::value("totalPages").cast(Type::text), pages }).cast(Type::text) } });
-
+    const auto pageSize = ruvia::db_expr::value(parameters.get<"pageSize">()).cast(Type::big_int);
+    const auto pages = ruvia::db_expr::call("ceil", { total.cast(Type::numeric) / pageSize }).cast(Type::big_int);
+    resultBuilder.with("filtered", filtered)
+        .with("counted", countRows())
+        .with("page_rows", pageRows(parameters, timeColumn))
+        .with("listed", listed)
+        .select({ { "value0", ruvia::pg_expr::jsonb_build_object({ ruvia::db_expr::value("list").cast(Type::text), ruvia::db_expr::coalesce({ ruvia::db_expr::subquery(rows), ruvia::db_expr::value("[]").cast(Type::jsonb) }), ruvia::db_expr::value("total").cast(Type::text), total, ruvia::db_expr::value("page").cast(Type::text), ruvia::db_expr::value(parameters.get<"page">()).cast(Type::big_int), ruvia::db_expr::value("pageSize").cast(Type::text), pageSize, ruvia::db_expr::value("totalPages").cast(Type::text), pages }).cast(Type::text) } });
     co_return (co_await resultBuilder.get_scalar<std::string>()).value_or("{}");
 }
 

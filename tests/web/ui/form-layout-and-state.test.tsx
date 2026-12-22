@@ -6,9 +6,9 @@ import { resolveFormModalStyles } from '../../../web/components/form_modal';
 import { HelpTip } from '../../../web/components/help_tip';
 import { LiveQueryError } from '../../../web/components/live_query_error';
 import { PageContainer } from '../../../web/components/page_container';
-import { PointAccessFields } from '../../../web/pages/protocol/components/point_access_fields';
 import { APP_PALETTE, appTheme } from '../../../web/config/theme';
 import { snapshotCacheObserver } from '../../../web/hooks/use_snapshot_query';
+import { PointAccessFields } from '../../../web/pages/protocol/shared/point_access_fields';
 
 test('PointAccessFields places visible switch in the first column when writable is hidden', () => {
     const readOnlyMarkup = renderToStaticMarkup(

@@ -1,5 +1,6 @@
 import type { PageParams } from '@/types/pagination';
 import type { DerivedPoint } from '@/utils/derived_point';
+
 export type { DerivedPoint };
 /**
  * 协议配置类型定义
@@ -98,27 +99,6 @@ export interface MqttCommandResponse {
     codeField: string;
     successCode: number;
     timeoutMs?: number;
-}
-export interface MqttTemplateDraft
-    extends Pick<
-        DeviceTypeCommonConfig,
-        'derivedPoints' | 'pointVisibility' | 'parameters' | 'pointOrder' | 'storageIntervalSeconds'
-    > {
-    reports?: Pick<
-        MqttReportMessage,
-        'id' | 'name' | 'topic' | 'reportTemplate' | 'qos' | 'timeFormat' | 'timeSource'
-    >[];
-    identityProperty?: string;
-    timeSource?: MqttTimeSource;
-    topic: string;
-    reportTemplate: string;
-    commandTopic?: string;
-    commandTemplate?: string;
-    commands?: MqttCommandMessage[];
-    qos: 0 | 1 | 2;
-    storagePolicy: StoragePolicy;
-    timeFormat?: 'unix_ms' | 'unix_s' | 'iso8601';
-    points: MqttPoint[];
 }
 export interface MqttPreviewRequest {
     config: MqttConfig;
@@ -223,14 +203,6 @@ export const DEVICE_TYPE_BASIC_LIMITS = {
 } as const;
 export const DEVICE_TYPE_NAME_MAX_LENGTH = 64;
 export const DEVICE_TYPE_REMARK_MAX_LENGTH = 500;
-/** 基础设置表单值：名称、启用、备注写顶层，其余写入 config */
-export interface DeviceTypeBasicFormValues extends DeviceTypeBasicConfig {
-    name: string;
-    enabled: boolean;
-    remark?: string;
-    storagePolicy: StoragePolicy;
-    storageIntervalSeconds: number;
-}
 /** 各协议 config 的公共部分 */
 export interface DeviceTypeCommonConfig extends DeviceTypeBasicConfig {
     parameters?: DeviceParameterDefinition[];
@@ -564,14 +536,6 @@ export namespace S7 {
     export type Config = S7Config;
 }
 
-export interface GroupSection<T> {
-    key: string;
-    label: string;
-    count: number;
-    items: T[];
-    firstIndex: number;
-}
-
 export type SaveProtocolConfigParams =
     | (Protocol.CreateDto & {
           id?: undefined;
@@ -580,74 +544,6 @@ export type SaveProtocolConfigParams =
           id: string;
           protocol?: Protocol.Type;
       });
-
-export interface RegisterGroupSection {
-    key: string;
-    label: string;
-    count: number;
-    registers: Modbus.Register[];
-    typeCounts: Record<Modbus.RegisterType, number>;
-}
-
-/** S7 设备类型表单值：基础设置 + 连接参数 */
-export interface S7DeviceTypeFormValues extends DeviceTypeBasicFormValues {
-    plcModel: S7.PlcModel;
-    connectionMode: S7.ConnectionMode;
-    connectionType: S7.ConnectionType;
-    rack: number;
-    slot: number;
-    localTSAP: string;
-    remoteTSAP: string;
-    probeMode: S7.ProbeMode;
-    handshakeTimeout: number;
-    directProbeTimeout: number;
-}
-
-export type PlcConnectionPreset = {
-    value: S7.PlcModel;
-    label: string;
-    mode: S7.ConnectionMode;
-    rack: number;
-    slot: number;
-    localTSAP: string;
-    remoteTSAP: string;
-};
-
-export interface FormCondition {
-    bitIndex?: string;
-    bitValue?: string;
-}
-
-export interface FormMapItem {
-    key?: string;
-    label?: string;
-    value?: string;
-    dependsOn?: {
-        operator?: 'AND' | 'OR';
-        conditions?: FormCondition[];
-    };
-}
-
-/** 导出配置项（不含 id/时间戳） */
-export type ProtocolExportItem = {
-    [P in ProtocolType]: {
-        protocol: P;
-        name: string;
-        enabled: boolean;
-        config: ProtocolConfigMap[P];
-        remark?: string;
-    };
-}[ProtocolType];
-/** 导入结果 */
-export interface ProtocolImportResult {
-    total: number;
-    success: number;
-    renamed: string[];
-    failed: {
-        name: string;
-        reason: string;
-    }[];
-}
 
 export interface ExpressionValidateRequest {
     expression: string;

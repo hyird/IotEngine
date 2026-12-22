@@ -18,11 +18,11 @@
 #include "service/common/types/timestamp.h"
 #include "service/common/types/uuid.h"
 #include "service/common/worker/identity.h"
+#include "service/infra/worker/uuid_v7.h"
 #include "service/modules/edge_node/access/access.service.h"
 #include "service/modules/edge_node/edge_node.tables.entity.h"
 #include "service/modules/edge_node/operations/operations.service.h"
 #include "service/modules/system/outbox/outbox.service.h"
-#include "service/utils/uuid.h"
 
 namespace service::edge_node {
 
@@ -84,7 +84,7 @@ ruvia::task<void> LogService::capture(service::middleware::RequestContext& c, st
         service::common::fail(17019, "节点当前离线", 409);
     }
 
-    const auto requestId = service::utils::nextUuid(c.worker_state<service::common::UuidV7State>());
+    const auto requestId = service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>());
     module_pb::LogRequest request;
     std::uint8_t bytes[16]{};
     if (!service::common::uuidBytes(requestId, bytes)) {
@@ -121,7 +121,7 @@ ruvia::task<void> LogService::setLogLevel(service::middleware::RequestContext& c
     if (level != "silent" && level != "debug" && level != "info" && level != "warn" && level != "error") {
         service::common::fail(17020, "日志级别无效", 400);
     }
-    const auto requestId = service::utils::nextUuid(c.worker_state<service::common::UuidV7State>());
+    const auto requestId = service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>());
     module_pb::LogLevelRequest request;
     std::uint8_t bytes[16]{};
     if (!service::common::uuidBytes(requestId, bytes)) {

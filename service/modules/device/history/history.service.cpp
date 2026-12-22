@@ -15,8 +15,8 @@
 
 #include "service/common/database/expression.h"
 #include "service/common/http/http.h"
-#include "service/modules/device/access/access.service.h"
 #include "service/modules/device/device.entity.h"
+#include "service/modules/device_access/device_access.service.h"
 
 namespace service::device {
 

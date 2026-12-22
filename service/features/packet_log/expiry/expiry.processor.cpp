@@ -14,15 +14,15 @@
 
 #include "service/common/database/advisory_lock.h"
 #include "service/common/database/expression.h"
-#include "service/common/edge/edge.port.h"
+#include "service/common/edge/snapshot.port.h"
 #include "service/common/packet_log/packet_log.message.h"
 #include "service/common/types/uuid.h"
 #include "service/features/packet_log/expiry/expiry.entity.h"
+#include "service/infra/worker/uuid_v7.h"
 #include "service/modules/device/device.tables.entity.h"
 #include "service/modules/edge_node/edge_node.tables.entity.h"
 #include "service/modules/link/link.tables.entity.h"
 #include "service/modules/system/outbox/outbox.tables.entity.h"
-#include "service/utils/uuid.h"
 
 namespace service::packet_log {
 namespace {
@@ -43,7 +43,7 @@ ruvia::task<void> disable(ruvia::web_worker_context& context, ruvia::db_transact
         co_return;
     }
     Outbox event;
-    event.set<"id">(utils::nextUuid(context.worker_state<common::UuidV7State>()));
+    event.set<"id">(infra::nextUuidV7(context.worker_state<common::UuidV7State>()));
     event.set<"event_type">("config.changed");
     event.set<"aggregate_type">(kind);
     event.set<"aggregate_id">(id);

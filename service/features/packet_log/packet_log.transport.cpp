@@ -19,7 +19,7 @@
 #include <ruvia/binary_text_encoding.h>
 #include <ruvia/decimal_text.h>
 
-#include "service/utils/log.h"
+#include "service/infra/logging/log.h"
 
 namespace service::packet_log {
 namespace {

@@ -19,18 +19,20 @@
 #include "service/common/types/uuid.h"
 #include "service/common/worker/identity.h"
 #include "service/features/edge/acquisition/acquisition.processor.h"
-#include "service/features/edge/edge.processor.h"
 #include "service/features/edge/edge.protocol.h"
+#include "service/features/edge/metadata/metadata.processor.h"
 #include "service/features/edge/node_snapshot/node_snapshot.processor.h"
 #include "service/features/edge/projection/projection.entity.h"
+#include "service/features/edge/session/session.processor.h"
 #include "service/features/edge/stream.protocol.h"
 #include "service/features/edge/task_result/task_result.processor.h"
 #include "service/features/observability/observability.processor.h"
-#include "service/utils/consumer_notifications.h"
-#include "service/utils/log.h"
+#include "service/infra/logging/log.h"
+#include "service/infra/redis/commands.h"
+#include "service/infra/redis/consumer_notifications.h"
+#include "service/infra/redis/startup_barrier.h"
+#include "service/infra/worker/wake.h"
 #include "service/utils/number.h"
-#include "service/utils/redis.h"
-#include "service/utils/startup.h"
 
 namespace service::edge::projection {
 namespace {
@@ -45,7 +47,7 @@ ruvia::task<bool> leaseScript(const ruvia::redis_executor& redis, const ruvia::r
     const std::string_view arguments[]{ token, ttl, stream };
     const auto reply = co_await redis.eval_script(script, keys, arguments);
     if (reply.kind() != ruvia::redis_value::kind_type::integer) {
-        service::utils::redis::throwValue(operation, reply);
+        service::infra::redis::throwReplyError(operation, reply);
     }
     co_return reply.integer() == 1;
 }
@@ -90,7 +92,7 @@ ruvia::task<void> ensureMetadata(ruvia::web_worker_context& context, metadata::C
     }
     auto snapshot = co_await metadata::loadNode(ruvia::redis(context), nodeId);
     if (!snapshot || !containsAll(*snapshot)) {
-        snapshot = co_await metadata::loadNodeFromDatabase(context, nodeId);
+        snapshot = co_await metadata::loadNodeFromDatabase(ruvia::db(context), nodeId);
         co_await metadata::storeNode(ruvia::redis(context), nodeId, *snapshot);
     }
     catalog[std::string(nodeId)] = std::move(*snapshot);
@@ -98,9 +100,9 @@ ruvia::task<void> ensureMetadata(ruvia::web_worker_context& context, metadata::C
 
 } // namespace
 
-ruvia::task<void> ProjectorStreams::withNotifications(ruvia::web_worker_context& context, std::span<const std::string> streams, ruvia::stop_token stop, std::function<ruvia::task<void>(utils::WorkerWake&)> consume) {
+ruvia::task<void> ProjectorStreams::withNotifications(ruvia::web_worker_context& context, std::span<const std::string> streams, ruvia::stop_token stop, std::function<ruvia::task<void>(infra::WakeLatch&)> consume) {
     const auto& identity = context.worker_state<std::optional<common::WorkerIdentity>>().value();
-    return utils::withConsumerNotifications(ruvia::redis(context), identity.channels, context.worker(), context.worker_state<std::shared_ptr<common::LivePort>>(), streams, kIngressGroup, stop, std::move(consume));
+    return infra::withConsumerNotifications(ruvia::redis(context), identity.channels, context.worker(), context.worker_state<std::shared_ptr<common::LivePort>>(), streams, kIngressGroup, stop, std::move(consume));
 }
 
 ProjectorStreamOwner ProjectorStreams::current(std::size_t workerIndex, std::string_view instance) {
@@ -130,7 +132,7 @@ ruvia::task<bool> ProjectorStreams::releaseLease(const ruvia::redis_executor& re
     const std::string_view arguments[]{ token };
     const auto reply = co_await redis.eval_script(script, keys, arguments);
     if (reply.kind() != ruvia::redis_value::kind_type::integer) {
-        service::utils::redis::throwValue("release edge projector lease", reply);
+        service::infra::redis::throwReplyError("release edge projector lease", reply);
     }
     co_return reply.integer() == 1;
 }
@@ -153,7 +155,7 @@ ruvia::task<void> ProjectorStreams::cleanupRegistry(const ruvia::redis_executor&
         static const ruvia::redis_script script{ kSeedRecoveryDeadlineScript };
         const auto removed = co_await redis.eval_script(script, keys);
         if (removed.kind() != ruvia::redis_value::kind_type::integer) {
-            service::utils::redis::throwValue("clean edge projector registry", removed);
+            service::infra::redis::throwReplyError("clean edge projector registry", removed);
         }
     }
 }
@@ -165,7 +167,7 @@ ruvia::task<std::vector<ProjectorStreamOwner>> ProjectorStreams::discoverDeadStr
     static const ruvia::redis_script script{ kDueRecoveryStreamsScript };
     const auto due = co_await redis.eval_script(script, keys);
     if (due.kind() != ruvia::redis_value::kind_type::array) {
-        service::utils::redis::throwValue("find due edge projector recovery", due);
+        service::infra::redis::throwReplyError("find due edge projector recovery", due);
     }
     for (const auto& entry : due.array()) {
         if (!entry.is_string()) {
@@ -210,7 +212,7 @@ ruvia::task<bool> ProjectorStreams::eraseDeadStream(const ruvia::redis_executor&
     static const ruvia::redis_script script{ kEraseDeadStreamScript };
     const auto reply = co_await redis.eval_script(script, keys, arguments);
     if (reply.kind() != ruvia::redis_value::kind_type::integer) {
-        service::utils::redis::throwValue("erase dead edge projector stream", reply);
+        service::infra::redis::throwReplyError("erase dead edge projector stream", reply);
     }
     co_return reply.integer() == 1;
 }
@@ -232,7 +234,7 @@ ruvia::task<bool> ProjectorStreams::acknowledgeFenced(const ruvia::redis_executo
     static const ruvia::redis_script script{ kAcknowledgeFencedScript };
     const auto reply = co_await redis.eval_script(script, keys, arguments);
     if (reply.kind() != ruvia::redis_value::kind_type::integer) {
-        service::utils::redis::throwValue("fenced edge projector acknowledgement", reply);
+        service::infra::redis::throwReplyError("fenced edge projector acknowledgement", reply);
     }
     co_return reply.integer() == 1;
 }
@@ -249,7 +251,7 @@ ruvia::task<std::chrono::milliseconds> ProjectorStreams::nextRecoveryDelay(const
 
 ruvia::task<void> EdgeProjector::initialize(ruvia::web_worker_context& context) {
     const auto& identity = context.worker_state<std::optional<service::common::WorkerIdentity>>().value();
-    co_await service::utils::initializeOnce(
+    co_await service::infra::initializeOncePerInstance(
         context,
         identity.channels,
         "iot:v3:edge:projector:startup:" + identity.instanceId,
@@ -387,7 +389,7 @@ ruvia::task<void> EdgeProjector::refreshMetadata(ruvia::web_worker_context& cont
     state.acquisitionConfigurations.erase(std::string(nodeId));
     auto snapshot = co_await metadata::loadNode(ruvia::redis(context), nodeId);
     if (!snapshot) {
-        snapshot = co_await metadata::loadNodeFromDatabase(context, nodeId);
+        snapshot = co_await metadata::loadNodeFromDatabase(ruvia::db(context), nodeId);
         co_await metadata::storeNode(ruvia::redis(context), nodeId, *snapshot);
     }
     state.catalog[std::string(nodeId)] = std::move(*snapshot);

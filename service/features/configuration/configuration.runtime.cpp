@@ -6,42 +6,29 @@
 #include "service/common/messaging/stream.h"
 #include "service/common/types/timestamp.h"
 #include "service/features/configuration/configuration.processor.h"
-#include "service/utils/consumer_notifications.h"
-#include "service/utils/log.h"
-#include "service/utils/redis.h"
+#include "service/infra/logging/log.h"
+#include "service/infra/redis/consumer_notifications.h"
+#include "service/infra/redis/streams.h"
+#include "service/infra/worker/task_group.h"
+#include "service/infra/worker/wake.h"
 
 namespace service::configuration {
 
-void Reconciler::start(ruvia::web_worker_ref worker) {
-    if (stopped_) {
-        return;
-    }
-    if (!worker.valid()) {
-        throw std::runtime_error("runtime reconciler requires Service and Collector Workers");
-    }
-    stop_ = std::make_unique<ruvia::stop_source>();
-    utils::startWorkerTask(worker, stop_->token(), stopped_, [this](ruvia::web_worker_context& context, utils::WorkerReady& ready, ruvia::stop_token stop) {
+void ConfigReconciliationRuntime::start(const infra::WorkerLaunch& launch) {
+    tasks_.start(launch, [this](ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop, std::size_t) {
         return run(context, ready, stop);
     });
 }
 
-void Reconciler::stop() noexcept {
-    if (stop_) {
-        stop_->request_stop();
-        utils::joinWorkerTask(stopped_);
-        stop_.reset();
-    }
-}
-
-ruvia::task<void> Reconciler::run(ruvia::web_worker_context& context, utils::WorkerReady& ready, ruvia::stop_token stop) {
+ruvia::task<void> ConfigReconciliationRuntime::run(ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop) {
     const auto& identity = context.worker_state<std::optional<common::WorkerIdentity>>().value();
     const auto redis = ruvia::redis(context).with_options({ .stop_token_ = stop });
     const std::vector<std::string> streams{ message::configuration::runtimeChangesStream() };
-    co_await utils::redis::ensureGroup(redis, streams.front(), kGroup);
+    co_await infra::redis::ensureGroup(redis, streams.front(), kGroup);
     const auto& hub = context.worker_state<std::shared_ptr<service::common::LivePort>>();
-    co_await service::utils::withConsumerNotifications(redis, identity.channels, context.worker(), hub, streams, kGroup, stop, [&](service::utils::WorkerWake& notifications) -> ruvia::task<void> {
+    co_await service::infra::withConsumerNotifications(redis, identity.channels, context.worker(), hub, streams, kGroup, stop, [&](service::infra::WakeLatch& notifications) -> ruvia::task<void> {
         auto cleanupAt = co_await ConfigurationProcessor::retireSnapshots(context);
-        ready.set_value();
+        ready.markReady();
         const auto consumer = identity.instanceId + ":service-" + std::to_string(identity.index);
         bool recovering = true;
         while (!stop.stop_requested()) {
@@ -54,7 +41,7 @@ ruvia::task<void> Reconciler::run(ruvia::web_worker_context& context, utils::Wor
                     ? std::optional(ruvia::deadline_after(std::chrono::milliseconds(*cleanupAt - message::utcNowMilliseconds())))
                     : std::nullopt;
                 const auto replaying = recovering;
-                auto batches = co_await utils::redis::consumeGroup(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, streams, kGroup, consumer, recovering, notifications, stop, wakeAt, kBatchSize);
+                auto batches = co_await infra::redis::consumeGroup(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, streams, kGroup, consumer, recovering, notifications, stop, wakeAt, kBatchSize);
                 if (batches.empty()) {
                     continue;
                 }
@@ -66,7 +53,7 @@ ruvia::task<void> Reconciler::run(ruvia::web_worker_context& context, utils::Wor
                     messageCount += batch.messages.size();
                 }
                 while (!replaying && messageCount < kCoalesceLimit && !stop.stop_requested()) {
-                    auto next = co_await utils::redis::consumeGroup(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, streams, kGroup, consumer, recovering, notifications, stop, std::chrono::steady_clock::now(), std::min(kBatchSize, kCoalesceLimit - messageCount), std::chrono::minutes(1), true);
+                    auto next = co_await infra::redis::consumeGroup(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, streams, kGroup, consumer, recovering, notifications, stop, std::chrono::steady_clock::now(), std::min(kBatchSize, kCoalesceLimit - messageCount), std::chrono::minutes(1), true);
                     if (next.empty()) {
                         break;
                     }
@@ -84,7 +71,7 @@ ruvia::task<void> Reconciler::run(ruvia::web_worker_context& context, utils::Wor
                     cleanupAt = co_await ConfigurationProcessor::retireSnapshots(context);
                 }
                 for (const auto& batch : batches) {
-                    co_await utils::redis::acknowledgeAndDeleteMany(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, batch.stream, kGroup, batch.messages);
+                    co_await infra::redis::acknowledgeAndDeleteMany(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, batch.stream, kGroup, batch.messages);
                 }
             } catch (const std::exception& error) {
                 if (stop.stop_requested()) {

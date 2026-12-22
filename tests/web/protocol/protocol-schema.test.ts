@@ -2,22 +2,14 @@ import { expect, test } from 'bun:test';
 import { saveDeviceSchema } from '../../../web/pages/device/device.schema';
 
 import {
-    buildDeviceTypeBasicConfig,
-    defaultConfig,
-    getDeviceTypeBasicFormValues,
-    getModbusDeviceTypeFormValues,
-    getS7DeviceTypeFormValues,
-    getSl651DeviceTypeFormValues,
-    numberOrDefault,
-    protocolDerivedPoints,
-} from '../../../web/pages/protocol/protocol.service';
-import {
-    compileMqttTemplate,
-    deviceTypeBasicSchema,
     dlt645PointCreateSchema,
     industrialConfigSchema,
-    mqttConfigSchema,
-    mqttTemplateDraft,
+} from '../../../web/pages/protocol/industrial/industrial.schema';
+import { getModbusDeviceTypeFormValues } from '../../../web/pages/protocol/modbus/device_type';
+import { compileMqttTemplate } from '../../../web/pages/protocol/mqtt/compile.schema';
+import { mqttTemplateDraft } from '../../../web/pages/protocol/mqtt/migrate.schema';
+import { mqttConfigSchema } from '../../../web/pages/protocol/mqtt/mqtt.schema';
+import {
     parseProtocolImport,
     protocolCreateSchema,
     protocolUpdateSchema,
@@ -29,6 +21,18 @@ import {
     type Protocol,
     type ProtocolType,
 } from '../../../web/pages/protocol/protocol.types';
+import {
+    defaultConfig,
+    getS7DeviceTypeFormValues,
+} from '../../../web/pages/protocol/s7/connection';
+import { deviceTypeBasicSchema } from '../../../web/pages/protocol/shared/common.schema';
+import {
+    buildDeviceTypeBasicConfig,
+    getDeviceTypeBasicFormValues,
+    numberOrDefault,
+} from '../../../web/pages/protocol/shared/device_type';
+import { protocolDerivedPoints } from '../../../web/pages/protocol/shared/points';
+import { getSl651DeviceTypeFormValues } from '../../../web/pages/protocol/sl651/device_type';
 import {
     convertDerivedOutput,
     DERIVED_DATA_TYPES,

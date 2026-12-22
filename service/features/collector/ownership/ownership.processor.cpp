@@ -10,7 +10,7 @@
 
 #include "service/common/collector/collector.message.h"
 #include "service/features/collector/ownership/ownership.entity.h"
-#include "service/utils/redis.h"
+#include "service/infra/redis/commands.h"
 
 namespace service::collector::ownership {
 
@@ -21,29 +21,29 @@ ruvia::task<bool> retainTarget(const ruvia::redis_executor& redis, std::string_v
     static const ruvia::redis_script script{ kRetainTargetScript };
     const auto reply = co_await redis.eval_script(script, keys, args);
     if (reply.kind() != ruvia::redis_value::kind_type::integer) {
-        utils::redis::throwValue("claim target ownership", reply);
+        infra::redis::throwReplyError("claim target ownership", reply);
     }
     co_return reply.integer() == 1;
 }
 
 ruvia::task<std::vector<bool>> renewTargetsBatch(
     const ruvia::redis_executor& redis,
-    const std::vector<std::tuple<std::string, std::string, std::string>>& items
+    const std::vector<TargetRenewal>& items
 ) {
     if (items.empty()) {
         co_return std::vector<bool>{};
     }
     static const ruvia::redis_script script{ kRenewTargetScript };
-    const auto replies = co_await utils::redis::evalShaPipeline(
+    const auto replies = co_await infra::redis::evalShaPipeline(
         redis,
         script,
         "renew target ownership batch",
         items.size(),
         [&](auto& batch, std::string_view sha, std::size_t index) {
-            const auto& [linkId, targetId, owner] = items[index];
-            const auto key = message::collector::targetOwnerKey(linkId, targetId);
+            const auto& item = items[index];
+            const auto key = message::collector::targetOwnerKey(item.target.first, item.target.second);
             const std::string_view keys[]{ key };
-            const std::string_view args[]{ owner };
+            const std::string_view args[]{ item.owner };
             batch.eval_sha(sha, keys, args);
         }
     );
@@ -51,7 +51,7 @@ ruvia::task<std::vector<bool>> renewTargetsBatch(
     results.reserve(replies.size());
     for (const auto& reply : replies) {
         if (reply.kind() != ruvia::redis_value::kind_type::integer) {
-            utils::redis::throwValue("renew target ownership batch", reply);
+            infra::redis::throwReplyError("renew target ownership batch", reply);
         }
         results.push_back(reply.integer() == 1);
     }
@@ -65,7 +65,7 @@ ruvia::task<void> releaseTarget(const ruvia::redis_executor& redis, std::string_
     static const ruvia::redis_script script{ kReleaseTargetScript };
     const auto reply = co_await redis.eval_script(script, keys, args);
     if (reply.kind() != ruvia::redis_value::kind_type::integer) {
-        utils::redis::throwValue("release target ownership", reply);
+        infra::redis::throwReplyError("release target ownership", reply);
     }
 }
 
@@ -94,7 +94,7 @@ ruvia::task<OwnedSnapshot> retain(const ruvia::redis_executor& redis, RuntimeSna
                 reply.array().size() != 2 ||
                 reply.array()[0].kind() != ruvia::redis_value::kind_type::integer ||
                 reply.array()[1].kind() != ruvia::redis_value::kind_type::integer) {
-                utils::redis::throwValue("claim link ownership", reply);
+                infra::redis::throwReplyError("claim link ownership", reply);
             }
             const bool owned = reply.array()[0].integer() == 1;
             ownershipChanged = ownershipChanged || state.owned != owned;

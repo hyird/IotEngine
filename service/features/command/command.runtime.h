@@ -15,29 +15,28 @@
 
 #include "service/common/messaging/redis_scope.h"
 #include "service/common/worker/identity.h"
-#include "service/utils/worker_task.h"
+#include "service/infra/worker/task_group.h"
 
 namespace service::command {
 
-class CommandProcessingRuntime final {
+class CommandDispatchRuntime final {
   public:
-    CommandProcessingRuntime() = default;
-    CommandProcessingRuntime(const CommandProcessingRuntime&) = delete;
-    CommandProcessingRuntime& operator=(const CommandProcessingRuntime&) = delete;
+    CommandDispatchRuntime() = default;
+    CommandDispatchRuntime(const CommandDispatchRuntime&) = delete;
+    CommandDispatchRuntime& operator=(const CommandDispatchRuntime&) = delete;
 
-    ~CommandProcessingRuntime() { stop(); }
+    ~CommandDispatchRuntime() { stop(); }
 
-    void start(ruvia::web_worker_ref worker);
+    void start(const infra::WorkerLaunch& launch);
 
-    void stop() noexcept;
+    void stop() noexcept { tasks_.stop(); }
 
   private:
     static constexpr std::string_view kGroup = "iot-engine:command-result";
 
-    ruvia::task<void> run(ruvia::web_worker_context& context, utils::WorkerReady& ready, ruvia::stop_token stop);
+    ruvia::task<void> run(ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop);
 
-    std::unique_ptr<ruvia::stop_source> stop_;
-    std::optional<ruvia::root_task<void>> stopped_;
+    infra::WorkerTaskGroup<> tasks_;
 };
 
 } // namespace service::command

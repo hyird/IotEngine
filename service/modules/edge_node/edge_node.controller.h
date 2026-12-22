@@ -11,6 +11,8 @@
 
 #include "service/common/http/http.h"
 #include "service/common/types/uuid.h"
+#include "service/infra/logging/log.h"
+#include "service/infra/worker/uuid_v7.h"
 #include "service/middleware/auth.h"
 #include "service/middleware/live/live.stream.h"
 #include "service/middleware/permission.h"
@@ -28,8 +30,6 @@
 #include "service/modules/edge_node/logs/logs.service.h"
 #include "service/modules/edge_node/modbus_gateway/modbus_gateway.service.h"
 #include "service/modules/edge_node/network/network.service.h"
-#include "service/utils/log.h"
-#include "service/utils/uuid.h"
 
 namespace service::edge_node {
 
@@ -155,7 +155,7 @@ class EdgeManagementController final {
     ruvia::task<void> pageEvents(ruvia::context& c, const EdgeEventsQuery& scope, const LogsQuery& logsQuery) {
         EdgeLiveQuery query;
         auto channels = query.initialChannels(scope, logsQuery);
-        const auto sessionId = service::utils::nextUuid(c.worker_state<service::common::UuidV7State>());
+        const auto sessionId = service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>());
         co_await service::middleware::serveLiveDynamic(
             service::middleware::EventStreamRequest{ c },
             service::middleware::requireAuth(c).userId,

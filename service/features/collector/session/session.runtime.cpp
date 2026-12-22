@@ -1,0 +1,541 @@
+#include "service/features/collector/session/session.runtime.h"
+
+#include <algorithm>
+#include <chrono>
+#include <exception>
+#include <utility>
+
+#include "service/common/messaging/envelope.h"
+#include "service/features/collector/dlt645/dlt645.protocol.h"
+#include "service/features/collector/fins/fins.protocol.h"
+#include "service/features/collector/mc/mc.protocol.h"
+#include "service/features/collector/modbus/modbus.protocol.h"
+#include "service/features/collector/mqtt/mqtt.protocol.h"
+#include "service/features/collector/s7/s7.protocol.h"
+#include "service/features/collector/sl651/sl651.protocol.h"
+#include "service/infra/logging/log.h"
+#include "service/infra/redis/streams.h"
+#include "service/infra/worker/uuid_v7.h"
+#include "service/utils/hex.h"
+
+namespace service::collector {
+
+SessionRuntime::SessionRuntime(ruvia::redis_executor redis, common::UuidV7State& uuidState, const common::WorkerIdentity& identity, const std::string& workerInstanceId, const std::string& group, const std::string& consumer, ruvia::task_group& scope, DeadlineScheduler& scheduler, TcpTransport& tcp, TargetLeaseManager& targets)
+    : redis_(std::move(redis)), uuidState_(uuidState), identity_(identity), group_(group), scope_(scope), tcp_(tcp), targets_(targets), engine_(protocols()),
+      routes_(redis_, uuidState_, identity_, workerInstanceId, connections_, [this](std::string_view id, std::string reason) {
+          tcp_.close(id, std::move(reason));
+      }),
+      packets_(identity_.index, engine_, connections_, routes_.table()), commands_(redis_, uuidState_, identity_, group_, consumer, message::deadLetterStream(identity_.index, identity_.instanceId)), derived_(redis_, uuidState_, identity_), deadlines_(scheduler, [this](std::string id, std::uint64_t token) {
+          protocolDue(std::move(id), token);
+      },
+                                                                                                                                                                                                                                                           [this](std::string device, std::string id, std::uint64_t revision) {
+                                                                                                                                                                                                                                                               scope_.spawn(expireDerived(std::move(device), std::move(id), revision));
+                                                                                                                                                                                                                                                           }),
+      ingress_(scope_, [this](IngressPacket packet) {
+          return consumeIngress(std::move(packet));
+      },
+               [this](IngressQueue::ConnectionEvent event) {
+                   return consumeConnectionEvent(std::move(event));
+               }) {}
+
+void SessionRuntime::stop() noexcept {
+    stopping_ = true;
+    ingress_.stop();
+    deadlines_.stop();
+    routes_.stop();
+}
+
+auto SessionRuntime::protocols() -> ProtocolSessionFactoryRegistry {
+    ProtocolSessionFactoryRegistry result;
+    result.add(std::make_unique<modbus::SessionFactory>());
+    result.add(std::make_unique<s7::SessionFactory>());
+    result.add(std::make_unique<mc::SessionFactory>());
+    result.add(std::make_unique<fins::SessionFactory>());
+    result.add(std::make_unique<dlt645::SessionFactory>());
+    result.add(std::make_unique<mqtt::Factory>());
+    result.add(std::make_unique<sl651::SessionFactory>());
+    return result;
+}
+
+void SessionRuntime::initialize(std::shared_ptr<const RuntimeSnapshot> snapshot) {
+    engine_.reload(snapshot);
+    tcp_.reload(*snapshot);
+    derived_.reload(*snapshot);
+}
+
+RuntimeReconcilePlan SessionRuntime::reconcile(std::shared_ptr<const RuntimeSnapshot> snapshot) {
+    auto plan = engine_.planReconcile(*engine_.snapshot(), *snapshot);
+    tcp_.reconcile(*snapshot, plan);
+    engine_.reloadRetainingSessions(snapshot);
+    derived_.reload(*snapshot);
+    return plan;
+}
+
+ruvia::task<void> SessionRuntime::refresh(const RuntimeReconcilePlan& plan) {
+    auto changes = engine_.refreshClientSessions(plan.refreshClientSessions);
+    std::erase_if(changes, [this](const auto& refresh) {
+        const auto epoch = tcp_.advanceSessionEpoch(refresh.connectionId);
+        if (!epoch) {
+            return true;
+        }
+        connections_.advance(refresh.connectionId, epoch);
+        deadlines_.refresh(refresh.connectionId);
+        return false;
+    });
+    for (auto& refresh : changes) {
+        co_await routes_.refresh(refresh);
+        co_await applyActions(refresh.connectionId, std::move(refresh.retiredActions));
+        co_await failPendingForConnection(refresh.connectionId, "configuration_reloaded");
+        co_await applyActions(refresh.connectionId, std::move(refresh.startedActions));
+    }
+}
+
+void SessionRuntime::received(IngressPacket packet) {
+    if (!stopping_) {
+        packets_.ingressReceived(packet);
+        if (!ingress_.push(std::move(packet))) {
+            packets_.ingressDropped(packet);
+            tcp_.close(packet.connectionId, "raw_ingress_backpressure");
+        }
+    }
+}
+
+void SessionRuntime::connected(ProtocolConnectionInfo info) {
+    if (!stopping_) {
+        connections_.opened(info);
+        packets_.connectionOpened(info);
+        ingress_.push({ .connected = true, .info = std::move(info), .reason = {} });
+    }
+}
+
+void SessionRuntime::disconnected(std::string connectionId, std::string reason) {
+    if (stopping_) {
+        return;
+    }
+    auto info = connections_.closed(connectionId);
+    if (!info) {
+        return;
+    }
+    if (!info->targetId.empty()) {
+        targets_.release({ info->linkId, info->targetId }, std::move(connectionId));
+    }
+    packets_.connectionClosed(*info, reason);
+    ingress_.push({ .connected = false, .info = std::move(*info), .reason = std::move(reason) });
+}
+
+void SessionRuntime::protocolDue(std::string connectionId, std::uint64_t token) {
+    packets_.deadlineFired(connectionId, token);
+    auto actions = engine_.deadline(connectionId, token);
+    if (actions.empty()) {
+        packets_.deadlineUnresolved(connectionId);
+    }
+    scope_.spawn(applyActions(std::move(connectionId), std::move(actions)));
+}
+
+ruvia::task<void> SessionRuntime::dispatch(const std::string& stream, const message::StreamMessage& message, bool high) {
+    message::ProtocolTask task;
+    std::string parseError;
+    try {
+        task = message::protocolTaskFrom(message);
+    } catch (const std::exception& error) {
+        parseError = error.what();
+    }
+    if (!parseError.empty()) {
+        co_await commands_.rejectMessage(message, "protocol_task_invalid", parseError, stream);
+        co_return;
+    }
+    const auto makeCommand = [&](std::string id) {
+        return ProtocolCommand{
+            .id = std::move(id),
+            .deviceId = task.deviceId,
+            .deviceCode = task.deviceCode,
+            .transport = task.transport,
+            .kind = task.kind,
+            .protocol = task.protocol,
+            .payload = utils::fromHex(task.payload),
+            .readbackPayload = utils::fromHex(task.readbackPayload),
+            .expectedReadbackData = utils::fromHex(task.expectedReadbackData),
+            .expectedValue = task.expectedValue,
+            .elements =
+                [&task] {
+                    std::vector<CommandElementValue> elements;
+                    elements.reserve(task.elements.size());
+                    for (const auto& [elementId, value] : task.elements) {
+                        elements.push_back({ elementId, value });
+                    }
+                    return elements;
+                }(),
+            .mqttMessageId = task.mqttMessageId,
+            .highPriority = high,
+            .expectsResponse = task.expectsResponse,
+            .timeout = std::chrono::milliseconds(
+                std::clamp<std::int64_t>(task.responseTimeoutMs, 100, 60000)
+            )
+        };
+    };
+    packets_.discoveryRequested(task);
+    if (task.kind == "discovery" && task.connectionId.empty()) {
+        const auto connections = tcp_.connectionIds(task.linkId);
+        if (connections.empty()) {
+            packets_.discoveryUnavailable(task);
+            co_await failUndeliverable(stream, message.id, task, "discovery_no_connections");
+            co_return;
+        }
+        commands_.startBroadcast(stream, message.id, task, connections.size());
+        packets_.broadcastStarted(task, connections.size());
+        for (const auto& connectionId : connections) {
+            const auto childId = service::infra::nextUuidV7(uuidState_);
+            commands_.addBroadcastTarget(childId, task.messageId);
+            packets_.broadcastTarget(task, connectionId, childId);
+            co_await applyActions(connectionId, engine_.execute(connectionId, makeCommand(childId)));
+        }
+        co_return;
+    }
+    if (task.connectionId.empty()) {
+        co_await failUndeliverable(stream, message.id, task, "connection_route_missing");
+        co_return;
+    }
+    if (task.sessionEpoch != 0 && connections_.session(task.connectionId) != task.sessionEpoch) {
+        co_await failUndeliverable(stream, message.id, task, "stale_session_epoch");
+        co_return;
+    }
+    if (task.kind == "command") {
+        const auto reservation = co_await CollectorCommandProcessor::reserveTransmission(
+            redis_,
+            task,
+            message::utcNowMilliseconds()
+        );
+        if (reservation == TransmissionReservation::Expired) {
+            co_await failUndeliverable(stream, message.id, task, "dispatch_deadline_expired");
+            co_return;
+        }
+        if (reservation == TransmissionReservation::Duplicate) {
+            co_await infra::redis::acknowledgeAndDelete(redis_, identity_.channels, stream, group_, message.id);
+            co_return;
+        }
+    }
+    commands_.track(stream, message.id, task);
+    auto command = makeCommand(task.messageId);
+    packets_.discoveryStarted(task);
+    co_await applyActions(task.connectionId, engine_.execute(task.connectionId, std::move(command)));
+}
+
+auto SessionRuntime::consumeConnectionEvent(IngressQueue::ConnectionEvent event) -> ruvia::task<void> {
+    const auto& connectionId = event.info.connectionId;
+    try {
+        if (event.connected) {
+            if (!connections_.activate(event.info)) {
+                packets_.staleConnection(event.info);
+                co_return;
+            }
+            co_await applyActions(connectionId, engine_.connected(event.info));
+        } else if (connections_.session(connectionId) == event.info.sessionEpoch) {
+            auto actions = engine_.disconnected(connectionId, event.reason);
+            // 断开需先摘除路由，再等待可能耗时的命令终结通知。
+            co_await finishDebugResponse(connectionId, false, event.reason);
+            deadlines_.disconnect(connectionId);
+            connections_.retire(connectionId, event.info.sessionEpoch);
+            co_await routes_.disconnect(connectionId, event.reason);
+            co_await applyActions(connectionId, std::move(actions));
+            co_await failPendingForConnection(connectionId, event.reason);
+        }
+    } catch (const std::exception& error) {
+        LOG_ERROR << "[Collector] connection_event_failed: connection_id=" << connectionId << " " << error.what();
+        if (event.connected) {
+            tcp_.close(connectionId, "connection_event_failed");
+        }
+    } catch (...) {
+        LOG_ERROR << "[Collector] connection_event_failed: connection_id=" << connectionId << " unknown error";
+        if (event.connected) {
+            tcp_.close(connectionId, "connection_event_failed");
+        }
+    }
+}
+
+auto SessionRuntime::consumeIngress(IngressPacket packet) -> ruvia::task<void> {
+    if (connections_.session(packet.connectionId) != packet.sessionEpoch ||
+        !engine_.contains(packet.connectionId)) {
+        packets_.ingressRejected(packet);
+        co_return;
+    }
+    std::string failure;
+    try {
+        auto actions = engine_.consume(packet);
+        const auto pendingDebug = debugPendingSends_.find(packet.connectionId);
+        const auto inputAcquisition = pendingDebug == debugPendingSends_.end()
+            ? service::infra::nextUuidV7(uuidState_)
+            : pendingDebug->second.acquisitionId;
+        for (auto& action : actions) {
+            if (action.kind == ProtocolActionKind::ObserveParsed || action.kind == ProtocolActionKind::PublishParsed) {
+                if (action.parsed.acquisitionId.empty()) {
+                    action.parsed.acquisitionId = inputAcquisition;
+                }
+                if (pendingDebug != debugPendingSends_.end() && action.parsed.acquisitionId == pendingDebug->second.acquisitionId) {
+                    action.replyToPacketId = pendingDebug->second.messageId;
+                }
+            }
+        }
+        // 完整解析帧在 PublishParsed 中记录；同一网络读取不能再记录一遍。
+        // 非完整帧（包括分片、握手和解析失败）仍保留传输层原文。
+        if (engine_.snapshot()->isDebugLink(packet.linkId)) {
+            const bool completeFrame = std::any_of(actions.begin(), actions.end(), [&](const auto& action) {
+                return (action.kind == ProtocolActionKind::PublishParsed ||
+                        action.kind == ProtocolActionKind::ObserveParsed) &&
+                    std::find(action.parsed.rawPayloads.begin(), action.parsed.rawPayloads.end(), packet.payload) != action.parsed.rawPayloads.end();
+            });
+            if (!completeFrame) {
+                co_await captureDebug(packet.linkId, packet.connectionId, packet.remoteAddress, "RX", packet.payload, packet.occurredAtMs, {}, false, packet.messageId, "received", {}, {}, {}, inputAcquisition);
+            }
+        }
+        co_await applyActions(packet.connectionId, std::move(actions));
+        co_return;
+    } catch (const std::exception& error) {
+        failure = error.what();
+    } catch (...) {
+        failure = "unknown_protocol_exception";
+    }
+    // 协议会话已消费这些字节，不重放；记录后保持连接，需要确认的协议在遥测发布成功前不会确认，
+    // 设备会在同一连接上重发（如 SL651 重传上报）。
+    LOG_ERROR << "[Collector] ingress_processing_failed: connection_id=" << packet.connectionId << " " << failure;
+    packets_.ingressFailed(packet, failure);
+}
+
+ruvia::task<void> SessionRuntime::applyActions(std::string connectionId, std::vector<ProtocolAction> actions, std::string replyToPacketId, std::string replyAcquisitionId) {
+    for (auto& action : actions) {
+        if (action.connectionId.empty()) {
+            action.connectionId = connectionId;
+        }
+        if (action.responseSuccess.has_value()) {
+            const auto failure = std::find_if(actions.begin(), actions.end(), [](const auto& value) {
+                return value.kind == ProtocolActionKind::FailCommand || value.kind == ProtocolActionKind::Close;
+            });
+            co_await finishDebugResponse(action.connectionId, *action.responseSuccess, failure == actions.end() ? std::string_view{} : std::string_view(failure->reason));
+        }
+        switch (action.kind) {
+            case ProtocolActionKind::FinishAcquisition:
+                co_await CollectorPacketProcessor::completeAcquisition(redis_, identity_.channels, action);
+                break;
+            case ProtocolActionKind::Send:
+                co_await sendDirect(
+                    action.connectionId,
+                    std::move(action.bytes),
+                    action.commandId,
+                    !action.acquisitionId.empty() ? action.acquisitionId : replyAcquisitionId,
+                    replyToPacketId
+                );
+                break;
+            case ProtocolActionKind::Close: {
+                co_await finishDebugResponse(action.connectionId, false, action.reason);
+                packets_.protocolClosed(action);
+                tcp_.close(action.connectionId, action.reason.empty() ? "protocol_closed" : action.reason);
+                break;
+            }
+            case ProtocolActionKind::BindDevice:
+                packets_.deviceBound(action);
+                co_await routes_.bind(action);
+                co_await expireDerived(action.deviceId, action.connectionId, std::nullopt);
+                break;
+            case ProtocolActionKind::ObserveParsed:
+            case ProtocolActionKind::DiscardCollection:
+            case ProtocolActionKind::PublishParsed:
+                if (action.parsed.acquisitionId.empty()) {
+                    action.parsed.acquisitionId = action.commandId.empty() ? service::infra::nextUuidV7(uuidState_) : action.commandId;
+                }
+                action.parsed.messageId = action.parsed.acquisitionId;
+                for (std::size_t index = action.parsed.rawPacketIds.size(); index < action.parsed.rawPayloads.size(); ++index) {
+                    action.parsed.rawPacketIds.push_back(service::infra::nextUuidV7(uuidState_));
+                }
+                if (!action.acquisitionSummary) {
+                    std::size_t rawIndex = 0;
+                    for (const auto& raw : action.parsed.rawPayloads) {
+                        const auto& rawId = action.parsed.rawPacketIds[rawIndex++];
+                        co_await captureDebug(action.parsed.linkId, action.connectionId, "", "RX", raw, action.parsed.occurredAtMs, action.parsed.deviceId, false, rawId, action.kind == ProtocolActionKind::DiscardCollection ? "acquisition_partial" : action.kind == ProtocolActionKind::PublishParsed ? "acquisition_success"
+                                                                                                                                                                                                                                                                                                          : "received",
+                                              action.reason,
+                                              (rawIndex != action.parsed.rawPayloads.size()) ? std::string_view{} : std::string_view(action.parsed.valuesJson),
+                                              action.replyToPacketId,
+                                              action.parsed.acquisitionId);
+                    }
+                }
+                if (action.kind != ProtocolActionKind::PublishParsed) {
+                    break;
+                }
+                packets_.parsed(action.parsed);
+                if (const auto outcome = co_await derived_.append(action.parsed); outcome.revision != 0) {
+                    deadlines_.scheduleDerived(action.parsed.deviceId, action.connectionId, outcome.revision, outcome.nextDeadline);
+                }
+                co_await applyActions(action.connectionId, engine_.parsedPublished(action.connectionId, action.publicationToken), action.parsed.rawPacketIds.empty() ? std::string{} : action.parsed.rawPacketIds.front(), action.parsed.acquisitionId);
+                break;
+            case ProtocolActionKind::CompleteCommand: {
+                co_await CollectorPacketProcessor::completeAcquisition(redis_, identity_.channels, action);
+                co_await finishDebugResponse(action.connectionId, true, {}, action.commandId);
+                const auto* task = commands_.taskForCausation(action.commandId);
+                packets_.commandCompleted(action, task, true);
+                co_await finishCommand(action.commandId, true, action.reason);
+                break;
+            }
+            case ProtocolActionKind::FailCommand: {
+                co_await CollectorPacketProcessor::completeAcquisition(redis_, identity_.channels, action);
+                co_await finishDebugResponse(action.connectionId, false, action.reason, action.commandId);
+                const auto* task = commands_.taskForCausation(action.commandId);
+                packets_.commandCompleted(action, task, false);
+                co_await finishCommand(action.commandId, false, action.reason);
+                break;
+            }
+            case ProtocolActionKind::ScheduleDeadline:
+                deadlines_.schedule(action.connectionId, action.deadlineToken, action.deadlineAfter);
+                break;
+            case ProtocolActionKind::CancelDeadline:
+                deadlines_.cancel(action.connectionId, action.deadlineToken);
+                break;
+        }
+    }
+}
+
+ruvia::task<void> SessionRuntime::captureDebug(std::string_view linkId, std::string_view connectionId, std::string_view address, std::string_view direction, std::span<const std::uint8_t> bytes, std::int64_t timestamp, std::string_view knownDevice, bool deviceOnly, std::string_view eventId, std::string_view status, std::string_view reason, std::string_view parsedJson, std::string_view replyToPacketId, std::string_view acquisitionId) {
+    // 只有链路或其设备开启调试时才做设备归属与存储；其余报文不进入调试路径。
+    const auto snapshot = engine_.snapshot();
+    if (!snapshot->isDebugLink(linkId)) {
+        co_return;
+    }
+    const auto* link = snapshot->findLink(linkId);
+    if (!link) {
+        co_return;
+    }
+    const auto* connection = connections_.network(connectionId);
+    const auto peerAddress = !address.empty() ? std::string(address) : connection ? connection->remoteAddress
+                                                                                  : std::string{};
+    const auto& routes = routes_.table();
+    const auto bound = routes.find(connectionId);
+    const auto* selected = engine_.identifyDebugDevice(*snapshot, { .linkId = linkId, .targetId = connection ? std::string_view(connection->targetId) : std::string_view{}, .direction = direction, .knownDevice = knownDevice, .deviceOnly = deviceOnly, .bytes = bytes, .boundDevices = bound == routes.end() ? nullptr : &bound->second });
+    co_await CollectorPacketProcessor::recordDebugPacket(redis_, identity_.channels, uuidState_, *link, selected, direction, peerAddress, bytes, timestamp, deviceOnly, eventId, status, reason, parsedJson, replyToPacketId, acquisitionId);
+}
+
+ruvia::task<void> SessionRuntime::finishDebugResponse(std::string_view connectionId, bool success, std::string_view reason, std::string_view commandId) {
+    const auto found = debugPendingSends_.find(connectionId);
+    if (found == debugPendingSends_.end() ||
+        (!commandId.empty() && found->second.causationId != commandId)) {
+        co_return;
+    }
+    auto context = std::move(found->second);
+    debugPendingSends_.erase(found);
+    co_await captureDebug(context.linkId, context.connectionId, context.remoteAddress, "TX", context.debugPayload, context.debugTime, context.deviceId, false, context.messageId, success ? "success" : "failed", reason, {}, context.replyToPacketId, context.acquisitionId);
+}
+
+auto SessionRuntime::sendDirect(
+    std::string connectionId,
+    std::vector<std::uint8_t> bytes,
+    std::string commandId,
+    std::string acquisitionId,
+    std::string replyToPacketId
+) -> ruvia::task<void> {
+    const auto epoch = connections_.session(connectionId);
+    if (!epoch) {
+        if (!commandId.empty()) {
+            co_await finishCommand(commandId, false, "stale_session_epoch");
+        }
+        co_return;
+    }
+    EgressLogContext egressLog;
+    egressLog.acquisitionId = !acquisitionId.empty() ? std::move(acquisitionId)
+        : !commandId.empty()                         ? commandId
+                                                     : service::infra::nextUuidV7(uuidState_);
+    egressLog.replyToPacketId = std::move(replyToPacketId);
+    egressLog.connectionId = connectionId;
+    egressLog.messageId = service::infra::nextUuidV7(uuidState_);
+    egressLog.causationId = std::move(commandId);
+    egressLog.sessionEpoch = *epoch;
+    if (const auto* task = commands_.taskForCausation(egressLog.causationId)) {
+        egressLog.operation = task->kind;
+        egressLog.protocol = task->protocol;
+        egressLog.linkId = task->linkId;
+        egressLog.deviceId = task->deviceId;
+        egressLog.deviceCode = task->deviceCode;
+    } else {
+        egressLog.operation = "protocol";
+        if (packets_.captureBytes()) {
+            egressLog.deviceCode = packets_.deviceCodesForConnection(connectionId);
+        }
+    }
+    if (const auto* network = connections_.network(connectionId)) {
+        if (egressLog.linkId.empty()) {
+            egressLog.linkId = network->linkId;
+        }
+        if (egressLog.protocol.empty()) {
+            egressLog.protocol = packets_.protocolForLink(network->linkId);
+        }
+        egressLog.remoteAddress = network->remoteAddress;
+    }
+    const bool logBytes = packets_.captureBytes();
+    if (logBytes || engine_.snapshot()->isDebugLink(egressLog.linkId)) {
+        egressLog.debugPayload = engine_.packetForLogging(egressLog.protocol, bytes);
+    }
+    if (logBytes) {
+        packets_.sending(egressLog);
+    }
+    egressLog.debugTime = message::utcNowMilliseconds();
+    egressLog.awaitResponse = engine_.expectsResponse(egressLog.protocol, egressLog.causationId);
+    if (egressLog.awaitResponse) {
+        debugPendingSends_[connectionId] = egressLog;
+    }
+    co_await captureDebug(egressLog.linkId, connectionId, egressLog.remoteAddress, "TX", egressLog.debugPayload, egressLog.debugTime, egressLog.deviceId, false, egressLog.messageId, "sending", {}, {}, egressLog.replyToPacketId, egressLog.acquisitionId);
+    tcp_.send(connectionId, std::move(bytes), [this, egressLog = std::move(egressLog)](bool success) mutable {
+        if (!stopping_) {
+            scope_.spawn(completeDirectEgress(success, std::move(egressLog)));
+        }
+    });
+}
+
+auto SessionRuntime::completeDirectEgress(bool success, EgressLogContext egressLog) -> ruvia::task<void> {
+    const auto pending = debugPendingSends_.find(egressLog.connectionId);
+    if (!egressLog.awaitResponse || (pending != debugPendingSends_.end() && pending->second.messageId == egressLog.messageId)) {
+        co_await captureDebug(egressLog.linkId, egressLog.connectionId, egressLog.remoteAddress, "TX", egressLog.debugPayload, egressLog.debugTime, egressLog.deviceId, false, egressLog.messageId, success ? (egressLog.awaitResponse ? "waiting" : "sent") : "failed", success ? "" : "socket_write_failed", {}, egressLog.replyToPacketId, egressLog.acquisitionId);
+        if (!success) {
+            const auto current = debugPendingSends_.find(egressLog.connectionId);
+            if (current != debugPendingSends_.end() && current->second.messageId == egressLog.messageId) {
+                debugPendingSends_.erase(current);
+            }
+        }
+    }
+    if (!success && egressLog.deviceId.empty() && egressLog.deviceCode.empty()) {
+        egressLog.deviceCode = packets_.deviceCodesForConnection(egressLog.connectionId);
+    }
+    packets_.sent(egressLog, success);
+}
+
+auto SessionRuntime::expireDerived(std::string deviceId, std::string connectionId, std::optional<std::uint64_t> revision) -> ruvia::task<void> {
+    if (stopping_) {
+        co_return;
+    }
+    const auto snapshot = engine_.snapshot();
+    const auto* device = snapshot->findDevice(deviceId);
+    if (!device) {
+        co_return;
+    }
+    const auto outcome = co_await derived_.expire(*device, connectionId, revision);
+    if (outcome.revision != 0) {
+        deadlines_.scheduleDerived(deviceId, connectionId, outcome.revision, outcome.nextDeadline);
+    }
+}
+
+ruvia::task<void> SessionRuntime::finishCommand(std::string_view commandId, bool success, std::string_view reason) {
+    const auto* task = commands_.taskForCausation(commandId);
+    const auto remote = task ? connections_.remoteAddress(task->connectionId) : std::string{};
+    co_await commands_.finish(commandId, success, reason, remote);
+}
+
+ruvia::task<void> SessionRuntime::failUndeliverable(std::string_view stream, std::string_view entryId, const message::ProtocolTask& task, std::string_view reason) {
+    co_await commands_.failUndeliverable(stream, entryId, task, reason, connections_.remoteAddress(task.connectionId));
+}
+
+auto SessionRuntime::failPendingForConnection(std::string_view connectionId, std::string_view reason) -> ruvia::task<void> {
+    const auto commandIds = commands_.pendingForConnection(connectionId);
+    const auto failureReason = reason.empty()
+        ? std::string_view("connection_closed_result_unknown")
+        : reason;
+    for (const auto& commandId : commandIds) {
+        co_await finishCommand(commandId, false, failureReason);
+    }
+}
+
+} // namespace service::collector

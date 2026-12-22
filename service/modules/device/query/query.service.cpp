@@ -32,9 +32,9 @@
 #include "service/common/types/timestamp.h"
 #include "service/common/types/uuid.h"
 #include "service/common/worker/identity.h"
-#include "service/modules/device/access/access.service.h"
 #include "service/modules/device/device.entity.h"
 #include "service/modules/device/external_io/external_io.service.h"
+#include "service/modules/device_access/device_access.service.h"
 #include "service/modules/edge_node/edge_node.tables.entity.h"
 #include "service/modules/link/link.tables.entity.h"
 #include "service/modules/protocol/protocol.types.h"
@@ -44,22 +44,11 @@
 
 namespace service::device {
 
-const DeviceCommandPort& deviceCommandPort(service::middleware::RequestContext& c) {
-    const auto& port = c.worker_state<DeviceCommandPort>();
-    if (port.statuses == nullptr || port.fillOperations == nullptr) {
-        service::common::fail(service::common::kServerErrorCode, "设备命令能力未装配", 500);
-    }
-    return port;
-}
-
 namespace {
 
 namespace sql = service::common::database;
 
 constexpr std::string_view kJsonEachValueColumn = "value";
-
-// Native MQTT points not bound to any report, with legacy-command eligibility.
-using MqttUnreportedPoints = std::map<std::string, std::pair<bool, bool>, std::less<>>;
 
 std::int64_t toInt(std::string_view value, std::int64_t fallback = 0) {
     return service::utils::parseInt64(std::optional<std::string_view>{ value }).value_or(fallback);
@@ -79,7 +68,7 @@ ruvia::db_expr sortOrderExpression(const ruvia::db_expr& protocolParams) {
     return ruvia::db_expr::coalesce({ numericSortOrder, sql::integer(0) });
 }
 
-std::vector<std::string> mqttCardPointIds(std::string_view wire, MqttUnreportedPoints* unreported, bool canCommand) {
+std::vector<std::string> mqttCardPointIds(std::string_view wire, MqttPointBindings* bindings, bool canCommand) {
     const auto config = std::move(ruvia::parse_json<DeviceMqttCardConfiguration>(wire)).value();
 
     std::set<std::string, std::less<>> reported;
@@ -130,8 +119,8 @@ std::vector<std::string> mqttCardPointIds(std::string_view wire, MqttUnreportedP
     for (const auto& point : config.get<"points">()) {
         const bool mapped = reports ? reported.contains(point.get<"id">().view())
                                     : point.get<"field">() && !point.get<"field">()->view().empty();
-        if (unreported) {
-            unreported->emplace(point.get<"id">().view(), std::pair{ mapped, acceptsLegacyCommand(point) });
+        if (bindings) {
+            bindings->emplace(point.get<"id">().view(), MqttPointBinding{ mapped, acceptsLegacyCommand(point) });
         }
         if (mapped && visible(point)) {
             result.emplace_back(point.get<"id">().view());
@@ -219,7 +208,7 @@ void selectItemColumns(ruvia::db_query_builder<entities::DeviceEntity>& target) 
         .join<entities::DeviceModelEntity>(ruvia::db_join_type::inner, "p", entities::DeviceModelEntity::column<"device_id">("p") == entities::DeviceEntity::column<"id">("d"));
 }
 
-void fillItem(DeviceItemDto& item, const entities::DeviceDetails& row, const DeviceActor& actor, MqttUnreportedPoints* unreported = nullptr) {
+void fillItem(DeviceItemDto& item, const entities::DeviceDetails& row, const DeviceActor& actor, MqttPointBindings* bindings = nullptr) {
     item.set<"parameters">(std::move(ruvia::json_object::parse(row.get<"parameters">())).value());
     auto parameterConfig = std::move(ruvia::parse_json<service::protocol::DeviceParameterConfiguration>(row.get<"config">())).value();
     if (parameterConfig.get<"identityProperty">()) {
@@ -296,7 +285,7 @@ void fillItem(DeviceItemDto& item, const entities::DeviceDetails& row, const Dev
     );
     item.set<"elementCount">(row.get<"element_count">());
     if (row.get<"protocol_type">() == "MQTT") {
-        const auto points = mqttCardPointIds(row.get<"config">(), unreported, capabilities.canCommand);
+        const auto points = mqttCardPointIds(row.get<"config">(), bindings, capabilities.canCommand);
         ruvia::model_array<ruvia::model_string> ids{};
         for (const auto& id : points) {
             ids.emplace_back(id);
@@ -600,27 +589,6 @@ ruvia::task<void> fillLatest(service::middleware::RequestContext& c, const std::
     }
 }
 
-ruvia::task<DeviceItemDto> loadDetail(service::middleware::RequestContext& c, std::string_view id, MqttUnreportedPoints* unreported = nullptr) {
-    const auto actor = co_await DeviceAccessService::actor(c, c.userId);
-    auto queryBuilder = db(c).repository<entities::DeviceEntity>().query_builder("d");
-    DeviceAccessService::addScopedDevicesCtes(queryBuilder, actor);
-    selectItemColumns(queryBuilder);
-    queryBuilder.where((entities::DeviceEntity::column<"id">("d").to_expr() == sql::uuid(id)) && (ruvia::db_expr::table_column("d", kAccessRankColumn) > sql::integer(0)));
-    const auto row = co_await queryBuilder.get_first<entities::DeviceDetails>();
-    if (!row) {
-        service::common::fail(18001, "设备不存在", 404);
-    }
-    DeviceItemDto item{};
-    fillItem(item, *row, actor, unreported);
-    DeviceItems itemById{ { std::string(id), &item } };
-    if (auto io = co_await DeviceExternalIoService::load(db(c).repository<entities::ExternalIoSourceEntity>(), id)) {
-        item.set<"externalIo">(std::move(*io));
-    }
-    co_await fillLatest(c, itemById);
-    co_await deviceCommandPort(c).fillOperations(c, itemById, id);
-    co_return item;
-}
-
 } // namespace
 
 ruvia::task<DevicePageDataDto> DeviceQueryService::list(service::middleware::RequestContext& c, const std::vector<std::string>* onlyIds) {
@@ -765,78 +733,24 @@ ruvia::task<std::vector<std::string>> DeviceQueryService::devicesReferencing(
     co_return co_await queryBuilder.get_scalars<std::string>();
 }
 
-ruvia::task<DeviceItemDto> DeviceQueryService::detail(service::middleware::RequestContext& c, std::string_view id) {
-    return loadDetail(c, id);
-}
-
-ruvia::task<ruvia::model_boxed_array<ModbusPoint>> DeviceQueryService::modbusPoints(service::middleware::RequestContext& c, std::string_view id) {
-    MqttUnreportedPoints unreported;
-    const auto device = co_await loadDetail(c, id, &unreported);
-    // 两个索引仅在组装结果时借用 device 内的字段。
-    const auto text = [](const std::optional<ruvia::model_string>& field) {
-        return field ? field->view() : std::string_view{};
-    };
-    if (text(device.get<"status">()) != "enabled") {
-        service::common::fail(18001, "设备不存在或未启用", 404);
+ruvia::task<DeviceItemDto> DeviceQueryService::load(service::middleware::RequestContext& c, std::string_view id, MqttPointBindings* bindings) {
+    const auto actor = co_await DeviceAccessService::actor(c, c.userId);
+    auto queryBuilder = db(c).repository<entities::DeviceEntity>().query_builder("d");
+    DeviceAccessService::addScopedDevicesCtes(queryBuilder, actor);
+    selectItemColumns(queryBuilder);
+    queryBuilder.where((entities::DeviceEntity::column<"id">("d").to_expr() == sql::uuid(id)) && (ruvia::db_expr::table_column("d", kAccessRankColumn) > sql::integer(0)));
+    const auto row = co_await queryBuilder.get_first<entities::DeviceDetails>();
+    if (!row) {
+        service::common::fail(18001, "设备不存在", 404);
     }
-    using Operation = std::pair<std::string_view, std::string_view>;
-    std::map<std::string_view, std::vector<Operation>> operationsByPoint;
-    std::map<std::string_view, std::string_view> operationTypeByPoint;
-    if (const auto& operations = device.get<"commandOperations">(); device.get<"canCommand">().value_or(false) && operations) {
-        for (const auto& operation : *operations) {
-            if (const auto& elements = operation.get<"elements">()) {
-                for (const auto& element : *elements) {
-                    if (const auto& elementId = element.get<"elementId">(); elementId && !elementId->view().empty()) {
-                        const Operation item{ text(operation.get<"mqttMessageId">()), text(operation.get<"name">()) };
-                        auto& entries = operationsByPoint[elementId->view()];
-                        if (std::ranges::find(entries, item) == entries.end()) {
-                            entries.push_back(item);
-                        }
-                        if (const auto dataType = text(element.get<"dataType">()); !dataType.empty()) {
-                            operationTypeByPoint.try_emplace(elementId->view(), dataType);
-                        }
-                    }
-                }
-            }
-        }
+    DeviceItemDto item{};
+    fillItem(item, *row, actor, bindings);
+    std::map<std::string, DeviceItemDto*, std::less<>> itemById{ { std::string(id), &item } };
+    if (auto io = co_await DeviceExternalIoService::load(db(c).repository<entities::ExternalIoSourceEntity>(), id)) {
+        item.set<"externalIo">(std::move(*io));
     }
-    ruvia::model_boxed_array<ModbusPoint> result;
-    if (const auto& elements = device.get<"elements">()) {
-        for (const auto& element : *elements) {
-            const auto pointId = text(element.get<"id">());
-            if (pointId.empty() || !element.get<"visible">().value_or(false)) {
-                continue;
-            }
-            const auto mqttPoint = unreported.find(pointId);
-            const bool readable = mqttPoint == unreported.end() || mqttPoint->second.first;
-            ruvia::model_boxed_array<ModbusPointOperation> operations;
-            if (const auto found = operationsByPoint.find(pointId); found != operationsByPoint.end()) {
-                for (const auto& [operationId, name] : found->second) {
-                    const bool legacyAllowed = mqttPoint == unreported.end() || mqttPoint->second.second;
-                    if (!operationId.empty() || legacyAllowed) {
-                        operations.emplace_back().set<"id">(operationId).set<"name">(name);
-                    }
-                }
-            }
-            if (!readable && operations.empty()) {
-                continue;
-            }
-            auto dataType = text(element.get<"dataType">());
-            if (dataType.empty()) {
-                if (const auto found = operationTypeByPoint.find(pointId); found != operationTypeByPoint.end()) {
-                    dataType = found->second;
-                }
-            }
-            result.emplace_back()
-                .set<"id">(pointId)
-                .set<"name">(text(element.get<"name">()))
-                .set<"unit">(text(element.get<"unit">()))
-                .set<"dataType">(dataType)
-                .set<"readable">(readable)
-                .set<"operations">(std::move(operations));
-        }
-    }
-    co_return result;
+    co_await fillLatest(c, itemById);
+    co_return item;
 }
 
 ruvia::task<ruvia::model_boxed_array<DeviceOptionDto>> DeviceQueryService::options(service::middleware::RequestContext& c) {

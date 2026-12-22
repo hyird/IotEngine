@@ -19,7 +19,7 @@
 #include <vector>
 
 #include "service/common/types/uuid.h"
-#include "service/utils/uuid.h"
+#include "service/infra/worker/uuid_v7.h"
 
 #if defined(SO_REUSEPORT) && !defined(_WIN32)
 #include <sys/socket.h>
@@ -361,7 +361,7 @@ class TcpTransport final {
             // Workers may race here, but only the lease owner is allowed to
             // reach the device and become its active connection.
             const auto currentAttempt = std::make_shared<Attempt>();
-            currentAttempt->token = service::utils::nextUuid(owner.uuidState_);
+            currentAttempt->token = service::infra::nextUuidV7(owner.uuidState_);
             attempt = currentAttempt;
             connectionId = currentAttempt->token;
             const auto claimCompleted = [self = shared_from_this(), currentAttempt](bool claimed) {

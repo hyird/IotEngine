@@ -9,10 +9,10 @@
 #include "service/common/access/access.message.h"
 #include "service/common/http/http.h"
 #include "service/common/messaging/envelope.h"
+#include "service/infra/redis/commands.h"
 #include "service/modules/open_access/open_access.entity.h"
 #include "service/modules/open_access/open_access.error.h"
 #include "service/utils/crypto.h"
-#include "service/utils/redis.h"
 #include "service/utils/text.h"
 
 namespace service::open_access {
@@ -32,7 +32,7 @@ ruvia::task<std::optional<service::message::access::session::Entry>> loadSession
         co_return std::nullopt;
     }
     if (!reply.is_string()) {
-        service::utils::redis::throwValue("load projected access session", reply);
+        service::infra::redis::throwReplyError("load projected access session", reply);
     }
     co_return service::message::access::session::decode(reply.string());
 }

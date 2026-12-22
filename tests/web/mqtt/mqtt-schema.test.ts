@@ -1,20 +1,21 @@
+import { expect, test } from 'bun:test';
 import {
+    deviceCommandSchema,
     deviceParametersSchema,
     deviceParameterValues,
 } from '../../../web/pages/device/device.schema';
-import { expect, test } from 'bun:test';
+import { saveLinkSchema } from '../../../web/pages/link/link.schema';
+import { mqttCommandPoints } from '../../../web/pages/protocol/mqtt/command.schema';
+import { compileMqttTemplate } from '../../../web/pages/protocol/mqtt/compile.schema';
+import type { MqttTemplateDraft } from '../../../web/pages/protocol/mqtt/editor.types';
+import { buildMqttEditorSeed } from '../../../web/pages/protocol/mqtt/editor_seed';
+import { mqttTemplateDraft } from '../../../web/pages/protocol/mqtt/migrate.schema';
+import { mqttConfigSchema } from '../../../web/pages/protocol/mqtt/mqtt.schema';
 import {
-    compileMqttTemplate,
     formatMqttFieldPath,
     formatMqttTemplate,
-    mqttCommandPoints,
-    mqttConfigSchema,
-    mqttTemplateDraft,
-    parseProtocolImport,
-} from '../../../web/pages/protocol/protocol.schema';
-import type { MqttTemplateDraft } from '../../../web/pages/protocol/protocol.types';
-import { saveLinkSchema } from '../../../web/pages/link/link.schema';
-import { deviceCommandSchema } from '../../../web/pages/device/device.schema';
+} from '../../../web/pages/protocol/mqtt/template.schema';
+import { parseProtocolImport } from '../../../web/pages/protocol/protocol.schema';
 
 const point = {
     id: '00000000-0000-7000-8000-000000000001',
@@ -340,6 +341,37 @@ function templateDraft(overrides: Partial<MqttTemplateDraft> = {}): MqttTemplate
     };
 }
 
+test('editing a legacy MQTT command preserves required array slots but not optional object members', () => {
+    const optional = {
+        ...point,
+        id: '00000000-0000-7000-8000-000000000002',
+        name: '湿度',
+        field: '',
+    };
+    const legacy = compileMqttTemplate(
+        templateDraft({
+            points: [point, optional],
+            commandTopic: 'devices/{param:serial}/set',
+            commandTemplate: '{"data":[["$point:温度","$point:温度"],{"humidity":"$point:湿度"}]}',
+        })
+    );
+    const { draft } = buildMqttEditorSeed({
+        id: '00000000-0000-7000-8000-000000000003',
+        protocol: 'MQTT',
+        name: '测试设备',
+        enabled: true,
+        config: legacy,
+    });
+    const saved = compileMqttTemplate(draft);
+    expect(saved.commands?.[0]).toMatchObject({
+        topic: legacy.commandTopic,
+        template: legacy.commandTemplate,
+        requiredPointIds: [point.id],
+    });
+    expect(saved.reports?.[0].reportTemplate).toBe(legacy.reportTemplate);
+    expect(saved.points).toEqual(legacy.points);
+});
+
 test('MQTT point groups survive parsing, template editing and import for single and multiple reports', () => {
     for (const group of [undefined, '', '   ', '  车间一  ']) {
         const groupedPoint = { ...point, ...(group === undefined ? {} : { group }) };
@@ -521,7 +553,7 @@ test('MQTT JSON templates reject malformed roots, excessive depth and UTF-8 size
         compileMqttTemplate(
             templateDraft({
                 commandTopic: 'commands/{param:serial}',
-                commandTemplate: '{"literal":"' + '中'.repeat(6000) + '"}',
+                commandTemplate: `{"literal":"${'中'.repeat(6000)}"}`,
             })
         )
     ).toThrow('UTF-8');

@@ -14,31 +14,30 @@
 #include <ruvia/worker_timer.h>
 
 #include "service/common/worker/identity.h"
-#include "service/utils/worker_task.h"
+#include "service/infra/worker/task_group.h"
 
 namespace service::sync {
 
 // 每个 Service Worker 以同一消费组认领遥测同步副本；整批处理提交后才确认并删除条目。
-class SyncRuntime final {
+class DataSyncRuntime final {
   public:
-    SyncRuntime() = default;
-    SyncRuntime(const SyncRuntime&) = delete;
-    SyncRuntime& operator=(const SyncRuntime&) = delete;
+    DataSyncRuntime() = default;
+    DataSyncRuntime(const DataSyncRuntime&) = delete;
+    DataSyncRuntime& operator=(const DataSyncRuntime&) = delete;
 
-    ~SyncRuntime() { stop(); }
+    ~DataSyncRuntime() { stop(); }
 
-    void start(ruvia::web_worker_ref worker);
+    void start(const infra::WorkerLaunch& launch);
 
-    void stop() noexcept;
+    void stop() noexcept { tasks_.stop(); }
 
   private:
     static constexpr std::string_view kTelemetryGroup{ "iot-engine:telemetry-persistence:sync" };
     static constexpr auto kFailureBackoff = std::chrono::milliseconds(250);
 
-    ruvia::task<void> consumeTelemetry(ruvia::web_worker_context& context, service::utils::WorkerReady& ready, ruvia::stop_token stop);
+    ruvia::task<void> consumeTelemetry(ruvia::web_worker_context& context, service::infra::StartupSignal& ready, ruvia::stop_token stop);
 
-    std::optional<ruvia::stop_source> stop_;
-    std::optional<ruvia::root_task<void>> telemetry_;
+    infra::WorkerTaskGroup<> tasks_;
 };
 
 } // namespace service::sync

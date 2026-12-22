@@ -10,6 +10,7 @@
 
 #include "service/common/edge/edge.message.h"
 #include "service/middleware/request_context.h"
+#include "service/modules/command/command.types.h"
 #include "service/modules/device/device.types.h"
 #include "service/modules/edge_node/edge_node.types.h"
 #include "service/modules/gb28181/gb28181.types.h"
@@ -27,6 +28,7 @@ class ValidationRoutes final {
     RUVIA_POST("/typed-response", typedResponse);
     RUVIA_POST("/devices", createDevice, ruvia::json_body<service::device::CreateDeviceBody>);
     RUVIA_PUT("/devices", updateDevice, ruvia::json_body<service::device::UpdateDeviceBody>);
+    RUVIA_POST("/devices/:id/commands", submitCommand, ruvia::path_model<service::command::CommandDeviceParams>, ruvia::json_body<service::command::SubmitCommandBody>);
     RUVIA_POST("/debug", debug, ruvia::json_body<service::device::DeviceDebugBody>);
     RUVIA_POST("/network", network, ruvia::json_body<service::edge_node::NetworkBody>);
     RUVIA_POST("/gateway", gateway, ruvia::json_body<service::edge_node::ModbusGatewayBody>);
@@ -54,6 +56,10 @@ class ValidationRoutes final {
 
     ruvia::task<ruvia::http_response> updateDevice(ruvia::context& c) {
 
+        co_return c.text("accepted");
+    }
+
+    ruvia::task<ruvia::http_response> submitCommand(ruvia::context& c) {
         co_return c.text("accepted");
     }
 
@@ -119,6 +125,19 @@ int main() {
         expect(app, ruvia::test_request::post("/validation/devices").json(R"({"name":"device","device_code":"device","protocol_config_id":"01994172-9ad0-7000-8000-000000000001"})"), 200);
         expect(app, ruvia::test_request::post("/validation/devices").json(R"({"name":"device","device_code":"device","protocol_config_id":"01994172-9AD0-7000-8000-000000000001"})"), 200);
         expect(app, ruvia::test_request::put("/validation/devices").json(R"({"protocol_config_id":"01994172-9ad0-7000-8000-00000000000g"})"), 400);
+        const auto commands = "/validation/devices/01994172-9ad0-7000-8000-000000000001/commands";
+        const std::string element = R"({"elementId":"01994172-9ad0-7000-8000-000000000002","value":"1"})";
+        expect(app, ruvia::test_request::post("/validation/devices/bad/commands").json("{\"elements\":[" + element + "]}"), 400);
+        expect(app, ruvia::test_request::post(commands).json("{}"), 400, "elements");
+        expect(app, ruvia::test_request::post(commands).json(R"({"elements":[]})"), 400, "elements");
+        expect(app, ruvia::test_request::post(commands).json(R"({"elements":[{"value":1}]})"), 400, "value");
+        expect(app, ruvia::test_request::post(commands).json("{\"mqttMessageId\":\"bad\",\"elements\":[" + element + "]}"), 400, "mqttMessageId");
+        std::string elements = "{\"elements\":[" + element;
+        for (int i = 1; i < 256; ++i) {
+            elements += "," + element;
+        }
+        expect(app, ruvia::test_request::post(commands).json(elements + "]}"), 200);
+        expect(app, ruvia::test_request::post(commands).json(elements + "," + element + "]}"), 400, "elements");
         std::string debugBody = R"({"enabled":false})";
         const auto disabled = ruvia::test_request::post("/validation/debug").json(debugBody);
         debugBody = R"({"enabled":true})";

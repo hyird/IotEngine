@@ -31,10 +31,10 @@
 #include "service/features/access/access.processor.h"
 #include "service/features/alert/alert.entity.h"
 #include "service/features/messaging/messaging.transport.h"
+#include "service/infra/redis/commands.h"
+#include "service/infra/worker/uuid_v7.h"
 #include "service/modules/alert/alert.tables.entity.h"
 #include "service/modules/device/device.tables.entity.h"
-#include "service/utils/redis.h"
-#include "service/utils/uuid.h"
 
 namespace service::alert::metadata {
 
@@ -107,7 +107,7 @@ ruvia::task<void> schedule(
     }
     const auto wakeChannel = service::message::wake::channel(scope, service::message::wake::kFreshnessAlerts);
     static const ruvia::redis_script script(kScheduleScript);
-    (void)co_await service::utils::redis::evalShaPipeline(
+    (void)co_await service::infra::redis::evalShaPipeline(
         redis,
         script,
         "schedule offline alerts",
@@ -131,7 +131,7 @@ ruvia::task<std::optional<std::int64_t>> nextOfflineDeadline(
     if (entries.empty()) {
         co_return std::nullopt;
     }
-    co_return service::utils::redis::deadlineScore(entries.front().score());
+    co_return service::infra::redis::deadlineScore(entries.front().score());
 }
 
 template <typename Redis>
@@ -148,13 +148,13 @@ ruvia::task<std::vector<std::string>> dueOffline(
     static const ruvia::redis_script script(kClaimOfflineScript);
     const auto reply = co_await redis.eval_script(script, keys, arguments);
     if (reply.kind() != ruvia::redis_value::kind_type::array) {
-        service::utils::redis::throwValue("read due offline-alert deadlines", reply);
+        service::infra::redis::throwReplyError("read due offline-alert deadlines", reply);
     }
     std::vector<std::string> result;
     result.reserve(reply.array().size());
     for (const auto& value : reply.array()) {
         if (!value.is_string()) {
-            service::utils::redis::throwValue("parse due offline-alert deadline", reply);
+            service::infra::redis::throwReplyError("parse due offline-alert deadline", reply);
         }
         result.emplace_back(value.string());
     }
@@ -209,7 +209,7 @@ ruvia::task<Activity> activity(
         }
         // GET 与可变数量的布尔结果混排，保持单次管线读取。
         const auto replies = co_await std::move(pipeline).exec();
-        service::utils::redis::requirePipelineSuccess("read alert metadata", replies);
+        service::infra::redis::requirePipelineSuccess("read alert metadata", replies);
         if (replies.front().integer() == 0) {
             co_await refresh(context);
             continue;
@@ -301,7 +301,7 @@ ruvia::task<void> refresh(Context& context) {
         std::vector<std::string> arguments;
         arguments.reserve(4 + devices.size() + offlineEntries.size() * 5);
         arguments.push_back(std::move(expected));
-        arguments.push_back(service::utils::nextUuid(context.template worker_state<service::common::UuidV7State>()));
+        arguments.push_back(service::infra::nextUuidV7(context.template worker_state<service::common::UuidV7State>()));
         arguments.push_back(std::to_string(devices.size()));
         for (const auto& deviceId : devices) {
             arguments.push_back(deviceId);
@@ -321,7 +321,7 @@ ruvia::task<void> refresh(Context& context) {
         static const ruvia::redis_script script(persistence::kRefreshScript);
         const auto reply = co_await redis(context).eval_script(script, keys, views);
         if (reply.kind() != ruvia::redis_value::kind_type::integer) {
-            service::utils::redis::throwValue("refresh alert metadata", reply);
+            service::infra::redis::throwReplyError("refresh alert metadata", reply);
         }
         if (reply.integer()) {
             co_return;
@@ -403,7 +403,7 @@ class AlertEvaluator final {
             co_return;
         }
         const auto& identity = context.worker_state<std::optional<service::common::WorkerIdentity>>().value();
-        (void)co_await service::utils::redis::evalShaPipeline(
+        (void)co_await service::infra::redis::evalShaPipeline(
             ruvia::redis(context),
             service::messaging::stream::publishEventScript(),
             "publish alert outbox",

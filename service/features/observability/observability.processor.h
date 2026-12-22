@@ -23,6 +23,8 @@ class RuntimeDiagnostics final {
 
     void setComponentStatus(std::string name, ComponentState state, std::string detail = {});
 
+    [[nodiscard]] bool markComponentReady(std::string_view name);
+
     void incrementCounter(std::string_view name, std::uint64_t amount = 1);
 
     void setGauge(std::string_view name, std::int64_t value);

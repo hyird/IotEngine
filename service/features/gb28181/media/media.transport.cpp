@@ -19,7 +19,7 @@
 #include <ruvia/model_json.h>
 #include <ruvia/worker_ref.h>
 
-#include "service/utils/log.h"
+#include "service/infra/logging/log.h"
 
 namespace service::gb28181::media {
 

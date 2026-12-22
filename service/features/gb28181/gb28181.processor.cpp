@@ -10,6 +10,8 @@
 #include "service/common/messaging/redis_scope.h"
 #include "service/common/messaging/stream.h"
 #include "service/features/live/live.processor.h"
+#include "service/infra/redis/commands.h"
+#include "service/infra/redis/streams.h"
 
 namespace service::gb28181 {
 
@@ -32,7 +34,7 @@ ruvia::task<bool> GbProjector::configuredEnabled(const ruvia::redis_executor& re
 
 ruvia::task<ConfigProjectionRecord> GbProjector::loadState(const ruvia::redis_executor& redis) {
     co_return ConfigProjectionRecord::decode(
-        co_await service::utils::redis::hashEntries(redis, service::message::gb28181::kStateKey)
+        co_await service::infra::redis::hashEntries(redis, service::message::gb28181::kStateKey)
     );
 }
 
@@ -110,12 +112,12 @@ ruvia::task<DueOwnerClaim> GbProjector::claimDueOwners(const ruvia::redis_execut
     static const ruvia::redis_script script{ kClaimDueOwnersScript };
     const auto reply = co_await redis.eval_script(script, keys, arguments);
     if (reply.kind() != ruvia::redis_value::kind_type::array || reply.array().size() < 2 || reply.array().size() % 2 != 0) {
-        service::utils::redis::throwValue("claim GB28181 owner deadlines", reply);
+        service::infra::redis::throwReplyError("claim GB28181 owner deadlines", reply);
     }
     const auto values = reply.array();
     for (const auto& value : values) {
         if (!value.is_string()) {
-            service::utils::redis::throwValue("claim GB28181 owner deadlines", reply);
+            service::infra::redis::throwReplyError("claim GB28181 owner deadlines", reply);
         }
     }
     DueOwnerClaim claim;
@@ -142,13 +144,13 @@ ruvia::task<void> GbProjector::completeOwnerExpiry(const ruvia::redis_executor& 
     static const ruvia::redis_script script{ kCompleteOwnerExpiryScript };
     const auto reply = co_await redis.eval_script(script, keys, arguments);
     if (reply.kind() != ruvia::redis_value::kind_type::integer) {
-        service::utils::redis::throwValue("complete GB28181 owner expiry", reply);
+        service::infra::redis::throwReplyError("complete GB28181 owner expiry", reply);
     }
 }
 
 ruvia::task<GbProjector::OwnerObservation> GbProjector::observeOwner(ruvia::web_worker_context& context, std::string_view identity, bool online, std::string_view token) {
     using Fence = persistence::OwnerFenceEntity;
-    OwnerObservation observation{ service::utils::nextUuid(context.worker_state<common::UuidV7State>()) };
+    OwnerObservation observation{ service::infra::nextUuidV7(context.worker_state<common::UuidV7State>()) };
     co_await ruvia::db(context).in_transaction([identity, &observation](ruvia::db_transaction& transaction) -> ruvia::task<void> {
         co_await ruvia::pg_transaction(transaction).advisory_lock(identity, service::message::lock::kGb28181OwnerSeed);
         Fence fence;
@@ -406,7 +408,7 @@ ruvia::task<void> GbControlProcessor::publishControlCommand(
     static const ruvia::redis_script script{ kPublishControlCommandScript };
     const auto published = co_await redis.eval_script(script, keys, args);
     if (published.kind() != ruvia::redis_value::kind_type::integer) {
-        service::utils::redis::throwValue("GB28181 command publish", published);
+        service::infra::redis::throwReplyError("GB28181 command publish", published);
     }
     if (published.integer() != 1) {
         service::common::fail(23003, "GB28181 connection owner expired", 409);
@@ -426,7 +428,7 @@ ruvia::task<ControlClaimResult> GbControlProcessor::claimControlExecution(
     static const ruvia::redis_script script{ kClaimControlExecutionScript };
     const auto claimed = co_await redis.eval_script(script, keys, args);
     if (claimed.kind() != ruvia::redis_value::kind_type::integer) {
-        service::utils::redis::throwValue("GB28181 command claim", claimed);
+        service::infra::redis::throwReplyError("GB28181 command claim", claimed);
     }
     co_return static_cast<ControlClaimResult>(claimed.integer());
 }
@@ -440,7 +442,7 @@ ruvia::task<bool> GbControlProcessor::controlCancelled(
 }
 
 ruvia::task<void> GbControlProcessor::ensureCollectorStream(const ruvia::redis_executor& redis, std::string_view stream, std::string_view group) {
-    co_await service::utils::redis::ensureGroup(redis, stream, group, kCollectorStreamTtl);
+    co_await service::infra::redis::ensureGroup(redis, stream, group, kCollectorStreamTtl);
 }
 
 ruvia::task<void> GbControlProcessor::refreshCollectorStream(const ruvia::redis_executor& redis, std::string_view stream) {
@@ -490,7 +492,7 @@ ProjectionPublishResult GbControlProcessor::parseProjectionPublishResult(const r
         reply.array().size() != 2 ||
         !reply.array()[0].is_string() ||
         !reply.array()[1].is_string()) {
-        service::utils::redis::throwValue("GB28181 projection publish result", reply);
+        service::infra::redis::throwReplyError("GB28181 projection publish result", reply);
     }
     ProjectionPublishResult result{
         std::string(reply.array()[0].string()),
@@ -527,7 +529,7 @@ ruvia::task<bool> GbControlProcessor::claimOwnerLease(const ruvia::redis_executo
     static const ruvia::redis_script script{ kClaimOwnerLeaseScript };
     const auto reply = co_await redis.eval_script(script, keys, arguments);
     if (reply.kind() != ruvia::redis_value::kind_type::integer) {
-        service::utils::redis::throwValue("claim GB28181 owner lease", reply);
+        service::infra::redis::throwReplyError("claim GB28181 owner lease", reply);
     }
     co_return reply.integer() == 1;
 }
@@ -539,7 +541,7 @@ ruvia::task<bool> GbControlProcessor::renewOwnerLease(const ruvia::redis_executo
     static const ruvia::redis_script script{ kRenewOwnerLeaseScript };
     const auto reply = co_await redis.eval_script(script, keys, arguments);
     if (reply.kind() != ruvia::redis_value::kind_type::integer) {
-        service::utils::redis::throwValue("renew GB28181 owner lease", reply);
+        service::infra::redis::throwReplyError("renew GB28181 owner lease", reply);
     }
     co_return reply.integer() == 1;
 }
@@ -551,7 +553,7 @@ ruvia::task<void> GbControlProcessor::releaseOwnerLease(const ruvia::redis_execu
     static const ruvia::redis_script script{ kReleaseOwnerLeaseScript };
     const auto reply = co_await redis.eval_script(script, keys, arguments);
     if (reply.kind() != ruvia::redis_value::kind_type::integer) {
-        service::utils::redis::throwValue("release GB28181 owner lease", reply);
+        service::infra::redis::throwReplyError("release GB28181 owner lease", reply);
     }
     co_return;
 }
@@ -578,7 +580,7 @@ ruvia::task<void> GbControlProcessor::publishReplyAndAcknowledge(
     static const ruvia::redis_script script{ kPublishReplyAndAcknowledgeScript };
     const auto reply = co_await redis.eval_script(script, keys, arguments);
     if (reply.kind() != ruvia::redis_value::kind_type::integer) {
-        service::utils::redis::throwValue("GB28181 reply/ack", reply);
+        service::infra::redis::throwReplyError("GB28181 reply/ack", reply);
     }
     co_return;
 }
@@ -622,7 +624,7 @@ ruvia::task<void> GbControlProcessor::markProjectionDoneAndAcknowledge(
     static const ruvia::redis_script script{ kMarkProjectionDoneScript };
     const auto reply = co_await redis.eval_script(script, keys, arguments);
     if (reply.kind() != ruvia::redis_value::kind_type::integer) {
-        service::utils::redis::throwValue("GB28181 projection done", reply);
+        service::infra::redis::throwReplyError("GB28181 projection done", reply);
     }
     co_return;
 }

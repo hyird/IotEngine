@@ -4,9 +4,9 @@
 #include <ruvia/redis_executor.h>
 
 #include "service/common/access/access.message.h"
+#include "service/infra/logging/log.h"
 #include "service/modules/open_access/catalog/catalog.internal.h"
 #include "service/modules/system/outbox/outbox.service.h"
-#include "service/utils/log.h"
 #include "service/utils/text.h"
 
 namespace service::open_access {
@@ -28,11 +28,7 @@ std::set<std::string, std::less<>> accessStringSet(const ruvia::model_array<ruvi
 }
 
 std::set<std::string, std::less<>> parseStringArray(std::string_view json) {
-    const auto value = ruvia::json_value::parse(json);
-    if (!value.has_value() || !value.value().is_array()) {
-        return {};
-    }
-    const auto parsed = value.value().get<ruvia::model_array<ruvia::model_string>>();
+    const auto parsed = ruvia::parse_json<ruvia::model_array<ruvia::model_string>>(json);
     if (!parsed) {
         return {};
     }

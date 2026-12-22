@@ -16,6 +16,7 @@
 #include <ruvia/binary_text_encoding.h>
 #include <ruvia/db_executor.h>
 #include <ruvia/db_pg_query.h>
+#include <ruvia/db_pg_repository.h>
 #include <ruvia/db_query.h>
 #include <ruvia/db_repository.h>
 #include <ruvia/model_json.h>
@@ -31,18 +32,22 @@
 #include "service/common/vpn/wireguard.h"
 #include "service/common/worker/identity.h"
 #include "service/features/configuration/configuration.processor.h"
-#include "service/features/edge/edge.processor.h"
+#include "service/features/edge/config_snapshot/config_snapshot.entity.h"
+#include "service/features/edge/config_snapshot/config_snapshot.processor.h"
+#include "service/features/edge/config_snapshot/status.internal.h"
+#include "service/features/edge/edge.config.h"
 #include "service/features/edge/node_snapshot/node_snapshot.entity.h"
+#include "service/features/edge/session/session.entity.h"
 #include "service/features/edge/task_result/task_result.processor.h"
 #include "service/features/live/live.processor.h"
 #include "service/features/telemetry/latest/latest.processor.h"
+#include "service/infra/logging/log.h"
+#include "service/infra/redis/commands.h"
+#include "service/infra/worker/uuid_v7.h"
 #include "service/modules/edge_node/edge_node.tables.entity.h"
 #include "service/utils/expression.h"
 #include "service/utils/json.h"
-#include "service/utils/log.h"
 #include "service/utils/network.h"
-#include "service/utils/redis.h"
-#include "service/utils/uuid.h"
 
 namespace service::edge::projection {
 namespace {
@@ -247,7 +252,7 @@ ruvia::task<void> NodeSnapshotProjection::saveHello(ruvia::web_worker_context& c
     if (!protocol::validImei(hello.imei())) {
         co_return;
     }
-    const auto candidate = service::utils::nextUuid(context.template worker_state<service::common::UuidV7State>());
+    const auto candidate = service::infra::nextUuidV7(context.template worker_state<service::common::UuidV7State>());
     using service::common::database::boolean;
     using service::common::database::text;
     using service::common::database::uuid;
@@ -426,7 +431,7 @@ ruvia::task<void> NodeSnapshotProjection::saveCapabilities(
     const auto vpnPublicKey = report.has_vpn() && service::common::wireguard::validManagedKey(report.vpn().public_key())
         ? std::string_view(report.vpn().public_key())
         : std::string_view{};
-    EdgeConfigProcessor::Recovery recovery;
+    ConfigSnapshotPublisher::Recovery recovery;
     const bool notify = co_await service::configuration::lockAcquisition(context, [&context, nodeId, &report, &envelope, receivedAtMs, vpnPublicKey, &recovery](ruvia::db_transaction& transaction) -> ruvia::task<bool> {
         using ruvia::db_expr;
         using ruvia::db_data_type;
@@ -604,10 +609,10 @@ ruvia::task<void> NodeSnapshotProjection::saveCapabilities(
             capability.set<"nodeId">(nodeId).set<"publicKey">(vpnPublicKey).set<"sessionEpoch">(epoch);
             co_await VpnTaskEvents::enqueueVpn(context, transaction, nodeId, service::message::vpn::kEdgeCapabilityOperation, ruvia::to_json(capability));
         }
-        co_await EdgeConfigProcessor::stageReportRecovery(context, transaction, nodeId, recovery);
+        co_await ConfigSnapshotPublisher::stageReportRecovery(context, transaction, nodeId, recovery);
         co_return changed || interfacesChanged || networksChanged || serialChanged || notifyVpn;
     });
-    co_await EdgeConfigProcessor::finishRecovery(context, recovery, notify);
+    co_await ConfigSnapshotPublisher::finishRecovery(context, recovery, notify);
 }
 
 ruvia::task<void> NodeSnapshotProjection::saveIoState(ruvia::web_worker_context& context, std::string_view nodeId, std::uint64_t epoch, std::uint64_t sequence, const pb::ExternalIoStatus& status) {
@@ -693,7 +698,7 @@ ruvia::task<void> NodeSnapshotProjection::saveDeviceStatus(ruvia::web_worker_con
             { "last_activity_at_ms", std::to_string(status.last_activity_at_ms()) },
             { "updated_at_ms", std::to_string(service::message::utcNowMilliseconds()) }
         };
-        co_await service::utils::redis::setHash(ruvia::redis(context), key, fields);
+        co_await service::infra::redis::writeHashFields(ruvia::redis(context), key, fields);
         (void)co_await ruvia::redis(context).persist(key);
         updated.push_back(deviceId);
     }

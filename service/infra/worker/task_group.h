@@ -1,0 +1,141 @@
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <functional>
+#include <future>
+#include <optional>
+#include <stdexcept>
+#include <string_view>
+#include <system_error>
+#include <utility>
+
+#include <ruvia/event_loop_ref.h>
+#include <ruvia/stop_token.h>
+#include <ruvia/task.h>
+#include <ruvia/web_worker.h>
+
+namespace service::infra {
+
+// Borrowed startup signal; the Worker callback owns its promise.
+class StartupSignal final {
+  public:
+    explicit StartupSignal(std::promise<void>& promise) : promise_(promise) {}
+
+    void markReady() {
+        if (!signalled_) {
+            promise_.set_value();
+            signalled_ = true;
+        }
+    }
+
+    [[nodiscard]] bool signalled() const noexcept { return signalled_; }
+
+  private:
+    std::promise<void>& promise_;
+    bool signalled_ = false;
+};
+
+// Lifecycle calls start/stop off-loop. Each root keeps an independent copy
+// of the failure callback until its Worker has retired the callable.
+struct WorkerLaunch final {
+    ruvia::web_worker_ref worker;
+    std::function<void(std::string_view)> fail;
+};
+
+template <std::size_t Count = 1>
+class WorkerTaskGroup final {
+    static_assert(Count > 0);
+
+  public:
+    WorkerTaskGroup() = default;
+    WorkerTaskGroup(const WorkerTaskGroup&) = delete;
+    WorkerTaskGroup& operator=(const WorkerTaskGroup&) = delete;
+
+    ~WorkerTaskGroup() { stop(); }
+
+    template <typename Run>
+    void start(const WorkerLaunch& launch, Run run) {
+        if (stop_) {
+            throw std::logic_error("Worker tasks already started");
+        }
+        if (!launch.worker.valid() || !launch.fail) {
+            throw std::invalid_argument("incomplete Worker launch");
+        }
+        stop_.emplace();
+        try {
+            for (std::size_t index = 0; index < Count; ++index) {
+                startOne(launch, run, index);
+            }
+        } catch (...) {
+            stop();
+            throw;
+        }
+    }
+
+    // May also be requested from a running task. Only the lifecycle owner
+    // joins and resets the source, after every caller has retired.
+    void requestStop() noexcept { stop_->request_stop(); }
+
+    void stop() noexcept {
+        if (!stop_) {
+            return;
+        }
+        requestStop();
+        for (auto& root : roots_) {
+            if (root) {
+                root->wait();
+                root.reset();
+            }
+        }
+        stop_.reset();
+    }
+
+  private:
+    template <typename Run>
+    void startOne(const WorkerLaunch& launch, Run run, std::size_t index) {
+        std::promise<void> ready;
+        auto startup = ready.get_future();
+        auto started = launch.worker.submit([ready = std::move(ready), ownerStop = stop_->token(), fail = launch.fail, run = std::move(run), index](ruvia::web_worker_context& context) mutable -> ruvia::task<void> {
+            StartupSignal signal(ready);
+            const ruvia::stop_group combined({ context.worker_state<ruvia::stop_token>(), std::move(ownerStop) });
+            const auto cancellation = combined.token();
+            try {
+                co_await run(context, signal, cancellation, index);
+            } catch (...) {
+                if (cancellation.stop_requested()) {
+                    co_return;
+                }
+                if (!signal.signalled()) {
+                    throw;
+                }
+                fail("background task threw after startup");
+                co_return;
+            }
+            if (!cancellation.stop_requested()) {
+                if (!signal.signalled()) {
+                    throw std::runtime_error("Worker task ended before becoming ready");
+                }
+                fail("background task exited unexpectedly");
+            }
+        });
+        if (!started.accepted()) {
+            throw std::runtime_error("Worker rejected task startup");
+        }
+        auto root = std::move(started).take_value();
+        try {
+            startup.get();
+        } catch (const std::future_error&) {
+            // A rejected or unsignalled callback breaks the promise. Consume
+            // the root to propagate its original exception before rollback.
+            std::move(root).take_value();
+            throw std::system_error(std::make_error_code(std::errc::operation_canceled), "Worker task stopped before becoming ready");
+        }
+        roots_[index].emplace(std::move(root));
+    }
+
+    std::optional<ruvia::stop_source> stop_;
+    std::array<std::optional<ruvia::root_task<void>>, Count> roots_;
+};
+
+} // namespace service::infra

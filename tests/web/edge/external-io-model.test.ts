@@ -1,21 +1,20 @@
-import { describe, it, expect } from 'bun:test';
-import {
-    externalIoAvailableChannels,
-    externalIoCompatible,
-} from '../../../web/pages/protocol/protocol.service';
+import { describe, expect, it } from 'bun:test';
+import { saveDeviceSchema } from '../../../web/pages/device/device.schema';
+import { ioControlSchema } from '../../../web/pages/edge_node/edge_node.schema';
+import type { Edge } from '../../../web/pages/edge_node/edge_node.types';
+import { externalIoAvailableChannels } from '../../../web/pages/protocol/external_io/hardware.service';
+import { protocolCreateSchema } from '../../../web/pages/protocol/protocol.schema';
+import { externalIoCompatible } from '../../../web/pages/protocol/protocol.service';
 import type {
     ExternalIoConfig,
     ExternalIoHardwareModel,
 } from '../../../web/pages/protocol/protocol.types';
-import { protocolCreateSchema } from '../../../web/pages/protocol/protocol.schema';
-import type { Edge } from '../../../web/pages/edge_node/edge_node.types';
-import { ioControlSchema } from '../../../web/pages/edge_node/edge_node.schema';
-import { saveDeviceSchema } from '../../../web/pages/device/device.schema';
-const config: ExternalIoConfig = {
+
+const config = {
     edgeNodeModel: 'Ebyte T113-I ECM30',
     storagePolicy: 'report',
     points: [{ id: crypto.randomUUID(), name: 'output', kind: 'DO', channel: 'do0' }],
-};
+} satisfies ExternalIoConfig;
 const node = {
     model: 'Ebyte T113-I ECM30',
     capability: {
@@ -71,7 +70,7 @@ describe('external IO model selection', () => {
         ).toBe(false);
     });
     const hardware: ExternalIoHardwareModel = {
-        model: config.edgeNodeModel!,
+        model: config.edgeNodeModel,
         channels: [
             { kind: 'DI', channel: 'di0', controllable: false },
             { kind: 'DO', channel: 'do0', controllable: true },

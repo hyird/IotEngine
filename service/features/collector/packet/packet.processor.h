@@ -2,10 +2,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <functional>
-#include <map>
-#include <memory>
-#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -17,17 +13,16 @@
 #include "service/common/messaging/redis_scope.h"
 #include "service/common/telemetry/parsed.message.h"
 #include "service/common/types/uuid.h"
-#include "service/features/collector/engine/engine.types.h"
+#include "service/features/collector/connection/connection.protocol.h"
+#include "service/features/collector/engine/engine.protocol.h"
 #include "service/features/packet_log/packet_log.types.h"
 
 namespace service::collector {
 
-// 本 Worker 的报文诊断与调试业务；借用的快照、索引与连接状态始终由所属 Worker 更新。
+// 报文诊断只读当前协议快照和连接、路由身份，不复制它们的生命周期。
 class CollectorPacketProcessor final {
   public:
-    CollectorPacketProcessor(std::size_t workerIndex, const std::shared_ptr<const RuntimeSnapshot>& snapshot, const std::map<std::string, ProtocolConnectionInfo, std::less<>>& connections, const std::map<std::string, std::set<std::string>, std::less<>>& routes);
-
-    [[nodiscard]] const LinkDefinition* findLink(std::string_view linkId) const noexcept;
+    CollectorPacketProcessor(std::size_t workerIndex, const ProtocolEngine& engine, const ConnectionRegistry& connections, const RouteTable& routes);
 
     [[nodiscard]] std::string_view protocolForLink(std::string_view linkId) const noexcept;
 
@@ -95,9 +90,9 @@ class CollectorPacketProcessor final {
     [[nodiscard]] static bool hasMarker(std::string_view value, std::string_view marker) noexcept;
 
     std::size_t workerIndex_;
-    const std::shared_ptr<const RuntimeSnapshot>& loadedSnapshot_;
-    const std::map<std::string, ProtocolConnectionInfo, std::less<>>& networkConnections_;
-    const std::map<std::string, std::set<std::string>, std::less<>>& routes_;
+    const ProtocolEngine& engine_;
+    const ConnectionRegistry& connections_;
+    const RouteTable& routes_;
 };
 
 } // namespace service::collector

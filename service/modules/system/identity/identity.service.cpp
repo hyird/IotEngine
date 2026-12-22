@@ -12,9 +12,9 @@
 #include "service/common/database/expression.h"
 #include "service/common/http/http.h"
 #include "service/common/types/uuid.h"
+#include "service/infra/security/password.h"
+#include "service/infra/worker/uuid_v7.h"
 #include "service/modules/system/identity/identity.entity.h"
-#include "service/utils/password.h"
-#include "service/utils/uuid.h"
 
 namespace service::identity {
 
@@ -57,12 +57,12 @@ ruvia::task<bool> bootstrapInitialAdmin(ruvia::db_executor database, const std::
             throw std::invalid_argument("IOT_INITIAL_ADMIN_PASSWORD is required to initialize the first administrator");
         }
         service::common::UuidV7State uuidState;
-        const auto id = service::utils::nextUuid(uuidState);
-        const auto passwordHash = service::utils::hashPassword(password);
+        const auto id = service::infra::nextUuidV7(uuidState);
+        const auto passwordHash = service::infra::hashPassword(password);
         const NewAccount admin{ "admin", passwordHash, "系统管理员", {}, {}, "enabled", {} };
         co_await createAccount(tx, id, admin);
         Membership binding;
-        binding.set<"id">(service::utils::nextUuid(uuidState));
+        binding.set<"id">(service::infra::nextUuidV7(uuidState));
         binding.set<"user_id">(id);
         binding.set<"role_id">("00000000-0000-7000-8000-000000000001");
         (void)co_await tx.repository<Membership>().insert(binding);
@@ -294,7 +294,7 @@ ruvia::task<void> replaceRoles(
     );
     for (const auto& roleId : roleIds) {
         Membership binding;
-        binding.set<"id">(service::utils::nextUuid(uuidState));
+        binding.set<"id">(service::infra::nextUuidV7(uuidState));
         binding.set<"user_id">(userId);
         binding.set<"role_id">(roleId.view());
         (void)co_await tx.repository<Membership>().upsert(binding, { .do_nothing_ = true });

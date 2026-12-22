@@ -13,7 +13,8 @@
 #include "service/common/command/command.message.h"
 #include "service/common/command/command.port.h"
 #include "service/common/edge/edge.message.h"
-#include "service/common/edge/edge.port.h"
+#include "service/common/edge/operations.port.h"
+#include "service/common/edge/snapshot.port.h"
 #include "service/common/gb28181/gb28181.message.h"
 #include "service/common/gb28181/gb28181.port.h"
 #include "service/common/http/http.h"
@@ -31,19 +32,19 @@
 #include "service/features/collector/mqtt/mqtt.protocol.h"
 #include "service/features/command/command.processor.h"
 #include "service/features/derived/derived.protocol.h"
-#include "service/features/edge/edge.processor.h"
+#include "service/features/edge/config_snapshot/config_snapshot.processor.h"
+#include "service/features/edge/control/control.processor.h"
 #include "service/features/edge/gateway/gateway.processor.h"
 #include "service/features/edge/gateway/gateway.runtime.h"
 #include "service/features/edge/gateway/gateway.transport.h"
 #include "service/features/edge/serial_debug/serial_debug.processor.h"
+#include "service/features/edge/session/session.processor.h"
 #include "service/features/edge/terminal/terminal.processor.h"
 #include "service/features/gb28181/gb28181.processor.h"
 #include "service/features/live/session/session.processor.h"
 #include "service/features/sync/sync.processor.h"
 #include "service/features/telemetry/telemetry.processor.h"
 #include "service/features/vpn/vpn.processor.h"
-#include "service/modules/command/command.service.h"
-#include "service/modules/device/query/query.service.h"
 #include "service/modules/edge_node/edge_node.types.h"
 #include "service/modules/link/public_ip/public_ip.service.h"
 #include "service/modules/system/auth/auth.service.h"
@@ -103,20 +104,36 @@ void installWorkerState(ruvia::application& app, const config::ProcessConfig& pr
                 },
             };
         })
-        .use_worker_state<service::common::EdgeControlPort>([] {
-            return service::common::EdgeControlPort{
-                .stageSnapshot = &service::edge::EdgeConfigProcessor::stageSnapshot,
-                .queueSnapshot = &service::edge::EdgeConfigProcessor::queueSnapshot<ruvia::context>,
-                .queueSnapshotFromWorker = &service::edge::EdgeConfigProcessor::queueSnapshot<ruvia::web_worker_context>,
+        .use_worker_state<service::common::EdgeSnapshotPort>([] {
+            return service::common::EdgeSnapshotPort{
+                .stageSnapshot = &service::edge::ConfigSnapshotPublisher::stageSnapshot,
+                .queueSnapshot = &service::edge::ConfigSnapshotPublisher::queueSnapshot<ruvia::context>,
+                .queueSnapshotFromWorker = &service::edge::ConfigSnapshotPublisher::queueSnapshot<ruvia::web_worker_context>,
+            };
+        })
+        .use_worker_state<service::common::EdgeNodePort>([] {
+            return service::common::EdgeNodePort{
                 .executeNodeOperation = [](ruvia::context& c, service::message::edge::NodeOperation op, std::string_view nodeId, std::string_view payload) {
-                    return service::edge::EdgeControlProcessor::executeOperation(c, op, nodeId, payload, c.stop_token());
+                    return service::edge::NodeCommandDispatcher::executeOperation(c, op, nodeId, payload, c.stop_token());
                 },
+            };
+        })
+        .use_worker_state<service::common::EdgeSerialPort>([] {
+            return service::common::EdgeSerialPort{
                 .executeSerialOperation = [](ruvia::upgraded_context& c, std::string_view op, const service::message::serial_debug::Request& req) {
                     return service::edge::serial_debug::SerialDebugProcessor::executeBrowserOperation(c, op, req, c.stop_token());
                 },
+            };
+        })
+        .use_worker_state<service::common::EdgeTerminalPort>([] {
+            return service::common::EdgeTerminalPort{
                 .executeTerminalOperation = [](ruvia::upgraded_context& c, std::string_view op, const service::message::terminal::Request& req) {
                     return service::edge::terminal_state::TerminalProcessor::executeBrowserOperation(c, op, req, c.stop_token());
                 },
+            };
+        })
+        .use_worker_state<service::common::EdgeFirmwarePort>([] {
+            return service::common::EdgeFirmwarePort{
                 .scheduleFirmwareCleanup = &service::edge::gateway::GatewayProcessor::requestFirmwareCleanup<ruvia::context>,
             };
         })
@@ -183,12 +200,6 @@ void installWorkerState(ruvia::application& app, const config::ProcessConfig& pr
         })
         .use_worker_state<service::edge::SessionDispatcher>()
         .use_worker_state<service::edge::gateway::FirmwareCleanupSignal>()
-        .use_worker_state<service::device::DeviceCommandPort>([] {
-            return service::device::DeviceCommandPort{
-                &service::command::CommandService::statuses,
-                &service::command::CommandService::fillOperations,
-            };
-        })
         .use_worker_state<service::common::InternalMetricsConfig>([token = process.internalMetricsToken] {
             return service::common::InternalMetricsConfig{ .token = token };
         })

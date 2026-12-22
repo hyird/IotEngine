@@ -5,11 +5,13 @@
 
 #include "service/common/database/advisory_lock.h"
 #include "service/common/database/expression.h"
-#include "service/common/edge/edge.port.h"
+#include "service/common/edge/snapshot.port.h"
 #include "service/common/http/http.h"
 #include "service/common/telemetry/telemetry.port.h"
 #include "service/common/types/uuid.h"
 #include "service/common/worker/port.h"
+#include "service/infra/logging/log.h"
+#include "service/infra/worker/uuid_v7.h"
 #include "service/modules/device/device.tables.entity.h"
 #include "service/modules/link/link.tables.entity.h"
 #include "service/modules/protocol/config/write.internal.h"
@@ -19,8 +21,6 @@
 #include "service/modules/protocol/validation/validation.service.h"
 #include "service/modules/system/outbox/outbox.service.h"
 #include "service/modules/system/role/role.service.h"
-#include "service/utils/log.h"
-#include "service/utils/uuid.h"
 
 namespace service::protocol::internal {
 
@@ -89,7 +89,7 @@ ruvia::task<std::vector<std::string>> stageUpdate(
         service::common::database::activeId<entities::ProtocolConfigEntity>(id),
         changes
     );
-    co_await service::system::OutboxService::enqueueConfigEvent(transaction, "protocol", "updated", id, service::utils::nextUuid(c.worker_state<service::common::UuidV7State>()));
+    co_await service::system::OutboxService::enqueueConfigEvent(transaction, "protocol", "updated", id, service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>()));
     if (!nodeIds) {
         nodeIds = co_await edgeNodeReferences(transaction, id);
     }

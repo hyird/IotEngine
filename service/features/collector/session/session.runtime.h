@@ -1,0 +1,90 @@
+#pragma once
+
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include <ruvia/redis_executor.h>
+#include <ruvia/task.h>
+#include <ruvia/task_group.h>
+
+#include "service/common/messaging/stream.h"
+#include "service/common/types/uuid.h"
+#include "service/common/worker/identity.h"
+#include "service/features/collector/command/command.processor.h"
+#include "service/features/collector/connection/connection.protocol.h"
+#include "service/features/collector/connection/routes.runtime.h"
+#include "service/features/collector/engine/engine.protocol.h"
+#include "service/features/collector/ingress/ingress.runtime.h"
+#include "service/features/collector/ownership/ownership.runtime.h"
+#include "service/features/collector/packet/packet.processor.h"
+#include "service/features/collector/sample/sample.processor.h"
+#include "service/features/collector/scheduling/scheduling.runtime.h"
+#include "service/features/collector/tcp/tcp.transport.h"
+
+namespace service::collector {
+
+// 每个 Worker 独占一套协议会话及动作分派。网络回调立即更新可路由状态，
+// 协议侧则按入队次序推进；配置刷新一次性切换全部相关代次。
+class SessionRuntime final {
+  public:
+    SessionRuntime(ruvia::redis_executor redis, common::UuidV7State& uuidState, const common::WorkerIdentity& identity, const std::string& workerInstanceId, const std::string& group, const std::string& consumer, ruvia::task_group& scope, DeadlineScheduler& scheduler, TcpTransport& tcp, TargetLeaseManager& targets);
+    SessionRuntime(const SessionRuntime&) = delete;
+    SessionRuntime& operator=(const SessionRuntime&) = delete;
+
+    void connected(ProtocolConnectionInfo info);
+    void disconnected(std::string connectionId, std::string reason);
+    void received(IngressPacket packet);
+    ruvia::task<void> dispatch(const std::string& stream, const message::StreamMessage& message, bool high);
+    void initialize(std::shared_ptr<const RuntimeSnapshot> snapshot);
+    [[nodiscard]] RuntimeReconcilePlan reconcile(std::shared_ptr<const RuntimeSnapshot> snapshot);
+    ruvia::task<void> refresh(const RuntimeReconcilePlan& plan);
+
+    [[nodiscard]] std::shared_ptr<const RuntimeSnapshot> snapshot() const noexcept { return engine_.snapshot(); }
+
+    ruvia::task<void> renewRoutes() { return routes_.renew(); }
+
+    void stop() noexcept;
+
+    ruvia::task<void> releaseRoutes() { return routes_.releaseAll(); }
+
+  private:
+    static ProtocolSessionFactoryRegistry protocols();
+    ruvia::task<void> consumeConnectionEvent(IngressQueue::ConnectionEvent event);
+    ruvia::task<void> consumeIngress(IngressPacket packet);
+    ruvia::task<void> sendDirect(std::string connectionId, std::vector<std::uint8_t> bytes, std::string commandId, std::string acquisitionId, std::string replyToPacketId);
+    ruvia::task<void> completeDirectEgress(bool success, EgressLogContext egressLog);
+    ruvia::task<void> captureDebug(std::string_view linkId, std::string_view connectionId, std::string_view address, std::string_view direction, std::span<const std::uint8_t> bytes, std::int64_t timestamp, std::string_view knownDevice = {}, bool deviceOnly = false, std::string_view eventId = {}, std::string_view status = {}, std::string_view reason = {}, std::string_view parsedJson = {}, std::string_view replyToPacketId = {}, std::string_view acquisitionId = {});
+    ruvia::task<void> finishDebugResponse(std::string_view connectionId, bool success, std::string_view reason = {}, std::string_view commandId = {});
+    ruvia::task<void> applyActions(std::string connectionId, std::vector<ProtocolAction> actions, std::string replyToPacketId = {}, std::string replyAcquisitionId = {});
+    ruvia::task<void> finishCommand(std::string_view commandId, bool success, std::string_view reason);
+    ruvia::task<void> failUndeliverable(std::string_view stream, std::string_view entryId, const message::ProtocolTask& task, std::string_view reason);
+    ruvia::task<void> failPendingForConnection(std::string_view connectionId, std::string_view reason);
+    ruvia::task<void> expireDerived(std::string deviceId, std::string connectionId, std::optional<std::uint64_t> revision);
+    void protocolDue(std::string connectionId, std::uint64_t token);
+
+    ruvia::redis_executor redis_;
+    common::UuidV7State& uuidState_;
+    const common::WorkerIdentity& identity_;
+    std::string group_;
+    ruvia::task_group& scope_;
+    TcpTransport& tcp_;
+    TargetLeaseManager& targets_;
+    ProtocolEngine engine_;
+    ConnectionRegistry connections_;
+    RouteRegistry routes_;
+    CollectorPacketProcessor packets_;
+    CollectorCommandProcessor commands_;
+    CollectorDerivedProcessor derived_;
+    SessionDeadlines deadlines_;
+    IngressQueue ingress_;
+    std::map<std::string, EgressLogContext, std::less<>> debugPendingSends_;
+    bool stopping_ = false;
+};
+
+} // namespace service::collector

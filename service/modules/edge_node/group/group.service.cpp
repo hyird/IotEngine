@@ -11,11 +11,11 @@
 #include "service/common/database/expression.h"
 #include "service/common/http/http.h"
 #include "service/common/types/uuid.h"
+#include "service/infra/worker/uuid_v7.h"
 #include "service/modules/edge_node/access/access.service.h"
 #include "service/modules/edge_node/edge_node.entity.h"
 #include "service/modules/edge_node/expression.internal.h"
 #include "service/modules/system/outbox/outbox.service.h"
-#include "service/utils/uuid.h"
 
 namespace service::edge_node {
 
@@ -101,7 +101,7 @@ ruvia::task<void> EdgeGroupService::createGroup(service::middleware::RequestCont
     const auto remark = body.get<"remark">()
         ? std::string(body.get<"remark">()->view())
         : std::string{};
-    const auto groupId = service::utils::nextUuid(c.worker_state<service::common::UuidV7State>());
+    const auto groupId = service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>());
     const std::array<std::string_view, 7> queryColumns{ entities::EdgeNodeGroupEntity::column_name<"id">(), entities::EdgeNodeGroupEntity::column_name<"name">(), entities::EdgeNodeGroupEntity::column_name<"parent_id">(), entities::EdgeNodeGroupEntity::column_name<"status">(), entities::EdgeNodeGroupEntity::column_name<"sort_order">(), entities::EdgeNodeGroupEntity::column_name<"remark">(), entities::EdgeNodeGroupEntity::column_name<"created_by">() };
     auto queryBuilder = db(c).repository<entities::EdgeNodeGroupEntity>().insert_builder();
     ruvia::db_values_builder queryValues(queryColumns);

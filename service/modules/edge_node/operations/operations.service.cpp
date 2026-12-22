@@ -16,11 +16,11 @@
 #include <ruvia/worker_timer.h>
 
 #include "service/common/edge/edge.message.h"
-#include "service/common/edge/edge.port.h"
+#include "service/common/edge/operations.port.h"
 #include "service/common/http/http.h"
 #include "service/common/live/live.port.h"
-#include "service/utils/log.h"
-#include "service/utils/worker_task.h"
+#include "service/infra/logging/log.h"
+#include "service/infra/worker/wake.h"
 
 namespace service::edge_node {
 
@@ -33,7 +33,7 @@ ruvia::task<void> EdgeOperationService::queueControl(service::middleware::Reques
     if (!request.SerializeToString(&requestPayload)) {
         service::common::fail(17010, "边缘命令编码失败", 500);
     }
-    co_await service::common::requirePort<service::common::EdgeControlPort>(context, "Edge control port is not registered")
+    co_await service::common::requirePort<service::common::EdgeNodePort>(context, "Edge operation port is not registered")
         .executeNodeOperation(service::common::connectionContext(context), operation, nodeId, requestPayload);
 }
 
@@ -46,8 +46,8 @@ ruvia::task<std::optional<entities::NodeResultRecord>> EdgeOperationService::req
         throw std::runtime_error("edge node result watcher requires the Worker live port");
     }
     const ruvia::operation_deadline deadline{ std::chrono::seconds(10) };
-    service::utils::WorkerWake wake(c.worker());
-    service::utils::WorkerWake confirmWake(c.worker());
+    service::infra::WakeLatch wake(c.worker());
+    service::infra::WakeLatch confirmWake(c.worker());
     const auto watcher = hub->watch(
         std::vector<std::string>{ key },
         [&wake](std::string_view, std::string_view) {

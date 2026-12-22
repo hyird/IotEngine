@@ -18,14 +18,15 @@
 #include "service/modules/alert/alert.tables.entity.h"
 #include "service/modules/alert/listing/listing.internal.h"
 #include "service/modules/alert/validation/validation.internal.h"
-#include "service/modules/device/access/access.service.h"
 #include "service/modules/device/device.tables.entity.h"
+#include "service/modules/device_access/device_access.service.h"
 #include "service/modules/system/outbox/outbox.service.h"
 
 namespace service::alert {
 
 namespace {
 
+using service::middleware::LiveCollection;
 using Type = ruvia::db_data_type;
 using Record = entities::OpenAlertRecordEntity;
 using Rule = entities::AlertRuleEntity;
@@ -69,6 +70,13 @@ ruvia::db_query recordListing() {
     return listed;
 }
 
+ruvia::db_query recordSnapshots() {
+    ruvia::db_query snapshots;
+    snapshots.select({ Record::column<"id">("listed").to_expr(), Record::column<"triggered_at">("listed").to_expr(), listing::fieldJson(kRecordFields).cast(Type::text).as("json") })
+        .from("listed");
+    return snapshots;
+}
+
 auto activeDevices(service::middleware::RequestContext& c, const ruvia::db_predicate& matches) {
     auto lookup = db(c).repository<Record>().query_builder();
     lookup.select({ { "device_id", Record::column<"device_id">().to_expr().cast(Type::text) } })
@@ -94,12 +102,40 @@ ruvia::task<bool> acknowledgeActive(service::middleware::RequestContext& c, cons
 
 } // namespace
 
-ruvia::task<std::string> AlertRecordService::page(service::middleware::RequestContext& c, const AlertListQuery& parameters) {
+ruvia::task<AlertRecordPage> AlertRecordService::page(service::middleware::RequestContext& c, const AlertListQuery& parameters) {
     const auto actor = co_await service::device::DeviceAccessService::actor(c, c.userId);
-    co_return co_await listing::pageResult(c, parameters, recordFilter(parameters, !actor.superadmin), recordListing(), kRecordFields, Record::column_name<"triggered_at">(), actor.superadmin ? nullptr : &actor);
+    auto query = db(c).repository<Record>().query_builder("counted");
+    if (!actor.superadmin) {
+        service::device::DeviceAccessService::addScopedDevicesCtes(query, actor);
+    }
+    // The count survives even when OFFSET skips every row. Only real records seed the cache.
+    query.with("filtered", recordFilter(parameters, !actor.superadmin))
+        .with("counted", listing::countRows())
+        .with("page_rows", listing::pageRows(parameters, Record::column_name<"triggered_at">()))
+        .with("listed", recordListing())
+        .with("snapshots", recordSnapshots())
+        .from_cte("counted")
+        .join_cte(ruvia::db_join_type::left, "snapshots", "snapshot", Record::column<"id">("snapshot").is_not_null())
+        .select({ { "total", ruvia::db_expr::table_column("counted", "total") }, { "id", Record::column<"id">("snapshot").to_expr() }, { "json", ruvia::db_expr::table_column("snapshot", "json") } })
+        .order_by(Record::column<"triggered_at">("snapshot").desc())
+        .add_order_by(Record::column<"id">("snapshot").desc());
+
+    auto rows = co_await query.get_many<entities::AlertPageRow>();
+    AlertRecordPage page;
+    page.total = rows.front().get<"total">();
+    if (rows.front().has_value<"id">()) {
+        page.rows.reserve(rows.size());
+        page.visibleIds.reserve(rows.size());
+        for (auto& row : rows) {
+            const auto& id = row.get<"id">();
+            page.visibleIds.push_back(id);
+            page.rows.push_back({ id.to_string(), std::move(row).take<"json">() });
+        }
+    }
+    co_return page;
 }
 
-ruvia::task<std::vector<AlertRecordRow>> AlertRecordService::rows(
+ruvia::task<std::vector<LiveCollection::Row>> AlertRecordService::rows(
     service::middleware::RequestContext& c,
     const AlertListQuery& parameters,
     const AlertRecordChanges& changes,
@@ -107,7 +143,7 @@ ruvia::task<std::vector<AlertRecordRow>> AlertRecordService::rows(
 ) {
     const auto actor = co_await service::device::DeviceAccessService::actor(c, c.userId);
     const auto& [records, rules, devices] = changes;
-    std::vector<AlertRecordRow> result;
+    std::vector<LiveCollection::Row> result;
     auto filtered = recordFilter(parameters, !actor.superadmin);
     const auto id = Record::column<"id">("record");
     ruvia::db_predicate matches;
@@ -128,14 +164,15 @@ ruvia::task<std::vector<AlertRecordRow>> AlertRecordService::rows(
         co_return result;
     }
     filtered.and_where(matches);
-    auto rowsBuilder = db(c).repository<Record>().query_builder("listed");
+    auto rowsBuilder = db(c).repository<Record>().query_builder("snapshots");
     if (!actor.superadmin) {
         service::device::DeviceAccessService::addScopedDevicesCtes(rowsBuilder, actor);
     }
     rowsBuilder.with("page_rows", filtered)
         .with("listed", recordListing())
-        .select({ { "id", ruvia::db_expr::column("id").cast(Type::text) }, { "json", ruvia::db_expr(listing::fieldJson(kRecordFields)).cast(Type::text) } })
-        .from_cte("listed");
+        .with("snapshots", recordSnapshots())
+        .select({ { "id", ruvia::db_expr::column("id").cast(Type::text) }, { "json", ruvia::db_expr::column("json") } })
+        .from_cte("snapshots");
 
     auto rows = co_await rowsBuilder.get_many<entities::AlertRecordSnapshot>();
     result.reserve(rows.size());

@@ -18,11 +18,11 @@
 #include "service/common/http/http.h"
 #include "service/common/types/uuid.h"
 #include "service/common/worker/identity.h"
+#include "service/infra/worker/uuid_v7.h"
 #include "service/modules/edge_node/access/access.service.h"
 #include "service/modules/edge_node/edge_node.entity.h"
 #include "service/modules/edge_node/expression.internal.h"
 #include "service/modules/edge_node/operations/operations.service.h"
-#include "service/utils/uuid.h"
 
 namespace service::edge_node {
 
@@ -62,7 +62,7 @@ ruvia::task<module_pb::ModbusGatewayResult> requestGateway(service::middleware::
     if (!co_await redis(c).get(service::message::edge::sessionKey(nodeId))) {
         service::common::fail(17019, "节点当前离线", 409);
     }
-    const auto requestId = service::utils::nextUuid(c.worker_state<service::common::UuidV7State>());
+    const auto requestId = service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>());
     std::uint8_t bytes[16]{};
     if (!service::common::uuidBytes(requestId, bytes)) {
         service::common::fail(17025, "网关请求 ID 无效", 500);

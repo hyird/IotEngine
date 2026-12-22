@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test';
+import { mqttPayload } from '../../../web/pages/open_access/mqtt/mqtt_form';
 import { mqttSaveSchema } from '../../../web/pages/open_access/open_access.schema';
 
 const valid = {
@@ -20,6 +21,16 @@ describe('开放接入 MQTT 配置', () => {
             expect(mqttSaveSchema.parse({ ...valid, brokerUrl }).password).toBeUndefined();
         }
         expect(mqttSaveSchema.parse({ ...valid, password: null }).password).toBeNull();
+    });
+    test('编辑时留空保留密码，显式清除优先于输入的新密码', () => {
+        const fields = mqttSaveSchema.parse({ ...valid, username: 'publisher' });
+        const unchanged = mqttPayload({ ...fields, password: '', clearPassword: false });
+        expect(JSON.parse(JSON.stringify(unchanged))).not.toHaveProperty('password');
+        expect(unchanged).not.toHaveProperty('clearPassword');
+        expect(mqttPayload({ ...fields, password: 'replacement' }).password).toBe('replacement');
+        const cleared = mqttPayload({ ...fields, password: 'replacement', clearPassword: true });
+        expect(cleared.password).toBeNull();
+        expect(cleared).not.toHaveProperty('clearPassword');
     });
     test('拒绝地址中夹带凭据、路径、查询和无效端口', () => {
         for (const brokerUrl of [

@@ -10,7 +10,7 @@
 
 #include "service/middleware/request_context.h"
 #include "service/modules/alert/alert.types.h"
-#include "service/modules/device/access/access.service.h"
+#include "service/modules/device_access/device_access.service.h"
 
 namespace service::alert::listing {
 
@@ -21,6 +21,9 @@ void appendTextFilter(const std::optional<ruvia::model_string>& value, ruvia::db
 void appendUuidFilter(const std::optional<ruvia::model_string>& value, std::string_view parameter, ruvia::db_query& query, const ruvia::db_expr& column);
 
 ruvia::db_expr fieldJson(std::span<const std::string_view> fields);
+
+ruvia::db_query countRows();
+ruvia::db_query pageRows(const AlertListQuery& parameters, std::string_view timeColumn);
 
 ruvia::task<std::string> pageResult(
     service::middleware::RequestContext& c,

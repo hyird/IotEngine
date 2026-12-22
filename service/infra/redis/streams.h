@@ -1,0 +1,466 @@
+#pragma once
+
+#include <algorithm>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <exception>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include <ruvia/operation_options.h>
+#include <ruvia/redis_executor.h>
+#include <ruvia/stop_token.h>
+#include <ruvia/task.h>
+
+#include "service/common/messaging/redis_scope.h"
+#include "service/common/messaging/stream.h"
+#include "service/infra/logging/log.h"
+#include "service/infra/redis/commands.h"
+#include "service/infra/worker/wake.h"
+
+namespace service::infra::redis {
+
+// ---- 消费组 / 读取 ----
+
+inline constexpr std::string_view kEnsureGroupScript = R"lua(
+local result = redis.pcall('XGROUP', 'CREATE', KEYS[1], ARGV[1], '0', 'MKSTREAM')
+local created = 1
+if type(result) == 'table' and result.err then
+  if string.sub(result.err, 1, 9) ~= 'BUSYGROUP' then return redis.error_reply(result.err) end
+  created = 0
+end
+if ARGV[2] ~= '' and redis.call('EXPIRE', KEYS[1], ARGV[2]) ~= 1 then
+  return redis.error_reply('consumer stream expiry was not applied')
+end
+return created
+)lua";
+
+inline constexpr std::string_view kEnsurePresentGroupScript = R"lua(
+if redis.call('EXISTS', KEYS[1]) == 0 then return 0 end
+local result = redis.pcall('XGROUP', 'CREATE', KEYS[1], ARGV[1], '0')
+if type(result) == 'table' and result.err then
+  if string.sub(result.err, 1, 9) == 'BUSYGROUP' then return 1 end
+  return redis.error_reply(result.err)
+end
+return 1
+)lua";
+
+template <typename Redis>
+ruvia::task<void> ensureGroup(const Redis& redis, std::string_view stream, std::string_view group, std::optional<std::chrono::seconds> streamTtl = std::nullopt) {
+    if (streamTtl && streamTtl->count() <= 0) {
+        throw std::invalid_argument("consumer stream expiry must be positive");
+    }
+    const auto ttl = streamTtl ? std::to_string(streamTtl->count()) : std::string{};
+    const std::string_view keys[]{ stream };
+    const std::string_view arguments[]{ group, ttl };
+    static const ruvia::redis_script script{ kEnsureGroupScript };
+    const auto reply = co_await redis.eval_script(script, keys, arguments);
+    if (reply.kind() != ruvia::redis_value::kind_type::integer) {
+        throwReplyError("XGROUP CREATE", reply);
+    }
+}
+
+// A discovered stream may disappear while recovery is being prepared.  Create
+// its consumer group only when the stream still exists; this keeps recovery
+// from resurrecting a stream that was already drained and removed.
+template <typename Redis>
+ruvia::task<bool> ensureGroupIfPresent(const Redis& redis, std::string_view stream, std::string_view group) {
+    const std::string_view keys[]{ stream };
+    const std::string_view arguments[]{ group };
+    static const ruvia::redis_script script{ kEnsurePresentGroupScript };
+    const auto reply = co_await redis.eval_script(script, keys, arguments);
+    if (reply.kind() != ruvia::redis_value::kind_type::integer) {
+        throwReplyError("XGROUP CREATE discovered stream", reply);
+    }
+    co_return reply.integer() != 0;
+}
+
+struct StreamBatch final {
+    std::string stream;
+    std::vector<service::message::StreamMessage> messages;
+};
+
+// Parses an XREAD/XREADGROUP array reply; a null reply is an empty batch list.
+inline std::vector<StreamBatch> parseStreamBatches(std::string_view operation, const ruvia::redis_value& reply) {
+    std::vector<StreamBatch> batches;
+    if (reply.is_null()) {
+        return batches;
+    }
+    if (reply.kind() != ruvia::redis_value::kind_type::array) {
+        throwReplyError(operation, reply);
+    }
+    for (const auto& streamReply : reply.array()) {
+        if (streamReply.kind() != ruvia::redis_value::kind_type::array ||
+            streamReply.array().size() != 2) {
+            continue;
+        }
+        const auto& streamName = streamReply.array()[0];
+        const auto& entries = streamReply.array()[1];
+        if (!streamName.is_string() ||
+            entries.kind() != ruvia::redis_value::kind_type::array) {
+            continue;
+        }
+        StreamBatch batch;
+        batch.stream.assign(streamName.string());
+        batch.messages.reserve(entries.array().size());
+        for (const auto& entry : entries.array()) {
+            if (entry.kind() != ruvia::redis_value::kind_type::array || entry.array().size() != 2) {
+                continue;
+            }
+            const auto& entryId = entry.array()[0];
+            const auto& fieldArray = entry.array()[1];
+            if (!entryId.is_string() ||
+                fieldArray.kind() != ruvia::redis_value::kind_type::array) {
+                continue;
+            }
+            service::message::StreamMessage message;
+            message.id.assign(entryId.string());
+            const auto fieldValues = fieldArray.array();
+            for (std::size_t index = 0; index + 1 < fieldValues.size(); index += 2) {
+                const auto& name = fieldValues[index];
+                const auto& value = fieldValues[index + 1];
+                if (!name.is_string() ||
+                    !value.is_string()) {
+                    continue;
+                }
+                message.fields.push_back(
+                    { std::string(name.string()), std::string(value.string()) }
+                );
+            }
+            batch.messages.push_back(std::move(message));
+        }
+        if (!batch.messages.empty()) {
+            batches.push_back(std::move(batch));
+        }
+    }
+    return batches;
+}
+
+// Id of the newest entry of a stream, or "0-0" when it is empty or absent.
+template <typename Redis>
+ruvia::task<std::string> lastEntryId(const Redis& redis, std::string_view stream) {
+    const auto reply = co_await redis.command("XREVRANGE", stream, "+", "-", "COUNT", "1");
+    if (reply.kind() != ruvia::redis_value::kind_type::array) {
+        throwReplyError("XREVRANGE", reply);
+    }
+    if (reply.array().empty()) {
+        co_return "0-0";
+    }
+    const auto& entry = reply.array().front();
+    if (entry.kind() != ruvia::redis_value::kind_type::array || entry.array().empty() ||
+        !entry.array().front().is_string()) {
+        throwReplyError("XREVRANGE", reply);
+    }
+    co_return std::string(entry.array().front().string());
+}
+
+inline constexpr std::string_view kConsumeGroupScript = R"lua(
+local clock = redis.call('TIME')
+local now = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
+local idle = tonumber(ARGV[4])
+local count = tonumber(ARGV[3])
+local batches = {}
+local function record(offset, entries)
+  local previous = redis.call('ZRANGE', KEYS[offset + 1], 0, 0, 'WITHSCORES')
+  local kept = {}
+  for _, entry in ipairs(entries) do
+    if type(entry[2]) == 'table' then
+      redis.call('ZADD', KEYS[offset + 1], now + idle, entry[1])
+      kept[#kept + 1] = entry
+    else
+      redis.call('XACK', KEYS[offset], ARGV[1], entry[1])
+      redis.call('ZREM', KEYS[offset + 1], entry[1])
+    end
+  end
+  if #kept > 0 then
+    local current = redis.call('ZRANGE', KEYS[offset + 1], 0, 0, 'WITHSCORES')
+    if #current == 2 and (#previous == 0 or current[1] ~= previous[1] or tonumber(current[2]) < tonumber(previous[2])) then
+      redis.call('PUBLISH', KEYS[offset + 2], current[2])
+    end
+    batches[#batches + 1] = {KEYS[offset], kept}
+  end
+end
+if ARGV[6] ~= '1' then
+for offset = 1, #KEYS, 3 do
+  if ARGV[5] == '1' then
+    local cursor = '-'
+    repeat
+      local pending = redis.call('XPENDING', KEYS[offset], ARGV[1], cursor, '+', 128)
+      for _, entry in ipairs(pending) do
+        redis.call('ZADD', KEYS[offset + 1], now + math.max(0, idle - tonumber(entry[3])), entry[1])
+        cursor = '(' .. entry[1]
+      end
+    until #pending < 128
+  end
+  local owned = redis.call('XREADGROUP', 'GROUP', ARGV[1], ARGV[2], 'COUNT', count, 'STREAMS', KEYS[offset], '0')
+  if owned then record(offset, owned[1][2]) end
+end
+if #batches == 0 then
+  for offset = 1, #KEYS, 3 do
+    local due = redis.call('ZRANGEBYSCORE', KEYS[offset + 1], '-inf', now, 'LIMIT', 0, count)
+    local recovered = {}
+    for _, id in ipairs(due) do
+      local claimed = redis.call('XCLAIM', KEYS[offset], ARGV[1], ARGV[2], idle, id)
+      if #claimed > 0 then
+        for _, entry in ipairs(claimed) do recovered[#recovered + 1] = entry end
+      else
+        local pending = redis.call('XPENDING', KEYS[offset], ARGV[1], id, id, 1)
+        if #pending == 0 then
+          redis.call('ZREM', KEYS[offset + 1], id)
+        else
+          redis.call('ZADD', KEYS[offset + 1], now + math.max(1, idle - tonumber(pending[1][3])), id)
+        end
+      end
+    end
+    record(offset, recovered)
+  end
+end
+end
+if #batches == 0 then
+  for offset = 1, #KEYS, 3 do
+    local incoming = redis.call('XREADGROUP', 'GROUP', ARGV[1], ARGV[2], 'COUNT', count, 'STREAMS', KEYS[offset], '>')
+    if incoming then record(offset, incoming[1][2]) end
+  end
+end
+local nearest = false
+for offset = 1, #KEYS, 3 do
+  local ttl = redis.call('PTTL', KEYS[offset])
+  if ttl > 0 then
+    redis.call('PEXPIRE', KEYS[offset + 1], ttl)
+  elseif ttl == -1 then
+    redis.call('PERSIST', KEYS[offset + 1])
+  end
+  local first = redis.call('ZRANGE', KEYS[offset + 1], 0, 0, 'WITHSCORES')
+  if #first == 2 and (not nearest or tonumber(first[2]) < nearest) then nearest = tonumber(first[2]) end
+end
+return {batches, nearest, now}
+)lua";
+
+template <typename Redis>
+ruvia::task<std::vector<StreamBatch>> consumeGroup(
+    const Redis& redis,
+    const service::message::RedisChannelScope& scope,
+    std::span<const std::string> streams,
+    std::string_view group,
+    std::string_view consumer,
+    bool& recovering,
+    WakeLatch& notifications,
+    ruvia::stop_token stop,
+    std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt,
+    std::size_t count = 256,
+    std::chrono::milliseconds minIdle = std::chrono::minutes(1),
+    bool newOnly = false,
+    std::optional<std::chrono::seconds> streamTtl = std::nullopt,
+    const bool* externalWake = nullptr
+) {
+    const auto businessDeadline = deadline ? ruvia::operation_deadline(*deadline) : ruvia::operation_deadline{};
+    std::vector<std::string> storage;
+    storage.reserve(streams.size() * 2);
+    for (const auto& stream : streams) {
+        storage.push_back(service::message::consumer::deadlineKey(stream, group));
+        storage.push_back(service::message::consumer::deadlineChannel(scope, stream, group));
+    }
+    std::vector<std::string_view> keys;
+    keys.reserve(streams.size() * 3);
+    for (std::size_t index = 0; index < streams.size(); ++index) {
+        keys.push_back(streams[index]);
+        keys.push_back(storage[index * 2]);
+        keys.push_back(storage[index * 2 + 1]);
+    }
+    const auto countText = std::to_string(count);
+    const auto idleText = std::to_string(std::max<std::int64_t>(0, minIdle.count()));
+    std::string firstFailure;
+    bool retried = false;
+    while (!stop.stop_requested()) {
+        bool restoreGroups = false;
+        try {
+            const std::string_view arguments[]{ group, consumer, countText, idleText, recovering ? "1" : "0", newOnly ? "1" : "0" };
+            static const ruvia::redis_script script{ kConsumeGroupScript };
+            const auto reply = co_await redis.eval_script(script, keys, arguments);
+            if (reply.kind() != ruvia::redis_value::kind_type::array || reply.array().size() != 3) {
+                throwReplyError("consumer claim/read", reply);
+            }
+            auto batches = parseStreamBatches("consumer claim/read entries", reply.array()[0]);
+            recovering = false;
+            if (!batches.empty()) {
+                co_return batches;
+            }
+            std::optional<std::chrono::milliseconds> wait;
+            if (!newOnly && !reply.array()[1].is_null()) {
+                if (reply.array()[1].kind() != ruvia::redis_value::kind_type::integer ||
+                    reply.array()[2].kind() != ruvia::redis_value::kind_type::integer) {
+                    throwReplyError("consumer pending deadline", reply);
+                }
+                wait = std::chrono::milliseconds(std::max<std::int64_t>(0, reply.array()[1].integer() - reply.array()[2].integer()));
+            }
+            if (businessDeadline.expired() || (externalWake && *externalWake)) {
+                co_return batches;
+            }
+            if (wait && *wait <= std::chrono::milliseconds(0)) {
+                continue;
+            }
+            const auto wakeStatus = co_await notifications.wait({ .timeout_ = businessDeadline.constrained_by(wait).timeout(), .stop_token_ = stop });
+            if (wakeStatus != ruvia::wait_status::value && !stop.stop_requested() &&
+                wakeStatus != ruvia::wait_status::timed_out) {
+                throw std::runtime_error("consumer notification reader closed");
+            }
+            if (externalWake && *externalWake) {
+                co_return batches;
+            }
+        } catch (const ruvia::redis_error& error) {
+            recovering = true;
+            if (retried || error.code() != ruvia::backend_error_code::command_failed || stop.stop_requested()) {
+                if (!firstFailure.empty()) {
+                    LOG_WARN << "Redis consumer retry failed after: " << firstFailure << "; retry: " << error.what();
+                }
+                throw;
+            }
+            firstFailure = error.what();
+            LOG_WARN << "Redis consumer command failed before group recovery: " << firstFailure;
+            retried = true;
+            restoreGroups = true;
+        }
+        if (restoreGroups) {
+            try {
+                for (const auto& stream : streams) {
+                    co_await ensureGroup(redis, stream, group, streamTtl);
+                }
+            } catch (const std::exception& error) {
+                LOG_WARN << "Redis consumer group recovery failed after: " << firstFailure << "; recovery: " << error.what();
+                throw;
+            }
+        }
+    }
+    co_return std::vector<StreamBatch>{};
+}
+
+inline constexpr std::string_view kAcknowledgeScript = R"lua(
+local before = redis.call('ZRANGE', KEYS[2], 0, 0, 'WITHSCORES')
+local acknowledged = redis.call('XACK', KEYS[1], ARGV[1], ARGV[2])
+if redis.call('ZREM', KEYS[2], ARGV[2]) > 0 and #before == 2 then
+  local after = redis.call('ZRANGE', KEYS[2], 0, 0, 'WITHSCORES')
+  if #after == 0 or before[1] ~= after[1] or before[2] ~= after[2] then
+    redis.call('PUBLISH', KEYS[3], after[2] or '')
+  end
+end
+return acknowledged
+)lua";
+
+template <typename Redis>
+ruvia::task<void> acknowledge(const Redis& redis, const service::message::RedisChannelScope& scope, std::string_view stream, std::string_view group, std::string_view id) {
+    const auto pending = service::message::consumer::deadlineKey(stream, group);
+    const auto channel = service::message::consumer::deadlineChannel(scope, stream, group);
+    const std::string_view keys[]{ stream, pending, channel };
+    const std::string_view arguments[]{ group, id };
+    static const ruvia::redis_script script{ kAcknowledgeScript };
+    const auto reply = co_await redis.eval_script(script, keys, arguments);
+    if (reply.kind() != ruvia::redis_value::kind_type::integer) {
+        throwReplyError("XACK", reply);
+    }
+}
+
+inline constexpr std::string_view kAddStreamScript = R"lua(
+local fields = {'MAXLEN', '~', ARGV[1], '*'}
+for index = 2, #ARGV do fields[#fields + 1] = ARGV[index] end
+local id = redis.call('XADD', KEYS[1], unpack(fields))
+redis.call('PUBLISH', KEYS[2], id)
+return id
+)lua";
+
+template <typename Redis>
+ruvia::task<std::string> appendStreamEntry(const Redis& redis, const service::message::RedisChannelScope& scope, std::string_view stream, const std::vector<service::message::StreamField>& fields, std::size_t maxLength = 100000) {
+    if (fields.empty()) {
+        throw std::invalid_argument("Redis Stream message must contain fields");
+    }
+    const auto length = std::to_string(maxLength);
+    const auto channel = service::message::consumer::inputChannel(scope, stream);
+    const std::string_view keys[]{ stream, channel };
+    std::vector<std::string_view> arguments{ length };
+    arguments.reserve(1 + fields.size() * 2);
+    for (const auto& field : fields) {
+        arguments.push_back(field.name);
+        arguments.push_back(field.value);
+    }
+    static const ruvia::redis_script script{ kAddStreamScript };
+    const auto reply = co_await redis.eval_script(script, keys, arguments);
+    if (!reply.is_string()) {
+        throwReplyError("XADD", reply);
+    }
+    co_return std::string(reply.string());
+}
+
+inline constexpr std::string_view kAcknowledgeDeleteScript = R"lua(
+local before = redis.call('ZRANGE', KEYS[2], 0, 0, 'WITHSCORES')
+local acknowledged = redis.call('XACK', KEYS[1], ARGV[1], ARGV[2])
+redis.call('XDEL', KEYS[1], ARGV[2])
+if redis.call('ZREM', KEYS[2], ARGV[2]) > 0 and #before == 2 then
+  local after = redis.call('ZRANGE', KEYS[2], 0, 0, 'WITHSCORES')
+  if #after == 0 or before[1] ~= after[1] or before[2] ~= after[2] then
+    redis.call('PUBLISH', KEYS[3], after[2] or '')
+  end
+end
+return acknowledged
+)lua";
+
+template <typename Redis>
+ruvia::task<void> acknowledgeAndDelete(const Redis& redis, const service::message::RedisChannelScope& scope, std::string_view stream, std::string_view group, std::string_view id) {
+    const auto pending = service::message::consumer::deadlineKey(stream, group);
+    const auto channel = service::message::consumer::deadlineChannel(scope, stream, group);
+    const std::string_view keys[]{ stream, pending, channel };
+    const std::string_view arguments[]{ group, id };
+    static const ruvia::redis_script script{ kAcknowledgeDeleteScript };
+    const auto reply = co_await redis.eval_script(script, keys, arguments);
+    if (reply.kind() != ruvia::redis_value::kind_type::integer) {
+        throwReplyError("XACK/XDEL", reply);
+    }
+}
+
+inline constexpr std::string_view kAcknowledgeDeleteManyScript = R"lua(
+local before = redis.call('ZRANGE', KEYS[2], 0, 0, 'WITHSCORES')
+local ids = {}
+for index = 2, #ARGV do ids[#ids + 1] = ARGV[index] end
+local acknowledged = redis.call('XACK', KEYS[1], ARGV[1], unpack(ids))
+redis.call('XDEL', KEYS[1], unpack(ids))
+if redis.call('ZREM', KEYS[2], unpack(ids)) > 0 and #before == 2 then
+  local after = redis.call('ZRANGE', KEYS[2], 0, 0, 'WITHSCORES')
+  if #after == 0 or before[1] ~= after[1] or before[2] ~= after[2] then
+    redis.call('PUBLISH', KEYS[3], after[2] or '')
+  end
+end
+return acknowledged
+)lua";
+
+template <typename Redis>
+ruvia::task<void> acknowledgeAndDeleteMany(
+    const Redis& redis,
+    const service::message::RedisChannelScope& scope,
+    std::string_view stream,
+    std::string_view group,
+    const std::vector<service::message::StreamMessage>& messages
+) {
+    if (messages.empty()) {
+        co_return;
+    }
+    const auto pending = service::message::consumer::deadlineKey(stream, group);
+    const auto channel = service::message::consumer::deadlineChannel(scope, stream, group);
+    const std::string_view keys[]{ stream, pending, channel };
+    std::vector<std::string_view> arguments;
+    arguments.reserve(messages.size() + 1);
+    arguments.push_back(group);
+    for (const auto& message : messages) {
+        arguments.push_back(message.id);
+    }
+    static const ruvia::redis_script script{ kAcknowledgeDeleteManyScript };
+    const auto reply = co_await redis.eval_script(script, keys, arguments);
+    if (reply.kind() != ruvia::redis_value::kind_type::integer) {
+        throwReplyError("batch XACK/XDEL", reply);
+    }
+}
+
+} // namespace service::infra::redis

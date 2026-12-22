@@ -16,7 +16,7 @@
 #include <ruvia/db_repository.h>
 
 #include "service/common/database/advisory_lock.h"
-#include "service/common/edge/edge.port.h"
+#include "service/common/edge/snapshot.port.h"
 #include "service/common/http/http.h"
 #include "service/common/types/uuid.h"
 #include "service/modules/edge_node/access/access.service.h"

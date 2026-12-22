@@ -39,13 +39,13 @@
 #include "service/features/edge/edge.config.h"
 #include "service/features/edge/session/session.processor.h"
 #include "service/features/live/live.processor.h"
+#include "service/infra/redis/commands.h"
+#include "service/infra/worker/uuid_v7.h"
 #include "service/modules/command/command.tables.entity.h"
 #include "service/modules/device/device.tables.entity.h"
 #include "service/modules/link/link.tables.entity.h"
 #include "service/modules/system/outbox/outbox.tables.entity.h"
 #include "service/utils/hex.h"
-#include "service/utils/redis.h"
-#include "service/utils/uuid.h"
 
 namespace service::command {
 
@@ -123,7 +123,7 @@ ruvia::task<bool> dispatchPendingBatch(const Redis& redis, const message::RedisC
     }
     if (reply.kind() != ruvia::redis_value::kind_type::integer ||
         reply.integer() != static_cast<std::int64_t>(dispatches.size())) {
-        utils::redis::throwValue("dispatch pending command batch", reply);
+        infra::redis::throwReplyError("dispatch pending command batch", reply);
     }
     co_return true;
 }
@@ -138,7 +138,7 @@ ruvia::task<std::optional<DeviceRoute>> deviceRoute(const Redis& redis, const me
     static const ruvia::redis_script script{ persistence::kDeviceRouteReadScript };
     const auto reply = co_await redis.eval_script(script, keys, args);
     if (reply.kind() != ruvia::redis_value::kind_type::array) {
-        utils::redis::throwValue("read device collector route", reply);
+        infra::redis::throwReplyError("read device collector route", reply);
     }
     if (reply.array().size() != 6) {
         co_return std::nullopt;
@@ -380,7 +380,7 @@ class CommandDispatchProcessor final {
             std::vector<std::pair<std::string, std::string>> updatedEvents;
             for (const auto& outcomeItem : outcomes) {
                 if (!outcomeItem.published) {
-                    updatedEvents.emplace_back(outcomeItem.id, service::utils::nextUuid(context.template worker_state<service::common::UuidV7State>()));
+                    updatedEvents.emplace_back(outcomeItem.id, service::infra::nextUuidV7(context.template worker_state<service::common::UuidV7State>()));
                 }
             }
             auto outcomeBuilder = outcomeOperationsUpdate(update, outcomes, publishedOpIds);
@@ -411,7 +411,7 @@ class CommandDispatchProcessor final {
             for (auto& id : expired) {
                 expiredEvents.emplace_back(
                     std::move(id),
-                    service::utils::nextUuid(context.template worker_state<service::common::UuidV7State>())
+                    service::infra::nextUuidV7(context.template worker_state<service::common::UuidV7State>())
                 );
             }
             co_await appendUpdatedEvents(expiry, expiredEvents);
@@ -562,7 +562,7 @@ class CommandResultProcessor final {
                 for (auto updated = co_await outcomeBuilder.template get_scalars<std::string>(); auto& id : updated) {
                     allUpdatedEvents.emplace_back(
                         std::move(id),
-                        service::utils::nextUuid(context.template worker_state<service::common::UuidV7State>())
+                        service::infra::nextUuidV7(context.template worker_state<service::common::UuidV7State>())
                     );
                 }
                 cursorWave.swap(nextWave);
@@ -747,7 +747,7 @@ class CommandSubmitter final {
         auto& uuidState = context.template worker_state<service::common::UuidV7State>();
         const auto prepared = co_await (edgeDevice ? enqueueEdgeDevice(uuidState, context.template worker_state<service::edge::config::PlatformIdentity>().id, submission.deviceId, std::move(requested), edge->template get<"edge_node_id">(), edge->template get<"remote_control">(), transaction, prefetched) : compileCollectorDevice(uuidState, submission.deviceId, std::move(requested), transaction, submission.mqttMessageId, prefetched));
 
-        const auto requestId = service::utils::nextUuid(uuidState);
+        const auto requestId = service::infra::nextUuidV7(uuidState);
         const std::array<std::string_view, 5> requestColumns{ Request::column<"id">().name(), Request::column<"actor">().name(), Request::column<"idempotency_key">().name(), Request::column<"device_id">().name(), Request::column<"payload">().name() };
         ruvia::db_values_builder requestValues(requestColumns);
         requestValues.row({ (ruvia::db_expr::value(requestId)).cast(Type::uuid), ruvia::db_expr::value(submission.actor), (ruvia::db_expr::value(submission.idempotencyKey)).cast(Type::uuid), (ruvia::db_expr::value(submission.deviceId)).cast(Type::uuid), (ruvia::db_expr::value(requestPayload)).cast(Type::jsonb) });

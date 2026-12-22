@@ -26,6 +26,9 @@ void ComponentLifecycle::start() {
     std::unordered_set<std::string_view> ready;
     try {
         started_.reserve(components_.size());
+        for (const auto& component : components_) {
+            observability_.setComponentStatus(component.name, observability::ComponentState::Starting);
+        }
         while (started_.size() != components_.size()) {
             bool progressed = false;
             for (auto& component : components_) {
@@ -42,13 +45,14 @@ void ComponentLifecycle::start() {
                 if (!dependenciesReady) {
                     continue;
                 }
-                observability_.setComponentStatus(component.name, observability::ComponentState::Starting);
                 component.start();
                 started_.push_back(&component);
                 if (phase_ == Phase::Stopping) {
                     throw std::runtime_error("stop requested during component startup");
                 }
-                observability_.setComponentStatus(component.name, observability::ComponentState::Ready);
+                if (!observability_.markComponentReady(component.name)) {
+                    throw std::runtime_error("component failed during startup: " + component.name);
+                }
                 ready.insert(component.name);
                 progressed = true;
             }

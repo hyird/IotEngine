@@ -16,9 +16,9 @@
 #include "service/common/messaging/stream.h"
 #include "service/common/types/uuid.h"
 #include "service/common/worker/identity.h"
-#include "service/utils/log.h"
-#include "service/utils/redis.h"
-#include "service/utils/uuid.h"
+#include "service/infra/logging/log.h"
+#include "service/infra/redis/commands.h"
+#include "service/infra/worker/uuid_v7.h"
 
 namespace service::live {
 
@@ -88,7 +88,7 @@ ruvia::task<void> publish(const Redis& redis, const service::message::RedisChann
     static const ruvia::redis_script script{ kPublishChangeScript };
     const auto reply = co_await redis.eval_script(script, keys, args);
     if (reply.kind() != ruvia::redis_value::kind_type::integer) {
-        service::utils::redis::throwValue("publish live change", reply);
+        service::infra::redis::throwReplyError("publish live change", reply);
     }
 }
 
@@ -122,7 +122,7 @@ ruvia::task<void> relayConfiguration(Context& context, std::string_view entryId,
         auto stream = service::message::configStream(index, identity.instanceId);
         keys.push_back(stream);
         keys.push_back(service::message::consumer::inputChannel(identity.channels, stream));
-        args.push_back(service::utils::nextUuid(context.template worker_state<service::common::UuidV7State>()));
+        args.push_back(service::infra::nextUuidV7(context.template worker_state<service::common::UuidV7State>()));
         args.push_back(std::to_string(index));
     }
     const std::vector<std::string_view> keyViews(keys.begin(), keys.end());
@@ -130,7 +130,7 @@ ruvia::task<void> relayConfiguration(Context& context, std::string_view entryId,
     static const ruvia::redis_script script{ kRelayConfigurationScript };
     const auto reply = co_await redis(context).eval_script(script, keyViews, argViews);
     if (reply.kind() != ruvia::redis_value::kind_type::integer) {
-        service::utils::redis::throwValue("relay collector configuration", reply);
+        service::infra::redis::throwReplyError("relay collector configuration", reply);
     }
 }
 

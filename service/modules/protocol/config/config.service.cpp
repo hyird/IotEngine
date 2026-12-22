@@ -14,13 +14,13 @@
 #include "service/common/database/expression.h"
 #include "service/common/http/http.h"
 #include "service/common/types/uuid.h"
+#include "service/infra/worker/uuid_v7.h"
 #include "service/modules/device/device.tables.entity.h"
 #include "service/modules/protocol/config/bindings.internal.h"
 #include "service/modules/protocol/config/write.internal.h"
 #include "service/modules/protocol/external_io/external_io.service.h"
 #include "service/modules/protocol/protocol.tables.entity.h"
 #include "service/modules/system/outbox/outbox.service.h"
-#include "service/utils/uuid.h"
 
 namespace service::protocol {
 
@@ -66,7 +66,7 @@ ruvia::task<void> ProtocolConfigService::create(service::middleware::RequestCont
     }
     internal::validateNewConfig(c, protocol, *body.get<"config">());
     co_await ensureNameAvailable(c, name, std::nullopt);
-    const auto id = service::utils::nextUuid(c.worker_state<service::common::UuidV7State>());
+    const auto id = service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>());
     const auto& config = body.get<"config">();
     const auto& remark = body.get<"remark">();
     const bool enabled = body.get<"enabled">().value_or(true);
@@ -85,7 +85,7 @@ ruvia::task<void> ProtocolConfigService::create(service::middleware::RequestCont
             configuration.set_null<"remark">();
         }
         (void)co_await transaction.repository<entities::ProtocolConfigEntity>().insert(configuration);
-        co_await service::system::OutboxService::enqueueConfigEvent(transaction, "protocol", "created", id, service::utils::nextUuid(c.worker_state<service::common::UuidV7State>()));
+        co_await service::system::OutboxService::enqueueConfigEvent(transaction, "protocol", "created", id, service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>()));
     });
     co_await service::system::OutboxService::notifyCommitted(c);
 }
@@ -154,7 +154,7 @@ ruvia::task<void> ProtocolConfigService::remove(service::middleware::RequestCont
             service::common::database::activeId<entities::ProtocolConfigEntity>(id),
             deletionChanges
         );
-        co_await service::system::OutboxService::enqueueConfigEvent(transaction, "protocol", "deleted", id, service::utils::nextUuid(c.worker_state<service::common::UuidV7State>()));
+        co_await service::system::OutboxService::enqueueConfigEvent(transaction, "protocol", "deleted", id, service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>()));
     });
     co_await service::system::OutboxService::notifyCommitted(c);
 }

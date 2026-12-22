@@ -1,15 +1,22 @@
 #include "service/middleware/live/live.collection.h"
 
+#include <utility>
+
+#include <ruvia/model_json.h>
+
 #include "service/middleware/live/live.channel.h"
 #include "service/utils/json.h"
 
 namespace service::middleware {
 
+namespace {
+constexpr std::string_view kDataPrefix = R"({"code":0,"message":"ok","data":)";
+}
+
 std::string dataJson(std::string_view value) {
-    constexpr std::string_view prefix = R"({"code":0,"message":"ok","data":)";
     std::string result;
-    result.reserve(prefix.size() + value.size() + 1);
-    result.append(prefix).append(value).push_back('}');
+    result.reserve(kDataPrefix.size() + value.size() + 1);
+    result.append(kDataPrefix).append(value).push_back('}');
     return result;
 }
 
@@ -43,6 +50,38 @@ void LiveCollection::assign(const std::vector<Row>& rows) {
     for (const auto& row : rows) {
         visible_.insert_or_assign(row.id, row.json);
     }
+}
+
+std::string LiveCollection::assignPage(std::vector<Row> rows, std::int64_t total, std::optional<Pagination> pagination) {
+    std::size_t capacity = kDataPrefix.size() + 160;
+    for (const auto& row : rows) {
+        capacity += row.json.size() + 1;
+    }
+    std::string result;
+    result.reserve(capacity);
+    result.append(kDataPrefix).append(R"({"list":[)");
+    decltype(visible_) next;
+    for (auto& row : rows) {
+        if (!next.empty()) {
+            result.push_back(',');
+        }
+        result.append(row.json);
+        next.insert_or_assign(std::move(row.id), std::move(row.json));
+    }
+    result.append(R"(],"total":)");
+    ruvia::append_json(result, total);
+    if (pagination) {
+        const auto [page, pageSize] = *pagination;
+        result.append(R"(,"page":)");
+        ruvia::append_json(result, page);
+        result.append(R"(,"pageSize":)");
+        ruvia::append_json(result, pageSize);
+        result.append(R"(,"totalPages":)");
+        ruvia::append_json(result, total / pageSize + (total % pageSize != 0));
+    }
+    result.append("}}");
+    visible_.swap(next);
+    return result;
 }
 
 bool LiveCollection::contains(std::string_view id) const {

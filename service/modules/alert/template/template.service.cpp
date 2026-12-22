@@ -14,19 +14,19 @@
 
 #include "service/common/http/http.h"
 #include "service/common/types/uuid.h"
+#include "service/infra/worker/uuid_v7.h"
 #include "service/modules/alert/alert.entity.h"
 #include "service/modules/alert/alert.error.h"
 #include "service/modules/alert/alert.tables.entity.h"
 #include "service/modules/alert/listing/listing.internal.h"
 #include "service/modules/alert/rule/rule.internal.h"
 #include "service/modules/alert/validation/validation.internal.h"
-#include "service/modules/device/access/access.service.h"
 #include "service/modules/device/device.tables.entity.h"
+#include "service/modules/device_access/device_access.service.h"
 #include "service/modules/protocol/protocol.tables.entity.h"
 #include "service/modules/system/auth/auth.service.h"
 #include "service/modules/system/outbox/outbox.service.h"
 #include "service/utils/text.h"
-#include "service/utils/uuid.h"
 
 namespace service::alert {
 
@@ -69,7 +69,7 @@ ruvia::task<void> ensureTemplateName(service::middleware::RequestContext& c, std
 }
 
 void validateTemplate(const TemplateInput& input) {
-    alertRequest::validateConditions(input.get<"conditions">().view());
+    alertRequest::validateConditions(input.get<"conditions">());
     if (const auto& protocols = input.get<"applicableProtocols">(); protocols && !protocols->is_array()) {
         service::common::fail(kInvalidRequestErrorCode, "applicable_protocols 必须是数组", 400);
     }
@@ -139,7 +139,7 @@ ruvia::task<void> AlertTemplateService::create(service::middleware::RequestConte
     if (!input.get<"protocolConfigId">().view().empty()) {
         co_await ensureProtocolConfig(c, input.get<"protocolConfigId">().view());
     }
-    const auto id = service::utils::nextUuid(c.worker_state<service::common::UuidV7State>());
+    const auto id = service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>());
     constexpr std::array<std::string_view, 13> queryColumns{
         Template::column_name<"id">(),
         Template::column_name<"name">(),

@@ -27,18 +27,18 @@
 #include "service/common/telemetry/telemetry.message.h"
 #include "service/common/types/timestamp.h"
 #include "service/common/types/uuid.h"
+#include "service/infra/worker/uuid_v7.h"
 #include "service/modules/command/command.tables.entity.h"
-#include "service/modules/device/access/access.service.h"
 #include "service/modules/device/device.error.h"
 #include "service/modules/device/device.tables.entity.h"
 #include "service/modules/device/device.types.h"
+#include "service/modules/device_access/device_access.service.h"
 #include "service/modules/protocol/protocol.tables.entity.h"
 #include "service/modules/sync/sync.entity.h"
 #include "service/modules/sync/sync.error.h"
 #include "service/modules/system/auth/auth.service.h"
 #include "service/utils/expression.h"
 #include "service/utils/text.h"
-#include "service/utils/uuid.h"
 
 namespace service::sync {
 
@@ -493,7 +493,7 @@ ruvia::task<ruvia::model_boxed_array<SyncPointDto>> SyncRuleService::points(serv
 
 ruvia::task<void> SyncRuleService::create(service::middleware::RequestContext& c, const SyncRuleInput& input) {
     const auto rule = co_await validated(c, input);
-    const auto id = service::utils::nextUuid(c.worker_state<service::common::UuidV7State>());
+    const auto id = service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>());
     co_await db(c).in_transaction([&c, &rule, &id](ruvia::db_transaction& transaction) -> ruvia::task<void> {
         co_await ensureConsistent(transaction, rule, std::nullopt);
         const std::array<std::string_view, 12> columns{ Rule::column_name<"id">(), Rule::column_name<"name">(), Rule::column_name<"source_device_id">(), Rule::column_name<"source_point_id">(), Rule::column_name<"target_device_id">(), Rule::column_name<"target_point_id">(), Rule::column_name<"expression">(), Rule::column_name<"deadband">(), Rule::column_name<"lower_limit">(), Rule::column_name<"upper_limit">(), Rule::column_name<"status">(), Rule::column_name<"created_by">() };

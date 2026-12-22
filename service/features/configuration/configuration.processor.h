@@ -39,13 +39,14 @@
 #include "service/features/live/live.processor.h"
 #include "service/features/messaging/messaging.processor.h"
 #include "service/features/messaging/messaging.transport.h"
+#include "service/infra/redis/commands.h"
+#include "service/infra/redis/startup_barrier.h"
+#include "service/infra/redis/streams.h"
+#include "service/infra/worker/uuid_v7.h"
 #include "service/modules/device/device.tables.entity.h"
 #include "service/modules/edge_node/edge_node.tables.entity.h"
 #include "service/modules/link/link.tables.entity.h"
 #include "service/modules/protocol/protocol.tables.entity.h"
-#include "service/utils/redis.h"
-#include "service/utils/startup.h"
-#include "service/utils/uuid.h"
 
 namespace service::configuration {
 
@@ -284,7 +285,7 @@ class ConfigurationProcessor final {
     template <typename Context>
     static ruvia::task<void> initialize(Context& context) {
         const auto& identity = context.template worker_state<std::optional<service::common::WorkerIdentity>>().value();
-        co_await service::utils::initializeOnce(
+        co_await service::infra::initializeOncePerInstance(
             context,
             identity.channels,
             "iot:v3:startup:configuration:" + identity.instanceId,
@@ -330,7 +331,7 @@ class ConfigurationProcessor final {
             if (generation.value() == *active) {
                 continue;
             }
-            const auto createdAt = service::utils::redis::deadlineScore(generation.score());
+            const auto createdAt = service::infra::redis::deadlineScore(generation.score());
             constexpr auto grace = service::collector::config::kSnapshotGraceMilliseconds;
             if (createdAt > (std::numeric_limits<std::int64_t>::max)() - grace) {
                 throw std::runtime_error("invalid runtime snapshot deadline");
@@ -362,7 +363,7 @@ class ConfigurationProcessor final {
         }
         if (deviceChanged) {
             const std::vector<service::message::StreamField> fields{ { "aggregate", "device" } };
-            (void)co_await service::utils::redis::add(
+            (void)co_await service::infra::redis::appendStreamEntry(
                 redis(context),
                 context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels,
                 service::message::alert::kMetadataChangesStream,

@@ -26,7 +26,6 @@
 #include <ruvia/web_worker.h>
 
 #include "service/common/database/advisory_lock.h"
-#include "service/features/edge/edge.entity.h"
 #include "service/features/edge/edge.protocol.h"
 #include "service/features/edge/gateway/gateway.entity.h"
 #include "service/features/edge/gateway/gateway.types.h"

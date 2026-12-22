@@ -7,8 +7,8 @@
 #include <string_view>
 #include <vector>
 
-#include "service/features/edge/edge.config.h"
-#include "service/features/edge/edge.processor.h"
+#include "service/features/edge/config_snapshot/revision.processor.h"
+#include "service/features/edge/edge.protocol.h"
 
 #include "tests/fixtures/database/database.fixture.h"
 

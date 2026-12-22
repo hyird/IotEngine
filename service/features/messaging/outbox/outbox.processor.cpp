@@ -29,7 +29,7 @@
 #include "service/common/access/access.message.h"
 #include "service/common/configuration/configuration.message.h"
 #include "service/common/database/advisory_lock.h"
-#include "service/common/edge/edge.port.h"
+#include "service/common/edge/snapshot.port.h"
 #include "service/common/live/live.message.h"
 #include "service/common/messaging/envelope.h"
 #include "service/common/messaging/redis_scope.h"
@@ -46,9 +46,11 @@
 #include "service/features/messaging/messaging.transport.h"
 #include "service/features/observability/observability.processor.h"
 #include "service/features/packet_log/expiry/expiry.processor.h"
+#include "service/infra/logging/log.h"
+#include "service/infra/redis/commands.h"
+#include "service/infra/redis/streams.h"
+#include "service/infra/worker/uuid_v7.h"
 #include "service/modules/system/outbox/outbox.tables.entity.h"
-#include "service/utils/log.h"
-#include "service/utils/uuid.h"
 
 namespace service::messaging::outbox {
 namespace {
@@ -92,7 +94,7 @@ ruvia::task<void> publishConfigEnvelope(
     // Every Worker owns its catalog. Each destination occupies one stable retry slot.
     const auto catalogStart = static_cast<std::size_t>(runtimeChange);
     const auto catalogEnd = catalogStart + (webhookChange ? serviceWorkerCount : 0);
-    (void)co_await service::utils::redis::evalShaPipeline(
+    (void)co_await service::infra::redis::evalShaPipeline(
         redis,
         service::messaging::stream::kAddStreamScript,
         "publish config change",
@@ -231,7 +233,7 @@ ruvia::task<void> publishEvent(ruvia::web_worker_context& context, const persist
             }
         );
         if (!reply.is_null() && !reply.is_string()) {
-            service::utils::redis::throwValue("publish open-access event", reply);
+            service::infra::redis::throwReplyError("publish open-access event", reply);
         }
         co_await service::messaging::stream::publishWake(ruvia::redis(context), identity.channels, service::message::wake::kCommandDispatch);
     } else {
@@ -260,7 +262,7 @@ ruvia::task<std::optional<std::chrono::steady_clock::time_point>> OutboxProcesso
 
 ruvia::task<bool> OutboxProcessor::dispatch(ruvia::web_worker_context& context, Lane lane, ruvia::stop_token stop) {
     auto database = ruvia::db(context);
-    const auto claimId = service::utils::nextUuid(context.worker_state<service::common::UuidV7State>());
+    const auto claimId = service::infra::nextUuidV7(context.worker_state<service::common::UuidV7State>());
     const auto claimStart = Clock::now();
     const auto lease = std::chrono::seconds(60);
     const auto rows = co_await database.in_transaction([lane, &claimId, lease](ruvia::db_transaction& transaction) -> ruvia::task<ruvia::entity_rows<persistence::PendingEvent>> {

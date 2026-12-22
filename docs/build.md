@@ -130,7 +130,7 @@ Ruvia 使用 Asio 的公开运行时配置与 disposition API，与 `ports/vcpkg
 - `0004_durable_actions` 为已开启调试的设备和链路恢复到期任务，账号撤销与 Edge 快照可在提交后按事件标识恢复。每个共享队列的 Outbox 协调者额外独占一条 PostgreSQL `LISTEN` 连接；重连后先确认订阅再恢复待办。
 - `0005_delivery_fences` 从保留的投递记录恢复 Edge 空快照；无法证明旧版本内容时，节点将收到新版本。VPN 撤销后地址保留至旧 Peer 清理成功。GB28181 归属复核使用临时认领记录，未确认的投影和到期任务可重新认领。
 
-同进程跨域控制（Edge、VPN、GB28181 等）在 Worker 启动装配阶段通过 `service/common/<领域>/*.port.h` 中的 `*Port` 契约端口直接绑定，不再维护每 Worker 独立 Redis Stream 请求流与租约；持久业务流消费组仍通过 `service/utils/redis.h` 中的 `ensureGroup` / `kEnsureGroupScript` 原子创建并按需设置流过期时间。
+同进程跨域控制（Edge、VPN、GB28181 等）在 Worker 启动装配阶段通过 `service/common/<领域>/*.port.h` 中的 `*Port` 契约端口直接绑定，不再维护每 Worker 独立 Redis Stream 请求流与租约；持久业务流消费组仍通过 `service/infra/redis/streams.h` 中的 `ensureGroup` / `kEnsureGroupScript` 原子创建并按需设置流过期时间。
 
 连接预算须包含普通池、后台持久消费者以及每个 Worker `LiveHub` 等组件持有的固定订阅连接（不再随 SSE 连接数或同进程调用线性增长），并用部署实例的 `CONFIG GET maxclients` 核定容量；订阅不占阻塞命令池。升级已有构建目录时先取消旧源码覆盖：`cmake -S . -B build -UFETCHCONTENT_SOURCE_DIR_RUVIA`，依赖必须从上述新 pin 下载。
 运维快照仅在实际指标/健康状态变化时写入，空闲期只续健康租约；租约缺失或过期仍判定 Worker 不就绪。Outbox 聚合查询不再每 5 秒执行，最老待处理事件的 age 由读取端按持久时间戳计算，告警阈值按真实截止时间触发。回执保留清理按最早到期时间认领。空闲验收须区分业务查询与基础设施健康续租命令，不能把后者报告为零 Redis 命令。
@@ -167,7 +167,7 @@ SQL 实体使用 `column<"字段">()` 构造条件和赋值，纯列名通过 `c
 数据库主连接池每个 Service Worker 6 条连接，`coordination`、`fence`、`background` 别名各 2 条，启动时全部建立，取连接最多等待 5 秒；迁移使用独立连接。部署时 PostgreSQL `max_connections` 须覆盖各实例的 Service Worker 数 × 12 条连接。保留 30 秒逐语句查询超时，显式禁用整段事务租约截止时间，避免大型事务和历史迁移被默认 60 秒上限中断。
 独立 PostgreSQL、Redis 和 HTTP 客户端统一通过 `executor()` 获取操作能力。应用通过 `app.install(ruvia::use_db(...))`、`app.install(ruvia::use_redis(...))` 和 `app.register_http_client()` 注册，每个 Worker 持有独立客户端；请求与 Worker 上下文使用 `ruvia::db(host)`、`ruvia::redis(host)`。公网 IP 查询和媒体代理显式禁用默认重定向，分别保持拒绝 302 与原样透传 302 的契约。
 句柄及结果在所属客户端释放前销毁，客户端在所属 `event_loop_ref` 等待 `shutdown()` 后再关闭线程。Collector event loop 借用一个单线程阻塞池解析 `REDIS_HOST` 等 DNS 主机名，Ruvia 拒绝在无阻塞池的 loop 上为 DNS 主机构造客户端；该池在 loop 全部 join 后再 join。
-`event_loop_ref::submit()` 返回提交结果，接受后提取 `root_task`，完成或异常通过 `std::move(task).take_value()` 消费。应用通过 `set_workers(config)` 配置 Worker 数量，`worker_refs()` 取得 Worker 列表，并显式安装进程信号处理。Worker 内合并唤醒与单次完成通知通过 `service/utils/worker_task.h` 的 `WorkerWake` / `WorkerCompletion`（基于公开 `ruvia::pool_lease_scheduler`）实现，不再使用已移除的 `channel` / `one_shot`。
+`event_loop_ref::submit()` 返回提交结果，接受后提取 `root_task`，完成或异常通过 `std::move(task).take_value()` 消费。应用通过 `set_workers(config)` 配置 Worker 数量，`worker_refs()` 取得 Worker 列表，并显式安装进程信号处理。Worker 内合并唤醒与单次完成通知通过 `service/infra/worker/` 的 `WakeLatch` / `makeWorkerCompletion`（基于公开 `ruvia::pool_lease_scheduler`）实现，不再使用已移除的 `channel` / `one_shot`。
 JWT 验证通过 `verify_jwt()` 的结果判断令牌错误，再读取已验证的 payload；失败保持既有认证错误契约。固件上传通过 `context::body_stream()` 分块读取；媒体 POST 用 `read_body()` 获取正文。HTTP 客户端通过 `send()`、`bytes()` 和 `body().pipe_to()` 的结果判断发送、缓冲读取和流式转发是否成功。WebSocket 升级后，处理器接收 `upgraded_context&` 与 `websocket&`，继续在接入 Worker 上复核权限。
 
 ### Worker 装配与启动认领
@@ -182,7 +182,7 @@ UUID 的时间戳和 74-bit 序列由每个 Worker 的 `common::UuidV7State` 值
 才启动 Collector、GB28181 和业务消费任务。latest 分页恢复合并为一次最终实时通知。
 
 `service/assembly/` 的 `ComponentLifecycle` 管理进程和各 Service Worker 的组件生命周期，`observability` 记录状态。启动前完成注册，启动后不再接受新组件；启动失败或停机时，按启动顺序逆向停止已启动的组件。
-各 Service Worker runtime 持有取消源，通过 `web_worker_ref::submit()` 获取 `root_task<void>`，收到实际业务就绪信号后才完成启动。停机先取消，再等待句柄完成，确保作业及其上下文退役。
+各 Service Worker 的常驻任务由 `infra::WorkerTaskGroup` 监管。组件按显式依赖启动，收到所有任务的业务就绪信号后才对外就绪。部分启动失败会取消并等待已经接纳的任务；就绪后未取消却退出或抛错时，组件标记为 `failed`，就绪探针返回非就绪。停机先取消，再等待所有任务退出，最后释放依赖。
 `runtime-single-process-integration` 验证投影完成前不就绪，以及 `SIGTERM` 后进程正常退出。
 Collector 与 GB28181 在同一 Collector event loop 的根任务中装配。停机信号直接唤醒该任务，无须再次入队；先停止业务，再等待 Redis `shutdown()`、销毁借用对象，最后 join 根任务与线程。
 设备协议端点位于 `gateway.transport.h`，保留唯一 Ruvia 路由宏和固件线协议。

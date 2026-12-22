@@ -15,6 +15,7 @@
 #include "service/common/http/http.h"
 #include "service/common/security/secret_key.h"
 #include "service/common/types/uuid.h"
+#include "service/infra/worker/uuid_v7.h"
 #include "service/modules/open_access/authorization/authorization.internal.h"
 #include "service/modules/open_access/catalog/catalog.internal.h"
 #include "service/modules/open_access/open_access.error.h"
@@ -24,7 +25,6 @@
 #include "service/modules/system/outbox/outbox.service.h"
 #include "service/utils/json.h"
 #include "service/utils/text.h"
-#include "service/utils/uuid.h"
 
 namespace service::open_access {
 
@@ -134,7 +134,7 @@ ruvia::task<std::string> WebhookService::create(service::middleware::RequestCont
     const auto events = payload.get<"eventTypes">() ? accessStringSet(*payload.get<"eventTypes">()) : std::set<std::string, std::less<>>{ "device.data.reported" };
     const auto secret = trimAccessText(payload.get<"secret">());
     co_await ensureWebhookNameAvailable(c, accessKeyId, name, std::nullopt);
-    const auto id = service::utils::nextUuid(c.worker_state<service::common::UuidV7State>());
+    const auto id = service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>());
     const auto eventJson = stringArrayJson(events);
     const auto encryptedSecret = secret && !secret->empty()
         ? service::common::encryptPersistedSecret(service::common::masterSecretKey(c), "open_webhook:secret:" + id, *secret)
@@ -153,7 +153,7 @@ ruvia::task<std::string> WebhookService::create(service::middleware::RequestCont
             "open_webhook",
             id
         );
-        co_await service::system::OutboxService::enqueueConfigEvent(transaction, "webhook", "created", id, service::utils::nextUuid(c.worker_state<service::common::UuidV7State>()));
+        co_await service::system::OutboxService::enqueueConfigEvent(transaction, "webhook", "created", id, service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>()));
     });
     co_await notifyCatalogCommitted(c);
     co_return "{\"id\":" + service::utils::jsonQuoted(id) + ",\"accessKeyId\":" + service::utils::jsonQuoted(accessKeyId) +
@@ -197,7 +197,7 @@ ruvia::task<void> WebhookService::update(service::middleware::RequestContext& c,
         auto updateBuilder = transaction.repository<entities::OpenWebhookEntity>().update_builder();
         updateBuilder.set(entities::OpenWebhookEntity::column<"access_key_id">().set(sql::uuid(accessKeyId))).set(entities::OpenWebhookEntity::column<"name">().set(name)).set(entities::OpenWebhookEntity::column<"url">().set(url)).set(entities::OpenWebhookEntity::column<"status">().set(status)).set(entities::OpenWebhookEntity::column<"timeout_seconds">().set(timeout)).set(entities::OpenWebhookEntity::column<"skip_tls_verify">().set(skipTlsVerify)).set(entities::OpenWebhookEntity::column<"headers">().set(ruvia::db_expr::value(headers).cast(ruvia::db_data_type::jsonb))).set(entities::OpenWebhookEntity::column<"event_types">().set(ruvia::db_expr::value(eventJson).cast(ruvia::db_data_type::jsonb))).set(entities::OpenWebhookEntity::column<"secret">().set(ruvia::db_expr::null_if(ruvia::db_expr::value(encryptedSecret), ruvia::db_expr::value("")))).set(entities::OpenWebhookEntity::column<"updated_at">().set_now()).where((entities::OpenWebhookEntity::column<"id">().to_expr() == sql::uuid(id)) && entities::OpenWebhookEntity::column<"deleted_at">().is_null());
         (void)co_await updateBuilder.execute();
-        co_await service::system::OutboxService::enqueueConfigEvent(transaction, "webhook", "updated", id, service::utils::nextUuid(c.worker_state<service::common::UuidV7State>()));
+        co_await service::system::OutboxService::enqueueConfigEvent(transaction, "webhook", "updated", id, service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>()));
     });
     co_await notifyCatalogCommitted(c);
 }
@@ -209,7 +209,7 @@ ruvia::task<void> WebhookService::remove(service::middleware::RequestContext& c,
         auto updateBuilder = transaction.repository<entities::OpenWebhookEntity>().update_builder();
         updateBuilder.set(entities::OpenWebhookEntity::column<"deleted_at">().set_now()).set(entities::OpenWebhookEntity::column<"updated_at">().set_now()).where((entities::OpenWebhookEntity::column<"id">().to_expr() == sql::uuid(id)) && entities::OpenWebhookEntity::column<"deleted_at">().is_null());
         (void)co_await updateBuilder.execute();
-        co_await service::system::OutboxService::enqueueConfigEvent(transaction, "webhook", "deleted", id, service::utils::nextUuid(c.worker_state<service::common::UuidV7State>()));
+        co_await service::system::OutboxService::enqueueConfigEvent(transaction, "webhook", "deleted", id, service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>()));
     });
     co_await notifyCatalogCommitted(c);
 }

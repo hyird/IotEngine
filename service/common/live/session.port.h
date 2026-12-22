@@ -25,6 +25,10 @@ struct LiveSessionPort final {
     // A PUT may arrive on a different Worker. Only notify an existing session
     // whose owner and endpoint both match the authenticated request.
     ruvia::task<bool> (*publishScope)(ruvia::context&, LiveSessionRef, std::string scopeJson){};
+
+    [[nodiscard]] explicit operator bool() const noexcept {
+        return initialize && loadScope && renew && close && publishScope;
+    }
 };
 
 } // namespace service::common

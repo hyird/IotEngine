@@ -8,11 +8,11 @@
 #include "service/features/collector/collector.config.h"
 #include "service/features/configuration/configuration.protocol.h"
 #include "service/features/derived/derived.protocol.h"
+#include "service/infra/logging/log.h"
 #include "service/modules/device/device.tables.entity.h"
 #include "service/modules/link/link.tables.entity.h"
 #include "service/utils/hex.h"
 #include "service/utils/json.h"
-#include "service/utils/log.h"
 
 namespace service::configuration {
 

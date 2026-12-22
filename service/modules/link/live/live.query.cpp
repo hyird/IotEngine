@@ -7,29 +7,20 @@
 #include "service/common/http/http.h"
 #include "service/common/live/live.message.h"
 #include "service/common/types/uuid.h"
+#include "service/infra/worker/uuid_v7.h"
 #include "service/middleware/auth.h"
 #include "service/middleware/permission.h"
 #include "service/modules/link/debug/debug.service.h"
-#include "service/utils/uuid.h"
 
 namespace service::link {
 
 namespace {
 
 namespace topic = service::message::live::topic;
+using service::middleware::LiveCollection;
 
 std::string_view text(const std::optional<ruvia::model_string>& value) {
     return value ? value->view() : std::string_view{};
-}
-
-std::vector<service::middleware::LiveCollection::Row> rows(const ruvia::model_boxed_array<LinkItemDto>& links) {
-    std::vector<service::middleware::LiveCollection::Row> result;
-    result.reserve(links.size());
-    for (const auto& item : links) {
-        const auto& id = item.get<"id">();
-        result.push_back({ id ? std::string(id->view()) : std::string(), service::middleware::modelJson(item) });
-    }
-    return result;
 }
 
 } // namespace
@@ -38,13 +29,8 @@ LinkLiveQuery::LinkLiveQuery(const LinkListQuery& query) : defaults_(query), fil
 
 ruvia::task<std::string> LinkLiveQuery::snapshot(service::middleware::RequestContext& request) {
     co_await service::middleware::requirePermission(request, "iot:link:query");
-    auto page = co_await LinkQueryService::list(request, filter_);
-    if (const auto& list = page.get<"list">()) {
-        visible_.assign(rows(*list));
-    } else {
-        visible_.assign({});
-    }
-    co_return service::middleware::modelJson(service::common::ok<LinkPageResponse>(std::move(page)));
+    const auto page = co_await LinkQueryService::list(request, filter_);
+    co_return visible_.assignPage(LiveCollection::modelRows(page.get<"list">().value()), page.get<"total">().value(), LiveCollection::Pagination{ page.get<"page">().value(), page.get<"pageSize">().value() });
 }
 
 ruvia::task<std::optional<std::string>> LinkLiveQuery::update(service::middleware::RequestContext& request, const service::message::live::ChangeSet& changes) {
@@ -65,11 +51,11 @@ ruvia::task<std::optional<std::string>> LinkLiveQuery::update(service::middlewar
         }
     }
     const auto changed = co_await LinkQueryService::listByIds(request, requested, filter_);
-    auto answer = visible_.answer(requested, rows(changed));
-    if (answer.outcome == service::middleware::LiveCollection::Outcome::Snapshot) {
+    auto answer = visible_.answer(requested, LiveCollection::modelRows(changed));
+    if (answer.outcome == LiveCollection::Outcome::Snapshot) {
         co_return co_await snapshot(request);
     }
-    if (answer.outcome == service::middleware::LiveCollection::Outcome::Unchanged) {
+    if (answer.outcome == LiveCollection::Outcome::Unchanged) {
         co_return std::nullopt;
     }
     co_return std::move(answer.payload);
@@ -170,7 +156,7 @@ ruvia::task<void> LinkLiveQuery::serve(service::middleware::RequestContext& requ
     // 所有回调仅由本次 serveLiveDynamic 借用，连接结束即释放本页可见集和调试授权。
     LinkLiveQuery live(query);
     auto& c = request.connection();
-    auto sessionId = service::utils::nextUuid(c.worker_state<service::common::UuidV7State>());
+    auto sessionId = service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>());
     std::vector<std::string> extraTopics{ std::string(topic::kPacketDebug) };
     auto initial = live.channels(text(eventsQuery.get<"debugLinkId">()));
     co_await service::middleware::serveLiveDynamic(

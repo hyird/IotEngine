@@ -1,60 +1,38 @@
 #include "service/features/telemetry/telemetry.runtime.h"
 
 #include "service/common/live/live.port.h"
-#include "service/utils/consumer_notifications.h"
-#include "service/utils/redis.h"
+#include "service/infra/redis/commands.h"
+#include "service/infra/redis/consumer_notifications.h"
+#include "service/infra/redis/streams.h"
+#include "service/infra/worker/task_group.h"
+#include "service/infra/worker/wake.h"
 
 namespace service::telemetry {
 
-void PersistenceRuntime::start(ruvia::web_worker_ref worker) {
-    if (stop_) {
-        return;
-    }
-    stop_ = std::make_unique<ruvia::stop_source>();
-    try {
-        for (std::size_t index = 0; index < kRoutes.size(); ++index) {
-            utils::startWorkerTask(worker, stop_->token(), stopped_[index], [this, index](ruvia::web_worker_context& context, utils::WorkerReady& ready, ruvia::stop_token stop) {
-                return consume(context, kRoutes[index], ready, stop);
-            });
-        }
-        utils::startWorkerTask(worker, stop_->token(), stopped_.back(), [this](ruvia::web_worker_context& context, utils::WorkerReady& ready, ruvia::stop_token stop) {
-            return maintainFreshness(context, ready, stop);
-        });
-    } catch (...) {
-        this->stop();
-        throw;
-    }
+void TelemetryIngestRuntime::start(const infra::WorkerLaunch& launch) {
+    tasks_.start(launch, [this](ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop, std::size_t index) {
+        return index < kRoutes.size() ? consume(context, kRoutes[index], ready, stop) : maintainFreshness(context, ready, stop);
+    });
 }
 
-void PersistenceRuntime::stop() noexcept {
-    if (!stop_) {
-        return;
-    }
-    stop_->request_stop();
-    for (auto& completion : stopped_) {
-        utils::joinWorkerTask(completion);
-    }
-    stop_.reset();
-}
-
-ruvia::task<void> PersistenceRuntime::consume(ruvia::web_worker_context& context, const Route& route, utils::WorkerReady& ready, ruvia::stop_token stop) {
+ruvia::task<void> TelemetryIngestRuntime::consume(ruvia::web_worker_context& context, const Route& route, infra::StartupSignal& ready, ruvia::stop_token stop) {
     const auto& identity = context.worker_state<std::optional<common::WorkerIdentity>>().value();
     const auto redis = ruvia::redis(context).with_options({ .stop_token_ = stop });
     const auto group = std::string(kGroup) + ":" + std::string(route.name);
     const auto consumer = identity.instanceId + ":service-" + std::to_string(identity.index);
     const std::vector<std::string> streams{ consumerStream(route.consumer) };
-    co_await utils::redis::ensureGroup(redis, streams.front(), group);
+    co_await infra::redis::ensureGroup(redis, streams.front(), group);
     const auto& hub = context.worker_state<std::shared_ptr<service::common::LivePort>>();
-    co_await service::utils::withConsumerNotifications(redis, identity.channels, context.worker(), hub, streams, group, stop, [&](service::utils::WorkerWake& notifications) -> ruvia::task<void> {
-        ready.set_value();
+    co_await service::infra::withConsumerNotifications(redis, identity.channels, context.worker(), hub, streams, group, stop, [&](service::infra::WakeLatch& notifications) -> ruvia::task<void> {
+        ready.markReady();
         bool recovering = true;
         while (!stop.stop_requested()) {
             bool failed = false;
             try {
-                auto batches = co_await utils::redis::consumeGroup(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, streams, group, consumer, recovering, notifications, stop);
+                auto batches = co_await infra::redis::consumeGroup(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, streams, group, consumer, recovering, notifications, stop);
                 for (const auto& batch : batches) {
                     co_await TelemetryProcessor::apply(context, route.consumer, batch.messages);
-                    co_await utils::redis::acknowledgeAndDeleteMany(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, batch.stream, group, batch.messages);
+                    co_await infra::redis::acknowledgeAndDeleteMany(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, batch.stream, group, batch.messages);
                 }
             } catch (const std::exception& error) {
                 if (stop.stop_requested()) {
@@ -71,12 +49,12 @@ ruvia::task<void> PersistenceRuntime::consume(ruvia::web_worker_context& context
     });
 }
 
-ruvia::task<void> PersistenceRuntime::maintainFreshness(ruvia::web_worker_context& context, utils::WorkerReady& ready, ruvia::stop_token stop) {
+ruvia::task<void> TelemetryIngestRuntime::maintainFreshness(ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop) {
     const auto& identity = context.worker_state<std::optional<common::WorkerIdentity>>().value();
     const auto redis = ruvia::redis(context).with_options({ .stop_token_ = stop });
     const auto& hub = context.worker_state<std::shared_ptr<service::common::LivePort>>();
-    utils::WorkerWake wake(context.worker());
-    utils::WorkerWake confirmWake(context.worker());
+    infra::WakeLatch wake(context.worker());
+    infra::WakeLatch confirmWake(context.worker());
     bool changed = true;
     if (!hub) {
         throw std::runtime_error("telemetry freshness requires the Worker live port");
@@ -106,18 +84,18 @@ ruvia::task<void> PersistenceRuntime::maintainFreshness(ruvia::web_worker_contex
     }
     changed = false;
     auto deadline = co_await TelemetryProcessor::retireExpiredFreshness(redis, identity.channels);
-    ready.set_value();
+    ready.markReady();
     while (!stop.stop_requested()) {
         bool failed = false;
         try {
             std::optional<std::int64_t> redisNowMs;
             if (!changed && deadline) {
-                redisNowMs = co_await service::utils::redis::clockMilliseconds(redis);
+                redisNowMs = co_await service::infra::redis::clockMilliseconds(redis);
             }
             if (changed || (deadline && *redisNowMs >= *deadline)) {
                 changed = false;
                 deadline = co_await TelemetryProcessor::retireExpiredFreshness(redis, identity.channels);
-                redisNowMs = deadline ? std::optional(co_await service::utils::redis::clockMilliseconds(redis)) : std::nullopt;
+                redisNowMs = deadline ? std::optional(co_await service::infra::redis::clockMilliseconds(redis)) : std::nullopt;
             }
             if (changed) {
                 continue;

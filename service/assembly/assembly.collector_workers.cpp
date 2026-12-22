@@ -20,7 +20,8 @@
 #include "service/features/gb28181/gb28181.runtime.h"
 #include "service/features/live/hub/hub.processor.h"
 #include "service/features/live/live.runtime.h"
-#include "service/utils/worker_task.h"
+#include "service/infra/worker/completion.h"
+#include "service/infra/worker/wake.h"
 
 namespace service::assembly {
 namespace {
@@ -92,8 +93,8 @@ ruvia::task<void> runCollector(
         };
         owner.pubSubHub->configureChannels({}, collectorChannels);
         owner.pubSubScope = std::make_unique<ruvia::task_group>(loop.worker());
-        auto [pubSubReadySender, pubSubReady] = service::utils::makeWorkerCompletion<void>(loop.worker());
-        auto readySender = std::make_shared<std::optional<service::utils::WorkerCompletionSender<void>>>(std::move(pubSubReadySender));
+        auto [pubSubReadySender, pubSubReady] = service::infra::makeWorkerCompletion<void>(loop.worker());
+        auto readySender = std::make_shared<std::optional<service::infra::WorkerCompletionSender<void>>>(std::move(pubSubReadySender));
         owner.pubSubScope->spawn(service::live::runPubSubMux(redis->executor(), loop.worker(), owner.pubSubHub, std::move(collectorChannels), std::nullopt, [readySender] {
             if (*readySender) {
                 (void)(*readySender)->complete();
@@ -124,7 +125,7 @@ ruvia::task<void> runCollector(
         co_await owner.collector->initialize();
         ready.set_value();
         initialized = true;
-        service::utils::WorkerWake idle(loop.worker());
+        service::infra::WakeLatch idle(loop.worker());
         (void)co_await idle.wait({ .stop_token_ = stopped });
     } catch (...) {
         if (initialized) {

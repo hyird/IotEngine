@@ -16,9 +16,9 @@
 #include "service/features/configuration/configuration.processor.h"
 #include "service/features/live/live.processor.h"
 #include "service/features/telemetry/telemetry.protocol.h"
+#include "service/infra/worker/uuid_v7.h"
 #include "service/modules/alert/alert.tables.entity.h"
 #include "service/modules/device/device.tables.entity.h"
-#include "service/utils/uuid.h"
 
 namespace service::alert {
 
@@ -379,7 +379,7 @@ AlertEvaluator::evaluateOfflineDue(ruvia::web_worker_context& context) {
         std::vector<Evaluation> evaluations;
         evaluations.reserve(rules.size());
         for (auto& row : rules) {
-            evaluations.push_back(evaluation(std::move(row), service::utils::nextUuid(context.template worker_state<service::common::UuidV7State>()), now));
+            evaluations.push_back(evaluation(std::move(row), service::infra::nextUuidV7(context.template worker_state<service::common::UuidV7State>()), now));
         }
         co_await applyEvaluations(context, evaluations);
     }
@@ -434,7 +434,7 @@ ruvia::task<void> AlertEvaluator::evaluateSamples(
         allEvaluations.push_back(
             evaluation(
                 std::move(row),
-                service::utils::nextUuid(context.template worker_state<service::common::UuidV7State>()),
+                service::infra::nextUuidV7(context.template worker_state<service::common::UuidV7State>()),
                 relevant[sequence]->observedAtMs,
                 relevant[sequence]->messageId
             )

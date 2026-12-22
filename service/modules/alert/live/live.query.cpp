@@ -1,9 +1,6 @@
 #include "service/modules/alert/live/live.query.h"
 
-#include <stdexcept>
 #include <utility>
-
-#include <ruvia/model_json.h>
 
 #include "service/common/types/uuid.h"
 #include "service/middleware/permission.h"
@@ -43,35 +40,10 @@ std::vector<LiveChannel> AlertLiveQuery::channels() & {
 
 ruvia::task<std::string> AlertLiveQuery::snapshot(RequestContext& request) {
     co_await service::middleware::requirePermission(request, "iot:alert:query");
-    const auto page = co_await AlertRecordService::page(request, parameters_);
-    const auto parsedPage = ruvia::json_value::parse(page);
-    if (!parsedPage.has_value()) {
-        throw std::runtime_error("invalid alert record page");
-    }
-    const auto list = parsedPage.value().get<ruvia::json_value>("list").take_value();
-    if (!list) {
-        throw std::runtime_error("alert record page has no list");
-    }
-    std::vector<LiveCollection::Row> rows;
-    std::vector<ruvia::uuid> visibleIds;
-    const auto pageSize = static_cast<std::size_t>(parameters_.get<"pageSize">());
-    rows.reserve(pageSize);
-    visibleIds.reserve(pageSize);
-    const bool valid = list->for_each_element([&rows, &visibleIds](const ruvia::json_value& record) {
-        const auto id = record.get<ruvia::model_string>("id").take_value();
-        if (!id) {
-            throw std::runtime_error("alert record without id");
-        }
-        visibleIds.push_back(ruvia::uuid::try_parse(id->view()).value());
-        rows.push_back({ std::string(id->view()), std::string(record.view()) });
-        return true;
-    });
-    if (!valid) {
-        throw std::runtime_error("invalid alert record list");
-    }
-    records_.assign(rows);
-    visibleIds_ = std::move(visibleIds);
-    co_return service::middleware::dataJson(page);
+    auto page = co_await AlertRecordService::page(request, parameters_);
+    auto payload = records_.assignPage(std::move(page.rows), page.total, LiveCollection::Pagination{ parameters_.get<"page">(), parameters_.get<"pageSize">() });
+    visibleIds_ = std::move(page.visibleIds);
+    co_return payload;
 }
 
 ruvia::task<std::optional<std::string>> AlertLiveQuery::update(RequestContext& request, const ChangeSet& changes) {
@@ -93,12 +65,7 @@ ruvia::task<std::optional<std::string>> AlertLiveQuery::update(RequestContext& r
             affected.devices = service::common::changeUuids(*ids);
         }
     }
-    auto rows = co_await AlertRecordService::rows(request, parameters_, affected, visibleIds_);
-    std::vector<LiveCollection::Row> changed;
-    changed.reserve(rows.size());
-    for (auto& row : rows) {
-        changed.push_back({ std::move(row.id), std::move(row.json) });
-    }
+    const auto changed = co_await AlertRecordService::rows(request, parameters_, affected, visibleIds_);
     // Related rows are present by construction; only direct record changes can remove an id.
     auto answer = records_.answer(*requested, changed);
     if (answer.outcome == LiveCollection::Outcome::Snapshot) {

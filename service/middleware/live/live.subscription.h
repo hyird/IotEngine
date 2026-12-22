@@ -16,8 +16,8 @@
 
 #include "service/common/live/live.message.h"
 #include "service/common/live/live.port.h"
+#include "service/infra/worker/wake.h"
 #include "service/middleware/request_context.h"
-#include "service/utils/worker_task.h"
 
 namespace service::middleware {
 
@@ -56,7 +56,7 @@ class LiveSubscription final {
     ruvia::stop_source revokedStop_;
     ruvia::stop_group combinedStop_;
     ruvia::stop_token stopToken_;
-    service::utils::WorkerWake wake_;
+    service::infra::WakeLatch wake_;
     service::message::live::ChangeSet pending_;
     bool scopeChanged_ = false;
     bool ready_ = false;

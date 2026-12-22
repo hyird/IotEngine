@@ -19,7 +19,7 @@
 #include "service/features/collector/snapshot/snapshot.protocol.h"
 #include "service/features/configuration/configuration.protocol.h"
 #include "service/features/derived/derived.protocol.h"
-#include "service/features/edge/edge.processor.h"
+#include "service/features/edge/config_snapshot/config_snapshot.protocol.h"
 #include "service/utils/hex.h"
 
 namespace {
@@ -227,7 +227,7 @@ void testMqtt() {
     std::vector<pb::ConfigItem> items;
     bool rejected = false;
     try {
-        service::edge::EdgeConfigProcessor::appendConfiguredDevices(items, { model }, 0);
+        service::edge::ConfigSnapshotCodec::appendConfiguredDevices(items, { model }, 0);
     } catch (const std::invalid_argument&) {
         rejected = true;
     }
@@ -286,7 +286,7 @@ void testDisabledExternalIoProjection() {
         }
         const auto projectItems = [&] {
             std::vector<pb::ConfigItem> items;
-            service::edge::EdgeConfigProcessor::appendConfiguredDevices(items, { model }, 1, true);
+            service::edge::ConfigSnapshotCodec::appendConfiguredDevices(items, { model }, 1, true);
             return items;
         };
         const auto count = [](const auto& items, auto kind) {
@@ -324,7 +324,7 @@ void testDerivedFunctionLevel() {
     const auto rejection = [&](unsigned level) {
         std::vector<pb::ConfigItem> items;
         try {
-            service::edge::EdgeConfigProcessor::appendConfiguredDevices(items, { model }, level);
+            service::edge::ConfigSnapshotCodec::appendConfiguredDevices(items, { model }, level);
         } catch (const std::runtime_error& error) {
             return std::string(error.what());
         }
@@ -334,7 +334,7 @@ void testDerivedFunctionLevel() {
     const auto basic = rejection(1);
     require(basic.find("scaled") != std::string::npos && basic.find("scale") != std::string::npos && basic.find("round(a, n)") != std::string::npos && basic.find("级别 2") != std::string::npos, "level 1 firmware must reject a level 2 formula naming the point and functions: " + basic);
     std::vector<pb::ConfigItem> items;
-    service::edge::EdgeConfigProcessor::appendConfiguredDevices(items, { model }, 2);
+    service::edge::ConfigSnapshotCodec::appendConfiguredDevices(items, { model }, 2);
     const auto item = std::ranges::find_if(items, [](const auto& value) {
         return value.kind() == pb::CONFIG_ITEM_DERIVED_POINT;
     });
@@ -354,7 +354,7 @@ void testDerivedFunctionLevel() {
         point.rounding = service::derived::derivedIntegerType(type) ? "truncate" : "";
         require(rejection(2).find("0.3.89") != std::string::npos, "legacy firmware must reject typed output with upgrade advice");
         std::vector<pb::ConfigItem> typedItems;
-        service::edge::EdgeConfigProcessor::appendConfiguredDevices(typedItems, { model }, 2, false, true);
+        service::edge::ConfigSnapshotCodec::appendConfiguredDevices(typedItems, { model }, 2, false, true);
         const auto typed = std::ranges::find_if(typedItems, [](const auto& value) {
             return value.kind() == pb::CONFIG_ITEM_DERIVED_POINT;
         });
@@ -592,7 +592,7 @@ std::string digest(std::string_view bytes) {
 
 std::vector<pb::ConfigItem> append(const std::vector<DeviceModel>& models) {
     std::vector<pb::ConfigItem> result;
-    service::edge::EdgeConfigProcessor::appendConfiguredDevices(result, models, 0);
+    service::edge::ConfigSnapshotCodec::appendConfiguredDevices(result, models, 0);
     return result;
 }
 

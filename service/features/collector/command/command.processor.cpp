@@ -12,7 +12,7 @@
 #include "service/common/types/uuid.h"
 #include "service/features/messaging/messaging.transport.h"
 #include "service/features/packet_log/packet_log.transport.h"
-#include "service/utils/uuid.h"
+#include "service/infra/worker/uuid_v7.h"
 
 namespace service::collector {
 
@@ -249,7 +249,7 @@ ruvia::task<bool> CollectorCommandProcessor::retry(std::string_view stream, std:
 
 std::vector<message::StreamField> CollectorCommandProcessor::resultFields(std::string_view commandId, const message::ProtocolTask& task, bool success, std::string_view reason) {
     const auto completedAt = std::to_string(message::utcNowMilliseconds());
-    return { { "message_id", service::utils::nextUuid(uuidState_) },
+    return { { "message_id", service::infra::nextUuidV7(uuidState_) },
              { "causation_id", std::string(commandId) },
              { "command_id", std::string(commandId) },
              { "device_id", task.deviceId },

@@ -4,56 +4,35 @@
 #include "service/common/live/live.port.h"
 #include "service/common/telemetry/telemetry.message.h"
 #include "service/features/alert/alert.processor.h"
-#include "service/utils/consumer_notifications.h"
-#include "service/utils/log.h"
-#include "service/utils/redis.h"
-#include "service/utils/startup.h"
+#include "service/infra/logging/log.h"
+#include "service/infra/redis/commands.h"
+#include "service/infra/redis/consumer_notifications.h"
+#include "service/infra/redis/startup_barrier.h"
+#include "service/infra/redis/streams.h"
+#include "service/infra/worker/task_group.h"
+#include "service/infra/worker/wake.h"
 
 namespace service::alert {
 
-void AlertRuntime::start(ruvia::web_worker_ref worker) {
-    if (maintenance_ || telemetry_) {
-        return;
-    }
-    if (!worker.valid()) {
-        throw std::runtime_error("alert runtime requires a Service Worker");
-    }
-    stop_.emplace();
-    try {
-        service::utils::startWorkerTask(worker, stop_->token(), maintenance_, [this](ruvia::web_worker_context& context, service::utils::WorkerReady& ready, ruvia::stop_token stop) {
-            return maintain(context, ready, stop);
-        });
-        service::utils::startWorkerTask(worker, stop_->token(), telemetry_, [this](ruvia::web_worker_context& context, service::utils::WorkerReady& ready, ruvia::stop_token stop) {
-            return consumeTelemetry(context, ready, stop);
-        });
-    } catch (...) {
-        this->stop();
-        throw;
-    }
-}
-
-void AlertRuntime::stop() noexcept {
-    if (stop_) {
-        stop_->request_stop();
-        service::utils::joinWorkerTask(maintenance_);
-        service::utils::joinWorkerTask(telemetry_);
-        stop_.reset();
-    }
+void AlertRuntime::start(const infra::WorkerLaunch& launch) {
+    tasks_.start(launch, [this](ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop, std::size_t index) {
+        return index == 0 ? maintain(context, ready, stop) : consumeTelemetry(context, ready, stop);
+    });
 }
 
 std::string AlertRuntime::consumerName(const service::common::WorkerIdentity& identity) {
     return identity.instanceId + ":service-" + std::to_string(identity.index);
 }
 
-ruvia::task<void> AlertRuntime::consumeTelemetry(ruvia::web_worker_context& context, service::utils::WorkerReady& ready, ruvia::stop_token stop) {
+ruvia::task<void> AlertRuntime::consumeTelemetry(ruvia::web_worker_context& context, service::infra::StartupSignal& ready, ruvia::stop_token stop) {
     const auto& identity = context.worker_state<std::optional<service::common::WorkerIdentity>>().value();
     const auto redis = ruvia::redis(context);
     const std::vector<std::string> streams{ std::string(service::message::telemetry::kAlertsStream) };
     const auto consumer = consumerName(identity);
-    co_await service::utils::redis::ensureGroup(redis, streams.front(), kTelemetryGroup);
+    co_await service::infra::redis::ensureGroup(redis, streams.front(), kTelemetryGroup);
     bool recovering = true;
     const auto& hub = context.worker_state<std::shared_ptr<service::common::LivePort>>();
-    co_await service::utils::withConsumerNotifications(
+    co_await service::infra::withConsumerNotifications(
         redis,
         identity.channels,
         context.worker(),
@@ -61,12 +40,12 @@ ruvia::task<void> AlertRuntime::consumeTelemetry(ruvia::web_worker_context& cont
         streams,
         kTelemetryGroup,
         stop,
-        [&](service::utils::WorkerWake& notifications) -> ruvia::task<void> {
-            ready.set_value();
+        [&](service::infra::WakeLatch& notifications) -> ruvia::task<void> {
+            ready.markReady();
             while (!stop.stop_requested()) {
                 bool failed = false;
                 try {
-                    const auto batches = co_await service::utils::redis::consumeGroup(
+                    const auto batches = co_await service::infra::redis::consumeGroup(
                         redis,
                         context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels,
                         streams,
@@ -82,7 +61,7 @@ ruvia::task<void> AlertRuntime::consumeTelemetry(ruvia::web_worker_context& cont
                         }
                         // Commit the complete evaluation before acknowledging it.
                         co_await AlertEvaluator::evaluateTelemetry(context, batch.messages);
-                        co_await service::utils::redis::acknowledgeAndDeleteMany(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, batch.stream, kTelemetryGroup, batch.messages);
+                        co_await service::infra::redis::acknowledgeAndDeleteMany(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, batch.stream, kTelemetryGroup, batch.messages);
                     }
                 } catch (const std::exception& error) {
                     if (stop.stop_requested()) {
@@ -100,7 +79,7 @@ ruvia::task<void> AlertRuntime::consumeTelemetry(ruvia::web_worker_context& cont
     );
 }
 
-ruvia::task<void> AlertRuntime::maintain(ruvia::web_worker_context& context, service::utils::WorkerReady& ready, ruvia::stop_token stop) {
+ruvia::task<void> AlertRuntime::maintain(ruvia::web_worker_context& context, service::infra::StartupSignal& ready, ruvia::stop_token stop) {
     const auto& identity = context.worker_state<std::optional<service::common::WorkerIdentity>>().value();
     const auto redis = ruvia::redis(context);
     const std::vector<std::string> streams{
@@ -110,8 +89,8 @@ ruvia::task<void> AlertRuntime::maintain(ruvia::web_worker_context& context, ser
         service::message::wake::channel(identity.channels, service::message::wake::kFreshnessAlerts)
     };
     const auto consumer = consumerName(identity);
-    co_await service::utils::redis::ensureGroup(redis, streams.front(), kMetadataGroup);
-    co_await service::utils::initializeOnce(
+    co_await service::infra::redis::ensureGroup(redis, streams.front(), kMetadataGroup);
+    co_await service::infra::initializeOncePerInstance(
         context,
         identity.channels,
         "iot:v3:startup:alert:" + identity.instanceId,
@@ -124,7 +103,7 @@ ruvia::task<void> AlertRuntime::maintain(ruvia::web_worker_context& context, ser
     bool recovering = true;
     bool scheduleChanged = true;
     const auto& hub = context.worker_state<std::shared_ptr<service::common::LivePort>>();
-    co_await service::utils::withConsumerNotifications(
+    co_await service::infra::withConsumerNotifications(
         redis,
         identity.channels,
         context.worker(),
@@ -132,8 +111,8 @@ ruvia::task<void> AlertRuntime::maintain(ruvia::web_worker_context& context, ser
         streams,
         kMetadataGroup,
         stop,
-        [&](service::utils::WorkerWake& notifications) -> ruvia::task<void> {
-            ready.set_value();
+        [&](service::infra::WakeLatch& notifications) -> ruvia::task<void> {
+            ready.markReady();
             while (!stop.stop_requested()) {
                 bool failed = false;
                 try {
@@ -143,7 +122,7 @@ ruvia::task<void> AlertRuntime::maintain(ruvia::web_worker_context& context, ser
                     }
                     std::optional<std::chrono::steady_clock::time_point> wakeAt;
                     if (deadline) {
-                        const auto nowMs = co_await service::utils::redis::clockMilliseconds(redis);
+                        const auto nowMs = co_await service::infra::redis::clockMilliseconds(redis);
                         if (*deadline <= nowMs) {
                             // The shared deadline queue atomically claims each due member.
                             co_await AlertEvaluator::evaluateOfflineDue(context);
@@ -152,7 +131,7 @@ ruvia::task<void> AlertRuntime::maintain(ruvia::web_worker_context& context, ser
                         }
                         wakeAt = ruvia::deadline_after(std::chrono::milliseconds(*deadline - nowMs));
                     }
-                    const auto batches = co_await service::utils::redis::consumeGroup(
+                    const auto batches = co_await service::infra::redis::consumeGroup(
                         redis,
                         identity.channels,
                         streams,
@@ -173,7 +152,7 @@ ruvia::task<void> AlertRuntime::maintain(ruvia::web_worker_context& context, ser
                             break;
                         }
                         co_await metadata::refresh(context);
-                        co_await service::utils::redis::acknowledgeAndDeleteMany(redis, identity.channels, batch.stream, kMetadataGroup, batch.messages);
+                        co_await service::infra::redis::acknowledgeAndDeleteMany(redis, identity.channels, batch.stream, kMetadataGroup, batch.messages);
                         scheduleChanged = true;
                     }
                 } catch (const std::exception& error) {

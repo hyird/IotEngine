@@ -5,6 +5,7 @@
 #include <span>
 
 #include <ruvia/crypto.h>
+#include <ruvia/db_pg_repository.h>
 #include <ruvia/redis_executor.h>
 
 #include "service/common/edge/edge.message.h"
@@ -13,14 +14,18 @@
 #include "service/common/messaging/envelope.h"
 #include "service/common/types/uuid.h"
 #include "service/common/worker/identity.h"
-#include "service/features/edge/edge.processor.h"
+#include "service/features/edge/config_snapshot/config_snapshot.processor.h"
+#include "service/features/edge/projection/publisher.processor.h"
 #include "service/features/edge/serial_debug/serial_debug.processor.h"
 #include "service/features/edge/session/session.processor.h"
 #include "service/features/edge/terminal/terminal.processor.h"
+#include "service/features/packet_log/packet_log.processor.h"
+#include "service/infra/redis/commands.h"
+#include "service/infra/worker/uuid_v7.h"
 #include "service/modules/command/command.tables.entity.h"
+#include "service/modules/device/device.tables.entity.h"
 #include "service/modules/edge_node/edge_node.tables.entity.h"
-#include "service/utils/redis.h"
-#include "service/utils/uuid.h"
+#include "service/modules/link/link.tables.entity.h"
 
 namespace service::edge::gateway {
 namespace {
@@ -29,6 +34,62 @@ ruvia::db_expr epochMilliseconds(const ruvia::db_expr& timestamp) {
     const auto seconds = ruvia::pg_expr::extract(ruvia::pg_date_part::epoch, timestamp);
     const auto milliseconds = seconds * ruvia::db_expr::value(std::int64_t{ 1000 });
     return ruvia::db_expr::call("floor", { milliseconds }).cast(ruvia::db_data_type::big_int);
+}
+
+ruvia::task<void> storeDebugPacket(ruvia::upgraded_context& c, std::string_view nodeId, const pb::RawPacket& packet) {
+    if (!packet.debug() || packet.endpoint_id().size() != 16 || (packet.payload().empty() && packet.acquisition_state().empty() && !packet.has_parsed_value()) ||
+        packet.payload().size() > 4096 || (packet.direction() != "RX" && packet.direction() != "TX" && packet.direction() != "TX_ATTEMPT" && packet.direction() != "RX_DROP")) {
+        co_return;
+    }
+    const auto acquisitionId = protocol::debugAcquisitionId(nodeId, packet);
+    const auto linkId = service::common::uuidText(packet.endpoint_id());
+    const auto deviceId = packet.device_id().size() == 16 ? service::common::uuidText(packet.device_id()) : std::string{};
+    using Link = service::link::entities::LinkEntity;
+    using Node = service::edge_node::entities::EdgeNodeEntity;
+    auto linkBuilder = db(c).repository<Link>().query_builder("link");
+    linkBuilder.select({ Link::column<"debug_enabled">("link").select(), Node::column<"name">("node").as("node_name") })
+        .join<Node>(ruvia::db_join_type::left, "node", Node::column<"id">("node") == Link::column<"edge_node_id">("link"))
+        .where(Link::column<"id">("link") == linkId && Link::column<"edge_node_id">("link") == nodeId && Link::column<"deleted_at">("link").is_null());
+    const auto link = co_await linkBuilder.get_first<persistence::DebugLink>();
+    if (!link) {
+        co_return;
+    }
+    const bool captureLink = link->get<"debug_enabled">() && !packet.device_only();
+    bool captureDevice = false;
+    if (!deviceId.empty()) {
+        using Device = service::device::entities::DeviceEntity;
+        auto deviceBuilder = db(c).repository<Device>().query_builder();
+        deviceBuilder.select({ Device::column<"debug_enabled">().select() })
+            .where(Device::column<"id">() == deviceId && Device::column<"link_id">() == linkId && Device::column<"deleted_at">().is_null());
+        const auto enabled = co_await deviceBuilder.get_scalar<bool>();
+        if (!enabled) {
+            co_return;
+        }
+        captureDevice = *enabled;
+    }
+    if (!captureLink && !captureDevice) {
+        co_return;
+    }
+    if (packet.payload().empty() && !packet.has_parsed_value() && packet.acquisition_state() != "running") {
+        co_await packet_log::DebugPacketProcessor::finishAcquisition(redis(c), c.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, acquisitionId, packet.acquisition_state());
+        co_return;
+    }
+    std::string parsedJson;
+    if (packet.has_parsed_value()) {
+        if (packet.direction() != "RX" || packet.parsed_value().ByteSizeLong() > 12288 || deviceId.empty()) {
+            co_return;
+        }
+        pb::TelemetryRecord decoded;
+        auto* value = decoded.add_values();
+        *value = packet.parsed_value();
+        if (value->element_id().empty()) {
+            co_return;
+        }
+        decoded.set_protocol(pb::PROTOCOL_SL651); // Allows existing binary-value formatting; no wire decoding.
+        parsedJson = protocol::TelemetryValues::telemetryJson(decoded);
+    }
+    const auto nodeName = link->is_null<"node_name">() ? std::string_view{} : std::string_view(link->get<"node_name">());
+    co_await packet_log::DebugPacketProcessor::recordPacket(redis(c), c.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, c.worker_state<service::common::UuidV7State>(), linkId, deviceId, packet.direction(), "edge", packet.client_address(), std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(packet.payload().data()), packet.payload().size()), packet.observed_at_ms(), captureLink, captureDevice, std::string(nodeId) + ":" + service::common::uuidText(packet.packet_id()), packet.status(), packet.reason(), parsedJson, packet.reply_to_packet_id().size() == 16 ? std::string(nodeId) + ":" + service::common::uuidText(packet.reply_to_packet_id()) : std::string{}, packet.has_parsed_value(), packet.payload_offset(), acquisitionId, nodeId, nodeName);
 }
 
 bool projectedPayload(const pb::Envelope& input) {
@@ -71,7 +132,7 @@ ruvia::task<void> saveLogResult(ruvia::upgraded_context& c, std::string_view nod
     static const ruvia::redis_script script{ kSaveLogResultScript };
     const auto saved = co_await ruvia::redis(c).eval_script(script, keys, args);
     if (saved.kind() != ruvia::redis_value::kind_type::integer) {
-        service::utils::redis::throwValue("persist edge log result", saved);
+        service::infra::redis::throwReplyError("persist edge log result", saved);
     }
 }
 
@@ -89,7 +150,7 @@ ruvia::task<void> saveNodeResult(ruvia::upgraded_context& c, std::string key, co
     static const ruvia::redis_script script{ kSaveNodeResultScript };
     const auto saved = co_await ruvia::redis(c).eval_script(script, keys, args);
     if (saved.kind() != ruvia::redis_value::kind_type::integer) {
-        service::utils::redis::throwValue("persist edge control result", saved);
+        service::infra::redis::throwReplyError("persist edge control result", saved);
     }
 }
 
@@ -168,7 +229,7 @@ ruvia::task<std::optional<Enrollment>> GatewayProcessor::acceptHello(
     std::string_view imei
 ) {
     const auto& worker = c.worker_state<std::optional<service::common::WorkerIdentity>>().value();
-    if (!co_await projector_stream::publishIngress(
+    if (!co_await ProjectionPublisher::publishIngress(
             ruvia::redis(c),
             worker.channels,
             workerIndex,
@@ -195,7 +256,7 @@ ruvia::task<IngressStatus> GatewayProcessor::openSession(ruvia::upgraded_context
     }
     // Metadata must precede all subsequent payloads on the same durable
     // Worker-isolated stream so reconnects rebuild the local projection.
-    if (!co_await projector_stream::publishMetadata(ruvia::redis(c), worker.channels, identity.workerIndex, identity.nodeId, worker.instanceId)) {
+    if (!co_await ProjectionPublisher::publishMetadata(ruvia::redis(c), worker.channels, identity.workerIndex, identity.nodeId, worker.instanceId)) {
         co_await closeSession(c, identity);
         co_return IngressStatus::WorkerLeaseLost;
     }
@@ -235,7 +296,7 @@ ruvia::task<IngressStatus> GatewayProcessor::acceptIngress(
 ) {
     const auto& worker = c.worker_state<std::optional<service::common::WorkerIdentity>>().value();
     if (freshTelemetry && projectedPayload(envelope) &&
-        !co_await projector_stream::publishIngress(
+        !co_await ProjectionPublisher::publishIngress(
             ruvia::redis(c),
             c.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels,
             identity.workerIndex,
@@ -267,7 +328,7 @@ ruvia::task<void> GatewayProcessor::acceptPayload(
             constexpr std::uint64_t retryIntervalMs = 30000;
             const auto now = service::message::utcNowMilliseconds();
             if (capabilitySeen && (configSentAtMs == 0 || now - configSentAtMs >= retryIntervalMs)) {
-                co_await EdgeConfigProcessor::requeueIfStale(
+                co_await ConfigSnapshotPublisher::requeueIfStale(
                     c,
                     identity.nodeId,
                     input.heartbeat().active_config_version()
@@ -277,7 +338,7 @@ ruvia::task<void> GatewayProcessor::acceptPayload(
         }
         case pb::Envelope::kRawPacket:
             if (input.raw_packet().packet_id().size() == 16) {
-                co_await EdgeConfigProcessor::storeDebugPacket(c, identity.nodeId, input.raw_packet());
+                co_await storeDebugPacket(c, identity.nodeId, input.raw_packet());
             }
             break;
         case pb::Envelope::kSerialDebugEvent:
@@ -465,7 +526,7 @@ ruvia::task<Enrollment> GatewayProcessor::loadEnrollment(ruvia::upgraded_context
             co_return Enrollment{ std::move(record->nodeId), record->status == "approved" };
         }
     }
-    co_return Enrollment{ pendingNodeId.empty() ? service::utils::nextUuid(c.worker_state<service::common::UuidV7State>()) : std::string(pendingNodeId), false };
+    co_return Enrollment{ pendingNodeId.empty() ? service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>()) : std::string(pendingNodeId), false };
 }
 
 ruvia::task<std::int64_t> GatewayProcessor::databaseTimeMilliseconds(ruvia::upgraded_context& context) {

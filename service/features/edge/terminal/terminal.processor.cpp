@@ -21,10 +21,10 @@
 #include "service/features/edge/edge.protocol.h"
 #include "service/features/edge/session/session.processor.h"
 #include "service/features/edge/terminal/terminal.entity.h"
+#include "service/infra/redis/commands.h"
+#include "service/infra/worker/uuid_v7.h"
 #include "service/utils/base64.h"
 #include "service/utils/json.h"
-#include "service/utils/redis.h"
-#include "service/utils/uuid.h"
 
 namespace service::edge::terminal_state {
 namespace {
@@ -96,7 +96,7 @@ ruvia::task<std::int64_t> refreshSession(ruvia::upgraded_context& c, std::string
     static const ruvia::redis_script script{ kRefreshScript };
     const auto result = co_await redis(c).eval_script(script, keys, arguments);
     if (result.kind() != ruvia::redis_value::kind_type::integer) {
-        service::utils::redis::throwValue("refresh edge terminal state", result);
+        service::infra::redis::throwReplyError("refresh edge terminal state", result);
     }
     co_return result.integer();
 }
@@ -116,7 +116,7 @@ ruvia::task<void> enqueueInput(ruvia::upgraded_context& c, std::string_view node
     static const ruvia::redis_script script{ kEnqueueInputScript };
     const auto reply = co_await redis(c).eval_script(script, keys, arguments);
     if (reply.kind() != ruvia::redis_value::kind_type::integer) {
-        service::utils::redis::throwValue("enqueue edge terminal input", reply);
+        service::infra::redis::throwReplyError("enqueue edge terminal input", reply);
     }
     if (reply.integer() == 0) {
         throw std::runtime_error("edge terminal input backlog exceeded");
@@ -134,7 +134,7 @@ ruvia::task<void> releaseTerminalSession(ruvia::upgraded_context& c, std::string
     static const ruvia::redis_script script{ kReleaseTerminalSessionScript };
     const auto reply = co_await redis(c).eval_script(script, keys, arguments);
     if (reply.kind() != ruvia::redis_value::kind_type::integer) {
-        service::utils::redis::throwValue("release edge terminal session", reply);
+        service::infra::redis::throwReplyError("release edge terminal session", reply);
     }
 }
 
@@ -161,10 +161,10 @@ ruvia::task<void> failTerminal(ruvia::upgraded_context& c, const ConnectionIdent
     static const ruvia::redis_script script{ kFailScript };
     const auto result = co_await redis(c).eval_script(script, keys, args);
     if (result.kind() != ruvia::redis_value::kind_type::integer) {
-        service::utils::redis::throwValue("close failed terminal", result);
+        service::infra::redis::throwReplyError("close failed terminal", result);
     }
     if (result.integer() == 1) {
-        auto close = service::edge::protocol::outbound(service::utils::nextUuid(c.worker_state<service::common::UuidV7State>()), service::message::utcNowMilliseconds(), c.worker_state<service::edge::config::PlatformIdentity>().id, session.nodeId);
+        auto close = service::edge::protocol::outbound(service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>()), service::message::utcNowMilliseconds(), c.worker_state<service::edge::config::PlatformIdentity>().id, session.nodeId);
         close.mutable_terminal_close()->set_terminal_id(
             protocol::bytes(terminalBytes.data(), terminalBytes.size())
         );
@@ -193,7 +193,7 @@ ruvia::task<void> saveTerminalFrame(ruvia::upgraded_context& c, const Connection
     static const ruvia::redis_script script{ kSaveTerminalFrameScript };
     const auto reply = co_await redis(c).eval_script(script, keys, arguments);
     if (reply.kind() != ruvia::redis_value::kind_type::integer) {
-        service::utils::redis::throwValue("append edge terminal output", reply);
+        service::infra::redis::throwReplyError("append edge terminal output", reply);
     }
     if (reply.integer() < 0) {
         co_await failTerminal(c, session, terminalId, "terminal output backlog exceeded");
@@ -228,7 +228,7 @@ ruvia::task<std::string> TerminalProcessor::executeBrowserOperation(ruvia::upgra
     (void)service::common::uuidBytes(id, bytes);
     const auto terminalBytes = protocol::bytes(bytes.data(), bytes.size());
     const auto envelope = [&] {
-        return protocol::outbound(service::utils::nextUuid(c.worker_state<service::common::UuidV7State>()), service::message::utcNowMilliseconds(), c.worker_state<service::edge::config::PlatformIdentity>().id, node);
+        return protocol::outbound(service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>()), service::message::utcNowMilliseconds(), c.worker_state<service::edge::config::PlatformIdentity>().id, node);
     };
     if (operation == "terminal-open") {
         const auto [columns, rows] = dimensions();
@@ -381,7 +381,7 @@ ruvia::task<std::string> TerminalProcessor::executeBrowserOperation(ruvia::upgra
         static const ruvia::redis_script expireScript{ kExpireKeysScript };
         const auto renewed = co_await ruvia::redis(c).eval_script(expireScript, keys, args);
         if (renewed.kind() != ruvia::redis_value::kind_type::integer) {
-            service::utils::redis::throwValue("renew edge terminal browser state", renewed);
+            service::infra::redis::throwReplyError("renew edge terminal browser state", renewed);
         }
         auto* resize = command.mutable_terminal_resize();
         resize->set_terminal_id(terminalBytes);
@@ -427,7 +427,7 @@ ruvia::task<void> TerminalProcessor::saveTerminalData(ruvia::upgraded_context& c
     static const ruvia::redis_script script{ kSaveTerminalDataScript };
     const auto reply = co_await ruvia::redis(c).eval_script(script, keys, arguments);
     if (reply.kind() != ruvia::redis_value::kind_type::integer) {
-        service::utils::redis::throwValue("append sequenced terminal output", reply);
+        service::infra::redis::throwReplyError("append sequenced terminal output", reply);
     }
     if (reply.integer() < 0) {
         co_await failTerminal(c, session, id, "terminal output sequence mismatch");
@@ -459,7 +459,7 @@ ruvia::task<void> TerminalProcessor::saveTerminalDataAck(
     static const ruvia::redis_script script{ kSaveTerminalAckScript };
     const auto reply = co_await ruvia::redis(c).eval_script(script, keys, arguments);
     if (reply.kind() != ruvia::redis_value::kind_type::integer) {
-        service::utils::redis::throwValue("advance terminal input ack", reply);
+        service::infra::redis::throwReplyError("advance terminal input ack", reply);
     }
     if (reply.integer() < 0) {
         co_await failTerminal(c, session, id, "terminal input acknowledgement mismatch");

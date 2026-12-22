@@ -18,8 +18,8 @@
 #include "service/common/live/live.port.h"
 #include "service/common/worker/identity.h"
 #include "service/features/vpn/vpn.processor.h"
-#include "service/utils/log.h"
-#include "service/utils/worker_task.h"
+#include "service/infra/logging/log.h"
+#include "service/infra/worker/task_group.h"
 
 namespace service::vpn {
 
@@ -34,18 +34,17 @@ class VpnHubRuntime final {
 
     ~VpnHubRuntime() { stop(); }
 
-    void start(ruvia::web_worker_ref worker);
+    void start(const infra::WorkerLaunch& launch);
 
-    void stop() noexcept;
+    void stop() noexcept { tasks_.stop(); }
 
   private:
-    ruvia::task<void> watch(ruvia::web_worker_context& context, service::utils::WorkerReady& startup, ruvia::stop_token stop);
+    ruvia::task<void> watch(ruvia::web_worker_context& context, service::infra::StartupSignal& startup, ruvia::stop_token stop);
 
-    ruvia::task<void> run(ruvia::web_worker_context& context, service::utils::WorkerReady& ready, ruvia::stop_token stop);
+    ruvia::task<void> run(ruvia::web_worker_context& context, service::infra::StartupSignal& ready, ruvia::stop_token stop);
 
     VpnHubProcessor& processor_;
-    std::optional<ruvia::stop_source> stop_;
-    std::optional<ruvia::root_task<void>> stopped_;
+    infra::WorkerTaskGroup<> tasks_;
 };
 
 } // namespace service::vpn

@@ -22,9 +22,9 @@
 #include "service/features/command/command.runtime.h"
 #include "service/features/configuration/configuration.processor.h"
 #include "service/features/configuration/configuration.runtime.h"
-#include "service/features/edge/edge.runtime.h"
 #include "service/features/edge/gateway/gateway.runtime.h"
 #include "service/features/edge/projection/projection.runtime.h"
+#include "service/features/edge/session/session.runtime.h"
 #include "service/features/gb28181/gb28181.runtime.h"
 #include "service/features/live/hub/hub.processor.h"
 #include "service/features/live/live.runtime.h"
@@ -55,16 +55,16 @@ struct ServiceWorkerComponents final {
     std::shared_ptr<vpn::VpnHubProcessor> vpnHub;
     live::LiveChangeRuntime liveChanges;
     messaging::outbox::OutboxRuntime outboxRuntime;
-    telemetry::PersistenceRuntime telemetry;
-    command::CommandProcessingRuntime commandProcessing;
-    access::DeliveryRuntime openDeliveries;
-    edge::DispatcherRuntime sessionDispatcherRuntime;
+    telemetry::TelemetryIngestRuntime telemetry;
+    command::CommandDispatchRuntime commandProcessing;
+    access::WebhookDeliveryRuntime openDeliveries;
+    edge::SessionDispatchRuntime sessionDispatcherRuntime;
     edge::projection::ProjectionRuntime edgeProjection{ diagnostics };
     edge::gateway::FirmwareCleanupRuntime firmwareCleanup;
     alert::AlertRuntime alerts;
-    sync::SyncRuntime dataSync;
+    sync::DataSyncRuntime dataSync;
     vpn::VpnHubRuntime vpnHubRuntime;
-    configuration::Reconciler configReconciler;
+    configuration::ConfigReconciliationRuntime configReconciler;
     std::optional<gb28181::GbProjectionRuntime> gbProjection;
     ComponentLifecycle componentLifecycle{ diagnostics };
 
@@ -105,20 +105,20 @@ ServiceWorkers createServiceWorkers(
 
 void registerServiceWorkerLifecycle(ServiceWorkerComponents& components, ruvia::web_worker_ref worker) {
     auto& lifecycle = components.componentLifecycle;
-    lifecycle.addRuntime("live-queries", components.liveChanges, worker);
-    lifecycle.addRuntime("outbox", components.outboxRuntime, worker);
-    lifecycle.addRuntime("telemetry", components.telemetry, worker);
-    lifecycle.addRuntime("command-results", components.commandProcessing, worker);
-    lifecycle.addRuntime("open-access-delivery", components.openDeliveries, worker);
-    lifecycle.addRuntime("edge-dispatcher", components.sessionDispatcherRuntime, worker);
-    lifecycle.addRuntime("edge-projector", components.edgeProjection, worker);
-    lifecycle.addRuntime("firmware-cleanup", components.firmwareCleanup, worker);
-    lifecycle.addRuntime("alerts", components.alerts, worker);
-    lifecycle.addRuntime("data-sync", components.dataSync, worker);
-    lifecycle.addRuntime("vpn", components.vpnHubRuntime, worker);
-    lifecycle.addRuntime("config-reconciler", components.configReconciler, worker);
+    lifecycle.addRuntime("live-queries", components.liveChanges, worker, {});
+    lifecycle.addRuntime("outbox", components.outboxRuntime, worker, { "live-queries" });
+    lifecycle.addRuntime("telemetry", components.telemetry, worker, { "live-queries" });
+    lifecycle.addRuntime("command-results", components.commandProcessing, worker, { "live-queries" });
+    lifecycle.addRuntime("open-access-delivery", components.openDeliveries, worker, { "live-queries" });
+    lifecycle.addRuntime("edge-dispatcher", components.sessionDispatcherRuntime, worker, { "live-queries" });
+    lifecycle.addRuntime("edge-projector", components.edgeProjection, worker, { "edge-dispatcher" });
+    lifecycle.addRuntime("firmware-cleanup", components.firmwareCleanup, worker, {});
+    lifecycle.addRuntime("alerts", components.alerts, worker, { "live-queries" });
+    lifecycle.addRuntime("data-sync", components.dataSync, worker, { "live-queries" });
+    lifecycle.addRuntime("vpn", components.vpnHubRuntime, worker, { "live-queries" });
+    lifecycle.addRuntime("config-reconciler", components.configReconciler, worker, { "live-queries" });
     if (components.gbProjection) {
-        lifecycle.addRuntime("gb28181-projector", *components.gbProjection, worker);
+        lifecycle.addRuntime("gb28181-projector", *components.gbProjection, worker, { "live-queries" });
     }
 }
 

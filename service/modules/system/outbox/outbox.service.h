@@ -11,8 +11,8 @@
 
 #include "service/common/live/live.message.h"
 #include "service/common/worker/identity.h"
+#include "service/infra/logging/log.h"
 #include "service/modules/system/outbox/outbox.tables.entity.h"
-#include "service/utils/log.h"
 
 namespace service::system {
 

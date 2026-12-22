@@ -21,8 +21,8 @@
 #include "service/common/edge/edge.message.h"
 #include "service/common/types/uuid.h"
 #include "service/features/edge/gateway/gateway.processor.h"
+#include "service/infra/worker/uuid_v7.h"
 #include "service/modules/edge_node/edge_node.tables.entity.h"
-#include "service/utils/uuid.h"
 
 #include "tests/fixtures/database/database.fixture.h"
 
@@ -204,7 +204,7 @@ struct FakeContext {
 class FirmwareDirectory final {
   public:
     FirmwareDirectory()
-        : path_(std::filesystem::absolute(std::filesystem::temp_directory_path() / ("iot-engine-firmware-storage-" + service::utils::nextUuid(uuidState_))).lexically_normal()) {
+        : path_(std::filesystem::absolute(std::filesystem::temp_directory_path() / ("iot-engine-firmware-storage-" + service::infra::nextUuidV7(uuidState_))).lexically_normal()) {
         std::filesystem::create_directories(path_);
     }
 
@@ -219,7 +219,7 @@ class FirmwareDirectory final {
     [[nodiscard]] const std::filesystem::path& path() const noexcept { return path_; }
 
     std::filesystem::path managed(std::string& id) {
-        id = service::utils::nextUuid(uuidState_);
+        id = service::infra::nextUuidV7(uuidState_);
         return path_ / (id + ".bin");
     }
 
@@ -307,7 +307,7 @@ void testClaimedCleanup() {
     const auto expiredPath = directory.managed(expiredId);
     FirmwareDirectory::write(expiredPath, kExpired);
     service::common::UuidV7State outsideUuidState;
-    state.expired.emplace_back().set<"id">(service::utils::nextUuid(outsideUuidState)).set<"storage_path">("/outside/firmware/directory.bin");
+    state.expired.emplace_back().set<"id">(service::infra::nextUuidV7(outsideUuidState)).set<"storage_path">("/outside/firmware/directory.bin");
     state.expired.emplace_back().set<"id">(expiredId).set<"storage_path">(expiredPath.string());
     std::string ignored;
     const auto orphan = directory.managed(ignored);

@@ -2,6 +2,25 @@
 
 #include <string_view>
 
+namespace service::edge::projector_stream {
+
+// KEYS[1]=lease, KEYS[2]=data stream, KEYS[3]=registry, KEYS[4]=data input channel.
+inline constexpr std::string_view kFencedPublishScript = R"lua(
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+-- Data entries may not be trimmed before the projector persists them.  A full
+-- queue rejects the device message atomically; the caller then withholds its
+-- protocol acknowledgement and retries after reconnecting.
+if redis.call('XLEN', KEYS[2]) >= tonumber(ARGV[2]) then return 0 end
+local arguments = {'*'}
+for index = 3, #ARGV do arguments[#arguments + 1] = ARGV[index] end
+local id = redis.call('XADD', KEYS[2], unpack(arguments))
+redis.call('SADD', KEYS[3], KEYS[2])
+redis.call('PUBLISH', KEYS[4], id)
+return id
+)lua";
+
+} // namespace service::edge::projector_stream
+
 namespace service::edge::projection {
 
 // SET NX: establishes a Worker lease or a recovery lease of an expired owner.

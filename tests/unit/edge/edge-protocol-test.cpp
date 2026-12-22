@@ -13,7 +13,7 @@
 #include "service/common/types/uuid.h"
 #include "service/features/edge/edge.config.h"
 #include "service/features/edge/edge.protocol.h"
-#include "service/utils/uuid.h"
+#include "service/infra/worker/uuid_v7.h"
 
 namespace {
 
@@ -247,7 +247,7 @@ void testConfigItemNanopbWireContract() {
 
 void testEnvelopeRoundTrip() {
     service::common::UuidV7State uuidState;
-    auto envelope = service::edge::protocol::outbound(service::utils::nextUuid(uuidState), service::message::utcNowMilliseconds(), service::message::edge::kDefaultPlatformId, "00000000-0000-7000-8000-000000000002", 42, 7);
+    auto envelope = service::edge::protocol::outbound(service::infra::nextUuidV7(uuidState), service::message::utcNowMilliseconds(), service::message::edge::kDefaultPlatformId, "00000000-0000-7000-8000-000000000002", 42, 7);
     envelope.mutable_ping()->set_nonce(1234);
     const auto wire = service::edge::protocol::encode(envelope);
     require(!wire.empty(), "envelope serialization failed");
@@ -270,7 +270,7 @@ void testCompatibleProtocolVersionContract() {
     }
     require(service::message::edge::kProtocolVersion == 6, "firmware streaming did not advance the wire protocol");
 
-    auto envelope = service::edge::protocol::outbound(service::utils::nextUuid(uuidState), service::message::utcNowMilliseconds(), service::message::edge::kDefaultPlatformId, "00000000-0000-7000-8000-000000000002");
+    auto envelope = service::edge::protocol::outbound(service::infra::nextUuidV7(uuidState), service::message::utcNowMilliseconds(), service::message::edge::kDefaultPlatformId, "00000000-0000-7000-8000-000000000002");
     envelope.mutable_heartbeat_ack()->set_platform_time_ms(1234);
     const std::string platform(16, '\x01');
     const std::string node(16, '\x02');
@@ -293,7 +293,7 @@ void testCompatibleProtocolVersionContract() {
 
 void testTerminalOpenedContract() {
     service::common::UuidV7State uuidState;
-    auto envelope = service::edge::protocol::outbound(service::utils::nextUuid(uuidState), service::message::utcNowMilliseconds(), service::message::edge::kDefaultPlatformId, "00000000-0000-7000-8000-000000000002", 42, 7);
+    auto envelope = service::edge::protocol::outbound(service::infra::nextUuidV7(uuidState), service::message::utcNowMilliseconds(), service::message::edge::kDefaultPlatformId, "00000000-0000-7000-8000-000000000002", 42, 7);
     const std::string terminalId(16, '\x03');
     envelope.mutable_terminal_opened()->set_terminal_id(terminalId);
     const auto wire = service::edge::protocol::encode(envelope);
@@ -306,7 +306,7 @@ void testTerminalOpenedContract() {
 
 void testTerminalFlowControlContract() {
     service::common::UuidV7State uuidState;
-    auto envelope = service::edge::protocol::outbound(service::utils::nextUuid(uuidState), service::message::utcNowMilliseconds(), service::message::edge::kDefaultPlatformId, "00000000-0000-7000-8000-000000000002", 42, 8);
+    auto envelope = service::edge::protocol::outbound(service::infra::nextUuidV7(uuidState), service::message::utcNowMilliseconds(), service::message::edge::kDefaultPlatformId, "00000000-0000-7000-8000-000000000002", 42, 8);
     const std::string terminalId(16, '\x04');
     auto* data = envelope.mutable_terminal_data();
     data->set_terminal_id(terminalId);
@@ -317,7 +317,7 @@ void testTerminalFlowControlContract() {
     service::edge::pb::Envelope decoded;
     require(service::edge::protocol::decode(wire, decoded) && decoded.terminal_data().sequence() == 9, "terminal data sequence did not round trip");
 
-    auto ack = service::edge::protocol::outbound(service::utils::nextUuid(uuidState), service::message::utcNowMilliseconds(), service::message::edge::kDefaultPlatformId, "00000000-0000-7000-8000-000000000002", 42, 9);
+    auto ack = service::edge::protocol::outbound(service::infra::nextUuidV7(uuidState), service::message::utcNowMilliseconds(), service::message::edge::kDefaultPlatformId, "00000000-0000-7000-8000-000000000002", 42, 9);
     ack.mutable_terminal_data_ack()->set_terminal_id(terminalId);
     ack.mutable_terminal_data_ack()->set_sequence(9);
     const auto ackWire = service::edge::protocol::encode(ack);
@@ -326,7 +326,7 @@ void testTerminalFlowControlContract() {
 
 void testVpnConfigContract() {
     service::common::UuidV7State uuidState;
-    auto envelope = service::edge::protocol::outbound(service::utils::nextUuid(uuidState), service::message::utcNowMilliseconds(), service::message::edge::kDefaultPlatformId, "00000000-0000-7000-8000-000000000002", 42, 10);
+    auto envelope = service::edge::protocol::outbound(service::infra::nextUuidV7(uuidState), service::message::utcNowMilliseconds(), service::message::edge::kDefaultPlatformId, "00000000-0000-7000-8000-000000000002", 42, 10);
     auto* request = envelope.mutable_vpn_config_request();
     const std::string requestId(16, '\x06');
     request->set_request_id(requestId);
@@ -378,11 +378,11 @@ void testPlatformIdConfiguration() {
     require(secondary.id == secondaryPlatformId && primary.id != secondary.id, "platform configurations do not retain independent identities");
     std::uint8_t expected[16]{};
     require(service::common::uuidBytes(secondary.id, expected), "test platform id is invalid");
-    const auto envelope = service::edge::protocol::outbound(service::utils::nextUuid(uuidState), service::message::utcNowMilliseconds(), secondaryPlatformId, "00000000-0000-7000-8000-000000000003");
+    const auto envelope = service::edge::protocol::outbound(service::infra::nextUuidV7(uuidState), service::message::utcNowMilliseconds(), secondaryPlatformId, "00000000-0000-7000-8000-000000000003");
     require(envelope.platform_id() == service::edge::protocol::bytes(expected, 16), "outbound envelope ignored the configured platform id");
     require(service::edge::config::validPlatformId(service::message::edge::kDefaultPlatformId), "default platform id is invalid");
     const auto defaultEnvelope = service::edge::protocol::outbound(
-        service::utils::nextUuid(uuidState),
+        service::infra::nextUuidV7(uuidState),
         service::message::utcNowMilliseconds(),
         service::message::edge::kDefaultPlatformId,
         "00000000-0000-7000-8000-000000000003"
@@ -398,7 +398,7 @@ void testSessionPlatformIdentityIsInternal() {
 
 void testModemProfileRoundTrip() {
     service::common::UuidV7State uuidState;
-    auto envelope = service::edge::protocol::outbound(service::utils::nextUuid(uuidState), service::message::utcNowMilliseconds(), service::message::edge::kDefaultPlatformId, "00000000-0000-7000-8000-000000000002");
+    auto envelope = service::edge::protocol::outbound(service::infra::nextUuidV7(uuidState), service::message::utcNowMilliseconds(), service::message::edge::kDefaultPlatformId, "00000000-0000-7000-8000-000000000002");
     auto* request = envelope.mutable_modem_control_request();
     request->set_request_id(std::string(16, '\1'));
     request->set_action(service::edge::pb::MODEM_CONTROL_APPLY_PROFILE);
@@ -424,7 +424,7 @@ void testModemProfileRoundTrip() {
 
 void testNanopbBounds() {
     service::common::UuidV7State uuidState;
-    auto envelope = service::edge::protocol::outbound(service::utils::nextUuid(uuidState), service::message::utcNowMilliseconds(), service::message::edge::kDefaultPlatformId, "00000000-0000-7000-8000-000000000002");
+    auto envelope = service::edge::protocol::outbound(service::infra::nextUuidV7(uuidState), service::message::utcNowMilliseconds(), service::message::edge::kDefaultPlatformId, "00000000-0000-7000-8000-000000000002");
     auto* request = envelope.mutable_network_config_request();
     request->set_request_id(std::string(16, '\1'));
     request->add_interfaces()->set_logical_name(std::string(33, 'x'));

@@ -34,8 +34,8 @@
 #include "service/features/gb28181/media/media.runtime.h"
 #include "service/features/gb28181/media/media.transport.h"
 #include "service/features/gb28181/sip/sip.transport.h"
-#include "service/utils/uuid.h"
-#include "service/utils/worker_task.h"
+#include "service/infra/worker/task_group.h"
+#include "service/infra/worker/uuid_v7.h"
 
 namespace service::gb28181 {
 
@@ -158,18 +158,18 @@ class GbProjectionRuntime final : public GbProjector {
 
     ~GbProjectionRuntime() { stop(); }
 
-    void start(ruvia::web_worker_ref worker);
-    void stop() noexcept;
+    void start(const infra::WorkerLaunch& launch);
+
+    void stop() noexcept { tasks_.stop(); }
 
   private:
     static constexpr std::size_t kBatchSize = 64;
     [[nodiscard]] ruvia::task<void>
-    consume(ruvia::web_worker_context& context, utils::WorkerReady& ready, ruvia::stop_token stop);
+    consume(ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop);
     [[nodiscard]] ruvia::task<void> project(ruvia::web_worker_context& context, const ruvia::redis_executor& redis, std::string_view stream, const service::message::StreamMessage& message);
 
     const common::WorkerIdentity identity_;
-    std::optional<ruvia::stop_source> stop_;
-    std::optional<ruvia::root_task<void>> stopped_;
+    infra::WorkerTaskGroup<> tasks_;
 };
 
 } // namespace service::gb28181

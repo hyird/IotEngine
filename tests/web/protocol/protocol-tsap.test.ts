@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { formatTsapValue, validateTsapValue } from '../../../web/pages/protocol/protocol.schema';
+import { formatTsapValue, validateTsapValue } from '../../../web/pages/protocol/s7/s7.schema';
 
 test('TSAP form and connection formatting share normalization', async () => {
     for (const [input, expected] of [

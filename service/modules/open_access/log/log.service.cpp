@@ -13,12 +13,12 @@
 #include "service/common/access/access.port.h"
 #include "service/common/database/expression.h"
 #include "service/common/http/http.h"
+#include "service/infra/logging/log.h"
 #include "service/modules/open_access/authorization/authorization.internal.h"
 #include "service/modules/open_access/catalog/catalog.internal.h"
 #include "service/modules/open_access/open_access.error.h"
 #include "service/modules/open_access/open_access.tables.entity.h"
 #include "service/modules/open_access/query/page.internal.h"
-#include "service/utils/log.h"
 
 namespace service::open_access {
 
@@ -64,7 +64,7 @@ ruvia::task<std::string> AccessLogService::list(service::middleware::RequestCont
         }
     };
     ruvia::db_query counted;
-    counted.select(ruvia::db_expr::count());
+    counted.select(ruvia::db_expr::count().as("total"));
     applyFilters(counted);
     ruvia::db_query pageRows;
     pageRows.select(ruvia::db_selection::star("log"));
@@ -75,18 +75,17 @@ ruvia::task<std::string> AccessLogService::list(service::middleware::RequestCont
         .offset(static_cast<std::uint64_t>(pagination.offset));
     ruvia::db_query page;
     page.select({ ruvia::db_selection::star("page_rows"), entities::OpenAccessKeyEntity::column<"name">("key").as("access_key_name"), entities::OpenWebhookEntity::column<"name">("webhook").as("webhook_name"), entities::OpenMqttEntity::column<"name">("mqtt").as("mqtt_name") })
-        .from(pageRows, "page_rows")
+        .from("page_rows")
         .join(ruvia::db_join_type::left, entities::OpenAccessKeyEntity::table_name(), "key", entities::OpenAccessKeyEntity::column<"id">("key") == entities::OpenAccessLogEntity::column<"access_key_id">("page_rows"))
         .join(ruvia::db_join_type::left, entities::OpenWebhookEntity::table_name(), "webhook", entities::OpenWebhookEntity::column<"id">("webhook") == entities::OpenAccessLogEntity::column<"webhook_id">("page_rows"))
         .join(ruvia::db_join_type::left, entities::OpenMqttEntity::table_name(), "mqtt", entities::OpenMqttEntity::column<"id">("mqtt") == entities::OpenAccessLogEntity::column<"mqtt_id">("page_rows"));
-    auto queryBuilder = db(c).repository<entities::OpenAccessLogEntity>().query_builder("page");
+    auto queryBuilder = db(c).repository<entities::OpenAccessLogEntity>().query_builder("counted");
     queryBuilder.with("counted", counted).with("page_rows", pageRows).with("page", page);
-    const auto total = ruvia::db_expr::subquery(counted);
     const auto item = ruvia::pg_expr::jsonb_build_object({ sql::text("id"), sql::text(entities::OpenAccessLogEntity::column<"id">("page").to_expr()), sql::text("accessKeyId"), sql::text(entities::OpenAccessLogEntity::column<"access_key_id">("page").to_expr()), sql::text("accessKeyName"), ruvia::db_expr::table_column("page", "access_key_name"), sql::text("webhookId"), sql::text(entities::OpenAccessLogEntity::column<"webhook_id">("page").to_expr()), sql::text("webhookName"), ruvia::db_expr::table_column("page", "webhook_name"), sql::text("mqttId"), sql::text(entities::OpenAccessLogEntity::column<"mqtt_id">("page").to_expr()), sql::text("mqttName"), ruvia::db_expr::table_column("page", "mqtt_name"), sql::text("direction"), entities::OpenAccessLogEntity::column<"direction">("page").to_expr(), sql::text("action"), entities::OpenAccessLogEntity::column<"action">("page").to_expr(), sql::text("eventType"), entities::OpenAccessLogEntity::column<"event_type">("page").to_expr(), sql::text("status"), entities::OpenAccessLogEntity::column<"status">("page").to_expr(), sql::text("httpMethod"), entities::OpenAccessLogEntity::column<"http_method">("page").to_expr(), sql::text("target"), entities::OpenAccessLogEntity::column<"target">("page").to_expr(), sql::text("requestIp"), entities::OpenAccessLogEntity::column<"request_ip">("page").to_expr(), sql::text("httpStatus"), entities::OpenAccessLogEntity::column<"http_status">("page").to_expr(), sql::text("deviceId"), sql::text(entities::OpenAccessLogEntity::column<"device_id">("page").to_expr()), sql::text("deviceCode"), entities::OpenAccessLogEntity::column<"device_code">("page").to_expr(), sql::text("message"), entities::OpenAccessLogEntity::column<"message">("page").to_expr(), sql::text("requestPayload"), entities::OpenAccessLogEntity::column<"request_payload">("page").to_expr(), sql::text("responsePayload"), entities::OpenAccessLogEntity::column<"response_payload">("page").to_expr(), sql::text("createdAt"), ruvia::db_expr::call("iot_utc_timestamp", { entities::OpenAccessLogEntity::column<"created_at">("page").to_expr() }) });
     const std::array<ruvia::db_order_term, 2> logOrder{ { entities::OpenAccessLogEntity::column<"created_at">("page").desc(),
                                                           entities::OpenAccessLogEntity::column<"id">("page").desc() } };
     const auto list = ruvia::db_expr::coalesce({ ruvia::pg_expr::jsonb_agg(item, logOrder), emptyJsonArray() });
-    queryBuilder.select({ { "value0", pageJson(list, total, pagination) } }).from_cte("page");
+    queryBuilder.select({ pageJson(list, pagination) }).from_cte("counted");
     co_return (co_await queryBuilder.get_scalar<std::string>()).value_or("[]");
 }
 
@@ -98,16 +97,16 @@ ruvia::task<void> AccessLogService::audit(
     std::string_view responsePayload
 ) {
     try {
-        service::message::access::AuditRequest payload;
-        payload.set<"action">(action)
-            .set<"accessKeyId">(session.id)
-            .set<"method">(c.request().method())
-            .set<"target">(c.request().path())
-            .set<"requestIp">(service::common::clientIp(c))
-            .set<"httpStatus">(200)
-            .set<"deviceId">(deviceId);
-        payload.set<"requestPayload">(ruvia::json_value::parse("{}").value());
-        payload.set<"responsePayload">(ruvia::json_value::parse(responsePayload).value());
+        const auto ip = service::common::clientIp(c);
+        const service::message::access::AuditRequest payload{
+            .action = action,
+            .accessKeyId = session.id,
+            .method = c.request().method(),
+            .target = c.request().path(),
+            .requestIp = ip,
+            .deviceId = deviceId,
+            .responsePayload = responsePayload,
+        };
         co_await service::common::requirePort<service::common::AccessControlPort>(c, "Access control port is not registered")
             .audit(c, payload);
     } catch (const std::exception& error) {

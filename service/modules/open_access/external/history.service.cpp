@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <exception>
 #include <utility>
 
 #include <ruvia/db_entity_codec.h>
@@ -25,11 +26,7 @@ namespace sql = service::common::database;
 
 namespace {
 
-ruvia::task<void> requireSessionDevice(ruvia::context& c, const AccessSession& session, std::string_view deviceId) {
-    service::common::requireUuid(kInvalidRequestErrorCode, deviceId, "设备 ID 无效");
-    if (!session.allowsDevice(deviceId)) {
-        service::common::fail(kForbiddenErrorCode, "AccessKey 无权访问该设备", 403);
-    }
+ruvia::task<void> requireExistingDevice(ruvia::context& c, std::string_view deviceId) {
     auto queryBuilder = ruvia::db(c).repository<service::device::entities::DeviceEntity>().query_builder();
     queryBuilder.where((service::device::entities::DeviceEntity::column<"id">().to_expr() == sql::uuid(deviceId)) && service::device::entities::DeviceEntity::column<"deleted_at">().is_null());
     if (!co_await queryBuilder.get_exists()) {
@@ -59,7 +56,7 @@ ruvia::db_query ExternalHistoryService::query(std::string_view deviceId, std::st
 
     ruvia::db_query counted;
     counted
-        .select(ruvia::db_expr::count())
+        .select(ruvia::db_expr::count().as("total"))
         .from(Acquisition::table_name(), "record")
         .where(inRange);
 
@@ -96,13 +93,10 @@ ruvia::db_query ExternalHistoryService::query(std::string_view deviceId, std::st
         .join(ruvia::db_join_type::left, Data::table_name(), "point", pointJoinCond)
         .group_by({ Acquisition::column<"report_time">("filtered").to_expr(), Acquisition::column<"id">("filtered").to_expr(), service::device::entities::DeviceEntity::column<"id">("device_ref").to_expr(), ruvia::db_expr::table_column("device_ref", "code"), service::device::entities::DeviceEntity::column<"name">("device_ref").to_expr() });
 
-    const auto total = ruvia::db_expr::coalesce(
-        { ruvia::db_expr::subquery(counted), ruvia::db_expr::value(0).cast(ruvia::db_data_type::big_int) }
-    );
-    const std::array<ruvia::db_order_term, 2> historyOrder{ { Acquisition::column<"report_time">("items").desc(),
-                                                              Acquisition::column<"id">("items").desc() } };
+    const std::array<ruvia::db_order_term, 2> historyOrder{ { Acquisition::column<"report_time">("page").desc(),
+                                                              Acquisition::column<"id">("page").desc() } };
     const auto list = ruvia::db_expr::coalesce(
-        { ruvia::pg_expr::jsonb_agg(ruvia::db_expr::table_column("items", "item"), historyOrder),
+        { ruvia::pg_expr::jsonb_agg(ruvia::db_expr::table_column("page", "item"), historyOrder),
           emptyJsonArray() }
     );
 
@@ -110,28 +104,43 @@ ruvia::db_query ExternalHistoryService::query(std::string_view deviceId, std::st
     result.with("device_ref", std::move(deviceRef))
         .with("counted", std::move(counted))
         .with("filtered", std::move(filtered))
-        .with("items", std::move(items))
-        .select(pageJson(list, total, pagination).as("payload"))
-        .from("items");
+        .with("page", std::move(items))
+        .select(pageJson(list, pagination))
+        .from("device_ref")
+        .join(ruvia::db_join_type::cross, "counted");
     return result;
 }
 
 ruvia::task<std::string> ExternalHistoryService::history(ruvia::context& c, const AccessSession& session, std::string_view deviceId) {
-    co_await requireSessionDevice(c, session, deviceId);
+    service::common::requireUuid(kInvalidRequestErrorCode, deviceId, "设备 ID 无效");
+    if (!session.allowsDevice(deviceId)) {
+        service::common::fail(kForbiddenErrorCode, "AccessKey 无权访问该设备", 403);
+    }
     const auto start = service::utils::trim(c.request().query("startTime").value_or(""));
     const auto end = service::utils::trim(c.request().query("endTime").value_or(""));
-    if (start.empty() || end.empty()) {
-        service::common::fail(kInvalidRequestErrorCode, "startTime 和 endTime 不能为空", 400);
+    service::common::Page pagination;
+    std::exception_ptr invalidParameters;
+    try {
+        if (start.empty() || end.empty()) {
+            service::common::fail(kInvalidRequestErrorCode, "startTime 和 endTime 不能为空", 400);
+        }
+        if (!service::common::parseUtcTimestamp(start) || !service::common::parseUtcTimestamp(end)) {
+            service::common::fail(kInvalidRequestErrorCode, "时间范围格式错误", 400);
+        }
+        pagination = service::common::page(c.request());
+    } catch (const service::common::HttpError&) {
+        invalidParameters = std::current_exception();
     }
-    if (!service::common::parseUtcTimestamp(start) || !service::common::parseUtcTimestamp(end)) {
-        service::common::fail(kInvalidRequestErrorCode, "时间范围格式错误", 400);
+    if (invalidParameters) {
+        // A missing device takes precedence over invalid filters, even without a page query.
+        co_await requireExistingDevice(c, deviceId);
+        std::rethrow_exception(invalidParameters);
     }
-    const auto pagination = service::common::page(c.request());
     const auto rows = co_await ruvia::db(c).query(query(deviceId, start, end, pagination));
     if (rows.empty()) {
-        co_return "[]";
+        service::common::fail(kNotFoundErrorCode, "设备不存在", 404);
     }
-    auto row = ruvia::decode_db_row<entities::ExternalHistoryPage>(rows.front());
+    auto row = ruvia::decode_db_row<entities::AccessPage>(rows.front());
     co_return std::move(row).take<"payload">();
 }
 

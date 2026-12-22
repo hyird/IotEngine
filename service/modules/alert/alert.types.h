@@ -2,8 +2,6 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <string>
-#include <string_view>
 
 #include <ruvia/model_json.h>
 #include <ruvia/model_schema.h>
@@ -29,7 +27,7 @@ inline constexpr auto kDefaultPageSize = RUVIA_DEFAULT(20){};
 RUVIA_MODEL(AlertCondition, RUVIA_REQUIRED_FIELD(type, ruvia::model_string), RUVIA_OPTIONAL_FIELD(elementKey, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("operator", comparison, ruvia::model_string), RUVIA_OPTIONAL_FIELD(changeDirection, ruvia::model_string), RUVIA_OPTIONAL_FIELD(value, ruvia::json_value), RUVIA_OPTIONAL_FIELD(changeRate, ruvia::json_value), RUVIA_OPTIONAL_FIELD(duration, ruvia::json_value), RUVIA_OPTIONAL_FIELD(bitIndex, ruvia::json_value));
 
 namespace alertRequest {
-void validateConditions(std::string_view raw);
+void validateConditions(const ruvia::json_value& conditions);
 } // namespace alertRequest
 
 inline bool isAlertName(const ruvia::model_string& value) {
@@ -52,11 +50,5 @@ RUVIA_MODEL(TemplateInput, RUVIA_REQUIRED_FIELD(name, ruvia::model_string, RUVIA
 
 RUVIA_MODEL(AlertIdParams, RUVIA_REQUIRED_FIELD(id, ruvia::model_string, RUVIA_UUID("id 必须是 UUID")));
 RUVIA_MODEL(AlertListQuery, RUVIA_OPTIONAL_FIELD(page, std::int64_t, decltype(kDefaultPage), RUVIA_MIN(1, "page 必须大于 0")), RUVIA_OPTIONAL_FIELD(pageSize, std::int64_t, decltype(kDefaultPageSize), RUVIA_MIN(1, "pageSize 必须在 1 - 100 之间"), RUVIA_MAX(100, "pageSize 必须在 1 - 100 之间")), RUVIA_OPTIONAL_FIELD(keyword, ruvia::model_string), RUVIA_OPTIONAL_FIELD(deviceId, ruvia::model_string), RUVIA_OPTIONAL_FIELD(ruleId, ruvia::model_string), RUVIA_OPTIONAL_FIELD(status, ruvia::model_string), RUVIA_OPTIONAL_FIELD(severity, ruvia::model_string), RUVIA_OPTIONAL_FIELD(category, ruvia::model_string));
-
-// One serialized record in the records page row shape.
-struct AlertRecordRow {
-    std::string id;
-    std::string json;
-};
 
 } // namespace service::alert

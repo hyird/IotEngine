@@ -24,6 +24,18 @@ void RuntimeDiagnostics::setComponentStatus(std::string name, ComponentState sta
     );
 }
 
+bool RuntimeDiagnostics::markComponentReady(std::string_view name) {
+    // A root can finish on the Worker before its startup waiter resumes.
+    std::lock_guard lock(mutex_);
+    const auto component = components_.find(name);
+    if (component == components_.end() || component->second.state != ComponentState::Starting) {
+        return false;
+    }
+    component->second = { ComponentState::Ready, {}, nowMilliseconds() };
+    ++revision_;
+    return true;
+}
+
 void RuntimeDiagnostics::incrementCounter(std::string_view name, std::uint64_t amount) {
     std::lock_guard lock(mutex_);
     if (amount == 0) {

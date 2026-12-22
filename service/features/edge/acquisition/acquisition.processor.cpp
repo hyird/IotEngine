@@ -28,13 +28,16 @@
 #include "service/features/derived/derived.protocol.h"
 #include "service/features/edge/acquisition/acquisition.entity.h"
 #include "service/features/edge/acquisition/acquisition.protocol.h"
-#include "service/features/edge/edge.entity.h"
-#include "service/features/edge/edge.processor.h"
+#include "service/features/edge/acquisition/acquisition.types.h"
+#include "service/features/edge/config_snapshot/config_snapshot.processor.h"
+#include "service/features/edge/config_snapshot/config_snapshot.protocol.h"
+#include "service/features/edge/metadata/metadata.processor.h"
+#include "service/features/edge/metadata/metadata.protocol.h"
 #include "service/features/edge/node_snapshot/node_snapshot.processor.h"
 #include "service/features/live/live.processor.h"
 #include "service/features/telemetry/telemetry.processor.h"
-#include "service/utils/redis.h"
-#include "service/utils/uuid.h"
+#include "service/infra/redis/commands.h"
+#include "service/infra/worker/uuid_v7.h"
 
 namespace service::edge::projection {
 namespace {
@@ -50,11 +53,11 @@ class AcquisitionSnapshots final {
         auto& snapshots = state.acquisitionSnapshots;
         auto found = snapshots.find(key);
         if (found == snapshots.end()) {
-            auto loaded = co_await EdgeConfigProcessor::loadSnapshotByDigest(database, nodeId, digest);
+            auto loaded = co_await ConfigSnapshotPublisher::loadSnapshotByDigest(database, nodeId, digest);
             if (!loaded) {
                 throw std::runtime_error("edge acquisition snapshot is unavailable");
             }
-            auto devices = EdgeConfigProcessor::snapshotCatalog(*loaded);
+            auto devices = ConfigSnapshotCodec::snapshotCatalog(*loaded);
             if (snapshots.size() >= 16) {
                 snapshots.erase(snapshots.begin());
             }
@@ -62,7 +65,7 @@ class AcquisitionSnapshots final {
         }
         const auto& recorded = found->second;
         const auto& snapshot = recorded.configuration;
-        const bool current = snapshot.epoch >= 0 && snapshot.epoch == epoch && EdgeConfigProcessor::snapshotMatches(snapshot, configured.items, configured.calculations);
+        const bool current = snapshot.epoch >= 0 && snapshot.epoch == epoch && ConfigSnapshotCodec::snapshotMatches(snapshot, configured.items, configured.calculations);
         if (current && record.has_device_status() && record.device_status().device_id() == record.device_id()) {
             *report.add_devices() = record.device_status();
         }
@@ -228,7 +231,7 @@ ruvia::task<void> recomputeHistoricalDerived(ruvia::web_worker_context& context,
 }
 
 ruvia::task<std::optional<std::int64_t>> appendDerivedExpiry(ruvia::web_worker_context& context, service::message::ParsedDeviceMessage& parsed, const service::configuration::DerivedConfiguration& config) {
-    parsed.messageId = service::utils::nextUuid(context.worker_state<service::common::UuidV7State>());
+    parsed.messageId = service::infra::nextUuidV7(context.worker_state<service::common::UuidV7State>());
     parsed.acquisitionId = parsed.causationId = parsed.messageId;
     parsed.source = "derived";
     parsed.rawPayloads.clear();
@@ -362,7 +365,7 @@ ruvia::task<std::optional<pb::TelemetryRecord>> TelemetryUploads::storeTelemetry
         co_return std::nullopt;
     }
     if (reply.kind() != ruvia::redis_value::kind_type::array) {
-        service::utils::redis::throwValue("store telemetry upload", reply);
+        service::infra::redis::throwReplyError("store telemetry upload", reply);
     }
     std::vector<pb::TelemetryRecord> parts;
     parts.reserve(reply.array().size());
@@ -389,7 +392,7 @@ ruvia::task<void> TelemetryUploads::finishTelemetryUploads(
         static const ruvia::redis_script script{ persistence::kFinishTelemetryUploadScript };
         const auto reply = co_await redis.eval_script(script, keys);
         if (reply.kind() != ruvia::redis_value::kind_type::integer || reply.integer() != 1) {
-            service::utils::redis::throwValue("finish telemetry upload", reply);
+            service::infra::redis::throwReplyError("finish telemetry upload", reply);
         }
     }
 }
@@ -566,7 +569,7 @@ ruvia::task<void> TelemetryProjection::project(ruvia::web_worker_context& contex
         auto configuration = state.acquisitionConfigurations.find(nodeId);
         if (versioned || (needsConfiguration && configuration == state.acquisitionConfigurations.end())) {
             AcquisitionConfiguration current;
-            current.items = co_await EdgeConfigProcessor::loadItems(database, nodeId, &current.calculations);
+            current.items = co_await ConfigSnapshotPublisher::loadItems(database, nodeId, &current.calculations);
             configuration = state.acquisitionConfigurations.insert_or_assign(nodeId, std::move(current)).first;
         }
         const AcquisitionConfiguration empty;
@@ -653,13 +656,13 @@ ruvia::task<std::optional<std::int64_t>> TelemetryProjection::expireDerived(ruvi
         if (parsed.configurationEpoch < 0 || parsed.configurationEpoch != co_await service::configuration::acquisitionEpoch(fence, parsed.connectionId)) {
             co_return false;
         }
-        const auto snapshot = co_await EdgeConfigProcessor::loadSnapshotByDigest(fence, parsed.connectionId, config.snapshotDigest);
+        const auto snapshot = co_await ConfigSnapshotPublisher::loadSnapshotByDigest(fence, parsed.connectionId, config.snapshotDigest);
         if (!snapshot) {
             throw std::runtime_error("edge acquisition snapshot is unavailable");
         }
         std::map<std::string, service::configuration::DerivedConfiguration> calculations;
-        const auto items = co_await EdgeConfigProcessor::loadItems(fence, parsed.connectionId, &calculations);
-        co_return EdgeConfigProcessor::snapshotMatches(*snapshot, items, calculations);
+        const auto items = co_await ConfigSnapshotPublisher::loadItems(fence, parsed.connectionId, &calculations);
+        co_return ConfigSnapshotCodec::snapshotMatches(*snapshot, items, calculations);
     });
     if (!current) {
         co_return std::nullopt;

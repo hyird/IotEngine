@@ -17,7 +17,7 @@
 
 #include "service/features/edge/gateway/gateway.protocol.h"
 #include "service/features/edge/gateway/gateway.types.h"
-#include "service/utils/worker_task.h"
+#include "service/infra/worker/task_group.h"
 
 namespace service::edge::gateway {
 
@@ -120,20 +120,19 @@ class FirmwareCleanupRuntime final {
 
     ~FirmwareCleanupRuntime();
 
-    void start(ruvia::web_worker_ref worker);
+    void start(const infra::WorkerLaunch& launch);
 
-    void stop();
+    void stop() noexcept { tasks_.stop(); }
 
   private:
     // Backoff after a lost claim, an empty claimed run or a failure, before the
     // deadline is recomputed.
     static constexpr auto kRetry = std::chrono::seconds(5);
 
-    ruvia::task<void> run(ruvia::web_worker_context& context, service::utils::WorkerReady& ready, ruvia::stop_token stop);
+    ruvia::task<void> run(ruvia::web_worker_context& context, service::infra::StartupSignal& ready, ruvia::stop_token stop);
 
     const std::filesystem::path directory_;
-    std::unique_ptr<ruvia::stop_source> stop_;
-    std::optional<ruvia::root_task<void>> stopped_;
+    infra::WorkerTaskGroup<> tasks_;
     std::unique_ptr<ruvia::stop_source> wake_;
 };
 

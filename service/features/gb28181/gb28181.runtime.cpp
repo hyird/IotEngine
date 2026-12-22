@@ -17,10 +17,13 @@
 #include "service/common/messaging/stream.h"
 #include "service/common/types/timestamp.h"
 #include "service/features/gb28181/gb28181.protocol.h"
-#include "service/utils/consumer_notifications.h"
-#include "service/utils/log.h"
-#include "service/utils/redis.h"
-#include "service/utils/uuid.h"
+#include "service/infra/logging/log.h"
+#include "service/infra/redis/consumer_notifications.h"
+#include "service/infra/redis/streams.h"
+#include "service/infra/worker/completion.h"
+#include "service/infra/worker/task_group.h"
+#include "service/infra/worker/uuid_v7.h"
+#include "service/infra/worker/wake.h"
 
 namespace service::gb28181 {
 
@@ -39,27 +42,15 @@ std::string receiptStreamFor(const service::message::RedisChannelScope& scope, s
 
 } // namespace
 
-void GbProjectionRuntime::start(ruvia::web_worker_ref worker) {
-    if (stopped_) {
-        throw std::logic_error("GB28181 projection runtime is already started");
-    }
-    stop_.emplace();
-    utils::startWorkerTask(worker, stop_->token(), stopped_, [this](ruvia::web_worker_context& context, utils::WorkerReady& ready, ruvia::stop_token stop) {
+void GbProjectionRuntime::start(const infra::WorkerLaunch& launch) {
+    tasks_.start(launch, [this](ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop, std::size_t) {
         return consume(context, ready, stop);
     });
 }
 
-void GbProjectionRuntime::stop() noexcept {
-    if (stop_) {
-        stop_->request_stop();
-        utils::joinWorkerTask(stopped_);
-        stop_.reset();
-    }
-}
-
 ruvia::task<void> GbProjectionRuntime::consume(
     ruvia::web_worker_context& context,
-    utils::WorkerReady& ready,
+    infra::StartupSignal& ready,
     ruvia::stop_token stop
 ) {
     const auto redis = ruvia::redis(context).with_options({ .stop_token_ = stop });
@@ -70,10 +61,10 @@ ruvia::task<void> GbProjectionRuntime::consume(
     const std::vector<std::string> extraChannels{
         service::message::wake::channel(identity_.channels, service::message::wake::kGb28181Owners)
     };
-    co_await service::utils::redis::ensureGroup(redis, stream, group);
+    co_await service::infra::redis::ensureGroup(redis, stream, group);
     bool checkOwners = true;
     const auto hub = context.worker_state<std::shared_ptr<service::common::LivePort>>();
-    co_await service::utils::withConsumerNotifications(
+    co_await service::infra::withConsumerNotifications(
         redis,
         identity_.channels,
         context.worker(),
@@ -81,9 +72,9 @@ ruvia::task<void> GbProjectionRuntime::consume(
         streams,
         group,
         stop,
-        [&](service::utils::WorkerWake& notifications) -> ruvia::task<void> {
+        [&](service::infra::WakeLatch& notifications) -> ruvia::task<void> {
             co_await seedOwnerDeadlines(context);
-            ready.set_value();
+            ready.markReady();
             bool recovering = true;
             std::optional<std::chrono::steady_clock::time_point> ownerDeadline;
             while (!stop.stop_requested()) {
@@ -94,7 +85,7 @@ ruvia::task<void> GbProjectionRuntime::consume(
                         const auto wait = co_await expireDueOwners(context);
                         ownerDeadline = wait ? std::optional(ruvia::deadline_after(*wait)) : std::nullopt;
                     }
-                    const auto batches = co_await service::utils::redis::consumeGroup(
+                    const auto batches = co_await service::infra::redis::consumeGroup(
                         redis,
                         identity_.channels,
                         streams,
@@ -144,7 +135,7 @@ ruvia::task<void> GbProjectionRuntime::project(ruvia::web_worker_context& contex
     const auto ownerToken = message.get("owner_token");
     if (!ruvia::uuid::try_parse(projectionId) || !control_protocol::stream::completeOwnerToken(ownerToken)) {
         LOG_WARN << "[GB28181] invalid projection identity: " << message.id;
-        co_await service::utils::redis::acknowledgeAndDelete(redis, identity_.channels, stream, group, message.id);
+        co_await service::infra::redis::acknowledgeAndDelete(redis, identity_.channels, stream, group, message.id);
         co_return;
     }
     const auto receiptStream = receiptStreamFor(identity_.channels, ownerToken);
@@ -159,7 +150,7 @@ ruvia::task<void> GbProjectionRuntime::project(ruvia::web_worker_context& contex
         cursorId = std::string(projectionOrder);
     } else if (!control_protocol::validProjectionStreamId(cursorId)) {
         LOG_WARN << "[GB28181] invalid projection stream ID: " << message.id;
-        co_await service::utils::redis::acknowledgeAndDelete(redis, identity_.channels, stream, group, message.id);
+        co_await service::infra::redis::acknowledgeAndDelete(redis, identity_.channels, stream, group, message.id);
         co_return;
     }
     const auto eventType = message.get("event_type");
@@ -439,7 +430,7 @@ void CollectorRuntime::enqueueDeviceProjection(const device::Device& device, dev
     if (!acceptingProjection_) {
         return;
     }
-    projectionQueue_.pushDevice(device, change, deviceOwnerToken(device), service::utils::nextUuid(uuidState_));
+    projectionQueue_.pushDevice(device, change, deviceOwnerToken(device), service::infra::nextUuidV7(uuidState_));
     startProjectionDrain();
 }
 
@@ -447,7 +438,7 @@ void CollectorRuntime::enqueueStreamProjection(const media::StreamStatus& stream
     if (!acceptingProjection_) {
         return;
     }
-    projectionQueue_.pushStream(stream, streamOwnerToken(stream), service::utils::nextUuid(uuidState_));
+    projectionQueue_.pushStream(stream, streamOwnerToken(stream), service::infra::nextUuidV7(uuidState_));
     startProjectionDrain();
 }
 
@@ -476,8 +467,8 @@ void CollectorRuntime::enqueueBarrier(ProjectionCompletion completion, std::uint
 }
 
 ruvia::task<bool> CollectorRuntime::waitForProjection(ruvia::stop_token stop, std::uint64_t after) {
-    auto [completion, receiver] = service::utils::makeWorkerCompletion<bool>(worker_);
-    auto shared = std::make_shared<service::utils::WorkerCompletionSender<bool>>(std::move(completion));
+    auto [completion, receiver] = service::infra::makeWorkerCompletion<bool>(worker_);
+    auto shared = std::make_shared<service::infra::WorkerCompletionSender<bool>>(std::move(completion));
     enqueueBarrier([shared](bool success) {
         (void)shared->complete(success);
     },
@@ -497,8 +488,8 @@ ruvia::task<bool> CollectorRuntime::persistProjection(
     std::string projectionOrder;
     std::string currentEntryId;
     if (hub_) {
-        service::utils::WorkerWake wake(worker_);
-        service::utils::WorkerWake confirmWake(worker_);
+        service::infra::WakeLatch wake(worker_);
+        service::infra::WakeLatch confirmWake(worker_);
         const auto watcher = hub_->watch(
             std::vector<std::string>{ topic },
             [&wake](std::string_view, std::string_view) {
@@ -1075,7 +1066,7 @@ ruvia::task<void> CollectorRuntime::controlLoop() {
     const auto stop = scope_.token();
     const auto redis = redis_.with_options({ .stop_token_ = stop });
     co_await GbControlProcessor::ensureCollectorStream(redis, streams[0], group);
-    co_await service::utils::withConsumerNotifications(
+    co_await service::infra::withConsumerNotifications(
         redis,
         identity_.channels,
         worker_,
@@ -1083,13 +1074,13 @@ ruvia::task<void> CollectorRuntime::controlLoop() {
         streams,
         group,
         stop,
-        [&](service::utils::WorkerWake& notifications) -> ruvia::task<void> {
+        [&](service::infra::WakeLatch& notifications) -> ruvia::task<void> {
             bool recovering = true;
             auto refreshAt = std::chrono::steady_clock::now() + kCollectorStreamRefresh;
             while (!stop.stop_requested()) {
                 std::string failure;
                 try {
-                    const auto batches = co_await service::utils::redis::consumeGroup(
+                    const auto batches = co_await service::infra::redis::consumeGroup(
                         redis,
                         identity_.channels,
                         streams,
@@ -1133,7 +1124,7 @@ ruvia::task<void> CollectorRuntime::handleControl(
     const auto requestId = std::string(message.get("request_id"));
     if (!ruvia::uuid::try_parse(requestId)) {
         const std::string id = message.id;
-        co_await service::utils::redis::acknowledgeAndDelete(redis_, identity_.channels, control_protocol::stream::control(index_, identity_.instanceId), control_protocol::stream::kControlGroup, id);
+        co_await service::infra::redis::acknowledgeAndDelete(redis_, identity_.channels, control_protocol::stream::control(index_, identity_.instanceId), control_protocol::stream::kControlGroup, id);
         co_return;
     }
     const auto replyStream = control_protocol::stream::reply(identity_.channels, requestId);

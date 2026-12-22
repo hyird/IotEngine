@@ -28,10 +28,10 @@
 #include "service/features/live/live.processor.h"
 #include "service/features/vpn/edge_config/edge_config.entity.h"
 #include "service/features/vpn/peers/peers.processor.h"
+#include "service/infra/worker/uuid_v7.h"
 #include "service/modules/edge_node/edge_node.tables.entity.h"
 #include "service/modules/vpn/vpn.tables.entity.h"
 #include "service/utils/crypto.h"
-#include "service/utils/uuid.h"
 
 namespace service::vpn::edge_config {
 
@@ -124,7 +124,7 @@ ruvia::task<void> queueEdgeConfig(
 
         auto nodeId = std::move(*peer).template take<"edge_node_id">();
         auto& uuidState = c.template worker_state<service::common::UuidV7State>();
-        auto envelope = service::edge::protocol::outbound(service::utils::nextUuid(uuidState), service::message::utcNowMilliseconds(), c.template worker_state<service::edge::config::PlatformIdentity>().id, nodeId);
+        auto envelope = service::edge::protocol::outbound(service::infra::nextUuidV7(uuidState), service::message::utcNowMilliseconds(), c.template worker_state<service::edge::config::PlatformIdentity>().id, nodeId);
         auto* request = envelope.mutable_vpn_config_request();
         request->set_enabled(demanded && peer->template get<"status">() == "active" && peer->template get<"network_status">() == "enabled");
         request->set_hub_public_key(std::move(*peer).template take<"hub_public_key">());
@@ -187,7 +187,7 @@ ruvia::task<void> queueEdgeConfig(
         }
         const bool created = requestId.empty();
         if (created) {
-            requestId = service::utils::nextUuid(uuidState);
+            requestId = service::infra::nextUuidV7(uuidState);
         }
         std::uint8_t requestBytes[16]{};
         if (!service::common::uuidBytes(requestId, requestBytes)) {

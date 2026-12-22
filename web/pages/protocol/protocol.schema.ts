@@ -1,48 +1,23 @@
 import { z } from 'zod';
+import { externalIoConfigSchema } from './external_io/external_io.schema';
+import { industrialConfigSchema } from './industrial/industrial.schema';
+import { validateModbusConfig } from './modbus/modbus.schema';
+import { mqttConfigSchema } from './mqtt/mqtt.schema';
 import {
     type CreateProtocolConfigDtoFor,
     DEVICE_TYPE_NAME_MAX_LENGTH,
     DEVICE_TYPE_REMARK_MAX_LENGTH,
     type ProtocolType,
 } from './protocol.types';
+import { validateS7Config } from './s7/s7.schema';
 import {
     configIssues,
     deviceTypeBasicSchema,
     deviceTypePollingBasicsSchema,
-    isObject,
-    protocolIdSchema,
     protocolTypeSchema,
-} from './schemas/common.schema';
-import { externalIoConfigSchema } from './schemas/external_io.schema';
-import { dlt645PointCreateSchema, industrialConfigSchema } from './schemas/industrial.schema';
-import { checkAddressConflict, validateModbusConfig } from './schemas/modbus.schema';
-import {
-    compileMqttTemplate,
-    formatMqttFieldPath,
-    formatMqttTemplate,
-    mqttCommandPoints,
-    mqttConfigSchema,
-    mqttTemplateDraft,
-} from './schemas/mqtt.schema';
-import { formatTsapValue, validateS7Config, validateTsapValue } from './schemas/s7.schema';
-import { migrateSl651Position, validateSl651Config } from './schemas/sl651.schema';
-
-export {
-    checkAddressConflict,
-    compileMqttTemplate,
-    deviceTypeBasicSchema,
-    dlt645PointCreateSchema,
-    formatMqttFieldPath,
-    formatMqttTemplate,
-    formatTsapValue,
-    industrialConfigSchema,
-    mqttCommandPoints,
-    mqttConfigSchema,
-    mqttTemplateDraft,
-    protocolIdSchema,
-    protocolTypeSchema,
-    validateTsapValue,
-};
+} from './shared/common.schema';
+import { migrateSl651Config } from './sl651/import.schema';
+import { validateSl651Config } from './sl651/sl651.schema';
 
 const baseSchema = z.object({
     name: z
@@ -154,23 +129,7 @@ export function parseProtocolImport<P extends ProtocolType>(
                 `第 ${i + 1} 项协议类型为 ${actualProtocol}，不能导入到 ${protocol} 页面`
             );
         }
-        if (protocol === 'SL651') {
-            const config = (rawItem as Record<string, unknown>).config;
-            if (isObject(config) && Array.isArray(config.funcs)) {
-                for (const func of config.funcs) {
-                    if (!isObject(func)) continue;
-                    if (func.elements === null) func.elements = [];
-                    if (func.responseElements === null) delete func.responseElements;
-                    for (const key of ['elements', 'responseElements']) {
-                        const elements = func[key];
-                        if (!Array.isArray(elements)) continue;
-                        for (const element of elements) {
-                            if (isObject(element)) migrateSl651Position(element);
-                        }
-                    }
-                }
-            }
-        }
+        if (protocol === 'SL651') migrateSl651Config((rawItem as Record<string, unknown>).config);
         const parsedItem = protocolCreateSchema.safeParse(rawItem);
         if (!parsedItem.success) {
             const issue = parsedItem.error.issues[0];

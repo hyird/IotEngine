@@ -7,10 +7,11 @@
 
 #include "service/common/database/advisory_lock.h"
 #include "service/common/database/expression.h"
-#include "service/common/edge/edge.port.h"
+#include "service/common/edge/snapshot.port.h"
 #include "service/common/http/http.h"
 #include "service/common/packet_log/packet_log.message.h"
 #include "service/common/types/uuid.h"
+#include "service/infra/worker/uuid_v7.h"
 #include "service/modules/debug/debug.service.h"
 #include "service/modules/edge_node/edge_node.tables.entity.h"
 #include "service/modules/link/link.error.h"
@@ -18,7 +19,6 @@
 #include "service/modules/link/link.tables.entity.h"
 #include "service/modules/link/query/query.service.h"
 #include "service/modules/system/outbox/outbox.service.h"
-#include "service/utils/uuid.h"
 
 namespace service::link {
 
@@ -89,7 +89,7 @@ ruvia::task<void> LinkDebugService::setEnabled(service::middleware::RequestConte
             if (!edgeNodeId.empty() && (enabled || co_await edgeDebugNodeAvailable(transaction, edgeNodeId))) {
                 snapshot = co_await common::stageEdgeSnapshot(c, transaction, edgeNodeId, c.userId);
             }
-            co_await service::system::OutboxService::enqueueConfigEvent(transaction, "link", "updated", id, service::utils::nextUuid(c.worker_state<service::common::UuidV7State>()));
+            co_await service::system::OutboxService::enqueueConfigEvent(transaction, "link", "updated", id, service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>()));
         }
         co_return changed;
     });

@@ -1,8 +1,6 @@
 #pragma once
 #include <cctype>
 #include <cstdint>
-#include <functional>
-#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -13,6 +11,7 @@
 #include "service/common/collector/mqtt_report.h"
 #include "service/common/http/http.h"
 #include "service/common/types/uuid.h"
+#include "service/modules/command/operations.types.h"
 #include "service/modules/debug/debug.types.h"
 #include "service/modules/link/link.types.h"
 #include "service/modules/protocol/protocol.types.h"
@@ -29,38 +28,6 @@ RUVIA_MODEL(DeviceEventsQuery, RUVIA_OPTIONAL_FIELD_NAME("debugDeviceId", debugD
 RUVIA_MODEL(DeviceSessionParams, RUVIA_REQUIRED_FIELD(sessionId, ruvia::model_string, RUVIA_UUID("sessionId 必须是 UUID")));
 RUVIA_MODEL(DeviceEventsScopeBody, RUVIA_OPTIONAL_FIELD_NAME("debugDeviceId", debugDeviceId, ruvia::model_string, RUVIA_NULLABLE, RUVIA_UUID("调试设备 ID 必须是 UUID")), RUVIA_OPTIONAL_FIELD_NAME("commandIds", commandIds, ruvia::model_string, RUVIA_NULLABLE, RUVIA_MIN_BYTES(1, "至少指定一条指令"), RUVIA_MAX_BYTES(9471, "最多指定 256 条指令")));
 RUVIA_MODEL(DeviceDebugBody, RUVIA_REQUIRED_FIELD(enabled, bool));
-
-enum class DeviceAccessLevel : std::int64_t {
-    none = 0,
-    view = 1,
-    operate = 2,
-    owner = 4,
-};
-
-struct DeviceActor final {
-    std::string userId;
-    std::string departmentId;
-    std::string departmentPath;
-    bool superadmin{};
-    bool canEdit{};
-    bool canDelete{};
-    bool canShare{};
-    bool canCommand{};
-    bool canGroupShare{};
-};
-
-struct DeviceAccessDecision final {
-    DeviceActor actor;
-    DeviceAccessLevel level{ DeviceAccessLevel::none };
-};
-
-struct DeviceAccessCapabilities final {
-    bool canEdit{};
-    bool canDelete{};
-    bool canShare{};
-    bool canCommand{};
-    std::string_view accessLevel{ "none" };
-};
 
 // 设备时区格式校验：[+-]HH:MM，范围 -14:00 .. +14:00（空视为合法，可选字段）。
 inline bool isDeviceTimezone(const ruvia::model_string& value) {
@@ -155,31 +122,11 @@ RUVIA_MODEL(ReorderDevicesBody, RUVIA_REQUIRED_FIELD_NAME("device_ids", deviceId
 // 心跳包 / 注册包（透传 DB jsonb 的 mode + 可选 content）
 RUVIA_MODEL(DevicePacketDto, RUVIA_OPTIONAL_FIELD(mode, ruvia::model_string), RUVIA_OPTIONAL_FIELD(content, ruvia::model_string));
 
-RUVIA_MODEL(DeviceCommandElementBody, RUVIA_OPTIONAL_FIELD_NAME("elementId", elementId, ruvia::model_string), RUVIA_OPTIONAL_FIELD(value, ruvia::model_string));
-
-RUVIA_MODEL(DeviceCommandBody, RUVIA_OPTIONAL_FIELD(mqttMessageId, ruvia::model_string, RUVIA_UUID("控制消息 ID 必须是 UUID")), RUVIA_OPTIONAL_FIELD_NAME("idempotency_key", idempotencyKey, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("deviceId", deviceId, ruvia::model_string), RUVIA_OPTIONAL_FIELD(elements, ruvia::model_array<DeviceCommandElementBody>, RUVIA_MIN(1, "请至少选择一个下发要素"), RUVIA_MAX(256, "单次最多下发 256 个要素")));
-
-RUVIA_MODEL(DeviceCommandCreateDto, RUVIA_OPTIONAL_FIELD_NAME("command_ids", commandIds, ruvia::model_boxed_array<ruvia::model_string>), RUVIA_OPTIONAL_FIELD(status, ruvia::model_string));
-
-RUVIA_MODEL(DeviceCommandActualValueDto, RUVIA_OPTIONAL_FIELD_NAME("element_id", elementId, ruvia::model_string), RUVIA_OPTIONAL_FIELD(name, ruvia::model_string), RUVIA_OPTIONAL_FIELD(kind, ruvia::model_string), RUVIA_OPTIONAL_FIELD(value, ruvia::model_string), RUVIA_OPTIONAL_FIELD(unit, ruvia::model_string));
-
-RUVIA_MODEL(DeviceCommandStatusDto, RUVIA_OPTIONAL_FIELD_NAME("command_id", commandId, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("device_id", deviceId, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("device_code", deviceCode, ruvia::model_string), RUVIA_OPTIONAL_FIELD(protocol, ruvia::model_string), RUVIA_OPTIONAL_FIELD(status, ruvia::model_string), RUVIA_OPTIONAL_FIELD(reason, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("created_at_ms", createdAtMs, std::int64_t), RUVIA_OPTIONAL_FIELD_NAME("completed_at_ms", completedAtMs, std::int64_t), RUVIA_OPTIONAL_FIELD_NAME("actual_values", actualValues, ruvia::model_boxed_array<DeviceCommandActualValueDto>));
-
-RUVIA_MODEL(DeviceCommandStatusesDto, RUVIA_OPTIONAL_FIELD(complete, bool), RUVIA_OPTIONAL_FIELD(statuses, ruvia::model_boxed_array<DeviceCommandStatusDto>));
-
 RUVIA_MODEL(DeviceElementDto, RUVIA_OPTIONAL_FIELD(visible, bool), RUVIA_OPTIONAL_FIELD(quality, ruvia::model_string), RUVIA_OPTIONAL_FIELD(id, ruvia::model_string), RUVIA_OPTIONAL_FIELD(name, ruvia::model_string), RUVIA_OPTIONAL_FIELD(value, ruvia::model_string), RUVIA_OPTIONAL_FIELD(unit, ruvia::model_string), RUVIA_OPTIONAL_FIELD(dataType, ruvia::model_string), RUVIA_OPTIONAL_FIELD(scale, double), RUVIA_OPTIONAL_FIELD(decimals, std::int64_t), RUVIA_OPTIONAL_FIELD(group, ruvia::model_string), RUVIA_OPTIONAL_FIELD(encode, ruvia::model_string));
-
-RUVIA_MODEL(DeviceCommandOptionDto, RUVIA_OPTIONAL_FIELD(label, ruvia::model_string), RUVIA_OPTIONAL_FIELD(value, ruvia::model_string));
-
-RUVIA_MODEL(DeviceCommandOperationElementDto, RUVIA_OPTIONAL_FIELD(required, bool), RUVIA_OPTIONAL_FIELD_NAME("elementId", elementId, ruvia::model_string), RUVIA_OPTIONAL_FIELD(name, ruvia::model_string), RUVIA_OPTIONAL_FIELD(value, ruvia::model_string), RUVIA_OPTIONAL_FIELD(unit, ruvia::model_string), RUVIA_OPTIONAL_FIELD(options, ruvia::model_boxed_array<DeviceCommandOptionDto>), RUVIA_OPTIONAL_FIELD_NAME("registerType", registerType, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("dataType", dataType, ruvia::model_string), RUVIA_OPTIONAL_FIELD(size, std::int64_t), RUVIA_OPTIONAL_FIELD(encode, ruvia::model_string), RUVIA_OPTIONAL_FIELD(length, std::int64_t), RUVIA_OPTIONAL_FIELD(digits, std::int64_t));
-
-RUVIA_MODEL(DeviceCommandOperationDto, RUVIA_OPTIONAL_FIELD(mqttMessageId, ruvia::model_string), RUVIA_OPTIONAL_FIELD(name, ruvia::model_string), RUVIA_OPTIONAL_FIELD(elements, ruvia::model_boxed_array<DeviceCommandOperationElementDto>));
 
 RUVIA_MODEL(EdgeStatusDto, RUVIA_OPTIONAL_FIELD(state, ruvia::model_string), RUVIA_OPTIONAL_FIELD(reason, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("clientCount", clientCount, std::int64_t), RUVIA_OPTIONAL_FIELD_NAME("lastActivityAt", lastActivityAt, ruvia::model_string));
 
-RUVIA_MODEL(DeviceItemDto, RUVIA_OPTIONAL_FIELD(identityProperty, ruvia::model_string), RUVIA_OPTIONAL_FIELD(cardPointIds, ruvia::model_array<ruvia::model_string>), RUVIA_OPTIONAL_FIELD_NAME("debug_enabled", debugEnabled, bool), RUVIA_OPTIONAL_FIELD_NAME("link_debug_enabled", linkDebugEnabled, bool), RUVIA_OPTIONAL_FIELD(id, ruvia::model_string), RUVIA_OPTIONAL_FIELD(name, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("device_code", deviceCode, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("link_id", linkId, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("edge_node_id", edgeNodeId, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("edge_node_name", edgeNodeName, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("edge_node_imei", edgeNodeImei, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("edge_transport", edgeTransport, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("edge_interface", edgeInterface, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("edge_mode", edgeMode, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("edge_ip", edgeIp, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("edge_port", edgePort, std::int64_t), RUVIA_OPTIONAL_FIELD_NAME("serial_baud_rate", serialBaudRate, std::int64_t), RUVIA_OPTIONAL_FIELD_NAME("serial_data_bits", serialDataBits, std::int64_t), RUVIA_OPTIONAL_FIELD_NAME("serial_stop_bits", serialStopBits, std::int64_t), RUVIA_OPTIONAL_FIELD_NAME("serial_parity", serialParity, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("target_id", targetId, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("protocol_config_id", protocolConfigId, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("group_id", groupId, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("sort_order", sortOrder, std::int64_t), RUVIA_OPTIONAL_FIELD(status, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("online_timeout", onlineTimeout, std::int64_t), RUVIA_OPTIONAL_FIELD_NAME("remote_control", remoteControl, bool), RUVIA_OPTIONAL_FIELD_NAME("modbus_mode", modbusMode, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("slave_id", slaveId, std::int64_t), RUVIA_OPTIONAL_FIELD(timezone, ruvia::model_string), RUVIA_OPTIONAL_FIELD(heartbeat, DevicePacketDto), RUVIA_OPTIONAL_FIELD(registration, DevicePacketDto), RUVIA_OPTIONAL_FIELD(parameters, ruvia::json_object), RUVIA_OPTIONAL_FIELD(parameterDefinitions, ruvia::model_array<service::protocol::DeviceParameterDefinition>), RUVIA_OPTIONAL_FIELD(remark, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("created_by", createdBy, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("created_at", createdAt, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("updated_at", updatedAt, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("link_name", linkName, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("link_mode", linkMode, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("link_protocol", linkProtocol, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("protocol_name", protocolName, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("protocol_type", protocolType, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("read_interval", readInterval, double), RUVIA_OPTIONAL_FIELD_NAME("storage_policy", storagePolicy, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("element_count", elementCount, std::int64_t), RUVIA_OPTIONAL_FIELD(connected, bool), RUVIA_OPTIONAL_FIELD_NAME("connectionState", connectionState, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("edgeStatus", edgeStatus, EdgeStatusDto), RUVIA_OPTIONAL_FIELD_NAME("reportTime", reportTime, ruvia::model_string), RUVIA_OPTIONAL_FIELD(elements, ruvia::model_boxed_array<DeviceElementDto>), RUVIA_OPTIONAL_FIELD_NAME("commandOperations", commandOperations, ruvia::model_boxed_array<DeviceCommandOperationDto>), RUVIA_OPTIONAL_FIELD_NAME("can_edit", canEdit, bool), RUVIA_OPTIONAL_FIELD_NAME("can_delete", canDelete, bool), RUVIA_OPTIONAL_FIELD_NAME("can_share", canShare, bool), RUVIA_OPTIONAL_FIELD_NAME("can_command", canCommand, bool), RUVIA_OPTIONAL_FIELD_NAME("access_level", accessLevel, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("runtimeState", runtimeState, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("runtimeReason", runtimeReason, ruvia::model_string), RUVIA_OPTIONAL_FIELD(externalIo, DeviceExternalIoBody, RUVIA_NULLABLE));
-
-using DeviceItems = std::map<std::string, DeviceItemDto*, std::less<>>;
+RUVIA_MODEL(DeviceItemDto, RUVIA_OPTIONAL_FIELD(identityProperty, ruvia::model_string), RUVIA_OPTIONAL_FIELD(cardPointIds, ruvia::model_array<ruvia::model_string>), RUVIA_OPTIONAL_FIELD_NAME("debug_enabled", debugEnabled, bool), RUVIA_OPTIONAL_FIELD_NAME("link_debug_enabled", linkDebugEnabled, bool), RUVIA_OPTIONAL_FIELD(id, ruvia::model_string), RUVIA_OPTIONAL_FIELD(name, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("device_code", deviceCode, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("link_id", linkId, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("edge_node_id", edgeNodeId, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("edge_node_name", edgeNodeName, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("edge_node_imei", edgeNodeImei, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("edge_transport", edgeTransport, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("edge_interface", edgeInterface, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("edge_mode", edgeMode, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("edge_ip", edgeIp, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("edge_port", edgePort, std::int64_t), RUVIA_OPTIONAL_FIELD_NAME("serial_baud_rate", serialBaudRate, std::int64_t), RUVIA_OPTIONAL_FIELD_NAME("serial_data_bits", serialDataBits, std::int64_t), RUVIA_OPTIONAL_FIELD_NAME("serial_stop_bits", serialStopBits, std::int64_t), RUVIA_OPTIONAL_FIELD_NAME("serial_parity", serialParity, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("target_id", targetId, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("protocol_config_id", protocolConfigId, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("group_id", groupId, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("sort_order", sortOrder, std::int64_t), RUVIA_OPTIONAL_FIELD(status, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("online_timeout", onlineTimeout, std::int64_t), RUVIA_OPTIONAL_FIELD_NAME("remote_control", remoteControl, bool), RUVIA_OPTIONAL_FIELD_NAME("modbus_mode", modbusMode, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("slave_id", slaveId, std::int64_t), RUVIA_OPTIONAL_FIELD(timezone, ruvia::model_string), RUVIA_OPTIONAL_FIELD(heartbeat, DevicePacketDto), RUVIA_OPTIONAL_FIELD(registration, DevicePacketDto), RUVIA_OPTIONAL_FIELD(parameters, ruvia::json_object), RUVIA_OPTIONAL_FIELD(parameterDefinitions, ruvia::model_array<service::protocol::DeviceParameterDefinition>), RUVIA_OPTIONAL_FIELD(remark, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("created_by", createdBy, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("created_at", createdAt, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("updated_at", updatedAt, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("link_name", linkName, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("link_mode", linkMode, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("link_protocol", linkProtocol, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("protocol_name", protocolName, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("protocol_type", protocolType, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("read_interval", readInterval, double), RUVIA_OPTIONAL_FIELD_NAME("storage_policy", storagePolicy, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("element_count", elementCount, std::int64_t), RUVIA_OPTIONAL_FIELD(connected, bool), RUVIA_OPTIONAL_FIELD_NAME("connectionState", connectionState, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("edgeStatus", edgeStatus, EdgeStatusDto), RUVIA_OPTIONAL_FIELD_NAME("reportTime", reportTime, ruvia::model_string), RUVIA_OPTIONAL_FIELD(elements, ruvia::model_boxed_array<DeviceElementDto>), RUVIA_OPTIONAL_FIELD_NAME("commandOperations", commandOperations, ruvia::model_boxed_array<service::command::DeviceCommandOperationDto>), RUVIA_OPTIONAL_FIELD_NAME("can_edit", canEdit, bool), RUVIA_OPTIONAL_FIELD_NAME("can_delete", canDelete, bool), RUVIA_OPTIONAL_FIELD_NAME("can_share", canShare, bool), RUVIA_OPTIONAL_FIELD_NAME("can_command", canCommand, bool), RUVIA_OPTIONAL_FIELD_NAME("access_level", accessLevel, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("runtimeState", runtimeState, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("runtimeReason", runtimeReason, ruvia::model_string), RUVIA_OPTIONAL_FIELD(externalIo, DeviceExternalIoBody, RUVIA_NULLABLE));
 
 RUVIA_MODEL(DeviceOptionDto, RUVIA_OPTIONAL_FIELD(id, ruvia::model_string), RUVIA_OPTIONAL_FIELD(name, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("device_code", deviceCode, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("can_edit", canEdit, bool), RUVIA_OPTIONAL_FIELD_NAME("can_delete", canDelete, bool), RUVIA_OPTIONAL_FIELD_NAME("can_share", canShare, bool), RUVIA_OPTIONAL_FIELD_NAME("can_command", canCommand, bool), RUVIA_OPTIONAL_FIELD_NAME("access_level", accessLevel, ruvia::model_string));
 
@@ -187,8 +134,6 @@ RUVIA_MODEL(DeviceRealtimeDto, RUVIA_OPTIONAL_FIELD(id, ruvia::model_string), RU
 
 RUVIA_MODEL(DevicePageDataDto, RUVIA_OPTIONAL_FIELD(list, ruvia::model_boxed_array<DeviceItemDto>), RUVIA_OPTIONAL_FIELD(total, std::int64_t));
 RUVIA_MODEL(DeviceRealtimePageDto, RUVIA_OPTIONAL_FIELD(list, ruvia::model_boxed_array<DeviceRealtimeDto>), RUVIA_OPTIONAL_FIELD(total, std::int64_t));
-
-RUVIA_MODEL(DeviceCommandCreateResponse, RUVIA_OPTIONAL_FIELD(code, std::int64_t), RUVIA_OPTIONAL_FIELD(message, ruvia::model_string), RUVIA_OPTIONAL_FIELD(data, DeviceCommandCreateDto));
 
 // ===== 设备分组（合并入 device 模块，子资源）=====
 
@@ -206,11 +151,8 @@ RUVIA_MODEL(DeviceSharesResponse, RUVIA_OPTIONAL_FIELD(code, std::int64_t), RUVI
 RUVIA_MODEL(DeviceShareTargetsResponse, RUVIA_OPTIONAL_FIELD(code, std::int64_t), RUVIA_OPTIONAL_FIELD(message, ruvia::model_string), RUVIA_OPTIONAL_FIELD(data, ruvia::model_boxed_array<DeviceShareTargetDto>));
 RUVIA_MODEL(DevicePageResponse, RUVIA_OPTIONAL_FIELD(code, std::int64_t), RUVIA_OPTIONAL_FIELD(message, ruvia::model_string), RUVIA_OPTIONAL_FIELD(data, DevicePageDataDto));
 RUVIA_MODEL(DeviceDetailResponse, RUVIA_OPTIONAL_FIELD(code, std::int64_t), RUVIA_OPTIONAL_FIELD(message, ruvia::model_string), RUVIA_OPTIONAL_FIELD(data, DeviceItemDto));
-RUVIA_MODEL(DeviceCommandStatusesResponse, RUVIA_OPTIONAL_FIELD(code, std::int64_t), RUVIA_OPTIONAL_FIELD(message, ruvia::model_string), RUVIA_OPTIONAL_FIELD(data, DeviceCommandStatusesDto));
 RUVIA_MODEL(DeviceOptionsResponse, RUVIA_OPTIONAL_FIELD(code, std::int64_t), RUVIA_OPTIONAL_FIELD(message, ruvia::model_string), RUVIA_OPTIONAL_FIELD(data, ruvia::model_boxed_array<DeviceOptionDto>));
-RUVIA_MODEL(DeviceRealtimeResponse, RUVIA_OPTIONAL_FIELD(code, std::int64_t), RUVIA_OPTIONAL_FIELD(message, ruvia::model_string), RUVIA_OPTIONAL_FIELD(data, DeviceRealtimePageDto));
 RUVIA_MODEL(ModbusDevicesQuery, RUVIA_REQUIRED_FIELD(deviceIds, ruvia::model_string, RUVIA_MIN_BYTES(36, "至少指定一个设备 ID"), RUVIA_MAX_BYTES(4735, "最多订阅 128 个设备")));
-RUVIA_MODEL(ModbusCommandEventsQuery, RUVIA_REQUIRED_FIELD(commandIds, ruvia::model_string, RUVIA_MIN_BYTES(36, "至少指定一个命令 ID"), RUVIA_MAX_BYTES(9471, "最多订阅 256 条命令")));
 RUVIA_MODEL(ModbusPointOperation, RUVIA_REQUIRED_FIELD(id, ruvia::model_string), RUVIA_REQUIRED_FIELD(name, ruvia::model_string));
 RUVIA_MODEL(ModbusPoint, RUVIA_REQUIRED_FIELD(id, ruvia::model_string), RUVIA_REQUIRED_FIELD(name, ruvia::model_string), RUVIA_REQUIRED_FIELD(unit, ruvia::model_string), RUVIA_REQUIRED_FIELD(dataType, ruvia::model_string), RUVIA_REQUIRED_FIELD(readable, bool), RUVIA_REQUIRED_FIELD(operations, ruvia::model_boxed_array<ModbusPointOperation>));
 RUVIA_MODEL(ModbusPointsResponse, RUVIA_OPTIONAL_FIELD(code, std::int64_t), RUVIA_OPTIONAL_FIELD(message, ruvia::model_string), RUVIA_REQUIRED_FIELD(data, ruvia::model_boxed_array<ModbusPoint>));

@@ -20,9 +20,10 @@
 
 #include "service/common/database/advisory_lock.h"
 #include "service/common/edge/edge.message.h"
-#include "service/common/edge/edge.port.h"
+#include "service/common/edge/snapshot.port.h"
 #include "service/common/http/http.h"
 #include "service/common/types/uuid.h"
+#include "service/infra/logging/log.h"
 #include "service/middleware/auth.h"
 #include "service/modules/edge_node/access/access.service.h"
 #include "service/modules/edge_node/edge_node.tables.entity.h"
@@ -31,7 +32,6 @@
 #include "service/modules/edge_node/firmware/firmware.service.h"
 #include "service/modules/system/auth/auth.service.h"
 #include "service/modules/system/outbox/outbox.service.h"
-#include "service/utils/log.h"
 
 namespace service::edge_node {
 

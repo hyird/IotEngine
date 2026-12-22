@@ -24,7 +24,7 @@ namespace service::collector {
 
 // 派生值计算：按设备缓存已解析的派生配置（快照更新时只重建原文变化的设备），
 // 对采集样本追加派生值，并在到期时为设备生成派生样本。实例归所属 Collector Worker；
-// 到期时刻的调度与取消由 Worker 驱动。
+// 到期时刻的调度与取消由会话调度器驱动。
 class CollectorDerivedProcessor final {
   public:
     struct Outcome {

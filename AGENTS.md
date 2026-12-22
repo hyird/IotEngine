@@ -13,11 +13,11 @@
 - 固定约束编译期检查，启动配置整体验证后接流量，热更新校验完整候选再原子替换，非法值报错并保留旧值。外部输入在信任边界校验一次；权限、归属或消息边界不明则拒绝。
 - 重构保留 API、协议、权限、DTO、表名、迁移及安装身份。外部变更须验证迁移方案；内部一次迁完调用、装配、构建、测试和文档，删除旧实现、别名与兼容旁路。
 
-`service/server.cpp` 是唯一启动和生命周期入口，`service/assembly/` 私有实现负责 Worker 创建、端口绑定和组件生命周期。组件只能在启动前注册，运行时由所属 Worker 持有，按依赖顺序启动、逆序停止，业务代码禁反向依赖装配。文件用小写 `snake_case`、业务名加职责后缀；复杂领域按子业务分目录，简单领域保持扁平。子目录归顶层业务所有，`modules/system/` 下按模块独立归属。遵守[架构依赖检查](tests/unit/architecture/architecture-test.cpp)，依赖无环，不另建平行业务层。
+`service/server.cpp` 是唯一启动和生命周期入口，`service/assembly/` 私有实现负责 Worker 创建、端口绑定和组件生命周期。组件只能在启动前注册并显式声明依赖，运行时由所属 Worker 持有，按依赖顺序启动、逆序停止；常驻任务就绪后异常退出必须使组件失去就绪状态，业务代码禁反向依赖装配。文件用小写 `snake_case`、业务名加职责后缀；复杂领域按子业务分目录，简单领域保持扁平。子目录归顶层业务所有，`modules/system/` 下按模块独立归属。遵守[架构依赖检查](tests/unit/architecture/architecture-test.cpp)，依赖无环，不另建平行业务层。
 
-- `modules/`：管理 API。Controller 只接路由、参数、中间件与响应，调用本模块管理服务（`.service.h/.cpp`），不引实体或其他模块实现。子业务直接调用所属服务，不设总转发类。实时查询（`.query.h/.cpp`）按连接持有可见集合、授权与增量计算；SSE 传输和恢复统一归 `middleware/live/`。
+- `modules/`：管理 API。Controller 只接路由、参数、中间件与响应，调用本模块管理服务（`.service.h/.cpp`），不引实体或其他模块实现。子业务直接调用所属服务，不设总转发类。组合查询（`.query.h/.cpp`）负责聚合服务结果，实时查询按连接持有可见集合、授权与增量计算；SSE 传输和恢复统一归 `middleware/live/`。
 - `features/`：后台任务与设备接入。处理器（`.processor.h/.cpp`）按职责命名，不用管理层的 `Service` 后缀，Runtime 管本功能调度和启停，Transport 管网络与 SDK，不反向依赖业务。禁直接引 `middleware/`。
-- 管理服务和后台处理器各自负责业务、授权和事务，同层只用公开接口。非模板实现放 `.cpp`，域内私有声明用 `.internal.h`。`entity`、`types`、`config`、`protocol` 无 I/O，不引实现。中间件只管请求横切逻辑，`utils/` 无状态、无业务依赖。
+- 管理服务和后台处理器各自负责业务、授权和事务，同层只用公开接口。非模板实现放 `.cpp`，域内私有声明用 `.internal.h`。`entity`、`types`、`config`、`protocol` 无 I/O，不引实现。中间件只管请求横切逻辑。`infra/` 按能力组织 Worker 任务、Redis、日志与安全等运行设施，不依赖业务或中间件；`utils/` 仅放无状态计算，和 `common/` 一样不依赖 `infra/`。
 - **单向依赖 `features/` → `modules/`**：仅可直接引用模块的 `.entity.h` 和 `.service.h`，同 Worker 可调用模块公开 Service。`modules/` 禁直接或间接依赖 `features/`，同 Worker 调用后台能力仅经 `use_worker_state` 绑定的 `*Port` 或 DB/Redis；跨 Worker、进程仅经 DB/Redis。
 - `common/` 根目录只放业务域或基础能力目录。公共头至少由两个独立生产域直接引用；同域子目录、测试和其他公共头不算独立使用方。共享消息与端口归 `common/<领域>/*.message.h` 和 `*.port.h`，共享信封、版本、键、频道、Stream 和锁 ID 只定义一次。私有契约归所属域；`common/` 不放实体、运行对象、查询或业务实现。
 

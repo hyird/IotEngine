@@ -27,9 +27,10 @@
 #include "service/features/vpn/peers/peers.entity.h"
 #include "service/features/vpn/vpn.entity.h"
 #include "service/features/vpn/wireguard/wireguard.transport.h"
+#include "service/infra/redis/commands.h"
+#include "service/infra/redis/streams.h"
 #include "service/modules/vpn/vpn.tables.entity.h"
 #include "service/utils/network.h"
-#include "service/utils/redis.h"
 
 namespace service::vpn::peers {
 
@@ -44,7 +45,7 @@ ruvia::task<std::vector<persistence::DeadlineSnapshot>> querySessionDeadlines(
         co_return snapshots;
     }
     static const ruvia::redis_script script{ persistence::kDesktopSessionDeadlineScript };
-    const auto replies = co_await service::utils::redis::evalShaPipeline(
+    const auto replies = co_await service::infra::redis::evalShaPipeline(
         executor,
         script,
         "desktop VPN deadline",
@@ -60,7 +61,7 @@ ruvia::task<std::vector<persistence::DeadlineSnapshot>> querySessionDeadlines(
         if (reply.kind() != ruvia::redis_value::kind_type::array || reply.array().size() != 2 ||
             reply.array()[0].kind() != ruvia::redis_value::kind_type::integer ||
             reply.array()[1].kind() != ruvia::redis_value::kind_type::integer) {
-            service::utils::redis::throwValue("desktop VPN deadline", reply);
+            service::infra::redis::throwReplyError("desktop VPN deadline", reply);
         }
         snapshots.push_back(persistence::DeadlineSnapshot{ reply.array()[0].integer(), reply.array()[1].integer() });
     }

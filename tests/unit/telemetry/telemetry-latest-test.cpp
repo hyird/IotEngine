@@ -22,6 +22,7 @@
 #include "service/common/telemetry/telemetry.message.h"
 #include "service/features/telemetry/latest/latest.processor.h"
 #include "service/features/telemetry/telemetry.protocol.h"
+#include "service/infra/redis/commands.h"
 
 #include "tests/fixtures/redis/redis_server.fixture.h"
 
@@ -75,7 +76,7 @@ service::message::ParsedDeviceMessage report(std::string deviceId, std::int64_t 
 ruvia::task<void> verifyMixedScriptCache(const ruvia::redis_executor& redis) {
     const ruvia::redis_script script{ "return redis.call('INCRBY', KEYS[1], ARGV[1])" };
     (void)co_await redis.command("SCRIPT", "FLUSH");
-    const auto replies = co_await service::utils::redis::evalShaPipeline(
+    const auto replies = co_await service::infra::redis::evalShaPipeline(
         redis,
         script,
         "recover mixed script cache",
@@ -99,7 +100,7 @@ ruvia::task<void> verifyMixedScriptCache(const ruvia::redis_executor& redis) {
     const ruvia::redis_script failAfterWrite{ "redis.call('INCR', KEYS[1]); return redis.error_reply('NOSCRIPTED validation failed')" };
     bool rejected = false;
     try {
-        (void)co_await service::utils::redis::evalShaPipeline(redis, failAfterWrite, "script failure", 1, [](auto& batch, std::string_view sha, std::size_t) {
+        (void)co_await service::infra::redis::evalShaPipeline(redis, failAfterWrite, "script failure", 1, [](auto& batch, std::string_view sha, std::size_t) {
             const std::string_view keys[]{ "failed:counter" };
             batch.eval_sha(sha, keys);
         });

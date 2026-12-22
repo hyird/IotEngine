@@ -12,6 +12,7 @@
 #include <ruvia/binary_text_encoding.h>
 #include <ruvia/crypto.h>
 #include <ruvia/db_pg_query.h>
+#include <ruvia/db_pg_repository.h>
 #include <ruvia/db_query.h>
 #include <ruvia/db_repository.h>
 #include <ruvia/model_json.h>
@@ -25,18 +26,21 @@
 #include "service/common/types/uuid.h"
 #include "service/common/vpn/vpn.message.h"
 #include "service/common/worker/identity.h"
-#include "service/features/edge/edge.processor.h"
+#include "service/features/edge/config_snapshot/config_snapshot.entity.h"
+#include "service/features/edge/config_snapshot/status.internal.h"
 #include "service/features/edge/gateway/gateway.types.h"
+#include "service/features/edge/metadata/metadata.processor.h"
+#include "service/features/edge/metadata/metadata.protocol.h"
 #include "service/features/edge/task_result/task_result.entity.h"
 #include "service/features/live/live.processor.h"
+#include "service/infra/redis/streams.h"
+#include "service/infra/worker/uuid_v7.h"
 #include "service/modules/command/command.tables.entity.h"
 #include "service/modules/edge_node/edge_node.tables.entity.h"
 #include "service/modules/protocol/protocol.tables.entity.h"
 #include "service/modules/system/outbox/outbox.tables.entity.h"
 #include "service/modules/vpn/vpn.tables.entity.h"
 #include "service/utils/json.h"
-#include "service/utils/redis.h"
-#include "service/utils/uuid.h"
 
 namespace service::edge::projection {
 namespace {
@@ -85,7 +89,7 @@ ruvia::task<bool> VpnTaskEvents::vpnNeedsRetry(ruvia::db_transaction& transactio
 ruvia::task<void> VpnTaskEvents::enqueueVpn(ruvia::web_worker_context& context, ruvia::db_transaction& transaction, std::string_view nodeId, std::string_view operation, std::string payload) {
     using Event = service::system::entities::OutboxEventEntity;
     using service::common::database::text;
-    const auto id = service::utils::nextUuid(context.worker_state<service::common::UuidV7State>());
+    const auto id = service::infra::nextUuidV7(context.worker_state<service::common::UuidV7State>());
     const std::array<std::string_view, 7> columns{ Event::column<"id">().name(), Event::column<"event_type">().name(), Event::column<"aggregate_type">().name(), Event::column<"aggregate_id">().name(), Event::column<"action">().name(), Event::column<"schema_version">().name(), Event::column<"payload">().name() };
     ruvia::db_values_builder values(columns);
     values.row({ service::common::database::uuid(id), text(operation), text(service::message::vpn::kOutboxAggregate), text(nodeId), text("notify"), ruvia::db_expr::value(1), ruvia::pg_expr::jsonb_build_object({ text("data"), ruvia::db_expr::value(payload).cast(ruvia::db_data_type::jsonb) }) });
@@ -528,7 +532,7 @@ ruvia::task<void> TaskResultProjection::saveCommandResult(ruvia::web_worker_cont
         telemetry.push_back(std::move(parsed));
     }
     std::vector<message::StreamField> fields{
-        { "message_id", service::utils::nextUuid(context.template worker_state<service::common::UuidV7State>()) },
+        { "message_id", service::infra::nextUuidV7(context.template worker_state<service::common::UuidV7State>()) },
         { "causation_id", commandId },
         { "command_id", commandId },
         { "device_id", deviceId },
@@ -552,7 +556,7 @@ ruvia::task<void> TaskResultProjection::saveCommandResult(ruvia::web_worker_cont
         fields.push_back({ prefix + "value", actual.has_value() ? protocol::TelemetryValues::scalarText(actual.value()) : std::string{} });
         fields.push_back({ prefix + "unit", actual.unit() });
     }
-    (void)co_await service::utils::redis::add(
+    (void)co_await service::infra::redis::appendStreamEntry(
         ruvia::redis(context),
         context.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels,
         message::commandResultStream(),

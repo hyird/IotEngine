@@ -18,8 +18,9 @@
 #include "service/common/database/expression.h"
 #include "service/common/http/http.h"
 #include "service/common/types/uuid.h"
-#include "service/modules/device/access/access.service.h"
+#include "service/infra/worker/uuid_v7.h"
 #include "service/modules/device/device.tables.entity.h"
+#include "service/modules/device_access/device_access.service.h"
 #include "service/modules/open_access/authorization/authorization.internal.h"
 #include "service/modules/open_access/catalog/catalog.internal.h"
 #include "service/modules/open_access/open_access.error.h"
@@ -30,7 +31,6 @@
 #include "service/utils/crypto.h"
 #include "service/utils/json.h"
 #include "service/utils/text.h"
-#include "service/utils/uuid.h"
 
 namespace service::open_access {
 
@@ -142,7 +142,7 @@ ruvia::task<std::string> AccessKeyService::create(service::middleware::RequestCo
     const auto remark = trimAccessText(payload.get<"remark">());
     co_await ensureKeyNameAvailable(c, name, std::nullopt);
 
-    const auto id = service::utils::nextUuid(c.worker_state<service::common::UuidV7State>());
+    const auto id = service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>());
     const auto [rawKey, prefix, keyHash] = issue();
     const auto scopeJson = stringArrayJson(scopes);
     const auto expiresAtValue = expiresAt.value_or("");
@@ -162,7 +162,7 @@ ruvia::task<std::string> AccessKeyService::create(service::middleware::RequestCo
             "open_access_key",
             id
         );
-        co_await service::system::OutboxService::enqueueConfigEvent(transaction, "access_key", "created", id, service::utils::nextUuid(c.worker_state<service::common::UuidV7State>()));
+        co_await service::system::OutboxService::enqueueConfigEvent(transaction, "access_key", "created", id, service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>()));
     });
     co_await notifyKeyCommitted(c);
 
@@ -197,7 +197,7 @@ ruvia::task<void> AccessKeyService::update(service::middleware::RequestContext& 
         if (payload.get<"deviceIds">()) {
             co_await replaceDevices(transaction, id, devices);
         }
-        co_await service::system::OutboxService::enqueueConfigEvent(transaction, "access_key", "updated", id, service::utils::nextUuid(c.worker_state<service::common::UuidV7State>()));
+        co_await service::system::OutboxService::enqueueConfigEvent(transaction, "access_key", "updated", id, service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>()));
     });
     co_await notifyKeyCommitted(c);
 }
@@ -213,7 +213,7 @@ ruvia::task<std::string> AccessKeyService::rotate(service::middleware::RequestCo
         auto updateBuilder = transaction.repository<entities::OpenAccessKeyEntity>().update_builder();
         updateBuilder.set(entities::OpenAccessKeyEntity::column<"access_key_hash">().set(keyHash)).set(entities::OpenAccessKeyEntity::column<"access_key_prefix">().set(prefix)).set(entities::OpenAccessKeyEntity::column<"updated_at">().set_now()).where((entities::OpenAccessKeyEntity::column<"id">().to_expr() == sql::uuid(id)) && entities::OpenAccessKeyEntity::column<"deleted_at">().is_null());
         (void)co_await updateBuilder.execute();
-        co_await service::system::OutboxService::enqueueConfigEvent(transaction, "access_key", "rotated", id, service::utils::nextUuid(c.worker_state<service::common::UuidV7State>()));
+        co_await service::system::OutboxService::enqueueConfigEvent(transaction, "access_key", "rotated", id, service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>()));
     });
     co_await notifyKeyCommitted(c);
     co_return "{\"id\":" + service::utils::jsonQuoted(id) + ",\"name\":" + service::utils::jsonQuoted(existing.name) +
@@ -234,7 +234,7 @@ ruvia::task<void> AccessKeyService::remove(service::middleware::RequestContext& 
         auto keyUpdateBuilder = transaction.repository<entities::OpenAccessKeyEntity>().update_builder();
         keyUpdateBuilder.set(entities::OpenAccessKeyEntity::column<"deleted_at">().set_now()).set(entities::OpenAccessKeyEntity::column<"updated_at">().set_now()).where((entities::OpenAccessKeyEntity::column<"id">().to_expr() == sql::uuid(id)) && entities::OpenAccessKeyEntity::column<"deleted_at">().is_null());
         (void)co_await keyUpdateBuilder.execute();
-        co_await service::system::OutboxService::enqueueConfigEvent(transaction, "access_key", "deleted", id, service::utils::nextUuid(c.worker_state<service::common::UuidV7State>()));
+        co_await service::system::OutboxService::enqueueConfigEvent(transaction, "access_key", "deleted", id, service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>()));
     });
     co_await notifyKeyCommitted(c);
 }

@@ -4,7 +4,7 @@
 #include <string>
 
 #include "service/common/messaging/stream.h"
-#include "service/features/collector/engine/engine.runtime.h"
+#include "service/features/collector/engine/engine.protocol.h"
 #include "service/features/collector/state/state.entity.h"
 
 namespace {

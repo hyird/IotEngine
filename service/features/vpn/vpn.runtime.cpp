@@ -1,28 +1,18 @@
 #include "service/features/vpn/vpn.runtime.h"
 
 #include "service/common/live/live.port.h"
+#include "service/infra/worker/task_group.h"
+#include "service/infra/worker/wake.h"
 
 namespace service::vpn {
 
-void VpnHubRuntime::start(ruvia::web_worker_ref worker) {
-    if (stopped_) {
-        return;
-    }
-    stop_.emplace();
-    service::utils::startWorkerTask(worker, stop_->token(), stopped_, [this](ruvia::web_worker_context& context, service::utils::WorkerReady& ready, ruvia::stop_token stop) {
+void VpnHubRuntime::start(const infra::WorkerLaunch& launch) {
+    tasks_.start(launch, [this](ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop, std::size_t) {
         return run(context, ready, stop);
     });
 }
 
-void VpnHubRuntime::stop() noexcept {
-    if (stop_) {
-        stop_->request_stop();
-        service::utils::joinWorkerTask(stopped_);
-        stop_.reset();
-    }
-}
-
-ruvia::task<void> VpnHubRuntime::watch(ruvia::web_worker_context& context, service::utils::WorkerReady& startup, ruvia::stop_token stop) {
+ruvia::task<void> VpnHubRuntime::watch(ruvia::web_worker_context& context, service::infra::StartupSignal& startup, ruvia::stop_token stop) {
     const auto& hub = context.worker_state<std::shared_ptr<service::common::LivePort>>();
     if (!hub) {
         throw std::runtime_error("VPN deadline scheduler requires the Worker live port");
@@ -31,7 +21,7 @@ ruvia::task<void> VpnHubRuntime::watch(ruvia::web_worker_context& context, servi
     const auto& channels = context.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels;
     const auto authChannel = service::message::live::channel(channels, service::message::live::topic::kAuth);
     const auto releaseChannel = service::message::live::channel(channels, service::message::vpn::kHubReleaseTopic);
-    service::utils::WorkerWake wake(context.worker());
+    service::infra::WakeLatch wake(context.worker());
     bool authPending = startup.signalled(); // Rebuild once after a failed watch.
     const auto watcher = hub->watch(
         std::vector<std::string>{ scheduleChannel, authChannel, releaseChannel },
@@ -64,7 +54,7 @@ ruvia::task<void> VpnHubRuntime::watch(ruvia::web_worker_context& context, servi
         // The first subscribed Worker persists startup work once. Later
         // registrations cannot turn a completed snapshot into another run.
         co_await processor_.initialize(context);
-        startup.set_value();
+        startup.markReady();
     }
     while (!stop.stop_requested()) {
         if (std::exchange(authPending, false)) {
@@ -85,7 +75,7 @@ ruvia::task<void> VpnHubRuntime::watch(ruvia::web_worker_context& context, servi
     }
 }
 
-ruvia::task<void> VpnHubRuntime::run(ruvia::web_worker_context& context, service::utils::WorkerReady& ready, ruvia::stop_token stop) {
+ruvia::task<void> VpnHubRuntime::run(ruvia::web_worker_context& context, service::infra::StartupSignal& ready, ruvia::stop_token stop) {
     while (!stop.stop_requested()) {
         bool failed = false;
         try {

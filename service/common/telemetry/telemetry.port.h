@@ -17,7 +17,7 @@ struct TelemetryPort final {
     ruvia::task<void> (*eraseDevice)(ruvia::context&, std::string_view){};
 
     [[nodiscard]] explicit operator bool() const noexcept {
-        return initializeDevice != nullptr;
+        return initializeDevice && projectDevice && projectProtocol && eraseDevice;
     }
 };
 

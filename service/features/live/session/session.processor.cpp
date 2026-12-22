@@ -13,9 +13,9 @@
 #include "service/common/live/live.message.h"
 #include "service/common/worker/identity.h"
 #include "service/features/live/session/session.entity.h"
-#include "service/utils/log.h"
-#include "service/utils/redis.h"
-#include "service/utils/worker_task.h"
+#include "service/infra/logging/log.h"
+#include "service/infra/redis/commands.h"
+#include "service/infra/worker/completion.h"
 
 namespace service::live::session {
 namespace {
@@ -29,7 +29,7 @@ ruvia::task<void> initialize(ruvia::context& context, service::common::LiveSessi
     static const ruvia::redis_script script{ persistence::kInitializeScript };
     const auto reply = co_await ruvia::redis(context).with_options({ .stop_token_ = std::move(stop) }).eval_script(script, keys, args);
     if (!reply.is_integer() || reply.integer() != 1) {
-        service::utils::redis::throwValue("initialize live session", reply);
+        service::infra::redis::throwReplyError("initialize live session", reply);
     }
 }
 
@@ -42,7 +42,7 @@ ruvia::task<bool> publishScope(ruvia::context& context, service::common::LiveSes
     static const ruvia::redis_script script{ persistence::kPublishScopeScript };
     const auto reply = co_await ruvia::redis(context).eval_script(script, keys, args);
     if (!reply.is_integer()) {
-        service::utils::redis::throwValue("publish live scope", reply);
+        service::infra::redis::throwReplyError("publish live scope", reply);
     }
     co_return reply.integer() >= 1;
 }
@@ -58,7 +58,7 @@ ruvia::task<bool> renew(ruvia::context& context, std::string_view sessionId, ruv
 ruvia::task<void> close(ruvia::context& context, std::string_view sessionId) {
     // The request executor retains its cancelled HTTP token. The same Worker's
     // independent job owns the key even if the bounded wait finishes first.
-    auto [complete, done] = service::utils::makeWorkerCompletion<void>(context.worker());
+    auto [complete, done] = service::infra::makeWorkerCompletion<void>(context.worker());
     const auto posted = context.worker_state<ruvia::web_worker_ref>().post(
         [complete = std::move(complete), key = service::message::live::sessionKey(sessionId)](ruvia::web_worker_context& worker) mutable -> ruvia::task<void> {
             try {

@@ -17,14 +17,14 @@
 #include "service/common/types/uuid.h"
 #include "service/common/vpn/vpn.message.h"
 #include "service/common/vpn/vpn.port.h"
+#include "service/infra/redis/commands.h"
+#include "service/infra/worker/completion.h"
+#include "service/infra/worker/uuid_v7.h"
 #include "service/modules/system/outbox/outbox.service.h"
 #include "service/modules/vpn/control.internal.h"
 #include "service/modules/vpn/desktop/config.service.h"
 #include "service/modules/vpn/vpn.entity.h"
 #include "service/modules/vpn/vpn.error.h"
-#include "service/utils/redis.h"
-#include "service/utils/uuid.h"
-#include "service/utils/worker_task.h"
 
 namespace service::vpn {
 
@@ -59,7 +59,7 @@ ruvia::task<void> VpnDesktopSessionService::writeLease(service::middleware::Requ
     static const ruvia::redis_script script{ entities::kRenewDesktopSessionScript };
     const auto reply = co_await redis(c).eval_script(script, keys, arguments);
     if (reply.kind() != ruvia::redis_value::kind_type::integer) {
-        service::utils::redis::throwValue("desktop VPN session lease", reply);
+        service::infra::redis::throwReplyError("desktop VPN session lease", reply);
     }
     if (reply.integer() != 1) {
         service::common::fail(kNotFoundErrorCode, "Windows VPN 会话已失效", 404);
@@ -69,7 +69,7 @@ ruvia::task<void> VpnDesktopSessionService::writeLease(service::middleware::Requ
 ruvia::task<void> VpnDesktopSessionService::open() & {
     auto& c = request_;
     co_await VpnDesktopConfigService::requireReady(c, peerId_);
-    connectionId_ = service::utils::nextUuid(c.worker_state<service::common::UuidV7State>());
+    connectionId_ = service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>());
     co_await writeLease(c, "open");
     std::exception_ptr failure;
     try {
@@ -126,7 +126,7 @@ ruvia::task<void> VpnDesktopSessionService::close() & {
     // Use the accepting Worker, independent of request cancellation. Expiry is
     // the fallback when the Worker is stopping or Redis is unavailable.
     auto& c = request_;
-    auto [complete, done] = service::utils::makeWorkerCompletion<std::exception_ptr>(c.worker());
+    auto [complete, done] = service::infra::makeWorkerCompletion<std::exception_ptr>(c.worker());
     const auto posted = c.worker_state<ruvia::web_worker_ref>().post(
         [complete = std::move(complete), peerId = std::string(peerId_), connectionId = std::move(connectionId_)](ruvia::web_worker_context& worker) mutable -> ruvia::task<void> {
             std::exception_ptr failure;

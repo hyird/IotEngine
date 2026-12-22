@@ -4,11 +4,11 @@
 
 #include "service/common/telemetry/parsed.message.h"
 #include "service/common/types/uuid.h"
-#include "service/features/collector/engine/engine.runtime.h"
+#include "service/features/collector/engine/engine.protocol.h"
 #include "service/features/collector/mqtt/mqtt.protocol.h"
 #include "service/features/collector/scheduling/scheduling.runtime.h"
 #include "service/features/collector/tcp/tcp.transport.h"
-#include "service/utils/uuid.h"
+#include "service/infra/worker/uuid_v7.h"
 
 namespace {
 using namespace service::collector;
@@ -81,7 +81,7 @@ void testBrokerReconnect() {
         apply(engine.connected(std::move(info)));
     },
                      [&](IngressPacket input) {
-                         input.messageId = service::utils::nextUuid(uuid);
+                         input.messageId = service::infra::nextUuidV7(uuid);
                          apply(engine.consume(input));
                      },
                      [&](std::string id, std::string reason) {

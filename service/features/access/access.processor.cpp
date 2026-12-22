@@ -8,6 +8,7 @@
 #include "service/common/types/timestamp.h"
 #include "service/common/types/uuid.h"
 #include "service/features/messaging/messaging.processor.h"
+#include "service/infra/redis/commands.h"
 #include "service/modules/device/device.tables.entity.h"
 #include "service/modules/open_access/open_access.tables.entity.h"
 #include "service/utils/json.h"
@@ -500,7 +501,7 @@ ruvia::task<Delivery> DeliveryProcessor::buildDelivery(
     const std::unordered_map<std::string, std::string>* preloadedRealtime
 ) {
     Delivery delivery;
-    delivery.id = message.get("event_id").empty() ? service::utils::nextUuid(context.template worker_state<service::common::UuidV7State>())
+    delivery.id = message.get("event_id").empty() ? service::infra::nextUuidV7(context.template worker_state<service::common::UuidV7State>())
                                                   : std::string(message.get("event_id"));
     delivery.eventType = std::string(message.get("event_type"));
     delivery.deviceId = std::string(message.get("device_id"));
@@ -556,13 +557,13 @@ ruvia::task<std::vector<const Target*>> DeliveryProcessor::initialTargets(ruvia:
     static const ruvia::redis_script script(persistence::kInitialTargetsScript);
     const auto reply = co_await ruvia::redis(context).eval_script(script, keys, args);
     if (reply.kind() != ruvia::redis_value::kind_type::array) {
-        utils::redis::throwValue("read initial delivery targets", reply);
+        infra::redis::throwReplyError("read initial delivery targets", reply);
     }
     std::vector<const Target*> targets;
     targets.reserve(reply.array().size());
     for (const auto& index : reply.array()) {
         if (index.kind() != ruvia::redis_value::kind_type::integer || index.integer() < 0 || static_cast<std::size_t>(index.integer()) >= candidates.size()) {
-            utils::redis::throwValue("read initial delivery target index", reply);
+            infra::redis::throwReplyError("read initial delivery target index", reply);
         }
         targets.push_back(&candidates[static_cast<std::size_t>(index.integer())]);
     }
@@ -580,7 +581,7 @@ ruvia::task<void> DeliveryProcessor::enqueueResult(
 ) {
     const auto error = service::utils::sanitize(response.error, 1000);
     const auto status = success ? std::string_view{ "success" } : std::string_view{ "failed" };
-    const auto logId = service::utils::nextUuid(context.template worker_state<service::common::UuidV7State>());
+    const auto logId = service::infra::nextUuidV7(context.template worker_state<service::common::UuidV7State>());
     const auto responseJson = (target.mqtt ? std::string("{\"qos\":1,\"acknowledged\":") + (success ? "true" : "false") : "{\"httpStatus\":" + std::to_string(response.status)) +
         ",\"body\":" + service::utils::jsonQuoted(service::utils::sanitize(response.body, 2000)) +
         (error.empty() ? "" : ",\"error\":" + service::utils::jsonQuoted(error)) + "}";
@@ -644,7 +645,7 @@ ruvia::task<void> DeliveryProcessor::enqueueResult(
     static const ruvia::redis_script script(service::access::persistence::kDeliveryResultScript);
     const auto reply = co_await ruvia::redis(context).eval_script(script, keys, arguments);
     if (!reply.is_null() && !reply.is_string()) {
-        utils::redis::throwValue("enqueue webhook result", reply);
+        infra::redis::throwReplyError("enqueue webhook result", reply);
     }
 }
 
@@ -658,7 +659,7 @@ std::chrono::milliseconds DeliveryProcessor::retryDelay(std::int64_t attempts) {
 
 ruvia::task<DeliveryProcessor::RetryClaim> DeliveryProcessor::claimRetries(ruvia::web_worker_context& context) {
     RetryClaim claim;
-    claim.token = service::utils::nextUuid(context.worker_state<service::common::UuidV7State>());
+    claim.token = service::infra::nextUuidV7(context.worker_state<service::common::UuidV7State>());
     const auto& identity = context.worker_state<std::optional<common::WorkerIdentity>>().value();
     const auto channel = message::access::retryDeadlineChannel(identity.channels);
     const std::string_view keys[]{ DeliveryRetryRecord::kScheduleKey, channel };
@@ -669,13 +670,13 @@ ruvia::task<DeliveryProcessor::RetryClaim> DeliveryProcessor::claimRetries(ruvia
     const auto reply = co_await ruvia::redis(context).eval_script(script, keys, arguments);
     if (reply.kind() != ruvia::redis_value::kind_type::array || reply.array().size() != 2 ||
         reply.array()[0].kind() != ruvia::redis_value::kind_type::array) {
-        utils::redis::throwValue("claim delivery retries", reply);
+        infra::redis::throwReplyError("claim delivery retries", reply);
     }
     claim.records.reserve(reply.array()[0].array().size());
     for (const auto& entry : reply.array()[0].array()) {
         if (entry.kind() != ruvia::redis_value::kind_type::array || entry.array().size() != 2 ||
             !entry.array()[0].is_string()) {
-            utils::redis::throwValue("claim delivery retries", reply);
+            infra::redis::throwReplyError("claim delivery retries", reply);
         }
         claim.records.push_back(DeliveryRetryRecord::decode(std::string(entry.array()[0].string()), entry.array()[1]));
     }
@@ -683,7 +684,7 @@ ruvia::task<DeliveryProcessor::RetryClaim> DeliveryProcessor::claimRetries(ruvia
     if (next.kind() == ruvia::redis_value::kind_type::integer && next.integer() >= 0) {
         claim.wait = std::chrono::milliseconds(next.integer());
     } else if (!next.is_null()) {
-        utils::redis::throwValue("claim delivery retries", reply);
+        infra::redis::throwReplyError("claim delivery retries", reply);
     }
     co_return claim;
 }
@@ -698,7 +699,7 @@ ruvia::task<bool> DeliveryProcessor::prepareRetry(ruvia::web_worker_context& con
     static const ruvia::redis_script script(persistence::kPrepareRetryScript);
     const auto reply = co_await ruvia::redis(context).eval_script(script, keys, arguments);
     if (reply.kind() != ruvia::redis_value::kind_type::integer) {
-        utils::redis::throwValue("prepare delivery retry", reply);
+        infra::redis::throwReplyError("prepare delivery retry", reply);
     }
     co_return reply.integer() == 1;
 }

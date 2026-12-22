@@ -24,12 +24,12 @@
 
 #include "service/common/types/uuid.h"
 #include "service/features/gb28181/sip/sip.protocol.h"
-#include "service/utils/log.h"
+#include "service/infra/logging/log.h"
 
 #if !defined(_WIN32)
 #include <sys/socket.h>
 
-#include "service/utils/uuid.h"
+#include "service/infra/worker/uuid_v7.h"
 #endif
 
 namespace service::gb28181::sip {
@@ -1769,7 +1769,7 @@ SipServer::startPreview(const std::string& deviceId, const std::string& channelI
     LOG_DEBUG << "[GB28181][Preview] Opening ZLM RTP server, device=" << deviceId
               << ", channel=" << channelId
               << ", ssrc=" << ssrc;
-    const auto rtpServer = zlmSdk_->openRtpServer(deviceId, channelId, ssrc, service::utils::nextUuid(uuidState_));
+    const auto rtpServer = zlmSdk_->openRtpServer(deviceId, channelId, ssrc, service::infra::nextUuidV7(uuidState_));
     if (!rtpServer.has_value()) {
         LOG_WARN << "[GB28181][Preview] Start failed, device=" << deviceId
                  << ", channel=" << channelId

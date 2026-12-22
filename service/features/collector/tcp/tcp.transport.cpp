@@ -1,7 +1,7 @@
 #include "service/features/collector/tcp/tcp.transport.h"
 
 #include "service/common/messaging/envelope.h"
-#include "service/utils/log.h"
+#include "service/infra/logging/log.h"
 
 namespace service::collector {
 
@@ -188,7 +188,7 @@ auto TcpTransport::startServer(const LinkDefinition& link) -> void {
                     socket.close(ignored);
                     return;
                 }
-                addConnection(definition->second, {}, service::utils::nextUuid(uuidState_), std::move(remote), std::move(socket));
+                addConnection(definition->second, {}, service::infra::nextUuidV7(uuidState_), std::move(remote), std::move(socket));
             }
         );
         listeners_.emplace(link.id, listener);
@@ -323,7 +323,7 @@ auto TcpTransport::addConnection(const LinkDefinition& link, std::string targetI
                     client->second->lastActivityAtMs = activity;
                 }
             }
-            IngressPacket packet{ .messageId = service::utils::nextUuid(uuidState_),
+            IngressPacket packet{ .messageId = service::infra::nextUuidV7(uuidState_),
                                   .linkId = linkId,
                                   .connectionId = std::string(currentId),
                                   .remoteAddress = std::string(currentRemote),

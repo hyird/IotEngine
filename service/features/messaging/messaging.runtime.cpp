@@ -1,34 +1,15 @@
 #include "service/features/messaging/messaging.runtime.h"
 
 #include "service/common/live/live.port.h"
-#include "service/utils/redis.h"
+#include "service/infra/redis/lease.h"
+#include "service/infra/worker/task_group.h"
 
 namespace service::messaging::outbox {
 
-void OutboxRuntime::start(ruvia::web_worker_ref worker) {
-    if (running_.exchange(true)) {
-        return;
-    }
-    stopSource_ = std::make_unique<ruvia::stop_source>();
-    try {
-        service::utils::startWorkerTask(worker, stopSource_->token(), stopped_, [this](ruvia::web_worker_context& context, service::utils::WorkerReady& ready, ruvia::stop_token stop) {
-            return run(context, ready, stop);
-        });
-    } catch (...) {
-        stop();
-        throw;
-    }
-}
-
-void OutboxRuntime::stop() noexcept {
-    if (!running_.exchange(false)) {
-        return;
-    }
-    if (stopSource_) {
-        stopSource_->request_stop();
-        service::utils::joinWorkerTask(stopped_);
-    }
-    stopSource_.reset();
+void OutboxRuntime::start(const infra::WorkerLaunch& launch) {
+    tasks_.start(launch, [this](ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop, std::size_t) {
+        return run(context, ready, stop);
+    });
 }
 
 ruvia::task<void> OutboxRuntime::deliver(ruvia::web_worker_context& context, Schedule& schedule, Lane lane, Wake& wake, ruvia::stop_token stop) {
@@ -129,10 +110,10 @@ ruvia::task<void> OutboxRuntime::maintain(ruvia::web_worker_context& context, Sc
     }
 }
 
-ruvia::task<void> OutboxRuntime::run(ruvia::web_worker_context& context, service::utils::WorkerReady& ready, ruvia::stop_token stop) {
+ruvia::task<void> OutboxRuntime::run(ruvia::web_worker_context& context, service::infra::StartupSignal& ready, ruvia::stop_token stop) {
     const auto& identity = context.worker_state<std::optional<service::common::WorkerIdentity>>().value();
     const std::string holderId = identity.instanceId + ":" + std::to_string(identity.index);
-    using service::utils::redis::RedisLeaseSet;
+    using service::infra::redis::KeyLease;
     constexpr std::string_view leaseKey = "iot:coordinator:outbox:lease";
     constexpr auto leaseTtl = std::chrono::seconds(5);
     // Bound both lease operations plus the renewal delay below the TTL.
@@ -158,7 +139,7 @@ ruvia::task<void> OutboxRuntime::run(ruvia::web_worker_context& context, service
     tasks.spawn(deliver(context, schedule, Lane::Refresh, schedule.refresh, lifetime.token()));
     tasks.spawn(deliver(context, schedule, Lane::Vpn, schedule.vpn, lifetime.token()));
     tasks.spawn(maintain(context, schedule, lifetime.token()));
-    ready.set_value();
+    ready.markReady();
     constexpr auto renewalDelay = std::chrono::seconds(2);
     const auto leasing = redis.with_options({ .stop_token_ = lifetime.token() });
     while (!lifetime.token().stop_requested()) {
@@ -166,7 +147,7 @@ ruvia::task<void> OutboxRuntime::run(ruvia::web_worker_context& context, service
         // always retire the old session before trying to acquire again.
         ruvia::task_group listener(context.worker());
         try {
-            if (co_await RedisLeaseSet::acquire(leasing, leaseKey, holderId, leaseTtl)) {
+            if (co_await KeyLease::acquire(leasing, leaseKey, holderId, leaseTtl)) {
                 schedule.coordinator = true;
                 observability_.setGauge("iot_engine_outbox_coordinator_active", 1);
                 if (!lifetime.token().stop_requested()) {
@@ -175,7 +156,7 @@ ruvia::task<void> OutboxRuntime::run(ruvia::web_worker_context& context, service
                     }));
                 }
                 while (co_await ruvia::sleep_for(context.worker(), renewalDelay, lifetime.token()) == ruvia::sleep_status::elapsed) {
-                    if (!co_await RedisLeaseSet::renewIfOwned(leasing, leaseKey, holderId, leaseTtl)) {
+                    if (!co_await KeyLease::renewIfOwned(leasing, leaseKey, holderId, leaseTtl)) {
                         break;
                     }
                 }
@@ -197,7 +178,7 @@ ruvia::task<void> OutboxRuntime::run(ruvia::web_worker_context& context, service
     co_await tasks.join();
     if (schedule.coordinator) {
         try {
-            (void)co_await RedisLeaseSet::releaseIfOwned(redis, leaseKey, holderId);
+            (void)co_await KeyLease::releaseIfOwned(redis, leaseKey, holderId);
         } catch (const std::exception& error) {
             LOG_WARN << "outbox coordinator lease release: " << error.what();
         }

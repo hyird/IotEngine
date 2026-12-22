@@ -10,9 +10,9 @@
 #include <ruvia/web_worker.h>
 
 #include "service/common/types/uuid.h"
+#include "service/infra/worker/uuid_v7.h"
 #include "service/modules/edge_node/debug/debug.service.h"
 #include "service/utils/json.h"
-#include "service/utils/uuid.h"
 
 #include "tests/fixtures/network/port_reservation.fixture.h"
 
@@ -42,16 +42,16 @@ class EventProbe final {
         require(c.request.event == "echo.read", "event identity changed");
         auto& workerUuidState = c.connection.worker_state<service::common::UuidV7State>();
         require(&c.worker_state<service::common::UuidV7State>() == &workerUuidState, "debug event did not borrow its accepting worker's UUID state");
-        const auto firstId = service::utils::nextUuid(c.worker_state<service::common::UuidV7State>());
+        const auto firstId = service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>());
         service::middleware::RequestContext nextRequest(c.connection, "another-actor");
         require(&nextRequest.worker_state<service::common::UuidV7State>() == &workerUuidState, "request scope replaced worker UUID state");
-        require(firstId < service::utils::nextUuid(nextRequest.worker_state<service::common::UuidV7State>()), "UUID order was reset between request scopes");
+        require(firstId < service::infra::nextUuidV7(nextRequest.worker_state<service::common::UuidV7State>()), "UUID order was reset between request scopes");
         co_return service::edge_node::debug::EventResult{ service::utils::jsonQuoted(body.get<"value">().view()) };
     }
 
     ruvia::task<void> probe(ruvia::upgraded_context& c, ruvia::websocket& socket) {
         service::edge_node::debug::SessionIdentity identity{
-            service::utils::nextUuid(c.worker_state<service::common::UuidV7State>())
+            service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>())
         };
         service::edge_node::debug::ConnectionResources resources;
         std::any state;
@@ -105,11 +105,11 @@ int main() {
     try {
         service::common::UuidV7State future{ .timestamp = 0xabcdef012345ULL };
         future.sequence.back() = 0xff;
-        require(service::utils::nextUuid(future) == "abcdef01-2345-7000-8000-000000000100", "clock rollback did not preserve UUIDv7 timestamp and carry");
+        require(service::infra::nextUuidV7(future) == "abcdef01-2345-7000-8000-000000000100", "clock rollback did not preserve UUIDv7 timestamp and carry");
         future.sequence.fill(0xff);
         future.sequence[0] = 0x0f;
         future.sequence[2] = 0x3f;
-        const auto rollover = service::utils::nextUuid(future);
+        const auto rollover = service::infra::nextUuidV7(future);
         require(rollover.starts_with("abcdef01-2346-7") && rollover.find_first_of("89ab", 19) == 19, "UUIDv7 sequence exhaustion did not advance timestamp with RFC variant");
 
         std::array<std::uint8_t, 16> octets{};
@@ -117,7 +117,7 @@ int main() {
         const auto wireId = ruvia::as_chars(std::as_bytes(std::span{ octets }));
         require(service::common::uuidText(wireId) == "abcdef01-2345-6789-abcd-ef0123456789", "wire UUID did not format canonically");
         require(!service::common::uuidBytes("abcdef01_2345-6789-abcd-ef0123456789", octets) && service::common::uuidText(wireId.substr(1)).empty(), "invalid UUID accepted at wire boundary");
-        const auto id = service::utils::nextUuid(uuidState);
+        const auto id = service::infra::nextUuidV7(uuidState);
         const auto wire = "{\"id\":\"" + id + "\",\"event\":\"echo.read\",\"data\":{\"value\":\"typed\"}}";
         const auto parsed = service::edge_node::debug::Request::parse(wire);
         require(parsed.id == id && parsed.data == "{\"value\":\"typed\"}", "request ownership failed");

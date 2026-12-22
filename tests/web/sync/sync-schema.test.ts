@@ -1,5 +1,6 @@
 import { expect, test } from 'bun:test';
 
+import { toRuleDto } from '../../../web/pages/sync/rules/rule_payload';
 import { syncRuleSchema } from '../../../web/pages/sync/sync.schema';
 
 const SOURCE_DEVICE = '00000000-0000-4000-8000-000000000001';
@@ -35,6 +36,32 @@ test('省略公式、死区和状态时使用后端默认值并裁剪文本', ()
     expect(syncRuleSchema.parse({ ...input, expression: '  x * 2  ' }).expression).toBe('x * 2');
 });
 
+test('编辑或切换启用状态时保留零限值、清空缺省限值且不回写命令状态', () => {
+    const dto = syncRuleSchema.parse({ ...input, lower_limit: 0, deadband: 0.25 });
+    const payload = toRuleDto({
+        ...dto,
+        id: 'rule-1',
+        lower_limit: 0,
+        upper_limit: undefined,
+        source_device_name: '温度传感器',
+        source_point_name: '温度',
+        target_device_name: '控制器',
+        target_point_name: '目标温度',
+        created_at: '2026-01-01T00:00:00Z',
+        updated_at: '2026-01-01T00:00:00Z',
+        last_source_value: '-1',
+        last_target_value: '0',
+        last_observed_at: null,
+        last_synced_at: null,
+        sync_status: 'SUBMITTED',
+        sync_error: '',
+        clamped: true,
+        command_id: 'cmd-1',
+        command_status: 'AWAITING_RESULT',
+        command_reason: '',
+    });
+    expect(payload).toEqual({ ...dto, lower_limit: 0, upper_limit: null });
+});
 test('接受合法规则与支持的公式函数', () => {
     const rule = {
         ...input,

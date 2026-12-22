@@ -9,6 +9,7 @@
 
 #include "service/middleware/live/live.channel.h"
 #include "service/middleware/live/live.collection.h"
+#include "service/modules/command/command.types.h"
 #include "service/modules/device/device.types.h"
 
 namespace service::device {
@@ -33,7 +34,7 @@ class DeviceLiveQuery final {
 class ModbusDeviceLiveQuery final {
   public:
     static ruvia::task<void> serve(ruvia::context& c, const ModbusDevicesQuery& query);
-    static ruvia::task<void> serveCommands(ruvia::context& c, const ModbusCommandEventsQuery& query);
+    static ruvia::task<void> serveCommands(ruvia::context& c, const service::command::ModbusCommandEventsQuery& query);
 };
 
 } // namespace service::device

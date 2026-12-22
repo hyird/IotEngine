@@ -1,0 +1,203 @@
+#include <chrono>
+#include <cstdlib>
+#include <future>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include <ruvia/app.h>
+#include <ruvia/worker_timer.h>
+
+#include "service/assembly/assembly.lifecycle.h"
+#include "service/infra/worker/task_group.h"
+
+#include "tests/fixtures/network/port_reservation.fixture.h"
+
+namespace {
+void require(bool condition, std::string_view message) {
+    if (!condition) {
+        throw std::runtime_error(std::string(message));
+    }
+}
+
+void testLifecycleOrder() {
+    service::observability::RuntimeDiagnostics metrics;
+    service::assembly::ComponentLifecycle runtime(metrics);
+    std::vector<std::string> calls;
+    runtime.add({ .name = "database", .start = [&] {
+                     calls.emplace_back("start-database");
+                 },
+                  .stop = [&] {
+                      calls.emplace_back("stop-database");
+                  } });
+    runtime.add({ .name = "consumer", .dependencies = { "database" }, .start = [&] {
+                     calls.emplace_back("start-consumer");
+                 },
+                  .stop = [&] {
+                      calls.emplace_back("stop-consumer");
+                  } });
+    runtime.start();
+    require(metrics.areComponentsReady(), "runtime did not become ready");
+    runtime.stop();
+    const std::vector<std::string> expected{ "start-database", "start-consumer", "stop-consumer", "stop-database" };
+    require(calls == expected, "runtime lifecycle order is incorrect");
+}
+
+void testLifecycleSealing() {
+    service::observability::RuntimeDiagnostics metrics;
+    service::assembly::ComponentLifecycle lifecycle(metrics);
+    int stopped = 0;
+    const auto rejectLateRegistration = [&] {
+        try {
+            lifecycle.add({ .name = "late", .start = [] {
+                           },
+                            .stop = [] {
+                            } });
+        } catch (const std::logic_error&) {
+            return;
+        }
+        throw std::runtime_error("registration reopened after start");
+    };
+    lifecycle.add({ .name = "first", .start = rejectLateRegistration, .stop = [&] {
+                       ++stopped;
+                       lifecycle.stop();
+                   } });
+    lifecycle.start();
+    rejectLateRegistration();
+    lifecycle.stop();
+    lifecycle.stop();
+    rejectLateRegistration();
+    require(stopped == 1, "shutdown must release each component exactly once");
+
+    service::assembly::ComponentLifecycle interrupted(metrics);
+    interrupted.add({ .name = "interrupt", .start = [&] {
+                         interrupted.stop();
+                     },
+                      .stop = [&] {
+                          ++stopped;
+                      } });
+    bool cancelled = false;
+    try {
+        interrupted.start();
+    } catch (const std::runtime_error&) {
+        cancelled = true;
+    }
+    require(cancelled && stopped == 2, "stop during startup did not roll back the admitted component");
+}
+
+void testLifecycleRollback() {
+    service::observability::RuntimeDiagnostics metrics;
+    service::assembly::ComponentLifecycle runtime(metrics);
+    bool stopped = false;
+    runtime.add({ .name = "first", .start = [] {
+                 },
+                  .stop = [&] {
+                      stopped = true;
+                  } });
+    runtime.add({ .name = "broken", .dependencies = { "first" }, .start = [] {
+                     throw std::runtime_error("expected");
+                 },
+                  .stop = [] {
+                  } });
+    try {
+        runtime.start();
+        require(false, "runtime accepted a failed component");
+    } catch (const std::runtime_error&) {
+    }
+    require(stopped, "runtime did not roll back started components");
+    require(!metrics.areComponentsReady(), "failed runtime reported ready");
+}
+
+void testOperationalAlerts() {
+    service::observability::RuntimeDiagnostics metrics;
+    metrics.setComponentStatus("outbox", service::observability::ComponentState::Ready);
+    require(metrics.setAlertState("outbox_dead_lettered", true, "value=1, threshold=1"), "activating an alert did not report a transition");
+    require(metrics.healthJson().find("\"status\":\"degraded\"") != std::string::npos, "active operational alert does not degrade health status");
+    require(metrics.prometheus().find("iot_engine_alert_active{alert=\"outbox_dead_lettered\"} 1") != std::string::npos, "active operational alert is missing from metrics");
+    require(metrics.setAlertState("outbox_dead_lettered", false, "value=0, threshold=1"), "clearing an alert did not report a transition");
+    require(metrics.healthJson().find("\"status\":\"ready\"") != std::string::npos, "cleared operational alert did not restore health status");
+}
+
+void testWorkerSupervision(const ruvia::web_worker_ref& worker) {
+    using namespace service::infra;
+    using namespace std::chrono_literals;
+    for (const bool throws : { false, true }) {
+        service::observability::RuntimeDiagnostics metrics;
+        metrics.setComponentStatus("consumer", service::observability::ComponentState::Starting);
+        std::promise<void> failed;
+        auto failure = failed.get_future();
+        WorkerTaskGroup<> tasks;
+        ruvia::stop_source finish;
+        tasks.start({ worker, [&metrics, &failed](std::string_view reason) {
+                         metrics.setComponentStatus("consumer", service::observability::ComponentState::Failed, std::string(reason));
+                         failed.set_value();
+                     } },
+                    [throws, trigger = finish.token()](ruvia::web_worker_context& context, StartupSignal& ready, ruvia::stop_token stop, std::size_t) -> ruvia::task<void> {
+                        ruvia::stop_group cancelled({ stop, trigger });
+                        ready.markReady();
+                        (void)co_await ruvia::sleep_for(context.worker(), 1min, cancelled.token());
+                        if (throws) {
+                            throw std::runtime_error("consumer failed");
+                        }
+                    });
+        require(metrics.markComponentReady("consumer") && metrics.areComponentsReady(), "healthy Worker did not become ready");
+        finish.request_stop();
+        require(failure.wait_for(5s) == std::future_status::ready, "Worker failure was not reported");
+        tasks.stop();
+        require(!metrics.markComponentReady("consumer") && !metrics.areComponentsReady(), "late startup overwrote Worker failure");
+        require(metrics.healthJson().find(throws ? "threw" : "exited") != std::string::npos, "Worker exit reason was lost");
+    }
+    WorkerTaskGroup<2> group;
+    bool retired = false;
+    bool unexpectedFailure = false;
+    bool rejected = false;
+    try {
+        group.start({ worker, [&unexpectedFailure](std::string_view) {
+                         unexpectedFailure = true;
+                     } },
+                    [&retired](ruvia::web_worker_context& context, StartupSignal& ready, ruvia::stop_token stop, std::size_t index) -> ruvia::task<void> {
+                        if (index != 0) {
+                            throw std::invalid_argument("second task rejected");
+                        }
+                        ready.markReady();
+                        (void)co_await ruvia::sleep_for(context.worker(), 1min, stop);
+                        retired = stop.stop_requested();
+                    });
+    } catch (const std::invalid_argument& e) {
+        rejected = std::string_view(e.what()) == "second task rejected";
+    }
+    require(rejected && retired && !unexpectedFailure, "partial startup did not cancel and join the admitted task");
+}
+
+void testOnWorker() {
+    auto& app = ruvia::app();
+    const auto port = test::reservePort(asio::ip::address_v4::loopback(), true);
+    app.disable_blocking_pool()
+        .append_listener({ .address_ = "127.0.0.1", .http_ = port })
+        .set_workers({ .worker_count_ = 1, .process_signal_handlers_ = ruvia::process_signal_handler_policy::external_owner })
+        .use_worker_state<ruvia::stop_token>()
+        .add_start_hook([&app] {
+            testWorkerSupervision(app.worker_for("background"));
+            app.request_stop();
+        });
+    app.run();
+}
+
+} // namespace
+
+int main() {
+    try {
+        testLifecycleOrder();
+        testLifecycleSealing();
+        testLifecycleRollback();
+        testOperationalAlerts();
+        testOnWorker();
+        std::cout << "component lifecycle tests passed\n";
+        return EXIT_SUCCESS;
+    } catch (const std::exception& error) {
+        std::cerr << "component lifecycle test failed: " << error.what() << '\n';
+        return EXIT_FAILURE;
+    }
+}

@@ -87,7 +87,7 @@ class ModelMigrationRoutes final {
         if (body.get<"silenceDuration">() != 300 || body.get<"recoveryWaitSeconds">() != 60 || body.is_present<"silenceDuration">()) {
             throw std::runtime_error("alert defaults or input presence changed");
         }
-        service::alert::alertRequest::validateConditions(body.get<"conditions">().view());
+        service::alert::alertRequest::validateConditions(body.get<"conditions">());
         co_return c.text(body.get<"severity">().view());
     }
 

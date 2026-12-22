@@ -19,11 +19,11 @@
 #include "service/features/live/live.processor.h"
 #include "service/features/vpn/routes/routes.entity.h"
 #include "service/features/vpn/routes/routes.protocol.h"
+#include "service/infra/logging/log.h"
+#include "service/infra/worker/uuid_v7.h"
 #include "service/modules/edge_node/edge_node.tables.entity.h"
 #include "service/modules/vpn/vpn.tables.entity.h"
-#include "service/utils/log.h"
 #include "service/utils/network.h"
-#include "service/utils/uuid.h"
 
 namespace service::vpn::routes {
 
@@ -251,7 +251,7 @@ ruvia::task<bool> syncEdgeBridgeRoutes(ruvia::db_transaction& db, std::string_vi
                 }
             }
         } else {
-            const auto id = service::utils::nextUuid(uuidState);
+            const auto id = service::infra::nextUuidV7(uuidState);
             const std::array<std::string_view, 11> routeColumns{ Route::column<"id">().name(), Route::column<"network_id">().name(), Route::column<"edge_peer_id">().name(), Route::column<"lan_interface">().name(), Route::column<"target_cidr">().name(), Route::column<"virtual_cidr">().name(), Route::column<"mode">().name(), Route::column<"nat_mode">().name(), Route::column<"enabled">().name(), Route::column<"status">().name(), Route::column<"created_by">().name() };
             auto routeBuilder = db.template repository<Route>().insert_builder();
             ruvia::db_values_builder routeValues(routeColumns);

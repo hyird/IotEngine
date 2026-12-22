@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <optional>
+#include <string>
 #include <string_view>
 
 #include <ruvia/model_json.h>
@@ -58,13 +59,12 @@ bool decimalText(std::string_view raw, bool allowNegative) {
     return beforeDot && (!dot || afterDot);
 }
 
-std::optional<std::string> scalarText(const ruvia::json_value& object, std::string_view field) {
-    const auto value = object.get<ruvia::json_value>(field).take_value();
+std::optional<std::string> scalarText(const std::optional<ruvia::json_value>& value) {
     if (!value || value->is_null()) {
         return std::nullopt;
     }
     if (value->is_string()) {
-        const auto decoded = object.get<ruvia::model_string>(field).take_value();
+        const auto decoded = value->get<ruvia::model_string>();
         auto text = service::utils::trim(decoded->view());
         if (text.size() > 128) {
             service::common::fail(kInvalidRequestErrorCode, "告警条件值过长", 400);
@@ -77,8 +77,8 @@ std::optional<std::string> scalarText(const ruvia::json_value& object, std::stri
     service::common::fail(kInvalidRequestErrorCode, "告警条件值必须是标量", 400);
 }
 
-std::optional<std::int64_t> integerValue(const ruvia::json_value& object, std::string_view field) {
-    const auto text = scalarText(object, field);
+std::optional<std::int64_t> integerValue(const std::optional<ruvia::json_value>& value) {
+    const auto text = scalarText(value);
     if (!text || text->empty()) {
         return std::nullopt;
     }
@@ -91,13 +91,9 @@ std::optional<std::int64_t> integerValue(const ruvia::json_value& object, std::s
 
 } // namespace
 
-void validateConditions(std::string_view raw) {
-    const auto parsed = ruvia::json_value::parse(raw);
-    if (!parsed.has_value()) {
-        service::common::fail(kInvalidRequestErrorCode, "至少配置一个告警条件", 400);
-    }
+void validateConditions(const ruvia::json_value& conditions) {
     std::size_t count = 0;
-    const bool valid = parsed.value().for_each_element([&](const ruvia::json_value& value) {
+    const bool valid = conditions.for_each_element([&](const ruvia::json_value& value) {
         const auto condition = value.get<AlertCondition>();
         if (!condition) {
             service::common::fail(kInvalidRequestErrorCode, "告警条件字段类型无效", 400);
@@ -106,7 +102,7 @@ void validateConditions(std::string_view raw) {
         ++count;
         const auto type = service::utils::trim(condition->get<"type">().view());
         if (type == "offline") {
-            const auto duration = integerValue(value, "duration");
+            const auto duration = integerValue(condition->get<"duration">());
             if (duration && (*duration < 1 || *duration > 86400)) {
                 service::common::fail(kInvalidRequestErrorCode, "离线检测时长超出允许范围", 400);
             }
@@ -123,7 +119,7 @@ void validateConditions(std::string_view raw) {
             if (op != ">" && op != ">=" && op != "<" && op != "<=" && op != "==" && op != "!=") {
                 service::common::fail(kInvalidRequestErrorCode, "告警比较符无效", 400);
             }
-            const auto threshold = scalarText(value, "value");
+            const auto threshold = scalarText(condition->get<"value">());
             if (!threshold || threshold->empty()) {
                 service::common::fail(kInvalidRequestErrorCode, "告警阈值不能为空", 400);
             }
@@ -136,14 +132,14 @@ void validateConditions(std::string_view raw) {
             if (direction != "any" && direction != "rise" && direction != "fall") {
                 service::common::fail(kInvalidRequestErrorCode, "变化方向无效", 400);
             }
-            const auto rate = scalarText(value, "changeRate");
+            const auto rate = scalarText(condition->get<"changeRate">());
             if (rate && !rate->empty() && !decimalText(*rate, false)) {
                 service::common::fail(kInvalidRequestErrorCode, "变化率必须是非负数字", 400);
             }
         } else {
             service::common::fail(kInvalidRequestErrorCode, "告警条件类型无效", 400);
         }
-        const auto bit = integerValue(value, "bitIndex");
+        const auto bit = integerValue(condition->get<"bitIndex">());
         if (bit && (*bit < 0 || *bit > 62)) {
             service::common::fail(kInvalidRequestErrorCode, "位索引超出允许范围", 400);
         }

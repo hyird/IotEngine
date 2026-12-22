@@ -9,9 +9,9 @@
 #include "service/common/telemetry/parsed.message.h"
 #include "service/common/types/uuid.h"
 #include "service/features/derived/derived.processor.h"
-#include "service/utils/log.h"
-#include "service/utils/redis.h"
-#include "service/utils/uuid.h"
+#include "service/infra/logging/log.h"
+#include "service/infra/redis/streams.h"
+#include "service/infra/worker/uuid_v7.h"
 
 namespace service::collector {
 
@@ -43,12 +43,16 @@ void CollectorDerivedProcessor::reload(const RuntimeSnapshot& snapshot) {
 ruvia::task<CollectorDerivedProcessor::Outcome> CollectorDerivedProcessor::append(message::ParsedDeviceMessage& parsed) {
     const auto current = calculations_.find(parsed.deviceId);
     if (current == calculations_.end()) {
-        (void)co_await utils::redis::add(redis_, identity_.channels, message::parsedStream(), message::parsedFields(parsed), 10000);
+        (void)co_await infra::redis::appendStreamEntry(redis_, identity_.channels, message::parsedStream(), message::parsedFields(parsed), 10000);
         co_return Outcome{};
     }
     // 持有本次使用的解析结果；等待 Redis 期间快照更新不会使其失效。
     const auto entry = current->second;
     const auto result = co_await service::derived::DerivedPointProcessor::append(redis_, identity_.channels, *entry.calculation, parsed);
+    const auto latest = calculations_.find(parsed.deviceId);
+    if (latest == calculations_.end() || latest->second.revision != entry.revision) {
+        co_return Outcome{};
+    }
     co_return Outcome{ result.nextDeadline, entry.revision };
 }
 
@@ -59,7 +63,7 @@ ruvia::task<CollectorDerivedProcessor::Outcome> CollectorDerivedProcessor::expir
     }
     const auto entry = current->second;
     message::ParsedDeviceMessage parsed;
-    parsed.messageId = service::utils::nextUuid(uuidState_);
+    parsed.messageId = service::infra::nextUuidV7(uuidState_);
     parsed.acquisitionId = parsed.messageId;
     parsed.causationId = parsed.messageId;
     parsed.linkId = device.linkId;
@@ -81,6 +85,10 @@ ruvia::task<CollectorDerivedProcessor::Outcome> CollectorDerivedProcessor::expir
     } catch (const std::exception& error) {
         LOG_WARN << "[Collector] derived_expiry_failed: " << error.what();
         outcome.nextDeadline = message::utcNowMilliseconds() + 1000;
+    }
+    const auto latest = calculations_.find(parsed.deviceId);
+    if (latest == calculations_.end() || latest->second.revision != entry.revision) {
+        co_return Outcome{};
     }
     co_return outcome;
 }

@@ -15,6 +15,7 @@
 #include "service/common/http/http.h"
 #include "service/common/security/secret_key.h"
 #include "service/common/types/uuid.h"
+#include "service/infra/worker/uuid_v7.h"
 #include "service/modules/device/device.tables.entity.h"
 #include "service/modules/link/link.entity.h"
 #include "service/modules/link/link.error.h"
@@ -22,7 +23,6 @@
 #include "service/modules/link/target/target.service.h"
 #include "service/modules/system/auth/auth.service.h"
 #include "service/modules/system/outbox/outbox.service.h"
-#include "service/utils/uuid.h"
 
 namespace service::link {
 
@@ -106,7 +106,7 @@ ruvia::task<CollectorLink> prepareLink(service::middleware::RequestContext& c, c
     const auto* passwords = current ? &stored : nullptr;
     LinkTargetService::validateConfiguration(mode, protocol, ip, port, targets, passwords);
     co_await ensureAvailable(c, name, mode, ip, port, excludedId);
-    auto id = excludedId ? std::move(*excludedId) : service::utils::nextUuid(c.worker_state<service::common::UuidV7State>());
+    auto id = excludedId ? std::move(*excludedId) : service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>());
     auto endpointJson = LinkTargetService::serializeEndpoint(mode, ip, port, targets, service::common::masterSecretKey(c), id, passwords);
     co_return CollectorLink{ std::move(id), std::move(name), std::move(protocol), std::move(endpointJson), std::move(status) };
 }
@@ -135,7 +135,7 @@ ruvia::task<void> LinkService::create(service::middleware::RequestContext& c, co
             "link",
             id
         );
-        co_await service::system::OutboxService::enqueueConfigEvent(transaction, "link", "created", id, service::utils::nextUuid(c.worker_state<service::common::UuidV7State>()));
+        co_await service::system::OutboxService::enqueueConfigEvent(transaction, "link", "created", id, service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>()));
     });
     co_await service::system::OutboxService::notifyCommitted(c);
 }
@@ -162,7 +162,7 @@ ruvia::task<void> LinkService::update(service::middleware::RequestContext& c, st
         if (updated.affected_rows() == 0) {
             co_return false;
         }
-        co_await service::system::OutboxService::enqueueConfigEvent(transaction, "link", "updated", config.id, service::utils::nextUuid(c.worker_state<service::common::UuidV7State>()));
+        co_await service::system::OutboxService::enqueueConfigEvent(transaction, "link", "updated", config.id, service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>()));
         co_return true;
     });
     if (changed) {
@@ -197,7 +197,7 @@ ruvia::task<void> LinkService::remove(service::middleware::RequestContext& c, st
             entities::LinkEntity::column<"id">() == id && entities::LinkEntity::column<"deleted_at">().is_null(),
             deletionChanges
         );
-        co_await service::system::OutboxService::enqueueConfigEvent(transaction, "link", "deleted", id, service::utils::nextUuid(c.worker_state<service::common::UuidV7State>()));
+        co_await service::system::OutboxService::enqueueConfigEvent(transaction, "link", "deleted", id, service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>()));
     });
     co_await service::system::OutboxService::notifyCommitted(c);
 }

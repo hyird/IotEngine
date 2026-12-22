@@ -15,8 +15,9 @@
 
 #include "service/common/http/http.h"
 #include "service/common/worker/identity.h"
+#include "service/common/worker/port.h"
+#include "service/infra/logging/log.h"
 #include "service/middleware/auth.h"
-#include "service/utils/log.h"
 
 namespace service::middleware {
 
@@ -34,11 +35,7 @@ inline constexpr ruvia::http_header_view kSseHeaders[]{ { "X-Accel-Buffering", "
 constexpr auto kKeepaliveInterval = std::chrono::seconds(15);
 
 const service::common::LiveSessionPort& sessionPort(ruvia::context& context) {
-    const auto& port = context.worker_state<service::common::LiveSessionPort>();
-    if (!port.initialize || !port.loadScope || !port.renew || !port.close || !port.publishScope) {
-        service::common::fail(service::common::kServiceUnavailableErrorCode, "实时订阅会话服务未装配", 503);
-    }
-    return port;
+    return service::common::requirePort<service::common::LiveSessionPort>(context, "实时订阅会话服务未装配");
 }
 
 std::string failurePayload(const service::common::HttpError& failure) {

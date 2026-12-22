@@ -10,8 +10,8 @@
 #include <ruvia/web_worker.h>
 
 #include "service/common/telemetry/parsed.message.h"
-#include "service/features/edge/edge.entity.h"
 #include "service/features/edge/edge.protocol.h"
+#include "service/features/edge/metadata/metadata.types.h"
 
 namespace service::edge::projection {
 

@@ -21,11 +21,11 @@
 #include "service/common/live/live.port.h"
 #include "service/common/types/uuid.h"
 #include "service/common/worker/identity.h"
+#include "service/infra/logging/log.h"
+#include "service/infra/worker/uuid_v7.h"
+#include "service/infra/worker/wake.h"
 #include "service/middleware/auth.h"
 #include "service/utils/json.h"
-#include "service/utils/log.h"
-#include "service/utils/uuid.h"
-#include "service/utils/worker_task.h"
 
 namespace service::edge_node {
 
@@ -73,7 +73,7 @@ ruvia::task<debug::EventResult> DebugService::authenticateDebugConnection(debug:
 DebugConnection::DebugConnection(ruvia::upgraded_context& context, ruvia::websocket& socket, const debug::EventRegistry<debug::EventContext>& registry)
     : context_(context), socket_(socket), writeFinished_(context.worker()), authWake_(context.worker()), tasks_(context.worker()), stop_({ context.stop_token(), tasks_.token() }),
       registry_(registry),
-      identity_{ service::utils::nextUuid(context.worker_state<service::common::UuidV7State>()) } {}
+      identity_{ service::infra::nextUuidV7(context.worker_state<service::common::UuidV7State>()) } {}
 
 ruvia::task<void> DebugConnection::run() {
     // Authorization loss fails closed; watch the Worker's static auth channel.
@@ -83,7 +83,7 @@ ruvia::task<void> DebugConnection::run() {
     }
     const auto& scope = context_.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels;
     const auto revokeTopic = service::message::live::authRevokeChannel(scope);
-    service::utils::WorkerWake authConfirm(context_.worker());
+    service::infra::WakeLatch authConfirm(context_.worker());
     const auto authWatcher = hub->watch(
         { service::message::live::channel(scope, service::message::live::topic::kAuth), revokeTopic },
         [this, &revokeTopic](std::string_view channel, std::string_view payload) {
@@ -272,8 +272,8 @@ ruvia::task<void> DebugConnection::execute(std::shared_ptr<debug::Operation> ope
             }
             topic = terminal ? service::message::terminal::terminalEventTopic(scope, node, id) : service::message::serial_debug::eventTopic(scope, node, id);
         }
-        service::utils::WorkerWake topicWake(context_.worker());
-        service::utils::WorkerWake confirmWake(context_.worker());
+        service::infra::WakeLatch topicWake(context_.worker());
+        service::infra::WakeLatch confirmWake(context_.worker());
         bool topicLost = false;
         std::shared_ptr<service::common::LivePort::Watcher> watcher;
         if (subscription) {
@@ -438,7 +438,7 @@ ruvia::task<void> DebugConnection::closeResources(std::string_view retainedOwner
 }
 
 ruvia::task<void> DebugConnection::watchResourceAuthorization(
-    service::utils::WorkerWake& confirmWake,
+    service::infra::WakeLatch& confirmWake,
     const service::common::LivePort::Watcher& watcher
 ) {
     const auto stop = tasks_.token();

@@ -21,7 +21,7 @@ struct VpnControlPort final {
     ruvia::task<void> (*notifyEdgeConfigResult)(ruvia::web_worker_context&, const service::message::vpn::EdgeConfigResult&){};
 
     [[nodiscard]] explicit operator bool() const noexcept {
-        return queueEdgeConfig != nullptr;
+        return queueEdgeConfig && syncEdgeRoutes && reconcile && reconcileFromWorker && notifyEdgeCapability && notifyEdgeConfigResult;
     }
 };
 

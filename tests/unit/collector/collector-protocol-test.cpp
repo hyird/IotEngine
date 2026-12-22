@@ -31,6 +31,7 @@
 #include <ruvia/event_loop_ref.h>
 #include <ruvia/redis_executor.h>
 #include <ruvia/redis_subscription.h>
+#include <ruvia/task_group.h>
 #include <ruvia/worker_pool.h>
 
 #include "service/common/access/access.message.h"
@@ -53,12 +54,16 @@
 #include "service/features/collector/collector.processor.h"
 #include "service/features/collector/collector.protocol.h"
 #include "service/features/collector/command/command.processor.h"
+#include "service/features/collector/connection/connection.protocol.h"
+#include "service/features/collector/connection/routes.runtime.h"
 #include "service/features/collector/dlt645/dlt645.protocol.h"
-#include "service/features/collector/engine/engine.runtime.h"
+#include "service/features/collector/engine/engine.protocol.h"
 #include "service/features/collector/fins/fins.protocol.h"
+#include "service/features/collector/ingress/ingress.runtime.h"
 #include "service/features/collector/mc/mc.protocol.h"
 #include "service/features/collector/modbus/modbus.protocol.h"
 #include "service/features/collector/ownership/ownership.processor.h"
+#include "service/features/collector/ownership/ownership.runtime.h"
 #include "service/features/collector/packet/packet.processor.h"
 #include "service/features/collector/s7/s7.protocol.h"
 #include "service/features/collector/scheduling/scheduling.protocol.h"
@@ -72,16 +77,19 @@
 #include "service/features/configuration/configuration.processor.h"
 #include "service/features/edge/acquisition/acquisition.processor.h"
 #include "service/features/edge/acquisition/acquisition.protocol.h"
-#include "service/features/edge/edge.processor.h"
+#include "service/features/edge/edge.protocol.h"
+#include "service/features/edge/metadata/metadata.types.h"
 #include "service/features/edge/session/session.processor.h"
 #include "service/features/edge/stream.protocol.h"
 #include "service/features/messaging/messaging.transport.h"
 #include "service/features/packet_log/packet_log.transport.h"
 #include "service/features/telemetry/latest/latest.processor.h"
+#include "service/infra/logging/log.h"
+#include "service/infra/redis/commands.h"
+#include "service/infra/redis/streams.h"
+#include "service/infra/worker/uuid_v7.h"
 #include "service/utils/hex.h"
-#include "service/utils/log.h"
 #include "service/utils/number.h"
-#include "service/utils/uuid.h"
 
 #include "tests/fixtures/redis/redis_reply.fixture.h"
 #include "tests/fixtures/redis/redis_server.fixture.h"
@@ -166,7 +174,11 @@ ruvia::task<void> runRedisTask(ruvia::event_loop_ref loop, std::uint16_t port, T
     co_await client.connect();
     std::exception_ptr error;
     try {
-        co_await test(client.executor());
+        if constexpr (std::is_invocable_v<Test&, const ruvia::redis_executor&, ruvia::event_loop_ref>) {
+            co_await test(client.executor(), loop);
+        } else {
+            co_await test(client.executor());
+        }
     } catch (...) {
         error = std::current_exception();
     }
@@ -733,7 +745,7 @@ void testProtocolDebugAttribution() {
     require(engine.identifyDebugDevice(snapshot, packet) == &snapshot.devices[1], "TCP debug packet was attributed to the wrong unit");
     packet.bytes = std::span(response).first(3);
     require(!engine.identifyDebugDevice(snapshot, packet), "ambiguous TCP fragment was assigned a device");
-    std::set<std::string> bound{ "first" };
+    collector::DeviceRoutes bound{ { "first", 1 } };
     packet.boundDevices = &bound;
     require(engine.identifyDebugDevice(snapshot, packet) == &snapshot.devices[0], "debug fragment ignored the connection's bound device");
     packet.bytes = response;
@@ -2124,6 +2136,171 @@ struct CollectorTestWorker {
     }
 };
 
+void testSessionDeadlines() {
+    CollectorTestWorker fixture;
+    std::vector<std::string> events;
+    collector::SessionDeadlines deadlines(
+        fixture.scheduler,
+        [&](std::string id, std::uint64_t token) {
+            events.push_back(id + std::to_string(token));
+            if (events.size() == 1) {
+                // 同一协议回调可以重新设置自己的 token。
+                deadlines.schedule(id, token, std::chrono::milliseconds(0));
+            }
+        },
+        [&](std::string device, std::string id, std::uint64_t revision) {
+            events.push_back(device + "/" + id + std::to_string(revision));
+        }
+    );
+    const auto now = service::message::utcNowMilliseconds();
+    deadlines.schedule("live", 1, std::chrono::hours(1));
+    deadlines.schedule("live", 1, std::chrono::milliseconds(0));
+    deadlines.schedule("closed", 2, std::chrono::milliseconds(0));
+    deadlines.scheduleDerived("d", "old", 2, now);
+    deadlines.scheduleDerived("d", "closed", 3, now);
+    deadlines.refresh("old");
+    deadlines.disconnect("closed");
+    deadlines.scheduleDerived("gone", "refresh", 4, now);
+    deadlines.refresh("refresh");
+    deadlines.scheduleDerived("cancelled", "live", 5, now);
+    deadlines.scheduleDerived("cancelled", "live", 5, std::nullopt);
+    fixture.io.run_for(std::chrono::milliseconds(100));
+    require(std::ranges::count(events, "live1") == 2 && std::ranges::count(events, "d/closed3") == 1 && events.size() == 3, "refresh, disconnect or a reentrant deadline lost the current generation");
+    require(fixture.scheduler.size() == 0, "consumed or replaced deadlines retained callbacks");
+    deadlines.schedule("live", 6, std::chrono::milliseconds(0));
+    deadlines.scheduleDerived("pending", "live", 6, now);
+    deadlines.stop();
+    deadlines.schedule("late", 7, std::chrono::milliseconds(0));
+    deadlines.scheduleDerived("late", "live", 7, now);
+    require(fixture.scheduler.size() == 0, "stop retained pending work or admitted a late reschedule");
+    fixture.stop();
+}
+
+void testConnectionGenerations() {
+    collector::ConnectionRegistry connections;
+    collector::ProtocolConnectionInfo info{ .connectionId = "conn", .linkId = "link", .sessionEpoch = 11 };
+    connections.opened(info);
+    const auto closed = connections.closed("conn");
+    require(closed && !connections.network("conn") && !connections.closed("conn"), "socket close was not immediate and single-shot");
+    require(connections.activate(info) && connections.session("conn") == 11 && !connections.live("conn", 11), "early EOF discarded a queued session or made it routable again");
+    connections.retire("conn", 11);
+    require(!connections.session("conn"), "drained EOF retained the old epoch");
+
+    connections.opened(info);
+    require(connections.activate(info), "reopened socket could not start its session");
+    connections.advance("conn", 12);
+    require(!connections.activate(info), "stale open replaced refreshed epoch");
+    connections.retire("conn", 11);
+    require(connections.session("conn") == 12 && connections.live("conn", 12) && !connections.live("conn", 11), "stale disconnect retired a refreshed session");
+    const auto refreshed = connections.closed("conn");
+    require(refreshed && refreshed->sessionEpoch == 12 && connections.session("conn") == 12, "network detach and queued session lost their shared epoch");
+    connections.retire("conn", 12);
+    require(!connections.session("conn") && !connections.network("conn"), "drained connection still reachable");
+}
+
+void testCollectorRuntimeOwners() {
+    runRedisTest([](const ruvia::redis_executor& redis, ruvia::event_loop_ref loop) -> ruvia::task<void> {
+        const auto worker = loop.worker();
+        {
+            ruvia::task_group scope(worker);
+            std::vector<std::string> events;
+            bool admitted = false;
+            bool refused = false;
+            collector::IngressQueue queue(
+                scope,
+                [&](collector::IngressPacket packet) -> ruvia::task<void> {
+                    events.push_back(packet.messageId);
+                    co_return;
+                },
+                [&](collector::IngressQueue::ConnectionEvent event) -> ruvia::task<void> {
+                    events.push_back(event.connected ? "open" : "close");
+                    if (event.connected) {
+                        admitted = queue.push(collector::IngressPacket{ .messageId = "bytes" });
+                        collector::IngressPacket excess{ .messageId = "excess" };
+                        refused = !queue.push(std::move(excess)) && excess.messageId == "excess";
+                        queue.push({ .connected = false, .info = std::move(event.info), .reason = "overload" });
+                        queue.push({ .connected = true, .info = {}, .reason = {} });
+                    } else {
+                        queue.stop();
+                    }
+                    co_return;
+                },
+                1
+            );
+            queue.push({ .connected = true, .info = {}, .reason = {} });
+            co_await scope.join();
+            require(admitted && refused && events == std::vector<std::string>{ "open", "bytes", "close" }, "reentrant ingress bypassed backpressure, reordered close, or ran after stop");
+            require(!queue.push(collector::IngressPacket{}), "stopped ingress admitted bytes");
+        }
+        const service::common::WorkerIdentity identity{ "instance", 3, 4, kChannels };
+        {
+            service::common::UuidV7State uuid;
+            const std::string incarnation = "route-worker";
+            collector::ConnectionRegistry connections;
+            collector::ProtocolConnectionInfo info{ .connectionId = "new", .linkId = "link", .sessionEpoch = 12 };
+            collector::ProtocolAction action;
+            action.kind = collector::ProtocolActionKind::BindDevice;
+            action.deviceId = "route-device";
+            action.deviceCode = "ROUTE";
+            action.connectionId = "old";
+            (void)co_await redis.set(service::message::collector::linkOwnerKey(info.linkId), identity.instanceId);
+            (void)co_await collector::CollectorStateProcessor::bindRoute(redis, kChannels, action, 11, identity.index, incarnation, info.linkId, identity.instanceId);
+            action.connectionId = info.connectionId;
+            const auto key = service::message::collector::connectionKey(action.deviceId);
+            connections.opened(info);
+            require(connections.activate(info), "route registration session missing");
+            std::string replaced;
+            collector::RouteRegistry routes(redis, uuid, identity, incarnation, connections, [&](std::string_view id, std::string) {
+                replaced = id;
+                // 旧连接同步关闭期间，新连接也收到了 EOF。
+                connections.closed(info.connectionId);
+            });
+            co_await routes.bind(action);
+            require(replaced == "old" && routes.table().empty() && redisInteger(co_await redisCommand(redis, { "EXISTS", key })) == 0, "registering socket closed reentrantly but still advertised a route");
+            connections.retire(info.connectionId, info.sessionEpoch);
+            ++info.sessionEpoch;
+            connections.opened(info);
+            require(connections.activate(info), "replacement route session missing");
+            co_await routes.bind(action);
+            require(co_await redis.hget(key, "session_epoch") == "13", "replacement route registered a stale epoch");
+            (void)co_await collector::CollectorStateProcessor::bindRoute(redis, kChannels, action, 14, identity.index, incarnation, info.linkId, identity.instanceId);
+            routes.stop();
+            co_await routes.releaseAll();
+            require(routes.table().empty() && co_await redis.hget(key, "session_epoch") == "14", "shutdown cleanup erased the replacement route");
+        }
+        collector::DeadlineScheduler scheduler(loop);
+        ruvia::task_group scope(worker);
+        std::vector<std::string> revoked;
+        collector::TargetLeaseManager leases(redis, identity, scheduler, scope, [&](std::string_view id, std::string reason) {
+            revoked.emplace_back(std::string(id) + ":" + reason);
+            leases.release({ "link", "lost" }, std::string(id));
+        });
+        int acquired = 0;
+        const auto completed = [&](bool success) {
+            acquired += success ? 1 : 0;
+        };
+        leases.request({ "link", "lost" }, "old", completed);
+        leases.request({ "link", "held" }, "current", completed);
+        co_await scope.join();
+        require(acquired == 2, "independent target leases were not both granted");
+        leases.release({ "link", "held" }, "stale");
+        const auto lost = service::message::collector::targetOwnerKey("link", "lost");
+        const auto held = service::message::collector::targetOwnerKey("link", "held");
+        (void)co_await redis.set(lost, "replacement");
+        co_await leases.renew();
+        require(revoked == std::vector<std::string>{ "old:target_ownership_lost" } && scheduler.size() == 2, "lost renewal kept the old deadline or revoked another target");
+        leases.stop();
+        bool rejected = false;
+        leases.request({ "link", "late" }, "late", [&](bool success) {
+            rejected = !success;
+        });
+        co_await leases.releaseAll();
+        const auto replacement = co_await redisCommand(redis, { "GET", lost });
+        require(rejected && scheduler.size() == 0 && redisInteger(co_await redisCommand(redis, { "EXISTS", held })) == 0 && replacement.string() == "replacement", "shutdown leaked a lease, accepted new work, or erased a replacement owner");
+        scheduler.stop();
+    });
+}
+
 void testDeadlineScheduler() {
     {
         CollectorTestWorker fixture;
@@ -2389,9 +2566,9 @@ void testCollectorLeaseBatches() {
         require(ttl && *ttl > std::chrono::seconds(10) && co_await redis.hget(first, "state") == "connected" && co_await redis.hget(second, "worker_instance_id") == "b" && co_await redis.hget(second, "state") == "listening", "batched heartbeat lost short owner identities or overwrote live link state");
 
         require(co_await collector::ownership::retainTarget(redis, "one", "target", "a"), "target lease was not acquired");
-        const std::vector<std::tuple<std::string, std::string, std::string>> targets{
-            { "one", "target", "b" },
-            { "one", "target", "a" }
+        const std::vector<collector::ownership::TargetRenewal> targets{
+            { { "one", "target" }, "b" },
+            { { "one", "target" }, "a" }
         };
         const auto retained = co_await collector::ownership::renewTargetsBatch(redis, targets);
         require(retained == std::vector<bool>{ false, true }, "target renewal mixed owners or reordered results");
@@ -2464,7 +2641,7 @@ void testRuntimeProjectionRefreshesPreviousGrace() {
         const auto pointsKey = projection::realtimeDevicePointsKey(previous, device.id);
         const auto points = co_await redis.lrange(pointsKey, 0, -1);
         require(points.size() == 2 && points[0] == service::message::realtime::encodePoint(snapshot.realtimeDevices.front().points[0]) && points[1] == service::message::realtime::encodePoint(snapshot.realtimeDevices.front().points[1]), "runtime projection reordered realtime points");
-        const auto expiry = service::utils::redis::deadlineScore(*refreshed) + config::kSnapshotGraceMilliseconds;
+        const auto expiry = service::infra::redis::deadlineScore(*refreshed) + config::kSnapshotGraceMilliseconds;
         co_await config::eraseExpiredSnapshots(redis, expiry - 1, current);
         require(co_await redis.exists(pointsKey), "previous snapshot disappeared before its grace deadline");
         co_await config::eraseExpiredSnapshots(redis, expiry, current);
@@ -2619,7 +2796,7 @@ void testEventPublicationNotifiesConsumers() {
         require(replies.size() == 1 && replies.front().is_string(), "event publication did not persist its entry");
         const auto id = replies.front().string();
         co_await expectPubSub(input, inputChannel, id);
-        co_await service::utils::redis::ensureGroup(redis, stream, "event-delivery");
+        co_await service::infra::redis::ensureGroup(redis, stream, "event-delivery");
         const ruvia::redis_stream_read_view reads[]{ { .stream_ = stream, .id_ = ">" } };
         const auto batches = co_await redis.xread_group("event-delivery", "receiver", reads, { .count_ = 1 });
         require(batches && batches->size() == 1 && batches->front().entries().size() == 1, "notified event was not readable by its consumer");
@@ -2758,15 +2935,15 @@ void testPacketLog() {
     }).join();
 
     collector::RuntimeSnapshot snapshot;
-    snapshot.links.push_back({ .id = "diagnostic-link", .protocol = "Modbus" });
-    const auto indexedSnapshot = collector::makeRuntimeSnapshot(std::move(snapshot));
-    std::map<std::string, collector::ProtocolConnectionInfo, std::less<>> connections{
-        { "diagnostic-connection", { .connectionId = "diagnostic-connection", .linkId = "diagnostic-link", .remoteAddress = "127.0.0.1:1502", .sessionEpoch = 19 } }
+    snapshot.links.push_back({ .id = "diagnostic-link", .mode = "TCP Server", .protocol = "Modbus" });
+    collector::ProtocolEngine engine(sessionFactories());
+    engine.reload(std::move(snapshot));
+    collector::ConnectionRegistry connections;
+    connections.opened({ .connectionId = "diagnostic-connection", .linkId = "diagnostic-link", .remoteAddress = "127.0.0.1:1502", .sessionEpoch = 19 });
+    collector::RouteTable routes{
+        { "diagnostic-connection", { { "device-a", 19 }, { "device-b", 19 } } }
     };
-    std::map<std::string, std::set<std::string>, std::less<>> routes{
-        { "diagnostic-connection", { "device-a", "device-b" } }
-    };
-    collector::CollectorPacketProcessor packets(5, indexedSnapshot, connections, routes);
+    collector::CollectorPacketProcessor packets(5, engine, connections, routes);
     require(packets.captureBytes(), "collector packet service did not honor the active debug level");
     collector::IngressPacket ingress{ .messageId = "diagnostic-packet", .linkId = "diagnostic-link", .connectionId = "diagnostic-connection", .remoteAddress = "127.0.0.1:1502", .sessionEpoch = 19, .payload = { 0xAB, 0xCD } };
     packets.ingressReceived(ingress);
@@ -2782,8 +2959,7 @@ void testPacketLog() {
                                           .reason = "response_timeout" };
     packets.commandCompleted(completion, &discovery, false);
     // Context attribution observes this Worker's current state, not a stale copy.
-    connections.at("diagnostic-connection").remoteAddress = "127.0.0.1:2502";
-    connections.at("diagnostic-connection").sessionEpoch = 20;
+    connections.opened({ .connectionId = "diagnostic-connection", .linkId = "diagnostic-link", .remoteAddress = "127.0.0.1:2502", .sessionEpoch = 20 });
     packets.deviceBound(completion);
     packets.deadlineUnresolved("diagnostic-connection");
     packetLog::shutdown();
@@ -3877,8 +4053,8 @@ void testCollectorUuidOwnership() {
     std::string previousFirst;
     std::string previousSecond;
     for (std::size_t index = 0; index < 2048; ++index) {
-        const auto first = service::utils::nextUuid(firstWorker);
-        const auto second = service::utils::nextUuid(secondWorker);
+        const auto first = service::infra::nextUuidV7(firstWorker);
+        const auto second = service::infra::nextUuidV7(secondWorker);
         require(ruvia::uuid::try_parse(first) && first[14] == '7', "Collector identity must remain UUIDv7");
         require(ruvia::uuid::try_parse(second) && second[14] == '7', "second Collector identity must remain UUIDv7");
         require(previousFirst < first && previousSecond < second, "each Collector UUID sequence must be monotonic");
@@ -3887,7 +4063,7 @@ void testCollectorUuidOwnership() {
         previousSecond = second;
     }
     service::common::UuidV7State restartedWorker;
-    require(identities.insert(service::utils::nextUuid(restartedWorker)).second, "recreated Collector must not reuse an identity");
+    require(identities.insert(service::infra::nextUuidV7(restartedWorker)).second, "recreated Collector must not reuse an identity");
 
     // Keep the logical timestamp ahead of the clock to exercise rollback and
     // carry without relying on the speed of this test or a clock override.
@@ -3897,17 +4073,17 @@ void testCollectorUuidOwnership() {
         rollbackWorker.sequence[index] = 0xFF;
     }
     const auto logicalTimestamp = rollbackWorker.timestamp;
-    const auto carried = service::utils::nextUuid(rollbackWorker);
+    const auto carried = service::infra::nextUuidV7(rollbackWorker);
     require(rollbackWorker.timestamp == logicalTimestamp, "clock rollback must retain the logical timestamp");
     require(rollbackWorker.sequence[1] == 1 && rollbackWorker.sequence[2] == 0 && rollbackWorker.sequence.back() == 0, "UUID sequence carry must skip the variant bits");
     require(carried[14] == '7' && carried[19] == '8', "sequence carry corrupted the UUID version or variant");
-    const auto afterCarry = service::utils::nextUuid(rollbackWorker);
+    const auto afterCarry = service::infra::nextUuidV7(rollbackWorker);
     require(carried < afterCarry, "UUID generation must remain monotonic while the clock is behind");
 
     rollbackWorker.sequence.fill(0xFF);
     rollbackWorker.sequence[0] = 0x0F;
     rollbackWorker.sequence[2] = 0x3F;
-    const auto overflowed = service::utils::nextUuid(rollbackWorker);
+    const auto overflowed = service::infra::nextUuidV7(rollbackWorker);
     require(rollbackWorker.timestamp == logicalTimestamp + 1, "exhausting the 74-bit sequence must advance the logical timestamp");
     require(afterCarry < overflowed && overflowed[14] == '7' && (overflowed[19] == '8' || overflowed[19] == '9' || overflowed[19] == 'a' || overflowed[19] == 'b'), "sequence overflow corrupted UUID ordering or layout");
 }
@@ -3962,6 +4138,9 @@ int main() {
         run("s7 data types", testS7AllDataTypes);
         run("protocol JSON escaping", testProtocolJsonEscaping);
         run("deadline scheduler", testDeadlineScheduler);
+        run("collector session deadlines", testSessionDeadlines);
+        run("collector connection generations", testConnectionGenerations);
+        run("collector runtime ownership", testCollectorRuntimeOwners);
         run("runtime writable contract", testRuntimeWritableContract);
         run("atomic stream finalization contract", testAtomicStreamFinalizationContract);
         run("command transmission reservation", testTransmissionReservation);

@@ -26,10 +26,11 @@
 #include "service/features/vpn/routes/routes.processor.h"
 #include "service/features/vpn/vpn.entity.h"
 #include "service/features/vpn/wireguard/wireguard.transport.h"
-#include "service/utils/log.h"
-#include "service/utils/redis.h"
-#include "service/utils/uuid.h"
-#include "service/utils/worker_task.h"
+#include "service/infra/logging/log.h"
+#include "service/infra/redis/commands.h"
+#include "service/infra/redis/streams.h"
+#include "service/infra/worker/uuid_v7.h"
+#include "service/infra/worker/wake.h"
 
 namespace service::vpn {
 
@@ -58,7 +59,7 @@ ruvia::task<std::optional<std::chrono::milliseconds>> VpnHubProcessor::nextDeadl
     if (reply.kind() != ruvia::redis_value::kind_type::array || reply.array().size() != 2 ||
         reply.array()[0].kind() != ruvia::redis_value::kind_type::integer ||
         reply.array()[1].kind() != ruvia::redis_value::kind_type::integer) {
-        service::utils::redis::throwValue("VPN deadline", reply);
+        service::infra::redis::throwReplyError("VPN deadline", reply);
     }
     const persistence::DeadlineSnapshot snapshot{ reply.array()[0].integer(), reply.array()[1].integer() };
     if (snapshot.deadlineMs == 0) {
@@ -81,9 +82,9 @@ template <typename Context>
 ruvia::task<std::string> VpnHubProcessor::claim(Context& context, bool dueOnly, ruvia::stop_token stop) {
     const auto channel = scheduleChannel();
     const std::string_view keys[]{ kHubScheduleKey, channel };
-    auto owner = service::utils::nextUuid(context.template worker_state<service::common::UuidV7State>());
+    auto owner = service::infra::nextUuidV7(context.template worker_state<service::common::UuidV7State>());
     static const ruvia::redis_script script{ persistence::kHubScheduleClaimScript };
-    std::optional<service::utils::WorkerWake> wake;
+    std::optional<service::infra::WakeLatch> wake;
     std::shared_ptr<service::common::LivePort::Watcher> watcher;
     const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     while (!stop.stop_requested()) {
@@ -91,7 +92,7 @@ ruvia::task<std::string> VpnHubProcessor::claim(Context& context, bool dueOnly, 
                                                                              : "direct" };
         const auto reply = co_await ruvia::redis(context).with_options({ .stop_token_ = stop }).eval_script(script, keys, arguments);
         if (reply.kind() != ruvia::redis_value::kind_type::integer) {
-            service::utils::redis::throwValue("VPN deadline claim", reply);
+            service::infra::redis::throwReplyError("VPN deadline claim", reply);
         }
         if (reply.integer() == 1) {
             co_return owner;
@@ -214,7 +215,7 @@ ruvia::task<void> VpnHubProcessor::updateSchedule(Context& context, std::string_
     static const ruvia::redis_script script{ persistence::kHubScheduleUpdateScript };
     const auto reply = co_await ruvia::redis(context).eval_script(script, keys, arguments);
     if (reply.kind() != ruvia::redis_value::kind_type::integer) {
-        service::utils::redis::throwValue("VPN deadline update", reply);
+        service::infra::redis::throwReplyError("VPN deadline update", reply);
     }
     // An expired background task simply resumes watching its successor.
     // An RPC, on the other hand, cannot acknowledge another owner's work.

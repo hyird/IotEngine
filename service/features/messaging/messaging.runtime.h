@@ -22,9 +22,9 @@
 #include "service/common/worker/identity.h"
 #include "service/features/messaging/outbox/outbox.processor.h"
 #include "service/features/messaging/outbox/outbox.transport.h"
-#include "service/utils/log.h"
-#include "service/utils/redis.h"
-#include "service/utils/worker_task.h"
+#include "service/infra/logging/log.h"
+#include "service/infra/worker/task_group.h"
+#include "service/infra/worker/wake.h"
 
 namespace service::messaging::outbox {
 
@@ -48,12 +48,12 @@ class OutboxRuntime final : private OutboxProcessor {
 
     ~OutboxRuntime() { stop(); }
 
-    void start(ruvia::web_worker_ref worker);
+    void start(const infra::WorkerLaunch& launch);
 
-    void stop() noexcept;
+    void stop() noexcept { tasks_.stop(); }
 
   private:
-    using Wake = service::utils::WorkerWake;
+    using Wake = service::infra::WakeLatch;
 
     // Owned by run() on this Worker; join all readers before releasing the latches.
     struct Schedule final {
@@ -75,12 +75,10 @@ class OutboxRuntime final : private OutboxProcessor {
 
     ruvia::task<void> maintain(ruvia::web_worker_context& context, Schedule& schedule, ruvia::stop_token stop);
 
-    ruvia::task<void> run(ruvia::web_worker_context& context, service::utils::WorkerReady& ready, ruvia::stop_token stop);
+    ruvia::task<void> run(ruvia::web_worker_context& context, service::infra::StartupSignal& ready, ruvia::stop_token stop);
 
     ruvia::db_config database_;
-    std::unique_ptr<ruvia::stop_source> stopSource_;
-    std::optional<ruvia::root_task<void>> stopped_;
-    std::atomic_bool running_{ false };
+    infra::WorkerTaskGroup<> tasks_;
 };
 
 } // namespace service::messaging::outbox

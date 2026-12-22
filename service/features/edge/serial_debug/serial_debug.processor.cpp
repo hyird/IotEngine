@@ -19,8 +19,8 @@
 #include "service/features/edge/edge.protocol.h"
 #include "service/features/edge/serial_debug/serial_debug.entity.h"
 #include "service/features/edge/session/session.processor.h"
-#include "service/utils/redis.h"
-#include "service/utils/uuid.h"
+#include "service/infra/redis/commands.h"
+#include "service/infra/worker/uuid_v7.h"
 
 namespace service::edge::serial_debug {
 namespace {
@@ -54,7 +54,7 @@ ruvia::task<bool> enqueue(ruvia::upgraded_context& c, const SerialTargetRecord& 
         co_return false;
     }
     request.set_session_id(sessionId->bytes().data(), sessionId->bytes().size());
-    auto envelope = protocol::outbound(service::utils::nextUuid(c.worker_state<service::common::UuidV7State>()), service::message::utcNowMilliseconds(), c.worker_state<service::edge::config::PlatformIdentity>().id, ticket.nodeId);
+    auto envelope = protocol::outbound(service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>()), service::message::utcNowMilliseconds(), c.worker_state<service::edge::config::PlatformIdentity>().id, ticket.nodeId);
     envelope.set_session_epoch(parsed->epoch);
     *envelope.mutable_serial_debug_request() = std::move(request);
     const auto encoded = protocol::encode(envelope);
@@ -81,7 +81,7 @@ ruvia::task<void> release(ruvia::upgraded_context& c, const SerialTargetRecord& 
     static const ruvia::redis_script script{ kReleaseScript };
     const auto reply = co_await redis(c).eval_script(script, keys, args);
     if (reply.kind() != ruvia::redis_value::kind_type::integer) {
-        service::utils::redis::throwValue("release edge serial session", reply);
+        service::infra::redis::throwReplyError("release edge serial session", reply);
     }
 }
 
@@ -233,7 +233,7 @@ ruvia::task<void> SerialDebugProcessor::saveEvent(ruvia::upgraded_context& c, st
     static const ruvia::redis_script script{ kSaveSerialEventScript };
     const auto reply = co_await ruvia::redis(c).eval_script(script, keys, args);
     if (reply.kind() != ruvia::redis_value::kind_type::integer) {
-        service::utils::redis::throwValue("save edge serial event", reply);
+        service::infra::redis::throwReplyError("save edge serial event", reply);
     }
 }
 

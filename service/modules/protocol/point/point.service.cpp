@@ -12,11 +12,11 @@
 
 #include "service/common/http/http.h"
 #include "service/common/types/uuid.h"
+#include "service/infra/worker/uuid_v7.h"
 #include "service/modules/protocol/config/fields.internal.h"
 #include "service/modules/protocol/config/write.internal.h"
 #include "service/modules/protocol/protocol.tables.entity.h"
 #include "service/utils/json.h"
-#include "service/utils/uuid.h"
 
 namespace service::protocol {
 
@@ -92,7 +92,7 @@ ruvia::task<void> ProtocolPointService::createDlt645Point(service::middleware::R
         if (!points || !points->is_array()) {
             throw std::runtime_error("invalid stored protocol points");
         }
-        const auto pointId = service::utils::nextUuid(c.worker_state<service::common::UuidV7State>());
+        const auto pointId = service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>());
         const auto merged = appendPoint(previous, *points, pointId, body);
         const auto parsed = std::move(ruvia::json_value::parse(merged)).value();
         internal::validateNewConfig(c, "DLT645", parsed);

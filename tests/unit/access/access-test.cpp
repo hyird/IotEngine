@@ -11,12 +11,12 @@
 #include "service/features/access/access.processor.h"
 #include "service/features/access/access.runtime.h"
 #include "service/features/access/access.transport.h"
+#include "service/infra/security/password.h"
 #include "service/modules/open_access/key/key.service.h"
 #include "service/modules/open_access/open_access.types.h"
 #include "service/modules/system/auth/auth.service.h"
 #include "service/utils/crypto.h"
 #include "service/utils/json.h"
-#include "service/utils/password.h"
 
 void require(bool condition, const char* message) {
     if (!condition) {
@@ -28,9 +28,9 @@ int main() {
     try {
         // PBKDF2-HMAC-SHA256("password", "salt", 1, 32); legacy rows may use mixed-case hex.
         constexpr std::string_view legacy = "pbkdf2_sha256$1$73616C74$120FB6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b";
-        require(service::utils::comparePassword("password", legacy), "legacy PBKDF2 digest was rejected");
-        require(!service::utils::comparePassword("wrong", legacy), "incorrect password was accepted");
-        require(!service::utils::comparePassword("password", "pbkdf2_sha256$1$7Z$12"), "malformed legacy salt was accepted");
+        require(service::infra::comparePassword("password", legacy), "legacy PBKDF2 digest was rejected");
+        require(!service::infra::comparePassword("wrong", legacy), "incorrect password was accepted");
+        require(!service::infra::comparePassword("password", "pbkdf2_sha256$1$7Z$12"), "malformed legacy salt was accepted");
         using WebhookDelivery = service::access::delivery::DeliveryProcessor;
         require(WebhookDelivery::mergeEventData(R"({"id":"trusted"})", R"({"device":{"id":"spoofed"},"status":"online"})") == R"({"device":{"id":"trusted"},"status":"online"})", "webhook event data must preserve the catalog device identity");
         require(WebhookDelivery::imageEventData(R"({"id":"device-1"})", R"({"values":{"camera":{"type":"JPEG","name":"Camera","value":"data:image/jpeg;base64,AQ=="}}})", "1970-01-01T00:00:00Z") == R"({"device":{"id":"device-1"},"image":{"id":"camera","name":"Camera","data":"data:image/jpeg;base64,AQ==","time":"1970-01-01T00:00:00Z"}})", "webhook image payload contract changed");

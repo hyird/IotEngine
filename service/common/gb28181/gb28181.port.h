@@ -18,7 +18,7 @@ struct Gb28181ControlPort final {
     ruvia::task<std::string> (*executeControl)(ruvia::context&, std::string_view, const service::message::gb28181::ControlRequest&){};
 
     [[nodiscard]] explicit operator bool() const noexcept {
-        return health != nullptr;
+        return health && devices && streamResolve && executeControl;
     }
 };
 

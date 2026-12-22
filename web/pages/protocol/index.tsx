@@ -1,10 +1,19 @@
-export { ModbusConfigPage } from './components/modbus_config_page';
-export { S7ConfigPage } from './components/s7_config_page';
-export { SL651ConfigPage } from './components/sl651_config_page';
-export {
-    Dlt645ConfigPage,
-    FinsConfigPage,
-    McConfigPage,
-} from './components/industrial_config_page';
-export { ExternalIoConfigPage } from './components/external_io_config_page';
-export { MqttConfigPage } from './components/mqtt_config_page';
+import { lazy } from 'react';
+
+const ExternalIoConfigPage = lazy(() => import('./external_io/config_page'));
+const IndustrialConfigPage = lazy(() => import('./industrial/config_page'));
+const ModbusConfigPage = lazy(() => import('./modbus/config_page'));
+const MqttConfigPage = lazy(() => import('./mqtt/config_page'));
+const S7ConfigPage = lazy(() => import('./s7/config_page'));
+const SL651ConfigPage = lazy(() => import('./sl651/config_page'));
+
+export const protocolConfigPages = {
+    sl651: <SL651ConfigPage />,
+    modbus: <ModbusConfigPage />,
+    s7: <S7ConfigPage />,
+    dlt645: <IndustrialConfigPage key="DLT645" protocol="DLT645" />,
+    fins: <IndustrialConfigPage key="FINS" protocol="FINS" />,
+    mqtt: <MqttConfigPage />,
+    mc: <IndustrialConfigPage key="MC" protocol="MC" />,
+    external_io: <ExternalIoConfigPage />,
+};

@@ -8,21 +8,16 @@
 #include "service/common/types/uuid.h"
 #include "service/features/packet_log/packet_log.processor.h"
 #include "service/features/packet_log/packet_log.transport.h"
+#include "service/infra/logging/log.h"
 #include "service/utils/hex.h"
-#include "service/utils/log.h"
 
 namespace service::collector {
 
-CollectorPacketProcessor::CollectorPacketProcessor(std::size_t workerIndex, const std::shared_ptr<const RuntimeSnapshot>& snapshot, const std::map<std::string, ProtocolConnectionInfo, std::less<>>& connections, const std::map<std::string, std::set<std::string>, std::less<>>& routes)
-    : workerIndex_(workerIndex), loadedSnapshot_(snapshot),
-      networkConnections_(connections), routes_(routes) {}
-
-const LinkDefinition* CollectorPacketProcessor::findLink(std::string_view linkId) const noexcept {
-    return loadedSnapshot_ ? loadedSnapshot_->findLink(linkId) : nullptr;
-}
+CollectorPacketProcessor::CollectorPacketProcessor(std::size_t workerIndex, const ProtocolEngine& engine, const ConnectionRegistry& connections, const RouteTable& routes)
+    : workerIndex_(workerIndex), engine_(engine), connections_(connections), routes_(routes) {}
 
 std::string_view CollectorPacketProcessor::protocolForLink(std::string_view linkId) const noexcept {
-    const auto* link = findLink(linkId);
+    const auto* link = engine_.snapshot()->findLink(linkId);
     return link ? std::string_view(link->protocol) : std::string_view{};
 }
 
@@ -32,7 +27,7 @@ std::string CollectorPacketProcessor::deviceCodesForConnection(std::string_view 
         return {};
     }
     std::string result;
-    for (const auto& deviceCode : current->second) {
+    for (const auto& [deviceCode, epoch] : current->second) {
         if (!result.empty()) {
             result.push_back(',');
         }
@@ -222,9 +217,8 @@ service::packet_log::Context CollectorPacketProcessor::taskLogContext(const mess
     context.messageId = task.messageId;
     context.causationId = task.causationId;
     context.sessionEpoch = task.sessionEpoch;
-    const auto network = networkConnections_.find(context.connectionId);
-    if (network != networkConnections_.end()) {
-        context.remoteAddress = network->second.remoteAddress;
+    if (const auto* network = connections_.network(context.connectionId)) {
+        context.remoteAddress = network->remoteAddress;
     }
     return context;
 }
@@ -237,12 +231,11 @@ service::packet_log::Context CollectorPacketProcessor::actionLogContext(const Pr
     context.deviceCode = action.deviceCode;
     context.connectionId = action.connectionId;
     context.causationId = action.commandId;
-    const auto network = networkConnections_.find(action.connectionId);
-    if (network != networkConnections_.end()) {
-        context.linkId = network->second.linkId;
-        context.remoteAddress = network->second.remoteAddress;
-        context.sessionEpoch = network->second.sessionEpoch;
-        context.protocol = protocolForLink(network->second.linkId);
+    if (const auto* network = connections_.network(action.connectionId)) {
+        context.linkId = network->linkId;
+        context.remoteAddress = network->remoteAddress;
+        context.sessionEpoch = network->sessionEpoch;
+        context.protocol = protocolForLink(network->linkId);
     }
     return context;
 }
@@ -259,10 +252,9 @@ service::packet_log::Context CollectorPacketProcessor::parsedLogContext(const me
     context.connectionId = parsed.connectionId;
     context.messageId = parsed.messageId;
     context.causationId = parsed.causationId;
-    const auto network = networkConnections_.find(parsed.connectionId);
-    if (network != networkConnections_.end()) {
-        context.remoteAddress = network->second.remoteAddress;
-        context.sessionEpoch = network->second.sessionEpoch;
+    if (const auto* network = connections_.network(parsed.connectionId)) {
+        context.remoteAddress = network->remoteAddress;
+        context.sessionEpoch = network->sessionEpoch;
     }
     return context;
 }

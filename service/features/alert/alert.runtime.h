@@ -18,7 +18,7 @@
 #include <ruvia/worker_timer.h>
 
 #include "service/common/worker/identity.h"
-#include "service/utils/worker_task.h"
+#include "service/infra/worker/task_group.h"
 
 namespace service::alert {
 
@@ -32,9 +32,9 @@ class AlertRuntime final {
 
     ~AlertRuntime() { stop(); }
 
-    void start(ruvia::web_worker_ref worker);
+    void start(const infra::WorkerLaunch& launch);
 
-    void stop() noexcept;
+    void stop() noexcept { tasks_.stop(); }
 
   private:
     // Preserve deployed consumer groups so upgrades recover pending messages.
@@ -44,13 +44,11 @@ class AlertRuntime final {
 
     static std::string consumerName(const service::common::WorkerIdentity& identity);
 
-    ruvia::task<void> consumeTelemetry(ruvia::web_worker_context& context, service::utils::WorkerReady& ready, ruvia::stop_token stop);
+    ruvia::task<void> consumeTelemetry(ruvia::web_worker_context& context, service::infra::StartupSignal& ready, ruvia::stop_token stop);
 
-    ruvia::task<void> maintain(ruvia::web_worker_context& context, service::utils::WorkerReady& ready, ruvia::stop_token stop);
+    ruvia::task<void> maintain(ruvia::web_worker_context& context, service::infra::StartupSignal& ready, ruvia::stop_token stop);
 
-    std::optional<ruvia::stop_source> stop_;
-    std::optional<ruvia::root_task<void>> maintenance_;
-    std::optional<ruvia::root_task<void>> telemetry_;
+    infra::WorkerTaskGroup<2> tasks_;
 };
 
 } // namespace service::alert

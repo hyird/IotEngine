@@ -10,7 +10,7 @@
 
 namespace service::open_access::entities {
 
-RUVIA_DB_PROJECTION(ExternalHistoryPage, RUVIA_DB_COLUMN(payload, std::string));
+RUVIA_DB_PROJECTION(AccessPage, RUVIA_DB_COLUMN(payload, std::string));
 
 RUVIA_DB_PROJECTION(MqttListRow, RUVIA_DB_COLUMN(id, std::string), RUVIA_DB_COLUMN(access_key_id, std::string), RUVIA_DB_COLUMN(access_key_name, std::string), RUVIA_DB_COLUMN(name, std::string), RUVIA_DB_COLUMN(broker_url, std::string), RUVIA_DB_COLUMN(status, std::string), RUVIA_DB_COLUMN(timeout_seconds, std::int64_t), RUVIA_DB_COLUMN(event_types, std::string), RUVIA_DB_COLUMN(username, std::string, ruvia::db_column_options{ .nullable_ = true }), RUVIA_DB_COLUMN(has_password, bool), RUVIA_DB_COLUMN(last_triggered_at, std::string, ruvia::db_column_options{ .nullable_ = true }), RUVIA_DB_COLUMN(last_success_at, std::string, ruvia::db_column_options{ .nullable_ = true }), RUVIA_DB_COLUMN(last_failure_at, std::string, ruvia::db_column_options{ .nullable_ = true }), RUVIA_DB_COLUMN(last_error, std::string, ruvia::db_column_options{ .nullable_ = true }), RUVIA_DB_COLUMN(created_at, std::string), RUVIA_DB_COLUMN(updated_at, std::string));
 

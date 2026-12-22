@@ -14,8 +14,8 @@
 #include <ruvia/worker_timer.h>
 
 #include "service/common/worker/identity.h"
+#include "service/infra/logging/log.h"
 #include "service/modules/edge_node/firmware/firmware.upload.h"
-#include "service/utils/log.h"
 
 namespace service::edge_node {
 

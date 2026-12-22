@@ -44,6 +44,9 @@ service::middleware::AccessTokenCheck verifyProbeToken(ruvia::context&, std::str
     if (token == "valid") {
         return { service::middleware::AccessTokenState::valid, "user-1" };
     }
+    if (token == "revoked" || token == "stale") {
+        return { service::middleware::AccessTokenState::valid, std::string(token) };
+    }
     if (token == "expired") {
         return { service::middleware::AccessTokenState::expired, {} };
     }
@@ -115,13 +118,28 @@ void requireInjectedAuthentication() {
     ruvia::test_app app;
     app.controllers<AuthProbeController>();
     app.use_worker_state<service::middleware::AuthPort>([] {
-        return service::middleware::AuthPort{ &verifyProbeToken, &requireProbePermission, &probeUserSnapshot };
+        return service::middleware::AuthPort{
+            .verifyAccessToken = &verifyProbeToken,
+            .requirePermission = &requireProbePermission,
+            .currentUserSnapshot = &probeUserSnapshot,
+            .verifySession = [](ruvia::context&, service::middleware::AccessTokenCheck& check) -> ruvia::task<void> {
+                if (check.userId == "stale") {
+                    service::common::fail(service::common::kTokenInvalidErrorCode, "Token 已失效", 401);
+                }
+                co_return;
+            },
+            .isRevoked = [](ruvia::context&, const service::middleware::AuthenticatedUser& user) {
+                return user.userId == "revoked";
+            }
+        };
     });
     app.on_error(&renderError);
 
     requireResponse(app, probe("/probe/me", std::nullopt), 401, "11004:未登录", "missing token must be rejected as not logged in");
     requireResponse(app, probe("/probe/me", "expired"), 401, "11005:Token 已过期", "expired token must be rejected");
     requireResponse(app, probe("/probe/me", "forged"), 401, "11006:Token 无效", "invalid token must be rejected");
+    requireResponse(app, probe("/probe/me", "revoked"), 401, "11006:Token 已失效", "revoked token reached handler");
+    requireResponse(app, probe("/probe/me", "stale"), 401, "11006:Token 已失效", "stale session reached handler");
     requireResponse(app, probe("/probe/me", "valid"), 200, "user-1", "valid token must reach the handler");
 
     permissionChecks = 0;
@@ -141,7 +159,9 @@ void requireInjectedAuthentication() {
 void requireUnwiredAuthenticationFailsClosed() {
     ruvia::test_app app;
     app.controllers<AuthProbeController>();
-    app.use_worker_state<service::middleware::AuthPort>();
+    app.use_worker_state<service::middleware::AuthPort>([] {
+        return service::middleware::AuthPort{ &verifyProbeToken, &requireProbePermission, &probeUserSnapshot };
+    });
     app.on_error(&renderError);
     requireResponse(app, probe("/probe/me", std::nullopt), 401, "11004:未登录", "missing token must still be rejected");
     requireResponse(app, probe("/probe/me", "valid"), 500, "10004:认证能力未装配", "unwired authentication must fail closed");

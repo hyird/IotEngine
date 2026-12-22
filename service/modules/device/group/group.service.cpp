@@ -17,13 +17,13 @@
 #include "service/common/database/expression.h"
 #include "service/common/http/http.h"
 #include "service/common/types/uuid.h"
-#include "service/modules/device/access/access.service.h"
+#include "service/infra/worker/uuid_v7.h"
 #include "service/modules/device/device.entity.h"
 #include "service/modules/device/device.error.h"
+#include "service/modules/device_access/device_access.service.h"
 #include "service/modules/system/auth/auth.service.h"
 #include "service/modules/system/outbox/outbox.service.h"
 #include "service/modules/system/role/role.service.h"
-#include "service/utils/uuid.h"
 
 namespace service::device {
 
@@ -119,7 +119,7 @@ ruvia::task<ruvia::model_boxed_array<DeviceGroupItemDto>> DeviceGroupService::li
 
 ruvia::task<void> DeviceGroupService::create(service::middleware::RequestContext& c, const CreateDeviceGroupBody& body) {
     co_await validateParent(c, body.get<"parentId">(), std::nullopt);
-    const auto id = service::utils::nextUuid(c.worker_state<service::common::UuidV7State>());
+    const auto id = service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>());
     const std::string name(body.get<"name">().view());
     const std::string parentId = body.get<"parentId">() ? std::string(body.get<"parentId">()->view()) : "";
     const std::string status = body.get<"status">() ? std::string(body.get<"status">()->view()) : "enabled";

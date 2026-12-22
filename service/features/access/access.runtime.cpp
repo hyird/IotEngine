@@ -7,38 +7,25 @@
 #include "service/common/types/uuid.h"
 #include "service/features/access/access.processor.h"
 #include "service/features/access/access.transport.h"
-#include "service/utils/consumer_notifications.h"
+#include "service/infra/logging/log.h"
+#include "service/infra/redis/consumer_notifications.h"
+#include "service/infra/redis/streams.h"
+#include "service/infra/worker/task_group.h"
+#include "service/infra/worker/wake.h"
 #include "service/utils/crypto.h"
 #include "service/utils/json.h"
-#include "service/utils/log.h"
 #include "service/utils/mqtt.h"
-#include "service/utils/redis.h"
 #include "service/utils/text.h"
 
 namespace service::access {
 
-void DeliveryRuntime::start(ruvia::web_worker_ref worker) {
-    if (stopped_) {
-        return;
-    }
-    if (!worker.valid()) {
-        throw std::runtime_error("access webhook runtime requires valid Service Workers");
-    }
-    stop_ = std::make_unique<ruvia::stop_source>();
-    utils::startWorkerTask(worker, stop_->token(), stopped_, [this](ruvia::web_worker_context& context, utils::WorkerReady& ready, ruvia::stop_token stop) {
+void WebhookDeliveryRuntime::start(const infra::WorkerLaunch& launch) {
+    tasks_.start(launch, [this](ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop, std::size_t) {
         return run(context, ready, stop);
     });
 }
 
-void DeliveryRuntime::stop() noexcept {
-    if (stop_) {
-        stop_->request_stop();
-        utils::joinWorkerTask(stopped_);
-        stop_.reset();
-    }
-}
-
-ruvia::task<void> DeliveryRuntime::run(ruvia::web_worker_context& context, utils::WorkerReady& ready, ruvia::stop_token stop) {
+ruvia::task<void> WebhookDeliveryRuntime::run(ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop) {
     const auto& identity = context.worker_state<std::optional<common::WorkerIdentity>>().value();
     const auto index = identity.index;
     const auto redis = ruvia::redis(context).with_options({ .stop_token_ = stop });
@@ -55,18 +42,18 @@ ruvia::task<void> DeliveryRuntime::run(ruvia::web_worker_context& context, utils
     streams.reserve(streamKinds.size());
     for (const auto& [streamName, kind] : streamKinds) {
         (void)kind;
-        co_await utils::redis::ensureGroup(redis, streamName, kGroup);
+        co_await infra::redis::ensureGroup(redis, streamName, kGroup);
         streams.push_back(streamName);
     }
     const auto& hub = context.worker_state<std::shared_ptr<service::common::LivePort>>();
     const std::array retryChannels{ message::access::retryDeadlineChannel(identity.channels) };
     bool retryChanged = false;
-    co_await service::utils::withConsumerNotifications(redis, identity.channels, context.worker(), hub, streams, kGroup, stop, [&](service::utils::WorkerWake& notifications) -> ruvia::task<void> {
+    co_await service::infra::withConsumerNotifications(redis, identity.channels, context.worker(), hub, streams, kGroup, stop, [&](service::infra::WakeLatch& notifications) -> ruvia::task<void> {
         DeliveryClient http(context.worker());
         co_await session::ensure(context);
         auto loadedCatalogRevision = (co_await redis.get(service::message::access::session::kCatalogRevisionKey)).value_or(std::string{});
         auto boundDevices = co_await delivery::loadBoundDevices(context);
-        ready.set_value();
+        ready.markReady();
         bool recovering = true;
         const auto consumer = identity.instanceId + ":service-" + std::to_string(index);
         const auto catalogReceiptConsumer =
@@ -87,10 +74,10 @@ ruvia::task<void> DeliveryRuntime::run(ruvia::web_worker_context& context, utils
                 }
             }
             // 即使重试积压，也让新事件和结果每轮都有消费机会。
-            std::vector<utils::redis::StreamBatch> batches;
+            std::vector<infra::redis::StreamBatch> batches;
             bool readFailed = false;
             try {
-                batches = co_await utils::redis::consumeGroup(redis, identity.channels, streams, kGroup, consumer, recovering, notifications, stop, retryAt, kBatchSize, std::chrono::minutes(1), false, std::nullopt, &retryChanged);
+                batches = co_await infra::redis::consumeGroup(redis, identity.channels, streams, kGroup, consumer, recovering, notifications, stop, retryAt, kBatchSize, std::chrono::minutes(1), false, std::nullopt, &retryChanged);
             } catch (const std::exception& error) {
                 if (stop.stop_requested()) {
                     break;
@@ -146,7 +133,7 @@ ruvia::task<void> DeliveryRuntime::run(ruvia::web_worker_context& context, utils
                         kind != StreamKind::Session) {
                         continue;
                     }
-                    co_await utils::redis::acknowledgeAndDeleteMany(
+                    co_await infra::redis::acknowledgeAndDeleteMany(
                         redis,
                         context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels,
                         batch.stream,
@@ -160,7 +147,7 @@ ruvia::task<void> DeliveryRuntime::run(ruvia::web_worker_context& context, utils
                     }
                     try {
                         co_await delivery::persistResults(context, batch.messages);
-                        co_await utils::redis::acknowledgeAndDeleteMany(
+                        co_await infra::redis::acknowledgeAndDeleteMany(
                             redis,
                             context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels,
                             batch.stream,
@@ -182,7 +169,7 @@ ruvia::task<void> DeliveryRuntime::run(ruvia::web_worker_context& context, utils
                     }
                     try {
                         co_await delivery::persistAudits(context, batch.messages);
-                        co_await utils::redis::acknowledgeAndDeleteMany(
+                        co_await infra::redis::acknowledgeAndDeleteMany(
                             redis,
                             context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels,
                             batch.stream,
@@ -220,7 +207,7 @@ ruvia::task<void> DeliveryRuntime::run(ruvia::web_worker_context& context, utils
                                                        &retryChanged);
 }
 
-ruvia::task<void> DeliveryRuntime::deliverCaptured(
+ruvia::task<void> WebhookDeliveryRuntime::deliverCaptured(
     ruvia::web_worker_context& context,
     const message::StreamMessage& message,
     const Catalog& catalog,
@@ -242,7 +229,7 @@ ruvia::task<void> DeliveryRuntime::deliverCaptured(
     }
 }
 
-ruvia::task<void> DeliveryRuntime::deliverEvents(
+ruvia::task<void> WebhookDeliveryRuntime::deliverEvents(
     ruvia::web_worker_context& context,
     std::string_view sourceStream,
     const std::vector<message::StreamMessage>& messages,
@@ -331,7 +318,7 @@ ruvia::task<void> DeliveryRuntime::deliverEvents(
         }
     }
     if (!completed.empty()) {
-        co_await utils::redis::acknowledgeAndDeleteMany(
+        co_await infra::redis::acknowledgeAndDeleteMany(
             ruvia::redis(context),
             context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels,
             sourceStream,
@@ -344,7 +331,7 @@ ruvia::task<void> DeliveryRuntime::deliverEvents(
     }
 }
 
-ruvia::task<void> DeliveryRuntime::deliver(
+ruvia::task<void> WebhookDeliveryRuntime::deliver(
     ruvia::web_worker_context& context,
     const message::StreamMessage& message,
     const Catalog& catalog,
@@ -390,13 +377,13 @@ ruvia::task<void> DeliveryRuntime::deliver(
     }
 }
 
-void DeliveryRuntime::requireRunning(const ruvia::stop_token& stop) {
+void WebhookDeliveryRuntime::requireRunning(const ruvia::stop_token& stop) {
     if (stop.stop_requested()) {
         throw std::runtime_error("open access delivery cancelled");
     }
 }
 
-ruvia::task<void> DeliveryRuntime::attemptTarget(ruvia::web_worker_context& context, DeliveryClient& http, const Target& target, const Delivery& delivery, ruvia::stop_token stop, std::string_view token, std::int64_t previousAttempts) {
+ruvia::task<void> WebhookDeliveryRuntime::attemptTarget(ruvia::web_worker_context& context, DeliveryClient& http, const Target& target, const Delivery& delivery, ruvia::stop_token stop, std::string_view token, std::int64_t previousAttempts) {
     requireRunning(stop);
     if (target.expiresAtMs != 0 && target.expiresAtMs <= service::message::utcNowMilliseconds()) {
         co_return;
@@ -458,7 +445,7 @@ ruvia::task<void> DeliveryRuntime::attemptTarget(ruvia::web_worker_context& cont
     co_await delivery::DeliveryProcessor::enqueueResult(context, target, delivery, response, success, token, previousAttempts);
 }
 
-ruvia::task<DeliveryRuntime::RetryDeadline> DeliveryRuntime::runDueRetries(
+ruvia::task<WebhookDeliveryRuntime::RetryDeadline> WebhookDeliveryRuntime::runDueRetries(
     ruvia::web_worker_context& context,
     DeliveryClient& http,
     ruvia::stop_token stop
@@ -503,7 +490,7 @@ ruvia::task<DeliveryRuntime::RetryDeadline> DeliveryRuntime::runDueRetries(
     co_return std::chrono::steady_clock::now();
 }
 
-ruvia::task<void> DeliveryRuntime::retryTarget(
+ruvia::task<void> WebhookDeliveryRuntime::retryTarget(
     ruvia::web_worker_context& context,
     const Catalog& catalog,
     DeliveryClient& http,
@@ -517,7 +504,7 @@ ruvia::task<void> DeliveryRuntime::retryTarget(
     }
 }
 
-const DeliveryRuntime::Target* DeliveryRuntime::currentTarget(const Catalog& catalog, const delivery::DeliveryRetryRecord& record) {
+const WebhookDeliveryRuntime::Target* WebhookDeliveryRuntime::currentTarget(const Catalog& catalog, const delivery::DeliveryRetryRecord& record) {
     const auto device = catalog.find(record.delivery.deviceId);
     if (device == catalog.end()) {
         return nullptr;
@@ -535,7 +522,7 @@ const DeliveryRuntime::Target* DeliveryRuntime::currentTarget(const Catalog& cat
     return nullptr;
 }
 
-std::vector<std::pair<std::string, std::string>> DeliveryRuntime::parseHeaders(std::string_view json) {
+std::vector<std::pair<std::string, std::string>> WebhookDeliveryRuntime::parseHeaders(std::string_view json) {
     std::vector<std::pair<std::string, std::string>> result;
     const auto parsedObject = ruvia::json_value::parse(json);
     if (!parsedObject.has_value()) {

@@ -318,7 +318,6 @@ add_library(iot-engine-core STATIC
     service/features/configuration/configuration.runtime.cpp
     service/features/derived/derived.processor.cpp
     service/features/derived/derived.protocol.cpp
-    service/utils/consumer_notifications.cpp
     service/features/live/hub/hub.processor.cpp
     service/features/live/live.runtime.cpp
     service/features/live/session/session.processor.cpp
@@ -332,6 +331,7 @@ add_library(iot-engine-core STATIC
     service/features/telemetry/latest/latest.processor.cpp
     service/features/telemetry/telemetry.processor.cpp
     service/features/telemetry/telemetry.runtime.cpp
+    service/infra/redis/consumer_notifications.cpp
     service/middleware/live/live.collection.cpp
     service/middleware/live/live.stream.cpp
     service/middleware/live/live.subscription.cpp
@@ -342,16 +342,18 @@ add_library(iot-engine-core STATIC
     service/modules/alert/template/template.service.cpp
     service/modules/alert/validation/validation.service.cpp
     service/modules/command/command.service.cpp
+    service/modules/command/operations.service.cpp
     service/modules/debug/debug.service.cpp
-    service/modules/device/access/access.service.cpp
     service/modules/device/debug/debug.service.cpp
     service/modules/device/device.service.cpp
     service/modules/device/external_io/external_io.service.cpp
     service/modules/device/group/group.service.cpp
     service/modules/device/history/history.service.cpp
     service/modules/device/live/live.query.cpp
+    service/modules/device/query/detail.query.cpp
     service/modules/device/query/query.service.cpp
     service/modules/device/share/share.service.cpp
+    service/modules/device_access/device_access.service.cpp
     service/modules/edge_node/access/access.service.cpp
     service/modules/edge_node/debug/debug.service.cpp
     service/modules/edge_node/debug/sessions/sessions.service.cpp
@@ -455,16 +457,22 @@ add_library(iot-engine-collector STATIC
     service/features/collector/collector.processor.cpp
     service/features/collector/collector.runtime.cpp
     service/features/collector/command/command.processor.cpp
-    service/features/collector/engine/engine.runtime.cpp
+    service/features/collector/connection/connection.protocol.cpp
+    service/features/collector/connection/routes.runtime.cpp
+    service/features/collector/engine/engine.protocol.cpp
+    service/features/collector/ingress/ingress.runtime.cpp
     service/features/collector/modbus/modbus.protocol.cpp
     service/features/collector/mqtt/mqtt.protocol.cpp
     service/features/collector/ownership/ownership.processor.cpp
+    service/features/collector/ownership/ownership.runtime.cpp
     service/features/collector/packet/packet.processor.cpp
     service/features/collector/s7/s7.protocol.cpp
     service/features/collector/sample/sample.processor.cpp
     service/features/collector/scheduling/scheduling.runtime.cpp
+    service/features/collector/session/session.runtime.cpp
     service/features/collector/sl651/sl651.protocol.cpp
     service/features/collector/snapshot/snapshot.protocol.cpp
+    service/features/collector/snapshot/snapshot.runtime.cpp
     service/features/collector/state/state.processor.cpp
     service/features/collector/tcp/tcp.transport.cpp)
 target_link_libraries(iot-engine-collector PUBLIC iot-engine-core)
@@ -478,17 +486,24 @@ endif()
 add_library(iot-engine-edge STATIC
     service/features/edge/acquisition/acquisition.processor.cpp
     service/features/edge/acquisition/acquisition.protocol.cpp
-    service/features/edge/edge.processor.cpp
+    service/features/edge/config_snapshot/config_snapshot.processor.cpp
+    service/features/edge/config_snapshot/config_snapshot.protocol.cpp
+    service/features/edge/config_snapshot/status.processor.cpp
+    service/features/edge/control/control.processor.cpp
     service/features/edge/edge.protocol.cpp
-    service/features/edge/edge.runtime.cpp
     service/features/edge/gateway/gateway.processor.cpp
     service/features/edge/gateway/gateway.protocol.cpp
     service/features/edge/gateway/gateway.runtime.cpp
+    service/features/edge/metadata/metadata.processor.cpp
+    service/features/edge/metadata/metadata.protocol.cpp
     service/features/edge/node_snapshot/node_snapshot.processor.cpp
     service/features/edge/projection/projection.processor.cpp
     service/features/edge/projection/projection.runtime.cpp
+    service/features/edge/projection/publisher.processor.cpp
     service/features/edge/serial_debug/serial_debug.processor.cpp
     service/features/edge/serial_debug/serial_debug.protocol.cpp
+    service/features/edge/session/session.processor.cpp
+    service/features/edge/session/session.runtime.cpp
     service/features/edge/task_result/task_result.processor.cpp
     service/features/edge/terminal/terminal.processor.cpp)
 target_link_libraries(iot-engine-edge PUBLIC iot-engine-collector edgenode-protocol)
@@ -694,7 +709,7 @@ iot_engine_add_test(edge-debug-request LARGE
     LIBRARIES iot-engine-core)
 
 iot_engine_add_test(edge-metadata
-    SOURCES tests/unit/edge/edge-metadata-test.cpp
+    SOURCES tests/unit/edge/edge-metadata-test.cpp service/features/edge/metadata/metadata.protocol.cpp
     LIBRARIES ruvia::db)
 
 iot_engine_add_test(collector-state
@@ -730,8 +745,16 @@ iot_engine_add_test(edge-projector
 
 iot_engine_add_test(architecture
     SOURCES tests/unit/architecture/architecture-test.cpp
-    LIBRARIES iot-engine-core
     DEFINITIONS "IOT_ENGINE_SOURCE_DIRECTORY=\"${CMAKE_CURRENT_SOURCE_DIR}\"")
+
+iot_engine_add_test(component-lifecycle
+    SOURCES tests/unit/assembly/component-lifecycle-test.cpp
+    LIBRARIES iot-engine-core)
+set_tests_properties(component-lifecycle PROPERTIES TIMEOUT 20)
+
+iot_engine_add_test(protocol-task
+    SOURCES tests/unit/collector/protocol-task-test.cpp
+    LIBRARIES ruvia::db)
 
 iot_engine_add_test(worker-isolation
     SOURCES tests/unit/architecture/worker-isolation-test.cpp

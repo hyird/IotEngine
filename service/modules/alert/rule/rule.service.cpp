@@ -14,17 +14,17 @@
 #include "service/common/alert/alert.port.h"
 #include "service/common/http/http.h"
 #include "service/common/types/uuid.h"
+#include "service/infra/worker/uuid_v7.h"
 #include "service/modules/alert/alert.error.h"
 #include "service/modules/alert/alert.tables.entity.h"
 #include "service/modules/alert/listing/listing.internal.h"
 #include "service/modules/alert/rule/rule.internal.h"
 #include "service/modules/alert/validation/validation.internal.h"
-#include "service/modules/device/access/access.service.h"
 #include "service/modules/device/device.tables.entity.h"
+#include "service/modules/device_access/device_access.service.h"
 #include "service/modules/system/auth/auth.service.h"
 #include "service/modules/system/outbox/outbox.service.h"
 #include "service/utils/text.h"
-#include "service/utils/uuid.h"
 
 namespace service::alert {
 
@@ -141,11 +141,11 @@ ruvia::task<std::string> AlertRuleService::list(service::middleware::RequestCont
 }
 
 ruvia::task<void> AlertRuleService::create(service::middleware::RequestContext& c, const RuleInput& input) {
-    alertRequest::validateConditions(input.get<"conditions">().view());
+    alertRequest::validateConditions(input.get<"conditions">());
     co_await ensureDevice(c, input.get<"deviceId">().view());
     const auto name = service::utils::trim(input.get<"name">().view());
     co_await ensureRuleName(c, name, input.get<"deviceId">().view());
-    const auto id = service::utils::nextUuid(c.worker_state<service::common::UuidV7State>());
+    const auto id = service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>());
     co_await db(c).in_transaction([&c, &input, &id, &name](ruvia::db_transaction& transaction) -> ruvia::task<void> {
         auto queryBuilder = transaction.repository<Rule>().insert_builder();
         ruvia::db_values_builder queryValues(rule::kInsertColumns);
@@ -177,7 +177,7 @@ ruvia::task<void> AlertRuleService::create(service::middleware::RequestContext& 
 }
 
 ruvia::task<void> AlertRuleService::update(service::middleware::RequestContext& c, std::string_view id, const RuleInput& input) {
-    alertRequest::validateConditions(input.get<"conditions">().view());
+    alertRequest::validateConditions(input.get<"conditions">());
     service::common::requireUuid(kInvalidRequestErrorCode, id, "告警规则 ID 无效");
     co_await requireRule(c, id);
     co_await ensureDevice(c, input.get<"deviceId">().view());

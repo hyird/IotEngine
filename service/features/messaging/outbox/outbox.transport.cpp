@@ -21,7 +21,7 @@
 #include <libpq-fe.h>
 
 #include "service/features/messaging/outbox/outbox.entity.h"
-#include "service/utils/log.h"
+#include "service/infra/logging/log.h"
 
 namespace service::messaging::outbox {
 namespace {

@@ -59,14 +59,13 @@ async function waitForExpired(key: string) {
 
 try {
     const projectionPath = 'service/features/edge/projection/projection.entity.h';
-    const publishPath = 'service/features/edge/edge.processor.h';
     const claimRecovery = await sourceScript(projectionPath, 'kClaimLeaseScript');
     const renewLease = await sourceScript(projectionPath, 'kRenewLeaseScript');
     const dueStreams = await sourceScript(projectionPath, 'kDueRecoveryStreamsScript');
     const nextDeadline = await sourceScript(projectionPath, 'kNextRecoveryDeadlineScript');
     const fencedAck = await sourceScript(projectionPath, 'kAcknowledgeFencedScript');
     const eraseDead = await sourceScript(projectionPath, 'kEraseDeadStreamScript');
-    const fencedPublish = await sourceScript(publishPath, 'kFencedPublishScript');
+    const fencedPublish = await sourceScript(projectionPath, 'kFencedPublishScript');
 
     // A discovered dead stream must not be recreated by group creation.
     const missingStream = `iot:v3:edge:projector:${suffix}:missing`;

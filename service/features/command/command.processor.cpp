@@ -117,7 +117,7 @@ ruvia::task<std::vector<std::string>> CommandSubmitter::appendPrepared(service::
             ruvia::db_expr::value(prepared.nodeId),
             ruvia::db_expr::value(static_cast<std::int32_t>(prepared.maximum)),
         });
-        const auto eventId = service::utils::nextUuid(uuidState);
+        const auto eventId = service::infra::nextUuidV7(uuidState);
         eventInput.values({
             (ruvia::db_expr::value(task.messageId)).cast(Type::uuid),
             (ruvia::db_expr::value(eventId)).cast(Type::uuid),
@@ -263,7 +263,7 @@ ruvia::task<CommandSubmitter::Prepared> CommandSubmitter::compileCollectorDevice
     for (const auto& elements : tasks) {
         PendingDispatch dispatch;
         auto& task = dispatch.task;
-        task.messageId = service::utils::nextUuid(uuidState);
+        task.messageId = service::infra::nextUuidV7(uuidState);
         task.groupKey = "device:" + device->id;
         task.protocol = device->protocol;
         task.transport = definition.commandTransport == service::collector::CommandTransport::DeviceConfigured
@@ -366,7 +366,7 @@ ruvia::task<CommandSubmitter::Prepared> CommandSubmitter::enqueueEdgeDevice(serv
         }
         PendingDispatch dispatch;
         auto& task = dispatch.task;
-        task.messageId = service::utils::nextUuid(uuidState);
+        task.messageId = service::infra::nextUuidV7(uuidState);
         task.groupKey = "device:" + device.id;
         task.protocol = "ExternalIO";
         task.transport = "EDGE";
@@ -377,7 +377,7 @@ ruvia::task<CommandSubmitter::Prepared> CommandSubmitter::enqueueEdgeDevice(serv
         task.maxAttempts = 1;
         task.createdAtMs = message::utcNowMilliseconds();
         task.elements.emplace_back(ioPoint->id, value);
-        auto envelope = service::edge::protocol::outbound(service::utils::nextUuid(uuidState), task.createdAtMs, platformId, nodeId);
+        auto envelope = service::edge::protocol::outbound(service::infra::nextUuidV7(uuidState), task.createdAtMs, platformId, nodeId);
         auto* command = envelope.mutable_command_request();
         if (!setUuid(command->mutable_command_id(), task.messageId) || !setUuid(command->mutable_device_id(), task.deviceId)) {
             service::common::fail(24006, "边缘命令标识无效", 500);
@@ -415,7 +415,7 @@ ruvia::task<CommandSubmitter::Prepared> CommandSubmitter::enqueueEdgeDevice(serv
     for (const auto& elements : tasks) {
         PendingDispatch dispatch;
         auto& task = dispatch.task;
-        task.messageId = service::utils::nextUuid(uuidState);
+        task.messageId = service::infra::nextUuidV7(uuidState);
         task.groupKey = "device:" + device.id;
         task.protocol = device.protocol;
         task.transport = "EDGE";
@@ -429,7 +429,7 @@ ruvia::task<CommandSubmitter::Prepared> CommandSubmitter::enqueueEdgeDevice(serv
             task.elements.emplace_back(element.elementId, element.value);
         }
 
-        auto envelope = service::edge::protocol::outbound(service::utils::nextUuid(uuidState), service::message::utcNowMilliseconds(), platformId, nodeId);
+        auto envelope = service::edge::protocol::outbound(service::infra::nextUuidV7(uuidState), service::message::utcNowMilliseconds(), platformId, nodeId);
         auto* command = envelope.mutable_command_request();
         if (!setUuid(command->mutable_command_id(), task.messageId) ||
             !setUuid(command->mutable_device_id(), task.deviceId)) {

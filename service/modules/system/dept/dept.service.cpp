@@ -15,11 +15,11 @@
 #include "service/common/database/expression.h"
 #include "service/common/http/http.h"
 #include "service/common/types/uuid.h"
+#include "service/infra/worker/uuid_v7.h"
 #include "service/modules/system/dept/dept.entity.h"
 #include "service/modules/system/dept/dept.error.h"
 #include "service/modules/system/identity/identity.service.h"
 #include "service/modules/system/outbox/outbox.service.h"
-#include "service/utils/uuid.h"
 
 namespace service::dept {
 
@@ -207,7 +207,7 @@ ruvia::task<void> DeptService::create(ruvia::context& c, const CreateDeptBody& b
         body.get<"sortOrder">() ? static_cast<std::int32_t>(*body.get<"sortOrder">()) : 0;
     const auto status =
         body.get<"status">() ? body.get<"status">()->view() : std::string_view{ "enabled" };
-    const auto id = service::utils::nextUuid(c.worker_state<service::common::UuidV7State>());
+    const auto id = service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>());
     co_await ruvia::db(c).in_transaction([&id, name, code, parentId, leaderId, sortOrder, status](ruvia::db_transaction& tx) -> ruvia::task<void> {
         co_await ruvia::pg_transaction(tx).advisory_lock(service::message::lock::kDepartmentHierarchy);
         auto materializedPath = co_await validateRelations(tx, parentId, leaderId, std::nullopt);

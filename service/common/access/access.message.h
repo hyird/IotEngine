@@ -191,7 +191,17 @@ inline std::string retryDeadlineChannel(const RedisChannelScope& scope) {
     return scope.name({ "open-access:retry:deadline" });
 }
 
-// access.audit: open-access request audit forwarded by the module to the feature.
-RUVIA_MODEL(AuditRequest, RUVIA_OPTIONAL_FIELD(action, ruvia::model_string), RUVIA_OPTIONAL_FIELD(accessKeyId, ruvia::model_string), RUVIA_OPTIONAL_FIELD(method, ruvia::model_string), RUVIA_OPTIONAL_FIELD(target, ruvia::model_string), RUVIA_OPTIONAL_FIELD(requestIp, ruvia::model_string), RUVIA_OPTIONAL_FIELD(httpStatus, std::int64_t), RUVIA_OPTIONAL_FIELD(deviceId, ruvia::model_string), RUVIA_OPTIONAL_FIELD(requestPayload, ruvia::json_value), RUVIA_OPTIONAL_FIELD(responsePayload, ruvia::json_value));
+// Borrowed for one awaited port call. The Redis audit stream owns its own fields.
+struct AuditRequest final {
+    std::string_view action;
+    std::string_view accessKeyId;
+    std::string_view method;
+    std::string_view target;
+    std::string_view requestIp;
+    std::int64_t httpStatus{ 200 };
+    std::string_view deviceId;
+    std::string_view requestPayload{ "{}" };
+    std::string_view responsePayload{ "{}" };
+};
 
 } // namespace service::message::access

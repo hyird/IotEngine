@@ -16,6 +16,7 @@
 #include "service/common/types/uuid.h"
 #include "service/common/vpn/vpn.message.h"
 #include "service/common/vpn/wireguard.h"
+#include "service/infra/worker/uuid_v7.h"
 #include "service/modules/edge_node/edge_node.tables.entity.h"
 #include "service/modules/system/audit/audit.service.h"
 #include "service/modules/system/outbox/outbox.service.h"
@@ -26,7 +27,6 @@
 #include "service/modules/vpn/vpn.entity.h"
 #include "service/modules/vpn/vpn.error.h"
 #include "service/utils/network.h"
-#include "service/utils/uuid.h"
 
 namespace service::vpn {
 
@@ -117,7 +117,7 @@ ruvia::task<std::string> VpnDesktopService::enroll(service::middleware::RequestC
             service::common::fail(kConfigCorruptedErrorCode, "VPN 网络 Overlay 配置损坏", 500);
         }
         co_await validateSelectedEdges(tx, networkId, ids);
-        auto id = service::utils::nextUuid(c.worker_state<service::common::UuidV7State>());
+        auto id = service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>());
         const auto assigned = co_await allocateAddressFromDb(tx, networkId, *overlay);
         const auto assignedText = service::utils::network::formatIpv4(assigned);
         const std::array<std::string_view, 10> insertColumns{ entities::VpnPeerEntity::column_name<"id">(), entities::VpnPeerEntity::column_name<"network_id">(), entities::VpnPeerEntity::column_name<"peer_type">(), entities::VpnPeerEntity::column_name<"user_id">(), entities::VpnPeerEntity::column_name<"name">(), entities::VpnPeerEntity::column_name<"public_key">(), entities::VpnPeerEntity::column_name<"assigned_ipv4">(), entities::VpnPeerEntity::column_name<"allowed_routes">(), entities::VpnPeerEntity::column_name<"status">(), entities::VpnPeerEntity::column_name<"client_managed">() };

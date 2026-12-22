@@ -13,6 +13,7 @@
 #include "service/common/database/expression.h"
 #include "service/common/http/http.h"
 #include "service/common/types/uuid.h"
+#include "service/infra/worker/uuid_v7.h"
 #include "service/modules/device/device.tables.entity.h"
 #include "service/modules/edge_node/edge_node.tables.entity.h"
 #include "service/modules/link/link.entity.h"
@@ -20,7 +21,6 @@
 #include "service/modules/link/link.internal.h"
 #include "service/utils/json.h"
 #include "service/utils/network.h"
-#include "service/utils/uuid.h"
 
 namespace service::link {
 
@@ -224,7 +224,7 @@ ruvia::task<std::string> LinkEndpointService::configure(
     }
     const auto name = body.get<"name">().view();
     const auto endpointJson = settings.serialize();
-    const auto id = service::utils::nextUuid(c.worker_state<service::common::UuidV7State>());
+    const auto id = service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>());
     auto nameEnd = std::min<std::size_t>(name.size(), 60);
     while (nameEnd < name.size() && nameEnd > 0 && (static_cast<unsigned char>(name[nameEnd]) & 0xc0) == 0x80) {
         --nameEnd;

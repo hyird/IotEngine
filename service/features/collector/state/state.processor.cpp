@@ -8,7 +8,7 @@
 #include "service/common/telemetry/telemetry.message.h"
 #include "service/features/collector/state/state.entity.h"
 #include "service/features/messaging/messaging.transport.h"
-#include "service/utils/redis.h"
+#include "service/infra/redis/commands.h"
 
 namespace service::collector {
 
@@ -28,7 +28,7 @@ ruvia::task<void> retainSnapshot(const ruvia::redis_executor& redis, const std::
     static const ruvia::redis_script script{ CollectorWorkerRecord::retainScript };
     const auto reply = co_await redis.eval_script(script, keys, views);
     if (reply.kind() != ruvia::redis_value::kind_type::integer) {
-        utils::redis::throwValue("retain collector snapshot", reply);
+        infra::redis::throwReplyError("retain collector snapshot", reply);
     }
 }
 
@@ -38,7 +38,7 @@ ruvia::task<void> eraseSnapshot(const ruvia::redis_executor& redis, const std::s
     static const ruvia::redis_script script{ CollectorWorkerRecord::eraseScript };
     const auto reply = co_await redis.eval_script(script, keys, args);
     if (reply.kind() != ruvia::redis_value::kind_type::integer) {
-        utils::redis::throwValue("erase collector snapshot", reply);
+        infra::redis::throwReplyError("erase collector snapshot", reply);
     }
 }
 
@@ -55,7 +55,7 @@ ruvia::task<void> storeSnapshot(const ruvia::redis_executor& redis, const std::s
     static const ruvia::redis_script script{ CollectorWorkerRecord::storeScript };
     const auto reply = co_await redis.eval_script(script, keys, views);
     if (reply.kind() != ruvia::redis_value::kind_type::integer) {
-        utils::redis::throwValue("store collector snapshot", reply);
+        infra::redis::throwReplyError("store collector snapshot", reply);
     }
 }
 
@@ -86,7 +86,7 @@ ruvia::task<DeviceRouteOwner> CollectorStateProcessor::bindRoute(const ruvia::re
     static const ruvia::redis_script script{ CollectorDeviceRouteRecord::bindScript };
     const auto reply = co_await redis.eval_script(script, keys, args);
     if (reply.kind() != ruvia::redis_value::kind_type::array || reply.array().size() != 3) {
-        utils::redis::throwValue("bind device route", reply);
+        infra::redis::throwReplyError("bind device route", reply);
     }
     const auto oldWorker = reply.array()[0].is_string()
         ? std::string(reply.array()[0].string())
@@ -111,7 +111,7 @@ ruvia::task<void> CollectorStateProcessor::markDeviceOffline(const ruvia::redis_
     static const ruvia::redis_script script{ CollectorDeviceRouteRecord::eraseScript };
     const auto reply = co_await redis.eval_script(script, keys, args);
     if (reply.kind() != ruvia::redis_value::kind_type::integer) {
-        utils::redis::throwValue("erase device route", reply);
+        infra::redis::throwReplyError("erase device route", reply);
     }
 }
 
@@ -125,7 +125,7 @@ ruvia::task<bool> CollectorStateProcessor::renewRoute(const ruvia::redis_executo
     static const ruvia::redis_script script{ CollectorDeviceRouteRecord::renewScript };
     const auto reply = co_await redis.eval_script(script, keys, args);
     if (reply.kind() != ruvia::redis_value::kind_type::integer) {
-        utils::redis::throwValue("renew device route", reply);
+        infra::redis::throwReplyError("renew device route", reply);
     }
     co_return reply.integer() == 1;
 }
@@ -169,7 +169,7 @@ ruvia::task<void> CollectorStateProcessor::retainLinkSnapshotsBatch(const ruvia:
 
     static const ruvia::redis_script script{ CollectorWorkerRecord::retainScript };
     std::vector<std::string_view> args;
-    const auto replies = co_await utils::redis::evalShaPipeline(
+    const auto replies = co_await infra::redis::evalShaPipeline(
         redis,
         script,
         "retain collector link snapshots",
@@ -192,7 +192,7 @@ ruvia::task<void> CollectorStateProcessor::retainLinkSnapshotsBatch(const ruvia:
     );
     for (const auto& reply : replies) {
         if (reply.kind() != ruvia::redis_value::kind_type::integer) {
-            utils::redis::throwValue("retain collector snapshot batch", reply);
+            infra::redis::throwReplyError("retain collector snapshot batch", reply);
         }
     }
 }
@@ -211,7 +211,7 @@ ruvia::task<std::vector<bool>> CollectorStateProcessor::renewRoutesBatch(
     const auto ttl = std::to_string(message::collector::kConnectionTtlMilliseconds);
 
     static const ruvia::redis_script script{ CollectorDeviceRouteRecord::renewScript };
-    const auto replies = co_await utils::redis::evalShaPipeline(
+    const auto replies = co_await infra::redis::evalShaPipeline(
         redis,
         script,
         "renew device routes batch",
@@ -229,7 +229,7 @@ ruvia::task<std::vector<bool>> CollectorStateProcessor::renewRoutesBatch(
     results.reserve(replies.size());
     for (const auto& reply : replies) {
         if (reply.kind() != ruvia::redis_value::kind_type::integer) {
-            utils::redis::throwValue("renew device routes batch", reply);
+            infra::redis::throwReplyError("renew device routes batch", reply);
         }
         results.push_back(reply.integer() == 1);
     }
@@ -237,7 +237,7 @@ ruvia::task<std::vector<bool>> CollectorStateProcessor::renewRoutesBatch(
 }
 
 ruvia::task<void> CollectorStateProcessor::eraseWorker(const ruvia::redis_executor& redis, std::size_t index, std::string_view workerInstanceId, std::string_view instanceId) {
-    const auto keys = co_await utils::redis::keysMatching(
+    const auto keys = co_await infra::redis::scanMatchingKeys(
         redis,
         CollectorLinkRecord::key("*", index, instanceId)
     );

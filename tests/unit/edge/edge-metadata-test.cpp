@@ -3,7 +3,7 @@
 #include <string>
 
 #include "service/common/edge/edge.message.h"
-#include "service/features/edge/edge.entity.h"
+#include "service/features/edge/metadata/metadata.protocol.h"
 
 namespace metadata = service::edge::metadata;
 

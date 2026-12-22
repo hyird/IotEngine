@@ -1,7 +1,8 @@
 #pragma once
 
 #include <cstdint>
-#include <optional>
+#include <functional>
+#include <map>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -13,13 +14,12 @@
 
 namespace service::device {
 
-// 命令状态与可写命令目录归 command 模块。详情与事件查询只使用当前 Worker 注入的端口。
-struct DeviceCommandPort final {
-    ruvia::task<DeviceCommandStatusesDto> (*statuses)(service::middleware::RequestContext&, std::string_view commandIds) = nullptr;
-    ruvia::task<void> (*fillOperations)(service::middleware::RequestContext&, const DeviceItems&, std::optional<std::string_view> onlyDevice) = nullptr;
+struct MqttPointBinding final {
+    bool readable;
+    bool acceptsLegacyCommand;
 };
 
-const DeviceCommandPort& deviceCommandPort(service::middleware::RequestContext& c);
+using MqttPointBindings = std::map<std::string, MqttPointBinding, std::less<>>;
 
 class DeviceQueryService final {
   public:
@@ -46,9 +46,8 @@ class DeviceQueryService final {
         const std::vector<std::string>& groupIds
     );
 
-    static ruvia::task<DeviceItemDto> detail(service::middleware::RequestContext& c, std::string_view id);
-
-    static ruvia::task<ruvia::model_boxed_array<ModbusPoint>> modbusPoints(service::middleware::RequestContext& c, std::string_view id);
+    // 仅网关点位视图需要同时收集 MQTT 上报和旧版控制映射。
+    static ruvia::task<DeviceItemDto> load(service::middleware::RequestContext& c, std::string_view id, MqttPointBindings* bindings);
 
     static ruvia::task<ruvia::model_boxed_array<DeviceOptionDto>> options(service::middleware::RequestContext& c);
 };

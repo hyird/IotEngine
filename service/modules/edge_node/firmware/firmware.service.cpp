@@ -26,17 +26,17 @@
 
 #include "service/common/database/advisory_lock.h"
 #include "service/common/edge/edge.message.h"
-#include "service/common/edge/edge.port.h"
+#include "service/common/edge/operations.port.h"
 #include "service/common/http/http.h"
 #include "service/common/types/uuid.h"
+#include "service/infra/logging/log.h"
+#include "service/infra/worker/uuid_v7.h"
 #include "service/middleware/auth.h"
 #include "service/modules/edge_node/access/access.service.h"
 #include "service/modules/edge_node/edge_node.tables.entity.h"
 #include "service/modules/edge_node/firmware/firmware.upload.h"
 #include "service/modules/edge_node/operations/operations.service.h"
 #include "service/modules/system/outbox/outbox.service.h"
-#include "service/utils/log.h"
-#include "service/utils/uuid.h"
 
 namespace service::edge_node {
 
@@ -60,7 +60,7 @@ ruvia::task<module_pb::FirmwareUpdateRequest> createFirmwareTask(
     if (!firmware) {
         service::common::fail(17001, "固件不存在", 404);
     }
-    const auto taskId = service::utils::nextUuid(c.worker_state<service::common::UuidV7State>());
+    const auto taskId = service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>());
     module_pb::FirmwareUpdateRequest request;
     std::uint8_t bytes[32]{};
     if (!service::common::uuidBytes(taskId, std::span(bytes).first<16>())) {
@@ -259,7 +259,7 @@ ruvia::task<void> finishFirmwareUpload(
 
 ruvia::task<void> FirmwareService::scheduleFirmwareCleanup(service::middleware::RequestContext& c, std::string_view stage) {
     try {
-        co_await service::common::requirePort<service::common::EdgeControlPort>(c, "Edge control port is not registered")
+        co_await service::common::requirePort<service::common::EdgeFirmwarePort>(c, "Edge operation port is not registered")
             .scheduleFirmwareCleanup(service::common::connectionContext(c));
     } catch (const std::exception& error) {
         // 回收由下一次固件事件或进程重启时重算；调度失败不改变已完成的业务结果。
@@ -291,7 +291,7 @@ ruvia::task<bool> FirmwareService::reuseFirmware(service::middleware::RequestCon
 ruvia::task<void> FirmwareService::uploadFirmware(service::middleware::RequestContext& c, std::string_view nodeId, const FirmwareUploadBody& configuration) {
     auto& reader = c.connection().body_stream();
     const auto directory = co_await prepareFirmwareUpload(c, nodeId);
-    const auto uploadId = service::utils::nextUuid(c.worker_state<service::common::UuidV7State>());
+    const auto uploadId = service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>());
     const auto expectedSize = static_cast<std::uint64_t>(configuration.get<"sizeBytes">());
     std::shared_ptr<FirmwareUpload> file;
     std::exception_ptr failure;

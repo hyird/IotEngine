@@ -4,6 +4,7 @@
 #include <span>
 #include <utility>
 
+#include <ruvia/db_entity_codec.h>
 #include <ruvia/db_pg_query.h>
 #include <ruvia/db_query.h>
 #include <ruvia/db_repository.h>
@@ -128,26 +129,47 @@ LinkFilter::LinkFilter(const LinkListQuery& query)
 ruvia::task<LinkPageDataDto> LinkQueryService::list(service::middleware::RequestContext& c, const LinkFilter& filter) {
     const auto [page, pageSize, offset] = service::common::normalizePage(filter.page, filter.pageSize);
     const auto scope = co_await readScope(c);
-    auto countBuilder = db(c).repository<entities::LinkEntity>().query_builder();
-    applyFilters(countBuilder, filter, scope);
-    const auto total = static_cast<std::int64_t>(co_await countBuilder.get_count());
+    using Link = entities::LinkEntity;
+    auto visible = db(c).repository<Link>().query_builder();
+    visible.select({ Link::column<"id">().select(), Link::column<"execution">().select() });
+    applyFilters(visible, filter, scope);
 
-    auto query = linkSelect(db(c));
-    applyFilters(query, filter, scope);
-    query.order_by((entities::LinkEntity::column<"execution">() == "edge"), ruvia::order_direction::desc)
-        .add_order_by(entities::LinkEntity::column<"id">().desc())
+    ruvia::db_query counted;
+    counted.select(ruvia::db_expr::count().as("total")).from("visible");
+    ruvia::db_query ids;
+    ids.select(Link::column<"id">("visible").to_expr())
+        .from("visible")
+        .order_by(Link::column<"execution">("visible") == "edge", ruvia::order_direction::desc)
+        .add_order_by(Link::column<"id">("visible").to_expr(), ruvia::order_direction::desc)
         .limit(static_cast<std::uint64_t>(pageSize))
         .offset(static_cast<std::uint64_t>(offset));
-    const auto rows = co_await query.get_many<entities::LinkDetails>();
+    auto details = linkSelect(db(c));
+    details.where(Link::column<"id">().in(ids));
 
+    // Count and slice share one ACL-filtered snapshot; expand endpoints only for the page.
+    ruvia::db_query query;
+    query.with("visible", visible.query())
+        .with("counted", std::move(counted))
+        .with("details", details.query())
+        .select({ ruvia::db_expr::table_column("counted", "total"), ruvia::db_selection::star("details") })
+        .from("counted")
+        .join(ruvia::db_join_type::left, "details", sql::boolean(true))
+        .order_by(Link::column<"execution">("details") == "edge", ruvia::order_direction::desc)
+        .add_order_by(ruvia::db_expr::table_column("details", "id").cast(ruvia::db_data_type::uuid), ruvia::order_direction::desc);
+    const auto resultRows = co_await db(c).query(query);
+    const auto total = ruvia::decode_db_row<entities::LinkPageCount>(resultRows.front()).take<"total">();
     ruvia::model_boxed_array<LinkItemDto> links{};
-    co_await fillMany(c, links, rows);
+    if (total > offset) {
+        const auto rows = ruvia::decode_db_rows<entities::LinkDetails>(resultRows);
+        links.reserve(rows.size());
+        co_await fillMany(c, links, rows);
+    }
     LinkPageDataDto result{};
     result.set<"list">(std::move(links))
         .set<"total">(total)
         .set<"page">(page)
         .set<"pageSize">(pageSize)
-        .set<"totalPages">(total == 0 ? 0 : (total + pageSize - 1) / pageSize);
+        .set<"totalPages">(total / pageSize + (total % pageSize != 0));
     co_return result;
 }
 

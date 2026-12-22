@@ -45,7 +45,7 @@ struct AuthPort final {
     ruvia::task<void> (*requirePermission)(RequestContext&, std::string_view userId, std::string_view permission) = nullptr;
     // X-SSE-User 订阅的当前用户快照（统一响应 JSON）。
     ruvia::task<std::string> (*currentUserSnapshot)(RequestContext&) = nullptr;
-    // 可选会话与 token_version 实时校验（未装配或测试桩时跳过）。
+    // 每次请求复核会话与 token_version，未装配时拒绝请求。
     ruvia::task<void> (*verifySession)(ruvia::context&, AccessTokenCheck&) = nullptr;
     // 同步检查当前 Worker 是否已收到该用户/会话撤销广播。
     bool (*isRevoked)(ruvia::context&, const AuthenticatedUser&) = nullptr;
@@ -57,7 +57,7 @@ struct AuthPort final {
 template <typename Context>
 const AuthPort& authPort(Context& c) {
     const auto& port = c.template worker_state<AuthPort>();
-    if (port.verifyAccessToken == nullptr || port.requirePermission == nullptr || port.currentUserSnapshot == nullptr) {
+    if (!port.verifyAccessToken || !port.requirePermission || !port.currentUserSnapshot || !port.verifySession || !port.isRevoked) {
         service::common::fail(service::common::kServerErrorCode, "认证能力未装配", 500);
     }
     return port;
@@ -78,7 +78,7 @@ inline AuthenticatedUser verifyAuth(ruvia::context& c) {
                 check.tokenVersion,
             };
             const auto& port = authPort(c);
-            if (port.isRevoked != nullptr && port.isRevoked(c, user)) {
+            if (port.isRevoked(c, user)) {
                 service::common::fail(service::common::kTokenInvalidErrorCode, "Token 已失效", 401);
             }
             return user;
@@ -100,7 +100,7 @@ inline AuthenticatedUser requireAuth(ruvia::context& c) {
         service::common::fail(service::common::kTokenExpiredErrorCode, "Token 已过期", 401);
     }
     const auto& port = authPort(c);
-    if (port.isRevoked != nullptr && port.isRevoked(c, *cached)) {
+    if (port.isRevoked(c, *cached)) {
         service::common::fail(service::common::kTokenInvalidErrorCode, "Token 已失效", 401);
     }
     return *cached;
@@ -111,18 +111,16 @@ class AuthMiddleware final {
     ruvia::task<void> invoke(ruvia::context& c, ruvia::next& next) {
         auto user = verifyAuth(c);
         const auto& port = authPort(c);
-        if (port.verifySession != nullptr) {
-            AccessTokenCheck check{
-                AccessTokenState::valid,
-                user.userId,
-                user.expiresAt,
-                user.sessionId,
-                user.tokenVersion,
-                0,
-            };
-            co_await port.verifySession(c, check);
-            user.authEpoch = check.authEpoch;
-        }
+        AccessTokenCheck check{
+            AccessTokenState::valid,
+            user.userId,
+            user.expiresAt,
+            user.sessionId,
+            user.tokenVersion,
+            0,
+        };
+        co_await port.verifySession(c, check);
+        user.authEpoch = check.authEpoch;
         const auto userBinding = c.state().bind(user);
         const AuthenticatedUserSnapshot snapshot{
             c.request().header("X-SSE-User").value_or("") == "1" ? port.currentUserSnapshot : nullptr

@@ -157,7 +157,7 @@ class AccessController final {
 
     ruvia::task<ruvia::http_response> command(ruvia::context& c) {
         const auto session = co_await AccessAuthorizationService::authenticate(c, kScopeCommand);
-        const auto parsedBody = co_await c.read_json_if<service::device::DeviceCommandBody>();
+        const auto parsedBody = co_await c.read_json_if<service::command::DeviceCommandBody>();
         if (!parsedBody) {
             co_return c.error_response(parsedBody.error().view());
         }
@@ -169,7 +169,7 @@ class AccessController final {
             });
         }
         auto result = co_await ExternalCommandService::create(c, session, *parsedBody.value());
-        co_return c.json(service::common::ok<service::device::DeviceCommandCreateResponse>(std::move(result)));
+        co_return c.json(service::common::ok<service::command::DeviceCommandCreateResponse>(std::move(result)));
     }
 };
 

@@ -273,7 +273,7 @@ try {
     ])
         await utimes(file, old, old);
     // 截止时间按事件重算，不周期扫描。直接改库/改 mtime 不产生事件，通过删除待处理注册节点
-    // 触发 EdgeControlPort.scheduleFirmwareCleanup（等同上传或任务终态事件）。
+    // 触发 EdgeFirmwarePort.scheduleFirmwareCleanup（等同上传或任务终态事件）。
     const cleanupTrigger = crypto.randomUUID();
     const triggerImei = `99${String(Math.floor(Math.random() * 1e12)).padStart(12, '0')}9`;
     await db`INSERT INTO edge_node(id,platform_id,imei,enrollment_status) VALUES(${cleanupTrigger},${platform},${triggerImei},'pending')`;

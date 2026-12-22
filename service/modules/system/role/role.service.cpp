@@ -16,12 +16,12 @@
 #include "service/common/database/expression.h"
 #include "service/common/http/http.h"
 #include "service/common/types/uuid.h"
+#include "service/infra/worker/uuid_v7.h"
 #include "service/modules/system/dept/dept.service.h"
 #include "service/modules/system/identity/identity.service.h"
 #include "service/modules/system/outbox/outbox.service.h"
 #include "service/modules/system/role/role.entity.h"
 #include "service/modules/system/role/role.error.h"
-#include "service/utils/uuid.h"
 
 namespace service::role {
 
@@ -293,7 +293,7 @@ ruvia::task<void> RoleService::create(ruvia::context& c, const CreateRoleBody& b
     const auto status =
         body.get<"status">() ? body.get<"status">()->view() : std::string_view{ "enabled" };
     const std::string permissions = permissionsJson(body.get<"permissions">());
-    const auto id = service::utils::nextUuid(c.worker_state<service::common::UuidV7State>());
+    const auto id = service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>());
     entities::RoleEntity role;
     role.set<"id">(id);
     role.set<"name">(name);

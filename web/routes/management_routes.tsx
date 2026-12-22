@@ -7,6 +7,7 @@ import { usePermission } from '@/hooks/use_permission';
 import AdminLayout from '@/layouts/admin_layout';
 import { useGb28181Health } from '@/pages/gb28181/gb28181.service';
 import { useCurrentUser, useLogout } from '@/pages/login/login.service';
+import { protocolConfigPages } from '@/pages/protocol';
 import { DEFAULT_MANAGEMENT_PATH, type ManagementPageId, managementPages } from './navigation';
 
 const AlertPage = lazy(() => import('@/pages/alert'));
@@ -19,28 +20,6 @@ const AccessPage = lazy(() => import('@/pages/open_access'));
 const RolePage = lazy(() => import('@/pages/role'));
 const SyncPage = lazy(() => import('@/pages/sync'));
 const UserPage = lazy(() => import('@/pages/user'));
-const ModbusConfigPage = lazy(() => import('@/pages/protocol/components/modbus_config_page'));
-const S7ConfigPage = lazy(() => import('@/pages/protocol/components/s7_config_page'));
-const SL651ConfigPage = lazy(() => import('@/pages/protocol/components/sl651_config_page'));
-const ExternalIoConfigPage = lazy(
-    () => import('@/pages/protocol/components/external_io_config_page')
-);
-const MqttConfigPage = lazy(() => import('@/pages/protocol/components/mqtt_config_page'));
-const McConfigPage = lazy(() =>
-    import('@/pages/protocol/components/industrial_config_page').then((m) => ({
-        default: m.McConfigPage,
-    }))
-);
-const FinsConfigPage = lazy(() =>
-    import('@/pages/protocol/components/industrial_config_page').then((m) => ({
-        default: m.FinsConfigPage,
-    }))
-);
-const Dlt645ConfigPage = lazy(() =>
-    import('@/pages/protocol/components/industrial_config_page').then((m) => ({
-        default: m.Dlt645ConfigPage,
-    }))
-);
 
 const pageFallback = (
     <div className="flex h-full min-h-60 items-center justify-center">
@@ -51,14 +30,7 @@ const pageFallback = (
 const pageElements = {
     link: <LinkPage />,
     edge_node: <EdgeNodePage />,
-    sl651: <SL651ConfigPage />,
-    modbus: <ModbusConfigPage />,
-    s7: <S7ConfigPage />,
-    dlt645: <Dlt645ConfigPage />,
-    fins: <FinsConfigPage />,
-    mqtt: <MqttConfigPage />,
-    mc: <McConfigPage />,
-    external_io: <ExternalIoConfigPage />,
+    ...protocolConfigPages,
     device: <DevicePage />,
     alert: <AlertPage />,
     sync: <SyncPage />,
