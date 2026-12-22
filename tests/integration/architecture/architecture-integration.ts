@@ -172,6 +172,28 @@ try {
         async () => (await commandStatus()) === 'AWAITING_RESULT',
         'durable dispatcher did not publish'
     );
+    await assert.rejects(
+        async () => {
+            await db`UPDATE command_operation SET device_id=${secondDevice} WHERE id=${commandId}`;
+        },
+        { errno: '23503' },
+        'an operation must belong to the device of its request'
+    );
+    await assert.rejects(
+        async () => {
+            await db`UPDATE command_request SET device_id=${secondDevice}
+                WHERE id=(SELECT request_id FROM command_operation WHERE id=${commandId})`;
+        },
+        { errno: '23503' },
+        'a request cannot move its operations to another device'
+    );
+    await assert.rejects(
+        async () => {
+            await db`UPDATE command_operation SET completed_at=now() WHERE id=${commandId}`;
+        },
+        { errno: '23514' },
+        'an in-flight command cannot disappear from expiry processing'
+    );
     const queue = `iot:channel:command:worker:${instance}:0:high`;
     assert.equal(
         Number(await redis.send('XLEN', [queue])),
@@ -224,6 +246,42 @@ try {
     console.log(
         'PASS durable dispatch, timeout ambiguity, late confirmation, duplicate result, DB status authority'
     );
+
+    const expiryRequest = id(),
+        locked = id(),
+        unsent = id();
+    await db`INSERT INTO command_request(id,actor,idempotency_key,device_id,payload)
+        VALUES(${expiryRequest},${admin},${id()},${device},'[]'::jsonb)`;
+    await db`INSERT INTO command_operation(id,request_id,ordinal,device_id,device_code,protocol,status)
+        VALUES(${locked},${expiryRequest},0,${device},'0000000001','Modbus','DISPATCHING'),
+              (${unsent},${expiryRequest},1,${device},'0000000001','Modbus','ACCEPTED')`;
+    const expiredAs = async (operation: string, status: string, reason: string) =>
+        (
+            await db`SELECT 1 FROM command_operation WHERE id=${operation} AND status=${status}
+            AND reason=${reason} AND completed_at IS NOT NULL`
+        ).length === 1;
+    await db.begin(async (tx) => {
+        // Hold one operation while a separate connection makes both attempts visible.
+        await tx`SELECT id FROM command_operation WHERE id=${locked} FOR NO KEY UPDATE`;
+        await db`INSERT INTO command_attempt(operation_id,queue_key,queue_kind,payload,submitted_by,max_length,claimed_at,deadline)
+            VALUES(${locked},${queue},'stream','["field","locked"]'::jsonb,${admin},100,now(),now()),
+                  (${unsent},${queue},'stream','["field","unsent"]'::jsonb,${admin},100,NULL,now())`;
+        await redis.send('PUBLISH', [sharedChannel(redisUrl, 'wake:command-dispatch'), '1']);
+        await until(
+            () => expiredAs(unsent, 'REJECTED', 'dispatch_deadline_expired'),
+            'a locked command must not block expiry of another unclaimed command'
+        );
+    });
+    await until(
+        () => expiredAs(locked, 'UNKNOWN', 'result_not_confirmed'),
+        'a skipped command must be reconsidered after the lock is released'
+    );
+    assert.equal(
+        Number(await redis.send('XLEN', [queue])),
+        1,
+        'expired commands must not dispatch'
+    );
+    assert.equal(await commandStatus(), 'SUCCEEDED', 'expiry must not reopen a completed command');
 
     const source = await Bun.file('service/features/command/command.entity.h').text();
     const script = source.match(/kPendingBatchDispatchScript = R"lua\(([\s\S]*?)\)lua"/)![1];
@@ -356,7 +414,9 @@ try {
     await redis.send('DEL', [lease]);
     console.log('PASS actual Redis target lease exclusion, renewal and expired takeover');
 } finally {
-    await db`DELETE FROM outbox_event WHERE payload->'data'->>'deviceId' IN (${device}, ${secondDevice})`.catch(
+    await db`DELETE FROM outbox_event
+        WHERE payload->'data'->>'deviceId' IN (${device}, ${secondDevice})
+           OR (aggregate_type='command' AND aggregate_id IN (${device}, ${secondDevice}))`.catch(
         () => {}
     );
     await db`DELETE FROM command_attempt WHERE operation_id IN (SELECT id FROM command_operation WHERE device_id IN (${device}, ${secondDevice}))`.catch(

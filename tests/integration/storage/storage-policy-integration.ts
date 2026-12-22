@@ -76,14 +76,7 @@ async function assertPolicy(enabled: boolean, chunkHours: number) {
     const history = await db`SELECT migration_id FROM sys_schema_migrations ORDER BY migration_id`;
     assert.deepEqual(
         history.map((row) => row.migration_id),
-        [
-            '0001_initial',
-            '0002_outbox_delivery',
-            '0003_schema_cleanup',
-            '0004_durable_actions',
-            '0005_delivery_fences',
-            '0006_access_key_notifications',
-        ],
+        ['0001_initial'],
         'migration history must hold only schema migrations'
     );
     for (const table of ['device_data', 'device_data_acquisition']) {
@@ -104,6 +97,18 @@ async function assertPolicy(enabled: boolean, chunkHours: number) {
 }
 
 try {
+    // Fail late, after hypertable creation. Installation must roll back its own
+    // DDL without replacing a pre-existing table or recording the migration.
+    await db`CREATE TABLE public.vpn_network (sentinel integer PRIMARY KEY)`;
+    await db`INSERT INTO public.vpn_network VALUES (17)`;
+    await migrate(true, 168, false);
+    assert.equal((await db`SELECT sentinel FROM public.vpn_network`)[0].sentinel, 17);
+    assert.equal(
+        (await db`SELECT to_regclass('public.device_data') AS table_name`)[0].table_name,
+        null
+    );
+    assert.equal((await db`SELECT migration_id FROM sys_schema_migrations`).length, 0);
+    await db`DROP TABLE public.vpn_network`;
     await migrate(true, 168);
     await assertPolicy(true, 168);
     let before = await policyState();
@@ -139,8 +144,15 @@ try {
     const [initial] =
         await db`SELECT checksum FROM sys_schema_migrations WHERE migration_id='0001_initial'`;
     assert(initial, 'migration 0001_initial is missing');
+    await db`INSERT INTO sys_schema_migrations (migration_id,checksum) VALUES ('0002_unregistered',repeat('0',64))`;
+    const previousHistory = await scalar(db.unsafe(schemaChecksumQuery));
+    assert.match(await migrate(false, 24, false), /omits already-applied migrations/);
+    assert.equal(await scalar(db.unsafe(schemaChecksumQuery)), previousHistory);
+    assert.equal(await policyState(), before, 'unsupported history changed storage policy');
+    await db`DELETE FROM sys_schema_migrations WHERE migration_id='0002_unregistered'`;
     await db`UPDATE sys_schema_migrations SET checksum=repeat('f',64) WHERE migration_id='0001_initial'`;
-    assert.match(await migrate(true, 168, false), /checksum/);
+    assert.match(await migrate(false, 24, false), /checksum/);
+    assert.equal(await policyState(), before, 'checksum mismatch changed storage policy');
     await db`UPDATE sys_schema_migrations SET checksum=${initial.checksum} WHERE migration_id='0001_initial'`;
     assert.equal(
         await scalar(db.unsafe(schemaChecksumQuery)),

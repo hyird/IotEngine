@@ -53,7 +53,7 @@ ConfigSnapshotCodec::Snapshot ConfigSnapshotCodec::decodeSnapshot(std::string_vi
     }
     Snapshot snapshot;
     snapshot.revision = revision;
-    snapshot.epoch = document.get<"epoch">().value_or(-1);
+    snapshot.epoch = document.get<"epoch">();
     snapshot.digest = digest;
     snapshot.itemCount = wires.size() - 2;
     ruvia::sha256 itemDigests;

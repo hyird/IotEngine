@@ -85,7 +85,7 @@ class ConfigSnapshotPublisher final {
     template <typename Context>
     static ruvia::task<void> deliver(Context& c, std::string_view eventId, const Delivery& delivery);
 
-    static ruvia::task<Snapshot> loadSnapshotByRevision(ruvia::db_transaction& fence, std::string_view nodeId, std::uint64_t revision, std::string_view legacyEmpty = {});
+    static ruvia::task<Snapshot> loadSnapshotByRevision(ruvia::db_transaction& fence, std::string_view nodeId, std::uint64_t revision);
 
     template <typename Context>
     static ruvia::task<std::optional<Snapshot>> buildSnapshot(Context& c, ruvia::db_transaction& fence, std::string_view nodeId, std::uint64_t revision);

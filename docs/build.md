@@ -123,13 +123,12 @@ Ruvia 使用 Asio 的公开运行时配置与 disposition API，与 `ports/vcpkg
 `iot:live:changes` 只保留 runtime-config 的持久中继，不用于页面或定向回执。遥测、命令、配置及设备接入的持久消费流与业务截止时间 wake 流保留；每次实际 `XADD` 在同一 Lua 内发布 `iot:db:<database>:consumer:input:<stream>`，消费前先确认输入/截止时间订阅。PEL 可见性期限写入独立有序集合，ACK 同时移除对应期限并通知 `iot:db:<database>:consumer:deadline:<group>:<stream>`，消费者按最近期限唤醒，不固定周期扫描 PEL。开放接入事件与 Webhook wake 同时持久化、同时通知，幂等重放不重复入队或通知。持久键、Stream、结果与专属 UUID 频道不变。
 共享频道命名为一次性切换，不保留裸频道旁路。升级与回滚都须先停止使用同一 Redis 数据库的全部旧版本 IotEngine 进程，再统一启动目标版本，不允许新旧版本滚动混跑；保留持久流，由启动恢复流程处理未确认任务。
 
-升级前先备份 PostgreSQL 并停止旧实例。回滚旧程序前须恢复匹配的数据库迁移版本。
+本版仅支持全新数据库或已安装同一基线的数据库。安装前备份旧库、停止旧实例，为新部署准备独立的空库和 Redis 逻辑库。不要删除或改写旧库的迁移记录。旧基线即使同名也会因校验和不同而被拒绝；有未注册的迁移记录也会停止启动。回滚时切回旧程序和配套数据。
 
-- `0002_outbox_delivery` 将已到期且未尝试的旧 `query.changed` 合并成每个主题一次刷新，不改业务事件标识；新刷新按主题和实体合并。业务事件、刷新和 VPN 分开认领，进程中断后未确认的认领在 60 秒后可重新投递。`OUTBOX_RECEIPT_RETENTION_DAYS` 同时控制已发布事件和幂等回执的保留期（默认 30 天，`0` 关闭），不清理待发、重试或死信。
-- `0003_schema_cleanup` 移除旧平台投影、网络配置版本列和旧固件下载令牌，升级前必须完成旧数据归档。
-- `0004_durable_actions` 为已开启调试的设备和链路恢复到期任务，账号撤销与 Edge 快照可在提交后按事件标识恢复。每个共享队列的 Outbox 协调者额外独占一条 PostgreSQL `LISTEN` 连接；重连后先确认订阅再恢复待办。
-- `0005_delivery_fences` 从保留的投递记录恢复 Edge 空快照；无法证明旧版本内容时，节点将收到新版本。VPN 撤销后地址保留至旧 Peer 清理成功。GB28181 归属复核使用临时认领记录，未确认的投影和到期任务可重新认领。
-- `0006_access_key_notifications` 将开放接入审计和鉴权通知分开。仅更新最后使用时间或 IP 不再刷新全局权限；停用、轮换、过期时间与授权范围变更仍会触发刷新。
+- 初始表、约束、索引、触发器与种子直接编入服务端，部署时无需附带脚本。`--migrate-only` 在一个事务中安装 `0001_initial`，再次运行只核对已安装的基线并协调存储策略。
+- `query.changed` 按主题和实体合并。业务事件、刷新和 VPN 分开认领，进程中断后未确认的认领在 60 秒后可重新投递。`OUTBOX_RECEIPT_RETENTION_DAYS` 同时控制已发布事件和幂等回执的保留期（默认 30 天，`0` 关闭），不清理待发、重试或死信。
+- 每个共享队列的 Outbox 协调者额外独占一条 PostgreSQL `LISTEN` 连接；重连后先确认订阅再恢复待办。开放接入仅更新最后使用时间或 IP 不刷新全局权限；停用、轮换、过期时间与授权范围变更仍触发刷新。
+- Edge 空快照随配置版本保存，不依赖投递记录的保留期。VPN 撤销后地址保留至旧 Peer 清理成功。GB28181 归属复核使用临时认领记录，未确认的投影和到期任务可重新认领。
 
 同进程跨域控制（Edge、VPN、GB28181 等）在 Worker 启动装配阶段通过 `service/common/<领域>/*.port.h` 中的 `*Port` 契约端口直接绑定，不再维护每 Worker 独立 Redis Stream 请求流与租约；持久业务流消费组仍通过 `service/infra/redis/streams.h` 中的 `ensureGroup` / `kEnsureGroupScript` 原子创建并按需设置流过期时间。
 
@@ -144,7 +143,7 @@ Ruvia 使用 Asio 的公开运行时配置与 disposition API，与 `ports/vcpkg
 读写 Builder 的 `query()` 视图用于组合事务 CTE，调用方先保存具名 Builder；导入时克隆 AST 与参数，覆盖源 Builder 的借用期。
 复杂查询使用公开的无实体 LATERAL JOIN 与 `db_selection::star()`，保持关联条件、星号展开和原子提交边界。
 Ruvia 的 mimalloc 依赖由根 `vcpkg.json` 统一提供；仅在非 Windows 平台启用 `override`，并由 Ruvia 整体链接静态库以替换进程的 `malloc` / `new`。Windows 保持原有分配器集成。
-Ruvia 已移除 `request_memory`、`process_resource()` 及上下文的 `arena()` / `pool()`；Model、查询、结果与任务使用各自拥有的存储。应用仅为自身临时容器保留操作级标准 PMR arena，普通 PMR 容器使用标准默认资源，序列化响应不借用 arena。业务运行状态、连接及异步操作仍归所属 Worker；迁移描述符使用 `std::string` 持有 SQL，既有迁移 ID 和 SQL 原文保持不变。
+Ruvia 已移除 `request_memory`、`process_resource()` 及上下文的 `arena()` / `pool()`；Model、查询、结果与任务使用各自拥有的存储。应用仅为自身临时容器保留操作级标准 PMR arena，普通 PMR 容器使用标准默认资源，序列化响应不借用 arena。业务运行状态、连接及异步操作仍归所属 Worker。
 Model 的数值与布尔字段使用原生 C++ 类型。非空且必填或有默认值的字段直接读取，其他字段仍通过可选值及 `is_present` / `is_null` 区分缺失与显式 `null`。原字符串长度约束用 `RUVIA_MIN_BYTES` / `RUVIA_MAX_BYTES` 保留 UTF-8 字节界限。
 `json_value::parse()` / `json_object::parse()` 返回 `tl::expected<值类型, model_parse_error>`；借用左值输入，或在解析成功后接管 `std::string` 右值。动态 token 的移动保留借用关系，跨输入寿命用 `clone()` 或 `take_owned()`；临时字段查找结果用 `take_value()` 提取，字段本身仍可能借用原 token。`parse_json<Model>()` 拥有模型中的字符串与动态字段；`from_json<Model>()` 接收已有 token，返回需检查或提取的解析结果。
 
@@ -213,7 +212,7 @@ Collector 的连接身份保存在 `iot:v3:device:connection:<deviceId>`，TTL �
 连接到期索引使用 Redis 时钟和最早截止调度，实际到期后发布一次状态变化，供现有 SSE 更新页面。
 
 升级时自动回收已认领链路设备的旧 `iot:v2:runtime:device:<deviceId>` 连接身份字段，
-最后上报时间、在线超时及最新指标继续保留，历史迁移 SQL 和数据库结构不变。
+最后上报时间、在线超时及最新指标继续保留。
 运行中的全部实例应使用同一版本；旧程序不读取新连接键，回滚后通过真实重连重新建立旧版本路由。
 新 Worker、链路诊断快照同样有期限，历史无 TTL 的链路快照仅在确认链路已归属当前实例后回收。
 

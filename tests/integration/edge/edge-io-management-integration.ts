@@ -1,13 +1,13 @@
-import { sharedChannel } from '../../fixtures/redis/redis_channel.fixture';
 import assert from 'node:assert/strict';
 import { apiBase, databaseUrl, redisUrl } from '../../fixtures/integration/architecture-fixture';
-import { openSnapshotSubscription } from '../../fixtures/live/sse-fixture';
 import {
     ADMIN_USER_ID,
     ensureAuthSession,
     signAccessToken,
     until,
 } from '../../fixtures/integration/integration-helpers-fixture';
+import { openSnapshotSubscription } from '../../fixtures/live/sse-fixture';
+import { sharedChannel } from '../../fixtures/redis/redis_channel.fixture';
 
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
@@ -336,7 +336,33 @@ try {
         accepted.id
     );
     assert.equal(final.channels.find((row: any) => row.state.channel === 'do1').pending, undefined);
-    await db`UPDATE protocol_config SET config=jsonb_set(config,'{points,0,channel}','"do1"'::jsonb) WHERE id=${scheme}`;
+    // A task reopened concurrently must see the winning reservation after its lock wait.
+    const contender = await db.reserve();
+    try {
+        await contender`BEGIN`;
+        const [{ pid }] = await contender`SELECT pg_backend_pid() AS pid`;
+        let result: Promise<unknown> | undefined;
+        await db.begin(async (tx) => {
+            await tx`UPDATE protocol_config SET config=jsonb_set(config,'{points,0,channel}','"do1"'::jsonb) WHERE id=${scheme}`;
+            result =
+                contender`UPDATE edge_task SET status='pending',completed_at=NULL WHERE id=${accepted.id}`.then(
+                    () => null,
+                    (error) => error
+                );
+            await until(
+                async () =>
+                    (
+                        await tx`SELECT pg_backend_pid() = ANY(pg_blocking_pids(${pid}::int)) AS waiting`
+                    )[0].waiting,
+                'concurrent IO task did not wait for channel reassignment',
+                3000
+            );
+        });
+        assert.match(String(await result), /IO channel is assigned to a device/);
+    } finally {
+        await contender`ROLLBACK`;
+        contender.release();
+    }
     await notifyOutbox();
     await request('POST', ioPath, doControl(), 17006);
     const expired = crypto.randomUUID();

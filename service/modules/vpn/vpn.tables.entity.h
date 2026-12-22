@@ -69,6 +69,7 @@ RUVIA_DB_ENTITY(
     RUVIA_DB_COLUMN(id, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::uuid, .primary_key_ = true }),
     RUVIA_DB_COLUMN(network_id, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::uuid }),
     RUVIA_DB_COLUMN(edge_peer_id, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::uuid }),
+    RUVIA_DB_COLUMN(edge_peer_type, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::varchar, .length_ = 16, .default_expression_ = ruvia::fixed_string{ "'edge'::character varying" } }),
     RUVIA_DB_COLUMN(lan_interface, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::varchar, .length_ = 32 }),
     RUVIA_DB_COLUMN(target_cidr, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::varchar, .length_ = 18 }),
     RUVIA_DB_COLUMN(virtual_cidr, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::varchar, .length_ = 18 }),

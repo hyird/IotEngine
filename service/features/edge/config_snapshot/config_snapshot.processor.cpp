@@ -168,8 +168,7 @@ ruvia::task<void> ConfigSnapshotPublisher::stageRecovery(Context& c, ruvia::db_t
             .returning({ Revision::column<"delivery_generation">().select() });
         delivery.generation = (co_await pending.get_scalar<std::int64_t>()).value();
     } else {
-        // Legacy nodes can have a desired version without recoverable
-        // frames. Build from today's rows only under a fresh version.
+        // Never rebuild a missing or stale snapshot under an existing revision.
         const auto next = co_await config::detail::queueSnapshotQuery(fence, nodeId, revision).get_scalar<std::uint64_t>();
         if (!next) {
             co_return;
@@ -267,7 +266,6 @@ ruvia::task<void> ConfigSnapshotPublisher::prepare(Context& c, ruvia::db_transac
     auto request = std::move(ruvia::parse_json<SnapshotRequest>(event->get<"payload">())).value();
     delivery.nodeId = event->get<"aggregate_id">();
     delivery.revision = request.get<"revision">().value_or(0);
-    delivery.generation = request.get<"generation">().value_or(0);
     delivery.claimed = !event->is_null<"claim_id">();
     delivery.published = !event->is_null<"published_at">();
     delivery.errorCode = request.get<"errorCode">().value_or(0);
@@ -285,11 +283,14 @@ ruvia::task<void> ConfigSnapshotPublisher::prepare(Context& c, ruvia::db_transac
             desired->get<"active_revision">() >= delivery.revision || desired->get<"state">() == "rejected") {
             co_return;
         }
-        if (!desired->is_null<"delivery_generation">() && desired->get<"delivery_generation">() > delivery.generation) {
+        delivery.generation = request.get<"generation">().value();
+        if (desired->is_null<"delivery_generation">() || desired->get<"delivery_generation">() < delivery.generation) {
+            throw std::runtime_error("invalid edge snapshot generation");
+        }
+        if (desired->get<"delivery_generation">() > delivery.generation) {
             co_return;
         }
-        const auto& empty = request.get<"emptySnapshot">();
-        delivery.snapshot = co_await loadSnapshotByRevision(fence, delivery.nodeId, delivery.revision, empty ? empty->view() : std::string_view{});
+        delivery.snapshot = co_await loadSnapshotByRevision(fence, delivery.nodeId, delivery.revision);
         co_return;
     }
 
@@ -341,16 +342,11 @@ ruvia::task<void> ConfigSnapshotPublisher::deliver(Context& c, std::string_view 
     }
 }
 
-ruvia::task<ConfigSnapshotPublisher::Snapshot> ConfigSnapshotPublisher::loadSnapshotByRevision(ruvia::db_transaction& fence, std::string_view nodeId, std::uint64_t revision, std::string_view legacyEmpty) {
+ruvia::task<ConfigSnapshotPublisher::Snapshot> ConfigSnapshotPublisher::loadSnapshotByRevision(ruvia::db_transaction& fence, std::string_view nodeId, std::uint64_t revision) {
     using Revision = persistence::EdgeConfigRevisionEntity;
     using Entity = persistence::EdgeAcquisitionSnapshotEntity;
     using ruvia::db_expr;
-    auto payload = db_expr::coalesce({ Revision::column<"empty_snapshot">("revision").to_expr(), Entity::column<"payload">("snapshot").to_expr() });
-    if (!legacyEmpty.empty()) {
-        // Even the sole surviving copy from a legacy event must match
-        // the revision's stored digest before it can reach the queue.
-        payload = db_expr::coalesce({ payload, db_expr::value(legacyEmpty).cast(ruvia::db_data_type::jsonb) });
-    }
+    const auto payload = db_expr::coalesce({ Revision::column<"empty_snapshot">("revision").to_expr(), Entity::column<"payload">("snapshot").to_expr() });
     auto query = fence.repository<Revision>().query_builder("revision");
     query.select({ Revision::column<"sha256">("revision").as("digest"), { "payload", payload } })
         .join<Entity>(ruvia::db_join_type::left, "snapshot", (Entity::column<"node_id">("snapshot") == Revision::column<"node_id">("revision")) && (Entity::column<"revision">("snapshot") == Revision::column<"revision">("revision")))

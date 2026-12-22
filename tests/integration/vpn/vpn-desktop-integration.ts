@@ -340,6 +340,63 @@ async function holdDemandSnapshot(change: () => Promise<void>) {
     });
 }
 
+const sqlState = (expected: string) => (error: { errno?: string; code?: string }) =>
+    error.errno === expected || error.code === expected;
+
+async function routeOwnership() {
+    const isolated = randomUUID();
+    const gateway = randomUUID();
+    const windows = randomUUID();
+    const route = randomUUID();
+    await db`INSERT INTO vpn_network(id,name,overlay_cidr,status)
+        VALUES (${isolated},${'isolated-' + suffix},'100.97.0.0/16','disabled')`;
+    try {
+        await db`INSERT INTO vpn_peer(id,network_id,peer_type,edge_node_id,name,assigned_ipv4,status)
+            VALUES (${gateway},${isolated},'edge',${edgeA},'Gateway','100.97.0.2','pending')`;
+        await db`INSERT INTO vpn_peer(id,network_id,peer_type,user_id,name,public_key,assigned_ipv4)
+            VALUES (${windows},${isolated},'windows',${user},'Client',${publicKey()},'100.97.0.3')`;
+        await assert.rejects(
+            db`INSERT INTO vpn_route(id,network_id,edge_peer_id,lan_interface,target_cidr,virtual_cidr)
+                VALUES (${route},${isolated},${edgeA},'lan','192.168.8.0/24','172.31.18.0/24')`,
+            sqlState('23503'),
+            'a peer for the same Edge node in another network cannot own this route'
+        );
+        await db`INSERT INTO vpn_route(id,network_id,edge_peer_id,lan_interface,target_cidr,virtual_cidr)
+            VALUES (${route},${isolated},${gateway},'lan','192.168.8.0/24','172.31.18.0/24')`;
+        await assert.rejects(
+            db`UPDATE vpn_route SET edge_peer_id=${windows} WHERE id=${route}`,
+            sqlState('23503'),
+            'a Windows peer cannot own a route'
+        );
+        await assert.rejects(
+            db`UPDATE vpn_route SET edge_peer_id=${windows},edge_peer_type='windows' WHERE id=${route}`,
+            sqlState('23514'),
+            'the route owner type cannot be overridden'
+        );
+        await assert.rejects(
+            db`UPDATE vpn_peer SET peer_type='windows',edge_node_id=NULL,user_id=${user}
+                WHERE id=${gateway}`,
+            sqlState('23503'),
+            'the owner of a route must remain an Edge peer'
+        );
+        await assert.rejects(
+            db`UPDATE vpn_peer SET assigned_ipv4='100.97.0.2/24' WHERE id=${windows}`,
+            sqlState('23514'),
+            'an address mask cannot bypass the allocation barrier'
+        );
+        await assert.rejects(
+            db`INSERT INTO vpn_peer(id,network_id,peer_type,edge_node_id,name,assigned_ipv4,status)
+                VALUES (${randomUUID()},${isolated},'edge',${edgeA},'Duplicate','100.97.0.4','pending')`,
+            sqlState('23505'),
+            'each Edge node must have one peer per network'
+        );
+    } finally {
+        await db`DELETE FROM vpn_network WHERE id=${isolated}`;
+    }
+    assert.equal((await db`SELECT 1 FROM vpn_route WHERE id=${route}`).length, 0);
+    console.log('PASS network-scoped Edge route ownership and cascading cleanup');
+}
+
 async function deadlineClaims() {
     const notices = new Bun.RedisClient(redisUrl);
     let claims = 0;
@@ -451,6 +508,7 @@ try {
     }
     await db`INSERT INTO vpn_route(id,network_id,edge_peer_id,lan_interface,target_cidr,virtual_cidr,created_by,status) VALUES
         (${routeA},${network},${edgeA},'lan','192.168.1.0/24','172.31.10.0/24',${admin},'active')`;
+    await routeOwnership();
     const login = check(await request('POST', '/v1/auth/login', { username, password }, ''));
     assert.ok(login.token);
     assert.ok(login.refresh_token);
@@ -909,8 +967,7 @@ try {
         await assert.rejects(
             db`INSERT INTO vpn_peer(id,network_id,peer_type,user_id,name,public_key,assigned_ipv4,status)
                 VALUES (${randomUUID()},${network},'windows',${user},'Premature reuse',${publicKey()},${failedRelease.assignedIpv4}::inet,'active')`,
-            (error: { errno?: string; code?: string }) =>
-                error.errno === '23505' || error.code === '23505'
+            sqlState('23505')
         );
     } finally {
         await db`UPDATE vpn_network SET hub_private_key=${identity.hub_private_key} WHERE id=${network}`;

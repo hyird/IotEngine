@@ -347,8 +347,8 @@ void LiveHub::dispatch(std::string_view channel, std::string_view payload) {
                 return;
             }
             if (event.kind == "user") {
-                // Older outbox rows have no session/version. Recover the
-                // affected subscriber from committed state, not delivery time.
+                // User-wide hints have no session version. Recheck committed
+                // state instead of closing a connection opened after the change.
                 subscriber.markOverflow();
             } else {
                 subscriber.isRevoked = true;

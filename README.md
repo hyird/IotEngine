@@ -61,7 +61,7 @@ cmake -E copy_directory build/web build/Release/web
 说明：
 
 - 根 [CMakeLists.txt](CMakeLists.txt) 默认从 `VCPKG_ROOT` 加载依赖清单（Linux 默认 `x64-linux-musl` 与 `ports/cmake/llvm.cmake`，Windows 默认 `x64-windows-static`），同时构建前端至 `build/web/`。
-- 后端默认从当前工作目录加载 `.env`，从可执行文件同级 `web/` 目录托管前端资源，监听 `0.0.0.0:1102`；传入 `--migrate-only` 时仅执行数据库迁移后退出。
+- 后端默认从当前工作目录加载 `.env`，从可执行文件同级 `web/` 目录托管前端资源，监听 `0.0.0.0:1102`。数据库基线已编入程序；首次安装使用空库，`--migrate-only` 仅执行迁移及存储策略协调后退出。**不支持旧库原位升级**，切换前请先[备份并准备独立数据库](docs/build.md)。
 - 前端开发联调可运行 `bun run dev`（默认监听 `5173` 端口并代理至 `PORT` 指定的后端端口）。
 
 ## 关键配置（.env.example）

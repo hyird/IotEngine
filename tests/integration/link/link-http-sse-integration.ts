@@ -1,15 +1,15 @@
-import { sharedChannel } from '../../fixtures/redis/redis_channel.fixture';
 import assert from 'node:assert/strict';
 import { apiBase, databaseUrl, redisUrl } from '../../fixtures/integration/architecture-fixture';
-import {
-    openSnapshotSubscription,
-    type SnapshotSubscription,
-} from '../../fixtures/live/sse-fixture';
 import {
     ADMIN_USER_ID,
     ensureAuthSession,
     signAccessToken,
 } from '../../fixtures/integration/integration-helpers-fixture';
+import {
+    openSnapshotSubscription,
+    type SnapshotSubscription,
+} from '../../fixtures/live/sse-fixture';
+import { sharedChannel } from '../../fixtures/redis/redis_channel.fixture';
 
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
@@ -195,6 +195,7 @@ async function verifySubscriptionRaceAndRecovery() {
 async function verifyRuntimeAggregation() {
     await redis.send('SET', [runtimeOwnerKey, runtimeOwner, 'EX', '300']);
     const endpoint = {
+        transport: 'tcp',
         mode: 'TCP Client',
         targets: runtimeTargets.map((id, index) => ({
             id,

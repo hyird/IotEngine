@@ -175,7 +175,7 @@ ruvia::task<void> publishEvent(ruvia::web_worker_context& context, const persist
     }
     if (eventType == message::live::kAuthRevoked) {
         const auto& target = row.get<"aggregate_id">();
-        if ((aggregate != "user" && aggregate != "session") || !ruvia::uuid::try_parse(target)) {
+        if (!ruvia::uuid::try_parse(target)) {
             throw std::invalid_argument("invalid revocation target");
         }
         const auto channel = message::live::authRevokeChannel(identity.channels);
@@ -207,15 +207,7 @@ ruvia::task<void> publishEvent(ruvia::web_worker_context& context, const persist
     const auto schemaVersion = row.get<"schema_version">();
     const auto occurredAtMs = row.get<"occurred_at_ms">();
     if (eventType == "query.changed") {
-        // Schema 2 rows carry the changed entity ids; older rows
-        // carried table names and mean the whole topic changed.
-        std::vector<std::string> ids;
-        if (schemaVersion == 2) {
-            for (const auto id : service::message::live::splitIds(aggregateId)) {
-                ids.emplace_back(id);
-            }
-        }
-        co_await service::live::publish(ruvia::redis(context), identity.channels, aggregate, ids);
+        co_await service::live::publish(ruvia::redis(context), identity.channels, aggregate, std::span{ &aggregateId, 1 });
         if (aggregate == service::message::live::topic::kEdgeIo) {
             co_await service::messaging::stream::publishWake(ruvia::redis(context), identity.channels, service::message::wake::kEdgeIoDeadline);
         }

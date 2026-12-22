@@ -75,7 +75,7 @@ Modbus、S7、SL651、MC、FINS、DLT645、MQTT、外部 IO 沿用原有的分�
 
 |项目|原差异|统一语义与可复核依据|
 |---|---|---|
-|Modbus `modbus_mode`|Collector 缺省空串，Edge `TCP`|缺失取 `TCP`；`modbus/modbus.protocol.h` 的 TCP/RTU 分支，以及 `service/config/migrations/0001_initial.h` 的边缘链路绑定触发器；串口仍由触发器写入 `RTU`，显式值不覆盖。|
+|Modbus `modbus_mode`|Collector 缺省空串，Edge `TCP`|缺失取 `TCP`；`modbus/modbus.protocol.h` 的 TCP/RTU 分支，以及 `service/config/migrations/0001_initial/bindings.h` 的边缘链路绑定触发器；Edge 根据串口或 TCP 链路写入 `RTU` 或 `TCP`。|
 |Modbus `packet.mergeGap`|100 / 0|100；`web/pages/protocol/protocol.service.ts` 的默认包配置和 Collector `DeviceDefinition` 一致。`maxQuantity` 保持 125。|
 |Modbus `quantity`|0 / 1|1；`modbus/modbus.protocol.h` 读组和解码原本均将 0 钳制为 1，而控制写入拒绝 0。管理 API 仍要求显式 1–4；显式历史 0 不会被冒充为缺失。|
 |Modbus 字节序|两者均有继承|保留点位 `byteOrder` → 模型 `byteOrder` → `BIG_ENDIAN`，不读取已退役倍率。|
@@ -118,7 +118,7 @@ SL651 的普通要素和应答要素使用同一个 `position` 配置字段：`p
 |存储策略|`storagePolicy`|`report` 每次上报 / `change` 数据变化时|`report`|全部|
 |存储间隔|`storageIntervalSeconds`|0–86400，0 不限|0|全部|
 
-- 后端对任何协议中出现的上述数值字段按同一规则校验（`readInterval` 与快读字段兼容既有的十进制整数字符串写法；`storageIntervalSeconds` 只接受 JSON 整数），已退役的 `storageInterval` 仍拒绝。SL651、MQTT 为设备自报协议，没有采集间隔；ExternalIO 的 DO 命令不携带快读参数，因此不提供快读。数据库约束 `ck_protocol_config_storage_policy`（`service/config/migrations/0001_initial.h`）同时校验 `storageIntervalSeconds`；缺省等同 0。
+- 后端对任何协议中出现的上述数值字段按同一规则校验（`readInterval` 与快读字段兼容既有的十进制整数字符串写法；`storageIntervalSeconds` 只接受 JSON 整数），已退役的 `storageInterval` 仍拒绝。SL651、MQTT 为设备自报协议，没有采集间隔；ExternalIO 的 DO 命令不携带快读参数，因此不提供快读。数据库约束 `ck_protocol_config_storage_policy`（`service/config/migrations/0001_initial/devices.h`）同时校验 `storageIntervalSeconds`；缺省等同 0。
 - 独立 ExternalIO 设备的 `readInterval` 经 `DeviceConfig.report_interval_sec` 下发给固件作为采样上报周期；附加 ExternalIO 方案随宿主设备调度。
 - 快读：写命令回读完成时按 `commandFastReadDuration` 打开窗口，窗口内轮询周期取 `commandFastReadInterval`，窗口外取 `readInterval`。MC、FINS、DLT645 在命令后立即重新轮询；Modbus、S7 把已排定的下一次常规轮询改按快读间隔重新排定。Edge 设备沿用 `DeviceConfig` / `CommandRequest` 中已有的快读字段。
 

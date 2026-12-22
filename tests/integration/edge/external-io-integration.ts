@@ -1,14 +1,15 @@
 import assert from 'node:assert/strict';
 import { apiBase, databaseUrl, redisUrl } from '../../fixtures/integration/architecture-fixture';
 import {
-    openSnapshotSubscription,
-    type SnapshotSubscription,
-} from '../../fixtures/live/sse-fixture';
-import {
     ADMIN_USER_ID,
     issueAccessToken,
     until,
 } from '../../fixtures/integration/integration-helpers-fixture';
+import {
+    openSnapshotSubscription,
+    type SnapshotSubscription,
+} from '../../fixtures/live/sse-fixture';
+
 const db = new Bun.SQL(databaseUrl),
     redis = new Bun.RedisClient(redisUrl);
 const platform = '00000000-0000-7000-8000-000000000001',
@@ -295,6 +296,57 @@ try {
             [output, 'do0'],
         ]
     );
+    await db.begin(async (tx) => {
+        await tx.unsafe('SAVEPOINT attached');
+        async function rejected(query: () => Promise<unknown>, error: RegExp) {
+            await tx.unsafe('SAVEPOINT rejected');
+            await assert.rejects(query(), error);
+            await tx.unsafe('ROLLBACK TO SAVEPOINT rejected');
+        }
+        await rejected(
+            () => tx`UPDATE protocol_config SET enabled=false WHERE id=${io}`,
+            /remove device IO associations/
+        );
+        await rejected(
+            () => tx`UPDATE protocol_config SET config=config #- '{points,0}' WHERE id=${io}`,
+            /remove IO bindings/
+        );
+        await rejected(
+            () =>
+                tx`DELETE FROM device_external_io_binding WHERE device_id=${device} AND point_id=${output}`,
+            /releasing its channel/
+        );
+        const unavailable = ioConfig.points.map((p) =>
+            p.id === output ? { ...p, channel: 'do1' } : p
+        );
+        await rejected(
+            () =>
+                tx`UPDATE protocol_config SET config=config || ${{ points: unavailable }}::jsonb WHERE id=${io}`,
+            /scheme and edge capabilities/
+        );
+        const bindings = async () =>
+            (
+                await tx`SELECT point_id,channel FROM device_external_io_binding WHERE device_id=${device} ORDER BY channel`
+            ).map((row) => [row.point_id, row.channel]);
+        assert.deepEqual(await bindings(), [
+            [analog, 'AI0'],
+            [output, 'do0'],
+        ]);
+        const alternate = crypto.randomUUID();
+        const input = { ...ioConfig.points[0], id: crypto.randomUUID(), channel: 'AI1' };
+        const config = { storagePolicy: 'report', points: [input] };
+        await tx`INSERT INTO protocol_config(id,name,protocol,config,created_by)
+            VALUES(${alternate},${alternate},'ExternalIO',${config}::jsonb,${admin})`;
+        await tx`UPDATE device_external_io SET protocol_config_id=${alternate} WHERE device_id=${device}`;
+        assert.deepEqual(await bindings(), [[input.id, 'AI1']]);
+        await tx`UPDATE device SET deleted_at=NOW() WHERE id=${device}`;
+        assert.deepEqual(await bindings(), []);
+        assert.equal(
+            (await tx`SELECT 1 FROM device_external_io WHERE device_id=${device}`).length,
+            0
+        );
+        await tx.unsafe('ROLLBACK TO SAVEPOINT attached');
+    });
     const otherNode = crypto.randomUUID();
     await db`INSERT INTO edge_node(id,platform_id,imei,enrollment_status) VALUES(${otherNode},${platform},${imei()},'approved')`;
     try {

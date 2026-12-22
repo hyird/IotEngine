@@ -244,15 +244,7 @@ async function recoverCommittedSnapshot() {
         );
         assert.equal(Number(await redis.send('EXISTS', [`iot:edge:config:${other}`])), 0);
 
-        // Before the migration, an unacknowledged empty event could be the
-        // only surviving copy of the frames. Recover it after Redis data loss.
-        await db.begin(async (tx) => {
-            await tx`UPDATE outbox_event e SET payload=(e.payload-'generation') ||
-                jsonb_build_object('emptySnapshot',r.empty_snapshot::text)
-                FROM edge_config_revision r WHERE e.id=${event} AND r.node_id=${node}
-                AND r.revision=${saved.revision}::bigint`;
-            await tx`UPDATE edge_config_revision SET empty_snapshot=NULL WHERE node_id=${node}`;
-        });
+        // Redis loss must not require a second copy of the frames in the event.
         await redis.send('DEL', [version, delivered, `iot:edge:config-generation:${node}`]);
         await retry();
         assert.equal(await redis.send('GET', [version]), saved.revision);
@@ -837,14 +829,15 @@ async function recoverCapability() {
         assert.deepEqual(await frames(), original.slice(1), 'duplicate report restarted delivery');
         assert.equal((await requests()).length, 2);
 
-        // A legacy revision whose original event was already pruned cannot
-        // prove its acquisition epoch. Restore under a new revision instead.
+        // Pruning delivery receipts must not lose the immutable empty revision.
         await db`DELETE FROM outbox_event WHERE aggregate_id=${node} AND event_type='edge.snapshot'`;
-        await db`UPDATE edge_config_revision SET empty_snapshot=NULL WHERE node_id=${node}`;
+        await assert.rejects(
+            db`UPDATE edge_config_revision SET empty_snapshot=NULL WHERE node_id=${node}`,
+            /check constraint/i
+        );
         await report(43);
-        const replacement = await redis.send('GET', [version]);
-        assert(BigInt(String(replacement)) > BigInt(String(revision)));
-        assert.equal((await frames()).length, 2);
+        assert.equal(await redis.send('GET', [version]), revision);
+        assert.deepEqual(await frames(), original);
     } finally {
         await db`DELETE FROM outbox_event WHERE aggregate_id=${node} AND event_type='edge.snapshot'`;
         await db`DELETE FROM edge_node WHERE id=${node}`;

@@ -30,15 +30,11 @@ async function listenerPids() {
           AND application_name='iot-outbox-listener' AND state='idle'`;
     return rows.map((row) => Number(row.pid));
 }
-async function notifyOutbox() {
-    await redis.send('PUBLISH', [sharedChannel(redisUrl, 'outbox:notify'), '1']);
-}
 async function insert(delaySeconds = 0) {
     const id = crypto.randomUUID();
     ids.push(id);
-    await db`INSERT INTO outbox_event(id,event_type,aggregate_type,aggregate_id,action,schema_version,available_at)
-        VALUES(${id},'query.changed','auth',${id},'test',1,clock_timestamp()+make_interval(secs=>${delaySeconds}))`;
-    await notifyOutbox();
+    await db`INSERT INTO outbox_event(id,event_type,aggregate_type,aggregate_id,action,schema_version,lane,available_at)
+        VALUES(${id},'query.changed','test',${id},'test',2,1,clock_timestamp()+make_interval(secs=>${delaySeconds}))`;
     return id;
 }
 async function coordinatorActive() {
@@ -90,8 +86,8 @@ try {
     const rollback = new Error('intentional rollback');
     try {
         await db.begin(async (tx) => {
-            await tx`INSERT INTO outbox_event(id,event_type,aggregate_type,aggregate_id,action,schema_version)
-                VALUES(${rolledBack},'query.changed','auth',${rolledBack},'test',1)`;
+            await tx`INSERT INTO outbox_event(id,event_type,aggregate_type,aggregate_id,action,schema_version,lane)
+                VALUES(${rolledBack},'query.changed','test',${rolledBack},'test',2,1)`;
             await Bun.sleep(500);
             assert.equal(await checks(), idle, 'uncommitted INSERT woke dispatch');
             throw rollback;
@@ -101,10 +97,7 @@ try {
     }
     assert.equal((await db`SELECT id FROM outbox_event WHERE id=${rolledBack}`).length, 0);
     // Commit directly on a drained queue: the producer dies before Redis PUBLISH.
-    const immediate = crypto.randomUUID();
-    ids.push(immediate);
-    await db`INSERT INTO outbox_event(id,event_type,aggregate_type,aggregate_id,action,schema_version)
-        VALUES(${immediate},'query.changed','auth',${immediate},'test',1)`;
+    const immediate = await insert();
     await until(() => published(immediate), 'commit without Redis PUBLISH did not wake dispatch');
     console.log('PASS commit wakes dispatch without Redis PUBLISH; rollback does not publish');
 
@@ -118,8 +111,8 @@ try {
             FROM pg_stat_activity WHERE pid=${listeners[0]} AND datname=current_database()
               AND usename=current_user AND application_name='iot-outbox-listener'`;
         assert.equal(result?.stopped, true);
-        await tx`INSERT INTO outbox_event(id,event_type,aggregate_type,aggregate_id,action,schema_version)
-            VALUES(${missed},'query.changed','auth',${missed},'test',1)`;
+        await tx`INSERT INTO outbox_event(id,event_type,aggregate_type,aggregate_id,action,schema_version,lane)
+            VALUES(${missed},'query.changed','test',${missed},'test',2,1)`;
     });
     await until(async () => {
         const reconnected = await listenerPids();
@@ -162,69 +155,72 @@ try {
     const topic = `coalesce-${crypto.randomUUID()}`;
     const oldClaim = crypto.randomUUID();
     const dirty = await db.begin(async (tx) => {
-        await tx`SELECT enqueue_query_change(${topic}, ARRAY['a','b'], 'INSERT')`;
-        await tx`SELECT enqueue_query_change(${topic}, ARRAY['b','c'], 'UPDATE') FROM generate_series(1,1000)`;
-        const rows = await tx`SELECT id,aggregate_id FROM outbox_event
-            WHERE aggregate_type=${topic} ORDER BY aggregate_id`;
+        await tx`SELECT enqueue_query_change(${topic}, ARRAY['b','a','b'], 'INSERT')`;
+        await tx`UPDATE outbox_event SET attempts=1,available_at=now()+interval '1 minute'
+            WHERE aggregate_type=${topic} AND aggregate_id='b'`;
+        await tx`SELECT enqueue_query_change(${topic}, ARRAY['c','b','c'], 'UPDATE') FROM generate_series(1,1000)`;
+        const rows =
+            await tx`SELECT id,aggregate_id,attempts,available_at=now()+interval '1 minute' AS delayed
+            FROM outbox_event WHERE aggregate_type=${topic} ORDER BY aggregate_id`;
         assert.deepEqual(
             rows.map((row) => row.aggregate_id),
             ['a', 'b', 'c']
         );
+        assert.equal(rows[1].attempts, 1);
+        assert.equal(rows[1].delayed, true, 'coalescing bypassed retry backoff');
         await tx`UPDATE outbox_event SET claim_id=${oldClaim},available_at=now()+interval '60 seconds'
             WHERE aggregate_type=${topic}`;
-        await tx`SELECT enqueue_query_change(${topic}, ARRAY['b'], 'DELETE')`;
-        const stale = await tx`UPDATE outbox_event SET published_at=now()
-            WHERE aggregate_type=${topic} AND claim_id=${oldClaim} RETURNING aggregate_id`;
-        assert.deepEqual(stale.map((row) => row.aggregate_id).sort(), ['a', 'c']);
         return rows;
     });
     ids.push(...dirty.map((row) => row.id));
-    await notifyOutbox();
+    // The claim is committed before the next writer invalidates it. A late
+    // acknowledgement can still complete its neighbours, but not the new change.
+    await db`SELECT enqueue_query_change(${topic}, ARRAY['b','b'], 'DELETE')`;
+    const stale = await db`UPDATE outbox_event SET published_at=now(),claim_id=NULL
+        WHERE aggregate_type=${topic} AND claim_id=${oldClaim} RETURNING aggregate_id`;
+    assert.deepEqual(stale.map((row) => row.aggregate_id).sort(), ['a', 'c']);
     await until(() => published(dirty[1].id), 'new change was lost to a stale claim');
     const abandoned = crypto.randomUUID();
     ids.push(abandoned);
-    await db`INSERT INTO outbox_event(id,event_type,aggregate_type,aggregate_id,action,schema_version,claim_id,available_at)
-        VALUES(${abandoned},'query.changed',${topic},'d','test',2,${oldClaim},now()+interval '1 second')`;
-    await notifyOutbox();
+    await db`INSERT INTO outbox_event(id,event_type,aggregate_type,aggregate_id,action,schema_version,lane,claim_id,available_at)
+        VALUES(${abandoned},'query.changed',${topic},'d','test',2,1,${oldClaim},now()+interval '1 second')`;
     await until(() => published(abandoned), 'abandoned claim was not recovered at expiry');
-    console.log('PASS overlapping invalidations, stale claim and worker crash recovery');
+    console.log('PASS duplicate ids, retry backoff, stale claim and worker crash recovery');
 
-    // Schema 2 query changes carry entity ids into the live change; schema 1
-    // rows (table names in aggregate_id) publish the whole topic.
-    const entityTopic = `test-${crypto.randomUUID()}`,
-        legacyTopic = `test-${crypto.randomUUID()}`;
-    const entityId = crypto.randomUUID(),
-        legacyId = crypto.randomUUID();
-    ids.push(entityId, legacyId);
+    const entityTopic = `test-${crypto.randomUUID()}`;
+    const wholeTopic = `test-${crypto.randomUUID()}`;
+    const entityId = crypto.randomUUID();
     const liveSubscriber = new Bun.RedisClient(redisUrl);
     const receivedTopics: Record<string, string> = {};
     try {
-        const entityChannel = sharedChannel(redisUrl, `live:topic:${entityTopic}`);
-        const legacyChannel = sharedChannel(redisUrl, `live:topic:${legacyTopic}`);
-        await liveSubscriber.subscribe(entityChannel, (payload) => {
-            receivedTopics[entityTopic] = payload;
+        for (const name of [entityTopic, wholeTopic]) {
+            const channel = sharedChannel(redisUrl, `live:topic:${name}`);
+            await liveSubscriber.subscribe(channel, (payload) => {
+                receivedTopics[name] = payload;
+            });
+        }
+        const events = await db.begin(async (tx) => {
+            await tx`SELECT enqueue_query_change(${entityTopic}, ARRAY[${entityId},${entityId}]::text[], 'UPDATE')`;
+            await tx`SELECT enqueue_query_change(${wholeTopic}, ARRAY['',''], 'DELETE')`;
+            return tx`SELECT id FROM outbox_event WHERE aggregate_type IN (${entityTopic},${wholeTopic})`;
         });
-        await liveSubscriber.subscribe(legacyChannel, (payload) => {
-            receivedTopics[legacyTopic] = payload;
-        });
-        await db`INSERT INTO outbox_event(id,event_type,aggregate_type,aggregate_id,action,schema_version)
-            VALUES(${entityId},'query.changed',${entityTopic},'a,b','test',2),(${legacyId},'query.changed',${legacyTopic},'device','test',1)`;
-        await notifyOutbox();
+        ids.push(...events.map((row) => row.id));
+        assert.equal(events.length, 2);
         await until(
             async () =>
-                (await published(entityId)) &&
-                (await published(legacyId)) &&
                 entityTopic in receivedTopics &&
-                legacyTopic in receivedTopics,
+                wholeTopic in receivedTopics &&
+                (await published(events[0].id)) &&
+                (await published(events[1].id)),
             'query changes were not dispatched'
         );
-        assert.equal(receivedTopics[entityTopic], 'a,b');
-        assert.equal(receivedTopics[legacyTopic], '');
+        assert.equal(receivedTopics[entityTopic], entityId);
+        assert.equal(receivedTopics[wholeTopic], '');
     } finally {
         await liveSubscriber.unsubscribe().catch(() => {});
         liveSubscriber.close();
     }
-    console.log('PASS outbox query changes publish entity ids');
+    console.log('PASS query changes publish one entity or the whole topic');
 
     const future = await insert(2);
     await Bun.sleep(500);
@@ -243,8 +239,7 @@ try {
 
     const lease = 'iot:coordinator:outbox:lease';
     const temporaryHolder = crypto.randomUUID();
-    const recovering = crypto.randomUUID();
-    ids.push(recovering);
+    let recovering: string;
     await redis.send('SET', [lease, temporaryHolder, 'PX', '15000']);
     try {
         await until(
@@ -252,8 +247,7 @@ try {
             'former holder did not yield the lease and close LISTEN',
             10000
         );
-        await db`INSERT INTO outbox_event(id,event_type,aggregate_type,aggregate_id,action,schema_version)
-            VALUES(${recovering},'query.changed','auth',${recovering},'test',1)`;
+        recovering = await insert();
     } finally {
         await redis.send('EVAL', [
             "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end; return 0",
@@ -284,7 +278,6 @@ try {
     ids.push(retryId);
     await db`INSERT INTO outbox_event(id,event_type,aggregate_type,aggregate_id,action,schema_version)
         VALUES(${retryId},'config.changed','access_key',${retryId},'test',1)`;
-    await notifyOutbox();
     await until(async () => {
         const rows = await db`SELECT attempts, last_error, published_at,
             extract(epoch FROM (available_at - occurred_at))::float8 AS delay
@@ -300,7 +293,6 @@ try {
     ids.push(exhaustedId);
     await db`INSERT INTO outbox_event(id,event_type,aggregate_type,aggregate_id,action,schema_version,attempts)
         VALUES(${exhaustedId},'config.changed','access_key',${exhaustedId},'test',1,19)`;
-    await notifyOutbox();
     await until(async () => {
         const rows = await db`SELECT attempts, published_at, dead_lettered_at,
             extract(epoch FROM (available_at - dead_lettered_at))::float8 AS delay

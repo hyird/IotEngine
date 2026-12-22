@@ -10,11 +10,11 @@ import {
     signAccessToken,
     until,
 } from '../../fixtures/integration/integration-helpers-fixture';
-import { sharedChannel } from '../../fixtures/redis/redis_channel.fixture';
 import {
     openSnapshotSubscription,
     type SnapshotSubscription,
 } from '../../fixtures/live/sse-fixture';
+import { sharedChannel } from '../../fixtures/redis/redis_channel.fixture';
 
 const dbUrl = databaseUrl;
 const ports = (Bun.env.LIVE_QUERY_API_PORTS ?? '')
@@ -189,7 +189,6 @@ async function sessionRevocation() {
     const logoutId = crypto.randomUUID();
     const siblingId = crypto.randomUUID();
     const secondId = crypto.randomUUID();
-    const legacy = crypto.randomUUID();
     let stream: SnapshotSubscription | undefined;
     const expectProfile = async (profile: SnapshotSubscription) => {
         const initial = new Set<string>();
@@ -215,7 +214,7 @@ async function sessionRevocation() {
             BEGIN NEW.available_at := clock_timestamp() + interval '1 hour'; RETURN NEW; END $$`);
         await db.unsafe(`CREATE TRIGGER test_defer_session_revoke BEFORE INSERT ON outbox_event
             FOR EACH ROW WHEN (NEW.event_type = 'auth.revoked' AND
-                NEW.aggregate_id IN ('${logoutId}', '${siblingId}', '${secondId}', '${user.id}'))
+                NEW.aggregate_id IN ('${logoutId}', '${siblingId}', '${secondId}'))
             EXECUTE FUNCTION test_defer_session_revoke()`);
 
         stream = await openSnapshotSubscription('/v1/devices/events', logout, {
@@ -255,19 +254,20 @@ async function sessionRevocation() {
             includeUser: true,
         });
         await expectProfile(stream);
-        // Simulate an unacknowledged pre-upgrade user event as well as the
-        // actual delayed session events. All must go through the real relay.
-        await db`INSERT INTO outbox_event(id,event_type,aggregate_type,aggregate_id,action,schema_version)
-            VALUES(${legacy},'auth.revoked','user',${user.id},'revoke',1)`;
+        // Only immutable session identities can be revoked by a delayed event.
+        await assert.rejects(
+            db`INSERT INTO outbox_event(id,event_type,aggregate_type,aggregate_id,action,schema_version)
+                VALUES(gen_random_uuid(),'auth.revoked','user',${user.id},'revoke',1)`,
+            { errno: '23514' }
+        );
         await db`UPDATE outbox_event SET available_at=clock_timestamp() WHERE event_type='auth.revoked'
-            AND (id=${legacy} OR aggregate_id IN (${logoutId}, ${siblingId}, ${secondId}))`;
-        await redis.send('PUBLISH', [sharedChannel(redisUrl, 'outbox:notify'), '1']);
+            AND aggregate_id IN (${logoutId}, ${siblingId}, ${secondId})`;
         await until(async () => {
             const [row] =
                 await db`SELECT count(*)::int AS n FROM outbox_event WHERE event_type='auth.revoked'
-                AND (id=${legacy} OR aggregate_id IN (${logoutId}, ${siblingId}, ${secondId}))
+                AND aggregate_id IN (${logoutId}, ${siblingId}, ${secondId})
                 AND published_at IS NOT NULL`;
-            return row.n === 4;
+            return row.n === 3;
         }, 'delayed session revocations were not recovered');
         await api(ports[1], 'PUT', `/v1/users/${user.id}`, { nickname: tag });
         for (;;) {
@@ -277,7 +277,7 @@ async function sessionRevocation() {
         }
         await me(fresh.token);
 
-        // A legacy event is still actionable when its session really is gone.
+        // A user-wide Redis hint must recheck the committed session.
         await db`UPDATE sys_auth_session SET revoked_at=now() WHERE user_id=${user.id} AND revoked_at IS NULL`;
         await redis.send('PUBLISH', [sharedChannel(redisUrl, 'auth:revoke'), `user:${user.id}`]);
         const revoked = await stream.next();
@@ -292,7 +292,7 @@ async function sessionRevocation() {
         await db.unsafe('DROP TRIGGER IF EXISTS test_defer_session_revoke ON outbox_event');
         await db.unsafe('DROP FUNCTION IF EXISTS test_defer_session_revoke()');
         await db`DELETE FROM outbox_event WHERE event_type='auth.revoked' AND
-            (id=${legacy} OR aggregate_id IN (${logoutId}, ${siblingId}, ${secondId}))`;
+            aggregate_id IN (${logoutId}, ${siblingId}, ${secondId})`;
         await db`DELETE FROM sys_user_role WHERE user_id IN (SELECT id FROM sys_user WHERE username=${tag})`;
         await db`DELETE FROM sys_user WHERE username=${tag}`;
         await db`DELETE FROM sys_role WHERE code=${tag}`;
