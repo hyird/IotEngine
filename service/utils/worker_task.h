@@ -97,7 +97,7 @@ class WorkerCompletionSender final {
     ~WorkerCompletionSender() { abandon(); }
 
     template <typename Value = T>
-        requires(!std::is_void_v<T> && std::convertible_to<Value&&, T>)
+        requires(!std::is_void_v<T> && std::convertible_to<Value &&, T>)
     [[nodiscard]] bool complete(Value&& value) noexcept(std::is_nothrow_constructible_v<T, Value&&>) {
         if (!state_ || state_->settled) {
             return false;

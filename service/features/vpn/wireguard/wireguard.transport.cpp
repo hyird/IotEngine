@@ -31,8 +31,8 @@
 #endif
 
 #include "service/common/advisory_lock.h"
-#include "service/common/message_vpn.h"
-#include "service/common/wireguard.h"
+#include "service/common/vpn/vpn.message.h"
+#include "service/common/vpn/wireguard.h"
 #include "service/features/vpn/wireguard/wireguard.config.h"
 #include "service/features/vpn/wireguard/wireguard.types.h"
 #include "service/utils/network.h"

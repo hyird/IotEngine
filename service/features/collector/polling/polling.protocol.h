@@ -4,7 +4,7 @@
 
 #include <ruvia/operation_options.h>
 
-#include "service/common/message_envelope.h"
+#include "service/common/messaging/envelope.h"
 #include "service/features/collector/collector.protocol.h"
 #include "service/features/collector/polling/polling.types.h"
 #include "service/features/collector/scheduling/scheduling.protocol.h"

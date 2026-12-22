@@ -1,0 +1,62 @@
+#pragma once
+
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+
+#include <ruvia/redis_executor.h>
+#include <ruvia/task.h>
+
+#include "service/common/messaging/envelope.h"
+#include "service/common/uuid.h"
+#include "service/common/worker.h"
+#include "service/features/collector/collector.types.h"
+
+namespace service::derived {
+struct DeviceCalculation;
+}
+
+namespace service::collector {
+
+// 派生值计算：按设备缓存已解析的派生配置（快照更新时只重建原文变化的设备），
+// 对采集样本追加派生值，并在到期时为设备生成派生样本。实例归所属 Collector Worker；
+// 到期时刻的调度与取消由 Worker 驱动。
+class CollectorDerivedService final {
+  public:
+    struct Outcome {
+        std::optional<std::int64_t> nextDeadline;
+        // 生成本结果的配置版本；0 表示设备没有生效的派生配置，不再调度到期。
+        std::uint64_t revision = 0;
+    };
+
+    CollectorDerivedService(ruvia::redis_executor redis, service::common::UuidV7State& uuidState, const common::WorkerIdentity& identity);
+
+    CollectorDerivedService(const CollectorDerivedService&) = delete;
+    CollectorDerivedService& operator=(const CollectorDerivedService&) = delete;
+
+    void reload(const RuntimeSnapshot& snapshot);
+
+    // 有派生配置时与计算状态一起发布，否则直接发布原样本。
+    ruvia::task<Outcome> append(message::ParsedDeviceMessage& parsed);
+
+    // 输入或窗口到期时为设备生成派生样本；revision 与当前配置不一致（配置已更新）时不再生效。
+    ruvia::task<Outcome> expire(const DeviceDefinition& device, std::string_view connectionId, std::optional<std::uint64_t> revision);
+
+  private:
+    struct Entry {
+        std::shared_ptr<const service::derived::DeviceCalculation> calculation;
+        std::uint64_t revision = 0;
+    };
+
+    ruvia::redis_executor redis_;
+    service::common::UuidV7State& uuidState_;
+    const common::WorkerIdentity& identity_;
+    std::map<std::string, Entry, std::less<>> calculations_;
+    std::uint64_t revision_ = 0;
+};
+
+} // namespace service::collector

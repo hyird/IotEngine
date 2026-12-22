@@ -9,7 +9,6 @@
 #include <ruvia/binary_text_encoding.h>
 #include <ruvia/decimal_text.h>
 
-#include "service/common/message_collector.h"
 #include "service/features/collector/collector.config.h"
 
 namespace service::collector::config {

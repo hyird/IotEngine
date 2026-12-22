@@ -5,7 +5,7 @@
 #include <ruvia/model_json.h>
 
 #include "service/common/http.h"
-#include "service/common/message_live.h"
+#include "service/common/live/live.message.h"
 #include "service/middleware/auth.h"
 #include "service/middleware/live.h"
 #include "service/middleware/permission.h"

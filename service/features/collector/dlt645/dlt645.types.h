@@ -5,7 +5,8 @@
 
 namespace service::collector::dlt645 {
 
-enum class Version { V1997, V2007 };
+enum class Version { V1997,
+                     V2007 };
 
 struct Connection {
     Version version = Version::V2007;

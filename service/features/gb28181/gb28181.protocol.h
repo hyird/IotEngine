@@ -18,9 +18,9 @@
 #include <ruvia/model_json.h>
 #include <ruvia/model_scalars.h>
 
+#include "service/common/gb28181/gb28181.message.h"
 #include "service/common/http.h"
-#include "service/common/message_envelope.h"
-#include "service/common/message_gb28181.h"
+#include "service/common/messaging/envelope.h"
 #include "service/common/redis_scope.h"
 #include "service/common/timestamp.h"
 #include "service/features/gb28181/device/device.types.h"

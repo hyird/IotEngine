@@ -12,10 +12,9 @@
 #include <ruvia/db_query.h>
 #include <ruvia/redis_executor.h>
 
-#include "service/common/access.entity.h"
-#include "service/common/message_access.h"
-#include "service/common/message_collector.h"
-#include "service/common/message_envelope.h"
+#include "service/common/access/access.message.h"
+#include "service/common/messaging/envelope.h"
+#include "service/common/telemetry/telemetry.message.h"
 #include "service/features/access/access.types.h"
 #include "service/utils/json.h"
 #include "service/utils/number.h"
@@ -50,12 +49,6 @@ end
 redis.call('PUBLISH', KEYS[3], id)
 return id
 )lua";
-
-using service::common::entities::OpenAccessKeyDeviceEntity;
-using service::common::entities::OpenAccessKeyEntity;
-using service::common::entities::OpenAccessLogEntity;
-using service::common::entities::OpenMqttEntity;
-using service::common::entities::OpenWebhookEntity;
 
 RUVIA_DB_PROJECTION(SessionSnapshot, RUVIA_DB_COLUMN(access_key_hash, std::string), RUVIA_DB_COLUMN(id, std::string), RUVIA_DB_COLUMN(name, std::string), RUVIA_DB_COLUMN(status, std::string), RUVIA_DB_COLUMN(expires_at_ms, std::string), RUVIA_DB_COLUMN(scopes, std::string), RUVIA_DB_COLUMN(device_ids, std::string));
 

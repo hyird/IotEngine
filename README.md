@@ -4,7 +4,7 @@
 
 ## 核心组成
 
-- `service/`：C++20 + Ruvia 服务端（内嵌 ZLMediaKit `mk_api` 媒体面），采用 Share-Nothing Worker 架构；管理接口统一使用 `/v1/*` 复数资源路由。`features/` 可直接引用 `modules/` 的实体和公开 Service，管理模块调用同 Worker 后台能力经由 `service/common/feature_ports.h` 的 `*Port` 契约端口解耦。认证会话、细粒度资源授权与实时推送由 `sys_auth_session`、`sys_resource_grant` 及各 Worker 独占连接复用的 `LiveHub` 配合 `outbox:notify` 驱动；遥测数据与原始采集报文分别写入 `device_data` 与 `device_data_acquisition` 双超表。
+- `service/`：C++20 + Ruvia 服务端（内嵌 ZLMediaKit `mk_api` 媒体面），采用 Share-Nothing Worker 架构；管理接口统一使用 `/v1/*` 复数资源路由。`features/` 可直接引用 `modules/` 的实体和公开 Service，管理模块调用同 Worker 后台能力经由 `service/common/<领域>/*.port.h` 的 `*Port` 契约端口解耦。认证会话、细粒度资源授权与实时推送由 `sys_auth_session`、`sys_resource_grant` 及各 Worker 独占连接复用的 `LiveHub` 配合 `outbox:notify` 驱动；遥测数据与原始采集报文分别写入 `device_data` 与 `device_data_acquisition` 双超表。
 - `web/`：React 19 + Ant Design + Tailwind CSS 4 管理端，构建产物输出至 `build/web/` 并由后端静态托管。
 - `clients/windows/`：Windows 原生 WireGuard VPN 服务与 WinUI 客户端，以及独立的 Windows Modbus TCP Server 网关。
 - EdgeNode 与开放接入兼容：保留 `GET /edge/v1/connect` WebSocket 接入与 Nanopb/Protobuf 线协议（兼容 `0.3.70` 及 `0.3.86`–`0.3.89` 边缘固件的配置下发、原始采样与分块固件升级），并完整保留外部 Webhook（`X-IOT-Event`、`X-IOT-Timestamp`、`X-IOT-Delivery`、`X-IOT-Signature: sha256=<hex>` 及 6 种事件信封）与 `/open-api/device/{list,realtime,history,command,alert}` 外部接口契约。

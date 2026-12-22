@@ -22,6 +22,7 @@
 #include <ruvia/decimal_text.h>
 #include <ruvia/timeout_duration.h>
 
+#include "service/common/uuid.h"
 #include "service/features/gb28181/sip/sip.protocol.h"
 #include "service/utils/log.h"
 

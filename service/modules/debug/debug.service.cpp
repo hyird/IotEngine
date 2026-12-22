@@ -6,7 +6,8 @@
 #include <string_view>
 #include <utility>
 
-#include "service/common/message_collector.h"
+#include "service/common/collector/collector.message.h"
+#include "service/common/packet_log/packet_log.message.h"
 #include "service/modules/debug/debug.entity.h"
 #include "service/utils/redis.h"
 

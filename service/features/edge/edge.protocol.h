@@ -11,14 +11,15 @@
 #include <google/protobuf/message.h>
 #include <locale>
 #include <nanopb.pb.h>
-#include <ruvia/binary_text_encoding.h>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
 
-#include "service/common/message_edge.h"
+#include <ruvia/binary_text_encoding.h>
+
+#include "service/common/edge/edge.message.h"
 #include "service/common/uuid.h"
 #include "service/utils/json.h"
 #include "service/utils/number.h"

@@ -19,7 +19,7 @@
 #include <utility>
 #include <vector>
 
-#include "service/common/message_envelope.h"
+#include "service/common/messaging/envelope.h"
 #include "service/features/collector/collector.protocol.h"
 #include "service/features/collector/register_value/register_value.protocol.h"
 #include "service/features/collector/scheduling/scheduling.protocol.h"

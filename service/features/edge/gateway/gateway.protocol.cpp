@@ -5,7 +5,7 @@
 #include <stdexcept>
 #include <utility>
 
-#include "service/common/message_edge.h"
+#include "service/common/edge/edge.message.h"
 #include "service/common/uuid.h"
 
 namespace service::edge::gateway {

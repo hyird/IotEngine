@@ -16,8 +16,8 @@
 #include <ruvia/redis_executor.h>
 #include <ruvia/redis_repository.h>
 
-#include "service/common/message_collector.h"
-#include "service/common/message_envelope.h"
+#include "service/common/messaging/envelope.h"
+#include "service/common/observability/observability.message.h"
 #include "service/common/worker.h"
 #include "service/modules/system/operations/operations.entity.h"
 #include "service/modules/system/operations/operations.types.h"

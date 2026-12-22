@@ -16,7 +16,7 @@
 #include <ruvia/task.h>
 #include <ruvia/worker_ref.h>
 
-#include "service/common/message_edge.h"
+#include "service/common/edge/edge.message.h"
 #include "service/common/uuid.h"
 #include "service/utils/worker_task.h"
 

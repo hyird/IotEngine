@@ -27,9 +27,9 @@
 #include <ruvia/worker_timer.h>
 
 #include "service/common/http.h"
-#include "service/common/live_port.h"
-#include "service/common/live_session_port.h"
-#include "service/common/message_live.h"
+#include "service/common/live/live.message.h"
+#include "service/common/live/live.port.h"
+#include "service/common/live/session.port.h"
 #include "service/common/worker.h"
 #include "service/middleware/auth.h"
 #include "service/middleware/request_context.h"

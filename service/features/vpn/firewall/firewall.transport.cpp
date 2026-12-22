@@ -18,7 +18,7 @@
 #include <unistd.h>
 #endif
 
-#include "service/common/message_vpn.h"
+#include "service/common/vpn/vpn.message.h"
 #include "service/features/vpn/firewall/firewall.types.h"
 #include "service/utils/network.h"
 

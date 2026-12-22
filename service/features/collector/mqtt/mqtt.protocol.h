@@ -7,7 +7,7 @@
 #include <ruvia/decimal_text.h>
 #include <ruvia/model_json.h>
 
-#include "service/common/mqtt_report.h"
+#include "service/common/collector/mqtt_report.h"
 #include "service/features/collector/collector.protocol.h"
 #include "service/features/collector/mqtt/mqtt.types.h"
 #include "service/utils/json.h"

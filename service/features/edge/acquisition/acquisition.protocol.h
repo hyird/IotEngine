@@ -3,7 +3,7 @@
 #include <string_view>
 #include <vector>
 
-#include "service/common/message_envelope.h"
+#include "service/common/messaging/envelope.h"
 #include "service/features/collector/collector.types.h"
 #include "service/features/edge/edge.protocol.h"
 

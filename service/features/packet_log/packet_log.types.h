@@ -7,7 +7,12 @@
 
 namespace service::packet_log {
 
-enum class Level { Trace, Debug, Info, Warn, Error, Off };
+enum class Level { Trace,
+                   Debug,
+                   Info,
+                   Warn,
+                   Error,
+                   Off };
 
 struct Context final {
     std::size_t workerIndex = std::numeric_limits<std::size_t>::max();

@@ -9,11 +9,11 @@
 #include <ruvia/timeout_duration.h>
 #include <ruvia/worker_timer.h>
 
-#include "service/common/message_edge.h"
-#include "service/common/message_envelope.h"
+#include "service/common/edge/edge.message.h"
+#include "service/common/messaging/envelope.h"
 #include "service/common/uuid.h"
 #include "service/common/worker.h"
-#include "service/features/edge/gateway/gateway.service.h"
+#include "service/features/edge/gateway/gateway.processor.h"
 #include "service/features/edge/gateway/gateway.transport.h"
 #include "service/utils/log.h"
 #include "service/utils/uuid.h"

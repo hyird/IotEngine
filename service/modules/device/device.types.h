@@ -10,9 +10,9 @@
 #include <ruvia/json_value.h>
 #include <ruvia/model_schema.h>
 
-#include "service/common/device_parameter.h"
+#include "service/common/collector/mqtt_report.h"
+#include "service/common/device/device_parameter.h"
 #include "service/common/http.h"
-#include "service/common/mqtt_report.h"
 #include "service/common/uuid.h"
 #include "service/modules/debug/debug.types.h"
 #include "service/modules/link/link.types.h"

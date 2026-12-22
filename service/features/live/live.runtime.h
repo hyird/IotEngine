@@ -20,11 +20,11 @@
 #include <ruvia/web_worker.h>
 #include <ruvia/worker_timer.h>
 
-#include "service/common/message_collector.h"
-#include "service/common/message_live.h"
+#include "service/common/collector/collector.message.h"
+#include "service/common/live/live.message.h"
 #include "service/common/worker.h"
-#include "service/features/live/hub/hub.service.h"
-#include "service/features/live/live.service.h"
+#include "service/features/live/hub/hub.processor.h"
+#include "service/features/live/live.processor.h"
 #include "service/utils/log.h"
 #include "service/utils/redis.h"
 #include "service/utils/worker_task.h"

@@ -1,0 +1,221 @@
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <cstdint>
+#include <edge.pb.h>
+#include <span>
+#include <string>
+#include <string_view>
+
+#include <ruvia/binary_text_encoding.h>
+#include <ruvia/db_executor.h>
+#include <ruvia/db_pg_repository.h>
+#include <ruvia/db_query.h>
+#include <ruvia/db_repository.h>
+
+#include "service/common/advisory_lock.h"
+#include "service/common/edge/edge.port.h"
+#include "service/common/uuid.h"
+#include "service/modules/edge_node/access/access.service.h"
+#include "service/modules/edge_node/edge_node.entity.h"
+#include "service/modules/edge_node/edge_node.service.h"
+#include "service/modules/edge_node/operations/operations.service.h"
+#include "service/modules/system/outbox/outbox.service.h"
+
+namespace service::edge_node {
+
+namespace module_pb = ::iot::edge::v1;
+
+using Type = ruvia::db_data_type;
+
+ruvia::task<std::string> EdgeService::dtuChannels(service::middleware::RequestContext& c, std::string_view nodeId) {
+    co_await requireNodeAccess(c, nodeId, "read");
+    auto nodeBuilder = db(c).repository<entities::EdgeNodeEntity>().query_builder();
+    nodeBuilder.select({ { "capability", booleanText(ruvia::pg_expr::json_get_text(ruvia::db_expr::column(entities::EdgeNodeEntity::column_name<"capability">()), "dtu")) } }).where(ruvia::db_expr::column(entities::EdgeNodeEntity::column_name<"id">()) == ruvia::db_expr::value(nodeId).cast(Type::uuid));
+    const auto supported = co_await nodeBuilder.get_scalar<bool>();
+    if (!supported) {
+        service::common::fail(17001, "边缘节点不存在", 404);
+    }
+    std::string result = *supported ? "{\"supported\":true,\"channels\":[" : "{\"supported\":false,\"channels\":[";
+    auto queryBuilder = db(c).repository<entities::EdgeDtuEntity>().query_builder();
+    const auto mergedChannel = ruvia::pg_expr::jsonb_set(
+                                   ruvia::db_expr::column(entities::EdgeDtuEntity::column_name<"config">()),
+                                   { "status" },
+                                   ruvia::db_expr::column(entities::EdgeDtuEntity::column_name<"status">())
+    )
+                                   .cast(Type::text);
+    queryBuilder.select({ { "channel", mergedChannel } }).where(ruvia::db_expr::column(entities::EdgeDtuEntity::column_name<"node_id">()) == ruvia::db_expr::value(nodeId).cast(Type::uuid)).order_by(ruvia::db_expr::column(entities::EdgeDtuEntity::column_name<"channel_id">()));
+    bool first = true;
+    for (const auto& channel : co_await queryBuilder.get_scalars<std::string>()) {
+        if (!first) {
+            result += ',';
+        }
+        first = false;
+        result += channel;
+    }
+    co_return result + "]}";
+}
+
+ruvia::task<void> EdgeService::saveDtuChannel(service::middleware::RequestContext& c, std::string_view nodeId, const DtuChannelBody& body) {
+    co_await requireNodeAccess(c, nodeId, "write");
+    co_await requireNodeCapability(c, nodeId, "dtu", "DTU 透传");
+    const auto stringValue = [](const auto& value, std::string_view fallback) {
+        return value ? value->view() : fallback;
+    };
+    module_pb::DtuConfig config;
+    std::array<std::uint8_t, 16> id{};
+    const auto channelId = body.get<"channelId">().view();
+    if (!service::common::uuidBytes(channelId, id)) {
+        service::common::fail(17003, "通道 ID 无效", 400);
+    }
+    config.set_channel_id(binary(id.data(), id.size()));
+    config.set_name(body.get<"name">().view());
+    config.set_enabled(body.get<"enabled">());
+    config.set_debug_enabled(body.get<"debugEnabled">().value_or(false));
+    config.set_north_host(body.get<"northHost">().view());
+    config.set_north_port(static_cast<std::uint32_t>(body.get<"northPort">()));
+    config.set_max_clients(static_cast<std::uint32_t>(body.get<"maxClients">()));
+    config.set_queue_bytes(static_cast<std::uint32_t>(body.get<"queueBytes">()));
+    config.set_serial_frame_ms(static_cast<std::uint32_t>(body.get<"serialFrameMs">()));
+    config.set_uplink_only(body.get<"uplinkOnly">().value_or(false));
+    const auto mode = body.get<"southMode">().view();
+    if (mode == "serial") {
+        const auto path = stringValue(body.get<"serialPath">(), "");
+        const auto baud = body.get<"baudRate">().value_or(9600);
+        const auto bits = body.get<"dataBits">().value_or(8);
+        const auto stops = body.get<"stopBits">().value_or(1);
+        const auto parity = stringValue(body.get<"parity">(), "none");
+        constexpr std::array<std::int64_t, 11> rates{ 300, 600, 1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200, 230400 };
+        if (!path.starts_with("/dev/") || std::ranges::find(rates, baud) == rates.end() || bits < 5 || bits > 8 || stops < 1 || stops > 2 ||
+            (parity != "none" && parity != "even" && parity != "odd")) {
+            service::common::fail(17003, "串口参数无效", 400);
+        }
+        config.set_south_mode(module_pb::LINK_MODE_SERIAL);
+        auto* serial = config.mutable_serial();
+        serial->set_channel(path.data(), path.size());
+        serial->set_baud_rate(static_cast<std::uint32_t>(baud));
+        serial->set_data_bits(static_cast<std::uint32_t>(bits));
+        serial->set_stop_bits(static_cast<std::uint32_t>(stops));
+        serial->set_parity(parity.data(), parity.size());
+        serial->set_rs485(body.get<"rs485">().value_or(false));
+    } else {
+        const auto host = stringValue(body.get<"southHost">(), "");
+        if (host.empty() || !body.get<"southPort">()) {
+            service::common::fail(17003, "请输入南向地址和端口", 400);
+        }
+        config.set_south_mode(mode == "tcp_server" ? module_pb::LINK_MODE_TCP_SERVER : module_pb::LINK_MODE_TCP_CLIENT);
+        config.set_south_host(host.data(), host.size());
+        config.set_south_port(static_cast<std::uint32_t>(*body.get<"southPort">()));
+    }
+    const auto decodePacket = [](std::string_view hex) {
+        if (hex.size() > 512 || hex.size() % 2) {
+            service::common::fail(17003, "报文 HEX 必须为完整字节且不超过 256 字节", 400);
+        }
+        std::string packet(hex.size() / 2, '\0');
+        if (!ruvia::decode_hex(hex, std::as_writable_bytes(std::span(packet)))) {
+            service::common::fail(17003, "报文 HEX 无效", 400);
+        }
+        return packet;
+    };
+    config.set_registration(decodePacket(stringValue(body.get<"registrationHex">(), "")));
+    config.set_heartbeat(decodePacket(stringValue(body.get<"heartbeatHex">(), "")));
+    const auto heartbeatInterval = body.get<"heartbeatIntervalSec">().value_or(0);
+    if (heartbeatInterval < 0 || heartbeatInterval > 86400 || (heartbeatInterval && config.heartbeat().empty())) {
+        service::common::fail(17003, "心跳间隔应为 0～86400 秒，启用时须填写心跳包", 400);
+    }
+    config.set_heartbeat_interval_sec(static_cast<std::uint32_t>(heartbeatInterval));
+    const auto validHost = [](std::string_view host) {
+        return !host.empty() && std::ranges::all_of(host, [](unsigned char value) {
+            return std::isalnum(value) || value == '.' || value == '-' || value == '_' || value == ':' || value == '%';
+        });
+    };
+    if (!validHost(config.north_host()) || (mode != "serial" && !validHost(config.south_host()))) {
+        service::common::fail(17003, "地址只能填写域名或 IP，不能包含空白、URL 或控制字符", 400);
+    }
+    std::string wire;
+    if (!config.SerializeToString(&wire)) {
+        service::common::fail(17010, "透传配置编码失败", 500);
+    }
+    const auto encoded = ruvia::encode_lower_hex(wire);
+    const auto eventId = co_await db(c).in_transaction([&c, nodeId, channelId, &config, mode, &body, &encoded](ruvia::db_transaction& transaction) -> ruvia::task<std::string> {
+        co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kAcquisitionConfiguration);
+        auto lockBuilder = transaction.repository<entities::EdgeNodeEntity>().query_builder();
+        lockBuilder.select({ entities::EdgeNodeEntity::column<"id">().select() }).where(ruvia::db_expr::column(entities::EdgeNodeEntity::column_name<"id">()) == ruvia::db_expr::value(nodeId).cast(Type::uuid)).lock({ .mode_ = ruvia::db_row_lock::update });
+        (void)co_await lockBuilder.get_scalar<std::string>();
+        auto existingBuilder = transaction.repository<entities::EdgeDtuEntity>().query_builder();
+        existingBuilder.select({ { "channel_id", ruvia::db_expr::column(entities::EdgeDtuEntity::column_name<"channel_id">()).cast(Type::text) }, entities::EdgeDtuEntity::column<"wire_hex">().select() }).where(ruvia::db_expr::column(entities::EdgeDtuEntity::column_name<"node_id">()) == ruvia::db_expr::value(nodeId).cast(Type::uuid));
+        const auto rows = co_await existingBuilder.get_many();
+        bool found = false;
+        for (const auto& row : rows) {
+            if (row.get<"channel_id">() == channelId) {
+                found = true;
+                continue;
+            }
+            if (!config.enabled()) {
+                continue;
+            }
+            const std::string_view encodedOther = row.get<"wire_hex">();
+            std::string wireOther(encodedOther.size() / 2, '\0');
+            module_pb::DtuConfig other;
+            // Stored DTU records historically consume complete octets only.
+            if (!ruvia::decode_hex(encodedOther.substr(0, wireOther.size() * 2), std::as_writable_bytes(std::span(wireOther))) || !other.ParseFromString(wireOther)) {
+                service::common::fail(17010, "已存透传配置无法解析", 500);
+            }
+            if (!other.enabled() || other.south_mode() != config.south_mode()) {
+                continue;
+            }
+            if ((mode == "serial" && other.serial().channel() == config.serial().channel()) ||
+                (mode == "tcp_server" && other.south_port() == config.south_port())) {
+                service::common::fail(17006, "该南向串口或监听端口已被另一个透传通道占用", 409);
+            }
+        }
+        if (!found && rows.size() >= 8) {
+            service::common::fail(17006, "每个节点最多 8 个透传通道", 409);
+        }
+        const std::array<std::string_view, 4> saveColumns{ entities::EdgeDtuEntity::column_name<"node_id">(), entities::EdgeDtuEntity::column_name<"channel_id">(), entities::EdgeDtuEntity::column_name<"config">(), entities::EdgeDtuEntity::column_name<"wire_hex">() };
+        auto saveBuilder = transaction.repository<entities::EdgeDtuEntity>().insert_builder();
+        ruvia::db_values_builder saveValues(saveColumns);
+        const auto serializedConfig = ruvia::to_json(body);
+        saveValues.row({ ruvia::db_expr::value(nodeId).cast(Type::uuid), ruvia::db_expr::value(channelId).cast(Type::uuid), ruvia::db_expr::value(serializedConfig).cast(Type::jsonb), ruvia::db_expr::value(encoded) });
+        ruvia::db_conflict_options conflict;
+
+        const std::array<ruvia::borrowed_text, 2> conflictColumns1{ { entities::EdgeDtuEntity::column_name<"node_id">(), entities::EdgeDtuEntity::column_name<"channel_id">() } };
+        conflict.conflict_target_ = conflictColumns1;
+
+        const std::array<ruvia::db_assignment, 3> conflictUpdates2{ { entities::EdgeDtuEntity::column<"config">().set_excluded(), entities::EdgeDtuEntity::column<"wire_hex">().set_excluded(), entities::EdgeDtuEntity::column<"status">().set(ruvia::db_expr::value("{}").cast(Type::jsonb)) } };
+        conflict.update_set_ = conflictUpdates2;
+
+        saveBuilder.insert_from(saveColumns, saveValues.query()).on_conflict(conflict);
+        (void)co_await saveBuilder.execute();
+        co_return co_await service::common::stageEdgeSnapshot(c, transaction, nodeId, c.userId);
+    });
+    co_await service::system::OutboxService::notifyCommitted(c);
+    try {
+        (void)co_await service::common::queueEdgeSnapshot(c, eventId);
+    } catch (...) {
+        service::common::fail(17005, "配置已保存，下发未成功，请点击同步配置重试", 502);
+    }
+}
+
+ruvia::task<void> EdgeService::deleteDtuChannel(service::middleware::RequestContext& c, std::string_view nodeId, std::string_view channelId) {
+    co_await requireNodeAccess(c, nodeId, "write");
+    const auto eventId = co_await db(c).in_transaction([&c, nodeId, channelId](ruvia::db_transaction& transaction) -> ruvia::task<std::string> {
+        auto queryBuilder = transaction.repository<entities::EdgeDtuEntity>().delete_builder();
+        queryBuilder.where(ruvia::db_expr::column(entities::EdgeDtuEntity::column_name<"node_id">()) == ruvia::db_expr::value(nodeId).cast(Type::uuid)).and_where(ruvia::db_expr::column(entities::EdgeDtuEntity::column_name<"channel_id">()) == ruvia::db_expr::value(channelId).cast(Type::uuid));
+        if ((co_await queryBuilder.execute()).affected_rows() == 0) {
+            co_return std::string{};
+        }
+        co_return co_await service::common::stageEdgeSnapshot(c, transaction, nodeId, c.userId);
+    });
+    if (eventId.empty()) {
+        co_return;
+    }
+    co_await service::system::OutboxService::notifyCommitted(c);
+    try {
+        (void)co_await service::common::queueEdgeSnapshot(c, eventId);
+    } catch (...) {
+        service::common::fail(17005, "配置已删除，下发未成功，请点击同步配置重试", 502);
+    }
+}
+
+} // namespace service::edge_node

@@ -19,12 +19,13 @@
 
 #include "service/common/database.h"
 #include "service/common/http.h"
-#include "service/common/message_live.h"
-#include "service/common/ops.entity.h"
+#include "service/common/live/live.message.h"
+#include "service/common/uuid.h"
 #include "service/modules/system/auth/auth.entity.h"
 #include "service/modules/system/dept/dept.service.h"
 #include "service/modules/system/identity/identity.service.h"
 #include "service/modules/system/outbox/outbox.service.h"
+#include "service/modules/system/outbox/outbox.tables.entity.h"
 #include "service/modules/system/role/role.service.h"
 #include "service/utils/crypto.h"
 #include "service/utils/password.h"
@@ -75,7 +76,7 @@ class LoginRateLimiter final {
 };
 
 ruvia::task<void> enqueueRevocation(ruvia::db_transaction& tx, service::common::UuidV7State& state, std::string_view kind, std::string_view id) {
-    using Event = service::common::entities::OutboxEventEntity;
+    using Event = service::system::entities::OutboxEventEntity;
     Event event;
     event.set<"id">(service::utils::nextUuid(state));
     event.set<"event_type">(service::message::live::kAuthRevoked);

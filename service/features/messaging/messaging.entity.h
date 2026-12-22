@@ -2,16 +2,13 @@
 #include <ruvia/db_entity.h>
 #include <ruvia/redis_entity.h>
 
-#include "service/common/message_collector.h"
-#include "service/common/ops.entity.h"
+#include "service/common/observability/observability.message.h"
 
 namespace service::messaging {
 RUVIA_REDIS_ENTITY(WorkerSnapshotEntity, service::message::worker_metrics::kSnapshotTable, RUVIA_REDIS_COLUMN(id, ruvia::model_string, ruvia::redis_column_options{ .primary_key_ = true }), RUVIA_REDIS_COLUMN(metrics, ruvia::model_string), RUVIA_REDIS_COLUMN(ready, bool), RUVIA_REDIS_COLUMN(health, ruvia::model_string), RUVIA_REDIS_COLUMN(outbox_oldest_at_ms, std::int64_t));
 }
 
 namespace service::messaging::persistence {
-
-using service::common::entities::OutboxEventEntity;
 
 RUVIA_DB_PROJECTION(PendingEvent, RUVIA_DB_COLUMN(id, std::string), RUVIA_DB_COLUMN(event_type, std::string), RUVIA_DB_COLUMN(aggregate_type, std::string), RUVIA_DB_COLUMN(aggregate_id, std::string), RUVIA_DB_COLUMN(action, std::string), RUVIA_DB_COLUMN(schema_version, std::int32_t), RUVIA_DB_COLUMN(occurred_at_ms, std::int64_t), RUVIA_DB_COLUMN(device_code, std::string), RUVIA_DB_COLUMN(data, std::string));
 

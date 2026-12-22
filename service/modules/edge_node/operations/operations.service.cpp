@@ -1,0 +1,117 @@
+#include "service/modules/edge_node/operations/operations.service.h"
+
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include <ruvia/operation_options.h>
+#include <ruvia/redis_executor.h>
+#include <ruvia/worker_timer.h>
+
+#include "service/common/edge/edge.message.h"
+#include "service/common/edge/edge.port.h"
+#include "service/common/http.h"
+#include "service/common/live/live.port.h"
+#include "service/modules/edge_node/edge_node.entity.h"
+#include "service/utils/log.h"
+#include "service/utils/worker_task.h"
+
+namespace service::edge_node {
+
+std::string binary(const std::uint8_t* data, std::size_t size) {
+    return { reinterpret_cast<const char*>(data), size };
+}
+
+ruvia::task<void> queueControl(service::middleware::RequestContext& context, std::string_view nodeId, service::message::edge::NodeOperation operation, const google::protobuf::MessageLite& request) {
+    std::string requestPayload;
+    if (!request.SerializeToString(&requestPayload)) {
+        service::common::fail(17010, "边缘命令编码失败", 500);
+    }
+    co_await service::common::requirePort<service::common::EdgeControlPort>(context, "Edge control port is not registered")
+        .executeNodeOperation(service::common::connectionContext(context), operation, nodeId, requestPayload);
+}
+
+// Confirm the reply watcher on this Worker's LiveHub before sending the request.
+// Lost notifications are recovered from the persisted result, never by
+// issuing the control request twice.
+ruvia::task<std::optional<entities::NodeResultRecord>> requestNodeResult(service::middleware::RequestContext& c, std::string_view nodeId, service::message::edge::NodeOperation operation, const google::protobuf::MessageLite& request, const std::string& key) {
+    const auto hub = c.worker_state<std::shared_ptr<service::common::LivePort>>();
+    if (!hub) {
+        throw std::runtime_error("edge node result watcher requires the Worker live port");
+    }
+    const ruvia::operation_deadline deadline{ std::chrono::seconds(10) };
+    service::utils::WorkerWake wake(c.worker());
+    service::utils::WorkerWake confirmWake(c.worker());
+    const auto watcher = hub->watch(
+        std::vector<std::string>{ key },
+        [&wake](std::string_view, std::string_view) {
+            wake.notify();
+        },
+        [&wake, &confirmWake](bool) {
+            confirmWake.notify();
+            wake.notify();
+        }
+    );
+    bool requested = false;
+    std::optional<entities::NodeResultRecord> result;
+    while (!c.stop_token().stop_requested() && !deadline.expired()) {
+        while (!watcher->confirmed() && !c.stop_token().stop_requested() && !deadline.expired()) {
+            const auto status = co_await confirmWake.wait({ .timeout_ = deadline.timeout(), .stop_token_ = c.stop_token() });
+            if (status != ruvia::wait_status::value) {
+                break;
+            }
+        }
+        if (!watcher->confirmed() || deadline.expired() || c.stop_token().stop_requested()) {
+            break;
+        }
+        if (!requested) {
+            co_await queueControl(c, nodeId, operation, request);
+            requested = true;
+        }
+        while (!c.stop_token().stop_requested() && !deadline.expired() && watcher->confirmed()) {
+            bool transientError = false;
+            try {
+                if (auto payload = co_await redis(c).get(key)) {
+                    result.emplace(entities::NodeResultRecord{ std::move(*payload) });
+                    break;
+                }
+            } catch (const ruvia::redis_error& error) {
+                if (error.code() != ruvia::backend_error_code::io_error &&
+                    error.code() != ruvia::backend_error_code::timeout) {
+                    throw;
+                }
+                LOG_DEBUG << "edge node result read interrupted: " << error.what();
+                transientError = true;
+            }
+            if (transientError) {
+                (void)co_await ruvia::sleep_for(c.worker(), std::chrono::milliseconds(50), c.stop_token());
+                continue;
+            }
+            const auto status = co_await wake.wait({ .timeout_ = deadline.timeout(), .stop_token_ = c.stop_token() });
+            if (status != ruvia::wait_status::value) {
+                break;
+            }
+        }
+        if (result) {
+            break;
+        }
+    }
+    if (!c.stop_token().stop_requested()) {
+        if (!result) {
+            if (auto payload = co_await redis(c).get(key)) {
+                result.emplace(entities::NodeResultRecord{ std::move(*payload) });
+            }
+        }
+        (void)co_await redis(c).del(key);
+    }
+    co_return result;
+}
+
+} // namespace service::edge_node

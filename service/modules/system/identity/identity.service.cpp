@@ -11,6 +11,7 @@
 #include "service/common/advisory_lock.h"
 #include "service/common/database.h"
 #include "service/common/http.h"
+#include "service/common/uuid.h"
 #include "service/modules/system/identity/identity.entity.h"
 #include "service/utils/password.h"
 #include "service/utils/uuid.h"

@@ -117,6 +117,6 @@ JSON 模板支持嵌套对象和固定数组位置，最多 256 个消息属性�
 
 ## 验证
 
-数据库约束按所选固有属性检查非空与同 Broker 标识唯一性，切换标识属性时重新校验已绑定设备。相关验证包括 `mqtt-protocol`、`mqtt-transport`、`mqtt-configuration`、`tests/mqtt-schema-test.ts` 和 `tests/mqtt-integration.ts`；构建及 CTest 集成测试运行方式见 [build.md](build.md)。
+数据库约束按所选固有属性检查非空与同 Broker 标识唯一性，切换标识属性时重新校验已绑定设备。相关验证包括 `mqtt-protocol`、`mqtt-transport`、`mqtt-configuration`、`tests/web/mqtt/mqtt-schema.test.ts` 和 `tests/integration/mqtt/mqtt-integration.ts`；构建及 CTest 集成测试运行方式见 [build.md](build.md)。
 
 平台向外部 Broker 推送事件的独立功能见 [open-access-mqtt.md](open-access-mqtt.md)。

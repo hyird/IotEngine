@@ -6,8 +6,8 @@
 
 #include <ruvia/db_entity.h>
 
-#include "service/common/message_envelope.h"
-#include "service/common/message_gb28181.h"
+#include "service/common/gb28181/gb28181.message.h"
+#include "service/common/messaging/envelope.h"
 
 namespace service::gb28181::persistence {
 

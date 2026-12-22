@@ -4,7 +4,8 @@
 
 namespace service::collector::mc {
 
-enum class FrameFormat { Binary3E, Binary4E };
+enum class FrameFormat { Binary3E,
+                         Binary4E };
 
 struct Connection {
     FrameFormat frame = FrameFormat::Binary3E;

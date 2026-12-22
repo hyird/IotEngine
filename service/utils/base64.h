@@ -2,10 +2,11 @@
 
 #include <algorithm>
 #include <limits>
-#include <ruvia/binary_text_encoding.h>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+
+#include <ruvia/binary_text_encoding.h>
 
 namespace service::utils {
 
@@ -27,7 +28,9 @@ inline std::string decode_base64(std::string_view encoded, std::size_t limit) {
     const auto content = encoded.substr(0, encoded.size() - padding);
     std::string bytes(decoded_size, '\0');
     if (!ruvia::base64_decode(encoded, std::as_writable_bytes(std::span(bytes)))) {
-        if (std::ranges::any_of(content, [](char c) { return ruvia::base64_decode_char(c) < 0; })) {
+        if (std::ranges::any_of(content, [](char c) {
+                return ruvia::base64_decode_char(c) < 0;
+            })) {
             throw base64_decode_error("Invalid Base64 character");
         }
         throw base64_decode_error("Non-canonical Base64 encoding");

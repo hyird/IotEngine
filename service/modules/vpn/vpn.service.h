@@ -7,7 +7,7 @@
 
 #include <ruvia/task.h>
 
-#include "service/common/message_vpn.h"
+#include "service/common/vpn/vpn.message.h"
 #include "service/middleware/request_context.h"
 #include "service/modules/vpn/vpn.types.h"
 

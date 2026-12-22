@@ -49,7 +49,7 @@ function(iot_engine_add_test name)
     add_test(NAME "${name}" COMMAND "${target}")
 endfunction()
 
-# Integration tests run tests/*.ts with Bun against disposable fixtures driven
+# Integration tests run tests/integration/<domain>/*.ts with Bun against fixtures driven
 # by ports/cmake/integration-fixture.cmake. A fixture owns one database and one
 # Redis database index on the servers named by IOT_TEST_POSTGRES_URL and
 # IOT_TEST_REDIS_URL, plus a block of ten loopback ports for its iot-engine
@@ -147,22 +147,23 @@ set(SETTINGS \"${arg_SETTINGS}\")
         SKIP_RETURN_CODE 77)
 endfunction()
 
-# iot_engine_add_integration(<stem> [FIXTURE <name>] [MQTT] [RUN_SERIAL]
+# iot_engine_add_integration(<domain>/<stem> [FIXTURE <name>] [MQTT] [RUN_SERIAL]
 #     [EXECUTABLE <path>] [TIMEOUT <seconds>]
 #     [ENVIRONMENT <NAME=VALUE>...])
-# Registers tests/<stem>.ts as CTest test <stem> labelled `integration`.
+# Registers tests/integration/<domain>/<stem>.ts as CTest test <stem> labelled `integration`.
 # MQTT tests also need the broker named by IOT_TEST_MQTT_URL. RUN_SERIAL tests
 # change server-wide Redis state (ACL) and run while no other test runs.
 # EXECUTABLE is the native program under test, passed as the script argument;
 # a fixture test whose EXECUTABLE is absent reports as skipped.
-function(iot_engine_add_integration stem)
+function(iot_engine_add_integration test_path)
+    cmake_path(GET test_path FILENAME stem)
     cmake_parse_arguments(PARSE_ARGV 1 arg
         "MQTT;RUN_SERIAL" "FIXTURE;EXECUTABLE;TIMEOUT" "ENVIRONMENT")
     if(arg_UNPARSED_ARGUMENTS)
         message(FATAL_ERROR
             "Unknown arguments for integration test ${stem}: ${arg_UNPARSED_ARGUMENTS}")
     endif()
-    set(script "tests/${stem}.ts")
+    set(script "tests/integration/${test_path}.ts")
     if(NOT EXISTS "${PROJECT_SOURCE_DIR}/${script}")
         message(FATAL_ERROR "Integration test ${script} does not exist")
     endif()

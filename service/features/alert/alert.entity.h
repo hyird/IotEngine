@@ -6,13 +6,7 @@
 #include <ruvia/db_entity.h>
 #include <ruvia/db_query.h>
 
-#include "service/common/device.entity.h"
-#include "service/common/ops.entity.h"
-
 namespace service::alert::persistence {
-
-using service::common::entities::AlertRuleEntity;
-using service::common::entities::OpenAlertRecordEntity;
 
 RUVIA_DB_ENTITY(AlertEvaluationReceiptEntity, "alert_evaluation_receipt", RUVIA_DB_COLUMN(message_id, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::uuid, .primary_key_ = true }), RUVIA_DB_COLUMN(device_id, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::uuid }), RUVIA_DB_COLUMN(created_at, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::timestamp_tz, .default_expression_ = ruvia::fixed_string{ "now()" } }));
 

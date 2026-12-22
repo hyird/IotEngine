@@ -330,10 +330,7 @@ jobs:
       - name: Frontend and contract tests
         env:
           IOT_TEST_REDIS_URL: redis://127.0.0.1:26379
-        run: |
-          shopt -s nullglob
-          tests=(./tests/*-test.ts ./tests/*-test.tsx)
-          bun test "${tests[@]}"
+        run: bun test ./tests/web
 
   ubuntu_build:
     name: Musl server build

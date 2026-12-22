@@ -7,8 +7,7 @@
 #include <ruvia/db_entity.h>
 #include <ruvia/db_query.h>
 
-#include "service/common/device.entity.h"
-#include "service/common/message_collector.h"
+#include "service/common/collector/collector.message.h"
 
 namespace service::telemetry::latest::persistence {
 

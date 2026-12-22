@@ -3,7 +3,7 @@
 #include <string>
 
 #include "service/common/advisory_lock.h"
-#include "service/common/message_live.h"
+#include "service/common/live/live.message.h"
 
 namespace service::config {
 
@@ -1179,7 +1179,6 @@ BEGIN
   IF TG_OP = 'DELETE' THEN RETURN OLD; ELSE RETURN NEW; END IF;
 END $$;
 
-
 SET default_tablespace = '';
 
 SET default_table_access_method = heap;
@@ -1904,7 +1903,6 @@ CREATE INDEX idx_vpn_route_edge_peer ON public.vpn_route USING btree (edge_peer_
 
 CREATE INDEX idx_vpn_route_network ON public.vpn_route USING btree (network_id, enabled);
 
-
 PERFORM public.create_hypertable('public.device_data_acquisition', 'report_time', chunk_time_interval => INTERVAL '7 days', if_not_exists => TRUE);
 ALTER TABLE public.device_data_acquisition SET (timescaledb.compress = TRUE, timescaledb.compress_segmentby = 'device_id', timescaledb.compress_orderby = 'report_time DESC, id DESC');
 
@@ -1928,7 +1926,6 @@ VALUES (
     NULL
 )
 ON CONFLICT (id) DO NOTHING;
-
 
 CREATE TRIGGER advance_acquisition_epoch_device AFTER INSERT OR DELETE OR UPDATE OF name, link_id, protocol_config_id, protocol_params, protocol_address, status, deleted_at ON public.device FOR EACH ROW EXECUTE FUNCTION public.advance_acquisition_epoch_device();
 

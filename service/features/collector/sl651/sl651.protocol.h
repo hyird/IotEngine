@@ -20,7 +20,7 @@
 #include <ruvia/binary_text_encoding.h>
 #include <ruvia/operation_options.h>
 
-#include "service/common/message_envelope.h"
+#include "service/common/messaging/envelope.h"
 #include "service/features/collector/collector.protocol.h"
 #include "service/features/collector/register_value/register_value.protocol.h"
 #include "service/utils/json.h"

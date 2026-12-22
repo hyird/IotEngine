@@ -1,8 +1,9 @@
 #pragma once
 
+#include <string_view>
+
 #include <ruvia/controller.h>
 #include <ruvia/fixed_string.h>
-#include <string_view>
 
 #include "service/middleware/auth.h"
 #include "service/middleware/request_context.h"

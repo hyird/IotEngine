@@ -25,17 +25,18 @@
 #include <ruvia/decimal_text.h>
 
 #include "service/common/advisory_lock.h"
+#include "service/common/collector/mqtt_report.h"
 #include "service/common/database.h"
-#include "service/common/derived_point.h"
-#include "service/common/device.entity.h"
-#include "service/common/edge.entity.h"
-#include "service/common/feature_ports.h"
+#include "service/common/edge/edge.message.h"
+#include "service/common/edge/edge.port.h"
 #include "service/common/http.h"
-#include "service/common/message_collector.h"
-#include "service/common/message_edge.h"
-#include "service/common/message_envelope.h"
-#include "service/common/mqtt_report.h"
+#include "service/common/messaging/envelope.h"
+#include "service/common/telemetry/derived_point.h"
+#include "service/common/telemetry/telemetry.port.h"
 #include "service/common/uuid.h"
+#include "service/modules/device/device.tables.entity.h"
+#include "service/modules/edge_node/edge_node.tables.entity.h"
+#include "service/modules/link/link.tables.entity.h"
 #include "service/modules/protocol/protocol.entity.h"
 #include "service/modules/protocol/protocol.error.h"
 #include "service/modules/system/outbox/outbox.service.h"
@@ -190,9 +191,9 @@ std::string itemJson(const entities::ProtocolConfigEntity& row);
 template <typename Database>
 auto edgeNodeReferences(Database&& database, std::string_view configId) {
     const auto edgeNodeId =
-        service::common::entities::LinkEntity::column<"edge_node_id">("l").to_expr().cast(ruvia::db_data_type::text);
-    auto queryBuilder = database.template repository<service::common::entities::DeviceEntity>().query_builder("d");
-    queryBuilder.select({ { "value0", edgeNodeId } }).template join<service::common::entities::LinkEntity>(ruvia::db_join_type::inner, "l", service::common::entities::LinkEntity::column<"id">("l") == service::common::entities::DeviceEntity::column<"link_id">("d")).template join<service::common::entities::ExternalIoSourceEntity>(ruvia::db_join_type::left, "io", service::common::entities::ExternalIoSourceEntity::column<"device_id">("io") == service::common::entities::DeviceEntity::column<"id">("d")).where((service::common::entities::DeviceEntity::column<"protocol_config_id">("d").to_expr() == ruvia::db_expr::value(configId).cast(ruvia::db_data_type::uuid)) || (service::common::entities::ExternalIoSourceEntity::column<"protocol_config_id">("io").to_expr() == ruvia::db_expr::value(configId).cast(ruvia::db_data_type::uuid))).and_where(service::common::entities::DeviceEntity::column<"deleted_at">("d").is_null()).and_where(service::common::entities::LinkEntity::column<"execution">("l").to_expr() == "edge").and_where(service::common::entities::LinkEntity::column<"deleted_at">("l").is_null()).and_where(service::common::entities::LinkEntity::column<"edge_node_id">("l").is_not_null()).distinct().order_by(edgeNodeId);
+        service::link::entities::LinkEntity::column<"edge_node_id">("l").to_expr().cast(ruvia::db_data_type::text);
+    auto queryBuilder = database.template repository<service::device::entities::DeviceEntity>().query_builder("d");
+    queryBuilder.select({ { "value0", edgeNodeId } }).template join<service::link::entities::LinkEntity>(ruvia::db_join_type::inner, "l", service::link::entities::LinkEntity::column<"id">("l") == service::device::entities::DeviceEntity::column<"link_id">("d")).template join<service::device::entities::ExternalIoSourceEntity>(ruvia::db_join_type::left, "io", service::device::entities::ExternalIoSourceEntity::column<"device_id">("io") == service::device::entities::DeviceEntity::column<"id">("d")).where((service::device::entities::DeviceEntity::column<"protocol_config_id">("d").to_expr() == ruvia::db_expr::value(configId).cast(ruvia::db_data_type::uuid)) || (service::device::entities::ExternalIoSourceEntity::column<"protocol_config_id">("io").to_expr() == ruvia::db_expr::value(configId).cast(ruvia::db_data_type::uuid))).and_where(service::device::entities::DeviceEntity::column<"deleted_at">("d").is_null()).and_where(service::link::entities::LinkEntity::column<"execution">("l").to_expr() == "edge").and_where(service::link::entities::LinkEntity::column<"deleted_at">("l").is_null()).and_where(service::link::entities::LinkEntity::column<"edge_node_id">("l").is_not_null()).distinct().order_by(edgeNodeId);
     return queryBuilder;
 }
 
@@ -1411,7 +1412,7 @@ MqttPreviewResult ProtocolService::previewMqtt(const MqttPreviewBody& body) {
 namespace {
 
 ruvia::task<void> validateMqttDeviceProperties(ruvia::db_transaction& transaction, std::string_view configId, const ruvia::json_value& config) {
-    using Device = service::common::entities::DeviceEntity;
+    using Device = service::device::entities::DeviceEntity;
     auto builder = transaction.template repository<Device>().query_builder();
     builder.select({ Device::column<"protocol_params">().as("parameters") })
         .where(ruvia::db_expr::column(Device::column_name<"protocol_config_id">()) == ruvia::db_expr::value(configId).cast(ruvia::db_data_type::uuid))
@@ -1432,8 +1433,8 @@ ruvia::task<void> validateMqttDeviceProperties(ruvia::db_transaction& transactio
 }
 
 ruvia::task<void> validateDeviceDerivedConfigurations(ruvia::db_transaction& transaction, std::string_view configId, const ruvia::json_value& replacement) {
-    using Device = service::common::entities::DeviceEntity;
-    using Source = service::common::entities::ExternalIoSourceEntity;
+    using Device = service::device::entities::DeviceEntity;
+    using Source = service::device::entities::ExternalIoSourceEntity;
     using Model = entities::ProtocolConfigEntity;
     auto builder = transaction.template repository<Device>().query_builder("d");
     builder.select({ { "primary_id", Device::column<"protocol_config_id">("d").to_expr().cast(ruvia::db_data_type::text) }, Model::column<"config">("p").as("primary_config"), Model::column<"config">("i").as("io_config"), Source::column<"derived_config">("s").as("derived"), { "device", Device::column<"id">("d").to_expr().cast(ruvia::db_data_type::text) }, { "node", Source::column<"node_id">("s").to_expr().cast(ruvia::db_data_type::text) }, { "io_id", Source::column<"protocol_config_id">("s").to_expr().cast(ruvia::db_data_type::text) } })
@@ -1460,10 +1461,10 @@ ruvia::task<void> validateDeviceDerivedConfigurations(ruvia::db_transaction& tra
 }
 
 ruvia::task<ruvia::entity_rows<entities::EdgeDerivedDevice>> edgeDerivedDevices(ruvia::db_transaction& transaction, std::string_view deviceId, std::string_view configId) {
-    using Device = service::common::entities::DeviceEntity;
-    using Source = service::common::entities::ExternalIoSourceEntity;
-    using Link = service::common::entities::LinkEntity;
-    using Node = service::common::entities::EdgeNodeEntity;
+    using Device = service::device::entities::DeviceEntity;
+    using Source = service::device::entities::ExternalIoSourceEntity;
+    using Link = service::link::entities::LinkEntity;
+    using Node = service::edge_node::entities::EdgeNodeEntity;
     using Model = entities::ProtocolConfigEntity;
     const auto text = [&](const ruvia::db_expr& value) {
         return ruvia::db_expr(value).cast(ruvia::db_data_type::text);
@@ -1555,12 +1556,12 @@ ruvia::task<void> ProtocolService::requireExternalIoOutputs(
     std::string_view schemeId,
     const ExternalIoConfig& model
 ) {
-    using Binding = service::common::entities::ExternalIoBindingEntity;
-    using Source = service::common::entities::ExternalIoSourceEntity;
+    using Binding = service::device::entities::ExternalIoBindingEntity;
+    using Source = service::device::entities::ExternalIoSourceEntity;
     if (!model.get<"points">()) {
         co_return;
     }
-    using Task = service::common::entities::EdgeTaskEntity;
+    using Task = service::edge_node::entities::EdgeTaskEntity;
     const auto pending = co_await transaction.repository<Task>().find({ .where_ = Task::column<"node_id">() == nodeId && Task::column<"task_type">() == service::message::edge::kIoTaskType && Task::column<"status">() != std::string_view("succeeded") && Task::column<"status">() != std::string_view("failed") });
     for (const auto& task : pending) {
         const auto request = std::move(ruvia::parse_json<service::message::edge::IoTaskRequest>(task.get<"request">())).value();
@@ -1770,7 +1771,7 @@ ruvia::task<void> ProtocolService::update(service::middleware::RequestContext& c
                 validateConfig(protocol, mergedConfig, true);
                 const auto io = std::move(ruvia::parse_json<ExternalIoConfig>(mergedConfig.view())).value();
                 if (!nodeIds.empty()) {
-                    using Node = service::common::entities::EdgeNodeEntity;
+                    using Node = service::edge_node::entities::EdgeNodeEntity;
                     auto query = transaction.repository<Node>().query_builder();
                     query.select({ Node::column<"model">().select(), Node::column<"capability">().select() })
                         .where(Node::column<"id">().in(nodeIds));
@@ -1940,9 +1941,9 @@ ruvia::task<void> ProtocolService::remove(service::middleware::RequestContext& c
         }
         co_await requireOwner(transaction, c.userId, existing->get<"created_by">());
         ruvia::db_find_options used;
-        used.where_ = service::common::entities::DeviceEntity::column<"protocol_config_id">() == id &&
-            service::common::entities::DeviceEntity::column<"deleted_at">().is_null();
-        if (co_await transaction.repository<service::common::entities::DeviceEntity>().exists(used)) {
+        used.where_ = service::device::entities::DeviceEntity::column<"protocol_config_id">() == id &&
+            service::device::entities::DeviceEntity::column<"deleted_at">().is_null();
+        if (co_await transaction.repository<service::device::entities::DeviceEntity>().exists(used)) {
             service::common::fail(16008, "协议配置已被设备使用，请先删除关联设备", 409);
         }
         const ruvia::db_assignment deletionChanges[]{

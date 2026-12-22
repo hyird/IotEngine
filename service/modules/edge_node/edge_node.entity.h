@@ -6,19 +6,9 @@
 
 #include <ruvia/db_entity.h>
 
-#include "service/common/edge.entity.h"
+#include "service/modules/edge_node/edge_node.tables.entity.h"
 
 namespace service::edge_node::entities {
-
-using service::common::entities::EdgeDtuEntity;
-using service::common::entities::EdgeFirmwareEntity;
-using service::common::entities::EdgeNodeEntity;
-using service::common::entities::EdgeNodeInterfaceEntity;
-using service::common::entities::EdgeNodeNetworkEntity;
-using service::common::entities::EdgeNodeSerialEntity;
-using service::common::entities::EdgeTaskEntity;
-using service::common::entities::IoStateEntity;
-using service::common::entities::NodeResultRecord;
 
 // 固件上传暂存目录恢复的 Redis 认领键（SET NX）：每个进程实例只由认领的 Service Worker 恢复一次。
 inline std::string firmwareUploadRecoveryKey(std::string_view instanceId) {

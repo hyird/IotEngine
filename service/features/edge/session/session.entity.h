@@ -9,8 +9,8 @@
 #include <ruvia/decimal_text.h>
 #include <ruvia/model_scalars.h>
 
-#include "service/common/message_edge.h"
-#include "service/common/message_envelope.h"
+#include "service/common/edge/edge.message.h"
+#include "service/common/messaging/envelope.h"
 
 namespace service::edge::session_state {
 

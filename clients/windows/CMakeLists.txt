@@ -273,7 +273,7 @@ find_program(IOT_ENGINE_WINDOWS_BUN NAMES bun.exe bun REQUIRED
   DOC "Bun executable for Windows HTTP/SSE integration")
 add_custom_target(windows-http-sse-test
   COMMAND "${IOT_ENGINE_WINDOWS_BUN}"
-    "${IOT_ENGINE_WINDOWS_REPOSITORY_ROOT}/tests/windows-http-sse-integration.ts"
+    "${IOT_ENGINE_WINDOWS_REPOSITORY_ROOT}/tests/integration/windows/windows-http-sse-integration.ts"
     "$<TARGET_FILE:vpn_platform_http_probe>"
   DEPENDS vpn_platform_http_probe
   WORKING_DIRECTORY "${IOT_ENGINE_WINDOWS_REPOSITORY_ROOT}"

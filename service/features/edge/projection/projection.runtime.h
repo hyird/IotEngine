@@ -23,11 +23,10 @@
 #include <ruvia/web_worker.h>
 #include <ruvia/worker_timer.h>
 
-#include "service/common/message_collector.h"
-#include "service/common/message_edge.h"
-#include "service/common/message_envelope.h"
+#include "service/common/edge/edge.message.h"
+#include "service/common/messaging/envelope.h"
 #include "service/common/worker.h"
-#include "service/features/edge/projection/projection.service.h"
+#include "service/features/edge/projection/projection.processor.h"
 #include "service/utils/log.h"
 #include "service/utils/redis.h"
 #include "service/utils/worker_task.h"

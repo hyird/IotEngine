@@ -17,7 +17,7 @@
 #include <variant>
 #include <vector>
 
-#include "service/common/derived_point.h"
+#include "service/common/telemetry/derived_point.h"
 #include "service/utils/expression.h"
 #include "service/utils/json.h"
 

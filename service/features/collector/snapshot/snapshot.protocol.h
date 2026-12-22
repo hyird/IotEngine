@@ -3,7 +3,7 @@
 #include <string>
 #include <vector>
 
-#include "service/common/message_envelope.h"
+#include "service/common/messaging/envelope.h"
 #include "service/features/collector/collector.types.h"
 
 namespace service::collector::config {

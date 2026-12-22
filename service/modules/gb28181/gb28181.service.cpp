@@ -13,10 +13,10 @@
 #include <ruvia/streaming.h>
 #include <ruvia/url_encoding.h>
 
-#include "service/common/feature_ports.h"
+#include "service/common/gb28181/gb28181.message.h"
+#include "service/common/gb28181/gb28181.port.h"
 #include "service/common/http.h"
-#include "service/common/message_envelope.h"
-#include "service/common/message_gb28181.h"
+#include "service/common/messaging/envelope.h"
 #include "service/modules/gb28181/gb28181.entity.h"
 #include "service/modules/gb28181/gb28181.error.h"
 #include "service/modules/system/auth/auth.service.h"

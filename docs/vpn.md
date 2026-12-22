@@ -4,7 +4,7 @@ WireGuard 接口（`VPN_HUB_INTERFACE`）和 nftables 表 `inet iot_vpn` 都属�
 
 ## 谁有权修改
 
-- `vpn.service.h` 中的 `VpnHubService` 负责对账、内核操作和业务持久化；`VpnHubRuntime` 只负责启动、订阅、最近截止时间和停止。每个 Service Worker 独占自己的 service/runtime，runtime 借用 service，同进程 `VpnControlPort` 直接调用该 service，不通过 runtime 转发。
+- `features/vpn/vpn.processor.h` 中的 `VpnHubService` 负责对账、内核操作和业务持久化；`VpnHubRuntime` 只负责启动、订阅、最近截止时间和停止。每个 Service Worker 独占自己的处理器和运行时；运行时借用处理器，同 Worker 的 `VpnControlPort` 直接调用处理器，不通过运行时转发。
 - `wireguard::controller()` 是 `thread_local` 对象。netlink socket 每次调用时打开，Worker 之间不共享任何内核句柄或可变对象。
 - 模块（`modules/vpn`）不直接触碰内核，而是通过同进程契约端口 `VpnControlPort`（`executeOperation`）请求修改：`reconcile`、`wireguard-remove-peer`、`sync-edge-routes`、`queue-edge-config`。
 - 节点网络快照、VPN 配置结果分别与 `edge-capability`、`edge-config-result` 待办在同一事务提交。Outbox 释放行锁后通过 `VpnControlPort::notifyFromWorker` 投递，失败按单条事件退避重试，不阻塞节点心跳和遥测。能力通知只对当前会话和当前公钥生效，配置结果只更新匹配版本。

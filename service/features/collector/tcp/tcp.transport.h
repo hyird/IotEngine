@@ -24,7 +24,7 @@
 #if defined(SO_REUSEPORT) && !defined(_WIN32)
 #include <sys/socket.h>
 #endif
-#include "service/common/message_envelope.h"
+#include "service/common/messaging/envelope.h"
 #include "service/features/collector/collector.types.h"
 #include "service/features/collector/engine/engine.types.h"
 #include "service/features/collector/tcp/tcp.types.h"

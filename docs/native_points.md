@@ -152,8 +152,8 @@ Collector 内部版本化 Redis 快照的 `:devices`、`:elements` 从 Set 改�
 
 ## 验证
 
-`tests/mqtt-integration.ts` 验证原始 MQTT 采集值、派生值入库、原始控制值及设备回执，由 `ctest -L integration` 运行（见 `docs/build.md`）。原生解码和协议帧由 CTest 覆盖。
+`tests/integration/mqtt/mqtt-integration.ts` 验证原始 MQTT 采集值、派生值入库、原始控制值及设备回执，由 `ctest -L integration` 运行（见 `docs/build.md`）。原生解码和协议帧由 CTest 覆盖。
 
 `device-model-projection` CTest 验证七协议的缺省/null/显式值、精确整数 token、数组顺序、SL651 空函数与响应、完整实时点位、六协议 Protobuf 字段和同 revision SHA；`device-model-projection-integration` 通过真实 HTTP、PostgreSQL、Redis、SSE 和模拟节点 WebSocket 验证七协议配置投影、停用设备/模型/链路、模型修改和同 revision 断线重放。集成测试会区分接口允许的配置与 SQL 导入的历史缺省形状，不放宽管理 API 校验。运行方式为 `ctest --test-dir build -R device-model-projection --output-on-failure`（需 `docs/build.md` 中的本地测试数据库和 Redis）。
 
-公式函数库由 `expression` CTest 覆盖每个函数的取值、边界、定义域错误、参数个数与级别计算；`device-model-projection` 验证下发按节点级别拒绝；`tests/protocol-http-integration.ts` 对前端目录的每个示例、参数个数与级别调用 `validate-expression` / `test-expression` 比对；`tests/derived-function-level-integration.ts` 以模拟节点验证旧固件拒绝保存、级别 2 节点保存并下发、设备迁移与模型修改被拒、固件降级后拒绝下发；`tests/derived-points-integration.ts` 与 `tests/data-sync-integration.ts` 验证 Collector 链路和数据同步使用扩展函数的计算结果。
+公式函数库由 `expression` CTest 覆盖每个函数的取值、边界、定义域错误、参数个数与级别计算；`device-model-projection` 验证下发按节点级别拒绝；`tests/integration/protocol/protocol-http-integration.ts` 对前端目录的每个示例、参数个数与级别调用 `validate-expression` / `test-expression` 比对；`tests/integration/derived/derived-function-level-integration.ts` 以模拟节点验证旧固件拒绝保存、级别 2 节点保存并下发、设备迁移与模型修改被拒、固件降级后拒绝下发；`tests/integration/derived/derived-points-integration.ts` 与 `tests/integration/sync/data-sync-integration.ts` 验证 Collector 链路和数据同步使用扩展函数的计算结果。

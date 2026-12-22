@@ -1,0 +1,197 @@
+#include <memory>
+#include <optional>
+#include <string_view>
+
+#include <ruvia/app.h>
+#include <ruvia/context.h>
+#include <ruvia/stop_token.h>
+#include <ruvia/web_worker.h>
+
+#include "service/assembly/assembly.workers.h"
+#include "service/common/access/access.port.h"
+#include "service/common/alert/alert.port.h"
+#include "service/common/command/command.message.h"
+#include "service/common/command/command.port.h"
+#include "service/common/edge/edge.message.h"
+#include "service/common/edge/edge.port.h"
+#include "service/common/gb28181/gb28181.message.h"
+#include "service/common/gb28181/gb28181.port.h"
+#include "service/common/http.h"
+#include "service/common/live/live.port.h"
+#include "service/common/live/session.port.h"
+#include "service/common/secret_key.h"
+#include "service/common/sync/sync.port.h"
+#include "service/common/telemetry/telemetry.port.h"
+#include "service/common/uuid.h"
+#include "service/common/vpn/vpn.message.h"
+#include "service/common/vpn/vpn.port.h"
+#include "service/common/worker.h"
+#include "service/features/access/access.processor.h"
+#include "service/features/alert/alert.processor.h"
+#include "service/features/command/command.processor.h"
+#include "service/features/edge/edge.processor.h"
+#include "service/features/edge/gateway/gateway.processor.h"
+#include "service/features/edge/gateway/gateway.runtime.h"
+#include "service/features/edge/gateway/gateway.transport.h"
+#include "service/features/edge/serial_debug/serial_debug.processor.h"
+#include "service/features/edge/terminal/terminal.processor.h"
+#include "service/features/gb28181/gb28181.processor.h"
+#include "service/features/live/session/session.processor.h"
+#include "service/features/sync/sync.processor.h"
+#include "service/features/telemetry/telemetry.processor.h"
+#include "service/features/vpn/vpn.processor.h"
+#include "service/modules/command/command.service.h"
+#include "service/modules/device/device.service.h"
+#include "service/modules/edge_node/edge_node.types.h"
+#include "service/modules/link/link.service.h"
+#include "service/modules/system/auth/auth.service.h"
+
+namespace service::assembly {
+namespace {
+
+template <typename Context>
+service::vpn::VpnHubService& requireVpnHub(Context& context) {
+    const auto& hub = context.template worker_state<std::shared_ptr<service::vpn::VpnHubService>>();
+    if (!hub) {
+        service::common::fail(service::common::kServiceUnavailableErrorCode, "VPN hub service is not initialized", 503);
+    }
+    return *hub;
+}
+
+} // namespace
+
+void installWorkerState(ruvia::application& app, const config::ProcessConfig& process, const edge::config::Config& edgeConfig) {
+    app.use_worker_state<ruvia::web_worker_ref>()
+        .use_worker_state<std::optional<service::common::WorkerIdentity>>()
+        .use_worker_state<std::shared_ptr<service::common::LivePort>>()
+        .use_worker_state<std::shared_ptr<service::auth::AuthSessionCache>>()
+        .use_worker_state<std::shared_ptr<service::vpn::VpnHubService>>()
+        .use_worker_state<service::common::TelemetryPort>([] {
+            return service::common::TelemetryPort{
+                .initializeDevice = &service::telemetry::TelemetryService::initializeDevice<ruvia::context>,
+                .projectDevice = &service::telemetry::TelemetryService::projectDevice<ruvia::context>,
+                .projectProtocol = &service::telemetry::TelemetryService::projectProtocol<ruvia::context>,
+                .eraseDevice = &service::telemetry::TelemetryService::eraseDevice<ruvia::context>,
+            };
+        })
+        .use_worker_state<service::common::AlertControlPort>([] {
+            return service::common::AlertControlPort{
+                .refresh = &service::alert::metadata::refresh<ruvia::context>,
+            };
+        })
+        .use_worker_state<service::common::SyncControlPort>([] {
+            return service::common::SyncControlPort{
+                .refresh = &service::sync::projection::refresh<ruvia::context>,
+            };
+        })
+        .use_worker_state<service::common::AccessControlPort>([] {
+            return service::common::AccessControlPort{
+                .refresh = [](ruvia::context& c) {
+                    return service::access::session::refresh(c);
+                },
+                .audit = &service::access::AccessOperationService::audit<ruvia::context>,
+            };
+        })
+        .use_worker_state<service::common::CommandDispatchPort>([] {
+            return service::common::CommandDispatchPort{
+                .submit = [](ruvia::context& c, const service::message::command::SubmitRequest& req) {
+                    return service::command::SubmissionService::submitRequest(c, req, c.stop_token());
+                },
+            };
+        })
+        .use_worker_state<service::common::EdgeControlPort>([] {
+            return service::common::EdgeControlPort{
+                .stageSnapshot = &service::edge::ConfigService::stageSnapshot,
+                .queueSnapshot = &service::edge::ConfigService::queueSnapshot<ruvia::context>,
+                .queueSnapshotFromWorker = &service::edge::ConfigService::queueSnapshot<ruvia::web_worker_context>,
+                .executeNodeOperation = [](ruvia::context& c, service::message::edge::NodeOperation op, std::string_view nodeId, std::string_view payload) {
+                    return service::edge::EdgeControlService::executeOperation(c, op, nodeId, payload, c.stop_token());
+                },
+                .executeSerialOperation = [](ruvia::upgraded_context& c, std::string_view op, const service::message::serial_debug::Request& req) {
+                    return service::edge::serial_debug::Service::executeBrowserOperation(c, op, req, c.stop_token());
+                },
+                .executeTerminalOperation = [](ruvia::upgraded_context& c, std::string_view op, const service::message::terminal::Request& req) {
+                    return service::edge::terminal_state::TerminalService::executeBrowserOperation(c, op, req, c.stop_token());
+                },
+                .scheduleFirmwareCleanup = &service::edge::gateway::GatewayService::requestFirmwareCleanup<ruvia::context>,
+            };
+        })
+        .use_worker_state<service::common::VpnControlPort>([] {
+            return service::common::VpnControlPort{
+                .queueEdgeConfig = [](ruvia::context& c, std::string_view peerId, std::string_view actorId) {
+                    return requireVpnHub(c).queueEdgeConfig(c, peerId, actorId, c.stop_token());
+                },
+                .syncEdgeRoutes = [](ruvia::context& c, const service::message::vpn::EdgeRouteSync& req) {
+                    return requireVpnHub(c).syncEdgeRoutes(c, req, c.stop_token());
+                },
+                .reconcile = [](ruvia::context& c) {
+                    return requireVpnHub(c).reconcileStatus(c, c.stop_token());
+                },
+                .reconcileFromWorker = [](ruvia::web_worker_context& c) {
+                    return requireVpnHub(c).reconcileStatus(c, c.stop_token());
+                },
+                .removePeer = [](ruvia::context& c, std::string_view publicKey) {
+                    return requireVpnHub(c).removePeer(c, publicKey, c.stop_token());
+                },
+                .notifyEdgeCapability = [](ruvia::web_worker_context& c, const service::message::vpn::EdgeCapability& req) {
+                    return requireVpnHub(c).notifyEdgeCapability(c, req, c.stop_token());
+                },
+                .notifyEdgeConfigResult = [](ruvia::web_worker_context& c, const service::message::vpn::EdgeConfigResult& req) {
+                    return requireVpnHub(c).notifyEdgeConfigResult(c, req, c.stop_token());
+                },
+            };
+        })
+        .use_worker_state<service::common::Gb28181ControlPort>([] {
+            return service::common::Gb28181ControlPort{
+                .health = [](ruvia::context& c) {
+                    return service::gb28181::GbControlService::health(c, c.stop_token());
+                },
+                .devices = [](ruvia::context& c) {
+                    return service::gb28181::GbControlService::devices(c, c.stop_token());
+                },
+                .streamResolve = [](ruvia::context& c, std::string_view streamId) {
+                    return service::gb28181::GbControlService::streamResolve(c, streamId, c.stop_token());
+                },
+                .executeControl = [](ruvia::context& c, std::string_view op, const service::message::gb28181::ControlRequest& req) {
+                    return service::gb28181::GbControlService::executeControl(c, op, req, c.stop_token());
+                },
+            };
+        })
+        .use_worker_state<ruvia::stop_token>()
+        .use_worker_state<service::common::UuidV7State>()
+        .use_worker_state<service::link::PublicIpCache>()
+        .use_worker_state<service::common::MasterSecretKey>(
+            [secret = process.secretKey] {
+                return service::common::MasterSecretKey{ secret };
+            }
+        )
+        .use_worker_state<service::edge::config::PlatformIdentity>(
+            [platformId = edgeConfig.platformId] {
+                return service::edge::config::PlatformIdentity{ platformId };
+            }
+        )
+        .use_worker_state<service::edge_node::FirmwareStorageConfig>(
+            [directory = edgeConfig.firmwareDirectory] {
+                return service::edge_node::FirmwareStorageConfig{ directory };
+            }
+        )
+        .use_worker_state<service::edge::gateway::transport::ConnectionDriver>([] {
+            return service::edge::gateway::transport::ConnectionDriver{
+                &service::edge::gateway::GatewayRuntime::runConnection
+            };
+        })
+        .use_worker_state<service::edge::SessionDispatcher>()
+        .use_worker_state<service::edge::gateway::FirmwareCleanupSignal>()
+        .use_worker_state<service::device::DeviceCommandPort>([] {
+            return service::device::DeviceCommandPort{
+                &service::command::CommandService::statuses,
+                &service::command::CommandService::fillOperations,
+            };
+        })
+        .use_worker_state<service::common::InternalMetricsConfig>([token = process.internalMetricsToken] {
+            return service::common::InternalMetricsConfig{ .token = token };
+        })
+        .use_worker_state<service::common::LiveSessionPort>(&service::live::session::port);
+}
+
+} // namespace service::assembly

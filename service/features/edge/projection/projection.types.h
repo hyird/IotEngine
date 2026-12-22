@@ -5,9 +5,8 @@
 #include <string>
 #include <vector>
 
-#include "service/common/message_collector.h"
-#include "service/common/message_edge.h"
-#include "service/common/message_envelope.h"
+#include "service/common/edge/edge.message.h"
+#include "service/common/messaging/envelope.h"
 #include "service/features/configuration/configuration.types.h"
 #include "service/features/edge/edge.entity.h"
 #include "service/features/edge/edge.protocol.h"

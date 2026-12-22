@@ -56,7 +56,7 @@ Linux CI 安装该工具并运行真实 Redis 回归；缺少工具的环境会�
 
 ### 集成测试
 
-`tests/*-integration.ts` 等 Bun 集成测试注册为带 `integration` 标签的 CTest 用例，由 `ports/cmake/integration-fixture.cmake`
+`tests/integration/<业务>/` 下的 Bun 集成测试注册为带 `integration` 标签的 CTest 用例，由 `ports/cmake/integration-fixture.cmake`
 作为 CTest fixture 准备数据库与 Redis、启动并停止 `iot-engine`。数据库与 Redis 由环境变量提供：
 
 |变量|内容|
@@ -90,7 +90,7 @@ CI 每次运行（无论成败）都把 fixture 日志、PostgreSQL 与 Redis �
 `windows-native-backend-integration` 仅在本地 Windows 构建中注册，
 需 `IOT_ENGINE_WINDOWS_CLIENT_PROBE` 指向 Windows 客户端构建的 `vpn_platform_http_probe.exe`；
 `windows-http-sse-integration` 由 `clients/windows` 的 `windows-native-tests` 运行。
-前端与契约测试在仓库根执行 `bun test ./tests/*-test.ts ./tests/*-test.tsx`。`terminal-state-test.ts` 默认从 `PATH` 启动临时 `redis-server`；也可设置 `IOT_TEST_REDIS_URL` 指向专用于测试的 Redis，CI 使用该方式连接独立服务容器。
+前端与契约测试在仓库根执行 `bun test ./tests/web`。`tests/web/edge/terminal-state.test.ts` 默认从 `PATH` 启动临时 `redis-server`；也可设置 `IOT_TEST_REDIS_URL` 指向专用于测试的 Redis，CI 使用该方式连接独立服务容器。
 
 前端样式按 `theme → antd → utilities` 分层，仅加载 Ant Design reset 和 Tailwind 主题、工具类，不加载 Tailwind preflight。面包屑中的原生下拉按钮显式清除默认边框、背景和内边距；自定义内联内容统一顶端对齐，避免浏览器默认外观和基线空隙影响顶部导航对齐。
 
@@ -117,7 +117,7 @@ Linux 默认使用 `x64-linux-musl` triplet 与 `ports/cmake/llvm.cmake` 链式�
 需要 SSE 的接口按 HTTP `Accept` 协商：仅提供事件流的接口可接受 `*/*` 或缺失的 `Accept`；同时提供 JSON 和 SSE 的开放查询按权重选择，同权或缺失时优先 JSON。若所有可用表示均被排除（例如 `q=0`），返回 406，不建立订阅或 VPN 租约。
 Redis Pub/Sub 的 `read()` 返回恰为确认或消息之一的类型化事件：确认名称为 `optional`（缺省为 nil 退订确认），消息的 `pattern()` 有值即模式投递。WebSocket 关闭码使用受检 `websocket_close_code`，Edge 网关的 1002/1008/1011 与压缩参数（`deflater_.compression_level_ = 9`、启用 context takeover）保持不变。
 Ruvia 使用 Asio 的公开运行时配置与 disposition API，与 `ports/vcpkg/asio` 固定的 `1.38.2` 配套。
-每个 Worker 通过 `LiveHub` 复用单一独占 Redis Pub/Sub 连接向本 Worker 内的实时连接扇出（不再为每条 SSE 连接或同进程跨层调用分配独立订阅连接）；订阅确认及断线重连后刷新认证会话失效缓存并重新对齐快照，Pub/Sub 只通知，可靠结果仍从持久化结果键及序号/ACK 恢复，业务写事务提交后由所属 Worker 显式发布 `outbox:notify` 唤醒投递。同 Worker 内，`features/` 可直接引用 `modules/` 的 `.entity.h` 和 `.service.h`，反向调用经由 `service/common/feature_ports.h` 的 `*Port` 契约端口执行。PostgreSQL 与 Redis 错误统一通过 `backend_error_code` 和标准 `std::error_code` 判断，不再使用各异常类型内的旧错误枚举。
+每个 Worker 通过 `LiveHub` 复用单一独占 Redis Pub/Sub 连接向本 Worker 内的实时连接扇出（不再为每条 SSE 连接或同进程跨层调用分配独立订阅连接）；订阅确认及断线重连后刷新认证会话失效缓存并重新对齐快照，Pub/Sub 只通知，可靠结果仍从持久化结果键及序号/ACK 恢复，业务写事务提交后由所属 Worker 显式发布 `outbox:notify` 唤醒投递。同 Worker 内，`features/` 可直接引用 `modules/` 的 `.entity.h` 和 `.service.h`，反向调用经由 `service/common/<领域>/*.port.h` 的 `*Port` 契约端口执行。PostgreSQL 与 Redis 错误统一通过 `backend_error_code` 和标准 `std::error_code` 判断，不再使用各异常类型内的旧错误枚举。
 业务变更分别发布到 `iot:db:<database>:live:topic:<topic>`；共享频道由实际 `REDIS_DATABASE` 显式派生，DB0 也不使用裸频道。同一数据库的多进程共享通知，不同数据库互不唤醒；Redis `SELECT` 本身不隔离 Pub/Sub。SSE 的权限缓存只属于当前连接，收到 auth 或丢失订阅时失效，恢复后只发送一次完整快照。终端输出一直保留到浏览器序号 ACK，取消订阅后仍能重放未确认帧。开发代理在 SSE 上游 close/error 时结束下游，浏览器仅在真实断流时有界退避重连，不再使用 45 秒空闲 watchdog。
 重订阅全部确认后、连接重新就绪前再次清空权限缓存并推进 generation，防止断线期间在途查询重填旧授权。第三方 SSE 在首帧提交前的认证、范围及查询错误保留原 HTTP 状态和 JSON；已建连后的撤权才使用 SSE error 并结束连接。终端刷新令牌不会丢弃待渲染帧：已接收但未渲染的重放不提前 ACK，已渲染帧重放会重发可确认序号，原 ACK 或重放 ACK 首次成功只推进一次渲染队列。
 `iot:live:changes` 只保留 runtime-config 的持久中继，不用于页面或定向回执。遥测、命令、配置及设备接入的持久消费流与业务截止时间 wake 流保留；每次实际 `XADD` 在同一 Lua 内发布 `iot:db:<database>:consumer:input:<stream>`，消费前先确认输入/截止时间订阅。PEL 可见性期限写入独立有序集合，ACK 同时移除对应期限并通知 `iot:db:<database>:consumer:deadline:<group>:<stream>`，消费者按最近期限唤醒，不固定周期扫描 PEL。开放接入事件与 Webhook wake 同时持久化、同时通知，幂等重放不重复入队或通知。持久键、Stream、结果与专属 UUID 频道不变。
@@ -129,7 +129,7 @@ Ruvia 使用 Asio 的公开运行时配置与 disposition API，与 `ports/vcpkg
 - `0003_schema_cleanup` 移除旧平台投影、网络配置版本列和旧固件下载令牌，升级前必须完成旧数据归档。
 - `0004_durable_actions` 为已开启调试的设备和链路恢复到期任务，账号撤销与 Edge 快照可在提交后按事件标识恢复。每个共享队列的 Outbox 协调者额外独占一条 PostgreSQL `LISTEN` 连接；重连后先确认订阅再恢复待办。
 
-同进程跨域控制（Edge、VPN、GB28181 等）在 Worker 启动装配阶段通过 `service/common/feature_ports.h` 中的 `*Port` 契约端口直接绑定，不再维护每 Worker 独立 Redis Stream 请求流与租约；持久业务流消费组仍通过 `service/utils/redis.h` 中的 `ensureGroup` / `kEnsureGroupScript` 原子创建并按需设置流过期时间。
+同进程跨域控制（Edge、VPN、GB28181 等）在 Worker 启动装配阶段通过 `service/common/<领域>/*.port.h` 中的 `*Port` 契约端口直接绑定，不再维护每 Worker 独立 Redis Stream 请求流与租约；持久业务流消费组仍通过 `service/utils/redis.h` 中的 `ensureGroup` / `kEnsureGroupScript` 原子创建并按需设置流过期时间。
 
 连接预算须包含普通池、后台持久消费者以及每个 Worker `LiveHub` 等组件持有的固定订阅连接（不再随 SSE 连接数或同进程调用线性增长），并用部署实例的 `CONFIG GET maxclients` 核定容量；订阅不占阻塞命令池。升级已有构建目录时先取消旧源码覆盖：`cmake -S . -B build -UFETCHCONTENT_SOURCE_DIR_RUVIA`，依赖必须从上述新 pin 下载。
 运维快照仅在实际指标/健康状态变化时写入，空闲期只续健康租约；租约缺失或过期仍判定 Worker 不就绪。Outbox 聚合查询不再每 5 秒执行，最老待处理事件的 age 由读取端按持久时间戳计算，告警阈值按真实截止时间触发。回执保留清理按最早到期时间认领。空闲验收须区分业务查询与基础设施健康续租命令，不能把后者报告为零 Redis 命令。
@@ -186,9 +186,9 @@ UUID 的时间戳和 74-bit 序列由每个 Worker 的 `common::UuidV7State` 值
 `runtime-single-process-integration` 验证投影完成前不就绪，以及 `SIGTERM` 后进程正常退出。
 Collector 与 GB28181 在同一 Collector event loop 的根任务中装配。停机信号直接唤醒该任务，无须再次入队；先停止业务，再等待 Redis `shutdown()`、销毁借用对象，最后 join 根任务与线程。
 设备协议端点位于 `gateway.transport.h`，保留唯一 Ruvia 路由宏和固件线协议。
-transport 只持有本连接的 WebSocket 读写适配，不直接包含或调用 service/runtime；
+transport 只持有本连接的 WebSocket 读写适配，不直接包含或调用 processor/runtime；
 `server.cpp` 为每个 Worker 注册当前连接的 `ConnectionDriver`，
-runtime 在原 Worker 持有连接生命周期并经 protocol 解码、交所属 service 执行业务。
+runtime 在原 Worker 持有连接生命周期并经 protocol 解码、交所属 processor 执行业务。
 业务持久化和后台清理分别归 service、runtime，不建立跨 Worker 回调或预设插件入口。
 
 持久 Stream 消费将领取和 pending 可见期限登记放在同一 Lua 中，确认时原子清除期限。

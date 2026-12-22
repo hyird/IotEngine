@@ -3,6 +3,8 @@
 #include <cstdint>
 #include <string_view>
 
+#include "service/common/vpn/vpn.message.h"
+
 namespace service::vpn::persistence {
 
 // Redis sorted-set mappings used by VPN business operations:

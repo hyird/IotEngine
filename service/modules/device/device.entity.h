@@ -6,7 +6,7 @@
 
 #include <ruvia/db_entity.h>
 
-#include "service/common/device.entity.h"
+#include "service/modules/device/device.tables.entity.h"
 
 namespace service::device::entities {
 // 连接租约与永久遥测投影分别存储。跨键有效性读取需要 Redis Lua，
@@ -30,13 +30,6 @@ if redis.call('GET', ARGV[1] .. route[6]) ~= route[2] then return {'', report, s
 if redis.call('PUBSUB', 'NUMSUB', ARGV[2] .. route[2])[2] == 0 then return {'', report, state, reason} end
 return {route[1], report, state, reason}
 )lua";
-
-using service::common::entities::DeviceDataAcquisitionEntity;
-using service::common::entities::DeviceDataEntity;
-using service::common::entities::DeviceEntity;
-using service::common::entities::DeviceModelEntity;
-using service::common::entities::ExternalIoBindingEntity;
-using service::common::entities::ExternalIoSourceEntity;
 
 RUVIA_DB_ENTITY(DeviceGroupEntity, "device_group", RUVIA_DB_COLUMN(id, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::uuid, .primary_key_ = true }), RUVIA_DB_COLUMN(name, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::varchar, .length_ = 100 }), RUVIA_DB_COLUMN(parent_id, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::uuid, .nullable_ = true }), RUVIA_DB_COLUMN(status, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::inferred, .enum_name_ = ruvia::fixed_string{ "status_enum" }, .default_expression_ = ruvia::fixed_string{ "'enabled'::status_enum" } }), RUVIA_DB_COLUMN(sort_order, std::int32_t, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::integer, .default_expression_ = ruvia::fixed_string{ "0" } }), RUVIA_DB_COLUMN(remark, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::text, .nullable_ = true }), RUVIA_DB_COLUMN(created_by, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::uuid }), RUVIA_DB_COLUMN(created_at, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::timestamp_tz, .default_expression_ = ruvia::fixed_string{ "now()" } }), RUVIA_DB_COLUMN(updated_at, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::timestamp_tz, .default_expression_ = ruvia::fixed_string{ "now()" } }), RUVIA_DB_COLUMN(deleted_at, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::timestamp_tz, .nullable_ = true }));
 

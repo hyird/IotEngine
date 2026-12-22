@@ -1,228 +1,38 @@
 #pragma once
 
 #include <algorithm>
-#include <any>
 #include <chrono>
 #include <cstdint>
 #include <exception>
 #include <filesystem>
-#include <fstream>
 #include <memory>
 #include <optional>
-#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
-#include <vector>
 
 #include <ruvia/blocking_pool.h>
-#include <ruvia/context.h>
-#include <ruvia/crypto.h>
 #include <ruvia/db_query.h>
 #include <ruvia/model_json.h>
 #include <ruvia/redis_executor.h>
-#include <ruvia/stop_token.h>
 #include <ruvia/task.h>
-#include <ruvia/task_group.h>
-#include <ruvia/websocket.h>
-#include <ruvia/worker_signal.h>
 #include <ruvia/worker_timer.h>
 
 #include "service/common/http.h"
-#include "service/common/live_port.h"
-#include "service/common/message_live.h"
-#include "service/common/redis_scope.h"
+#include "service/common/live/live.message.h"
 #include "service/common/uuid.h"
 #include "service/common/worker.h"
 #include "service/middleware/request_context.h"
+#include "service/modules/edge_node/debug/debug.service.h"
 #include "service/modules/edge_node/edge_node.entity.h"
 #include "service/modules/edge_node/edge_node.error.h"
 #include "service/modules/edge_node/edge_node.types.h"
+#include "service/modules/edge_node/firmware/firmware.service.h"
 #include "service/utils/log.h"
 #include "service/utils/uuid.h"
-#include "service/utils/worker_task.h"
-
-namespace service::edge_node::debug {
-
-// Event operations borrow the upgraded session only on its accepting Worker.
-class EventContext final : public service::middleware::RequestContext {
-  public:
-    EventContext(ruvia::upgraded_context& connection, SessionIdentity& identity, const Request& request, ruvia::stop_token cancellation, ConnectionResources& resources, std::any& state)
-        : RequestContext(connection, {}, std::move(cancellation)), connection(connection), identity(identity), request(request), resources(resources), state(state) {}
-
-    ruvia::upgraded_context& connection;
-    SessionIdentity& identity;
-    const Request& request;
-    ConnectionResources& resources;
-    std::any& state;
-
-    // Adds one connection resource's lifetime to this invocation's cancellation.
-    // The group lives with this context, which outlives every operation of the
-    // invocation that observes `stop`.
-    void bindLifetime(const ruvia::stop_source& lifetime) {
-        if (lifetimeStop_) {
-            throw std::logic_error("edge debug event is already bound to a resource lifetime");
-        }
-        lifetimeStop_.emplace(std::initializer_list<ruvia::stop_token>{ stop, lifetime.token() });
-        stop = lifetimeStop_->token();
-    }
-
-  private:
-    std::optional<ruvia::stop_group> lifetimeStop_;
-};
-
-// Registry invoker of one typed event (member-function form for stateful handlers/tests).
-template <typename Handlers, auto Handler, typename Body>
-ruvia::task<EventResult> invokeEvent(void* handlers, EventContext& context) {
-    if (!context.connection.worker().is_current()) {
-        throw std::logic_error("event invoked outside its accepting worker");
-    }
-    if (context.stop.stop_requested()) {
-        throw EventError(10002, "操作已取消");
-    }
-    auto parsed = ruvia::parse_json<Body>(context.request.data);
-    if (!parsed.has_value()) {
-        throw EventError(10001, "事件参数格式无效");
-    }
-    const auto body = std::move(parsed).value();
-    co_return co_await (static_cast<Handlers*>(handlers)->*Handler)(context, body);
-}
-
-// Registry invoker of one typed event (static-function form for stateless services).
-template <auto Handler, typename Body>
-ruvia::task<EventResult> invokeStaticEvent(void*, EventContext& context) {
-    if (!context.connection.worker().is_current()) {
-        throw std::logic_error("event invoked outside its accepting worker");
-    }
-    if (context.stop.stop_requested()) {
-        throw EventError(10002, "操作已取消");
-    }
-    auto parsed = ruvia::parse_json<Body>(context.request.data);
-    if (!parsed.has_value()) {
-        throw EventError(10001, "事件参数格式无效");
-    }
-    const auto body = std::move(parsed).value();
-    co_return co_await Handler(context, body);
-}
-
-class TerminalSession final : public ConnectionResource {
-  public:
-    TerminalSession(std::string id, std::string owner, std::string node, std::string connection, unsigned columns, unsigned rows)
-        : ConnectionResource(std::move(owner), "iot:edge:terminal"), id(std::move(id)), node(std::move(node)), connection(std::move(connection)), columns(columns), rows(rows) {}
-
-    ruvia::task<void> close(EventContext& c) override;
-
-    const std::string id;
-    const std::string node;
-    const std::string connection;
-    unsigned columns;
-    unsigned rows;
-    std::uint64_t inputSequence{};
-    bool writing{};
-    std::weak_ptr<std::string> outputSubscription;
-};
-
-struct TerminalOutputCursor final {
-    std::shared_ptr<std::string> subscription;
-    std::int64_t sequence{};
-    bool ready{};
-    bool closed{};
-};
-
-class SerialSession final : public ConnectionResource {
-  public:
-    SerialSession(std::string id, std::string owner, std::string node, std::string connection)
-        : ConnectionResource(std::move(owner), "iot:edge:terminal"), id(std::move(id)), node(std::move(node)), connection(std::move(connection)) {}
-
-    ruvia::task<void> close(EventContext& c) override;
-
-    const std::string id;
-    const std::string node;
-    const std::string connection;
-};
-
-} // namespace service::edge_node::debug
 
 namespace service::edge_node {
-
-// 请求独占的固件暂存文件。业务登记把完成的文件改名为最终文件；其余退出路径删除暂存字节。
-class FirmwareUpload final {
-    class StagedFileLock final {
-      public:
-        StagedFileLock(const std::filesystem::path& path, bool create);
-        ~StagedFileLock();
-
-        bool locked() const { return locked_; }
-
-        StagedFileLock(const StagedFileLock&) = delete;
-        StagedFileLock& operator=(const StagedFileLock&) = delete;
-
-      private:
-        struct Impl;
-        void release() noexcept;
-
-        std::filesystem::path path_;
-        bool created_{};
-        bool locked_{};
-        std::unique_ptr<Impl> impl_;
-    };
-
-  public:
-    static constexpr std::size_t kChunkBytes = 16U * 1024U;
-    static constexpr std::uint64_t kMaxBytes = 128ULL * 1024ULL * 1024ULL;
-
-    // 上传目录锁（跨线程、跨进程的内核文件锁）：上传在创建暂存文件并加文件锁期间持共享锁（阻塞等待），
-    // 恢复扫描持排他锁（不等待，取不到即本轮未执行），避免扫描删除尚未加锁的新暂存文件。
-    class DirectoryLock final {
-      public:
-        enum class Mode { SharedWait,
-                          ExclusiveTry };
-
-        DirectoryLock(const std::filesystem::path& directory, Mode mode);
-        ~DirectoryLock();
-
-        DirectoryLock(const DirectoryLock&) = delete;
-        DirectoryLock& operator=(const DirectoryLock&) = delete;
-
-        bool locked() const { return locked_; }
-
-      private:
-        struct Impl;
-        void release() noexcept;
-
-        bool locked_{};
-        std::unique_ptr<Impl> impl_;
-    };
-
-    // 删除中断上传遗留的暂存文件；内核文件锁排除仍在写入的上传（含其他进程），异常退出后锁自动释放。
-    // 目录排他锁被占用（并发上传正在创建或另一恢复进行中）时返回 nullopt，表示本轮未执行；重复执行幂等。
-    static std::optional<std::size_t> recoverAbandoned(const std::filesystem::path& directory);
-
-    FirmwareUpload(std::string id, std::filesystem::path directory, std::uint64_t size);
-    ~FirmwareUpload();
-
-    FirmwareUpload(const FirmwareUpload&) = delete;
-    FirmwareUpload& operator=(const FirmwareUpload&) = delete;
-
-    void appendBytes(std::string_view bytes);
-
-    std::string finish();
-
-    const std::string id;
-    const std::filesystem::path path;
-    const std::uint64_t size;
-    std::uint64_t received{};
-
-  private:
-    ruvia::sha256 digest_;
-    std::unique_ptr<StagedFileLock> fileLock_;
-    std::ofstream output_;
-    bool finished_{};
-    std::string hash_;
-};
 
 class EdgeService final {
   public:
@@ -481,57 +291,14 @@ class EdgeService final {
     static ruvia::task<void> setLogLevel(service::middleware::RequestContext& c, std::string_view nodeId, const LogLevelBody& body);
 
   private:
+    static constexpr std::int64_t kDhcpServerNetworkConfigVersion = 4;
+
+    static ruvia::task<void> scheduleFirmwareCleanup(service::middleware::RequestContext& c, std::string_view stage);
+
     // 恢复认领只需覆盖同一进程实例内各 Worker 的启动窗口；过期仅用于清理键。
     static constexpr std::chrono::milliseconds kUploadRecoveryClaimTtl = std::chrono::hours(24);
     // 上传目录锁被占用时重新认领恢复的间隔；共享锁只覆盖创建暂存文件的瞬间。
     static constexpr std::chrono::milliseconds kUploadRecoveryRetry{ 200 };
-};
-
-// One edge debug WebSocket on its accepting Service Worker: request
-// multiplexing, authorization re-checks, resource cleanup and directed waits
-// for the subscription topics its handlers return.
-class DebugConnection final {
-  public:
-    DebugConnection(ruvia::upgraded_context& context, ruvia::websocket& socket, const debug::EventRegistry<debug::EventContext>& registry);
-
-    ruvia::task<void> run();
-
-  private:
-    ruvia::task<void> close(ruvia::websocket_close_options options);
-
-    ruvia::task<void> reply(std::string_view id, std::string_view data, ruvia::stop_token stop = {}, bool error = false);
-
-    ruvia::task<void> reject(std::string_view id, std::int64_t code, std::string_view message, ruvia::stop_token stop = {});
-
-    ruvia::task<void> accept(debug::Request request);
-
-    ruvia::task<void> execute(std::shared_ptr<debug::Operation> operation);
-
-    static std::string subscriptionTopic(const service::message::RedisChannelScope& scope, const debug::Request& request);
-
-    ruvia::task<void> closeResources(std::string_view retainedOwner);
-
-    ruvia::task<void> watchResourceAuthorization(
-        service::utils::WorkerWake& wake,
-        service::utils::WorkerWake& confirmWake,
-        const service::common::LivePort::Watcher& watcher
-    );
-
-    ruvia::task<void> watchTokenExpiry();
-
-    ruvia::upgraded_context& context_;
-    ruvia::websocket& socket_;
-    ruvia::worker_signal writeFinished_;
-    ruvia::task_group tasks_;
-    // Connection and task cancellation for handles derived from context_.
-    const ruvia::stop_group stop_;
-    const debug::EventRegistry<debug::EventContext>& registry_;
-    debug::ConnectionResources resources_;
-    debug::SessionIdentity identity_;
-    std::unordered_map<std::string, std::shared_ptr<debug::Operation>> operations_;
-    std::unordered_set<std::string> seen_;
-    bool writing_{};
-    bool closing_{};
 };
 
 } // namespace service::edge_node

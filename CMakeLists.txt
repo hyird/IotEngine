@@ -310,21 +310,50 @@ target_link_libraries(iot-engine-schema PUBLIC
 iot_engine_configure_target(iot-engine-schema)
 
 add_library(iot-engine-core STATIC
-    service/modules/debug/debug.service.cpp
-    service/modules/system/identity/identity.service.cpp
+    service/features/access/access.processor.cpp
+    service/features/access/access.runtime.cpp
+    service/features/access/access.transport.cpp
+    service/features/configuration/configuration.processor.cpp
+    service/features/configuration/configuration.runtime.cpp
+    service/features/derived/derived.processor.cpp
     service/features/derived/derived.protocol.cpp
-    service/features/derived/derived.service.cpp
-    service/features/live/hub/hub.service.cpp
+    service/utils/consumer_notifications.cpp
+    service/features/live/hub/hub.processor.cpp
     service/features/live/live.runtime.cpp
-    service/features/live/session/session.service.cpp
-    service/features/messaging/messaging.service.cpp
-    service/features/messaging/outbox/outbox.service.cpp
+    service/features/live/session/session.processor.cpp
+    service/features/messaging/messaging.processor.cpp
+    service/features/messaging/messaging.runtime.cpp
+    service/features/messaging/outbox/outbox.processor.cpp
     service/features/messaging/outbox/outbox.transport.cpp
-    service/features/packet_log/expiry/expiry.service.cpp
+    service/features/observability/observability.processor.cpp
+    service/features/observability/observability.runtime.cpp
+    service/features/packet_log/expiry/expiry.processor.cpp
+    service/features/packet_log/packet_log.transport.cpp
+    service/features/telemetry/latest/latest.processor.cpp
+    service/features/telemetry/telemetry.processor.cpp
+    service/features/telemetry/telemetry.runtime.cpp
     service/modules/alert/alert.service.cpp
     service/modules/command/command.service.cpp
+    service/modules/debug/debug.service.cpp
+    service/modules/device/access/access.service.cpp
     service/modules/device/device.service.cpp
+    service/modules/device/external_io/external_io.service.cpp
+    service/modules/device/group/group.service.cpp
+    service/modules/device/history/history.service.cpp
+    service/modules/device/query/query.service.cpp
+    service/modules/device/share/share.service.cpp
+    service/modules/edge_node/access/access.service.cpp
+    service/modules/edge_node/debug/debug.service.cpp
+    service/modules/edge_node/debug/sessions/sessions.service.cpp
+    service/modules/edge_node/dtu/dtu.service.cpp
     service/modules/edge_node/edge_node.service.cpp
+    service/modules/edge_node/firmware/firmware.service.cpp
+    service/modules/edge_node/inventory/inventory.service.cpp
+    service/modules/edge_node/io/io.service.cpp
+    service/modules/edge_node/logs/logs.service.cpp
+    service/modules/edge_node/modbus_gateway/modbus_gateway.service.cpp
+    service/modules/edge_node/network/network.service.cpp
+    service/modules/edge_node/operations/operations.service.cpp
     service/modules/gb28181/gb28181.service.cpp
     service/modules/link/link.service.cpp
     service/modules/open_access/open_access.service.cpp
@@ -332,10 +361,10 @@ add_library(iot-engine-core STATIC
     service/modules/sync/sync.service.cpp
     service/modules/system/auth/auth.service.cpp
     service/modules/system/dept/dept.service.cpp
+    service/modules/system/identity/identity.service.cpp
     service/modules/system/role/role.service.cpp
     service/modules/system/user/user.service.cpp
-    service/modules/vpn/vpn.service.cpp
-    service/features/packet_log/packet_log.transport.cpp)
+    service/modules/vpn/vpn.service.cpp)
 target_include_directories(iot-engine-core PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${EDGENODE_GENERATED_DIR}")
@@ -345,7 +374,8 @@ target_link_libraries(iot-engine-core PUBLIC
     PostgreSQL::PostgreSQL
     spdlog::spdlog
     edgenode-protocol
-    OpenSSL::Crypto)
+    OpenSSL::Crypto
+    PRIVATE OpenSSL::SSL)
 iot_engine_configure_target(iot-engine-core)
 if(MSVC)
     target_compile_definitions(iot-engine-core PUBLIC
@@ -367,18 +397,20 @@ else()
 endif()
 
 add_library(iot-engine-collector STATIC
-    service/features/collector/collector.service.cpp
-    service/features/collector/snapshot/snapshot.protocol.cpp
-    service/features/collector/command/command.service.cpp
-    service/features/collector/ownership/ownership.service.cpp
-    service/features/collector/packet/packet.service.cpp
-    service/features/collector/sample/sample.service.cpp
-    service/features/collector/state/state.service.cpp
+    service/features/collector/collector.processor.cpp
     service/features/collector/collector.runtime.cpp
+    service/features/collector/command/command.processor.cpp
+    service/features/collector/engine/engine.runtime.cpp
     service/features/collector/modbus/modbus.protocol.cpp
     service/features/collector/mqtt/mqtt.protocol.cpp
+    service/features/collector/ownership/ownership.processor.cpp
+    service/features/collector/packet/packet.processor.cpp
     service/features/collector/s7/s7.protocol.cpp
+    service/features/collector/sample/sample.processor.cpp
+    service/features/collector/scheduling/scheduling.runtime.cpp
     service/features/collector/sl651/sl651.protocol.cpp
+    service/features/collector/snapshot/snapshot.protocol.cpp
+    service/features/collector/state/state.processor.cpp
     service/features/collector/tcp/tcp.transport.cpp)
 target_link_libraries(iot-engine-collector PUBLIC iot-engine-core)
 iot_engine_configure_target(iot-engine-collector)
@@ -389,19 +421,21 @@ else()
 endif()
 
 add_library(iot-engine-edge STATIC
-    service/features/edge/projection/projection.service.cpp
-    service/features/edge/acquisition/acquisition.service.cpp
-    service/features/edge/node_snapshot/node_snapshot.service.cpp
-    service/features/edge/task_result/task_result.service.cpp
-    service/features/edge/gateway/gateway.service.cpp
-    service/features/edge/terminal/terminal.service.cpp
-    service/features/edge/serial_debug/serial_debug.service.cpp
+    service/features/edge/acquisition/acquisition.processor.cpp
     service/features/edge/acquisition/acquisition.protocol.cpp
-    service/features/edge/gateway/gateway.protocol.cpp
-    service/features/edge/serial_debug/serial_debug.protocol.cpp
+    service/features/edge/edge.processor.cpp
     service/features/edge/edge.protocol.cpp
+    service/features/edge/edge.runtime.cpp
+    service/features/edge/gateway/gateway.processor.cpp
+    service/features/edge/gateway/gateway.protocol.cpp
     service/features/edge/gateway/gateway.runtime.cpp
-    service/features/edge/projection/projection.runtime.cpp)
+    service/features/edge/node_snapshot/node_snapshot.processor.cpp
+    service/features/edge/projection/projection.processor.cpp
+    service/features/edge/projection/projection.runtime.cpp
+    service/features/edge/serial_debug/serial_debug.processor.cpp
+    service/features/edge/serial_debug/serial_debug.protocol.cpp
+    service/features/edge/task_result/task_result.processor.cpp
+    service/features/edge/terminal/terminal.processor.cpp)
 target_link_libraries(iot-engine-edge PUBLIC iot-engine-collector edgenode-protocol)
 iot_engine_configure_target(iot-engine-edge)
 if(MSVC)
@@ -411,13 +445,14 @@ else()
 endif()
 
 add_library(iot-engine-vpn STATIC
-    service/features/vpn/vpn.service.cpp
-    service/features/vpn/identity/identity.service.cpp
-    service/features/vpn/peers/peers.service.cpp
-    service/features/vpn/routes/routes.service.cpp
-    service/features/vpn/edge_config/edge_config.service.cpp
-    service/features/vpn/wireguard/wireguard.transport.cpp
-    service/features/vpn/firewall/firewall.transport.cpp)
+    service/features/vpn/edge_config/edge_config.processor.cpp
+    service/features/vpn/firewall/firewall.transport.cpp
+    service/features/vpn/identity/identity.processor.cpp
+    service/features/vpn/peers/peers.processor.cpp
+    service/features/vpn/routes/routes.processor.cpp
+    service/features/vpn/vpn.processor.cpp
+    service/features/vpn/vpn.runtime.cpp
+    service/features/vpn/wireguard/wireguard.transport.cpp)
 target_link_libraries(iot-engine-vpn PUBLIC iot-engine-edge edgenode-protocol)
 iot_engine_configure_target(iot-engine-vpn)
 if(MSVC)
@@ -428,9 +463,10 @@ endif()
 
 add_library(iot-engine-gb28181 STATIC
     service/features/gb28181/device/device.protocol.cpp
+    service/features/gb28181/gb28181.processor.cpp
+    service/features/gb28181/gb28181.runtime.cpp
     service/features/gb28181/media/media.runtime.cpp
     service/features/gb28181/media/media.transport.cpp
-    service/features/gb28181/gb28181.runtime.cpp
     service/features/gb28181/sip/sip.protocol.cpp
     service/features/gb28181/sip/sip.transport.cpp)
 target_link_libraries(iot-engine-gb28181
@@ -441,15 +477,29 @@ if(MSVC)
     target_compile_options(iot-engine-gb28181 PRIVATE /bigobj /FS)
 endif()
 
-add_library(iot-engine-runtime INTERFACE)
-target_link_libraries(iot-engine-runtime INTERFACE
+add_library(iot-engine-runtime STATIC
+    service/features/alert/alert.processor.cpp
+    service/features/alert/alert.runtime.cpp
+    service/features/command/command.processor.cpp
+    service/features/command/command.runtime.cpp
+    service/features/sync/sync.processor.cpp
+    service/features/sync/sync.runtime.cpp)
+target_link_libraries(iot-engine-runtime PUBLIC
     iot-engine-core
     iot-engine-collector
     iot-engine-edge
     iot-engine-vpn
     iot-engine-gb28181)
+iot_engine_configure_target(iot-engine-runtime)
+if(MSVC)
+    target_compile_options(iot-engine-runtime PRIVATE /bigobj /FS)
+endif()
 
-add_library(iot-engine-main OBJECT service/server.cpp)
+add_library(iot-engine-main OBJECT
+    service/server.cpp
+    service/assembly/assembly.collector_workers.cpp
+    service/assembly/assembly.service_workers.cpp
+    service/assembly/assembly.ports.cpp)
 # Give each self-registering controller its own translation unit: instantiating
 # all routes alongside the Worker runtimes exhausts MSVC's code-generation heap.
 # Auth stays in server.cpp because the Worker factory uses AuthController::port.
@@ -480,45 +530,45 @@ target_compile_definitions(iot-engine-edge-liveness-fixture PRIVATE IOT_ENGINE_T
 
 enable_testing()
 iot_engine_add_test(base64
-    SOURCES tests/base64-test.cpp
+    SOURCES tests/unit/utils/base64-test.cpp
     LIBRARIES ruvia::http)
 
 iot_engine_add_test(expression
-    SOURCES tests/expression-test.cpp
+    SOURCES tests/unit/derived/expression-test.cpp
     LIBRARIES ruvia::http ruvia::core)
 
 iot_engine_add_test(derived-point LARGE
-    SOURCES tests/derived-point-test.cpp
+    SOURCES tests/unit/derived/derived-point-test.cpp
     LIBRARIES iot-engine-core)
 iot_engine_add_test(request-validation LARGE
-    SOURCES tests/request-validation-test.cpp
+    SOURCES tests/unit/http/request-validation-test.cpp
     LIBRARIES ruvia::db)
 
 iot_engine_add_test(industrial-protocol
-    SOURCES tests/industrial-protocol-test.cpp
+    SOURCES tests/unit/protocol/industrial-protocol-test.cpp
     LIBRARIES ruvia::web OpenSSL::Crypto)
 
 iot_engine_add_test(mqtt-protocol
-    SOURCES tests/mqtt-protocol-test.cpp
+    SOURCES tests/unit/mqtt/mqtt-protocol-test.cpp
     LIBRARIES iot-engine-collector)
 
 iot_engine_add_test(mqtt-transport
-    SOURCES tests/mqtt-transport-test.cpp
+    SOURCES tests/unit/mqtt/mqtt-transport-test.cpp
     LIBRARIES iot-engine-collector)
 iot_engine_add_test(mqtt-configuration LARGE
-    SOURCES tests/mqtt-configuration-test.cpp
+    SOURCES tests/unit/mqtt/mqtt-configuration-test.cpp
     LIBRARIES iot-engine-collector)
 
 iot_engine_add_test(protocol-expression LARGE
-    SOURCES tests/protocol-expression-test.cpp
+    SOURCES tests/unit/protocol/protocol-expression-test.cpp
     LIBRARIES iot-engine-core)
 
 iot_engine_add_test(protocol-service LARGE
-    SOURCES tests/protocol-service-test.cpp
+    SOURCES tests/unit/protocol/protocol-service-test.cpp
     LIBRARIES iot-engine-core)
 
 iot_engine_add_test(context-operation-memory
-    SOURCES tests/context-operation-memory-test.cpp
+    SOURCES tests/unit/http/context-operation-memory-test.cpp
     LIBRARIES ruvia::db)
 
 find_program(REDIS_SERVER_EXECUTABLE NAMES redis-server redis-server.exe)
@@ -527,7 +577,7 @@ if(NOT REDIS_SERVER_EXECUTABLE)
 endif()
 iot_engine_add_test(collector-protocol LARGE
     SOURCES
-        tests/collector-protocol-test.cpp
+        tests/unit/collector/collector-protocol-test.cpp
     LIBRARIES iot-engine-collector iot-engine-edge
     DEFINITIONS
         "IOT_TEST_REDIS_SERVER=\"${REDIS_SERVER_EXECUTABLE}\""
@@ -536,68 +586,68 @@ iot_engine_add_test(collector-protocol LARGE
 set_tests_properties(collector-protocol PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
 
 iot_engine_add_test(access LARGE
-    SOURCES tests/access-test.cpp
+    SOURCES tests/unit/access/access-test.cpp
     LIBRARIES iot-engine-core)
 
 iot_engine_add_test(open-mqtt
-    SOURCES tests/open-mqtt-test.cpp
-    LIBRARIES ruvia::web OpenSSL::SSL OpenSSL::Crypto)
+    SOURCES tests/unit/access/open-mqtt-test.cpp
+    LIBRARIES iot-engine-core)
 
 iot_engine_add_test(storage-policy LARGE
-    SOURCES tests/storage-policy-test.cpp
+    SOURCES tests/unit/storage/storage-policy-test.cpp
     LIBRARIES iot-engine-schema ruvia::db OpenSSL::Crypto)
 
 iot_engine_add_test(edge-protocol
-    SOURCES tests/edge-protocol-test.cpp
+    SOURCES tests/unit/edge/edge-protocol-test.cpp
     LIBRARIES iot-engine-edge)
 
 iot_engine_add_test(edge-serial-debug
-    SOURCES tests/edge-serial-debug-test.cpp
+    SOURCES tests/unit/edge/edge-serial-debug-test.cpp
     LIBRARIES iot-engine-edge)
 
 iot_engine_add_test(telemetry-contract
-    SOURCES tests/telemetry-contract-test.cpp
+    SOURCES tests/unit/telemetry/telemetry-contract-test.cpp
     LIBRARIES ruvia::web OpenSSL::Crypto)
 
 iot_engine_add_test(vpn-cidr
-    SOURCES tests/vpn-cidr-test.cpp
+    SOURCES tests/unit/vpn/vpn-cidr-test.cpp
     LIBRARIES iot-engine-vpn)
 
 iot_engine_add_test(edge-config LARGE
-    SOURCES tests/edge-config-test.cpp
+    SOURCES tests/unit/edge/edge-config-test.cpp
     LIBRARIES iot-engine-edge)
 
 iot_engine_add_test(device-model-projection LARGE
-    SOURCES tests/device-model-projection-test.cpp
-    LIBRARIES iot-engine-collector)
+    SOURCES tests/unit/device/device-model-projection-test.cpp
+    LIBRARIES iot-engine-edge)
 
 iot_engine_add_test(api-upload LARGE
-    SOURCES tests/api-upload-test.cpp
+    SOURCES tests/unit/firmware/api-upload-test.cpp
     LIBRARIES iot-engine-core)
 
 iot_engine_add_test(firmware-download
-    SOURCES tests/firmware-download-test.cpp
+    SOURCES tests/unit/firmware/firmware-download-test.cpp
     LIBRARIES ruvia::web)
 set_tests_properties(firmware-download PROPERTIES TIMEOUT 30)
 
 iot_engine_add_test(firmware-storage LARGE
-    SOURCES tests/firmware-storage-test.cpp
+    SOURCES tests/unit/firmware/firmware-storage-test.cpp
     LIBRARIES iot-engine-edge)
 
 iot_engine_add_test(edge-debug-request LARGE
-    SOURCES tests/edge-debug-request-test.cpp
+    SOURCES tests/unit/edge/edge-debug-request-test.cpp
     LIBRARIES iot-engine-core)
 
 iot_engine_add_test(edge-metadata
-    SOURCES tests/edge-metadata-test.cpp
+    SOURCES tests/unit/edge/edge-metadata-test.cpp
     LIBRARIES ruvia::db)
 
 iot_engine_add_test(collector-state
-    SOURCES tests/collector-state-test.cpp
+    SOURCES tests/unit/collector/collector-state-test.cpp
     LIBRARIES iot-engine-collector)
 
 iot_engine_add_test(collector-route LARGE
-    SOURCES tests/collector-route-test.cpp
+    SOURCES tests/unit/collector/collector-route-test.cpp
     LIBRARIES iot-engine-collector
     DEFINITIONS
         "IOT_TEST_REDIS_SERVER=\"${REDIS_SERVER_EXECUTABLE}\""
@@ -606,7 +656,7 @@ iot_engine_add_test(collector-route LARGE
 set_tests_properties(collector-route PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
 
 iot_engine_add_test(telemetry-latest LARGE
-    SOURCES tests/telemetry-latest-test.cpp
+    SOURCES tests/unit/telemetry/telemetry-latest-test.cpp
     LIBRARIES iot-engine-core
     DEFINITIONS
         "IOT_TEST_REDIS_SERVER=\"${REDIS_SERVER_EXECUTABLE}\""
@@ -615,56 +665,57 @@ iot_engine_add_test(telemetry-latest LARGE
 set_tests_properties(telemetry-latest PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
 
 iot_engine_add_test(edge-service LARGE
-    SOURCES tests/edge-service-test.cpp
+    SOURCES tests/unit/edge/edge-service-test.cpp
     LIBRARIES iot-engine-edge
     DEFINITIONS IOT_ENGINE_TESTING)
 
 iot_engine_add_test(edge-projector
-    SOURCES tests/edge-projector-test.cpp
+    SOURCES tests/unit/edge/edge-projector-test.cpp
     LIBRARIES iot-engine-edge)
 
 iot_engine_add_test(architecture
-    SOURCES tests/architecture-test.cpp
-    LIBRARIES ruvia::web)
+    SOURCES tests/unit/architecture/architecture-test.cpp
+    LIBRARIES iot-engine-core
+    DEFINITIONS "IOT_ENGINE_SOURCE_DIRECTORY=\"${CMAKE_CURRENT_SOURCE_DIR}\"")
 
 iot_engine_add_test(worker-isolation
-    SOURCES tests/worker-isolation-test.cpp
+    SOURCES tests/unit/architecture/worker-isolation-test.cpp
     LIBRARIES iot-engine-core)
 
 iot_engine_add_test(alert-runtime LARGE
-    SOURCES tests/alert-runtime-test.cpp
-    LIBRARIES ruvia::db spdlog::spdlog
+    SOURCES tests/unit/alert/alert-runtime-test.cpp service/features/alert/alert.processor.cpp
+    LIBRARIES iot-engine-core
     DEFINITIONS IOT_ENGINE_TESTING)
 
 iot_engine_add_test(data-sync
-    SOURCES tests/data-sync-test.cpp
+    SOURCES tests/unit/sync/data-sync-test.cpp
     LIBRARIES ruvia::web OpenSSL::Crypto)
 
 iot_engine_add_test(access-service LARGE
-    SOURCES tests/access-service-test.cpp
+    SOURCES tests/unit/access/access-service-test.cpp
     LIBRARIES iot-engine-core)
 
 iot_engine_add_test(link-service LARGE
-    SOURCES tests/link-service-test.cpp
+    SOURCES tests/unit/link/link-service-test.cpp
     LIBRARIES iot-engine-core)
 
 iot_engine_add_test(link-public-ip LARGE
-    SOURCES tests/link-public-ip-test.cpp
+    SOURCES tests/unit/link/link-public-ip-test.cpp
     LIBRARIES iot-engine-core)
 add_test(NAME link-public-ip-disabled COMMAND link-public-ip-test --disabled)
 
 iot_engine_add_test(device-service LARGE
-    SOURCES tests/device-service-test.cpp
+    SOURCES tests/unit/device/device-service-test.cpp
     LIBRARIES iot-engine-core)
 
 iot_engine_add_test(system-service
-    SOURCES tests/system-service-test.cpp
+    SOURCES tests/unit/system/system-service-test.cpp
     LIBRARIES iot-engine-core
     DEFINITIONS "IOT_TEST_BUILD_DIRECTORY=\"${CMAKE_CURRENT_BINARY_DIR}\"")
 
 iot_engine_add_test(gb28181-media
     SOURCES
-        tests/gb28181-media-test.cpp
+        tests/unit/gb28181/gb28181-media-test.cpp
     LIBRARIES
         iot-engine-core
         iot-engine-gb28181
@@ -674,27 +725,27 @@ iot_engine_add_test(gb28181-media
         WIN32_LEAN_AND_MEAN)
 
 iot_engine_add_test(model-migration LARGE
-    SOURCES tests/model-migration-test.cpp
+    SOURCES tests/unit/http/model-migration-test.cpp
     LIBRARIES ruvia::web)
 
 iot_engine_add_test(gb28181-request LARGE
-    SOURCES tests/gb28181-request-test.cpp
-    LIBRARIES ruvia::web)
+    SOURCES tests/unit/gb28181/gb28181-request-test.cpp
+    LIBRARIES ruvia::web iot-engine-gb28181)
 
 iot_engine_add_test(gb28181-media-proxy
-    SOURCES tests/gb28181-media-proxy-test.cpp
-    LIBRARIES iot-engine-core
+    SOURCES tests/unit/gb28181/gb28181-media-proxy-test.cpp
+    LIBRARIES iot-engine-core iot-engine-gb28181
     MSVC_DEFINITIONS NOMINMAX WIN32_LEAN_AND_MEAN)
 
 iot_engine_add_test(gb28181-projector LARGE
     SOURCES
-        tests/gb28181-projector-test.cpp
+        tests/unit/gb28181/gb28181-projector-test.cpp
     LIBRARIES iot-engine-gb28181
     DEFINITIONS IOT_ENGINE_TESTING)
 
 iot_engine_add_test(gb28181-sip
     SOURCES
-        tests/gb28181-sip-test.cpp
+        tests/unit/gb28181/gb28181-sip-test.cpp
     LIBRARIES
         iot-engine-gb28181
     MSVC_DEFINITIONS
@@ -723,117 +774,117 @@ add_custom_target(iot-engine-web ALL DEPENDS "${IOT_ENGINE_WEB_OUTPUT}")
 # Bun integration tests (`ctest -L integration`). Database and Redis come from
 # IOT_TEST_POSTGRES_URL and IOT_TEST_REDIS_URL; see docs/build.md.
 iot_engine_add_integration_fixture(api)
-foreach(test_name
-        access-delivery-result-integration
-        access-http-sse-integration
-        alert-orm-integration
-        architecture-integration
-        auth-rate-limit-integration
-        business-orm-integration
-        channel-model-integration
-        collector-publication-integration
-        data-sync-integration
-        derived-function-level-integration
-        derived-points-integration
-        device-endpoint-integration
-        device-http-sse-integration
-        device-model-projection-integration
-        edge-config-reconnect-integration
-        edge-dtu-integration
-        edge-firmware-integration
-        edge-http-sse-integration
-        edge-recovery-integration
-        edge-session-integration
-        edge-telemetry-upload-integration
-        edge-vpn-integration
-        entity-schema-audit
-        external-io-integration
-        standalone-io-integration
-        edge-io-management-integration
-        firmware-http-integration
-        gb-control-claim-integration
-        gb28181-disabled-health-integration
-        gb-owner-lease-integration
-        gb-projection-publish-integration
-        industrial-edge-integration
-        industrial-protocol-integration
-        link-edge-debug-integration
-        mqtt-integration
-        packet-debug-collector-integration
-        packet-debug-storage-integration
-        protocol-http-integration
-        protocol-offset-integration
-        protocol-point-integration
-        system-http-integration
-        system-orm-integration
-        storage-interval-integration
-        telemetry-consumers-integration
-        vpn-desktop-integration)
-    iot_engine_add_integration("${test_name}" FIXTURE api)
+foreach(test_path
+        access/access-delivery-result-integration
+        access/access-http-sse-integration
+        alert/alert-orm-integration
+        architecture/architecture-integration
+        auth/auth-rate-limit-integration
+        storage/business-orm-integration
+        link/channel-model-integration
+        collector/collector-publication-integration
+        sync/data-sync-integration
+        derived/derived-function-level-integration
+        derived/derived-points-integration
+        device/device-endpoint-integration
+        device/device-http-sse-integration
+        device/device-model-projection-integration
+        edge/edge-config-reconnect-integration
+        edge/edge-dtu-integration
+        edge/edge-firmware-integration
+        edge/edge-http-sse-integration
+        edge/edge-recovery-integration
+        edge/edge-session-integration
+        edge/edge-telemetry-upload-integration
+        edge/edge-vpn-integration
+        architecture/entity-schema-audit
+        edge/external-io-integration
+        edge/standalone-io-integration
+        edge/edge-io-management-integration
+        firmware/firmware-http-integration
+        gb28181/gb-control-claim-integration
+        gb28181/gb28181-disabled-health-integration
+        gb28181/gb-owner-lease-integration
+        gb28181/gb-projection-publish-integration
+        protocol/industrial-edge-integration
+        protocol/industrial-protocol-integration
+        link/link-edge-debug-integration
+        mqtt/mqtt-integration
+        debug/packet-debug-collector-integration
+        debug/packet-debug-storage-integration
+        protocol/protocol-http-integration
+        protocol/protocol-offset-integration
+        protocol/protocol-point-integration
+        system/system-http-integration
+        system/system-orm-integration
+        storage/storage-interval-integration
+        telemetry/telemetry-consumers-integration
+        vpn/vpn-desktop-integration)
+    iot_engine_add_integration("${test_path}" FIXTURE api)
 endforeach()
-iot_engine_add_integration(open-access-mqtt-integration FIXTURE api MQTT)
+iot_engine_add_integration(access/open-access-mqtt-integration FIXTURE api MQTT)
 # Use the same engine runtime with short native probe deadlines. The production
 # executable and its negotiated protocol and Redis lease lifetimes stay unchanged.
 iot_engine_add_integration_fixture(edge-liveness ENGINE iot-engine-edge-liveness-fixture)
-iot_engine_add_integration(edge-liveness-integration FIXTURE edge-liveness TIMEOUT 30)
+iot_engine_add_integration(edge/edge-liveness-integration FIXTURE edge-liveness TIMEOUT 30)
 
 # Asserts that an idle process performs no outbox dispatch; delayed work left
 # by earlier tests in the shared `api` fixture (e.g. command updates at attempt
 # deadlines) would publish inside that quiet window.
 iot_engine_add_integration_fixture(outbox-notification)
-iot_engine_add_integration(outbox-notification-integration FIXTURE outbox-notification)
+iot_engine_add_integration(system/outbox-notification-integration FIXTURE outbox-notification)
 
 # CLIENT PAUSE affects the whole Redis server, including other fixtures' leases.
 # Fault tests own private Redis and application processes for each execution.
 iot_engine_add_integration_fixture(auth-recovery PER_TEST)
-iot_engine_add_integration(auth-http-sse-integration FIXTURE auth-recovery RUN_SERIAL)
+iot_engine_add_integration(auth/auth-http-sse-integration FIXTURE auth-recovery RUN_SERIAL)
 
 if(WIN32)
     # The probe comes from the Windows client build (clients/windows).
     set(IOT_ENGINE_WINDOWS_CLIENT_PROBE
         "${CMAKE_BINARY_DIR}/windows-client/Release/vpn_platform_http_probe.exe"
         CACHE FILEPATH "vpn_platform_http_probe.exe for windows-native-backend-integration")
-    iot_engine_add_integration(windows-native-backend-integration
+    iot_engine_add_integration(windows/windows-native-backend-integration
         FIXTURE api EXECUTABLE "${IOT_ENGINE_WINDOWS_CLIENT_PROBE}")
 endif()
 
 # Expiring a Redis owner makes the instance permanently unready. The test also
 # revokes SCAN from its private Redis server's default user.
 iot_engine_add_integration_fixture(edge-recovery PER_TEST)
-iot_engine_add_integration(edge-recovery-application FIXTURE edge-recovery RUN_SERIAL)
+iot_engine_add_integration(edge/edge-recovery-application FIXTURE edge-recovery RUN_SERIAL)
 
 iot_engine_add_integration_fixture(gb28181 GB28181)
-iot_engine_add_integration(gb28181-worker-integration FIXTURE gb28181)
+iot_engine_add_integration(gb28181/gb28181-worker-integration FIXTURE gb28181)
 
 # Two independently running API instances on one database and Redis.
 iot_engine_add_integration_fixture(multi-instance INSTANCES 2)
-iot_engine_add_integration(live-query-multi-instance-integration FIXTURE multi-instance)
-iot_engine_add_integration(config-notification-integration FIXTURE multi-instance)
+iot_engine_add_integration(live/live-query-multi-instance-integration FIXTURE multi-instance)
+iot_engine_add_integration(system/config-notification-integration FIXTURE multi-instance)
 
 iot_engine_add_integration_fixture(upload-startup SEED_UPLOADS)
-iot_engine_add_integration(upload-startup-recovery-integration FIXTURE upload-startup)
+iot_engine_add_integration(firmware/upload-startup-recovery-integration FIXTURE upload-startup)
 
 iot_engine_add_integration_fixture(single-process GB28181 SETTINGS VPN_HUB_ENABLED=true)
-iot_engine_add_integration(runtime-single-process-integration FIXTURE single-process)
+iot_engine_add_integration(system/runtime-single-process-integration FIXTURE single-process)
 
 iot_engine_add_integration_fixture(storage-policy MANAGED)
-iot_engine_add_integration(storage-policy-integration FIXTURE storage-policy)
+iot_engine_add_integration(storage/storage-policy-integration FIXTURE storage-policy)
 
-iot_engine_add_integration(upload-recovery-integration
+iot_engine_add_integration(firmware/upload-recovery-integration
     EXECUTABLE "$<TARGET_FILE:api-upload-test>")
 
 # The race test holds a link table lock and inspects the server-wide Redis
 # client inventory. Prior API work or parallel clients would invalidate that
 # controlled window, so use a fresh fixture and serialize the test.
 iot_engine_add_integration_fixture(link-sse PER_TEST)
-iot_engine_add_integration(link-http-sse-integration FIXTURE link-sse RUN_SERIAL)
+iot_engine_add_integration(link/link-http-sse-integration FIXTURE link-sse RUN_SERIAL)
 
 # These tests inspect and disconnect Redis Pub/Sub clients by ID.  A private
 # Redis instance prevents clients started by other fixtures from affecting the
 # subscription count or being selected for a disconnect.
 iot_engine_add_integration_fixture(edge-debug PER_TEST)
-iot_engine_add_integration(edge-serial-debug-integration FIXTURE edge-debug RUN_SERIAL)
-iot_engine_add_integration(edge-terminal-integration FIXTURE edge-debug RUN_SERIAL)
+iot_engine_add_integration(edge/edge-serial-debug-integration FIXTURE edge-debug RUN_SERIAL)
+iot_engine_add_integration(edge/edge-terminal-integration FIXTURE edge-debug RUN_SERIAL)
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.env")
     add_custom_target(iot-engine-env ALL

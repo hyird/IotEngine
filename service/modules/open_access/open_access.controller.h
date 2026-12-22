@@ -15,8 +15,8 @@
 #include <ruvia/timeout_duration.h>
 
 #include "service/common/http.h"
-#include "service/common/message_envelope.h"
-#include "service/common/message_live.h"
+#include "service/common/live/live.message.h"
+#include "service/common/messaging/envelope.h"
 #include "service/middleware/live.h"
 #include "service/middleware/permission.h"
 #include "service/middleware/validation.h"

@@ -7,8 +7,6 @@
 #include <ruvia/db_entity.h>
 #include <ruvia/db_query.h>
 
-#include "service/common/ops.entity.h"
-
 namespace service::command::persistence {
 
 // Redis 动态连接键使用完整身份和 TTL；命令读取不延长租约。
@@ -43,9 +41,6 @@ for task=1,count do
 end
 return count
 )lua";
-
-using service::common::entities::CommandAttemptEntity;
-using service::common::entities::CommandOperationEntity;
 
 RUVIA_DB_ENTITY(CommandRequestEntity, "command_request", RUVIA_DB_COLUMN(id, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::uuid, .primary_key_ = true }), RUVIA_DB_COLUMN(actor, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::text }), RUVIA_DB_COLUMN(idempotency_key, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::uuid }), RUVIA_DB_COLUMN(device_id, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::uuid }), RUVIA_DB_COLUMN(payload, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::jsonb }), RUVIA_DB_COLUMN(created_at, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::timestamp_tz, .default_expression_ = ruvia::fixed_string{ "now()" } }));
 

@@ -15,15 +15,10 @@
 #include <ruvia/decimal_text.h>
 #include <ruvia/model_schema.h>
 
-#include "service/common/edge.entity.h"
-#include "service/common/message_edge.h"
-#include "service/common/message_envelope.h"
+#include "service/common/edge/edge.message.h"
+#include "service/common/messaging/envelope.h"
 
 namespace service::edge::persistence {
-
-using service::common::entities::EdgeDtuEntity;
-using service::common::entities::EdgeNodeEntity;
-using service::common::entities::EdgeTaskEntity;
 
 // Compare canonical decimal strings: Lua numbers lose precision above 2^53.
 // Only a new reconnect request may replace an already queued revision.

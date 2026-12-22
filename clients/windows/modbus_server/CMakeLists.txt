@@ -60,13 +60,13 @@ set(IOT_ENGINE_MODBUS_BUILD_ROOT "${MODBUS_REPOSITORY_ROOT}/build" CACHE PATH "S
 get_filename_component(modbus_build_root "${IOT_ENGINE_MODBUS_BUILD_ROOT}" ABSOLUTE)
 find_program(MODBUS_BUN NAMES bun.exe bun REQUIRED)
 add_test(NAME modbus-platform-tcp COMMAND "${MODBUS_BUN}"
-  "${MODBUS_REPOSITORY_ROOT}/tests/windows-modbus-integration.ts" "$<TARGET_FILE:modbus_runtime_probe>")
+  "${MODBUS_REPOSITORY_ROOT}/tests/integration/windows/windows-modbus-integration.ts" "$<TARGET_FILE:modbus_runtime_probe>")
 set_tests_properties(modbus-platform-tcp PROPERTIES TIMEOUT 30)
 add_test(NAME modbus-service COMMAND "${MODBUS_BUN}"
-  "${MODBUS_REPOSITORY_ROOT}/tests/windows-modbus-service-integration.ts" "$<TARGET_FILE:modbus_service_probe>")
+  "${MODBUS_REPOSITORY_ROOT}/tests/integration/windows/windows-modbus-service-integration.ts" "$<TARGET_FILE:modbus_service_probe>")
 set_tests_properties(modbus-service PROPERTIES TIMEOUT 45)
 add_test(NAME modbus-platform-stress COMMAND "${MODBUS_BUN}"
-  "${MODBUS_REPOSITORY_ROOT}/tests/windows-modbus-stress-integration.ts" "$<TARGET_FILE:modbus_runtime_probe>")
+  "${MODBUS_REPOSITORY_ROOT}/tests/integration/windows/windows-modbus-stress-integration.ts" "$<TARGET_FILE:modbus_runtime_probe>")
 set_tests_properties(modbus-platform-stress PROPERTIES TIMEOUT 45)
 add_custom_target(windows-modbus-tests
   COMMAND "${CMAKE_CTEST_COMMAND}" --test-dir "${CMAKE_BINARY_DIR}" -C "$<CONFIG>" --output-on-failure

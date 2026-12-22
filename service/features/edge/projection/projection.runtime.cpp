@@ -2,7 +2,8 @@
 
 #include <ruvia/timeout_duration.h>
 
-#include "service/features/edge/acquisition/acquisition.service.h"
+#include "service/common/edge/edge.message.h"
+#include "service/features/edge/acquisition/acquisition.processor.h"
 
 namespace service::edge::projection {
 

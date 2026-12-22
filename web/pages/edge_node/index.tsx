@@ -1,17 +1,5 @@
 import { DownloadOutlined, ReloadOutlined } from '@ant-design/icons';
-import {
-    App,
-    Button,
-    Empty,
-    Flex,
-    Input,
-    Result,
-    Select,
-    Skeleton,
-    Space,
-    Tag,
-    Tooltip,
-} from 'antd';
+import { Button, Empty, Flex, Input, Result, Select, Skeleton, Space, Tag, Tooltip } from 'antd';
 import type { CSSProperties, ReactNode } from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { GroupTreePanel } from '@/components/group_tree_panel';
@@ -19,7 +7,6 @@ import { HelpTip } from '@/components/help_tip';
 import { LiveQueryError } from '@/components/live_query_error';
 import { PageContainer } from '@/components/page_container';
 import { usePermissions } from '@/hooks/use_permission';
-import { useAuthStore } from '@/store/auth_store';
 import {
     FirmwareUpgradeModal,
     GroupNodeModal,
@@ -33,8 +20,6 @@ import { SerialDebugModal } from './components/serial_debug_modal';
 import { TerminalModal } from './components/terminal_modal';
 import {
     buildEdgeNodeGroupView,
-    persistEdgeNodeOrder,
-    sortEdgeNodes,
     useEdgeGroupDelete,
     useEdgeGroupSave,
     useEdgeGroupTree,
@@ -44,6 +29,7 @@ import {
     windowsClientDownloadUrl,
 } from './edge_node.service';
 import type { Edge } from './edge_node.types';
+import { useEdgeNodeOrder } from './hooks/use_edge_node_order';
 
 export { EdgeVpnPanel } from './components/edge_vpn_panel';
 export { ManagedNetworkControls } from './components/managed_network_controls';
@@ -79,7 +65,6 @@ export function EdgeNodePage() {
     }>();
     const [serialDebugOpen, setSerialDebugOpen] = useState(false);
 
-    const { message } = App.useApp();
     const {
         data,
         isLoading,
@@ -91,63 +76,10 @@ export function EdgeNodePage() {
     const { data: edgeGroups = EMPTY_GROUPS, isLoading: groupsLoading } = useEdgeGroupTree();
     const groupSave = useEdgeGroupSave();
     const groupDelete = useEdgeGroupDelete();
-    const orderOwner = useAuthStore((state) => state.user?.id);
-    const [cardOrder, setCardOrder] = useState<{ owner?: string; ids: string[] }>();
-    const [orderPending, setOrderPending] = useState(false);
-    const orderLock = useRef(false);
-
-    const serverNodes = useMemo(() => sortEdgeNodes(data ?? EMPTY_NODES), [data]);
-    const orderedNodes = useMemo(
-        () =>
-            sortEdgeNodes(
-                serverNodes,
-                cardOrder && cardOrder.owner === orderOwner ? cardOrder.ids : []
-            ),
-        [serverNodes, cardOrder, orderOwner]
+    const { orderedNodes, reorder, disabled } = useEdgeNodeOrder(
+        data ?? EMPTY_NODES,
+        canEdit && !keyword.trim() && !searchText.trim() && !status
     );
-    useEffect(() => {
-        if (!cardOrder || orderPending) return;
-        const expected = new Set(cardOrder.ids);
-        const received = serverNodes.filter((node) => expected.has(node.id)).map((node) => node.id);
-        const present = new Set(received);
-        const wanted = cardOrder.ids.filter((id) => present.has(id));
-        if (cardOrder.owner !== orderOwner || wanted.every((id, index) => received[index] === id))
-            setCardOrder(undefined);
-    }, [cardOrder, orderOwner, orderPending, serverNodes]);
-
-    async function handleReorderNodes(items: Edge.Node[], ids: string[]) {
-        if (!canEdit || keyword.trim() || searchText.trim() || status || orderLock.current)
-            return false;
-        const sectionIds = new Set(items.map((node) => node.id));
-        if (ids.length !== items.length || ids.some((id) => !sectionIds.has(id))) return false;
-        const owner = orderOwner;
-        const previous = cardOrder;
-        orderLock.current = true;
-        setOrderPending(true);
-        try {
-            await persistEdgeNodeOrder(
-                orderedNodes.map((node) => node.id),
-                ids,
-                (next) => {
-                    if (useAuthStore.getState().user?.id === owner)
-                        setCardOrder({ owner, ids: next });
-                }
-            );
-            if (useAuthStore.getState().user?.id === owner) message.success('节点顺序已保存');
-            return true;
-        } catch (error) {
-            if (useAuthStore.getState().user?.id === owner) {
-                setCardOrder(previous);
-                message.error(
-                    `排序保存失败，已恢复原顺序：${error instanceof Error ? error.message : String(error)}`
-                );
-            }
-            return false;
-        } finally {
-            orderLock.current = false;
-            setOrderPending(false);
-        }
-    }
 
     const groupView = useMemo(
         () => buildEdgeNodeGroupView(edgeGroups, orderedNodes, selectedGroupId, keyword, status),
@@ -218,13 +150,7 @@ export function EdgeNodePage() {
     };
 
     const renderNodeCards = (items: Edge.Node[]) => (
-        <EdgeNodeGrid
-            nodes={items}
-            disabled={
-                !canEdit || Boolean(keyword.trim() || searchText.trim() || status) || orderPending
-            }
-            onReorder={(ids) => handleReorderNodes(items, ids)}
-        >
+        <EdgeNodeGrid nodes={items} disabled={disabled} onReorder={(ids) => reorder(items, ids)}>
             {(node, dragHandle) => (
                 <EdgeNodeCard
                     key={node.id}

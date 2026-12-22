@@ -3,10 +3,10 @@
 #include <ruvia/operation_options.h>
 #include <ruvia/timeout_duration.h>
 
-#include "service/features/collector/collector.service.h"
-#include "service/features/collector/ownership/ownership.service.h"
+#include "service/features/collector/collector.processor.h"
+#include "service/features/collector/ownership/ownership.processor.h"
 #include "service/features/collector/snapshot/snapshot.protocol.h"
-#include "service/features/collector/state/state.service.h"
+#include "service/features/collector/state/state.processor.h"
 #include "service/utils/redis.h"
 
 namespace service::collector {

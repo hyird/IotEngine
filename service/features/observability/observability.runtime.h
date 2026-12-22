@@ -10,7 +10,7 @@
 
 #include <ruvia/web_worker.h>
 
-#include "service/features/observability/observability.service.h"
+#include "service/features/observability/observability.processor.h"
 
 namespace service::observability {
 
@@ -26,15 +26,7 @@ class ComponentLifecycle final {
     explicit ComponentLifecycle(observability::RuntimeDiagnostics& observability)
         : observability_(observability) {}
 
-    void add(Component component) {
-        if (component.name.empty() || !component.start || !component.stop) {
-            throw std::invalid_argument("application component is incomplete");
-        }
-        if (!names_.insert(component.name).second) {
-            throw std::invalid_argument("duplicate application component: " + component.name);
-        }
-        components_.push_back(std::move(component));
-    }
+    void add(Component component);
 
     template <typename Runtime>
     void addRuntime(std::string name, std::shared_ptr<Runtime> runtime, ruvia::web_worker_ref worker) {
@@ -48,70 +40,9 @@ class ComponentLifecycle final {
             } });
     }
 
-    void start() {
-        if (!started_.empty()) {
-            return;
-        }
-        started_.reserve(components_.size());
-        std::unordered_set<std::string> ready;
-        try {
-            while (started_.size() != components_.size()) {
-                bool progressed = false;
-                for (auto& component : components_) {
-                    if (ready.contains(component.name)) {
-                        continue;
-                    }
-                    bool dependenciesReady = true;
-                    for (const auto& dependency : component.dependencies) {
-                        if (!names_.contains(dependency)) {
-                            throw std::runtime_error("unknown dependency " + dependency + " for component " + component.name);
-                        }
-                        dependenciesReady = dependenciesReady && ready.contains(dependency);
-                    }
-                    if (!dependenciesReady) {
-                        continue;
-                    }
-                    observability_.setComponentStatus(component.name, observability::ComponentState::Starting);
-                    component.start();
-                    started_.push_back(&component);
-                    observability_.setComponentStatus(component.name, observability::ComponentState::Ready);
-                    ready.insert(component.name);
-                    progressed = true;
-                }
-                if (!progressed) {
-                    throw std::runtime_error("application component dependency cycle");
-                }
-            }
-        } catch (const std::exception& error) {
-            if (started_.size() < components_.size()) {
-                for (auto& component : components_) {
-                    if (!ready.contains(component.name)) {
-                        observability_.setComponentStatus(component.name, observability::ComponentState::Failed, error.what());
-                    }
-                }
-            }
-            stop();
-            throw;
-        } catch (...) {
-            stop();
-            throw;
-        }
-    }
+    void start();
 
-    void stop() noexcept {
-        while (!started_.empty()) {
-            auto* component = started_.back();
-            started_.pop_back();
-            try {
-                component->stop();
-                observability_.setComponentStatus(component->name, observability::ComponentState::Stopped);
-            } catch (const std::exception& error) {
-                observability_.setComponentStatus(component->name, observability::ComponentState::Failed, error.what());
-            } catch (...) {
-                observability_.setComponentStatus(component->name, observability::ComponentState::Failed, "unknown stop failure");
-            }
-        }
-    }
+    void stop() noexcept;
 
   private:
     observability::RuntimeDiagnostics& observability_;

@@ -6,18 +6,7 @@
 #include <ruvia/db_entity.h>
 #include <ruvia/db_query.h>
 
-#include "service/common/device.entity.h"
-#include "service/common/edge.entity.h"
-
 namespace service::configuration::persistence {
-
-using service::common::entities::AcquisitionEpochEntity;
-using service::common::entities::DeviceEntity;
-using service::common::entities::DeviceModelEntity;
-using service::common::entities::ExternalIoBindingEntity;
-using service::common::entities::ExternalIoSourceEntity;
-using service::common::entities::LinkEntity;
-using service::common::entities::ProtocolConfigEntity;
 
 RUVIA_DB_PROJECTION(RuntimeLink, RUVIA_DB_COLUMN(id, std::string), RUVIA_DB_COLUMN(name, std::string), RUVIA_DB_COLUMN(mode, std::string), RUVIA_DB_COLUMN(protocol, std::string), RUVIA_DB_COLUMN(ip, std::string), RUVIA_DB_COLUMN(port, std::string), RUVIA_DB_COLUMN(status, std::string), RUVIA_DB_COLUMN(debug_enabled, bool));
 RUVIA_DB_PROJECTION(RuntimeTarget, RUVIA_DB_COLUMN(link_id, std::string), RUVIA_DB_COLUMN(id, std::string), RUVIA_DB_COLUMN(name, std::string), RUVIA_DB_COLUMN(ip, std::string), RUVIA_DB_COLUMN(port, std::string), RUVIA_DB_COLUMN(status, std::string), RUVIA_DB_COLUMN(mqtt, std::string));

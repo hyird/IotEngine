@@ -11,12 +11,13 @@
 #include <ruvia/redis_executor.h>
 #include <ruvia/timeout_duration.h>
 
+#include "service/common/gb28181/gb28181.message.h"
 #include "service/common/http.h"
-#include "service/common/message_envelope.h"
-#include "service/common/message_gb28181.h"
+#include "service/common/messaging/envelope.h"
 #include "service/common/redis_scope.h"
 #include "service/common/timestamp.h"
 #include "service/features/gb28181/gb28181.protocol.h"
+#include "service/utils/consumer_notifications.h"
 #include "service/utils/log.h"
 #include "service/utils/redis.h"
 #include "service/utils/uuid.h"
@@ -72,7 +73,7 @@ ruvia::task<void> GbProjectionRuntime::consume(
     co_await service::utils::redis::ensureGroup(redis, stream, group);
     bool checkOwners = true;
     const auto hub = context.worker_state<std::shared_ptr<service::common::LivePort>>();
-    co_await service::live::withConsumerNotifications(
+    co_await service::utils::withConsumerNotifications(
         redis,
         identity_.channels,
         context.worker(),
@@ -1092,7 +1093,7 @@ ruvia::task<void> CollectorRuntime::controlLoop() {
     const auto stop = scope_.token();
     const auto redis = redis_.with_options({ .stop_token_ = stop });
     co_await GbControlService::ensureCollectorStream(redis, streams[0], group);
-    co_await service::live::withConsumerNotifications(
+    co_await service::utils::withConsumerNotifications(
         redis,
         identity_.channels,
         worker_,

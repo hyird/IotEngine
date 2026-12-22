@@ -2,7 +2,7 @@
 
 #include <string_view>
 
-#include "service/common/message_gb28181.h"
+#include "service/common/gb28181/gb28181.message.h"
 
 namespace service::gb28181 {
 

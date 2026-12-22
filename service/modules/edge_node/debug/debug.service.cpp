@@ -1,0 +1,511 @@
+#include <any>
+#include <chrono>
+#include <cstdint>
+#include <exception>
+#include <memory>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+#include <ruvia/operation_options.h>
+#include <ruvia/worker_timer.h>
+
+#include "service/common/edge/edge.message.h"
+#include "service/common/http.h"
+#include "service/common/live/live.message.h"
+#include "service/common/live/live.port.h"
+#include "service/common/uuid.h"
+#include "service/common/worker.h"
+#include "service/middleware/auth.h"
+#include "service/modules/edge_node/edge_node.service.h"
+#include "service/utils/json.h"
+#include "service/utils/log.h"
+#include "service/utils/uuid.h"
+#include "service/utils/worker_task.h"
+
+namespace service::edge_node {
+
+namespace {
+
+const service::middleware::AuthPort& debugAuth(ruvia::upgraded_context& context) {
+    const auto& auth = service::middleware::authPort(context);
+    if (!auth.verifyUpgradedAccessToken || !auth.verifyUpgradedSession) {
+        service::common::fail(service::common::kServerErrorCode, "认证能力未装配", 500);
+    }
+    return auth;
+}
+
+service::middleware::AccessTokenCheck debugPrincipal(ruvia::upgraded_context& context, std::string_view token) {
+    auto principal = debugAuth(context).verifyUpgradedAccessToken(context, token);
+    if (principal.state != service::middleware::AccessTokenState::valid) {
+        const bool expired = principal.state == service::middleware::AccessTokenState::expired;
+        throw debug::EventError(expired ? 11005 : 11006, expired ? "登录已过期" : "登录令牌无效");
+    }
+    return principal;
+}
+
+} // namespace
+
+ruvia::task<debug::EventResult> EdgeService::authenticateDebugConnection(debug::EventContext& c, const DebugAuthenticationBody& body) {
+    const auto revision = c.identity.revision;
+    const auto token = body.get<"token">().view();
+    auto principal = debugPrincipal(c.connection, token);
+    const auto& auth = debugAuth(c.connection);
+    co_await auth.verifyUpgradedSession(c.connection, principal);
+    c.userId = std::move(principal.userId);
+    (void)co_await auth.currentUserSnapshot(c);
+    if (c.stop.stop_requested() || c.identity.revision != revision) {
+        throw debug::EventError(10002, "认证操作已取消或会话已变更");
+    }
+    c.identity.accessToken.assign(token);
+    ++c.identity.revision;
+    co_return debug::EventResult{ "null", {}, true };
+}
+
+DebugConnection::DebugConnection(ruvia::upgraded_context& context, ruvia::websocket& socket, const debug::EventRegistry<debug::EventContext>& registry)
+    : context_(context), socket_(socket), writeFinished_(context.worker()), tasks_(context.worker()), stop_({ context.stop_token(), tasks_.token() }),
+      registry_(registry),
+      identity_{ service::utils::nextUuid(context.worker_state<service::common::UuidV7State>()) } {}
+
+ruvia::task<void> DebugConnection::run() {
+    // Authorization loss fails closed; watch the Worker's static auth channel.
+    const auto hub = context_.worker_state<std::shared_ptr<service::common::LivePort>>();
+    if (!hub) {
+        throw std::runtime_error("edge debug authorization watcher requires the Worker live port");
+    }
+    const auto authTopic = service::message::live::channel(context_.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, service::message::live::topic::kAuth);
+    service::utils::WorkerWake authWake(context_.worker());
+    service::utils::WorkerWake authConfirm(context_.worker());
+    const auto authWatcher = hub->watch(
+        std::vector<std::string>{ authTopic },
+        [&authWake](std::string_view, std::string_view) {
+            authWake.notify();
+        },
+        [&authWake, &authConfirm](bool) {
+            authConfirm.notify();
+            authWake.notify();
+        }
+    );
+    while (!authWatcher->confirmed()) {
+        if (stop_.token().stop_requested()) {
+            co_return;
+        }
+        const auto status = co_await authConfirm.wait({ .stop_token_ = stop_.token() });
+        if (status != ruvia::wait_status::value) {
+            co_return;
+        }
+    }
+    bool malformed = false;
+    try {
+        tasks_.spawn(watchResourceAuthorization(authWake, authConfirm, *authWatcher));
+        tasks_.spawn(watchTokenExpiry());
+        while (!closing_) {
+            auto frame = co_await socket_.read();
+            if (!frame || closing_) {
+                break;
+            }
+            if (!frame->is_text()) {
+                malformed = true;
+                break;
+            }
+            co_await accept(debug::Request::parse(frame->text()));
+        }
+    } catch (const std::exception& error) {
+        LOG_DEBUG << "edge debug connection closed after invalid frame: " << error.what();
+        malformed = true;
+    }
+    co_await close({ .code_ = malformed ? ruvia::websocket_close_code(1002) : ruvia::websocket_close_status::normal_closure, .reason_ = "debug session ended" });
+    try {
+        co_await tasks_.join();
+    } catch (const std::exception& error) {
+        LOG_WARN << "edge debug connection task failed: " << error.what();
+    }
+    operations_.clear();
+    co_await closeResources({});
+    identity_.accessToken.clear();
+}
+
+ruvia::task<void> DebugConnection::close(ruvia::websocket_close_options options) {
+    if (std::exchange(closing_, true)) {
+        co_return;
+    }
+    for (auto& [id, operation] : operations_) {
+        operation->stop.request_stop();
+    }
+    tasks_.request_stop();
+    while (writing_) {
+        co_await writeFinished_.wait();
+    }
+    try {
+        co_await socket_.close(options);
+    } catch (const std::exception& error) {
+        LOG_DEBUG << "edge debug connection close handshake failed: " << error.what();
+        socket_.abort();
+    }
+}
+
+ruvia::task<void> DebugConnection::reply(std::string_view id, std::string_view data, ruvia::stop_token stop, bool error) {
+    // Reauthentication can cancel a queued reply. Never interrupt a partial
+    // frame: Ruvia shares one write lane between replies and the close handshake.
+    while (writing_ && !closing_ && !stop.stop_requested()) {
+        co_await writeFinished_.wait();
+    }
+    if (closing_ || stop.stop_requested()) {
+        co_return;
+    }
+    auto wire = "{\"id\":" + service::utils::jsonQuoted(id);
+    wire += error ? ",\"error\":" : ",\"data\":";
+    wire.append(data).push_back('}');
+    writing_ = true;
+    try {
+        co_await socket_.text(std::move(wire));
+    } catch (...) {
+        writing_ = false;
+        writeFinished_.notify();
+        throw;
+    }
+    writing_ = false;
+    writeFinished_.notify();
+}
+
+ruvia::task<void> DebugConnection::reject(std::string_view id, std::int64_t code, std::string_view message, ruvia::stop_token stop) {
+    const auto data = "{\"code\":" + std::to_string(code) + ",\"message\":" + service::utils::jsonQuoted(message) + "}";
+    co_await reply(id, data, std::move(stop), true);
+}
+
+ruvia::task<void> DebugConnection::accept(debug::Request request) {
+    if (seen_.size() >= 100000) {
+        co_await reject(request.id, 10002, "当前会话请求数量已达上限，请重新连接");
+        co_return;
+    }
+    if (!seen_.insert(request.id).second) {
+        co_await reject(request.id, 10002, "每次请求必须使用新的 UUID");
+        co_return;
+    }
+    if (request.event == "subscription.cancel") {
+        const auto data = std::move(ruvia::json_value::parse(request.data)).value();
+        const auto target = data.get<ruvia::model_string>("subscriptionId").take_value();
+        if (!target || !ruvia::uuid::try_parse(target->view())) {
+            co_await reject(request.id, 10001, "订阅编号无效");
+            co_return;
+        }
+        const auto found = operations_.find(std::string(target->view()));
+        if (found != operations_.end()) {
+            const auto operation = found->second;
+            if (!operation->request.event.ends_with(".subscribe")) {
+                co_await reject(request.id, 10001, "只能取消订阅");
+                co_return;
+            }
+            operation->stop.request_stop();
+            // Acknowledge only after the subscription has released its
+            // notification receiver and finished any in-flight response.
+            (void)co_await operation->completion.wait({ .stop_token_ = tasks_.token() });
+        }
+        co_await reply(request.id, "null");
+        co_return;
+    }
+    if (operations_.size() >= 128) {
+        co_await reject(request.id, 10002, "并发请求过多");
+        co_return;
+    }
+    auto operation = std::make_shared<debug::Operation>(context_.worker());
+    operation->request = std::move(request);
+    operations_.emplace(operation->request.id, operation);
+    tasks_.spawn(execute(std::move(operation)));
+}
+
+ruvia::task<void> DebugConnection::execute(std::shared_ptr<debug::Operation> operation) {
+    // Handle options replace, not accumulate, tokens: keep the connection's
+    // cancellation on every handle this operation derives from context_.
+    const ruvia::stop_group operationStop({ operation->stop.token(), stop_.token() });
+    auto stop = operationStop.token();
+    // Groups outlive every subscription, event context and wait using their
+    // token; a subscription keeps the lifetime its first result returned.
+    std::optional<ruvia::stop_group> resourceStop;
+    std::optional<ruvia::stop_group> resultStop;
+    ruvia::stop_token resultLifetime;
+    const auto& request = operation->request;
+    const bool subscription = request.event.ends_with(".subscribe");
+    std::int64_t code = 0;
+    std::string message;
+    std::string previous;
+    bool first = true;
+    try {
+        std::string topic;
+        if (subscription) {
+            (void)registry_.policy(request.event);
+            if (identity_.accessToken.empty()) {
+                throw debug::EventError(11004, "未登录");
+            }
+            const auto document = std::move(ruvia::json_value::parse(request.data)).value();
+            const auto body = document.get<TerminalSessionInput>();
+            const auto& scope = context_.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels;
+            const bool terminal = request.event == "edge.terminal.events.subscribe";
+            if (!terminal && request.event != "edge.serial.events.subscribe") {
+                throw debug::EventError(10003, "未知调试订阅");
+            }
+            if (!body || !ruvia::uuid::try_parse(body->get<"id">().view()) || !ruvia::uuid::try_parse(body->get<"sessionId">().view())) {
+                throw debug::EventError(10001, "调试订阅参数无效");
+            }
+            const auto node = body->get<"id">().view();
+            const auto id = body->get<"sessionId">().view();
+            const auto found = resources_.find((terminal ? "terminal:" : "serial:") + std::string(id));
+            if (found != resources_.end()) {
+                resourceStop.emplace(std::initializer_list<ruvia::stop_token>{ stop, found->second->lifetime.token() });
+                stop = resourceStop->token();
+            }
+            topic = terminal ? service::message::terminal::terminalEventTopic(scope, node, id) : service::message::serial_debug::eventTopic(scope, node, id);
+        }
+        service::utils::WorkerWake topicWake(context_.worker());
+        service::utils::WorkerWake confirmWake(context_.worker());
+        bool topicLost = false;
+        std::shared_ptr<service::common::LivePort::Watcher> watcher;
+        if (subscription) {
+            const auto hub = context_.worker_state<std::shared_ptr<service::common::LivePort>>();
+            if (!hub) {
+                throw std::runtime_error("edge debug subscription requires the Worker live port");
+            }
+            watcher = hub->watch(
+                std::vector<std::string>{ topic },
+                [&topicWake](std::string_view, std::string_view) {
+                    topicWake.notify();
+                },
+                [&topicWake, &confirmWake, &topicLost](bool ready) {
+                    if (!ready) {
+                        topicLost = true;
+                    }
+                    confirmWake.notify();
+                    topicWake.notify();
+                }
+            );
+        }
+        bool reconnect = false;
+        do {
+            reconnect = false;
+            if (subscription) {
+                while (!watcher->confirmed() && !stop.stop_requested()) {
+                    const auto status = co_await confirmWake.wait({ .stop_token_ = stop });
+                    if (status != ruvia::wait_status::value) {
+                        break;
+                    }
+                }
+                if (stop.stop_requested()) {
+                    break;
+                }
+                topicLost = false;
+            }
+            do {
+                const auto revision = identity_.revision;
+                debug::EventContext event(context_, identity_, request, stop, resources_, operation->state);
+                const auto policy = registry_.policy(request.event);
+                if (policy.authenticated) {
+                    if (identity_.accessToken.empty()) {
+                        throw debug::EventError(11004, "未登录");
+                    }
+                    event.userId = debugPrincipal(context_, identity_.accessToken).userId;
+                    if (!policy.permission.empty()) {
+                        co_await service::middleware::authPort(event).requirePermission(event, event.userId, policy.permission);
+                    }
+                    if (stop.stop_requested() || identity_.revision != revision) {
+                        break;
+                    }
+                }
+                auto result = co_await registry_.invoke(event);
+                if (!resultStop) {
+                    resultLifetime = result.lifetime;
+                    resultStop.emplace(std::initializer_list<ruvia::stop_token>{ operationStop.token(), resultLifetime });
+                } else if (result.lifetime != resultLifetime) {
+                    throw std::logic_error("edge debug subscription lifetime changed");
+                }
+                stop = resultStop->token();
+                if (stop.stop_requested()) {
+                    break;
+                }
+                if (identity_.revision != revision) {
+                    if (!result.identityChanged) {
+                        break;
+                    }
+                    // A successful identity change invalidates all earlier work.
+                    for (auto& [id, pending] : operations_) {
+                        if (id != request.id) {
+                            pending->stop.request_stop();
+                        }
+                    }
+                    std::string owner;
+                    if (!identity_.accessToken.empty()) {
+                        owner = debugPrincipal(context_, identity_.accessToken).userId;
+                    }
+                    co_await closeResources(owner);
+                }
+                if (first || result.incremental || previous != result.data) {
+                    co_await reply(request.id, result.data, stop);
+                }
+                first = false;
+                previous = std::move(result.data);
+                if (!subscription || result.topic.empty()) {
+                    break;
+                }
+                if (result.topic != topic) {
+                    throw std::logic_error("edge debug subscription topic changed");
+                }
+                if (result.more) {
+                    continue;
+                }
+                if (topicLost || !watcher->confirmed()) {
+                    reconnect = true;
+                    break;
+                }
+                const auto status = co_await topicWake.wait({ .stop_token_ = stop });
+                if (status != ruvia::wait_status::value) {
+                    break;
+                }
+                if (topicLost || !watcher->confirmed()) {
+                    LOG_DEBUG << "edge debug subscription reconnecting";
+                    reconnect = true;
+                    break;
+                }
+            } while (!stop.stop_requested());
+        } while (reconnect && !stop.stop_requested());
+    } catch (const debug::EventError& error) {
+        code = error.code;
+        message = error.what();
+    } catch (const std::invalid_argument&) {
+        code = 10001;
+        message = "事件参数校验失败";
+    } catch (const service::common::HttpError& error) {
+        const auto info = error.view();
+        code = service::common::errorCode(info.code(), info.status().value());
+        message = info.message();
+    } catch (const std::exception& error) {
+        LOG_WARN << "edge debug event " << request.event << " failed: " << error.what();
+        code = 10004;
+        message = "操作失败";
+    }
+    if (code && !stop.stop_requested() && !closing_) {
+        try {
+            co_await reject(request.id, code, message, stop);
+        } catch (const std::exception& error) {
+            LOG_DEBUG << "edge debug rejection was not delivered: " << error.what();
+        }
+    }
+    operations_.erase(request.id);
+    operation->completion.close();
+}
+
+ruvia::task<void> DebugConnection::closeResources(std::string_view retainedOwner) {
+    std::vector<std::pair<std::string, std::shared_ptr<debug::ConnectionResource>>> closing;
+    for (const auto& [id, resource] : resources_) {
+        if (resource->owner != retainedOwner || resource->lifetime.stop_requested()) {
+            resource->lifetime.request_stop();
+            closing.emplace_back(id, resource);
+        }
+    }
+    for (const auto& [id, resource] : closing) {
+        const debug::Request request;
+        std::any state;
+        debug::EventContext event(context_, identity_, request, {}, resources_, state);
+        event.userId = resource->owner;
+        try {
+            co_await resource->close(event);
+            resources_.erase(id);
+        } catch (const std::exception& error) {
+            // Retain the stopped identity for a later cleanup attempt.
+            // Collector leases also bound resources after process failure.
+            LOG_WARN << "edge debug resource " << id << " close failed: " << error.what();
+        }
+    }
+}
+
+ruvia::task<void> DebugConnection::watchResourceAuthorization(
+    service::utils::WorkerWake& wake,
+    service::utils::WorkerWake& confirmWake,
+    const service::common::LivePort::Watcher& watcher
+) {
+    const auto stop = tasks_.token();
+    try {
+        while (!stop.stop_requested()) {
+            if (!watcher.confirmed()) {
+                const ruvia::operation_deadline reconnectDeadline{ std::chrono::seconds(5) };
+                while (!watcher.confirmed() && !stop.stop_requested() && !reconnectDeadline.expired()) {
+                    const auto status = co_await confirmWake.wait({ .timeout_ = reconnectDeadline.timeout(), .stop_token_ = stop });
+                    if (status != ruvia::wait_status::value) {
+                        break;
+                    }
+                }
+                if (!watcher.confirmed()) {
+                    break;
+                }
+            } else {
+                const auto status = co_await wake.wait({ .stop_token_ = stop });
+                if (status != ruvia::wait_status::value || stop.stop_requested()) {
+                    break;
+                }
+                if (!watcher.confirmed()) {
+                    continue;
+                }
+            }
+            if (resources_.empty()) {
+                continue;
+            }
+            const auto revision = identity_.revision;
+            const debug::Request request;
+            std::any state;
+            debug::EventContext event(context_, identity_, request, stop_.token(), resources_, state);
+            bool denied = false;
+            try {
+                event.userId = debugPrincipal(context_, identity_.accessToken).userId;
+                std::unordered_set<std::string> permissions;
+                for (const auto& [id, resource] : resources_) {
+                    permissions.insert(resource->permission);
+                }
+                for (const auto& permission : permissions) {
+                    co_await service::middleware::authPort(event).requirePermission(event, event.userId, permission);
+                    if (identity_.revision != revision || stop.stop_requested()) {
+                        break;
+                    }
+                }
+            } catch (const std::exception& error) {
+                LOG_DEBUG << "edge debug authorization rejected: " << error.what();
+                // Fail closed: an expired token, revoked permission or failed
+                // check releases every resource of the connection.
+                denied = true;
+            }
+            if (denied && identity_.revision == revision) {
+                co_await closeResources({});
+            } else if (identity_.revision == revision) {
+                co_await closeResources(event.userId);
+            }
+        }
+    } catch (const std::exception& error) {
+        LOG_WARN << "edge debug authorization subscription failed: " << error.what();
+    }
+    if (!stop.stop_requested()) {
+        co_await closeResources({});
+        co_await close({ .code_ = ruvia::websocket_close_status::internal_error, .reason_ = "authorization subscription ended" });
+    }
+}
+
+ruvia::task<void> DebugConnection::watchTokenExpiry() {
+    const auto stop = tasks_.token();
+    while (co_await ruvia::sleep_for(context_.worker(), std::chrono::seconds(15), stop) == ruvia::sleep_status::elapsed) {
+        if (identity_.accessToken.empty()) {
+            continue;
+        }
+        bool expired = false;
+        try {
+            expired = debugAuth(context_).verifyUpgradedAccessToken(context_, identity_.accessToken).state != service::middleware::AccessTokenState::valid;
+        } catch (const std::exception& error) {
+            LOG_DEBUG << "edge debug authorization expired: " << error.what();
+            expired = true;
+        }
+        if (expired) {
+            co_await closeResources({});
+        }
+    }
+}
+
+} // namespace service::edge_node

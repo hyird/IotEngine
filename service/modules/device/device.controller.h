@@ -18,12 +18,16 @@
 #include <ruvia/redis_executor.h>
 
 #include "service/common/http.h"
-#include "service/common/message_live.h"
+#include "service/common/live/live.message.h"
+#include "service/common/uuid.h"
 #include "service/middleware/auth.h"
 #include "service/middleware/live.h"
 #include "service/middleware/permission.h"
 #include "service/modules/device/device.service.h"
 #include "service/modules/device/device.types.h"
+#include "service/modules/device/group/group.service.h"
+#include "service/modules/device/query/query.service.h"
+#include "service/modules/device/share/share.service.h"
 #include "service/utils/uuid.h"
 
 namespace service::device {

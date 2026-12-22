@@ -8,8 +8,8 @@
 #include <ruvia/binary_text_encoding.h>
 #include <ruvia/model_json.h>
 
-#include "service/common/message_edge.h"
-#include "service/common/message_envelope.h"
+#include "service/common/edge/edge.message.h"
+#include "service/common/messaging/envelope.h"
 
 namespace service::edge::serial_debug {
 

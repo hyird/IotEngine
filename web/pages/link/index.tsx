@@ -8,7 +8,6 @@ import {
     Result,
     Select,
     Space,
-    Switch,
     Table,
     Tag,
     Tooltip,
@@ -24,17 +23,17 @@ import { useDebounceFn } from '@/hooks/use_debounce_fn';
 import { usePermissions } from '@/hooks/use_permission';
 import { useTableScrollY } from '@/hooks/use_table_scroll_y';
 import { formatDateTime } from '@/utils/date_time';
-import { validateForm } from '@/utils/validation';
-import { saveLinkSchema } from './link.schema';
+import { LinkTargets } from './components/link_targets';
+import { useLinkEditor } from './hooks/use_link_editor';
 import {
     useLinkDebug,
     useLinkDelete,
     useLinkEnums,
     useLinkList,
-    useLinkSave,
     usePublicIp,
 } from './link.service';
 import type { Link } from './link.types';
+import type { LinkFormValues } from './logic/link_form';
 
 function LinkDebug({
     item,
@@ -86,14 +85,6 @@ const tooltipStyles = {
         overflowWrap: 'anywhere',
     },
 } as const;
-type LinkTargetForm = Omit<Link.Target, 'mqtt'> & {
-    mqtt?: NonNullable<Link.Target['mqtt']> & { clearPassword?: boolean };
-};
-type LinkFormValues = Omit<Link.SaveDto, 'endpoint'> &
-    Omit<Link.Endpoint, 'targets'> & {
-        id?: string;
-        targets: LinkTargetForm[];
-    };
 const connectionLabels: Record<
     Link.Connection,
     {
@@ -109,22 +100,11 @@ const connectionLabels: Record<
     reconnecting: { color: 'warning', text: '重连中' },
     error: { color: 'error', text: '错误' },
 };
-const createTarget = (index = 1): Link.Target => ({
-    id: `target-${Date.now()}-${Math.random().toString(16).slice(2)}`,
-    name: `目标${index}`,
-    ip: '',
-    port: 502,
-    status: 'enabled',
-});
+
 export function IotLinkPage() {
     const [keyword, setKeyword] = useState('');
     const [debugLinkId, setDebugLinkId] = useState<string>();
     const [pagination, setPagination] = useState({ page: 1, pageSize: 10 });
-    const [modalVisible, setModalVisible] = useState(false);
-    const [editing, setEditing] = useState<Link.Item | null>(null);
-    const [form] = Form.useForm<LinkFormValues>();
-    const selectedMode = Form.useWatch('mode', form) as Link.Mode | undefined;
-    const selectedProtocol = Form.useWatch('protocol', form) as Link.Protocol | undefined;
     const { modal } = App.useApp();
     const { has } = usePermissions();
     const { containerRef: tableAreaRef, scrollY: tableScrollY } = useTableScrollY();
@@ -148,57 +128,8 @@ export function IotLinkPage() {
         if (data && debugLinkId && !data.list.some((item) => item.id === debugLinkId))
             setDebugLinkId(undefined);
     }, [data, debugLinkId]);
-    const save = useLinkSave();
+    const editor = useLinkEditor(linkEnums);
     const remove = useLinkDelete();
-    const openCreateModal = () => {
-        setEditing(null);
-        form.resetFields();
-        form.setFieldsValue({
-            execution: 'collector',
-            status: 'enabled',
-            mode: 'TCP Client',
-            protocol: 'Modbus',
-            ip: '',
-            port: 0,
-            targets: [createTarget()],
-        });
-        setModalVisible(true);
-    };
-    const handleModeChange = (mode: Link.Mode) => {
-        if (mode === 'TCP Server') {
-            form.setFieldsValue({ ip: '0.0.0.0', port: 502, targets: [] });
-        } else {
-            if (form.getFieldValue('protocol') === 'SL651')
-                form.setFieldValue('protocol', 'Modbus');
-            form.setFieldsValue({ ip: '', port: 0, targets: [createTarget()] });
-        }
-    };
-    const openEditModal = (record: Link.Item) => {
-        setEditing(record);
-        form.resetFields();
-        form.setFieldsValue({
-            ...record.endpoint,
-            execution: 'collector',
-            id: record.id,
-            name: record.name,
-            mode: record.endpoint.mode || 'TCP Client',
-            protocol: record.protocol,
-            ip: record.endpoint.ip,
-            port: record.endpoint.port,
-            targets: record.endpoint.targets.map((target) => ({
-                ...target,
-                mqtt: target.mqtt
-                    ? {
-                          ...target.mqtt,
-                          password: '',
-                          clearPassword: false,
-                      }
-                    : undefined,
-            })),
-            status: record.status,
-        });
-        setModalVisible(true);
-    };
     const onDelete = (record: Link.Item) =>
         modal.confirm({
             title: `确认删除链路「${record.name}」吗？`,
@@ -207,39 +138,6 @@ export function IotLinkPage() {
             okButtonProps: { danger: true },
             onOk: () => remove.mutate(record.id),
         });
-    const onFinish = (values: LinkFormValues) => {
-        const targets: Link.Target[] = (values.targets ?? []).map((target) => {
-            if (!target.mqtt) return target;
-            const { clearPassword, hasPassword: _hasPassword, password, ...restMqtt } = target.mqtt;
-            return {
-                ...target,
-                mqtt: {
-                    ...restMqtt,
-                    password: clearPassword ? null : password || undefined,
-                },
-            };
-        });
-        const payload: Link.SaveDto = {
-            execution: 'collector',
-            name: values.name,
-            protocol: values.protocol,
-            status: values.status,
-            endpoint: {
-                transport: 'tcp',
-                mode: values.mode,
-                ip: values.mode === 'TCP Server' ? '0.0.0.0' : '',
-                port: values.mode === 'TCP Server' ? values.port : 0,
-                targets: values.mode === 'TCP Client' ? targets : [],
-            },
-        };
-        const validated = validateForm(form, saveLinkSchema, payload);
-        if (!validated) return;
-        save.mutate(editing ? { ...validated, id: editing.id } : validated, {
-            onSuccess: () => {
-                setModalVisible(false);
-            },
-        });
-    };
     if (!canQuery)
         return (
             <PageContainer>
@@ -327,35 +225,28 @@ export function IotLinkPage() {
                     );
                 }
                 if (record.endpoint.mode === 'TCP Client') {
-                    const enabledTargetCount = record.endpoint.targets.filter(
+                    const enabledTargets = record.endpoint.targets.filter(
                         (target) => target.status === 'enabled'
-                    ).length;
+                    );
                     return (
                         <Space size={4}>
                             <Tooltip
                                 styles={tooltipStyles}
-                                title={record.endpoint.targets
-                                    .filter((target) => target.status === 'enabled')
-                                    .map((target) => (
-                                        <div key={target.id}>
-                                            {target.name}（{target.ip}:{target.port}）：
-                                            {
-                                                connectionLabels[target.runtime?.state ?? 'stopped']
-                                                    .text
-                                            }
-                                            {target.runtime?.error
-                                                ? `（${target.runtime.error}）`
-                                                : ''}
-                                            {target.runtime?.lastActivityAt
-                                                ? `，最后活动 ${formatDateTime(target.runtime.lastActivityAt)}`
-                                                : ''}
-                                        </div>
-                                    ))}
+                                title={enabledTargets.map((target) => (
+                                    <div key={target.id}>
+                                        {target.name}（{target.ip}:{target.port}）：
+                                        {connectionLabels[target.runtime?.state ?? 'stopped'].text}
+                                        {target.runtime?.error ? `（${target.runtime.error}）` : ''}
+                                        {target.runtime?.lastActivityAt
+                                            ? `，最后活动 ${formatDateTime(target.runtime.lastActivityAt)}`
+                                            : ''}
+                                    </div>
+                                ))}
                             >
                                 <Tag color={display.color}>{display.text}</Tag>
                             </Tooltip>
                             <Tag color="blue">
-                                {runtime?.clientCount ?? 0}/{enabledTargetCount} 服务端
+                                {runtime?.clientCount ?? 0}/{enabledTargets.length} 服务端
                             </Tag>
                         </Space>
                     );
@@ -385,7 +276,7 @@ export function IotLinkPage() {
                         />
                     )}
                     {canEdit && record.execution !== 'edge' && (
-                        <Button type="link" onClick={() => openEditModal(record)}>
+                        <Button type="link" onClick={() => editor.show(record)}>
                             编辑
                         </Button>
                     )}
@@ -398,20 +289,6 @@ export function IotLinkPage() {
             ),
         },
     ];
-    const modes = linkEnums?.modes ?? ['TCP Server', 'TCP Client'];
-    const protocols = linkEnums?.protocols ?? [
-        'SL651',
-        'Modbus',
-        'S7',
-        'MC',
-        'FINS',
-        'DLT645',
-        'MQTT',
-    ];
-    const availableProtocols =
-        selectedMode === 'TCP Client'
-            ? protocols.filter((protocol) => protocol !== 'SL651')
-            : protocols.filter((protocol) => protocol !== 'MQTT');
     return (
         <PageContainer
             header={
@@ -429,7 +306,7 @@ export function IotLinkPage() {
                             onSearch={doSearch}
                         />
                         {canAdd && (
-                            <Button type="primary" onClick={openCreateModal}>
+                            <Button type="primary" onClick={() => editor.show(null)}>
                                 新建链路
                             </Button>
                         )}
@@ -463,18 +340,19 @@ export function IotLinkPage() {
             </div>
 
             <FormModal
-                open={modalVisible}
-                title={editing ? '编辑链路' : '新建链路'}
-                onCancel={() => setModalVisible(false)}
-                afterClose={() => {
-                    setEditing(null);
-                    form.resetFields();
-                }}
-                onOk={() => form.submit()}
-                confirmLoading={save.isPending}
+                open={editor.open}
+                title={editor.editing ? '编辑链路' : '新建链路'}
+                onCancel={editor.close}
+                afterClose={editor.afterClose}
+                onOk={() => editor.form.submit()}
+                confirmLoading={editor.saving}
                 destroyOnHidden
             >
-                <Form<LinkFormValues> form={form} layout="vertical" onFinish={onFinish}>
+                <Form<LinkFormValues>
+                    form={editor.form}
+                    layout="vertical"
+                    onFinish={editor.onFinish}
+                >
                     <Form.Item name="id" hidden>
                         <Input />
                     </Form.Item>
@@ -489,39 +367,24 @@ export function IotLinkPage() {
                         label="模式"
                         name="mode"
                         rules={[{ required: true, message: '请选择模式' }]}
-                        tooltip={editing ? '链路创建后模式不可修改' : undefined}
+                        tooltip={editor.editing ? '链路创建后模式不可修改' : undefined}
                     >
                         <Select
-                            disabled={Boolean(editing)}
-                            options={modes.map((value) => ({ value, label: value }))}
-                            onChange={handleModeChange}
+                            disabled={Boolean(editor.editing)}
+                            options={editor.modes.map((value) => ({ value, label: value }))}
+                            onChange={editor.changeMode}
                         />
                     </Form.Item>
                     <Form.Item
                         label="协议"
                         name="protocol"
                         rules={[{ required: true, message: '请选择协议' }]}
-                        tooltip={editing ? '链路创建后协议不可修改' : undefined}
+                        tooltip={editor.editing ? '链路创建后协议不可修改' : undefined}
                     >
                         <Select
-                            disabled={Boolean(editing)}
-                            options={availableProtocols.map((value) => ({ value, label: value }))}
-                            onChange={(protocol) => {
-                                if (protocol === 'MQTT')
-                                    form.setFieldValue(
-                                        'targets',
-                                        form
-                                            .getFieldValue('targets')
-                                            .map((target: Link.Target) => ({
-                                                ...target,
-                                                port: 1883,
-                                                mqtt: target.mqtt ?? {
-                                                    clientId: `iot-${crypto.randomUUID()}`,
-                                                    keepAliveSeconds: 60,
-                                                },
-                                            }))
-                                    );
-                            }}
+                            disabled={Boolean(editor.editing)}
+                            options={editor.protocols.map((value) => ({ value, label: value }))}
+                            onChange={editor.changeProtocol}
                         />
                     </Form.Item>
                     {
@@ -561,279 +424,7 @@ export function IotLinkPage() {
                                         </Form.Item>
                                     </div>
                                 ) : (
-                                    <Form.List
-                                        name="targets"
-                                        rules={[
-                                            {
-                                                validator: async (_, targets) => {
-                                                    if (!targets?.length)
-                                                        throw new Error('至少配置一个目标地址');
-                                                },
-                                            },
-                                        ]}
-                                    >
-                                        {(fields, { add, remove: removeTarget }, { errors }) => (
-                                            <div className="mb-4">
-                                                <div className="mb-2 flex items-center justify-between">
-                                                    <span className="font-medium text-slate-800">
-                                                        目标地址
-                                                    </span>
-                                                    <Button
-                                                        type="dashed"
-                                                        size="small"
-                                                        onClick={() =>
-                                                            add({
-                                                                ...createTarget(fields.length + 1),
-                                                                ...(selectedProtocol === 'MQTT'
-                                                                    ? {
-                                                                          port: 1883,
-                                                                          mqtt: {
-                                                                              clientId: `iot-${crypto.randomUUID()}`,
-                                                                              keepAliveSeconds: 60,
-                                                                          },
-                                                                      }
-                                                                    : {}),
-                                                            })
-                                                        }
-                                                    >
-                                                        添加目标
-                                                    </Button>
-                                                </div>
-                                                {fields.map((field, index) => (
-                                                    <div
-                                                        key={field.key}
-                                                        className="mb-3 rounded-lg border border-slate-200 bg-slate-50/50 p-3"
-                                                    >
-                                                        <Form.Item name={[field.name, 'id']} hidden>
-                                                            <Input />
-                                                        </Form.Item>
-                                                        <div className="mb-2 flex items-center justify-between">
-                                                            <span className="text-xs font-medium text-slate-600">
-                                                                目标 #{index + 1}
-                                                            </span>
-                                                            <Button
-                                                                danger
-                                                                size="small"
-                                                                type="text"
-                                                                onClick={() =>
-                                                                    removeTarget(field.name)
-                                                                }
-                                                            >
-                                                                删除
-                                                            </Button>
-                                                        </div>
-                                                        <div className="grid grid-cols-1 gap-x-3 sm:grid-cols-2">
-                                                            <Form.Item
-                                                                label="目标名称"
-                                                                name={[field.name, 'name']}
-                                                                className="!mb-3"
-                                                                rules={[
-                                                                    {
-                                                                        required: true,
-                                                                        message: '请输入名称',
-                                                                    },
-                                                                ]}
-                                                            >
-                                                                <Input placeholder="目标名称" />
-                                                            </Form.Item>
-                                                            <Form.Item
-                                                                label="状态"
-                                                                name={[field.name, 'status']}
-                                                                className="!mb-3"
-                                                            >
-                                                                <Select
-                                                                    options={[
-                                                                        {
-                                                                            value: 'enabled',
-                                                                            label: '启用',
-                                                                        },
-                                                                        {
-                                                                            value: 'disabled',
-                                                                            label: '禁用',
-                                                                        },
-                                                                    ]}
-                                                                />
-                                                            </Form.Item>
-                                                            <Form.Item
-                                                                label={
-                                                                    selectedProtocol === 'MQTT'
-                                                                        ? 'Broker 地址'
-                                                                        : '目标 IP'
-                                                                }
-                                                                name={[field.name, 'ip']}
-                                                                className={
-                                                                    selectedProtocol === 'MQTT'
-                                                                        ? '!mb-3'
-                                                                        : '!mb-0'
-                                                                }
-                                                                rules={[
-                                                                    {
-                                                                        required: true,
-                                                                        message: '请输入目标IP',
-                                                                    },
-                                                                    {
-                                                                        ...(selectedProtocol ===
-                                                                        'MQTT'
-                                                                            ? {}
-                                                                            : {
-                                                                                  pattern:
-                                                                                      /^(\d{1,3}\.){3}\d{1,3}$/,
-                                                                                  message:
-                                                                                      'IPv4格式错误',
-                                                                              }),
-                                                                    },
-                                                                ]}
-                                                            >
-                                                                <Input
-                                                                    placeholder={
-                                                                        selectedProtocol === 'MQTT'
-                                                                            ? 'Broker 域名或 IP'
-                                                                            : '192.168.1.100'
-                                                                    }
-                                                                />
-                                                            </Form.Item>
-                                                            <Form.Item
-                                                                label="端口"
-                                                                name={[field.name, 'port']}
-                                                                className={
-                                                                    selectedProtocol === 'MQTT'
-                                                                        ? '!mb-3'
-                                                                        : '!mb-0'
-                                                                }
-                                                                rules={[
-                                                                    {
-                                                                        required: true,
-                                                                        message: '请输入端口',
-                                                                    },
-                                                                    {
-                                                                        type: 'number',
-                                                                        min: 1,
-                                                                        max: 65535,
-                                                                        message: '1-65535',
-                                                                    },
-                                                                ]}
-                                                            >
-                                                                <InputNumber
-                                                                    className="!w-full"
-                                                                    min={1}
-                                                                    max={65535}
-                                                                />
-                                                            </Form.Item>
-                                                        </div>
-                                                        {selectedProtocol === 'MQTT' && (
-                                                            <div className="grid grid-cols-1 gap-x-3 sm:grid-cols-2">
-                                                                <Form.Item
-                                                                    label="MQTT Client ID"
-                                                                    name={[
-                                                                        field.name,
-                                                                        'mqtt',
-                                                                        'clientId',
-                                                                    ]}
-                                                                    className="!mb-3"
-                                                                    rules={[
-                                                                        {
-                                                                            required: true,
-                                                                            message:
-                                                                                '请输入 Client ID',
-                                                                        },
-                                                                    ]}
-                                                                >
-                                                                    <Input maxLength={128} />
-                                                                </Form.Item>
-                                                                <Form.Item
-                                                                    label="保活时间"
-                                                                    name={[
-                                                                        field.name,
-                                                                        'mqtt',
-                                                                        'keepAliveSeconds',
-                                                                    ]}
-                                                                    className="!mb-3"
-                                                                >
-                                                                    <InputNumber
-                                                                        min={1}
-                                                                        max={65535}
-                                                                        suffix="秒"
-                                                                        className="!w-full"
-                                                                    />
-                                                                </Form.Item>
-                                                                <Form.Item
-                                                                    label="用户名"
-                                                                    name={[
-                                                                        field.name,
-                                                                        'mqtt',
-                                                                        'username',
-                                                                    ]}
-                                                                    className="!mb-3 sm:!mb-0"
-                                                                >
-                                                                    <Input autoComplete="off" />
-                                                                </Form.Item>
-                                                                <Form.Item
-                                                                    noStyle
-                                                                    shouldUpdate={(prev, next) =>
-                                                                        prev.targets?.[field.name]
-                                                                            ?.mqtt?.hasPassword !==
-                                                                        next.targets?.[field.name]
-                                                                            ?.mqtt?.hasPassword
-                                                                    }
-                                                                >
-                                                                    {({ getFieldValue }) => {
-                                                                        const hasSavedPassword =
-                                                                            Boolean(
-                                                                                getFieldValue([
-                                                                                    'targets',
-                                                                                    field.name,
-                                                                                    'mqtt',
-                                                                                    'hasPassword',
-                                                                                ])
-                                                                            );
-                                                                        return (
-                                                                            <>
-                                                                                <Form.Item
-                                                                                    label="密码"
-                                                                                    name={[
-                                                                                        field.name,
-                                                                                        'mqtt',
-                                                                                        'password',
-                                                                                    ]}
-                                                                                    tooltip={
-                                                                                        hasSavedPassword
-                                                                                            ? '已保存密码；留空保留原值'
-                                                                                            : '可选'
-                                                                                    }
-                                                                                    className={
-                                                                                        hasSavedPassword
-                                                                                            ? '!mb-3 sm:!mb-0'
-                                                                                            : '!mb-0'
-                                                                                    }
-                                                                                >
-                                                                                    <Input.Password autoComplete="new-password" />
-                                                                                </Form.Item>
-                                                                                {hasSavedPassword && (
-                                                                                    <Form.Item
-                                                                                        label="清除已保存密码"
-                                                                                        name={[
-                                                                                            field.name,
-                                                                                            'mqtt',
-                                                                                            'clearPassword',
-                                                                                        ]}
-                                                                                        valuePropName="checked"
-                                                                                        className="!mb-0"
-                                                                                    >
-                                                                                        <Switch />
-                                                                                    </Form.Item>
-                                                                                )}
-                                                                            </>
-                                                                        );
-                                                                    }}
-                                                                </Form.Item>
-                                                            </div>
-                                                        )}
-                                                    </div>
-                                                ))}
-                                                <Form.ErrorList errors={errors} />
-                                            </div>
-                                        )}
-                                    </Form.List>
+                                    <LinkTargets mqtt={editor.mqtt} newTarget={editor.newTarget} />
                                 )
                             }
                         </Form.Item>

@@ -6,12 +6,7 @@
 #include <ruvia/db_entity.h>
 #include <ruvia/db_query.h>
 
-#include "service/common/device.entity.h"
-
 namespace service::telemetry::persistence {
-
-using service::common::entities::DeviceDataAcquisitionEntity;
-using service::common::entities::DeviceDataEntity;
 
 RUVIA_DB_ENTITY(DeviceDataIngestStateEntity, "device_data_ingest_state", RUVIA_DB_COLUMN(device_id, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::uuid, .primary_key_ = true }), RUVIA_DB_COLUMN(last_observed_at, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::timestamp_tz, .nullable_ = true }), RUVIA_DB_COLUMN(last_observed_id, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::uuid, .nullable_ = true }), RUVIA_DB_COLUMN(last_data, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::jsonb, .nullable_ = true }), RUVIA_DB_COLUMN(previous_data, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::jsonb, .nullable_ = true }), RUVIA_DB_COLUMN(updated_at, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::timestamp_tz, .default_expression_ = ruvia::fixed_string{ "now()" } }));
 

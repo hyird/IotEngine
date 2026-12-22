@@ -4,7 +4,7 @@
 #include <span>
 #include <string_view>
 
-#include "service/common/message_envelope.h"
+#include "service/common/messaging/envelope.h"
 
 namespace service::messaging::stream {
 

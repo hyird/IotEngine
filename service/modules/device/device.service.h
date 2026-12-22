@@ -6,7 +6,6 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <vector>
 
 #include <ruvia/db_query.h>
 #include <ruvia/redis_executor.h>
@@ -106,49 +105,6 @@ class DeviceService final {
     static ruvia::task<void> remove(service::middleware::RequestContext& c, std::string_view id);
 };
 
-class DeviceQueryService final {
-  public:
-    enum class RealtimeView : std::uint8_t {
-        Devices,
-        ModbusGateway,
-    };
-
-    // `onlyIds` re-reads just those devices through the same scoped query (live
-    // updates), so rows keep exactly the snapshot row shape.
-    static ruvia::task<DevicePageDataDto> list(service::middleware::RequestContext& c, const std::vector<std::string>* onlyIds = nullptr);
-
-    static ruvia::task<DeviceRealtimePageDto> realtime(service::middleware::RequestContext& c, const std::vector<std::string>* onlyIds = nullptr, RealtimeView view = RealtimeView::Devices);
-
-    // Devices whose list/realtime rows show data of the given links, protocol
-    // configurations, edge nodes or groups (including descendants of a group:
-    // shared access inherits down the tree). Visibility is checked afterwards
-    // by the scoped list query.
-    static ruvia::task<std::vector<std::string>> devicesReferencing(
-        service::middleware::RequestContext& c,
-        const std::vector<std::string>& linkIds,
-        const std::vector<std::string>& protocolConfigIds,
-        const std::vector<std::string>& edgeNodeIds,
-        const std::vector<std::string>& groupIds
-    );
-
-    static ruvia::task<DeviceItemDto> detail(service::middleware::RequestContext& c, std::string_view id);
-
-    static ruvia::task<ruvia::model_boxed_array<ModbusPoint>> modbusPoints(service::middleware::RequestContext& c, std::string_view id);
-
-    static ruvia::task<ruvia::model_boxed_array<DeviceOptionDto>> options(service::middleware::RequestContext& c);
-};
-
-class DeviceGroupService final {
-  public:
-    static ruvia::task<ruvia::model_boxed_array<DeviceGroupItemDto>> list(service::middleware::RequestContext& c);
-
-    static ruvia::task<void> create(service::middleware::RequestContext& c, const CreateDeviceGroupBody& body);
-
-    static ruvia::task<void> update(service::middleware::RequestContext& c, std::string_view id, const UpdateDeviceGroupBody& body);
-
-    static ruvia::task<void> remove(service::middleware::RequestContext& c, std::string_view id);
-};
-
 class DeviceHistoryService final {
   public:
     struct Page final {
@@ -161,21 +117,6 @@ class DeviceHistoryService final {
     [[nodiscard]] static ruvia::db_query query(std::string_view deviceId, std::string_view start, std::string_view end, std::optional<Page> page);
 
     [[nodiscard]] static ruvia::db_expr columnarPointJson(std::string_view alias = "point");
-};
-
-class DeviceShareService final {
-  public:
-    static ruvia::task<ruvia::model_boxed_array<DeviceShareItemDto>> list(service::middleware::RequestContext& c, std::string_view deviceId);
-
-    static ruvia::task<ruvia::model_boxed_array<DeviceShareTargetDto>> targets(service::middleware::RequestContext& c, std::string_view deviceId);
-
-    static ruvia::task<void> replace(service::middleware::RequestContext& c, std::string_view deviceId, const ReplaceDeviceSharesBody& body);
-
-    static ruvia::task<ruvia::model_boxed_array<DeviceShareItemDto>> listGroup(service::middleware::RequestContext& c, std::string_view groupId);
-
-    static ruvia::task<ruvia::model_boxed_array<DeviceShareTargetDto>> groupTargets(service::middleware::RequestContext& c, std::string_view groupId);
-
-    static ruvia::task<void> replaceGroup(service::middleware::RequestContext& c, std::string_view groupId, const ReplaceDeviceSharesBody& body);
 };
 
 } // namespace service::device

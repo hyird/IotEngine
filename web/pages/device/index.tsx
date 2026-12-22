@@ -24,7 +24,6 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { LiveQueryError } from '@/components/live_query_error';
 import { PageContainer } from '@/components/page_container';
 import { usePermissions } from '@/hooks/use_permission';
-import { useAuthStore } from '@/store/auth_store';
 import { useLinkOptions } from '../link/link.service';
 import type { Link } from '../link/link.types';
 import { DeviceFormModal, type DeviceFormValues } from './components/device_form_modal';
@@ -34,12 +33,8 @@ import { DeviceHistoryModal } from './components/device_history_modal';
 import { DeviceShareDrawer } from './components/device_share_drawer';
 import { saveDeviceSchema } from './device.schema';
 import {
-    isDeviceOnline,
     mergeDeviceRealtimeSnapshot,
     sortDevices,
-    summarizeDeviceCommandResult,
-    useDeviceCommand,
-    useDeviceCommandResults,
     useDeviceDelete,
     useDeviceDetailLoader,
     useDeviceGroupTreeWithCount,
@@ -49,6 +44,8 @@ import {
     useDeviceSave,
 } from './device.service';
 import type { Device, DeviceGroup } from './device.types';
+import { useDeviceCommands } from './hooks/use_device_commands';
+import { type DeviceStats, useDeviceGroups } from './hooks/use_device_groups';
 
 export { validateValue } from './components/command_popover';
 
@@ -56,103 +53,13 @@ const { Search } = Input;
 const EMPTY_DEVICE_LIST: Device.Overview[] = [];
 const EMPTY_GROUP_TREE: DeviceGroup.TreeItem[] = [];
 const EMPTY_LINK_OPTIONS: Link.Item[] = [];
-const EMPTY_COMMAND_OPERATIONS: Device.CommandOperation[] = [];
-const EMPTY_COMMAND_IDS: string[] = [];
 const DEVICE_ORDER_STORAGE_KEY = 'iot:device-card-order:v1';
-
-interface DeviceProtocolStats {
-    total: number;
-    online: number;
-    offline: number;
-    enabled: number;
-}
-
-interface DeviceStats extends DeviceProtocolStats {
-    byProtocol: Record<string, DeviceProtocolStats>;
-}
-
-const createDeviceStats = (): DeviceStats => ({
-    total: 0,
-    online: 0,
-    offline: 0,
-    enabled: 0,
-    byProtocol: {},
-});
-
-interface DeviceGroupStats extends DeviceProtocolStats {}
-
-const createGroupStats = (): DeviceGroupStats => ({ total: 0, online: 0, offline: 0, enabled: 0 });
-
-const accumulateStats = <T extends DeviceProtocolStats>(stats: T, device: Device.Overview) => {
-    stats.total++;
-    if (isDeviceOnline(device)) stats.online++;
-    else stats.offline++;
-    if (device.status === 'enabled') stats.enabled++;
-};
-
-const buildDeviceStats = (devices: Device.Overview[]) => {
-    const stats = createDeviceStats();
-    for (const device of devices) {
-        accumulateStats(stats, device);
-        const protocol = device.protocol_type || device.protocol_name || '未知';
-        stats.byProtocol[protocol] ??= { total: 0, online: 0, offline: 0, enabled: 0 };
-        accumulateStats(stats.byProtocol[protocol], device);
-    }
-    return stats;
-};
-
-const buildGroupIndex = (groups: DeviceGroup.TreeItem[]) => {
-    const index = new Map<string, DeviceGroup.TreeItem>();
-    const walk = (nodes: DeviceGroup.TreeItem[]) => {
-        for (const node of nodes) {
-            index.set(node.id, node);
-            if (node.children?.length) walk(node.children);
-        }
-    };
-    walk(groups);
-    return index;
-};
-
-const buildGroupScopeIds = (group?: DeviceGroup.TreeItem) => {
-    const scope = new Set<string>();
-    const walk = (node: DeviceGroup.TreeItem) => {
-        scope.add(node.id);
-        node.children?.forEach(walk);
-    };
-    if (group) walk(group);
-    return scope;
-};
-
-const buildGroupStats = (
-    groups: DeviceGroup.TreeItem[],
-    deviceMap: Map<string, Device.Overview[]>
-) => {
-    const result = new Map<string, DeviceGroupStats>();
-    const walk = (group: DeviceGroup.TreeItem): DeviceGroupStats => {
-        const stats = createGroupStats();
-        for (const device of deviceMap.get(group.id) ?? EMPTY_DEVICE_LIST) {
-            accumulateStats(stats, device);
-        }
-        for (const child of group.children ?? []) {
-            const childStats = walk(child);
-            stats.total += childStats.total;
-            stats.online += childStats.online;
-            stats.offline += childStats.offline;
-            stats.enabled += childStats.enabled;
-        }
-        result.set(group.id, stats);
-        return stats;
-    };
-    groups.forEach(walk);
-    return result;
-};
 
 /**
  * 设备管理页面。
  */
 const DevicePage = () => {
     const { modal, message } = App.useApp();
-    const token = useAuthStore((state) => state.token);
     const { has } = usePermissions();
     const canQuery = has('iot:device:query');
     const canAdd = has('iot:device:add');
@@ -182,115 +89,24 @@ const DevicePage = () => {
         name: string;
     } | null>(null);
     const [historyDevice, setHistoryDevice] = useState<Device.Overview | null>(null);
-    const [commandPopoverOpen, setCommandPopoverOpen] = useState(false);
-    const [commandDevice, setCommandDevice] = useState<Device.Overview | null>(null);
-    const [commandFunc, setCommandFunc] = useState<Device.CommandOperation | null>(null);
-    const [commandLoadingId, setCommandLoadingId] = useState<string>();
-    const [submittedCommand, setSubmittedCommand] = useState<{
-        ids: string[];
-        complete: boolean;
-        unknown?: boolean;
-        unknownMessage?: string;
-        tracking?: boolean;
-    } | null>(null);
-    const submitCommand = useDeviceCommand();
-    const canTrackCommandResults =
-        !!token &&
-        canQuery &&
-        !!submittedCommand &&
-        (!submittedCommand.complete || submittedCommand.tracking === true);
-    const commandIds =
-        canTrackCommandResults && submittedCommand ? submittedCommand.ids : EMPTY_COMMAND_IDS;
-    const commandResults = useDeviceCommandResults(commandIds, canTrackCommandResults);
-    const commandPending = submitCommand.isPending;
-    useEffect(() => {
-        if (!submittedCommand || !token || !canQuery) return;
-        if (commandResults.error) {
-            if (submittedCommand.unknown) {
-                if (submittedCommand.tracking) {
-                    message.error(commandResults.error.message || '指令结果连接失败');
-                    setSubmittedCommand({ ...submittedCommand, tracking: false });
+    const loadDeviceDetail = useDeviceDetailLoader();
+    const commands = useDeviceCommands(canQuery, loadDeviceDetail);
+    const unknownCommandWarning =
+        commands.warning !== undefined ? (
+            <Alert
+                type="warning"
+                showIcon
+                closable
+                title={commands.warning}
+                description={
+                    commands.tracking
+                        ? '正在监听该指令的后续实时结果；请核对设备状态，勿直接重发。关闭此提示会停止跟踪。'
+                        : '实时跟踪已停止；请核对设备状态，勿直接重发。'
                 }
-            } else {
-                message.error(commandResults.error.message || '指令结果连接失败');
-                setSubmittedCommand(null);
-            }
-            return;
-        }
-        if (!commandResults.data?.complete) return;
-        const unknownStatuses = commandResults.data.statuses.filter(
-            (status) => status.status === 'UNKNOWN'
-        );
-        if (unknownStatuses.length) {
-            if (!submittedCommand.unknown) {
-                const warning = summarizeDeviceCommandResult({
-                    ...commandResults.data,
-                    statuses: unknownStatuses,
-                });
-                setSubmittedCommand({
-                    ...submittedCommand,
-                    complete: true,
-                    unknown: true,
-                    unknownMessage: warning.message,
-                    tracking: true,
-                });
-            }
-            return;
-        }
-        const summary = summarizeDeviceCommandResult(commandResults.data);
-        if (summary.failed) message.error(summary.message);
-        else message.success(summary.message);
-        setSubmittedCommand(null);
-    }, [canQuery, commandResults.data, commandResults.error, message, submittedCommand, token]);
-    useEffect(() => {
-        if (!submittedCommand) return;
-        if (!token) {
-            setSubmittedCommand(null);
-            return;
-        }
-        if (canQuery) return;
-        if (submittedCommand.unknown) {
-            if (submittedCommand.tracking) {
-                setSubmittedCommand({ ...submittedCommand, tracking: false });
-            }
-            return;
-        }
-        setSubmittedCommand(null);
-    }, [canQuery, submittedCommand, token]);
-    const unknownCommandWarning = submittedCommand?.unknown ? (
-        <Alert
-            type="warning"
-            showIcon
-            closable
-            title={submittedCommand.unknownMessage}
-            description={
-                canTrackCommandResults
-                    ? '正在监听该指令的后续实时结果；请核对设备状态，勿直接重发。关闭此提示会停止跟踪。'
-                    : '实时跟踪已停止；请核对设备状态，勿直接重发。'
-            }
-            onClose={() => setSubmittedCommand(null)}
-            className="mb-3"
-        />
-    ) : null;
-    const sendCommand = useCallback(
-        (deviceId: string, command: Device.Command) => {
-            if (commandPending) return;
-            if (submittedCommand?.unknown) {
-                message.warning('请先核对设备状态并关闭结果未知警示，再下发新指令；勿直接重发');
-                return;
-            }
-            submitCommand.mutate(
-                { deviceId, data: command },
-                {
-                    onSuccess: (accepted) => {
-                        setSubmittedCommand({ ids: accepted.command_ids, complete: false });
-                        setCommandPopoverOpen(false);
-                    },
-                }
-            );
-        },
-        [commandPending, message, submittedCommand, submitCommand]
-    );
+                onClose={commands.dismissWarning}
+                className="mb-3"
+            />
+        ) : null;
     const scrollContainerRef = useRef<HTMLDivElement>(null);
     const {
         data,
@@ -325,7 +141,6 @@ const DevicePage = () => {
     const saveMutation = useDeviceSave();
     const { mutateAsync: deleteDevice } = useDeviceDelete();
     const reorderMutation = useDeviceReorder();
-    const loadDeviceDetail = useDeviceDetailLoader();
     const [localDeviceOrder, setLocalDeviceOrder] = useState<string[]>(() => {
         try {
             const stored = window.localStorage.getItem(DEVICE_ORDER_STORAGE_KEY);
@@ -370,27 +185,20 @@ const DevicePage = () => {
         if (hasStaleConnectedLink) void refetchLinks();
     }, [deviceList, linkById, refetchLinks]);
 
-    const groupIndex = useMemo(() => buildGroupIndex(groupTree), [groupTree]);
-    const selectedGroup = useMemo(
-        () =>
-            selectedGroupId && selectedGroupId !== 'ungrouped'
-                ? groupIndex.get(selectedGroupId)
-                : undefined,
-        [groupIndex, selectedGroupId]
-    );
-    const selectedScope = useMemo(() => buildGroupScopeIds(selectedGroup), [selectedGroup]);
-    const ungroupedCount = useMemo(
-        () => deviceList.filter((device) => !device.group_id).length,
-        [deviceList]
-    );
-    const scopedDevices = useMemo(() => {
-        if (selectedGroupId === null) return deviceList;
-        if (selectedGroupId === 'ungrouped') return deviceList.filter((device) => !device.group_id);
-        return deviceList.filter(
-            (device) => !!device.group_id && selectedScope.has(device.group_id)
-        );
-    }, [deviceList, selectedGroupId, selectedScope]);
     const normalizedKeyword = keyword.trim().toLowerCase();
+    const {
+        selectedGroup,
+        groupRoots,
+        ungroupedCount,
+        stats,
+        protocolStatsEntries,
+        filteredDevices,
+        visibleDeviceMap,
+        groupStats,
+        ungroupedDevices,
+        ungroupedStats,
+        allStats,
+    } = useDeviceGroups(groupTree, deviceList, selectedGroupId, normalizedKeyword);
     const scrollScopeKey = `${selectedGroupId ?? 'all'}:${normalizedKeyword}`;
     const previousScrollScopeKeyRef = useRef(scrollScopeKey);
     useLayoutEffect(() => {
@@ -399,42 +207,6 @@ const DevicePage = () => {
         }
         previousScrollScopeKeyRef.current = scrollScopeKey;
     }, [scrollScopeKey]);
-    const filteredDevices = useMemo(() => {
-        if (!normalizedKeyword) return scopedDevices;
-        return scopedDevices.filter((device) =>
-            [device.name, device.device_code, device.protocol_name].some((value) =>
-                value?.toLowerCase().includes(normalizedKeyword)
-            )
-        );
-    }, [normalizedKeyword, scopedDevices]);
-    const stats = useMemo(() => buildDeviceStats(scopedDevices), [scopedDevices]);
-    const protocolStatsEntries = useMemo(
-        () => Object.entries(stats.byProtocol),
-        [stats.byProtocol]
-    );
-    const visibleDeviceMap = useMemo(() => {
-        const map = new Map<string, Device.Overview[]>();
-        for (const device of filteredDevices) {
-            if (!device.group_id) continue;
-            const devices = map.get(device.group_id) ?? [];
-            devices.push(device);
-            map.set(device.group_id, devices);
-        }
-        return map;
-    }, [filteredDevices]);
-    const groupStats = useMemo(
-        () => buildGroupStats(groupTree, visibleDeviceMap),
-        [groupTree, visibleDeviceMap]
-    );
-    const groupRoots = useMemo(() => {
-        if (selectedGroupId === 'ungrouped') return [];
-        if (selectedGroupId !== null) return selectedGroup ? [selectedGroup] : [];
-        return groupTree;
-    }, [groupTree, selectedGroup, selectedGroupId]);
-    const ungroupedDevices = useMemo(
-        () => filteredDevices.filter((device) => !device.group_id),
-        [filteredDevices]
-    );
     const applySearch = useCallback((value: string) => {
         setSearchText(value);
         setKeyword(value.trim());
@@ -505,36 +277,6 @@ const DevicePage = () => {
         [deleteDevice, modal]
     );
     const unavailable = useCallback(() => message.info('拓扑视图暂未开放'), [message]);
-    const openCommandPopover = useCallback(
-        async (device: Device.Overview) => {
-            if (!device.can_command || device.remote_control === false) return;
-            setCommandLoadingId(device.id);
-            try {
-                const detail = await loadDeviceDetail(device.id);
-                const operations = detail.commandOperations ?? EMPTY_COMMAND_OPERATIONS;
-                if (!operations.length) {
-                    message.info('当前协议没有可下发要素');
-                    return;
-                }
-                setCommandDevice({ ...device, ...detail });
-                setCommandFunc(operations.length === 1 ? operations[0] : null);
-                setCommandPopoverOpen(true);
-            } catch {
-                message.error('加载下发要素失败');
-            } finally {
-                setCommandLoadingId(undefined);
-            }
-        },
-        [loadDeviceDetail, message]
-    );
-    const selectCommandOperation = useCallback((operation: Device.CommandOperation) => {
-        setCommandFunc(operation);
-    }, []);
-    const closeCommandPopover = useCallback(() => {
-        setCommandPopoverOpen(false);
-        setCommandDevice(null);
-        setCommandFunc(null);
-    }, []);
     const handleReorderDevices = useCallback(
         (sectionDevices: readonly Device.Overview[], orderedIds: string[]) => {
             const sectionSet = new Set(sectionDevices.map((device) => device.id));
@@ -579,19 +321,10 @@ const DevicePage = () => {
             onShare={openShare}
             onEdit={openEdit}
             onRemove={remove}
-            commandPopoverOpen={commandPopoverOpen}
-            commandDeviceId={commandDevice?.id}
-            commandDevice={commandDevice}
-            commandFunc={commandFunc}
-            commandLoadingId={commandLoadingId}
-            commandPending={commandPending}
-            onSubmitCommand={sendCommand}
-            onOpenCommandPopover={openCommandPopover}
-            onSelectCommandOperation={selectCommandOperation}
-            onCloseCommandPopover={closeCommandPopover}
+            {...commands.gridProps}
         />
     );
-    const renderSectionStats = (sectionStats: DeviceGroupStats) => (
+    const renderSectionStats = (sectionStats: DeviceStats) => (
         <Space size={4} wrap>
             <Tag color="blue" className="!m-0 !px-1.5 !py-0 !text-xs !leading-5">
                 {sectionStats.total} 个
@@ -658,17 +391,17 @@ const DevicePage = () => {
             </section>
         );
     };
-    const renderUngroupedSection = (devices: Device.Overview[]) => {
-        if (!devices.length) return null;
+    const renderUngroupedSection = () => {
+        if (!ungroupedDevices.length) return null;
         return (
             <section className="rounded-xl border border-slate-200 bg-slate-50/60 px-3 py-2.5">
                 <Flex justify="space-between" align="center" gap={8} wrap>
                     <div className="min-w-0 text-[13px] font-semibold leading-5 text-slate-800">
                         未分组
                     </div>
-                    {renderSectionStats(buildDeviceStats(devices))}
+                    {renderSectionStats(ungroupedStats)}
                 </Flex>
-                {renderDeviceCards(devices)}
+                {renderDeviceCards(ungroupedDevices)}
             </section>
         );
     };
@@ -825,8 +558,7 @@ const DevicePage = () => {
                                         color={item.tag}
                                         className="!m-0 !px-1.5 !py-0 !text-[11px] !leading-[18px]"
                                     >
-                                        {protocol}:{' '}
-                                        {protocolStats[item.field as keyof DeviceProtocolStats]}
+                                        {protocol}: {protocolStats[item.field as keyof DeviceStats]}
                                         {item.field !== 'total' && `/${protocolStats.total}`}
                                     </Tag>
                                 ))}
@@ -854,11 +586,10 @@ const DevicePage = () => {
                         {groupRoots.length > 0 ? (
                             <>
                                 {groupRoots.map((group) => renderGroupSection(group))}
-                                {selectedGroupId === null &&
-                                    renderUngroupedSection(ungroupedDevices)}
+                                {selectedGroupId === null && renderUngroupedSection()}
                             </>
                         ) : selectedGroupId === 'ungrouped' ? (
-                            (renderUngroupedSection(ungroupedDevices) ?? (
+                            (renderUngroupedSection() ?? (
                                 <div className="py-12">
                                     <Empty description="暂无未分组设备" />
                                 </div>
@@ -869,7 +600,7 @@ const DevicePage = () => {
                                     <div className="text-[13px] font-semibold leading-5 text-slate-800">
                                         {selectedGroup?.name ?? '全部设备'}
                                     </div>
-                                    {renderSectionStats(buildDeviceStats(filteredDevices))}
+                                    {renderSectionStats(allStats)}
                                 </Flex>
                                 {renderDeviceCards(filteredDevices)}
                             </section>

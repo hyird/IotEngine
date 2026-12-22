@@ -7,11 +7,7 @@
 
 #include <ruvia/db_entity.h>
 
-#include "service/common/edge.entity.h"
-
 namespace service::edge::persistence {
-
-using service::common::entities::EdgeFirmwareEntity;
 
 RUVIA_DB_PROJECTION(FirmwareCleanupSchedule, RUVIA_DB_COLUMN(storage_path, std::string), RUVIA_DB_COLUMN(active_tasks, std::int64_t), RUVIA_DB_COLUMN(delay_ms, std::int64_t));
 
@@ -32,8 +28,6 @@ inline constexpr std::string_view kSaveNodeResultScript = R"lua(
 redis.call('SET', KEYS[1], ARGV[1], 'EX', 60)
 return redis.call('PUBLISH', KEYS[1], '')
 )lua";
-
-using service::common::entities::NodeResultRecord;
 
 // 认证投影使用 Redis String 存储 nodeId|status；固定 Hash ORM 无法读取此标量格式。
 struct EnrollmentRecord final {
