@@ -1,8 +1,6 @@
 #include "service/features/sync/sync.runtime.h"
 
-#include "service/common/advisory_lock.h"
 #include "service/common/live/live.port.h"
-#include "service/common/sync/sync.message.h"
 #include "service/common/telemetry/telemetry.message.h"
 #include "service/features/sync/sync.processor.h"
 #include "service/utils/consumer_notifications.h"
@@ -46,8 +44,8 @@ ruvia::task<void> SyncRuntime::consumeTelemetry(ruvia::web_worker_context& conte
     co_await service::utils::redis::ensureGroup(redis, streams.front(), kTelemetryGroup);
     co_await service::utils::initializeOnce(
         context,
-        service::message::lock::kSyncStartup,
-        service::message::sync::startupKey(identity.instanceId),
+        identity.channels,
+        "iot:v3:startup:sync:" + identity.instanceId,
         [](ruvia::web_worker_context& workerContext) {
             return projection::refresh(workerContext);
         }

@@ -7,7 +7,7 @@
 #include <ruvia/model_binding.h>
 #include <ruvia/model_json.h>
 
-#include "service/common/http.h"
+#include "service/common/http/http.h"
 #include "service/middleware/auth.h"
 #include "service/modules/system/auth/auth.service.h"
 #include "service/modules/system/auth/auth.types.h"

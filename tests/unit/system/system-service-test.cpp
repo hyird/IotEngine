@@ -16,7 +16,7 @@
 #include <ruvia/env.h>
 #include <ruvia/test_app.h>
 
-#include "service/common/http.h"
+#include "service/common/http/http.h"
 #include "service/common/live/live.message.h"
 #include "service/common/observability/observability.message.h"
 #include "service/config/process.h"
@@ -431,45 +431,21 @@ void requireAuthSessionCacheAndLiveHub() {
     const std::string sessionA2 = "01950000-0000-7000-8000-000000000102";
     const std::string sessionB1 = "01950000-0000-7000-8000-000000000201";
 
-    constexpr auto lifetime = std::chrono::minutes(1);
-    const auto verificationA = cache.beginVerification(userA);
-    const auto verificationB = cache.beginVerification(userB);
-    require(cache.storeVerified(verificationA, sessionA1, userA, 1, lifetime), "session A1 not verified");
-    require(cache.storeVerified(verificationA, sessionA2, userA, 1, lifetime), "session A2 not verified");
-    require(cache.storeVerified(verificationB, sessionB1, userB, 1, lifetime), "session B1 not verified");
-    const auto epochA1 = cache.lookupVerified(sessionA1, userA, 1);
-    const auto epochB1 = cache.lookupVerified(sessionB1, userB, 1);
-    require(epochA1.has_value() && epochB1.has_value(), "stored sessions should hit session cache");
-    require(!cache.lookupVerified(sessionA1, userA, 2).has_value(), "mismatched tokenVersion must miss cache");
-
+    const auto verification = cache.beginVerification();
     cache.applyRevocation("session", sessionA1);
-    require(!cache.storeVerified(verificationA, sessionA1, userA, 1, lifetime), "a late database result resurrected a logged-out session");
-    require(!cache.lookupVerified(sessionA1, userA, 1).has_value(), "revoked session must be evicted");
-    require(cache.isKnownRevoked(userA, sessionA1, *epochA1), "revoked session must remain in tombstone");
-    require(cache.lookupVerified(sessionA2, userA, 1).has_value(), "sibling session should survive single-session revocation");
-
-    const auto epochA2 = cache.lookupVerified(sessionA2, userA, 1);
-    require(epochA2.has_value(), "sessionA2 must exist before user revocation");
+    require(cache.isKnownRevoked(sessionA1, verification.authEpoch), "a late database result could resurrect a logged-out session");
+    require(!cache.isKnownRevoked(sessionA2, verification.authEpoch), "logout revoked a sibling session");
     cache.applyRevocation("user", userA);
-    require(!cache.storeVerified(verificationA, sessionA2, userA, 1, lifetime), "a late database result bypassed user revocation");
-    require(cache.lookupVerified(sessionB1, userB, 1) == epochB1 && !cache.isKnownRevoked(userB, sessionB1, *epochB1), "another user's revocation invalidated a live principal");
-    require(cache.storeVerified(verificationB, sessionB1, userB, 1, lifetime), "another user's revocation rejected a pending verification");
-    require(!cache.lookupVerified(sessionA2, userA, 1).has_value(), "user revocation must evict user sessions");
-    require(cache.isKnownRevoked(userA, sessionA2, *epochA2), "user revocation must bump user epoch");
-    const auto epochBeforeInvalidate = cache.lookupVerified(sessionB1, userB, 1);
-    require(epochBeforeInvalidate.has_value(), "unrelated user session must remain cached");
-
+    require(!cache.isKnownRevoked(sessionA2, verification.authEpoch), "a legacy user event revoked a newer principal");
+    require(!cache.isKnownRevoked(sessionB1, verification.authEpoch), "a different user's session was revoked");
+    require(cache.needsRecheck(verification), "legacy user event admitted an in-flight stale verification");
+    const auto beforeDisconnect = cache.beginVerification();
     cache.applyRevocation("invalidate", {});
-    require(!cache.storeVerified(verificationB, sessionB1, userB, 1, lifetime), "reconnect admitted a pre-disconnect verification");
-    const auto recovered = cache.beginVerification(userB);
-    require(!cache.storeVerified(recovered, sessionB1, userB, 1, std::chrono::seconds::zero()), "expired database session entered the cache");
-    require(!cache.lookupVerified(sessionB1, userB, 1).has_value(), "cache invalidation must clear verified session cache");
-    require(!cache.isKnownRevoked(userB, sessionB1, *epochBeforeInvalidate), "cache invalidation must not bump global revocation epoch");
-    const auto nextA = cache.beginVerification(userA);
-    require(cache.storeVerified(nextA, sessionA2, userA, 2, lifetime), "fresh verification must be accepted after a user version change");
+    require(cache.needsRecheck(beforeDisconnect), "reconnection admitted a pre-disconnect verification");
+    require(!cache.isKnownRevoked(sessionB1, verification.authEpoch), "reconnection revoked a valid principal");
+    const auto recovered = cache.beginVerification();
     cache.applyRevocation("all", {});
-    require(cache.isKnownRevoked(userA, sessionA2, nextA.userEpoch) && cache.isKnownRevoked(userB, sessionB1, recovered.userEpoch), "global revocation did not reach all users");
-    require(!cache.storeVerified(recovered, sessionB1, userB, 1, lifetime), "global revocation admitted a stale result");
+    require(cache.isKnownRevoked(sessionA2, recovered.authEpoch) && cache.isKnownRevoked(sessionB1, recovered.authEpoch), "global revocation did not reach all users");
 
     auto hub = std::make_shared<service::live::LiveHub>();
     service::common::LivePort& port = *hub;
@@ -524,10 +500,23 @@ void requireAuthSessionCacheAndLiveHub() {
     hub->onSubscriptionReady(true);
     require(outbox->confirmed() && outboxNotifications == 1 && lastRevokeKind == "invalidate" && subA->consumeOverflow(), "recovered Pub/Sub subscription must trigger outbox/auth/overflow recovery");
 
+    require(subB->consumeOverflow(), "recovery skipped the other subscriber");
+    const auto sibling = port.subscribe({}, std::nullopt, userA, sessionA2, {});
+    int debugRechecks = 0;
+    const auto debugWatcher = port.watch({ "auth:revoke" }, [&](std::string_view, std::string_view payload) {
+        if (service::message::live::decodeAuthRevoke(payload).matches(userA, sessionA1)) {
+            ++debugRechecks;
+        }
+    });
     hub->dispatch("auth:revoke", service::message::live::encodeAuthRevoke("session", sessionA1));
-    require(subA->revoked() && !subB->revoked(), "session revocation must revoke only matching subscriber");
-    hub->dispatch("auth:revoke", service::message::live::encodeAuthRevoke("user", userB));
-    require(subB->revoked() && lastRevokeKind == "user" && lastRevokeTarget == userB, "user revocation must revoke user subscriber and invoke callback");
+    require(subA->revoked() && !sibling->revoked() && !subB->revoked(), "session revocation did not isolate the exact login");
+    require(debugRechecks == 1, "an open debug connection did not receive the logout");
+    hub->dispatch("auth:revoke", service::message::live::encodeAuthRevoke("user", userA));
+    require(!sibling->revoked() && sibling->consumeOverflow(), "legacy user events must revalidate rather than close a new login");
+    require(!subB->revoked() && !subB->consumeOverflow(), "legacy user events woke an unrelated subscriber");
+    require(debugRechecks == 2 && lastRevokeKind == "user" && lastRevokeTarget == userA, "legacy user recheck missed an authorization listener");
+    hub->dispatch("auth:revoke", "all");
+    require(sibling->revoked() && subB->revoked(), "global revocation must reach every subscriber");
 }
 
 void requireResourceAclContracts() {

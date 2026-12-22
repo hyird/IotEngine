@@ -8,14 +8,16 @@
 #include <ruvia/task.h>
 #include <ruvia/web_worker.h>
 
+#include "service/common/vpn/vpn.message.h"
+
 namespace service::vpn::routes {
 
 // Reconcile the Edge bridge inventory with its VPN routes in one transaction
 // that holds lock::kVpnAddressAllocation, so route allocation is serialized
-// with peer address allocation and with the Hub kernel reconciliation.
+// with peer address allocation and Edge configuration publication.
 // The caller must not hold that lock or wait for this operation inside a
 // transaction that does.
-ruvia::task<void> syncEdgeRoutes(ruvia::context& context, std::string_view peerId, std::string_view networkId, std::string_view edgeNodeId, std::string_view actorId);
+ruvia::task<void> syncEdgeRoutes(ruvia::context& context, const service::message::vpn::EdgeRouteSync& request);
 
 // Commit the key and the usable routes together. In particular a pending
 // peer must not briefly grant access to an old LAN when it becomes active.

@@ -1,17 +1,41 @@
 #include "service/features/collector/command/command.processor.h"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <utility>
 
 #include "service/common/collector/collector.message.h"
-#include "service/common/command/command.message.h"
-#include "service/common/uuid.h"
+#include "service/common/types/uuid.h"
 #include "service/features/messaging/messaging.transport.h"
 #include "service/features/packet_log/packet_log.transport.h"
 #include "service/utils/uuid.h"
 
 namespace service::collector {
+
+bool retryableFailure(std::string_view reason) {
+    static constexpr std::array<std::string_view, 12> permanentMarkers{
+        "invalid",
+        "required",
+        "not_supported",
+        "mismatch",
+        "conflict",
+        "queue_full",
+        "busy",
+        "negative_ack",
+        "protocol_route_mismatch",
+        "stale_session_epoch",
+        "readback",
+        "write_ack_missing"
+    };
+    const auto contains = [reason](std::string_view marker) {
+        return reason.find(marker) != std::string_view::npos;
+    };
+    if (std::any_of(permanentMarkers.begin(), permanentMarkers.end(), contains)) {
+        return false;
+    }
+    return contains("timeout") || contains("temporarily_unavailable") || contains("redis");
+}
 
 namespace {
 
@@ -194,7 +218,7 @@ service::packet_log::Context CollectorCommandService::logContext(const message::
 }
 
 ruvia::task<bool> CollectorCommandService::retry(std::string_view stream, std::string_view entryId, message::ProtocolTask task, std::string_view reason, std::string_view remoteAddress) {
-    if (!message::command::retryableFailure(reason) || task.attempt >= task.maxAttempts) {
+    if (!retryableFailure(reason) || task.attempt >= task.maxAttempts) {
         co_return false;
     }
     ++task.attempt;

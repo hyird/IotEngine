@@ -15,6 +15,7 @@
 
 #include "service/features/collector/mqtt/mqtt.types.h"
 #include "service/features/configuration/configuration.types.h"
+#include "service/features/derived/derived.protocol.h"
 
 namespace service::configuration {
 
@@ -312,7 +313,7 @@ inline void decodeModelElements(DeviceModel& model) {
             model.points.push_back({ id, configText(point.get<"name">(), id), configText(point.get<"unit">()) });
         }
     }
-    model.derivedPoints = service::common::orderDerivedPoints(config);
+    model.derivedPoints = service::derived::orderDerivedPoints(config);
     // 外部 pointId 是最新值聚合身份，而不是函数 occurrence。SL651 目录只展示 UP，
     // 位置取首次出现、名称/单位取最后可展示定义；latest 的控制能力视图另含 DOWN/响应。
     if (model.points.size() < 2) {

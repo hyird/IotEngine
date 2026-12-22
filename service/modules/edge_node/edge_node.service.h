@@ -19,10 +19,10 @@
 #include <ruvia/task.h>
 #include <ruvia/worker_timer.h>
 
-#include "service/common/http.h"
+#include "service/common/http/http.h"
 #include "service/common/live/live.message.h"
-#include "service/common/uuid.h"
-#include "service/common/worker.h"
+#include "service/common/types/uuid.h"
+#include "service/common/worker/identity.h"
 #include "service/middleware/request_context.h"
 #include "service/modules/edge_node/debug/debug.service.h"
 #include "service/modules/edge_node/edge_node.entity.h"

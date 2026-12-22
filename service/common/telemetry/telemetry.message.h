@@ -7,10 +7,6 @@
 
 namespace service::message::telemetry {
 
-inline std::string startupHydrationKey(std::string_view instance) {
-    return "iot:v3:startup:latest:" + std::string(instance);
-}
-
 inline std::string latestKey(std::string_view deviceId) {
     return "iot:v2:device:" + std::string(deviceId) + ":latest";
 }

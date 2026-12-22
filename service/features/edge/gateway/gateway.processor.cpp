@@ -8,11 +8,11 @@
 #include <ruvia/redis_executor.h>
 
 #include "service/common/edge/edge.message.h"
-#include "service/common/http.h"
+#include "service/common/http/http.h"
 #include "service/common/live/live.message.h"
 #include "service/common/messaging/envelope.h"
-#include "service/common/uuid.h"
-#include "service/common/worker.h"
+#include "service/common/types/uuid.h"
+#include "service/common/worker/identity.h"
 #include "service/features/edge/edge.processor.h"
 #include "service/features/edge/serial_debug/serial_debug.processor.h"
 #include "service/features/edge/session/session.processor.h"
@@ -267,7 +267,7 @@ ruvia::task<void> GatewayService::acceptPayload(
             constexpr std::uint64_t retryIntervalMs = 30000;
             const auto now = service::message::utcNowMilliseconds();
             if (capabilitySeen && (configSentAtMs == 0 || now - configSentAtMs >= retryIntervalMs)) {
-                (void)co_await ConfigService::requeueIfStale(
+                co_await ConfigService::requeueIfStale(
                     c,
                     identity.nodeId,
                     input.heartbeat().active_config_version()

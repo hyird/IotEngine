@@ -565,7 +565,7 @@ iot_engine_add_test(protocol-expression LARGE
 
 iot_engine_add_test(protocol-service LARGE
     SOURCES tests/unit/protocol/protocol-service-test.cpp
-    LIBRARIES iot-engine-core)
+    LIBRARIES iot-engine-collector)
 
 iot_engine_add_test(context-operation-memory
     SOURCES tests/unit/http/context-operation-memory-test.cpp

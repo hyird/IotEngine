@@ -17,9 +17,9 @@
 #include <ruvia/model_json.h>
 #include <ruvia/redis_executor.h>
 
-#include "service/common/http.h"
+#include "service/common/http/http.h"
 #include "service/common/live/live.message.h"
-#include "service/common/uuid.h"
+#include "service/common/types/uuid.h"
 #include "service/middleware/auth.h"
 #include "service/middleware/live.h"
 #include "service/middleware/permission.h"

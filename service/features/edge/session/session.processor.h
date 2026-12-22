@@ -16,9 +16,10 @@
 #include "service/common/edge/edge.message.h"
 #include "service/common/live/live.message.h"
 #include "service/common/messaging/envelope.h"
-#include "service/common/redis_scope.h"
-#include "service/common/uuid.h"
+#include "service/common/messaging/redis_scope.h"
+#include "service/common/types/uuid.h"
 #include "service/features/edge/session/session.entity.h"
+#include "service/features/edge/stream.protocol.h"
 #include "service/features/messaging/messaging.transport.h"
 #include "service/utils/redis.h"
 
@@ -120,13 +121,13 @@ ruvia::task<void> notifyNode(const Redis& redis, const service::message::RedisCh
         co_return;
     }
     const std::vector<service::message::StreamField> fields{
-        { "kind", std::string(service::message::edge::dispatch::kNodeKind) },
+        { "kind", std::string(service::edge::dispatch::kNodeKind) },
         { "node_id", std::string(nodeId) }
     };
     (void)co_await service::utils::redis::add(
         redis,
         scope,
-        service::message::edge::dispatch::stream(owner->workerIndex, owner->instanceId),
+        service::edge::dispatch::stream(owner->workerIndex, owner->instanceId),
         fields,
         10000
     );

@@ -19,7 +19,7 @@
 
 #include "service/common/live/live.message.h"
 #include "service/common/live/live.port.h"
-#include "service/common/worker.h"
+#include "service/common/worker/identity.h"
 #include "service/features/messaging/outbox/outbox.processor.h"
 #include "service/features/messaging/outbox/outbox.transport.h"
 #include "service/utils/log.h"

@@ -6,6 +6,7 @@
 
 #include "service/features/collector/collector.config.h"
 #include "service/features/configuration/configuration.protocol.h"
+#include "service/features/derived/derived.protocol.h"
 #include "service/modules/device/device.tables.entity.h"
 #include "service/modules/link/link.tables.entity.h"
 #include "service/utils/json.h"
@@ -139,9 +140,8 @@ void applyExternalIo(DeviceModel& model) {
     if (!parsedDerivedConfig.has_value()) {
         throw std::invalid_argument("invalid derived configuration");
     }
-    const auto combined = service::common::orderDerivedPoints(parsedDerivedConfig.value(), sources);
-    model.derivedPoints = combined;
-    for (const auto& point : combined) {
+    model.derivedPoints = service::derived::orderDerivedPoints(parsedDerivedConfig.value(), sources);
+    for (const auto& point : model.derivedPoints) {
         if (std::ranges::none_of(model.points, [&](const auto& existing) {
                 return existing.id == point.id;
             })) {

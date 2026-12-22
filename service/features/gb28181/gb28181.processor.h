@@ -29,13 +29,13 @@
 #include <ruvia/worker_timer.h>
 
 #include "service/common/gb28181/gb28181.message.h"
-#include "service/common/http.h"
+#include "service/common/http/http.h"
 #include "service/common/live/live.port.h"
 #include "service/common/messaging/envelope.h"
-#include "service/common/redis_scope.h"
-#include "service/common/timestamp.h"
-#include "service/common/uuid.h"
-#include "service/common/worker.h"
+#include "service/common/messaging/redis_scope.h"
+#include "service/common/types/timestamp.h"
+#include "service/common/types/uuid.h"
+#include "service/common/worker/identity.h"
 #include "service/features/gb28181/gb28181.config.h"
 #include "service/features/gb28181/gb28181.entity.h"
 #include "service/features/gb28181/gb28181.protocol.h"
@@ -294,8 +294,6 @@ return acknowledged
 
 class GbProjectionService {
   public:
-    static ruvia::task<bool> projectionOwnerMatches(const ruvia::redis_executor& redis, std::string_view aggregateId, bool online, std::string_view ownerToken);
-
     // Configuration and media health are immutable for the process lifetime.
     // The Collector holding the SDK handle passes its ports and capabilities;
     // Service Workers and the media proxy read this projection instead of a
@@ -341,9 +339,17 @@ class GbProjectionService {
 
     static ruvia::task<void> completeOwnerExpiry(const ruvia::redis_executor& redis, const DueOwner& owner);
 
-    // The advisory lock serializes this check with projections of the same
-    // device; the owner key is read again under the lock so a newly acquired
-    // owner is never cleared.
+    // Serialize admission and finalization, not the Redis wait between them.
+    // A newer observation supersedes a pending ticket; the Stream PEL or the
+    // owner deadline then retries the losing operation against fresh state.
+    struct OwnerObservation {
+        std::string ticket;
+        bool matches{};
+    };
+
+    static ruvia::task<OwnerObservation> observeOwner(ruvia::web_worker_context& context, std::string_view identity, bool online = false, std::string_view token = {});
+
+    static ruvia::task<bool> consumeObservation(ruvia::db_transaction& transaction, std::string_view identity, const OwnerObservation& observation);
     static ruvia::task<void> releaseUnownedDevice(ruvia::web_worker_context& context, std::string id);
 
     static ruvia::task<void> releaseUnownedStream(ruvia::web_worker_context& context, const media::StreamStatus& target);
@@ -496,17 +502,15 @@ class GbProjectionService {
         ruvia::web_worker_context& context,
         const device::Device& device,
         device::DeviceChangeSet changes,
-        std::string ownerKey,
-        std::string ownerToken,
-        std::string streamMessageId
+        std::string_view ownerToken,
+        std::string_view streamMessageId
     );
 
     static ruvia::task<bool> applyStreamProjection(
         ruvia::web_worker_context& context,
         const media::StreamStatus& stream,
-        std::string ownerKey,
-        std::string ownerToken,
-        std::string streamMessageId
+        std::string_view ownerToken,
+        std::string_view streamMessageId
     );
 };
 

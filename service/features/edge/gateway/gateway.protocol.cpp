@@ -6,7 +6,7 @@
 #include <utility>
 
 #include "service/common/edge/edge.message.h"
-#include "service/common/uuid.h"
+#include "service/common/types/uuid.h"
 
 namespace service::edge::gateway {
 

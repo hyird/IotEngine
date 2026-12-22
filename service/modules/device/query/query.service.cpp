@@ -24,20 +24,20 @@
 #include <ruvia/redis_executor.h>
 
 #include "service/common/collector/collector.message.h"
-#include "service/common/database.h"
-#include "service/common/device/device_parameter.h"
+#include "service/common/database/expression.h"
 #include "service/common/edge/edge.message.h"
-#include "service/common/http.h"
+#include "service/common/http/http.h"
 #include "service/common/messaging/envelope.h"
 #include "service/common/telemetry/telemetry.message.h"
-#include "service/common/timestamp.h"
-#include "service/common/uuid.h"
-#include "service/common/worker.h"
+#include "service/common/types/timestamp.h"
+#include "service/common/types/uuid.h"
+#include "service/common/worker/identity.h"
 #include "service/modules/device/device.entity.h"
 #include "service/modules/device/device.service.h"
 #include "service/modules/device/external_io/external_io.service.h"
 #include "service/modules/edge_node/edge_node.tables.entity.h"
 #include "service/modules/link/link.tables.entity.h"
+#include "service/modules/protocol/protocol.types.h"
 #include "service/utils/json.h"
 #include "service/utils/number.h"
 #include "service/utils/text.h"
@@ -213,7 +213,7 @@ void selectItemColumns(ruvia::db_query_builder<entities::DeviceEntity>& target) 
 
 void fillItem(DeviceItemDto& item, const entities::DeviceDetails& row, const DeviceActor& actor, MqttUnreportedPoints* unreported = nullptr) {
     item.set<"parameters">(std::move(ruvia::json_object::parse(row.get<"parameters">())).value());
-    auto parameterConfig = std::move(ruvia::parse_json<service::common::DeviceParameterConfiguration>(row.get<"config">())).value();
+    auto parameterConfig = std::move(ruvia::parse_json<service::protocol::DeviceParameterConfiguration>(row.get<"config">())).value();
     if (parameterConfig.get<"identityProperty">()) {
         item.set<"identityProperty">(*parameterConfig.get<"identityProperty">());
     }

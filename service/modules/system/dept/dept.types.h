@@ -3,7 +3,7 @@
 
 #include <ruvia/model_schema.h>
 
-#include "service/common/uuid.h"
+#include "service/common/types/uuid.h"
 
 namespace service::dept {
 

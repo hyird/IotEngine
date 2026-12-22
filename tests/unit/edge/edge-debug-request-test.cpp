@@ -9,8 +9,9 @@
 #include <ruvia/http_client.h>
 #include <ruvia/web_worker.h>
 
-#include "service/common/uuid.h"
+#include "service/common/types/uuid.h"
 #include "service/modules/edge_node/edge_node.service.h"
+#include "service/utils/json.h"
 #include "service/utils/uuid.h"
 
 #include "tests/fixtures/network/port_reservation.fixture.h"

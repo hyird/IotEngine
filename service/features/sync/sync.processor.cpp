@@ -10,7 +10,7 @@
 
 #include <ruvia/http_error.h>
 
-#include "service/common/http.h"
+#include "service/common/http/http.h"
 #include "service/features/collector/collector.types.h"
 #include "service/features/command/command.processor.h"
 #include "service/features/command/command.types.h"

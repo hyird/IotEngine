@@ -8,7 +8,7 @@
 #include <ruvia/model_json.h>
 #include <ruvia/model_schema.h>
 
-#include "service/common/http.h"
+#include "service/common/http/http.h"
 #include "service/modules/system/identity/identity.types.h"
 #include "service/utils/json.h"
 

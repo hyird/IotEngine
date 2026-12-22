@@ -1,6 +1,5 @@
 #include "service/features/alert/alert.runtime.h"
 
-#include "service/common/advisory_lock.h"
 #include "service/common/alert/alert.message.h"
 #include "service/common/live/live.port.h"
 #include "service/common/messaging/envelope.h"
@@ -115,8 +114,8 @@ ruvia::task<void> AlertRuntime::maintain(ruvia::web_worker_context& context, ser
     co_await service::utils::redis::ensureGroup(redis, streams.front(), kMetadataGroup);
     co_await service::utils::initializeOnce(
         context,
-        service::message::lock::kAlertStartup,
-        service::message::alert::startupKey(identity.instanceId),
+        identity.channels,
+        "iot:v3:startup:alert:" + identity.instanceId,
         [](ruvia::web_worker_context& workerContext) -> ruvia::task<void> {
             co_await metadata::refresh(workerContext);
             co_await AlertEvaluationService::drainOutbox(workerContext);

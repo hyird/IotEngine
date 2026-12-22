@@ -18,7 +18,7 @@
 #include <utility>
 #include <vector>
 
-#include "service/common/uuid.h"
+#include "service/common/types/uuid.h"
 #include "service/utils/uuid.h"
 
 #if defined(SO_REUSEPORT) && !defined(_WIN32)

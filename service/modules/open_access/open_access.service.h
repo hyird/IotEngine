@@ -14,7 +14,7 @@
 #include <ruvia/db_repository.h>
 #include <ruvia/task.h>
 
-#include "service/common/database.h"
+#include "service/common/database/expression.h"
 #include "service/middleware/request_context.h"
 #include "service/modules/device/device.service.h"
 #include "service/modules/device/device.tables.entity.h"

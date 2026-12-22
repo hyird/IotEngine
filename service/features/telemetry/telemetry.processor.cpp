@@ -10,7 +10,7 @@
 #include <ruvia/db_pg_repository.h>
 #include <ruvia/stop_token.h>
 
-#include "service/common/advisory_lock.h"
+#include "service/common/database/advisory_lock.h"
 #include "service/common/live/live.message.h"
 #include "service/common/telemetry/telemetry.message.h"
 #include "service/features/access/access.processor.h"
@@ -352,50 +352,49 @@ ruvia::task<void> TelemetryService::apply(ruvia::web_worker_context& context, Co
     if (parsedMessages.empty()) {
         co_return;
     }
-    co_await service::configuration::fenceAcquisition(context, parsedMessages, [&context, &parsedMessages, consumer]() -> ruvia::task<void> {
-        if (consumer != Consumer::History) {
-            std::erase_if(parsedMessages, [](const auto& value) {
-                return value.historyOnly;
-            });
-        } else {
-            std::erase_if(parsedMessages, [](const auto& value) {
-                return value.historyOnly && value.source == "derived" && !value.configurationDigest.empty();
-            });
-        }
-        if (parsedMessages.empty()) {
-            co_return;
-        }
-        const auto redis = ruvia::redis(context);
-        const auto& scope = context.worker_state<std::optional<common::WorkerIdentity>>().value().channels;
-        switch (consumer) {
-            case Consumer::History: {
-                co_await persist(context, parsedMessages);
-                std::vector<std::string> deviceIds;
-                deviceIds.reserve(parsedMessages.size());
-                for (const auto& parsed : parsedMessages) {
-                    if (parsed.source != "derived" || parsed.configurationDigest.empty()) {
-                        deviceIds.emplace_back(parsed.deviceId);
-                    }
+    co_await service::configuration::fenceAcquisition(context, parsedMessages);
+    if (consumer != Consumer::History) {
+        std::erase_if(parsedMessages, [](const auto& value) {
+            return value.historyOnly;
+        });
+    } else {
+        std::erase_if(parsedMessages, [](const auto& value) {
+            return value.historyOnly && value.source == "derived" && !value.configurationDigest.empty();
+        });
+    }
+    if (parsedMessages.empty()) {
+        co_return;
+    }
+    const auto redis = ruvia::redis(context);
+    const auto& scope = context.worker_state<std::optional<common::WorkerIdentity>>().value().channels;
+    switch (consumer) {
+        case Consumer::History: {
+            co_await persist(context, parsedMessages);
+            std::vector<std::string> deviceIds;
+            deviceIds.reserve(parsedMessages.size());
+            for (const auto& parsed : parsedMessages) {
+                if (parsed.source != "derived" || parsed.configurationDigest.empty()) {
+                    deviceIds.emplace_back(parsed.deviceId);
                 }
-                std::ranges::sort(deviceIds);
-                deviceIds.erase(std::unique(deviceIds.begin(), deviceIds.end()), deviceIds.end());
-                // Latest publishes device.realtime for the same samples; History
-                // only tells readers of persisted rows (open history stream).
-                if (!deviceIds.empty()) {
-                    co_await service::live::publish(redis, scope, service::message::live::topic::kDeviceHistory, deviceIds);
-                }
-                break;
             }
-            case Consumer::Latest:
-                co_await latest::update(redis, scope, parsedMessages);
-                break;
-            case Consumer::Delivery:
-                co_await service::access::event::publishMany(redis, scope, parsedMessages);
-                break;
-            case Consumer::Dispatch:
-                break;
+            std::ranges::sort(deviceIds);
+            deviceIds.erase(std::unique(deviceIds.begin(), deviceIds.end()), deviceIds.end());
+            // Latest publishes device.realtime for the same samples; History
+            // only tells readers of persisted rows (open history stream).
+            if (!deviceIds.empty()) {
+                co_await service::live::publish(redis, scope, service::message::live::topic::kDeviceHistory, deviceIds);
+            }
+            break;
         }
-    });
+        case Consumer::Latest:
+            co_await latest::update(redis, scope, parsedMessages);
+            break;
+        case Consumer::Delivery:
+            co_await service::access::event::publishMany(redis, scope, parsedMessages);
+            break;
+        case Consumer::Dispatch:
+            break;
+    }
 }
 
 ruvia::task<void> TelemetryService::ingest(ruvia::web_worker_context& context, const std::vector<message::StreamMessage>& messages) {

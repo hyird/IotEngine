@@ -5,7 +5,7 @@
 
 #include <ruvia/crypto.h>
 
-#include "service/common/uuid.h"
+#include "service/common/types/uuid.h"
 
 namespace service::utils {
 

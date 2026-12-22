@@ -17,7 +17,7 @@
 
 #include "service/common/live/live.message.h"
 #include "service/common/messaging/envelope.h"
-#include "service/common/redis_scope.h"
+#include "service/common/messaging/redis_scope.h"
 #include "service/common/telemetry/telemetry.message.h"
 #include "service/features/telemetry/latest/latest.processor.h"
 

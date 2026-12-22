@@ -1,13 +1,20 @@
 // Integration test for two independently running API instances.
 // Run only against the disposable architecture fixture.
 import assert from 'node:assert/strict';
-import { request, type IncomingMessage } from 'node:http';
-import { databaseUrl } from '../../fixtures/integration/architecture-fixture';
+import { type IncomingMessage, request } from 'node:http';
+import { databaseUrl, redisUrl } from '../../fixtures/integration/architecture-fixture';
 import {
     ADMIN_USER_ID,
     ensureAuthSession,
+    issueAccessToken,
     signAccessToken,
+    until,
 } from '../../fixtures/integration/integration-helpers-fixture';
+import { sharedChannel } from '../../fixtures/redis/redis_channel.fixture';
+import {
+    openSnapshotSubscription,
+    type SnapshotSubscription,
+} from '../../fixtures/live/sse-fixture';
 
 const dbUrl = databaseUrl;
 const ports = (Bun.env.LIVE_QUERY_API_PORTS ?? '')
@@ -156,15 +163,140 @@ async function rawPaused(port: number, path: string): Promise<PausedStream> {
         },
     };
 }
-async function api(port: number, method: string, path: string, body: unknown) {
+async function api(
+    port: number,
+    method: string,
+    path: string,
+    body?: unknown,
+    bearer = token(),
+    status = 200
+) {
     const response = await fetch(`http://127.0.0.1:${port}${path}`, {
         method,
-        headers: { Authorization: `Bearer ${token()}`, 'Content-Type': 'application/json' },
+        headers: { Authorization: `Bearer ${bearer}`, 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
+        signal: AbortSignal.timeout(10000),
     });
-    const text = await response.text();
-    assert.equal(response.status, 200, `${method} ${path} on ${port}: ${text}`);
-    assert.equal(JSON.parse(text).code, 0, text);
+    const reply = await response.json();
+    assert.equal(response.status, status, `${method} ${path} on ${port}: ${reply.message}`);
+    assert.equal(reply.code, status === 401 ? 11006 : 0, reply.message);
+    return reply.data;
+}
+
+async function sessionRevocation() {
+    const redis = new Bun.RedisClient(redisUrl);
+    const tag = `session_${crypto.randomUUID().replaceAll('-', '').slice(0, 12)}`;
+    const logoutId = crypto.randomUUID();
+    const siblingId = crypto.randomUUID();
+    const secondId = crypto.randomUUID();
+    const legacy = crypto.randomUUID();
+    let stream: SnapshotSubscription | undefined;
+    const expectProfile = async (profile: SnapshotSubscription) => {
+        const initial = new Set<string>();
+        for (let i = 0; i < 4; ++i) initial.add((await profile.next()).event);
+        assert.deepEqual(initial, new Set(['devices', 'groups', 'realtime', 'user']));
+    };
+    try {
+        await api(ports[1], 'POST', '/v1/roles', { name: tag, code: tag, permissions: [] });
+        const [role] = await db`SELECT id FROM sys_role WHERE code=${tag}`;
+        await api(ports[1], 'POST', '/v1/users', {
+            username: tag,
+            password: 'local-old-password',
+            role_ids: [role.id],
+        });
+        const [user] = await db`SELECT id FROM sys_user WHERE username=${tag}`;
+        const logout = await issueAccessToken(db, user.id, { sessionId: logoutId });
+        const sibling = await issueAccessToken(db, user.id, { sessionId: siblingId });
+        const second = await issueAccessToken(db, user.id, { sessionId: secondId });
+
+        // Defer only this fixture user's revocations, inside the producer's
+        // transaction: no race with an already running outbox dispatcher.
+        await db.unsafe(`CREATE FUNCTION test_defer_session_revoke() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN NEW.available_at := clock_timestamp() + interval '1 hour'; RETURN NEW; END $$`);
+        await db.unsafe(`CREATE TRIGGER test_defer_session_revoke BEFORE INSERT ON outbox_event
+            FOR EACH ROW WHEN (NEW.event_type = 'auth.revoked' AND
+                NEW.aggregate_id IN ('${logoutId}', '${siblingId}', '${secondId}', '${user.id}'))
+            EXECUTE FUNCTION test_defer_session_revoke()`);
+
+        stream = await openSnapshotSubscription('/v1/devices/events', logout, {
+            includeUser: true,
+        });
+        await expectProfile(stream);
+        const me = (bearer: string, status = 200) =>
+            api(ports[0], 'GET', '/v1/auth/me', undefined, bearer, status);
+        await me(logout);
+        await api(ports[1], 'POST', '/v1/auth/logout', undefined, logout);
+        await me(logout, 401);
+        await me(sibling);
+        // The original connection must also check its session before sending
+        // another business batch, without receiving a revocation broadcast.
+        await redis.send('PUBLISH', [sharedChannel(redisUrl, 'live:topic:auth'), '']);
+        const denied = await stream.next();
+        assert.equal(denied.event, 'error');
+        assert.equal(JSON.parse(denied.data).code, 11006);
+        await stream.close();
+        stream = undefined;
+
+        await me(second);
+        const password = 'local-new-password';
+        await api(ports[1], 'PUT', `/v1/users/${user.id}`, { password });
+        await me(sibling, 401);
+        await me(second, 401);
+        const held = await db`SELECT aggregate_id FROM outbox_event WHERE event_type='auth.revoked'
+            AND aggregate_type='session' AND published_at IS NULL AND available_at>now()
+            AND aggregate_id IN (${logoutId}, ${siblingId}, ${secondId})`;
+        assert.deepEqual(
+            held.map((row: { aggregate_id: string }) => row.aggregate_id).sort(),
+            [logoutId, siblingId, secondId].sort()
+        );
+
+        const fresh = await api(ports[1], 'POST', '/v1/auth/login', { username: tag, password });
+        stream = await openSnapshotSubscription('/v1/devices/events', fresh.token, {
+            includeUser: true,
+        });
+        await expectProfile(stream);
+        // Simulate an unacknowledged pre-upgrade user event as well as the
+        // actual delayed session events. All must go through the real relay.
+        await db`INSERT INTO outbox_event(id,event_type,aggregate_type,aggregate_id,action,schema_version)
+            VALUES(${legacy},'auth.revoked','user',${user.id},'revoke',1)`;
+        await db`UPDATE outbox_event SET available_at=clock_timestamp() WHERE event_type='auth.revoked'
+            AND (id=${legacy} OR aggregate_id IN (${logoutId}, ${siblingId}, ${secondId}))`;
+        await redis.send('PUBLISH', [sharedChannel(redisUrl, 'outbox:notify'), '1']);
+        await until(async () => {
+            const [row] =
+                await db`SELECT count(*)::int AS n FROM outbox_event WHERE event_type='auth.revoked'
+                AND (id=${legacy} OR aggregate_id IN (${logoutId}, ${siblingId}, ${secondId}))
+                AND published_at IS NOT NULL`;
+            return row.n === 4;
+        }, 'delayed session revocations were not recovered');
+        await api(ports[1], 'PUT', `/v1/users/${user.id}`, { nickname: tag });
+        for (;;) {
+            const event = await stream.next();
+            assert.notEqual(event.event, 'error', 'late revocation rejected a newer login');
+            if (event.event === 'user' && JSON.parse(event.data).data.nickname === tag) break;
+        }
+        await me(fresh.token);
+
+        // A legacy event is still actionable when its session really is gone.
+        await db`UPDATE sys_auth_session SET revoked_at=now() WHERE user_id=${user.id} AND revoked_at IS NULL`;
+        await redis.send('PUBLISH', [sharedChannel(redisUrl, 'auth:revoke'), `user:${user.id}`]);
+        const revoked = await stream.next();
+        assert.equal(revoked.event, 'error');
+        assert.equal(JSON.parse(revoked.data).code, 11006);
+        console.log(
+            'PASS immediate cross-instance logout/password invalidation and delayed revocation recovery'
+        );
+    } finally {
+        await stream?.close();
+        redis.close();
+        await db.unsafe('DROP TRIGGER IF EXISTS test_defer_session_revoke ON outbox_event');
+        await db.unsafe('DROP FUNCTION IF EXISTS test_defer_session_revoke()');
+        await db`DELETE FROM outbox_event WHERE event_type='auth.revoked' AND
+            (id=${legacy} OR aggregate_id IN (${logoutId}, ${siblingId}, ${secondId}))`;
+        await db`DELETE FROM sys_user_role WHERE user_id IN (SELECT id FROM sys_user WHERE username=${tag})`;
+        await db`DELETE FROM sys_user WHERE username=${tag}`;
+        await db`DELETE FROM sys_role WHERE code=${tag}`;
+    }
 }
 const linkView = (snapshot: LinkSnapshot) => {
     assert.equal(snapshot?.code, 0, JSON.stringify(snapshot).slice(0, 500));
@@ -191,6 +323,7 @@ let streams: SnapshotStream[] = [];
 let raw: PausedStream | undefined;
 try {
     await ensureAuthSession(db, admin);
+    await sessionRevocation();
     await db`INSERT INTO link(id,name,protocol,endpoint,created_by,execution,status)
         VALUES(${linkId},${marker},'Modbus',${endpoint(1)}::jsonb,${admin},'collector','disabled')`;
     streams = await Promise.all(ports.map((port) => open(port, eventsPath)));

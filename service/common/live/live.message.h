@@ -9,7 +9,7 @@
 #include <string_view>
 #include <vector>
 
-#include "service/common/redis_scope.h"
+#include "service/common/messaging/redis_scope.h"
 
 namespace service::message::live {
 
@@ -179,6 +179,13 @@ inline std::vector<std::string> allTopicChannels(const RedisChannelScope& scope)
 struct AuthRevokeEvent final {
     std::string_view kind;
     std::string_view targetId;
+
+    // Legacy user notifications identify candidates for a DB recheck only.
+    [[nodiscard]] bool matches(std::string_view userId, std::string_view sessionId) const noexcept {
+        return kind == "all" ||
+            (kind == "session" && !sessionId.empty() && sessionId == targetId) ||
+            (kind == "user" && !userId.empty() && userId == targetId);
+    }
 };
 
 inline std::string encodeAuthRevoke(std::string_view kind, std::string_view targetId = {}) {

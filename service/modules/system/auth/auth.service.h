@@ -4,13 +4,15 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
+#include <set>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <type_traits>
-#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -24,8 +26,8 @@
 #include <ruvia/jwt.h>
 #include <ruvia/task.h>
 
-#include "service/common/http.h"
-#include "service/common/uuid.h"
+#include "service/common/http/http.h"
+#include "service/common/types/uuid.h"
 #include "service/middleware/auth.h"
 #include "service/modules/system/auth/auth.error.h"
 #include "service/modules/system/auth/auth.types.h"
@@ -34,127 +36,51 @@
 
 namespace service::auth {
 
+// Worker-local negative information only. A missing tombstone never grants
+// access: every admission checks the committed session and owner in PostgreSQL.
 class AuthSessionCache final {
   public:
-    using Clock = std::chrono::steady_clock;
-
     static constexpr std::size_t kMaxEntries = 8192;
-    static constexpr auto kCacheTtl = std::chrono::seconds(15);
-    static constexpr auto kTombstoneTtl = std::chrono::seconds(120);
 
     struct Verification final {
-        std::uint64_t userEpoch;
+        std::uint64_t authEpoch;
         std::uint64_t invalidation;
-        Clock::time_point started;
     };
 
-    [[nodiscard]] Verification beginVerification(std::string_view userId) const {
-        return { epochFor(userId), invalidation_, Clock::now() };
+    [[nodiscard]] Verification beginVerification() const {
+        return { globalEpoch_, invalidation_ };
     }
 
     void applyRevocation(std::string_view kind, std::string_view targetId) {
-        if (kind == "invalidate") {
+        if (kind == "invalidate" || (kind == "user" && !targetId.empty())) {
+            // A legacy user event has no version. Request a fresh DB snapshot
+            // for in-flight reads, never reject a newer login by delivery time.
             ++invalidation_;
-            sessions_.clear();
         } else if (kind == "all") {
-            globalEpoch_ = ++sequence_;
-            userEpochs_.clear();
-            sessions_.clear();
-        } else if (kind == "user" && !targetId.empty()) {
-            // 迟到或重投的用户事件只能使正缓存失效，不能把新版本的会话写成永久撤销。
-            userEpochs_.insert_or_assign(std::string(targetId), ++sequence_);
-            std::erase_if(sessions_, [targetId](const auto& entry) {
-                return entry.second.userId == targetId;
-            });
+            ++globalEpoch_;
         } else if (kind == "session" && !targetId.empty()) {
-            const std::string id(targetId);
-            sessions_.erase(id);
-            const auto now = Clock::now();
+            // Session ids are never reused. Bound storage and fence any DB
+            // result that could have missed a tombstone during reclamation.
             if (revokedSessions_.size() >= kMaxEntries) {
-                std::erase_if(revokedSessions_, [now](const auto& entry) {
-                    return entry.second <= now;
-                });
-                if (revokedSessions_.size() >= kMaxEntries) {
-                    ++invalidation_;
-                    revokedSessions_.erase(revokedSessions_.begin());
-                }
+                ++invalidation_;
+                revokedSessions_.clear();
             }
-            revokedSessions_.insert_or_assign(id, now + kTombstoneTtl);
+            revokedSessions_.emplace(targetId);
         }
     }
 
-    [[nodiscard]] std::uint64_t epochFor(std::string_view userId) const {
-        const auto found = userEpochs_.find(std::string(userId));
-        return found == userEpochs_.end() ? globalEpoch_ : found->second;
+    [[nodiscard]] bool isKnownRevoked(std::string_view sessionId, std::uint64_t authEpoch) const {
+        return (authEpoch != 0 && authEpoch != globalEpoch_) || revokedSessions_.contains(sessionId);
     }
 
-    [[nodiscard]] bool isKnownRevoked(std::string_view userId, std::string_view sessionId, std::uint64_t authEpoch) const {
-        if (!sessionId.empty()) {
-            if (const auto found = revokedSessions_.find(std::string(sessionId));
-                found != revokedSessions_.end() && Clock::now() < found->second) {
-                return true;
-            }
-        }
-        if (authEpoch != 0 && epochFor(userId) != authEpoch) {
-            return true;
-        }
-        return false;
-    }
-
-    [[nodiscard]] std::optional<std::uint64_t> lookupVerified(
-        std::string_view sessionId,
-        std::string_view userId,
-        std::int64_t tokenVersion
-    ) {
-        if (sessionId.empty()) {
-            return std::nullopt;
-        }
-        const auto now = Clock::now();
-        if (const auto revoked = revokedSessions_.find(std::string(sessionId)); revoked != revokedSessions_.end()) {
-            if (now < revoked->second) {
-                return std::nullopt;
-            }
-            revokedSessions_.erase(revoked);
-        }
-        const auto found = sessions_.find(std::string(sessionId));
-        if (found == sessions_.end()) {
-            return std::nullopt;
-        }
-        if (now >= found->second.expiresAt ||
-            found->second.userId != userId ||
-            found->second.tokenVersion != tokenVersion) {
-            sessions_.erase(found);
-            return std::nullopt;
-        }
-        return epochFor(userId);
-    }
-
-    // 仅接受同一验证窗口内的 DB 结果；包括重连时清缓存及挂起期间到达的撤销。
-    [[nodiscard]] bool storeVerified(const Verification& check, std::string_view sessionId, std::string_view userId, std::int64_t tokenVersion, Clock::duration remaining) {
-        const auto expiresAt = check.started + (std::min)(Clock::duration(kCacheTtl), remaining);
-        if (check.invalidation != invalidation_ || isKnownRevoked(userId, sessionId, check.userEpoch) || Clock::now() >= expiresAt) {
-            return false;
-        }
-        if (sessions_.size() >= kMaxEntries) {
-            sessions_.clear();
-        }
-        sessions_.insert_or_assign(std::string(sessionId), Entry{ std::string(userId), tokenVersion, expiresAt });
-        return true;
+    [[nodiscard]] bool needsRecheck(Verification check) const {
+        return check.invalidation != invalidation_;
     }
 
   private:
-    struct Entry final {
-        std::string userId;
-        std::int64_t tokenVersion{};
-        Clock::time_point expiresAt{};
-    };
-
-    std::uint64_t sequence_{ 1 };
-    std::uint64_t invalidation_{};
     std::uint64_t globalEpoch_{ 1 };
-    std::unordered_map<std::string, std::uint64_t> userEpochs_;
-    std::unordered_map<std::string, Entry> sessions_;
-    std::unordered_map<std::string, Clock::time_point> revokedSessions_;
+    std::uint64_t invalidation_{};
+    std::set<std::string, std::less<>> revokedSessions_;
 };
 
 class AuthTokenService final {
@@ -487,8 +413,8 @@ class AuthService final {
     static ruvia::task<AuthUserInfoDto> current(ruvia::context& c, std::string_view userId);
     static ruvia::task<AuthUserInfoDto> current(service::middleware::RequestContext& c, std::string_view userId);
 
-    static ruvia::task<void> revokeUserSessions(ruvia::db_transaction& tx, service::common::UuidV7State& state, std::string_view userId);
-    static void invalidateLocal(ruvia::context& c, std::string_view kind, std::string_view targetId);
+    static ruvia::task<std::vector<std::string>> revokeUserSessions(ruvia::db_transaction& tx, service::common::UuidV7State& state, std::string_view userId);
+    static void invalidateLocal(ruvia::context& c, std::span<const std::string> sessionIds);
 };
 
 } // namespace service::auth

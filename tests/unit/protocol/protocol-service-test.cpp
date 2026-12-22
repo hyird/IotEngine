@@ -10,7 +10,9 @@
 
 #include <ruvia/model_json.h>
 
-#include "service/common/http.h"
+#include "service/common/http/http.h"
+#include "service/features/collector/mqtt/mqtt.protocol.h"
+#include "service/features/derived/derived.protocol.h"
 #include "service/modules/protocol/protocol.service.h"
 
 namespace {
@@ -50,7 +52,7 @@ void check(const ConfigCase& item) {
     const auto& text = item.config;
     const auto config = ruvia::json_value::parse(text).value();
     const auto actual = outcome([&] {
-        ProtocolService::validateConfig(item.protocol, config, item.complete);
+        ProtocolService::validateConfig(service::collector::mqtt::reportPort(), item.protocol, config, item.complete);
     });
     require(actual == item.expected, item.protocol + (item.complete ? " create " : " patch ") + text + " => " + actual.value_or("accepted") + ", expected " + item.expected.value_or("accepted"));
 }
@@ -87,6 +89,7 @@ void testCommonFields() {
              { "SL651", R"({"parameters":[{"name":"a"}]})", false, "固有属性定义须为数组" },
              { "SL651", R"({"parameters":[{"name":"a","dataType":"INT"}]})", false, "固有属性类型无效" },
              { "SL651", R"({"parameters":[{"name":" a","dataType":"STRING"}]})", false, "固有属性名须唯一且为 1–100 字节，不能有首尾空格" },
+             { "SL651", R"({"parameters":[{"name":"a","dataType":"STRING"},{"name":"a","dataType":"JSON"}]})", false, "固有属性名须唯一且为 1–100 字节，不能有首尾空格" },
              { "SL651", R"({"parameters":[{"name":"a","dataType":"STRING"}],"unknownField":{"kept":true}})", false, kAccepted },
              // 顶层重复键以最后一次出现为准；parameters 仍按整体公共契约解析，重复即无效。
              { "SL651", R"({"storagePolicy":"daily","storagePolicy":"report"})", false, kAccepted },
@@ -482,7 +485,7 @@ std::string derivedPoint(std::string_view id = kDerived, std::string_view inputI
 void checkDerived(const std::string& config, const std::optional<std::string>& expected) {
     const auto value = ruvia::json_value::parse(config).value();
     const auto actual = outcome([&] {
-        (void)ProtocolService::validateDerivedPoints(value);
+        (void)ProtocolService::validateDerivedPoints(service::derived::pointPort(), value);
     });
     require(actual == expected, "derived " + config + " => " + actual.value_or("accepted") + ", expected " + expected.value_or("accepted"));
 }
@@ -506,10 +509,10 @@ void testDerivedPoints() {
         // 独立解析拥有输入，后续校验不依赖原文分配器。
         const auto acceptedText = derivedConfig(point);
         const auto accepted = ruvia::json_value::parse(acceptedText).value();
-        require(ProtocolService::validateDerivedPoints(accepted), "configured derived points must be reported");
+        require(ProtocolService::validateDerivedPoints(service::derived::pointPort(), accepted), "configured derived points must be reported");
         const std::string emptyText = R"({"registers":[]})";
         const auto empty = ruvia::json_value::parse(emptyText).value();
-        require(!ProtocolService::validateDerivedPoints(empty), "configuration without derived points must not require edge support");
+        require(!ProtocolService::validateDerivedPoints(service::derived::pointPort(), empty), "configuration without derived points must not require edge support");
     }
     {
         const std::string deviceText = R"({"derivedPoints":[)" + derivedPoint(kDerived, kPoint) + "]}";
@@ -517,11 +520,11 @@ void testDerivedPoints() {
         const std::string ioText = R"({"points":[{"id":")" + std::string(kPoint) + R"("}]})";
         const auto device = ruvia::json_value::parse(deviceText).value();
         const std::array sources{ ruvia::json_value::parse(protocolText).value(), ruvia::json_value::parse(ioText).value() };
-        require(ProtocolService::validateDerivedPoints(device, sources), "device-level derived point must resolve an IO point from another source");
+        require(ProtocolService::validateDerivedPoints(service::derived::pointPort(), device, sources), "device-level derived point must resolve an IO point from another source");
         const std::string conflictingText = R"({"points":[{"id":")" + std::string(kPhysical) + R"("}]})";
         const std::array conflictingSources{ ruvia::json_value::parse(protocolText).value(), ruvia::json_value::parse(conflictingText).value() };
         const auto conflict = outcome([&] {
-            (void)ProtocolService::validateDerivedPoints(device, conflictingSources);
+            (void)ProtocolService::validateDerivedPoints(service::derived::pointPort(), device, conflictingSources);
         });
         require(conflict == "不同采集来源的点位标识不能重复", "duplicate source ids must be rejected by protocol validation");
     }

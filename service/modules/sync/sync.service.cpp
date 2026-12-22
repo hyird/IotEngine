@@ -21,13 +21,13 @@
 #include <ruvia/model_json.h>
 #include <ruvia/redis_executor.h>
 
-#include "service/common/advisory_lock.h"
-#include "service/common/http.h"
+#include "service/common/database/advisory_lock.h"
+#include "service/common/http/http.h"
 #include "service/common/messaging/envelope.h"
 #include "service/common/sync/sync.port.h"
 #include "service/common/telemetry/telemetry.message.h"
-#include "service/common/timestamp.h"
-#include "service/common/uuid.h"
+#include "service/common/types/timestamp.h"
+#include "service/common/types/uuid.h"
 #include "service/modules/command/command.tables.entity.h"
 #include "service/modules/device/device.error.h"
 #include "service/modules/device/device.service.h"

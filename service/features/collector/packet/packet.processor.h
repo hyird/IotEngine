@@ -14,8 +14,8 @@
 #include <ruvia/task.h>
 
 #include "service/common/messaging/envelope.h"
-#include "service/common/redis_scope.h"
-#include "service/common/uuid.h"
+#include "service/common/messaging/redis_scope.h"
+#include "service/common/types/uuid.h"
 #include "service/features/collector/engine/engine.types.h"
 #include "service/features/packet_log/packet_log.types.h"
 

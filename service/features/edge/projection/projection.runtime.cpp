@@ -4,6 +4,7 @@
 
 #include "service/common/edge/edge.message.h"
 #include "service/features/edge/acquisition/acquisition.processor.h"
+#include "service/features/edge/stream.protocol.h"
 
 namespace service::edge::projection {
 
@@ -311,13 +312,13 @@ auto ProjectionRuntime::projectBatch(ruvia::web_worker_context& context, ReadSet
             co_return false;
         }
         const auto kind = message.get("kind");
-        if (kind == service::message::edge::projector_stream::kMetadataKind) {
+        if (kind == service::edge::projector_stream::kMetadataKind) {
             const auto nodeId = message.get("node_id");
             if (!nodeId.empty()) {
                 cancelDerivedExpiries(nodeId);
                 co_await ProjectionService::refreshMetadata(context, state_, nodeId);
             }
-        } else if (kind == service::message::edge::projector_stream::kIngressKind) {
+        } else if (kind == service::edge::projector_stream::kIngressKind) {
             co_await ProjectionService::project(context, state_, message.get("wire"), message.get("received_at_ms"), projected);
         }
     }

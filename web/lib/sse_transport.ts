@@ -7,6 +7,26 @@ export type SseTarget = string | { path: string; scope?: Record<string, unknown>
 
 const SCOPE_RECONNECT = Symbol('sse-scope-reconnect');
 
+// SSE envelopes carry the service code, not the HTTP status of the failed query.
+function eventStatus(code: number) {
+    switch (code) {
+        case 11004:
+        case 11005:
+        case 11006:
+            return 401;
+        case 10004:
+            return 500;
+        case 10008:
+            return 502;
+        case 10009:
+            return 503;
+        case 10010:
+            return 504;
+        default:
+            return 403;
+    }
+}
+
 function normalizeScope(scope: Record<string, unknown>): Record<string, unknown> {
     const entries = Object.entries(scope)
         .filter(([, value]) => value !== undefined)
@@ -102,16 +122,20 @@ export class SseTransport implements LiveTransport<SseTarget> {
                 source.context = nextContext;
                 source.desired = mergeScope(targets.length ? targets : [target]);
                 const { attempt } = source;
-                if (
-                    !attempt ||
-                    attempt.controller.signal.aborted ||
-                    attempt.updating ||
-                    attempt.synced.key === source.desired.key
-                )
-                    return;
-                void this.flushScope(source, attempt, sink);
+                if (!attempt || attempt.controller.signal.aborted || attempt.updating) return;
+                this.syncScope(source, attempt, sink);
             },
         };
+    }
+
+    private syncScope(source: SseSource, attempt: SseAttempt, sink: LiveSink) {
+        if (attempt.synced.key === source.desired.key) {
+            // Overlapping targets can produce the same merged query without a
+            // matching baseline. An identical PUT would not trigger a snapshot.
+            if (source.context.needsSnapshot) attempt.controller.abort(SCOPE_RECONNECT);
+            return;
+        }
+        void this.flushScope(source, attempt, sink);
     }
 
     private async flushScope(source: SseSource, attempt: SseAttempt, sink: LiveSink) {
@@ -120,53 +144,50 @@ export class SseTransport implements LiveTransport<SseTarget> {
             controller.abort(SCOPE_RECONNECT);
             return;
         }
+        const { context, desired } = source;
         attempt.updating = true;
         try {
             const url = `${source.path}/${encodeURIComponent(sessionId)}`;
-            do {
-                const desired = source.desired;
-                const payload = { ...desired.scope };
-                for (const key of Object.keys(attempt.synced.scope)) {
-                    if (!Object.hasOwn(desired.scope, key)) payload[key] = null;
-                }
-                const response = await this.options.fetch(url, {
-                    method: 'PUT',
-                    headers: {
-                        'Content-Type': 'application/json',
-                        Authorization: `Bearer ${source.context.token}`,
-                    },
-                    body: JSON.stringify(payload),
-                    signal: AbortSignal.any([controller.signal, AbortSignal.timeout(30000)]),
-                });
-                if (controller.signal.aborted) return;
-                if (response.status === 404) {
-                    controller.abort(SCOPE_RECONNECT);
-                    return;
-                }
-                if (!response.ok) {
-                    const error = await response.json().catch(() => ({}));
-                    const message =
-                        response.status === 401 ? '实时订阅认证已失效' : '更新实时订阅范围失败';
-                    throw new HttpRequestError(
-                        error.message ?? message,
-                        response.status,
-                        error.code
-                    );
-                }
-                // A release during the PUT may have restored the pre-request scope.
-                // Compare the latest intent against what the server just acknowledged.
-                attempt.synced = desired;
-            } while (attempt.synced.key !== source.desired.key);
+            const payload = { ...desired.scope };
+            for (const key of Object.keys(attempt.synced.scope)) {
+                if (!Object.hasOwn(desired.scope, key)) payload[key] = null;
+            }
+            context.scopeSent?.();
+            const response = await this.options.fetch(url, {
+                method: 'PUT',
+                headers: {
+                    'Content-Type': 'application/json',
+                    Authorization: `Bearer ${context.token}`,
+                },
+                body: JSON.stringify(payload),
+                signal: AbortSignal.any([controller.signal, AbortSignal.timeout(30000)]),
+            });
+            if (controller.signal.aborted) return;
+            if (response.status === 404) {
+                controller.abort(SCOPE_RECONNECT);
+                return;
+            }
+            if (!response.ok) {
+                const error = await response.json().catch(() => ({}));
+                const message =
+                    response.status === 401 ? '实时订阅认证已失效' : '更新实时订阅范围失败';
+                throw new HttpRequestError(error.message ?? message, response.status, error.code);
+            }
+            attempt.synced = desired;
         } catch (failure) {
             if (controller.signal.aborted) return;
             if (failure instanceof HttpRequestError && failure.status < 500) {
                 sink.fail(failure, failure.status === 401);
                 return;
             }
-            controller.abort(SCOPE_RECONNECT);
+            // A failed PUT needs the same bounded backoff as a failed GET.
+            controller.abort(failure);
+            return;
         } finally {
             attempt.updating = false;
         }
+        // Reconcile only newer intents against the selection just acknowledged.
+        if (context !== source.context) this.syncScope(source, attempt, sink);
     }
 
     private async receive(source: SseSource, sink: LiveSink, stopSignal: AbortSignal) {
@@ -182,9 +203,11 @@ export class SseTransport implements LiveTransport<SseTarget> {
                 updating: false,
             };
             source.attempt = attempt;
+            let failedChannel: string | undefined;
             try {
                 const url = queryUrl(source.path, attempt.synced.scope);
                 const { context } = source;
+                context.scopeSent?.();
                 const response = await this.options.fetch(url, {
                     headers: {
                         Accept: 'text/event-stream',
@@ -225,9 +248,15 @@ export class SseTransport implements LiveTransport<SseTarget> {
                         if (result.code !== 0 || event.event === 'error') {
                             const error = new HttpRequestError(
                                 result.message ?? '实时订阅已中断',
-                                result.code === 11005 ? 401 : result.code === 10004 ? 500 : 403,
+                                eventStatus(result.code),
                                 result.code
                             );
+                            // The server may continue with deltas against its old collection.
+                            // Stop this reader and recover from a full authorized GET instead.
+                            if (error.status >= 500 || error.status === 401) {
+                                if (event.event !== 'error') failedChannel = event.event;
+                                throw error;
+                            }
                             if (event.event === 'error' || event.event === 'snapshot') throw error;
                             sink.reject(event.event, error);
                             return;
@@ -238,14 +267,7 @@ export class SseTransport implements LiveTransport<SseTarget> {
                     },
                     attemptController.signal
                 );
-                if (stopSignal.aborted) return;
-                if (
-                    attemptController.signal.aborted &&
-                    attemptController.signal.reason === SCOPE_RECONNECT
-                ) {
-                    failures = 0;
-                    continue;
-                }
+                attemptController.signal.throwIfAborted();
                 throw new Error('实时连接已断开');
             } catch (failure) {
                 if (stopSignal.aborted) return;
@@ -260,7 +282,7 @@ export class SseTransport implements LiveTransport<SseTarget> {
                 attemptController.abort();
                 const error = failure instanceof Error ? failure : new Error(String(failure));
                 if (error instanceof HttpRequestError && error.status === 401) {
-                    sink.fail(error, true);
+                    sink.fail(error, true, failedChannel);
                     return;
                 }
                 if (
@@ -276,7 +298,7 @@ export class SseTransport implements LiveTransport<SseTarget> {
                     sink.fail(error);
                     return;
                 }
-                sink.interrupted(error);
+                sink.interrupted(error, failedChannel);
                 try {
                     await (this.options.retryDelay ?? waitBeforeReconnect)(failures, stopSignal);
                 } catch {

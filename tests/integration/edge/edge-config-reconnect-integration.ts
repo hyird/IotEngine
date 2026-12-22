@@ -76,7 +76,6 @@ async function reconnect(
 ) {
     const node = uuid(),
         serial = imei();
-    const revision = desired.toString();
     const status = {
         config: {
             desiredVersion: Number(desired),
@@ -163,10 +162,11 @@ async function reconnect(
             };
         });
         await result;
-        const rows = await db`SELECT status,created_by FROM edge_config_revision
-            WHERE node_id=${node} AND revision=${revision}::bigint`;
+        const rows = await db`SELECT revision::text,status,created_by FROM edge_config_revision
+            WHERE node_id=${node}`;
         assert.equal(rows.length, Number(expectConfig));
         if (expectConfig) {
+            assert(BigInt(rows[0].revision) > desired, 'unverifiable legacy version was reused');
             assert.equal(rows[0].status, 'pending');
             assert.equal(rows[0].created_by, null);
         }
@@ -177,8 +177,10 @@ async function reconnect(
             `iot:edge:config:${node}`,
             `iot:edge:config-revision:${node}`,
             `iot:edge:config-delivery:${node}`,
+            `iot:edge:config-generation:${node}`,
             `iot:edge:metadata:${node}`,
         ]);
+        await db`DELETE FROM outbox_event WHERE aggregate_id=${node} AND event_type='edge.snapshot'`;
         await db`DELETE FROM edge_config_revision WHERE node_id=${node}`;
         await db`DELETE FROM edge_node WHERE id=${node}`;
     }
@@ -242,6 +244,20 @@ async function recoverCommittedSnapshot() {
         );
         assert.equal(Number(await redis.send('EXISTS', [`iot:edge:config:${other}`])), 0);
 
+        // Before the migration, an unacknowledged empty event could be the
+        // only surviving copy of the frames. Recover it after Redis data loss.
+        await db.begin(async (tx) => {
+            await tx`UPDATE outbox_event e SET payload=(e.payload-'generation') ||
+                jsonb_build_object('emptySnapshot',r.empty_snapshot::text)
+                FROM edge_config_revision r WHERE e.id=${event} AND r.node_id=${node}
+                AND r.revision=${saved.revision}::bigint`;
+            await tx`UPDATE edge_config_revision SET empty_snapshot=NULL WHERE node_id=${node}`;
+        });
+        await redis.send('DEL', [version, delivered, `iot:edge:config-generation:${node}`]);
+        await retry();
+        assert.equal(await redis.send('GET', [version]), saved.revision);
+        assert.equal(Number(await redis.send('LLEN', [queue])), 2);
+
         // Exercise a real business transaction as well. The synchronous error
         // must leave the deletion committed and its new revision recoverable.
         const channel = uuid();
@@ -281,11 +297,17 @@ async function recoverCommittedSnapshot() {
     } finally {
         await db`DELETE FROM outbox_event WHERE aggregate_id=${node} AND event_type='edge.snapshot'`;
         await db`DELETE FROM edge_node WHERE id IN (${node},${other})`;
-        await redis.send('DEL', [queue, version, delivered, `iot:edge:metadata:${node}`]);
+        await redis.send('DEL', [
+            queue,
+            version,
+            delivered,
+            `iot:edge:config-generation:${node}`,
+            `iot:edge:metadata:${node}`,
+        ]);
     }
 }
 
-async function repairSnapshots(initial: bigint) {
+async function repairSnapshots(legacy: bigint) {
     const node = uuid(),
         serial = imei(),
         model = uuid(),
@@ -399,13 +421,38 @@ async function repairSnapshots(initial: bigint) {
     try {
         const status = {
             config: {
-                desiredVersion: Number(initial),
-                activeVersion: Number(initial),
+                desiredVersion: Number(legacy),
+                activeVersion: Number(legacy),
                 state: 'applied',
             },
         };
         await db`INSERT INTO edge_node(id,platform_id,imei,enrollment_status,capability,status)
             VALUES(${node},${platform},${serial},'approved','{"deviceConfig":true}'::jsonb,${status}::jsonb)`;
+        await redis.send('SET', [`iot:edge:auth:${serial}`, `${node}|approved`]);
+        const bootstrap = await connect(0n);
+        await until(() => bootstrap.commits.length > 0, 'empty snapshot not sent');
+        const empty = bootstrap.commits[0];
+        assert(empty.revision > legacy);
+        const [before] = await db`SELECT sha256,item_count FROM edge_config_revision
+            WHERE node_id=${node} AND revision=${empty.revision.toString()}::bigint`;
+        assert.equal(before.item_count, 0);
+        assert.equal(before.sha256, empty.digest.toString('hex'));
+
+        const reset = await connect(empty.revision);
+        await reset.heartbeat(empty.revision, 11);
+        await reset.heartbeat(0n, 12);
+        await until(() => reset.commits.length > 0, 'heartbeat did not recover the empty config');
+        assert.deepEqual(
+            reset.commits,
+            [empty],
+            'unchanged heartbeat recovery created a new version'
+        );
+
+        // A fresh socket has no send cooldown. Complete capability projection
+        // before creating the first device, then report loss of the local config.
+        const firstDevice = await connect(empty.revision);
+        await firstDevice.heartbeat(empty.revision, 8);
+        assert.deepEqual(firstDevice.commits, []);
         const config = {
             storagePolicy: 'report',
             readInterval: 1,
@@ -431,15 +478,43 @@ async function repairSnapshots(initial: bigint) {
         };
         await db`INSERT INTO link(id,name,protocol,endpoint,status,execution,edge_node_id,created_by)
             VALUES(${link},${link},'Modbus',${endpoint}::jsonb,'enabled','edge',${node},${admin})`;
-        await db`INSERT INTO device(id,name,link_id,protocol_config_id,protocol_params,created_by)
-            VALUES(${device},${device},${link},${model},'{"device_code":"1","slave_id":1}'::jsonb,${admin})`;
-        await redis.send('SET', [`iot:edge:auth:${serial}`, `${node}|approved`]);
-
-        const bootstrap = await connect(0n);
-        await until(() => bootstrap.commits.length > 0, 'initial snapshot not sent');
-        const original = bootstrap.commits[0];
-        assert.equal(original.revision, initial);
-        bootstrap.send(33, Buffer.concat([field(1, original.revision), field(2, original.digest)]));
+        const writer = uuid();
+        await db.begin(async (tx) => {
+            await tx`INSERT INTO device(id,name,link_id,protocol_config_id,protocol_params,created_by)
+                VALUES(${device},${device},${link},${model},'{"device_code":"1","slave_id":1}'::jsonb,${admin})`;
+            await tx`INSERT INTO outbox_event(id,event_type,aggregate_type,aggregate_id,action,schema_version,payload,available_at)
+                VALUES(${writer},'edge.snapshot','edge_node',${node},'sync',1,${{ actorId: admin }}::jsonb,now()+interval '1 hour')`;
+        });
+        await firstDevice.heartbeat(0n, 9);
+        await until(() => firstDevice.commits.length > 0, 'heartbeat missed the first device');
+        const original = firstDevice.commits[0];
+        const initial = original.revision;
+        assert(initial > empty.revision, 'first device replaced an empty revision in place');
+        assert.notDeepEqual(original.digest, empty.digest);
+        await db`UPDATE outbox_event SET available_at=now() WHERE id=${writer}`;
+        await until(
+            async () =>
+                !!(await db`SELECT published_at FROM outbox_event WHERE id=${writer}`)[0]
+                    ?.published_at,
+            'delayed device event not acknowledged'
+        );
+        const [after] = await db`SELECT sha256,item_count FROM edge_config_revision
+            WHERE node_id=${node} AND revision=${empty.revision.toString()}::bigint`;
+        assert.deepEqual(after, before, 'empty snapshot changed on recovery');
+        // A version-only receipt from the empty configuration must not
+        // acknowledge the first device, even after its writer event catches up.
+        await firstDevice.heartbeat(empty.revision, 10);
+        assert.deepEqual(await configuration(initial), [
+            initial.toString(),
+            empty.revision.toString(),
+            'pending',
+            '',
+            'pending',
+        ]);
+        firstDevice.send(
+            33,
+            Buffer.concat([field(1, original.revision), field(2, original.digest)])
+        );
         await applied(original.revision);
         const [oldSnapshot] =
             await db`SELECT payload->>'epoch' AS epoch FROM edge_acquisition_snapshot
@@ -616,14 +691,171 @@ async function repairSnapshots(initial: bigint) {
             `iot:edge:config:${node}`,
             `iot:edge:config-revision:${node}`,
             `iot:edge:config-delivery:${node}`,
+            `iot:edge:config-generation:${node}`,
             `iot:edge:metadata:${node}`,
             deviceStatusKey,
         ]);
         await db`DELETE FROM device WHERE id=${device}`;
         await db`DELETE FROM link WHERE id=${link}`;
         await db`DELETE FROM protocol_config WHERE id=${model}`;
+        await db`DELETE FROM outbox_event WHERE aggregate_id=${node} AND event_type='edge.snapshot'`;
         await db`DELETE FROM edge_config_revision WHERE node_id=${node}`;
         await db`DELETE FROM edge_node WHERE id=${node}`;
+    }
+}
+
+async function projectorFeed() {
+    const streams = (await redis.send('SMEMBERS', ['iot:v3:edge:projector:streams'])) as string[];
+    const stream = streams.find((name) => /^iot:v3:edge:projector:[\da-f-]{36}:\d+$/.test(name));
+    assert(stream);
+    const [instance, worker] = stream.split(':').slice(-2);
+    const entries: string[] = [];
+    function add(
+        id: string,
+        epoch: number,
+        sequence: number,
+        ms: number,
+        tag: number,
+        payload: Buffer
+    ) {
+        const wire = Buffer.concat([
+            field(1, 6),
+            field(2, bytes(uuid())),
+            field(3, bytes(id)),
+            field(4, bytes(platform)),
+            field(5, epoch),
+            field(6, Date.now()),
+            field(8, sequence),
+            field(tag, payload),
+        ]);
+        entries.push(wire.toString('hex'), String(ms));
+    }
+    async function flush() {
+        const last = String(
+            await redis.send('EVAL', [
+                `local id
+            for i=1,#ARGV,2 do
+                local wire=ARGV[i]:gsub('..',function(pair) return string.char(tonumber(pair,16)) end)
+                id=redis.call('XADD',KEYS[1],'*','kind','ingress','wire',wire,'received_at_ms',ARGV[i+1])
+            end
+            redis.call('PUBLISH',KEYS[2],id)
+            return id`,
+                '2',
+                stream,
+                sharedChannel(redisUrl, `consumer:input:${stream}`),
+                ...entries,
+            ])
+        );
+        entries.length = 0;
+        await until(
+            async () =>
+                Number(
+                    await redis.send('EVAL', [
+                        "return #redis.call('XRANGE',KEYS[1],ARGV[1],ARGV[1])",
+                        '1',
+                        stream,
+                        last,
+                    ])
+                ) === 0,
+            'projector did not acknowledge the ingress batch'
+        );
+    }
+    return { add, flush, instance, worker };
+}
+
+async function recoverCapability() {
+    const { add, flush, instance, worker } = await projectorFeed();
+    const node = uuid();
+    const event = uuid();
+    const session = `iot:edge:session:${node}`;
+    const queue = `iot:edge:config:${node}`;
+    const version = `iot:edge:config-revision:${node}`;
+    const delivered = `iot:edge:config-delivery:${node}`;
+    const received = Date.now();
+    const frames = () =>
+        redis.send('EVAL', [
+            `local frames=redis.call('LRANGE',KEYS[1],0,-1)
+         for i,wire in ipairs(frames) do frames[i]=redis.sha1hex(wire) end
+         return frames`,
+            '1',
+            queue,
+        ]) as Promise<string[]>;
+    const published = async (id: string) =>
+        !!(await db`SELECT published_at FROM outbox_event WHERE id=${id}`)[0]?.published_at;
+    const requests = () => db`SELECT id,attempts,last_error,published_at FROM outbox_event
+        WHERE event_type='edge.snapshot' AND aggregate_id=${node} AND id<>${event}`;
+    async function report(epoch: number) {
+        await redis.send('SET', [session, `${epoch}|${worker}|${instance}`, 'EX', '60']);
+        add(node, epoch, 2, received + epoch, 26, Buffer.alloc(0));
+        await flush();
+    }
+    try {
+        await db`INSERT INTO edge_node(id,platform_id,imei,enrollment_status,capability)
+            VALUES(${node},${platform},${imei()},'approved','{"deviceConfig":true}'::jsonb)`;
+        await db`INSERT INTO outbox_event(id,event_type,aggregate_type,aggregate_id,action,schema_version,payload)
+            VALUES(${event},'edge.snapshot','edge_node',${node},'sync',1,${{ actorId: admin }}::jsonb)`;
+        await until(() => published(event), 'empty snapshot not published');
+        const original = await frames();
+        assert.equal(original.length, 2);
+        const revision = await redis.send('GET', [version]);
+        assert(revision);
+
+        // A wrong-type queue fails delivery after the report and event commit.
+        // Both Stream redelivery and an explicit duplicate must leave just one request.
+        await redis.send('SET', [queue, 'blocked']);
+        await report(41);
+        await report(41);
+        await until(
+            async () => (await requests()).some((row) => row.attempts > 0 && row.last_error),
+            'failed report did not reach outbox recovery'
+        );
+        const pending = await requests();
+        assert.equal(pending.length, 1, 'one report produced multiple retries');
+        assert.equal(pending[0].published_at, null);
+        assert.equal(await redis.send('GET', [queue]), 'blocked');
+        const first = pending[0].id;
+        await redis.send('DEL', [queue]);
+        await until(() => published(first), 'report recovery was not delivered');
+        assert.equal(await redis.send('GET', [delivered]), first);
+        assert.deepEqual(await frames(), original, 'replay regenerated empty frames');
+
+        // A new connection must restart from ConfigBegin. A late retry of the
+        // previous connection must leave only this connection's ConfigCommit.
+        await redis.send('LPOP', [queue]);
+        await report(42);
+        const second = await redis.send('GET', [delivered]);
+        assert(second && second !== first && second !== event);
+        assert.equal((await requests()).length, 2);
+        assert.equal(await redis.send('GET', [version]), revision);
+        assert.deepEqual(await frames(), original);
+        await redis.send('LPOP', [queue]);
+        await db`UPDATE outbox_event SET published_at=NULL,available_at=now() WHERE id=${first}`;
+        await until(() => published(first), 'old request was not retired');
+        assert.equal(await redis.send('GET', [delivered]), second);
+        assert.deepEqual(await frames(), original.slice(1), 'old replay rewound a partial drain');
+        await report(42);
+        assert.deepEqual(await frames(), original.slice(1), 'duplicate report restarted delivery');
+        assert.equal((await requests()).length, 2);
+
+        // A legacy revision whose original event was already pruned cannot
+        // prove its acquisition epoch. Restore under a new revision instead.
+        await db`DELETE FROM outbox_event WHERE aggregate_id=${node} AND event_type='edge.snapshot'`;
+        await db`UPDATE edge_config_revision SET empty_snapshot=NULL WHERE node_id=${node}`;
+        await report(43);
+        const replacement = await redis.send('GET', [version]);
+        assert(BigInt(String(replacement)) > BigInt(String(revision)));
+        assert.equal((await frames()).length, 2);
+    } finally {
+        await db`DELETE FROM outbox_event WHERE aggregate_id=${node} AND event_type='edge.snapshot'`;
+        await db`DELETE FROM edge_node WHERE id=${node}`;
+        await redis.send('DEL', [
+            session,
+            queue,
+            version,
+            delivered,
+            `iot:edge:config-generation:${node}`,
+            `iot:edge:metadata:${node}`,
+        ]);
     }
 }
 
@@ -637,10 +869,7 @@ async function replayBacklog() {
     const network = '00000000-0000-7000-8000-000000000004';
     const key = crypto.getRandomValues(Buffer.alloc(32)).toString('base64');
     const session = `iot:edge:session:${node}`;
-    const streams = (await redis.send('SMEMBERS', ['iot:v3:edge:projector:streams'])) as string[];
-    const stream = streams.find((name) => /^iot:v3:edge:projector:[\da-f-]{36}:\d+$/.test(name));
-    assert(stream);
-    const [instance, worker] = stream.split(':').slice(-2);
+    const { add, flush, instance, worker } = await projectorFeed();
     const received = Date.UTC(2024, 0, 31, 23, 59, 59);
     const vpn = field(6, Buffer.concat([field(1, 1), field(4, key)]));
     const stable = [
@@ -696,57 +925,6 @@ async function replayBacklog() {
         field(5, 42),
         field(24, Buffer.concat([field(1, 200), field(2, 300), field(3, 1000), field(4, 1)])),
     ]);
-    const entries: string[] = [];
-    function add(
-        id: string,
-        epoch: number,
-        sequence: number,
-        ms: number,
-        tag: number,
-        payload: Buffer
-    ) {
-        const wire = Buffer.concat([
-            field(1, 6),
-            field(2, bytes(uuid())),
-            field(3, bytes(id)),
-            field(4, bytes(platform)),
-            field(5, epoch),
-            field(6, Date.now()),
-            field(8, sequence),
-            field(tag, payload),
-        ]);
-        entries.push(wire.toString('hex'), String(ms));
-    }
-    async function flush() {
-        const last = String(
-            await redis.send('EVAL', [
-                `local id
-            for i=1,#ARGV,2 do
-                local wire=ARGV[i]:gsub('..',function(pair) return string.char(tonumber(pair,16)) end)
-                id=redis.call('XADD',KEYS[1],'*','kind','ingress','wire',wire,'received_at_ms',ARGV[i+1])
-            end
-            redis.call('PUBLISH',KEYS[2],id)
-            return id`,
-                '2',
-                stream,
-                sharedChannel(redisUrl, `consumer:input:${stream}`),
-                ...entries,
-            ])
-        );
-        entries.length = 0;
-        await until(
-            async () =>
-                Number(
-                    await redis.send('EVAL', [
-                        "return #redis.call('XRANGE',KEYS[1],ARGV[1],ARGV[1])",
-                        '1',
-                        stream,
-                        last,
-                    ])
-                ) === 0,
-            'projector did not acknowledge the ingress batch'
-        );
-    }
     async function inventory() {
         const [row] = await db`SELECT capability,updated_at::text AS updated,
             (SELECT jsonb_object_agg(i.name,to_jsonb(i) || jsonb_build_object('version',i.xmin::text))
@@ -913,6 +1091,7 @@ try {
     await reconnect(0n, revision, false, false);
     await recoverCommittedSnapshot();
     await repairSnapshots(revision);
+    await recoverCapability();
     await replayBacklog();
     console.log(
         'PASS configuration receipts, heartbeat fallback and epoch repair for applied and rejected snapshots'

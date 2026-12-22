@@ -17,12 +17,12 @@
 #include <ruvia/model_json.h>
 #include <ruvia/redis_executor.h>
 
-#include "service/common/database.h"
+#include "service/common/database/expression.h"
 #include "service/common/edge/edge.message.h"
 #include "service/common/messaging/envelope.h"
-#include "service/common/uuid.h"
+#include "service/common/types/uuid.h"
 #include "service/common/vpn/vpn.message.h"
-#include "service/common/worker.h"
+#include "service/common/worker/identity.h"
 #include "service/features/edge/edge.processor.h"
 #include "service/features/edge/gateway/gateway.types.h"
 #include "service/features/edge/task_result/task_result.entity.h"

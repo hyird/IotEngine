@@ -7,7 +7,7 @@
 
 #include "service/common/access/access.message.h"
 #include "service/common/configuration/configuration.message.h"
-#include "service/common/timestamp.h"
+#include "service/common/types/timestamp.h"
 #include "service/features/access/access.processor.h"
 #include "service/features/access/access.runtime.h"
 #include "service/features/access/access.transport.h"
@@ -38,7 +38,7 @@ int main() {
         require(service::utils::sha256Hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "SHA-256 contract changed");
         require(service::utils::hmacSha256Hex("key", "The quick brown fox jumps over the lazy dog") == "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8", "HMAC-SHA256 contract changed");
         require(service::utils::jsonQuoted("a\n\"b") == "\"a\\n\\\"b\"", "JSON escaping contract changed");
-        require(service::message::webhookEnvelope("device.data.reported", "1970-01-01T00:00:00Z", "delivery-1", R"({"device":{"id":"device-1"},"points":[]})") == R"({"event":"device.data.reported","time":"1970-01-01T00:00:00Z","deliveryId":"delivery-1","data":{"device":{"id":"device-1"},"points":[]}})", "Webhook envelope contract changed");
+        require(service::access::delivery::webhookEnvelope("device.data.reported", "1970-01-01T00:00:00Z", "delivery-1", R"({"device":{"id":"device-1"},"points":[]})") == R"({"event":"device.data.reported","time":"1970-01-01T00:00:00Z","deliveryId":"delivery-1","data":{"device":{"id":"device-1"},"points":[]}})", "Webhook envelope contract changed");
         require(service::common::utcTimestampFromMilliseconds(0) == "1970-01-01T00:00:00Z", "UTC timestamp contract changed");
         require(service::common::utcTimestampFromMilliseconds(999) == "1970-01-01T00:00:00Z", "UTC timestamp must use seconds precision");
         require(service::common::utcTimestampFromMilliseconds(-1) == "1969-12-31T23:59:59Z", "UTC timestamp must floor negative milliseconds");

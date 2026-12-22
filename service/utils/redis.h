@@ -21,7 +21,7 @@
 #include <ruvia/task.h>
 
 #include "service/common/messaging/envelope.h"
-#include "service/common/redis_scope.h"
+#include "service/common/messaging/redis_scope.h"
 #include "service/utils/log.h"
 #include "service/utils/worker_task.h"
 

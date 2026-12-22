@@ -12,7 +12,7 @@
 #include <ruvia/binary_text_encoding.h>
 #include <ruvia/decimal_text.h>
 
-#include "service/common/timestamp.h"
+#include "service/common/types/timestamp.h"
 #include "service/utils/json.h"
 
 namespace service::utils {

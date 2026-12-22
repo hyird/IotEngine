@@ -13,7 +13,7 @@
 #include <ruvia/stop_token.h>
 #include <ruvia/worker_pool.h>
 
-#include "service/common/redis_scope.h"
+#include "service/common/messaging/redis_scope.h"
 #include "service/modules/edge_node/edge_node.service.h"
 
 namespace {

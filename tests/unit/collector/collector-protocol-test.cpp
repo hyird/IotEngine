@@ -39,11 +39,11 @@
 #include "service/common/configuration/configuration.message.h"
 #include "service/common/edge/edge.message.h"
 #include "service/common/messaging/envelope.h"
+#include "service/common/messaging/redis_scope.h"
 #include "service/common/observability/observability.message.h"
-#include "service/common/redis_scope.h"
 #include "service/common/telemetry/telemetry.message.h"
-#include "service/common/uuid.h"
-#include "service/common/worker.h"
+#include "service/common/types/uuid.h"
+#include "service/common/worker/identity.h"
 #include "service/features/access/access.entity.h"
 #include "service/features/access/access.processor.h"
 #include "service/features/alert/alert.processor.h"
@@ -71,6 +71,7 @@
 #include "service/features/edge/acquisition/acquisition.protocol.h"
 #include "service/features/edge/edge.processor.h"
 #include "service/features/edge/session/session.processor.h"
+#include "service/features/edge/stream.protocol.h"
 #include "service/features/messaging/messaging.transport.h"
 #include "service/features/packet_log/packet_log.transport.h"
 #include "service/features/telemetry/latest/latest.processor.h"
@@ -628,19 +629,19 @@ void testCommandOutcomeDomain() {
         std::string_view readbackFailure;
     };
 
-    require(service::message::command::collectorResultState(true, "write_ack_missing") == "UNKNOWN", "a missing write ACK was overridden by a success flag");
+    require(service::command::collectorResultState(true, "write_ack_missing") == "UNKNOWN", "a missing write ACK was overridden by a success flag");
     constexpr ProtocolFailure failures[]{
         { "FINS", "polling_write_result_unknown", "polling_readback_timeout" },
         { "S7", "write_ack_missing:s7_readback_timeout", "s7_readback_timeout" },
         { "Modbus", "write_ack_missing:modbus_readback_timeout", "modbus_readback_timeout" },
     };
     for (const auto& failure : failures) {
-        require(service::message::command::collectorResultState(false, failure.lostAck) == "UNKNOWN" && !service::message::command::retryableFailure(failure.lostAck), failure.protocol.data());
-        require(service::message::command::collectorResultState(false, failure.readbackFailure) == "UNKNOWN" && !service::message::command::retryableFailure(failure.readbackFailure), failure.protocol.data());
+        require(service::command::collectorResultState(false, failure.lostAck) == "UNKNOWN" && !service::collector::retryableFailure(failure.lostAck), failure.protocol.data());
+        require(service::command::collectorResultState(false, failure.readbackFailure) == "UNKNOWN" && !service::collector::retryableFailure(failure.readbackFailure), failure.protocol.data());
     }
-    require(service::message::command::collectorResultState(false, "s7_readback_mismatch") == "READBACK_MISMATCH", "a confirmed readback mismatch lost its distinct result state");
-    require(service::message::command::collectorResultState(false, "engine_device_offline") == "REJECTED" && service::message::command::collectorResultState(false, "dispatch_deadline_expired") == "REJECTED" && !service::message::command::retryableFailure("dispatch_deadline_expired") && service::message::command::expiredDispatchState(false) == "REJECTED" && service::message::command::expiredDispatchState(true) == "UNKNOWN", "definitely unsent and ambiguous command outcomes were conflated");
-    require(service::message::command::kResultAcceptingStatuses == std::array<std::string_view, 2>{ "DISPATCHING", "AWAITING_RESULT" }, "late command results may overwrite a terminal status");
+    require(service::command::collectorResultState(false, "s7_readback_mismatch") == "READBACK_MISMATCH", "a confirmed readback mismatch lost its distinct result state");
+    require(service::command::collectorResultState(false, "engine_device_offline") == "REJECTED" && service::command::collectorResultState(false, "dispatch_deadline_expired") == "REJECTED" && !service::collector::retryableFailure("dispatch_deadline_expired") && service::command::expiredDispatchState(false) == "REJECTED" && service::command::expiredDispatchState(true) == "UNKNOWN", "definitely unsent and ambiguous command outcomes were conflated");
+    require(service::command::kResultAcceptingStatuses == std::array<std::string_view, 2>{ "DISPATCHING", "AWAITING_RESULT" }, "late command results may overwrite a terminal status");
 }
 
 void testCapabilities() {
@@ -818,8 +819,8 @@ void testStationScopeAndInstanceIdentity() {
     }
     require(rejected, "normalized station address alias was silently accepted");
     require(service::message::commandStream(0, true, "instance-a") != service::message::commandStream(0, true, "instance-b"), "worker 0 aliases across instances");
-    require(service::message::command::collectorResultState(false, "response_timeout") == "UNKNOWN", "transport timeout was misrepresented as confirmed failure");
-    require(service::message::command::collectorResultState(false, "device_negative_ack: {\"code\":1}") == "FAILED", "explicit device rejection was not recorded as failure");
+    require(service::command::collectorResultState(false, "response_timeout") == "UNKNOWN", "transport timeout was misrepresented as confirmed failure");
+    require(service::command::collectorResultState(false, "device_negative_ack: {\"code\":1}") == "FAILED", "explicit device rejection was not recorded as failure");
     require(service::message::command::terminalState("UNKNOWN") && !service::message::command::terminalState("AWAITING_RESULT"), "command wait completion semantics are incorrect");
 }
 
@@ -1433,7 +1434,7 @@ void testModbus() {
     packet.payload = modbusReadResponse(6);
     actions = engine.consume(packet);
     const auto& lostAckResult = first(actions, collector::ProtocolActionKind::FailCommand);
-    require(lostAckResult.reason == "write_ack_missing" && service::message::command::collectorResultState(false, lostAckResult.reason) == "UNKNOWN" && !service::message::command::retryableFailure(lostAckResult.reason), "Modbus write with a missing ACK was marked successful or retried despite matching readback");
+    require(lostAckResult.reason == "write_ack_missing" && service::command::collectorResultState(false, lostAckResult.reason) == "UNKNOWN" && !service::collector::retryableFailure(lostAckResult.reason), "Modbus write with a missing ACK was marked successful or retried despite matching readback");
     rescheduledPoll(actions);
 
     actions = engine.execute("modbus-connection", { .id = "modbus-readback-timeout", .deviceId = "modbus-device", .deviceCode = "MODBUS-1", .kind = "write", .payload = modbusWrite(7), .readbackPayload = modbusRead(8), .expectedReadbackData = { 0x12, 0x34 } });
@@ -1442,7 +1443,7 @@ void testModbus() {
     const auto readbackDeadline = first(actions, collector::ProtocolActionKind::ScheduleDeadline).deadlineToken;
     actions = engine.deadline("modbus-connection", readbackDeadline);
     const auto& readbackFailure = first(actions, collector::ProtocolActionKind::FailCommand);
-    require(readbackFailure.reason == "modbus_readback_timeout" && service::message::command::collectorResultState(false, readbackFailure.reason) == "UNKNOWN" && !service::message::command::retryableFailure(readbackFailure.reason), "Modbus readback timeout after a confirmed write ACK was rejected or retried");
+    require(readbackFailure.reason == "modbus_readback_timeout" && service::command::collectorResultState(false, readbackFailure.reason) == "UNKNOWN" && !service::collector::retryableFailure(readbackFailure.reason), "Modbus readback timeout after a confirmed write ACK was rejected or retried");
 
     actions = engine.deadline("modbus-connection", pollToken);
     require(has(actions, collector::ProtocolActionKind::Send), "Modbus periodic poll was not generated by its session");
@@ -1954,7 +1955,7 @@ void testS7() {
     packet.payload = s7ReadResponse(2);
     actions = engine.consume(packet);
     const auto& lostAckResult = first(actions, collector::ProtocolActionKind::FailCommand);
-    require(lostAckResult.reason == "write_ack_missing" && service::message::command::collectorResultState(false, lostAckResult.reason) == "UNKNOWN" && !service::message::command::retryableFailure(lostAckResult.reason), "S7 write with a missing ACK was marked successful or retried despite matching readback");
+    require(lostAckResult.reason == "write_ack_missing" && service::command::collectorResultState(false, lostAckResult.reason) == "UNKNOWN" && !service::collector::retryableFailure(lostAckResult.reason), "S7 write with a missing ACK was marked successful or retried despite matching readback");
     rescheduledPoll(actions);
 
     actions = engine.execute("s7-connection", { .id = "s7-readback-timeout", .deviceId = "s7-device", .deviceCode = "S7-1", .kind = "write", .payload = s7WriteRequest(77), .readbackPayload = s7ReadRequest(78), .expectedReadbackData = { 0x12, 0x34 } });
@@ -1965,7 +1966,7 @@ void testS7() {
     const auto readbackDeadline = first(actions, collector::ProtocolActionKind::ScheduleDeadline).deadlineToken;
     actions = engine.deadline("s7-connection", readbackDeadline);
     const auto& readbackFailure = first(actions, collector::ProtocolActionKind::FailCommand);
-    require(readbackFailure.reason == "s7_readback_timeout" && service::message::command::collectorResultState(false, readbackFailure.reason) == "UNKNOWN" && !service::message::command::retryableFailure(readbackFailure.reason), "S7 readback timeout after a confirmed write ACK was rejected or retried");
+    require(readbackFailure.reason == "s7_readback_timeout" && service::command::collectorResultState(false, readbackFailure.reason) == "UNKNOWN" && !service::collector::retryableFailure(readbackFailure.reason), "S7 readback timeout after a confirmed write ACK was rejected or retried");
 
     actions = engine.deadline("s7-connection", pollToken);
     require(first(actions, collector::ProtocolActionKind::Send).bytes == expectedCotp, "S7 periodic poll did not open a fresh PLC session");
@@ -2405,17 +2406,22 @@ void testCollectorLeaseBatches() {
     });
 }
 
+ruvia::task<std::string> publishRuntime(const ruvia::redis_executor& redis, const collector::RuntimeSnapshot& snapshot, service::common::UuidV7State& uuidState) {
+    const auto expected = (co_await redis.get(service::message::projection::kRuntimePublicationKey)).value_or("");
+    co_return (co_await collector::config::project(redis, snapshot, uuidState, expected)).value();
+}
+
 void testRuntimeProjectionRejectsRedisErrors() {
     runRedisTest([](const ruvia::redis_executor& redis) -> ruvia::task<void> {
         service::common::UuidV7State uuidState;
         collector::RuntimeSnapshot snapshot;
-        const auto previous = co_await collector::config::project(redis, snapshot, uuidState);
+        const auto previous = co_await publishRuntime(redis, snapshot, uuidState);
         snapshot.links.push_back({ .id = "new-link" });
         for (const auto denied : { "-hset", "-set" }) {
             co_await redis.command<void>("ACL", "SETUSER", "default", denied);
             bool rejected = false;
             try {
-                (void)co_await collector::config::project(redis, snapshot, uuidState);
+                (void)co_await publishRuntime(redis, snapshot, uuidState);
             } catch (const ruvia::redis_error& error) {
                 rejected = error.code() == ruvia::backend_error_code::command_failed;
             }
@@ -2437,11 +2443,16 @@ void testRuntimeProjectionRefreshesPreviousGrace() {
         device.linkId = "link";
         device.elements = { { .configKey = "point", .id = "point", .name = "first" }, { .configKey = "point", .id = "point", .name = "second" } };
         snapshot.realtimeDevices.push_back({ .id = device.id, .points = { { "p1", "first", "V" }, { "p2", "second", "A" } } });
-        const auto previous = co_await config::project(redis, snapshot, uuidState);
-        require(co_await config::project(redis, snapshot, uuidState) == previous, "unchanged snapshot created a new version");
+        const auto previous = co_await publishRuntime(redis, snapshot, uuidState);
+        const auto oldPublication = (co_await redis.get(projection::kRuntimePublicationKey)).value();
+        require(co_await publishRuntime(redis, snapshot, uuidState) == previous, "unchanged snapshot created a new version");
+        snapshot.links.front().name = "stale";
+        require(!(co_await config::project(redis, snapshot, uuidState, oldPublication)) && co_await config::activeVersion(redis) == previous, "late snapshot replaced a newer unchanged publication");
         (void)co_await redis.zadd(projection::kRuntimeVersionsKey, 0, previous);
         snapshot.links.front().name = "updated";
-        const auto current = co_await config::project(redis, snapshot, uuidState);
+        const auto current = co_await publishRuntime(redis, snapshot, uuidState);
+        co_await config::eraseExpiredSnapshots(redis, service::message::utcNowMilliseconds() + config::kSnapshotGraceMilliseconds, previous);
+        require(co_await redis.exists(config::metadataKey(current)), "retirement using a stale pointer erased the active generation");
         const auto refreshed = co_await redis.zscore(projection::kRuntimeVersionsKey, previous);
         require(current != previous && refreshed && *refreshed > 0 && co_await config::activeVersion(redis) == current, "runtime projection did not restart the previous snapshot grace window");
         const auto loaded = co_await config::load(redis, previous);
@@ -2507,10 +2518,10 @@ void testRealtimeProjectionContract() {
             service::message::controlStream(worker, instance),
             service::message::deadLetterStream(worker, instance),
             service::message::worker_metrics::snapshotId(worker, instance),
-            service::message::edge::dispatch::stream(worker, instance),
-            service::message::edge::projector_stream::stream(worker, instance),
-            service::message::edge::projector_stream::leaseKey(worker, instance),
-            service::message::edge::projector_stream::ownerToken(worker, instance)
+            service::edge::dispatch::stream(worker, instance),
+            service::edge::projector_stream::stream(worker, instance),
+            service::edge::projector_stream::leaseKey(worker, instance),
+            service::edge::projector_stream::ownerToken(worker, instance)
         };
     };
     const auto keys = scopedKeys(2, "process-a");

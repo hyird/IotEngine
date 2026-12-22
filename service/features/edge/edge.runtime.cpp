@@ -3,6 +3,7 @@
 #include "service/common/live/live.port.h"
 #include "service/features/edge/edge.processor.h"
 #include "service/features/edge/session/session.processor.h"
+#include "service/features/edge/stream.protocol.h"
 #include "service/utils/consumer_notifications.h"
 #include "service/utils/log.h"
 #include "service/utils/redis.h"
@@ -63,12 +64,12 @@ ruvia::task<void> DispatcherRuntime::run(ruvia::web_worker_context& context, uti
     const auto& identity = context.worker_state<std::optional<common::WorkerIdentity>>().value();
     auto& dispatcher = context.worker_state<SessionDispatcher>();
     const auto redis = ruvia::redis(context).with_options({ .stop_token_ = stop });
-    const std::vector<std::string> streams{ message::edge::dispatch::stream(identity.index, identity.instanceId) };
+    const std::vector<std::string> streams{ service::edge::dispatch::stream(identity.index, identity.instanceId) };
     const std::vector<std::string> extraChannels{
         message::wake::channel(identity.channels, message::wake::kEdgeIoDeadline)
     };
     const auto consumer = "service-edge-dispatcher-" + std::to_string(identity.index);
-    co_await utils::redis::ensureGroup(redis, streams.front(), message::edge::dispatch::kGroup);
+    co_await utils::redis::ensureGroup(redis, streams.front(), service::edge::dispatch::kGroup);
     dispatcher.activate(identity.index);
 
     struct SessionCleanup final {
@@ -85,7 +86,7 @@ ruvia::task<void> DispatcherRuntime::run(ruvia::web_worker_context& context, uti
         context.worker(),
         hub,
         streams,
-        message::edge::dispatch::kGroup,
+        service::edge::dispatch::kGroup,
         stop,
         [&](service::utils::WorkerWake& notifications) -> ruvia::task<void> {
             ready.set_value();
@@ -103,7 +104,7 @@ ruvia::task<void> DispatcherRuntime::run(ruvia::web_worker_context& context, uti
                         redis,
                         identity.channels,
                         streams,
-                        message::edge::dispatch::kGroup,
+                        service::edge::dispatch::kGroup,
                         consumer,
                         recovering,
                         notifications,
@@ -117,12 +118,12 @@ ruvia::task<void> DispatcherRuntime::run(ruvia::web_worker_context& context, uti
                     );
                     for (const auto& batch : batches) {
                         for (const auto& item : batch.messages) {
-                            const auto event = message::edge::dispatch::eventFrom(item);
-                            if (event.kind == message::edge::dispatch::kNodeKind &&
+                            const auto event = service::edge::dispatch::eventFrom(item);
+                            if (event.kind == service::edge::dispatch::kNodeKind &&
                                 !event.nodeId.empty() && !dispatcher.deliver(event.nodeId)) {
                                 throw std::runtime_error("edge session wake failed");
                             }
-                            co_await utils::redis::acknowledgeAndDelete(redis, identity.channels, batch.stream, message::edge::dispatch::kGroup, item.id);
+                            co_await utils::redis::acknowledgeAndDelete(redis, identity.channels, batch.stream, service::edge::dispatch::kGroup, item.id);
                         }
                     }
                 } catch (const std::exception& error) {

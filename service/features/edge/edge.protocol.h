@@ -20,7 +20,7 @@
 #include <ruvia/binary_text_encoding.h>
 
 #include "service/common/edge/edge.message.h"
-#include "service/common/uuid.h"
+#include "service/common/types/uuid.h"
 #include "service/utils/json.h"
 #include "service/utils/number.h"
 

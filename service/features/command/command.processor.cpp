@@ -7,7 +7,7 @@
 #include <ruvia/web_worker.h>
 
 #include "service/common/edge/edge.message.h"
-#include "service/common/uuid.h"
+#include "service/common/types/uuid.h"
 #include "service/features/collector/collector.config.h"
 #include "service/features/collector/collector.protocol.h"
 #include "service/features/configuration/configuration.processor.h"

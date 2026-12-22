@@ -21,18 +21,18 @@
 #include <ruvia/web_worker.h>
 
 #include "service/common/access/access.message.h"
-#include "service/common/advisory_lock.h"
-#include "service/common/alert/alert.message.h"
 #include "service/common/messaging/envelope.h"
-#include "service/common/redis_scope.h"
+#include "service/common/messaging/redis_scope.h"
 #include "service/common/telemetry/telemetry.message.h"
-#include "service/common/worker.h"
+#include "service/common/types/uuid.h"
+#include "service/common/worker/identity.h"
 #include "service/features/access/access.processor.h"
 #include "service/features/alert/alert.entity.h"
 #include "service/features/messaging/messaging.transport.h"
 #include "service/modules/alert/alert.tables.entity.h"
 #include "service/modules/device/device.tables.entity.h"
 #include "service/utils/redis.h"
+#include "service/utils/uuid.h"
 
 namespace service::alert::metadata {
 
@@ -79,50 +79,12 @@ end
 return members
 )lua";
 
-// KEYS: 规则设备集、离线规则标记、就绪标记、离线时长键集合、离线截止有序集、离线告警唤醒频道。
-// ARGV: <设备数> <设备 ID...> <离线条目数> 每条 <时长键> <成员> <时长ms> <截止ms> <设备运行态键>。
-inline constexpr std::string_view kRefreshScript = R"lua(
-local previous = redis.call('SMEMBERS', KEYS[4])
-for _, key in ipairs(previous) do redis.call('DEL', key) end
-local had_deadlines = redis.call('ZCARD', KEYS[5]) > 0
-redis.call('DEL', KEYS[1], KEYS[4], KEYS[5])
-local device_count = tonumber(ARGV[1]) or 0
-local cursor = 2
-for index = 1, device_count do
-  redis.call('SADD', KEYS[1], ARGV[cursor])
-  cursor = cursor + 1
-end
-local offline_count = tonumber(ARGV[cursor]) or 0
-cursor = cursor + 1
-for index = 1, offline_count do
-  local duration_key = ARGV[cursor]
-  local member = ARGV[cursor + 1]
-  local duration = tonumber(ARGV[cursor + 2])
-  local deadline = tonumber(ARGV[cursor + 3])
-  local runtime_observed = redis.call('HGET', ARGV[cursor + 4], 'last_report_at_ms')
-  local runtime_observed_ms = runtime_observed and tonumber(runtime_observed) or nil
-  if runtime_observed_ms then
-    deadline = math.max(deadline, runtime_observed_ms + duration)
-  end
-  redis.call('HSET', duration_key, member, duration)
-  redis.call('SADD', KEYS[4], duration_key)
-  redis.call('ZADD', KEYS[5], deadline, member)
-  cursor = cursor + 5
-end
-redis.call('SET', KEYS[2], offline_count > 0 and '1' or '0')
-redis.call('SET', KEYS[3], '1')
-if had_deadlines or offline_count > 0 then
-  redis.call('PUBLISH', KEYS[6], '1')
-end
-return offline_count
-)lua";
-
-inline constexpr std::string_view kRuleDevicesKey = service::message::alert::kRuleDevicesKey;
-inline constexpr std::string_view kOfflineRulesKey = service::message::alert::kOfflineRulesKey;
-inline constexpr std::string_view kReadyKey = service::message::alert::kReadyKey;
-inline constexpr std::string_view kOfflineDurationKeys = service::message::alert::kOfflineDurationKeys;
-inline constexpr std::string_view kOfflineDurationPrefix = service::message::alert::kOfflineDurationPrefix;
-inline constexpr std::string_view kOfflineDeadlinesBase = service::message::alert::kOfflineDeadlinesBase;
+inline constexpr std::string_view kRuleDevicesKey{ "iot:alert:rule-devices" };
+inline constexpr std::string_view kOfflineRulesKey{ "iot:alert:offline-rules" };
+inline constexpr std::string_view kReadyKey{ "iot:alert:metadata-ready" };
+inline constexpr std::string_view kOfflineDurationKeys{ "iot:alert:offline-duration-keys" };
+inline constexpr std::string_view kOfflineDurationPrefix{ "iot:alert:offline-duration:" };
+inline constexpr std::string_view kOfflineDeadlinesBase{ "iot:schedule:alert:offline-deadlines" };
 
 inline std::string offlineDeadlinesKey() {
     return std::string(kOfflineDeadlinesBase);
@@ -302,11 +264,9 @@ inline auto refreshQuery(Database&& database) {
 
 template <typename Context>
 ruvia::task<void> refresh(Context& context) {
-    // Serialize the authoritative snapshot and Redis replacement across instances.
-    // Telemetry reads never take this cold-path configuration lock.
-    co_await db(context, "background").in_transaction([&context](ruvia::db_transaction& transaction) -> ruvia::task<void> {
-        co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kAlertMetadataProjection);
-        const auto query = detail::refreshQuery(transaction);
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        auto expected = (co_await redis(context).get(kReadyKey)).value_or("");
+        const auto query = detail::refreshQuery(db(context, "background"));
         const auto rows = co_await query.template get_many<persistence::RuleMetadata>();
 
         struct OfflineEntry final {
@@ -337,7 +297,9 @@ ruvia::task<void> refresh(Context& context) {
             );
         }
         std::vector<std::string> arguments;
-        arguments.reserve(2 + devices.size() + offlineEntries.size() * 5);
+        arguments.reserve(4 + devices.size() + offlineEntries.size() * 5);
+        arguments.push_back(std::move(expected));
+        arguments.push_back(service::utils::nextUuid(context.template worker_state<service::common::UuidV7State>()));
         arguments.push_back(std::to_string(devices.size()));
         for (const auto& deviceId : devices) {
             arguments.push_back(deviceId);
@@ -354,12 +316,16 @@ ruvia::task<void> refresh(Context& context) {
         const auto wakeChannel = service::message::wake::channel(identity.channels, service::message::wake::kFreshnessAlerts);
         const std::string_view keys[]{ kRuleDevicesKey, kOfflineRulesKey, kReadyKey, kOfflineDurationKeys, kOfflineDeadlinesBase, wakeChannel };
         const std::vector<std::string_view> views(arguments.begin(), arguments.end());
-        static const ruvia::redis_script script(kRefreshScript);
+        static const ruvia::redis_script script(persistence::kRefreshScript);
         const auto reply = co_await redis(context).eval_script(script, keys, views);
-        if (reply.is_error()) {
+        if (reply.kind() != ruvia::redis_value::kind_type::integer) {
             service::utils::redis::throwValue("refresh alert metadata", reply);
         }
-    });
+        if (reply.integer()) {
+            co_return;
+        }
+    }
+    throw std::runtime_error("alert metadata changed repeatedly during publication");
 }
 
 } // namespace service::alert::metadata

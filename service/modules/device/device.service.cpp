@@ -25,15 +25,15 @@
 #include <ruvia/model_json.h>
 #include <ruvia/redis_executor.h>
 
-#include "service/common/advisory_lock.h"
-#include "service/common/database.h"
-#include "service/common/device/device_parameter.h"
+#include "service/common/database/advisory_lock.h"
+#include "service/common/database/expression.h"
 #include "service/common/edge/edge.port.h"
-#include "service/common/http.h"
+#include "service/common/http/http.h"
 #include "service/common/messaging/envelope.h"
 #include "service/common/packet_log/packet_log.message.h"
 #include "service/common/telemetry/telemetry.port.h"
-#include "service/common/uuid.h"
+#include "service/common/types/uuid.h"
+#include "service/common/worker/port.h"
 #include "service/modules/debug/debug.service.h"
 #include "service/modules/device/device.entity.h"
 #include "service/modules/device/external_io/external_io.service.h"
@@ -94,8 +94,8 @@ std::pair<ruvia::db_expr, ruvia::db_expr> registrationIdentityExpr(const ruvia::
     return { mode, key };
 }
 
-ruvia::task<void> requireEdgeDerivedFunctions(ruvia::db_transaction& transaction, std::string_view id) {
-    if (const auto gap = co_await service::protocol::ProtocolService::deviceEdgeDerivedGap(transaction, id)) {
+ruvia::task<void> requireEdgeDerivedFunctions(const common::DerivedPointPort& rules, ruvia::db_transaction& transaction, std::string_view id) {
+    if (const auto gap = co_await service::protocol::ProtocolService::deviceEdgeDerivedGap(rules, transaction, id)) {
         service::common::fail(18002, gap->message, 400);
     }
 }
@@ -144,14 +144,14 @@ ruvia::task<void> lockConnectionNodes(ruvia::db_transaction& transaction, std::s
 // 扁平字段（必填/长度/枚举/范围/UUID/timezone）由声明式校验器保证；
 // 此处只做跨字段、依赖 DB 与协议相关的校验（保留 18002/18003 域码）。
 template <typename Body>
-ruvia::task<void> validate(ruvia::db_transaction& transaction, std::string_view resolvedLinkId, const Body& body, bool required, std::string_view currentConfigId = {}) {
+ruvia::task<void> validate(service::middleware::RequestContext& c, ruvia::db_transaction& transaction, std::string_view resolvedLinkId, const Body& body, bool required, std::string_view currentConfigId = {}) {
     if (const auto& parameters = body.template get<"parameters">(); parameters) {
         if (parameters->view().size() > 262144) {
             service::common::fail(18002, "固有属性最多 256 KiB", 400);
         }
         std::set<std::string, std::less<>> names;
         const bool valid = parameters->for_each_field([&](std::string_view name, const ruvia::json_value&) {
-            return service::common::isValidDeviceParameterName(name) && names.emplace(name).second && names.size() <= 256;
+            return service::protocol::isValidDeviceParameterName(name) && names.emplace(name).second && names.size() <= 256;
         });
         if (!valid) {
             service::common::fail(18002, "固有属性名须为 1–100 字节且不能重复，最多 256 项", 400);
@@ -207,13 +207,13 @@ ruvia::task<void> validate(ruvia::db_transaction& transaction, std::string_view 
     }
     const std::string& configProtocol = relation->template get<"protocol">();
     if (const auto& values = body.template get<"parameters">(); values && configProtocol != "MQTT") {
-        const service::common::DeviceParameterConfiguration definition = std::move(ruvia::parse_json<service::common::DeviceParameterConfiguration>(relation->template get<"config">())).value();
+        const service::protocol::DeviceParameterConfiguration definition = std::move(ruvia::parse_json<service::protocol::DeviceParameterConfiguration>(relation->template get<"config">())).value();
 
         if (const auto& fields = definition.get<"parameters">(); fields) {
             for (const auto& field : *fields) {
                 const auto name = field.get<"name">().view();
                 const auto value = values->template get<ruvia::json_value>(name).take_value();
-                if (value && !service::common::deviceParameterValueMatches(field.get<"dataType">().view(), *value)) {
+                if (value && !service::protocol::deviceParameterValueMatches(field.get<"dataType">().view(), *value)) {
                     service::common::fail(18002, "固有属性类型不匹配: " + std::string(name), 400);
                 }
             }
@@ -226,7 +226,7 @@ ruvia::task<void> validate(ruvia::db_transaction& transaction, std::string_view 
             }
             const auto values = std::move(ruvia::json_value::parse(body.template get<"parameters">()->view())).value();
             const auto config = std::move(ruvia::json_value::parse(relation->template get<"config">())).value();
-            service::protocol::ProtocolService::validateMqttDeviceValues(config, values);
+            service::protocol::ProtocolService::validateMqttDeviceValues(common::requirePort<common::MqttReportPort>(c, "MQTT report port is not registered"), config, values);
         } catch (const std::invalid_argument& error) {
             service::common::fail(18002, error.what(), 400);
         }
@@ -438,7 +438,7 @@ ruvia::task<void> DeviceService::create(service::middleware::RequestContext& c, 
             resolvedLinkId = endpointId;
         }
 
-        co_await validate(transaction, resolvedLinkId, body, true);
+        co_await validate(c, transaction, resolvedLinkId, body, true);
         co_await ensureUnique(transaction, resolvedLinkId, body, std::nullopt);
         co_await validateRuntimeIdentity(transaction, resolvedLinkId, body, std::nullopt);
         auto id = service::utils::nextUuid(c.worker_state<service::common::UuidV7State>());
@@ -485,15 +485,16 @@ ruvia::task<void> DeviceService::create(service::middleware::RequestContext& c, 
         insertValues.row({ sql::uuid(id), ruvia::db_expr::value(name), sql::uuid(linkId), sql::uuid(protocolConfigId), sql::nullableUuid(groupId), ruvia::db_expr::value(status), protocolParams, ruvia::db_expr::null_if(sql::text(ruvia::db_expr::value(remark)), ruvia::db_expr::value("")), sql::uuid(c.userId) });
         insertBuilder.insert_from(insertColumns, insertValues.query());
         (void)co_await insertBuilder.execute();
+        const auto& derivedRules = common::requirePort<common::DerivedPointPort>(c, "Derived point port is not registered");
         if (channel->get<"protocol">() == "ExternalIO") {
             DeviceExternalIoBody io{};
             io.set<"protocolConfigId">(protocolConfigId);
             validateStandaloneIo(body, protocolConfigId);
-            co_await saveExternalIo(transaction, id, linkId, protocolConfigId, io);
+            co_await saveExternalIo(derivedRules, transaction, id, linkId, protocolConfigId, io);
         } else if (body.get<"externalIo">()) {
-            co_await saveExternalIo(transaction, id, linkId, protocolConfigId, *body.get<"externalIo">());
+            co_await saveExternalIo(derivedRules, transaction, id, linkId, protocolConfigId, *body.get<"externalIo">());
         }
-        co_await requireEdgeDerivedFunctions(transaction, id);
+        co_await requireEdgeDerivedFunctions(derivedRules, transaction, id);
         co_await service::auth::ResourceAcl::grantCreatorManage(
             transaction,
             c.worker_state<service::common::UuidV7State>(),
@@ -632,7 +633,7 @@ ruvia::task<void> DeviceService::update(service::middleware::RequestContext& c, 
         const auto& currentProtocolConfigId = current.get<"protocol_config_id">();
         const auto& currentExecution = current.get<"execution">();
         const auto& targetLinkId = resolvedLinkId.empty() ? currentLinkId : resolvedLinkId;
-        co_await validate(transaction, targetLinkId, body, false, currentProtocolConfigId);
+        co_await validate(c, transaction, targetLinkId, body, false, currentProtocolConfigId);
         const std::string_view targetProtocolConfigId = body.get<"protocolConfigId">() ? body.get<"protocolConfigId">()->view() : std::string_view(currentProtocolConfigId);
         using Link = service::link::entities::LinkEntity;
         auto targetQueryBuilder = linkProtocolQuery(transaction, targetLinkId, targetProtocolConfigId);
@@ -748,11 +749,12 @@ ruvia::task<void> DeviceService::update(service::middleware::RequestContext& c, 
             updateBuilder.where(ruvia::db_expr::column(entities::DeviceEntity::column_name<"id">()) == sql::uuid(id));
             (void)co_await updateBuilder.execute();
         }
-        if (ioConfiguration && ioChanged) {
-            co_await saveExternalIo(transaction, id, targetLinkId, targetProtocolConfigId, *ioConfiguration);
-        }
         if (ioChanged) {
-            co_await requireEdgeDerivedFunctions(transaction, id);
+            const auto& derivedRules = common::requirePort<common::DerivedPointPort>(c, "Derived point port is not registered");
+            if (ioConfiguration) {
+                co_await saveExternalIo(derivedRules, transaction, id, targetLinkId, targetProtocolConfigId, *ioConfiguration);
+            }
+            co_await requireEdgeDerivedFunctions(derivedRules, transaction, id);
         }
         co_await service::system::OutboxService::enqueueConfigEvent(transaction, "device", "updated", id, service::utils::nextUuid(c.worker_state<service::common::UuidV7State>()));
         if (connectionChanged && currentExecution == "edge") {

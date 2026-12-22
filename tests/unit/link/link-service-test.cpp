@@ -8,8 +8,8 @@
 #include <utility>
 #include <vector>
 
-#include "service/common/http.h"
-#include "service/common/secret_key.h"
+#include "service/common/http/http.h"
+#include "service/common/security/secret_key.h"
 #include "service/modules/link/link.service.h"
 
 namespace {

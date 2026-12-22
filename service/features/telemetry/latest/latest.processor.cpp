@@ -2,7 +2,6 @@
 
 #include <tuple>
 
-#include "service/common/advisory_lock.h"
 #include "service/common/telemetry/telemetry.message.h"
 #include "service/modules/device/device.tables.entity.h"
 #include "service/modules/protocol/protocol.tables.entity.h"
@@ -194,8 +193,8 @@ ruvia::task<void> hydrate(ruvia::web_worker_context& context) {
     const auto& identity = context.worker_state<std::optional<service::common::WorkerIdentity>>().value();
     co_await service::utils::initializeOnce(
         context,
-        service::message::lock::kLatestHydration,
-        service::message::telemetry::startupHydrationKey(identity.instanceId),
+        identity.channels,
+        "iot:v3:startup:latest:" + identity.instanceId,
         hydrateRecords
     );
 }

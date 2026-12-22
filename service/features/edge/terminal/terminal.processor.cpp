@@ -13,10 +13,10 @@
 #include <ruvia/web_worker.h>
 
 #include "service/common/edge/edge.message.h"
-#include "service/common/http.h"
+#include "service/common/http/http.h"
 #include "service/common/messaging/envelope.h"
-#include "service/common/uuid.h"
-#include "service/common/worker.h"
+#include "service/common/types/uuid.h"
+#include "service/common/worker/identity.h"
 #include "service/features/edge/edge.config.h"
 #include "service/features/edge/edge.protocol.h"
 #include "service/features/edge/session/session.processor.h"

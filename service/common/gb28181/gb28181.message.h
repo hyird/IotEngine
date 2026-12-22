@@ -7,8 +7,6 @@
 
 #include <ruvia/model_json.h>
 
-#include "service/common/redis_scope.h"
-
 namespace service::message::gb28181 {
 
 // Fixed Hash written by every Collector at startup. Service Workers read the
@@ -56,50 +54,9 @@ RUVIA_MODEL(PreviewStopResponse, RUVIA_OPTIONAL_FIELD(code, std::int64_t), RUVIA
 
 RUVIA_MODEL(ActionResponse, RUVIA_OPTIONAL_FIELD(code, std::int64_t), RUVIA_OPTIONAL_FIELD(message, ruvia::model_string), RUVIA_OPTIONAL_FIELD(data, Action));
 
-inline constexpr std::string_view kProjectionStream{ "iot:gb28181:projection" };
-inline constexpr std::string_view kProjectionGroup{ "iot-engine:gb28181-projector" };
-inline constexpr std::string_view kControlPrefix{ "iot:gb28181:control:worker:" };
-inline constexpr std::string_view kControlGroup{ "iot-engine:gb28181-control" };
-inline constexpr std::string_view kOwnerDeadlines{ "iot:gb28181:owner-deadlines" };
-inline constexpr std::string_view kOwnerDeadlineSeedPrefix{ "iot:gb28181:owner-deadlines:seed:" };
-inline constexpr std::string_view kDeviceDeadlineKind{ "device" };
-inline constexpr std::string_view kStreamDeadlineKind{ "stream" };
-inline constexpr std::string_view kOwnerPrefix{ "iot:gb28181:owner:" };
 inline constexpr std::string_view kSessionOwnerPrefix{ "iot:gb28181:session-owner:" };
 inline constexpr std::string_view kSessionDevicePrefix{ "iot:gb28181:session-device:" };
 inline constexpr std::string_view kStreamDevicePrefix{ "iot:gb28181:stream-device:" };
-
-inline std::string controlStream(std::size_t workerIndex, std::string_view instance) {
-    return std::string(kControlPrefix) + std::string(instance) + ":" + std::to_string(workerIndex);
-}
-
-inline std::string projectionReceiptsChannel(const RedisChannelScope& scope, std::size_t workerIndex, std::string_view instance) {
-    return scope.name({ "gb28181:projection-receipt:worker:", instance, ":", std::to_string(workerIndex) });
-}
-
-inline std::string ownerDeadlineSeedKey(std::string_view instance) {
-    return std::string(kOwnerDeadlineSeedPrefix) + std::string(instance);
-}
-
-inline std::string ownerDeadlineMember(std::string_view kind, std::string_view aggregateId) {
-    return std::string(kind) + ":" + std::string(aggregateId);
-}
-
-inline std::string replyChannel(const RedisChannelScope& scope, std::string_view requestId) {
-    return scope.name({ "gb28181:reply:", requestId });
-}
-
-inline std::string resultKey(std::string_view requestId) {
-    return "iot:gb28181:result:" + std::string(requestId);
-}
-
-inline std::string cancelKey(std::string_view requestId) {
-    return "iot:gb28181:cancel:" + std::string(requestId);
-}
-
-inline std::string ownerKey(std::string_view deviceId) {
-    return std::string(kOwnerPrefix) + std::string(deviceId);
-}
 
 inline std::string sessionOwnerKey(std::string_view sessionId) {
     return std::string(kSessionOwnerPrefix) + std::string(sessionId);
@@ -111,14 +68,6 @@ inline std::string sessionDeviceKey(std::string_view sessionId) {
 
 inline std::string streamDeviceKey(std::string_view streamId) {
     return std::string(kStreamDevicePrefix) + std::string(streamId);
-}
-
-inline std::string projectionDoneKey(std::string_view projectionId) {
-    return "iot:gb28181:projection:done:" + std::string(projectionId);
-}
-
-inline std::string projectionSentKey(std::string_view projectionId) {
-    return "iot:gb28181:projection:sent:" + std::string(projectionId);
 }
 
 } // namespace service::message::gb28181

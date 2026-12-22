@@ -17,7 +17,7 @@
 
 #include "service/common/edge/edge.message.h"
 #include "service/common/edge/edge.port.h"
-#include "service/common/http.h"
+#include "service/common/http/http.h"
 #include "service/common/live/live.port.h"
 #include "service/modules/edge_node/edge_node.entity.h"
 #include "service/utils/log.h"

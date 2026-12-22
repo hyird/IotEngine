@@ -12,11 +12,11 @@
 #include <ruvia/db_repository.h>
 #include <ruvia/redis_executor.h>
 
-#include "service/common/advisory_lock.h"
-#include "service/common/database.h"
+#include "service/common/database/advisory_lock.h"
+#include "service/common/database/expression.h"
 #include "service/common/edge/edge.port.h"
 #include "service/common/packet_log/packet_log.message.h"
-#include "service/common/uuid.h"
+#include "service/common/types/uuid.h"
 #include "service/features/packet_log/expiry/expiry.entity.h"
 #include "service/modules/device/device.tables.entity.h"
 #include "service/modules/edge_node/edge_node.tables.entity.h"

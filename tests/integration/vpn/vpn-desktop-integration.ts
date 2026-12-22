@@ -305,87 +305,116 @@ async function connectEdge() {
         close: () => socket.close(),
     };
 }
+const schedule = 'iot:vpn:hub:schedule:v2';
+const scheduleChannel = sharedChannel(redisUrl, 'vpn:hub:schedule:changed');
+const authChanged = () =>
+    presence.send('PUBLISH', [sharedChannel(redisUrl, 'live:topic:auth'), '']);
+async function waitForVpn(predicate: () => Promise<boolean>, description: string) {
+    const until = performance.now() + 10000;
+    do {
+        if (await predicate()) return;
+        await Bun.sleep(10);
+    } while (performance.now() < until);
+    assert.fail(description);
+}
+const idle = async () => Number(await presence.send('HLEN', [schedule])) === 0;
+
+// Exercise the running Workers (including the channel subscription), not Lua
+// copied from source. Hold a real SQL read *after* the demand snapshot.
+async function holdDemandSnapshot(change: () => Promise<void>) {
+    await db.begin(async (tx) => {
+        await tx`LOCK TABLE edge_task IN ACCESS EXCLUSIVE MODE`;
+        await authChanged();
+        await waitForVpn(async () => {
+            const [state] = await tx`SELECT EXISTS(
+              SELECT 1 FROM pg_locks WHERE relation='edge_task'::regclass AND NOT granted
+                AND mode='AccessShareLock' AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
+            ) AS blocked`;
+            return state.blocked;
+        }, 'Hub did not reach its Edge demand read');
+        const [locks] = await tx`SELECT
+            pg_try_advisory_xact_lock(5282804697543808071::bigint) AS reconciliation,
+            pg_try_advisory_xact_lock(5282804697543808068::bigint) AS allocation`;
+        assert.ok(locks.reconciliation && locks.allocation, 'snapshot read held a VPN transaction');
+        await change();
+    });
+}
+
 async function deadlineClaims() {
-    const source = await Bun.file(
-        new URL('../../../service/features/vpn/vpn.entity.h', import.meta.url)
-    ).text();
-    const script = (name: string) => {
-        const match = source.match(
-            new RegExp(`inline constexpr std::string_view ${name} = R"lua\\(([\\s\\S]*?)\\)lua";`)
-        );
-        assert(match, `missing named Lua operation ${name}`);
-        return match[1];
-    };
-    const update = script('kHubScheduleUpdateScript');
-    const read = script('kHubScheduleReadScript');
-    const claim = script('kHubScheduleClaimScript');
-    const key = `iot:vpn:hub:schedule:fixture-${randomUUID()}`;
-    const channel = `${key}:changed`;
-    const write = (action: string, desktop = '') =>
-        presence.send('EVAL', [update, '2', key, channel, action, desktop]);
-    const snapshot = async () => (await presence.send('EVAL', [read, '1', key])) as number[];
-    const take = () => presence.send('EVAL', [claim, '2', key, channel]);
+    const notices = new Bun.RedisClient(redisUrl);
+    let claims = 0;
     try {
-        assert.equal(Number(await write('initialize')), 1);
+        await notices.subscribe(scheduleChannel, (payload) => {
+            if (payload === 'claimed') claims++;
+        });
+        await waitForVpn(idle, 'startup reconciliation did not drain');
+        const before = claims;
+        await holdDemandSnapshot(async () => {
+            const owner = await presence.send('HGET', [schedule, 'owner']);
+            assert.ok(owner);
+            const lease = Number(await presence.send('HGET', [schedule, 'lease']));
+            assert.ok(lease > Date.now() && lease <= Date.now() + 30000);
+            await authChanged();
+            await waitForVpn(
+                async () => !!(await presence.send('HGET', [schedule, 'pending'])),
+                'a second auth change while the claim ran was dropped'
+            );
+            assert.equal(await presence.send('HGET', [schedule, 'owner']), owner);
+        });
+        await waitForVpn(
+            async () => claims >= before + 2 && (await idle()),
+            'finishing an older snapshot swallowed the pending reconciliation'
+        );
+
+        // Model takeover of an abandoned attempt just before a late ACK.
+        // A short future lease must expire without another event or RPC.
+        const replacement = randomUUID();
+        await holdDemandSnapshot(async () => {
+            await presence.send('HSET', [
+                schedule,
+                'owner',
+                replacement,
+                'lease',
+                String(Date.now() + 30000),
+            ]);
+        });
+        await waitForVpn(async () => {
+            const [row] = await db`SELECT NOT EXISTS(
+                SELECT 1 FROM pg_locks WHERE relation='edge_task'::regclass AND NOT granted
+            ) AS released`;
+            return row.released;
+        }, 'previous claim did not leave its SQL read');
+        const taken = claims;
         assert.equal(
-            Number(await write('initialize')),
-            0,
-            'only one Worker initializes startup work'
+            Number(
+                await presence.send('EVAL', [
+                    `if redis.call('HGET',KEYS[1],'owner')~=ARGV[1] then return 0 end
+                 redis.call('HSET',KEYS[1],'lease',ARGV[2])
+                 redis.call('PUBLISH',KEYS[2],'changed')
+                 return 1`,
+                    '2',
+                    schedule,
+                    scheduleChannel,
+                    replacement,
+                    String(Date.now() + 300),
+                ])
+            ),
+            1,
+            'late completion changed the new owner'
         );
-        const [now, initial] = await snapshot();
-        assert(initial <= now, 'startup is immediately due');
-        const claimed = await Promise.all([take(), take()]);
-        assert.deepEqual(claimed.map(Number).sort(), [0, 1], 'only one Worker claims the deadline');
-        const [claimedNow, recovery] = await snapshot();
-        assert(
-            recovery > claimedNow + 290000,
-            'the claimed identity survives at its recovery deadline'
-        );
-        await write('complete');
-        assert.equal((await snapshot())[1], 0, 'success leaves no periodic business work');
-        assert.equal(
-            Number(await write('initialize')),
-            0,
-            'another Worker cannot turn success into a sweep'
-        );
-        const desktop = Date.now() + 60000;
-        await write('failed', String(desktop));
-        assert.equal(
-            (await snapshot())[1],
-            desktop,
-            'nearest desktop deadline precedes the failed-attempt retry'
-        );
-        assert.equal(Number(await take()), 0, 'future deadlines are not claimable');
-        await presence.send('ZADD', [
-            key,
-            String(Date.now() - 1),
-            'desktop',
-            String(Date.now() - 1),
-            'retry',
-        ]);
-        assert.equal(Number(await take()), 1);
-        assert.equal(
-            Number(await take()),
-            0,
-            'one attempt claims all due identities, not one per Worker'
+        await waitForVpn(
+            async () => claims > taken && (await idle()),
+            'a stale completion erased the successor or its recovery deadline'
         );
         assert.equal(
-            Number(await presence.send('ZCARD', [key])),
-            3,
-            'in-flight desktop/retry identities are retained'
+            await presence.send('HGET', [schedule, 'desktop']),
+            null,
+            'idle must have no sweep'
         );
-        await presence.send('ZADD', [key, String(Date.now() - 1), 'retry']);
-        assert.equal(Number(await take()), 1, 'a lost Worker attempt becomes claimable again');
-        await write('complete');
-        assert.equal((await snapshot())[1], 0);
-        const ttl = Number(await presence.send('PTTL', [key]));
-        assert(ttl > 0 && ttl <= 600000, 'exited-instance schedule keys are reclaimed');
     } finally {
-        await presence.del(key);
+        notices.close();
     }
-    console.log(
-        'PASS actual VPN deadline claims, retained retry identities and no successful periodic sweep'
-    );
+    console.log('PASS live VPN claim fencing, trailing auth changes and bounded recovery');
 }
 
 try {
@@ -751,6 +780,27 @@ try {
     await requestedState(true);
     demandC.close();
     await requestedState(false);
+    // No SSE is open: loss of permission cannot be masked by a connection
+    // close or an HTTP reconcile. The second auth event lands after the first
+    // snapshot was taken and must withdraw actual device access.
+    const sessionKey = `iot:vpn:desktop:sessions:${peer}`;
+    await presence.send('ZADD', [sessionKey, String(Date.now() + 30000), 'auth-fixture']);
+    await presence.send('PEXPIRE', [sessionKey, '30000']);
+    await authChanged();
+    await requestedState(true);
+    await holdDemandSnapshot(async () => {
+        await db`UPDATE sys_role SET permissions='["iot:vpn:query"]'::jsonb WHERE id=${roleVpn}`;
+        await authChanged();
+    });
+    await waitForVpn(async () => {
+        const [task] = await db`SELECT request->>'enabled' AS enabled,status FROM edge_task
+           WHERE task_type='vpn' AND node_id=${edgeA} ORDER BY created_at DESC,id DESC LIMIT 1`;
+        return task?.enabled === 'false' && task.status === 'succeeded';
+    }, 'permission revocation lost behind an in-flight Hub snapshot');
+    await presence.del(sessionKey);
+    await db`UPDATE sys_role SET permissions='["iot:vpn:query","iot:vpn:enroll"]'::jsonb WHERE id=${roleVpn}`;
+    await notifyOutbox();
+    console.log('PASS trailing permission revocation stops a real Edge without a desktop RPC');
     // A durable desktop session without an SSE connection models a client whose
     // Worker disappeared without running closeDesktopSession. Only its actual
     // Redis deadline may trigger demand shrinkage; no follow-up RPC does so.
@@ -840,6 +890,44 @@ try {
     console.log(
         'PASS two distinct clients share one enabled node; renewal sends no duplicate task and only the last user stops VPN'
     );
+    // An inaccessible Hub identity must leave a durable release, even on
+    // repeat DELETE. The address stays unique until the Hub can confirm it.
+    const failedRelease = check(await enroll(publicKey(), [edgeA]));
+    const [identity] = await db`SELECT hub_private_key FROM vpn_network WHERE id=${network}`;
+    try {
+        await db`UPDATE vpn_network SET hub_private_key='invalid-disposable-fixture' WHERE id=${network}`;
+        const path = `/v1/vpn/desktop/peers/${failedRelease.peerId}`;
+        let pending: string | undefined;
+        for (let attempt = 0; attempt < 2; ++attempt) {
+            check(await request('DELETE', path), 21005);
+            const [row] =
+                await db`SELECT release_id FROM vpn_peer WHERE id=${failedRelease.peerId}`;
+            assert.ok(row.release_id, 'failed removal released the address');
+            pending ??= row.release_id;
+            assert.equal(row.release_id, pending, 'retry replaced the release identity');
+        }
+        await assert.rejects(
+            db`INSERT INTO vpn_peer(id,network_id,peer_type,user_id,name,public_key,assigned_ipv4,status)
+                VALUES (${randomUUID()},${network},'windows',${user},'Premature reuse',${publicKey()},${failedRelease.assignedIpv4}::inet,'active')`,
+            (error: { errno?: string; code?: string }) =>
+                error.errno === '23505' || error.code === '23505'
+        );
+    } finally {
+        await db`UPDATE vpn_network SET hub_private_key=${identity.hub_private_key} WHERE id=${network}`;
+    }
+    await waitForVpn(
+        async () =>
+            !(await db`SELECT release_id FROM vpn_peer WHERE id=${failedRelease.peerId}`)[0]
+                .release_id,
+        'no automatic retry after Hub identity recovery'
+    );
+    const recoveredPeer = check(await enroll(publicKey(), [edgeA]));
+    assert.equal(recoveredPeer.assignedIpv4, failedRelease.assignedIpv4);
+    check(await request('DELETE', `/v1/vpn/desktop/peers/${recoveredPeer.peerId}`));
+    console.log(
+        'PASS removal failure reserves IP, preserves retry identity and recovers automatically'
+    );
+
     const retryKey = publicKey();
     const retries = await Promise.all([enroll(retryKey, [edgeA]), enroll(retryKey, [edgeA])]);
     assert.equal(check(retries[0]).peerId, check(retries[1]).peerId);

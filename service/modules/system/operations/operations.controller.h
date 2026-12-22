@@ -9,7 +9,7 @@
 #include <ruvia/http_status.h>
 #include <ruvia/jwt.h>
 
-#include "service/common/http.h"
+#include "service/common/http/http.h"
 #include "service/modules/system/operations/operations.service.h"
 
 namespace service::system {

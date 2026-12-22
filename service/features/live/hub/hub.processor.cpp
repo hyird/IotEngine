@@ -336,21 +336,28 @@ void LiveHub::onSubscriptionLost() {
 }
 
 void LiveHub::dispatch(std::string_view channel, std::string_view payload) {
-    if (!authRevokeChannel_.empty() && channel == authRevokeChannel_) {
+    const bool revocation = !authRevokeChannel_.empty() && channel == authRevokeChannel_;
+    if (revocation) {
         const auto event = message::live::decodeAuthRevoke(payload);
         if (onAuthRevoke_) {
             onAuthRevoke_(event.kind, event.targetId);
         }
         visit(subscribers_, subscriberSnapshot_, [&event](Subscriber& subscriber) {
-            if (event.kind == "all" ||
-                (event.kind == "user" && !subscriber.userId.empty() && subscriber.userId == event.targetId) ||
-                (event.kind == "session" && !subscriber.sessionId.empty() && subscriber.sessionId == event.targetId)) {
+            if (subscriber.isRevoked || !event.matches(subscriber.userId, subscriber.sessionId)) {
+                return;
+            }
+            if (event.kind == "user") {
+                // Older outbox rows have no session/version. Recover the
+                // affected subscriber from committed state, not delivery time.
+                subscriber.markOverflow();
+            } else {
                 subscriber.isRevoked = true;
                 subscriber.notify();
             }
         });
-        return;
     }
+    // Debug WebSockets use watchers, not SSE subscriptions. Deliver the
+    // notification after installing the accepting Worker's tombstone.
     if (const auto found = watchersByChannel_.find(channel); found != watchersByChannel_.end()) {
         visit(found->second, watcherSnapshot_, [channel, payload](ChannelWatcher& watcher) {
             if (watcher.onMessage) {
@@ -358,9 +365,11 @@ void LiveHub::dispatch(std::string_view channel, std::string_view payload) {
             }
         });
     }
-    visit(subscribers_, subscriberSnapshot_, [channel, payload](Subscriber& subscriber) {
-        subscriber.acceptMessage(channel, payload);
-    });
+    if (!revocation) {
+        visit(subscribers_, subscriberSnapshot_, [channel, payload](Subscriber& subscriber) {
+            subscriber.acceptMessage(channel, payload);
+        });
+    }
 }
 
 } // namespace service::live

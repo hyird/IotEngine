@@ -10,8 +10,8 @@
 #include <ruvia/web_worker.h>
 
 #include "service/common/edge/edge.message.h"
-#include "service/common/port.h"
-#include "service/common/uuid.h"
+#include "service/common/types/uuid.h"
+#include "service/common/worker/port.h"
 
 namespace service::common {
 

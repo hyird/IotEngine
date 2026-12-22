@@ -16,7 +16,6 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -29,9 +28,9 @@
 #include <ruvia/worker_timer.h>
 
 #include "service/common/access/access.message.h"
-#include "service/common/http.h"
+#include "service/common/http/http.h"
 #include "service/common/messaging/envelope.h"
-#include "service/common/worker.h"
+#include "service/common/worker/identity.h"
 #include "service/features/access/access.types.h"
 #include "service/utils/worker_task.h"
 
@@ -64,7 +63,7 @@ class DeliveryRuntime final {
     using Delivery = delivery::Delivery;
     using Target = delivery::Target;
     using Catalog = delivery::Catalog;
-    using DeviceCatalog = delivery::DeviceCatalog;
+    using RetryDeadline = std::optional<std::chrono::steady_clock::time_point>;
 
     enum class StreamKind {
         Catalog,
@@ -78,7 +77,6 @@ class DeliveryRuntime final {
 
     struct DeliveryAttempt final {
         bool succeeded{ false };
-        bool retryScheduled{ false };
         std::string error;
     };
 
@@ -91,23 +89,23 @@ class DeliveryRuntime final {
     ruvia::task<void> deliverCaptured(
         ruvia::web_worker_context& context,
         const message::StreamMessage& message,
-        std::shared_ptr<const Catalog> catalog,
+        const Catalog& catalog,
         const std::unordered_map<std::string, std::string>& realtimeMap,
         DeliveryClient& http,
         DeliveryAttempt& attempt,
         ruvia::stop_token stop
     );
 
-    ruvia::task<bool> deliverEvents(
+    ruvia::task<void> deliverEvents(
         ruvia::web_worker_context& context,
         std::string_view sourceStream,
         const std::vector<message::StreamMessage>& messages,
-        const std::shared_ptr<const Catalog>& catalog,
+        const delivery::BoundDevices& boundDevices,
         DeliveryClient& http,
         ruvia::stop_token stop
     );
 
-    ruvia::task<bool> deliver(
+    ruvia::task<void> deliver(
         ruvia::web_worker_context& context,
         const message::StreamMessage& message,
         const Catalog& catalog,
@@ -118,30 +116,20 @@ class DeliveryRuntime final {
 
     static void requireRunning(const ruvia::stop_token& stop);
 
-    // Attempts a target once and records the result; only a delivered target
-    // is marked complete in the event's delivery progress.
-    ruvia::task<bool> attemptTarget(ruvia::web_worker_context& context, DeliveryClient& http, const Target& target, const Delivery& delivery, ruvia::stop_token stop);
+    ruvia::task<void> attemptTarget(ruvia::web_worker_context& context, DeliveryClient& http, const Target& target, const Delivery& delivery, ruvia::stop_token stop, std::string_view token = {}, std::int64_t previousAttempts = 0);
 
-    // A failed target moves to the retry queue, so the event stream keeps flowing.
-    ruvia::task<void> deliverTargetTracked(ruvia::web_worker_context& context, DeliveryClient& http, const Target& target, const Delivery& delivery, bool& retryScheduled, ruvia::stop_token stop);
-
-    // Runs claimed due retries concurrently. Returns when to claim next: now
-    // after any work (settled entries may be due before reported leases),
-    // otherwise the nearest due time or none when the queue is empty.
-    ruvia::task<std::optional<std::int64_t>> runDueRetries(
+    ruvia::task<RetryDeadline> runDueRetries(
         ruvia::web_worker_context& context,
-        const std::shared_ptr<const Catalog>& catalog,
         DeliveryClient& http,
         ruvia::stop_token stop
     );
 
-    // Retries against the current catalog: a target that was removed, expired
-    // or lost its device authorization drops the entry instead of delivering.
     ruvia::task<void> retryTarget(
         ruvia::web_worker_context& context,
-        std::shared_ptr<const Catalog> catalog,
+        const Catalog& catalog,
         DeliveryClient& http,
         const delivery::DeliveryRetryRecord& record,
+        std::string_view token,
         ruvia::stop_token stop
     );
 

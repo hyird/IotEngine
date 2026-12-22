@@ -17,9 +17,9 @@
 
 #include <ruvia/worker_pool.h>
 
-#include "service/common/advisory_lock.h"
+#include "service/common/database/advisory_lock.h"
 #include "service/common/edge/edge.message.h"
-#include "service/common/uuid.h"
+#include "service/common/types/uuid.h"
 #include "service/features/edge/gateway/gateway.processor.h"
 #include "service/modules/edge_node/edge_node.tables.entity.h"
 #include "service/utils/uuid.h"

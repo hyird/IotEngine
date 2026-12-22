@@ -16,19 +16,21 @@
 #include "service/common/edge/edge.port.h"
 #include "service/common/gb28181/gb28181.message.h"
 #include "service/common/gb28181/gb28181.port.h"
-#include "service/common/http.h"
+#include "service/common/http/http.h"
 #include "service/common/live/live.port.h"
 #include "service/common/live/session.port.h"
-#include "service/common/secret_key.h"
+#include "service/common/security/secret_key.h"
 #include "service/common/sync/sync.port.h"
 #include "service/common/telemetry/telemetry.port.h"
-#include "service/common/uuid.h"
+#include "service/common/types/uuid.h"
 #include "service/common/vpn/vpn.message.h"
 #include "service/common/vpn/vpn.port.h"
-#include "service/common/worker.h"
+#include "service/common/worker/identity.h"
 #include "service/features/access/access.processor.h"
 #include "service/features/alert/alert.processor.h"
+#include "service/features/collector/mqtt/mqtt.protocol.h"
 #include "service/features/command/command.processor.h"
+#include "service/features/derived/derived.protocol.h"
 #include "service/features/edge/edge.processor.h"
 #include "service/features/edge/gateway/gateway.processor.h"
 #include "service/features/edge/gateway/gateway.runtime.h"
@@ -66,6 +68,8 @@ void installWorkerState(ruvia::application& app, const config::ProcessConfig& pr
         .use_worker_state<std::shared_ptr<service::common::LivePort>>()
         .use_worker_state<std::shared_ptr<service::auth::AuthSessionCache>>()
         .use_worker_state<std::shared_ptr<service::vpn::VpnHubService>>()
+        .use_worker_state<service::common::DerivedPointPort>(&service::derived::pointPort)
+        .use_worker_state<service::common::MqttReportPort>(&service::collector::mqtt::reportPort)
         .use_worker_state<service::common::TelemetryPort>([] {
             return service::common::TelemetryPort{
                 .initializeDevice = &service::telemetry::TelemetryService::initializeDevice<ruvia::context>,
@@ -129,9 +133,6 @@ void installWorkerState(ruvia::application& app, const config::ProcessConfig& pr
                 },
                 .reconcileFromWorker = [](ruvia::web_worker_context& c) {
                     return requireVpnHub(c).reconcileStatus(c, c.stop_token());
-                },
-                .removePeer = [](ruvia::context& c, std::string_view publicKey) {
-                    return requireVpnHub(c).removePeer(c, publicKey, c.stop_token());
                 },
                 .notifyEdgeCapability = [](ruvia::web_worker_context& c, const service::message::vpn::EdgeCapability& req) {
                     return requireVpnHub(c).notifyEdgeCapability(c, req, c.stop_token());

@@ -21,8 +21,8 @@
 
 #include "service/common/command/command.message.h"
 #include "service/common/command/command.port.h"
-#include "service/common/database.h"
-#include "service/common/http.h"
+#include "service/common/database/expression.h"
+#include "service/common/http/http.h"
 #include "service/common/messaging/envelope.h"
 #include "service/modules/command/command.entity.h"
 #include "service/modules/command/command.error.h"

@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -52,6 +53,9 @@ struct DeviceCatalog final {
 };
 
 using Catalog = std::map<std::string, DeviceCatalog, std::less<>>;
+
+// Worker 仅缓存有绑定的设备，用于跳过无订阅设备。不能用缓存决定授权或保存目标凭据。
+using BoundDevices = std::set<std::string, std::less<>>;
 
 } // namespace service::access::delivery
 

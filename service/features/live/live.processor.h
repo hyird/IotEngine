@@ -12,9 +12,9 @@
 
 #include "service/common/live/live.message.h"
 #include "service/common/messaging/envelope.h"
-#include "service/common/redis_scope.h"
-#include "service/common/uuid.h"
-#include "service/common/worker.h"
+#include "service/common/messaging/redis_scope.h"
+#include "service/common/types/uuid.h"
+#include "service/common/worker/identity.h"
 #include "service/utils/log.h"
 #include "service/utils/redis.h"
 #include "service/utils/uuid.h"

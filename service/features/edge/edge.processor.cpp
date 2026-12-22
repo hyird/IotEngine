@@ -8,7 +8,7 @@
 
 #include "service/common/edge/edge.message.h"
 #include "service/common/edge/edge.port.h"
-#include "service/common/uuid.h"
+#include "service/common/types/uuid.h"
 #include "service/modules/edge_node/edge_node.tables.entity.h"
 #include "service/utils/base64.h"
 #include "service/utils/log.h"
@@ -147,17 +147,6 @@ ruvia::db_predicate config::detail::capabilityEnabled() {
     return booleanText(ruvia::pg_expr::json_get_text(service::edge_node::entities::EdgeNodeEntity::column<"capability">().to_expr(), "deviceConfig")).is_true();
 }
 
-ruvia::db_expr config::detail::snapshotEpochIsStale() {
-    using Snapshot = persistence::EdgeAcquisitionSnapshotEntity;
-    using Epoch = service::edge_node::entities::AcquisitionEpochEntity;
-    using ruvia::db_expr;
-    const auto snapshotEpoch = db_expr::coalesce({
-        ruvia::pg_expr::json_get_text(Snapshot::column<"payload">("snapshot").to_expr(), "epoch").cast(ruvia::db_data_type::big_int),
-        db_expr::value(std::int64_t{ -1 }),
-    });
-    return snapshotEpoch < Epoch::column<"epoch">("epoch").to_expr();
-}
-
 std::int64_t metadata::onlineWindowMilliseconds(std::int64_t seconds) noexcept {
     if (seconds < 1) {
         seconds = 300;
@@ -193,21 +182,21 @@ ruvia::task<std::string> ConfigService::stageSnapshot(ruvia::db_transaction& tra
     co_return co_await insertRequest(transaction, ids, nodeId, request);
 }
 
-ruvia::task<void> ConfigService::recordReplay(ruvia::db_transaction& fence, std::string_view nodeId, std::uint64_t revision, const Snapshot& snapshot) {
-    auto insert = revisionInsert(fence, nodeId, revision, snapshot, std::nullopt);
-    using Revision = persistence::EdgeConfigRevisionEntity;
-    ruvia::db_conflict_options conflict;
+ruvia::task<void> ConfigService::stageReportRecovery(ruvia::web_worker_context& c, ruvia::db_transaction& fence, std::string_view nodeId, Recovery& recovery) {
+    const auto desired = co_await config::detail::requeueDesiredQuery(fence, nodeId).get_first<persistence::DesiredConfiguration>();
+    if (desired && needsRecovery(*desired, desired->get<"active_revision">())) {
+        co_await stageRecovery(c, fence, nodeId, *desired, recovery);
+    }
+}
 
-    const std::array<ruvia::borrowed_text, 2> sourceColumns1{ { Revision::column<"node_id">().name(), Revision::column<"revision">().name() } };
-    conflict.conflict_target_ = sourceColumns1;
-
-    const std::array<ruvia::db_assignment, 5> conflictUpdates2{ { Revision::column<"sha256">().set_excluded(), Revision::column<"item_count">().set_excluded(), Revision::column<"status">().set(std::string_view{ "pending" }), Revision::column<"message">().set(std::string_view{}), Revision::column<"completed_at">().set_null() } };
-    const std::array<ruvia::borrowed_text, 5> updatedColumns{ { Revision::column<"sha256">().name(), Revision::column<"item_count">().name(), Revision::column<"status">().name(), Revision::column<"message">().name(), Revision::column<"completed_at">().name() } };
-    conflict.update_columns_ = updatedColumns;
-    conflict.update_set_ = conflictUpdates2;
-
-    insert.on_conflict(conflict);
-    (void)co_await insert.execute();
+bool ConfigService::needsRecovery(const persistence::DesiredConfiguration& desired, std::uint64_t activeRevision) {
+    const auto revision = desired.get<"desired_revision">();
+    if (desired.get<"stale_snapshot">()) {
+        return activeRevision <= revision;
+    }
+    const auto& state = desired.get<"state">();
+    return !(state == "rejected" && desired.get<"has_snapshot">()) &&
+        config::detail::needsConfigurationReplay(revision, activeRevision, state, desired.get<"message">());
 }
 
 ruvia::task<std::string> ConfigService::insertRequest(ruvia::db_transaction& transaction, service::common::UuidV7State& ids, std::string_view nodeId, const SnapshotRequest& request) {
@@ -242,8 +231,8 @@ void ConfigService::bindRevision(SnapshotRequest& request, const Delivery& deliv
     }
     if (delivery.errorCode != 0) {
         request.set<"errorCode">(delivery.errorCode);
-    } else if (delivery.snapshot && delivery.snapshot->items.empty()) {
-        request.set<"emptySnapshot">(snapshotDocument(*delivery.snapshot));
+    } else if (delivery.snapshot) {
+        request.set<"generation">(delivery.generation);
     }
 }
 
@@ -341,27 +330,26 @@ ConfigService::Snapshot ConfigService::decodeSnapshot(std::string_view nodeId, s
     return snapshot;
 }
 
-ruvia::task<ConfigService::Snapshot> ConfigService::storeSnapshot(ruvia::db_transaction& fence, std::string_view nodeId, Snapshot snapshot) {
-    // An empty configuration has no devices that can produce samples. Its
-    // digest is constant across revisions, so there is nothing to retain.
-    if (snapshot.items.empty()) {
-        co_return snapshot;
-    }
+ruvia::task<ConfigService::Snapshot> ConfigService::loadSnapshotByRevision(ruvia::db_transaction& fence, std::string_view nodeId, std::uint64_t revision, std::string_view legacyEmpty) {
+    using Revision = persistence::EdgeConfigRevisionEntity;
     using Entity = persistence::EdgeAcquisitionSnapshotEntity;
-    Entity row;
-    const auto revision = snapshot.revision;
-    auto document = snapshotDocument(snapshot);
-    row.template set<"node_id">(nodeId).template set<"revision">(static_cast<std::int64_t>(revision)).template set<"digest">(snapshot.digest);
-    row.template set<"payload">(std::move(document));
-    const auto upsertResult = co_await fence.repository<Entity>().upsert(row, { .do_nothing_ = true });
-    if (upsertResult.affected_rows() == 0) {
-        auto stored = co_await loadSnapshotByRevision(fence, nodeId, revision);
-        if (!stored) {
-            throw std::runtime_error("edge acquisition snapshot was not persisted");
-        }
-        co_return std::move(*stored);
+    using ruvia::db_expr;
+    auto payload = db_expr::coalesce({ Revision::column<"empty_snapshot">("revision").to_expr(), Entity::column<"payload">("snapshot").to_expr() });
+    if (!legacyEmpty.empty()) {
+        // Even the sole surviving copy from a legacy event must match
+        // the revision's stored digest before it can reach the queue.
+        payload = db_expr::coalesce({ payload, db_expr::value(legacyEmpty).cast(ruvia::db_data_type::jsonb) });
     }
-    co_return snapshot;
+    auto query = fence.repository<Revision>().query_builder("revision");
+    query.select({ Revision::column<"sha256">("revision").as("digest"), { "payload", payload } })
+        .join<Entity>(ruvia::db_join_type::left, "snapshot", (Entity::column<"node_id">("snapshot") == Revision::column<"node_id">("revision")) && (Entity::column<"revision">("snapshot") == Revision::column<"revision">("revision")))
+        .where(Revision::column<"node_id">("revision") == nodeId)
+        .and_where(Revision::column<"revision">("revision") == static_cast<std::int64_t>(revision));
+    const auto row = co_await query.get_first<Entity>();
+    if (!row) {
+        throw std::runtime_error("missing persisted edge snapshot");
+    }
+    co_return decodeSnapshot(nodeId, revision, row->get<"digest">(), row->get<"payload">());
 }
 
 pb::Protocol ConfigService::protocolValue(std::string_view value) {
@@ -609,11 +597,11 @@ void ConfigService::appendConfiguredDevices(std::vector<pb::ConfigItem>& items, 
             if (derivedFunctionLevel == 0) {
                 throw DerivedFunctionsUnsupported("边缘固件尚不支持派生点，请先升级固件");
             }
-            const auto required = service::common::derivedFunctionRequirements(point, derivedFunctionLevel);
+            const auto required = service::derived::derivedFunctionRequirements(point, derivedFunctionLevel);
             if (required.level > derivedFunctionLevel) {
                 throw DerivedFunctionsUnsupported("设备「" + definition.name + "」的派生点「" + point.name + "」使用的 " + required.names + " 需要公式函数级别 " + std::to_string(required.level) + "，固件仅支持级别 " + std::to_string(derivedFunctionLevel) + "，请先升级边缘固件");
             }
-            if (!derivedOutputTypes && service::common::hasExtendedDerivedOutput(point)) {
+            if (!derivedOutputTypes && service::derived::hasExtendedDerivedOutput(point)) {
                 throw DerivedFunctionsUnsupported("设备「" + definition.name + "」的派生点「" + point.name + "」的输出数据类型需要升级边缘固件至 0.3.89 或更新版本");
             }
             pb::ConfigItem item;
@@ -627,7 +615,7 @@ void ConfigService::appendConfiguredDevices(std::vector<pb::ConfigItem>& items, 
             target->set_expression(point.expression);
             target->set_boolean_result(point.valueType == "boolean");
             if (derivedOutputTypes) {
-                target->set_data_type(std::string(service::common::derivedDataType(point)));
+                target->set_data_type(std::string(service::derived::derivedDataType(point)));
                 target->set_rounding(point.rounding);
             }
             target->set_source_alias(point.sourceAlias);

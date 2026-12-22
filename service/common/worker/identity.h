@@ -3,7 +3,7 @@
 #include <cstddef>
 #include <string>
 
-#include "service/common/redis_scope.h"
+#include "service/common/messaging/redis_scope.h"
 
 namespace service::common {
 

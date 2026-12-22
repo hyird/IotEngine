@@ -14,7 +14,7 @@
 #include <ruvia/operation_options.h>
 #include <ruvia/timeout_duration.h>
 
-#include "service/common/http.h"
+#include "service/common/http/http.h"
 #include "service/common/live/live.message.h"
 #include "service/common/messaging/envelope.h"
 #include "service/middleware/live.h"

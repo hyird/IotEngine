@@ -4,7 +4,7 @@
 #include <string>
 #include <string_view>
 
-#include "service/common/redis_scope.h"
+#include "service/common/messaging/redis_scope.h"
 
 namespace service::message::collector {
 

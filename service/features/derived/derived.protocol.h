@@ -9,6 +9,7 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -23,6 +24,14 @@
 
 namespace service::derived {
 
+[[nodiscard]] common::DerivedPointPort pointPort();
+[[nodiscard]] std::vector<common::DerivedPoint> orderDerivedPoints(const ruvia::json_value& config, std::span<const ruvia::json_value> sources = {});
+[[nodiscard]] std::string_view derivedDataType(const common::DerivedPoint& point);
+[[nodiscard]] bool derivedIntegerType(std::string_view type);
+[[nodiscard]] bool hasExtendedDerivedOutput(const common::DerivedPoint& point);
+[[nodiscard]] unsigned derivedFunctionLevel(const ruvia::json_value& capability);
+[[nodiscard]] common::DerivedFunctionRequirements derivedFunctionRequirements(const common::DerivedPoint& point, unsigned level);
+
 using DerivedScalar = std::variant<bool, std::int64_t, std::uint64_t, double>;
 
 // double 计算结果先舍入再检查半开边界，避免 INT64/UINT64 最大值转 double 后上溢。
@@ -30,11 +39,11 @@ inline DerivedScalar convertDerivedOutput(const common::DerivedPoint& point, dou
     if (!std::isfinite(value)) {
         throw std::domain_error("overflow");
     }
-    const auto type = common::derivedDataType(point);
+    const auto type = derivedDataType(point);
     if (type == "BOOL") {
         return value != 0;
     }
-    if (common::derivedIntegerType(type)) {
+    if (derivedIntegerType(type)) {
         value = point.rounding == "truncate" ? std::trunc(value) : std::round(value);
         const bool unsignedType = type.starts_with("UINT");
         const int bits = type.ends_with("8") ? 8 : type.ends_with("16") ? 16

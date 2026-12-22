@@ -8,7 +8,7 @@
 #include <ruvia/model_schema.h>
 
 #include "service/common/gb28181/gb28181.message.h"
-#include "service/common/http.h"
+#include "service/common/http/http.h"
 #include "service/utils/text.h"
 
 namespace service::gb28181 {

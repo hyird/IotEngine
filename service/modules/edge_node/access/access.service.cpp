@@ -9,8 +9,8 @@
 #include <ruvia/db_query.h>
 #include <ruvia/db_repository.h>
 
-#include "service/common/http.h"
-#include "service/common/uuid.h"
+#include "service/common/http/http.h"
+#include "service/common/types/uuid.h"
 #include "service/modules/edge_node/edge_node.entity.h"
 #include "service/modules/edge_node/edge_node.error.h"
 #include "service/modules/system/auth/auth.service.h"

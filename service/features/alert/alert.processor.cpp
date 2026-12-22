@@ -9,7 +9,7 @@
 
 #include <ruvia/stop_token.h>
 
-#include "service/common/uuid.h"
+#include "service/common/types/uuid.h"
 #include "service/features/configuration/configuration.processor.h"
 #include "service/features/live/live.processor.h"
 #include "service/features/telemetry/telemetry.protocol.h"
@@ -136,32 +136,28 @@ ruvia::db_query AlertEvaluationService::offlineEvaluationQuery(const std::set<st
 
 ruvia::task<void> AlertEvaluationService::drainOutbox(ruvia::web_worker_context& context) {
     using Outbox = service::alert::persistence::AlertEventOutboxEntity;
+    // Concurrent drains share the event's durable ID; the publication script
+    // admits it only once. Delete only after successful publication.
+    auto database = ruvia::db(context, "background");
     while (true) {
-        const bool published = co_await ruvia::db(context, "background").in_transaction([&context](ruvia::db_transaction& transaction) -> ruvia::task<bool> {
-            auto eventsQueryBuilder = transaction.template repository<Outbox>().query_builder();
-            eventsQueryBuilder
-                .select({
-                    { "event_id", (ruvia::db_expr::column(Outbox::column<"event_id">().name())).cast(Type::text) },
-                    Outbox::column<"event_type">().select(),
-                    { "device_id", (ruvia::db_expr::column(Outbox::column<"device_id">().name())).cast(Type::text) },
-                    Outbox::column<"device_code">().select(),
-                    Outbox::column<"occurred_at_ms">().select(),
-                    { "data", (ruvia::db_expr::column(Outbox::column<"data">().name())).cast(Type::text) },
-                })
-                .order_by(ruvia::db_expr::column(Outbox::column<"created_at">().name()))
-                .add_order_by(ruvia::db_expr::column(Outbox::column<"event_id">().name()))
-                .limit(256)
-                .lock({ .mode_ = ruvia::db_row_lock::update, .skip_locked_ = true });
-            const auto events = co_await eventsQueryBuilder.get_many();
-            if (events.empty()) {
-                co_return false;
-            }
-            co_await publishOutboxRows(context, transaction, events);
-            co_return true;
-        });
-        if (!published) {
+        auto eventsQueryBuilder = database.template repository<Outbox>().query_builder();
+        eventsQueryBuilder
+            .select({
+                { "event_id", (ruvia::db_expr::column(Outbox::column<"event_id">().name())).cast(Type::text) },
+                Outbox::column<"event_type">().select(),
+                { "device_id", (ruvia::db_expr::column(Outbox::column<"device_id">().name())).cast(Type::text) },
+                Outbox::column<"device_code">().select(),
+                Outbox::column<"occurred_at_ms">().select(),
+                { "data", (ruvia::db_expr::column(Outbox::column<"data">().name())).cast(Type::text) },
+            })
+            .order_by(ruvia::db_expr::column(Outbox::column<"created_at">().name()))
+            .add_order_by(ruvia::db_expr::column(Outbox::column<"event_id">().name()))
+            .limit(256);
+        const auto events = co_await eventsQueryBuilder.get_many();
+        if (events.empty()) {
             co_return;
         }
+        co_await publishOutboxRows(context, database, events);
     }
 }
 
@@ -501,45 +497,40 @@ ruvia::task<void> AlertEvaluationService::evaluateTelemetry(ruvia::web_worker_co
         messages.push_back(service::message::parsedFrom(entry));
         service::telemetry::contract::repairInvalidUtf8(messages.back());
     }
-    co_await service::configuration::fenceAcquisition(context, messages, [&context, &messages]() -> ruvia::task<void> {
-        std::erase_if(messages, [](const auto& value) {
-            return value.historyOnly;
-        });
-        const auto metadataState = co_await metadata::activity(context, messages);
-        if (metadataState.offlineRules) {
-            co_await metadata::schedule(ruvia::redis(context), context.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, messages);
-        }
-        auto active = metadataState.devices;
-        std::vector<std::size_t> pendingNonEmpty;
-        pendingNonEmpty.reserve(messages.size());
-        for (std::size_t index = 0; index < messages.size(); ++index) {
-            if (service::telemetry::contract::isSl651EmptyReport(messages[index])) {
-                active[index] = false;
-            } else {
-                pendingNonEmpty.push_back(index);
-            }
-        }
-        // 按设备分波批处理：每波内设备互不重复，避免 ON CONFLICT DO UPDATE 同批命中同一行并合并评估与写库。
-        std::vector<std::size_t> cursorWave;
-        std::vector<std::size_t> nextWave;
-        cursorWave = std::move(pendingNonEmpty);
-        while (!cursorWave.empty()) {
-            std::vector<const service::message::ParsedDeviceMessage*> waveMessages;
-            std::vector<bool> waveActive;
-            std::unordered_set<std::string_view> seenDevices;
-            nextWave.clear();
-            for (const auto index : cursorWave) {
-                if (seenDevices.insert(messages[index].deviceId).second) {
-                    waveMessages.push_back(&messages[index]);
-                    waveActive.push_back(index < active.size() && active[index]);
-                } else {
-                    nextWave.push_back(index);
-                }
-            }
-            const auto wavePrevious = co_await recordInputBatch(context, waveMessages);
-            co_await evaluateSamples(context, waveMessages, wavePrevious, waveActive);
-            cursorWave.swap(nextWave);
-        }
+    co_await service::configuration::fenceAcquisition(context, messages);
+    std::erase_if(messages, [](const auto& value) {
+        return value.historyOnly;
     });
+    const auto metadataState = co_await metadata::activity(context, messages);
+    if (metadataState.offlineRules) {
+        co_await metadata::schedule(ruvia::redis(context), context.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, messages);
+    }
+    const auto& active = metadataState.devices;
+    std::vector<std::size_t> cursorWave;
+    cursorWave.reserve(messages.size());
+    for (std::size_t index = 0; index < messages.size(); ++index) {
+        if (!service::telemetry::contract::isSl651EmptyReport(messages[index])) {
+            cursorWave.push_back(index);
+        }
+    }
+    // 按设备分波批处理：每波内设备互不重复，避免 ON CONFLICT DO UPDATE 同批命中同一行并合并评估与写库。
+    std::vector<std::size_t> nextWave;
+    while (!cursorWave.empty()) {
+        std::vector<const service::message::ParsedDeviceMessage*> waveMessages;
+        std::vector<bool> waveActive;
+        std::unordered_set<std::string_view> seenDevices;
+        nextWave.clear();
+        for (const auto index : cursorWave) {
+            if (seenDevices.insert(messages[index].deviceId).second) {
+                waveMessages.push_back(&messages[index]);
+                waveActive.push_back(index < active.size() && active[index]);
+            } else {
+                nextWave.push_back(index);
+            }
+        }
+        const auto wavePrevious = co_await recordInputBatch(context, waveMessages);
+        co_await evaluateSamples(context, waveMessages, wavePrevious, waveActive);
+        cursorWave.swap(nextWave);
+    }
 }
 } // namespace service::alert

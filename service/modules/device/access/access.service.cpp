@@ -12,8 +12,8 @@
 #include <ruvia/db_query.h>
 #include <ruvia/db_repository.h>
 
-#include "service/common/database.h"
-#include "service/common/http.h"
+#include "service/common/database/expression.h"
+#include "service/common/http/http.h"
 #include "service/modules/device/device.entity.h"
 #include "service/modules/device/device.service.h"
 #include "service/modules/system/auth/auth.service.h"

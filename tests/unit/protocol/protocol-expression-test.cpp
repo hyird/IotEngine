@@ -4,7 +4,7 @@
 
 #include <ruvia/model_json.h>
 
-#include "service/common/http.h"
+#include "service/common/http/http.h"
 #include "service/modules/protocol/protocol.service.h"
 
 namespace {

@@ -12,12 +12,14 @@
 #include <ruvia/task.h>
 
 #include "service/common/messaging/envelope.h"
-#include "service/common/uuid.h"
-#include "service/common/worker.h"
+#include "service/common/types/uuid.h"
+#include "service/common/worker/identity.h"
 #include "service/features/collector/collector.types.h"
 #include "service/features/packet_log/packet_log.types.h"
 
 namespace service::collector {
+
+[[nodiscard]] bool retryableFailure(std::string_view reason);
 
 // 命令生命周期：登记本 Worker 已认领的命令与广播子任务，按失败原因决定重试，
 // 终结时发布结果或死信并确认输入条目。实例归所属 Collector Worker，借用其稳定身份（Worker 必须活得更久），不持有连接或协议会话；

@@ -11,10 +11,10 @@
 #include <ruvia/db_pg_query.h>
 #include <ruvia/db_query.h>
 
-#include "service/common/advisory_lock.h"
-#include "service/common/database.h"
-#include "service/common/http.h"
-#include "service/common/uuid.h"
+#include "service/common/database/advisory_lock.h"
+#include "service/common/database/expression.h"
+#include "service/common/http/http.h"
+#include "service/common/types/uuid.h"
 #include "service/modules/system/dept/dept.entity.h"
 #include "service/modules/system/dept/dept.error.h"
 #include "service/modules/system/identity/identity.service.h"

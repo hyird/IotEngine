@@ -2,7 +2,7 @@
 #include <stdexcept>
 
 #include "service/common/messaging/envelope.h"
-#include "service/common/uuid.h"
+#include "service/common/types/uuid.h"
 #include "service/features/telemetry/telemetry.protocol.h"
 #include "service/utils/uuid.h"
 

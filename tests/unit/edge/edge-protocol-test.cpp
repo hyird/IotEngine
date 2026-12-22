@@ -10,7 +10,7 @@
 
 #include "service/common/edge/edge.message.h"
 #include "service/common/messaging/envelope.h"
-#include "service/common/uuid.h"
+#include "service/common/types/uuid.h"
 #include "service/features/edge/edge.config.h"
 #include "service/features/edge/edge.protocol.h"
 #include "service/utils/uuid.h"

@@ -117,7 +117,7 @@ Linux 默认使用 `x64-linux-musl` triplet 与 `ports/cmake/llvm.cmake` 链式�
 需要 SSE 的接口按 HTTP `Accept` 协商：仅提供事件流的接口可接受 `*/*` 或缺失的 `Accept`；同时提供 JSON 和 SSE 的开放查询按权重选择，同权或缺失时优先 JSON。若所有可用表示均被排除（例如 `q=0`），返回 406，不建立订阅或 VPN 租约。
 Redis Pub/Sub 的 `read()` 返回恰为确认或消息之一的类型化事件：确认名称为 `optional`（缺省为 nil 退订确认），消息的 `pattern()` 有值即模式投递。WebSocket 关闭码使用受检 `websocket_close_code`，Edge 网关的 1002/1008/1011 与压缩参数（`deflater_.compression_level_ = 9`、启用 context takeover）保持不变。
 Ruvia 使用 Asio 的公开运行时配置与 disposition API，与 `ports/vcpkg/asio` 固定的 `1.38.2` 配套。
-每个 Worker 通过 `LiveHub` 复用单一独占 Redis Pub/Sub 连接向本 Worker 内的实时连接扇出（不再为每条 SSE 连接或同进程跨层调用分配独立订阅连接）；订阅确认及断线重连后刷新认证会话失效缓存并重新对齐快照，Pub/Sub 只通知，可靠结果仍从持久化结果键及序号/ACK 恢复，业务写事务提交后由所属 Worker 显式发布 `outbox:notify` 唤醒投递。同 Worker 内，`features/` 可直接引用 `modules/` 的 `.entity.h` 和 `.service.h`，反向调用经由 `service/common/<领域>/*.port.h` 的 `*Port` 契约端口执行。PostgreSQL 与 Redis 错误统一通过 `backend_error_code` 和标准 `std::error_code` 判断，不再使用各异常类型内的旧错误枚举。
+每个 Worker 通过 `LiveHub` 复用单一独占 Redis Pub/Sub 连接向本 Worker 内的实时连接扇出（不再为每条 SSE 连接或同进程跨层调用分配独立订阅连接）；订阅确认及断线重连后重新验证会话并对齐快照，Pub/Sub 只通知，可靠结果仍从持久化结果键及序号/ACK 恢复，业务写事务提交后由所属 Worker 显式发布 `outbox:notify` 唤醒投递。同 Worker 内，`features/` 可直接引用 `modules/` 的 `.entity.h` 和 `.service.h`，反向调用经由 `service/common/<领域>/*.port.h` 的 `*Port` 契约端口执行。PostgreSQL 与 Redis 错误统一通过 `backend_error_code` 和标准 `std::error_code` 判断，不再使用各异常类型内的旧错误枚举。
 业务变更分别发布到 `iot:db:<database>:live:topic:<topic>`；共享频道由实际 `REDIS_DATABASE` 显式派生，DB0 也不使用裸频道。同一数据库的多进程共享通知，不同数据库互不唤醒；Redis `SELECT` 本身不隔离 Pub/Sub。SSE 的权限缓存只属于当前连接，收到 auth 或丢失订阅时失效，恢复后只发送一次完整快照。终端输出一直保留到浏览器序号 ACK，取消订阅后仍能重放未确认帧。开发代理在 SSE 上游 close/error 时结束下游，浏览器仅在真实断流时有界退避重连，不再使用 45 秒空闲 watchdog。
 重订阅全部确认后、连接重新就绪前再次清空权限缓存并推进 generation，防止断线期间在途查询重填旧授权。第三方 SSE 在首帧提交前的认证、范围及查询错误保留原 HTTP 状态和 JSON；已建连后的撤权才使用 SSE error 并结束连接。终端刷新令牌不会丢弃待渲染帧：已接收但未渲染的重放不提前 ACK，已渲染帧重放会重发可确认序号，原 ACK 或重放 ACK 首次成功只推进一次渲染队列。
 `iot:live:changes` 只保留 runtime-config 的持久中继，不用于页面或定向回执。遥测、命令、配置及设备接入的持久消费流与业务截止时间 wake 流保留；每次实际 `XADD` 在同一 Lua 内发布 `iot:db:<database>:consumer:input:<stream>`，消费前先确认输入/截止时间订阅。PEL 可见性期限写入独立有序集合，ACK 同时移除对应期限并通知 `iot:db:<database>:consumer:deadline:<group>:<stream>`，消费者按最近期限唤醒，不固定周期扫描 PEL。开放接入事件与 Webhook wake 同时持久化、同时通知，幂等重放不重复入队或通知。持久键、Stream、结果与专属 UUID 频道不变。
@@ -128,6 +128,7 @@ Ruvia 使用 Asio 的公开运行时配置与 disposition API，与 `ports/vcpkg
 - `0002_outbox_delivery` 将已到期且未尝试的旧 `query.changed` 合并成每个主题一次刷新，不改业务事件标识；新刷新按主题和实体合并。业务事件、刷新和 VPN 分开认领，进程中断后未确认的认领在 60 秒后可重新投递。`OUTBOX_RECEIPT_RETENTION_DAYS` 同时控制已发布事件和幂等回执的保留期（默认 30 天，`0` 关闭），不清理待发、重试或死信。
 - `0003_schema_cleanup` 移除旧平台投影、网络配置版本列和旧固件下载令牌，升级前必须完成旧数据归档。
 - `0004_durable_actions` 为已开启调试的设备和链路恢复到期任务，账号撤销与 Edge 快照可在提交后按事件标识恢复。每个共享队列的 Outbox 协调者额外独占一条 PostgreSQL `LISTEN` 连接；重连后先确认订阅再恢复待办。
+- `0005_delivery_fences` 从保留的投递记录恢复 Edge 空快照；无法证明旧版本内容时，节点将收到新版本。VPN 撤销后地址保留至旧 Peer 清理成功。GB28181 归属复核使用临时认领记录，未确认的投影和到期任务可重新认领。
 
 同进程跨域控制（Edge、VPN、GB28181 等）在 Worker 启动装配阶段通过 `service/common/<领域>/*.port.h` 中的 `*Port` 契约端口直接绑定，不再维护每 Worker 独立 Redis Stream 请求流与租约；持久业务流消费组仍通过 `service/utils/redis.h` 中的 `ensureGroup` / `kEnsureGroupScript` 原子创建并按需设置流过期时间。
 
@@ -177,8 +178,7 @@ UUID 的时间戳和 74-bit 序列由每个 Worker 的 `common::UuidV7State` 值
 `utils::nextUuid(state)` 显式借用该状态，时间前进或序列溢出时获取随机熵，无全局生成器或锁。
 
 所有 Service Worker 都参与配置投影和 latest 恢复认领，不指定 Worker 0。
-`coordination` 数据库别名持有启动认领的事务 advisory lock，完成标记按进程 incarnation 写入 Redis，
-等待者只在成功完成后进入就绪；失败不写完成标记。配置新版本完整生成、latest 恢复完成后，
+同一次启动中，每种投影由一个 Worker 在 Redis 认领，其他 Worker 先确认订阅再读取完成状态。失败或超时不进入就绪。配置新版本完整生成、latest 恢复完成后，
 才启动 Collector、GB28181 和业务消费任务。latest 分页恢复合并为一次最终实时通知。
 
 `ComponentLifecycle` 归属 observability 的运行监督，只有装配入口引用；

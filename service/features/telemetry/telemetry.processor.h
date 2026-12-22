@@ -15,11 +15,11 @@
 #include <ruvia/task.h>
 #include <ruvia/web_worker.h>
 
-#include "service/common/http.h"
+#include "service/common/http/http.h"
 #include "service/common/messaging/envelope.h"
-#include "service/common/redis_scope.h"
+#include "service/common/messaging/redis_scope.h"
 #include "service/common/telemetry/telemetry.message.h"
-#include "service/common/worker.h"
+#include "service/common/worker/identity.h"
 #include "service/features/telemetry/latest/latest.entity.h"
 #include "service/features/telemetry/latest/latest.processor.h"
 #include "service/features/telemetry/telemetry.entity.h"

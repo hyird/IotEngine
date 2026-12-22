@@ -11,7 +11,7 @@
 #include <ruvia/web_worker.h>
 
 #include "service/common/live/live.message.h"
-#include "service/common/worker.h"
+#include "service/common/worker/identity.h"
 #include "service/features/live/session/session.entity.h"
 #include "service/utils/log.h"
 #include "service/utils/redis.h"

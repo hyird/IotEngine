@@ -7,7 +7,7 @@
 #include <ruvia/http_error.h>
 #include <ruvia/middleware.h>
 
-#include "service/common/http.h"
+#include "service/common/http/http.h"
 
 namespace service::middleware {
 

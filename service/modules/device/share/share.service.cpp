@@ -15,10 +15,10 @@
 #include <ruvia/db_repository.h>
 #include <ruvia/model_json.h>
 
-#include "service/common/advisory_lock.h"
-#include "service/common/database.h"
-#include "service/common/http.h"
-#include "service/common/uuid.h"
+#include "service/common/database/advisory_lock.h"
+#include "service/common/database/expression.h"
+#include "service/common/http/http.h"
+#include "service/common/types/uuid.h"
 #include "service/modules/device/device.entity.h"
 #include "service/modules/device/device.service.h"
 #include "service/modules/system/audit/audit.service.h"

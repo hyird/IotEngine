@@ -18,11 +18,13 @@
 #include <ruvia/task.h>
 #include <ruvia/web_worker.h>
 
-#include "service/common/advisory_lock.h"
 #include "service/common/messaging/envelope.h"
+#include "service/common/types/uuid.h"
+#include "service/features/sync/sync.entity.h"
 #include "service/modules/device/device.tables.entity.h"
 #include "service/modules/sync/sync.tables.entity.h"
 #include "service/utils/redis.h"
+#include "service/utils/uuid.h"
 
 namespace service::sync::projection {
 
@@ -30,25 +32,14 @@ namespace service::sync::projection {
 inline constexpr std::string_view kSourceDevicesKey{ "iot:sync:source-devices" };
 inline constexpr std::string_view kReadyKey{ "iot:sync:ready" };
 
-// KEYS[1]: 源设备集合，KEYS[2]: 就绪标记；ARGV: 源设备 ID。原子替换整个集合。
-inline constexpr std::string_view kRefreshScript = R"lua(
-redis.call('DEL', KEYS[1])
-for index = 1, #ARGV do
-  redis.call('SADD', KEYS[1], ARGV[index])
-end
-redis.call('SET', KEYS[2], '1')
-return #ARGV
-)lua";
-
-// 在规则投影锁内读取权威快照并替换 Redis 集合，多实例刷新按提交顺序串行。
 template <typename Context>
 ruvia::task<void> refresh(Context& context) {
     using Type = ruvia::db_data_type;
     using Rule = service::sync::entities::DataSyncRuleEntity;
     using Device = service::device::entities::DeviceEntity;
-    co_await db(context, "background").in_transaction([&context](ruvia::db_transaction& transaction) -> ruvia::task<void> {
-        co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kDataSyncProjection);
-        auto builder = transaction.template repository<Rule>().query_builder("r");
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        const auto expected = (co_await redis(context).get(kReadyKey)).value_or("");
+        auto builder = db(context, "background").template repository<Rule>().query_builder("r");
         builder.select({ { "source_device_id", (Rule::column<"source_device_id">("r").to_expr()).cast(Type::text) } })
             .distinct()
             .template join<Device>(ruvia::db_join_type::inner, "s", Device::column<"id">("s") == Rule::column<"source_device_id">("r"))
@@ -58,14 +49,23 @@ ruvia::task<void> refresh(Context& context) {
             .and_where(Device::column<"deleted_at">("s").is_null())
             .and_where(Device::column<"deleted_at">("t").is_null());
         const auto devices = co_await builder.template get_scalars<std::string>();
-        const std::vector<std::string_view> arguments(devices.begin(), devices.end());
+        const auto generation = service::utils::nextUuid(context.template worker_state<service::common::UuidV7State>());
+        std::vector<std::string_view> arguments;
+        arguments.reserve(devices.size() + 2);
+        arguments.push_back(expected);
+        arguments.push_back(generation);
+        arguments.insert(arguments.end(), devices.begin(), devices.end());
         const std::string_view keys[]{ kSourceDevicesKey, kReadyKey };
-        static const ruvia::redis_script script(kRefreshScript);
+        static const ruvia::redis_script script(persistence::kRefreshScript);
         const auto reply = co_await redis(context).eval_script(script, keys, arguments);
         if (reply.kind() != ruvia::redis_value::kind_type::integer) {
             service::utils::redis::throwValue("refresh data sync source devices", reply);
         }
-    });
+        if (reply.integer()) {
+            co_return;
+        }
+    }
+    throw std::runtime_error("data sync metadata changed repeatedly during publication");
 }
 
 // 返回批次中拥有启用规则的源设备；投影尚未就绪时先刷新。

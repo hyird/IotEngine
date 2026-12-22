@@ -16,7 +16,7 @@
 
 #include "service/common/live/live.message.h"
 #include "service/common/live/live.port.h"
-#include "service/common/worker.h"
+#include "service/common/worker/identity.h"
 #include "service/features/vpn/vpn.processor.h"
 #include "service/utils/log.h"
 #include "service/utils/worker_task.h"
@@ -39,7 +39,7 @@ class VpnHubRuntime final {
     void stop() noexcept;
 
   private:
-    ruvia::task<void> watch(ruvia::web_worker_context& context, ruvia::stop_token stop);
+    ruvia::task<void> watch(ruvia::web_worker_context& context, service::utils::WorkerReady& startup, ruvia::stop_token stop);
 
     ruvia::task<void> run(ruvia::web_worker_context& context, service::utils::WorkerReady& ready, ruvia::stop_token stop);
 

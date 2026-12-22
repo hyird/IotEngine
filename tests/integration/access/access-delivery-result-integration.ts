@@ -9,28 +9,99 @@ const prefix = `iot:test:access-result:${crypto.randomUUID()}`;
 const stream = `${prefix}:results`;
 const progress = `${prefix}:progress`;
 const inputChannel = sharedChannel(redisUrl, `consumer:input:${stream}`);
+const deadlineChannel = sharedChannel(redisUrl, `${prefix}:deadline`);
+const schedule = `${prefix}:schedule`;
+const entryPrefix = `${prefix}:entry:`;
+const eventType = 'device.data.reported';
+const event = crypto.randomUUID();
+const retryId = (target: string) => `${eventType}:${event}:${target}`;
+const entry = (target: string) => entryPrefix + retryId(target);
+const deadlines: string[] = [];
 const barrierChannel = `${prefix}:barrier`;
 const notices: { payload: string; channel: string }[] = [];
 let barrier: (() => void) | undefined;
 const source = await Bun.file('service/features/access/access.entity.h').text();
-const lua = source.match(/\bkDeliveryResultScript\s*=\s*R"lua\(([\s\S]*?)\)lua"/)?.[1];
-assert(lua, 'missing production Lua constant: kDeliveryResultScript');
-const publish = (target: string, completed: boolean) =>
+function script(name: string) {
+    const match = source.match(new RegExp(`\\b${name}\\s*=\\s*R"lua\\(([\\s\\S]*?)\\)lua"`));
+    assert(match, `missing production Lua constant: ${name}`);
+    return match[1];
+}
+const initialScript = script('kInitialTargetsScript');
+const initialTargets = () =>
     redis.send('EVAL', [
-        lua,
-        '3',
+        initialScript,
+        '2',
+        progress,
+        schedule,
+        entryPrefix,
+        `${eventType}:${event}:`,
+        'webhook-1',
+        'mqtt-1',
+        'mqtt-2',
+    ]);
+const resultScript = script('kDeliveryResultScript');
+const claimScript = script('kClaimRetryScript');
+const prepareScript = script('kPrepareRetryScript');
+const publish = (target: string, completed: boolean, token = '', delay = '60000') =>
+    redis.send('EVAL', [
+        resultScript,
+        '6',
         stream,
         progress,
         inputChannel,
+        schedule,
+        entry(target),
+        deadlineChannel,
         target,
         '100000',
-        '60',
+        '600',
         completed ? '1' : '0',
+        retryId(target),
+        token,
+        delay,
+        event,
+        new Date().toISOString(),
         'target',
         target,
+        'event_type',
+        eventType,
+        'access_key_id',
+        'key',
+        'device_id',
+        'device',
+        'device_code',
+        'code',
+        'request_payload',
+        '{}',
         'status',
         completed ? 'success' : 'failed',
     ]);
+const claim = (token: string) =>
+    redis.send('EVAL', [
+        claimScript,
+        '2',
+        schedule,
+        deadlineChannel,
+        '120000',
+        '4',
+        entryPrefix,
+        token,
+    ]) as Promise<[[string, string[]][], number | null]>;
+const prepare = (target: string, token: string, authorized: boolean) =>
+    redis.send('EVAL', [
+        prepareScript,
+        '4',
+        schedule,
+        entry(target),
+        progress,
+        deadlineChannel,
+        retryId(target),
+        token,
+        target,
+        authorized ? '1' : '0',
+    ]);
+const deadline = (target: string) => redis.send('ZSCORE', [schedule, retryId(target)]);
+const due = (target: string) => redis.send('ZADD', [schedule, '0', retryId(target)]);
 async function drainNotices() {
     const ready = Promise.withResolvers<void>();
     barrier = ready.resolve;
@@ -45,6 +116,24 @@ try {
         notices.push({ payload, channel })
     );
     await subscriber.subscribe(barrierChannel, () => barrier?.());
+    await subscriber.subscribe(deadlineChannel, (payload) => deadlines.push(payload));
+
+    // Redis Lua errors do not roll back prior commands. A malformed queue may not
+    // append a result or leave an orphan that an event redelivery would ACK.
+    for (const key of [schedule, entry('mqtt-1'), progress, stream]) {
+        await redis.send('SET', [key, 'wrong-type']);
+        await assert.rejects(publish('mqtt-1', false), /unexpected delivery key type/);
+        assert.equal(await redis.send('GET', [key]), 'wrong-type');
+        await redis.send('DEL', [key]);
+        assert.equal(
+            Number(await redis.send('EXISTS', [stream, progress, entry('mqtt-1'), schedule])),
+            0
+        );
+    }
+    await assert.rejects(publish('mqtt-1', false, '', '-1'), /invalid delivery arguments/);
+    assert.deepEqual(await drainNotices(), []);
+    assert.deepEqual(deadlines, []);
+    assert.deepEqual(await initialTargets(), [0, 1, 2]);
     const first = String(await publish('webhook-1', true));
     assert.deepEqual(await drainNotices(), [{ payload: first, channel: inputChannel }]);
     assert.equal(await redis.send('HGET', [progress, 'webhook-1']), '1');
@@ -57,22 +146,106 @@ try {
     );
     assert.equal(Number(await redis.send('XLEN', [stream])), 1);
 
-    // Failed MQTT deliveries remain retryable; every actual retry result must
-    // wake its consumer via the stream input channel.
-    const failed = String(await publish('mqtt-1', false));
-    const retry = String(await publish('mqtt-1', true));
-    assert.deepEqual(await drainNotices(), [
-        { payload: failed, channel: inputChannel },
-        { payload: retry, channel: inputChannel },
-    ]);
-    assert.equal(await redis.send('HGET', [progress, 'mqtt-1']), '1');
-    assert.equal(await publish('mqtt-1', true), null);
+    assert.deepEqual(await initialTargets(), [1, 2]);
+    const target = 'mqtt-1';
+    const failed = String(await publish(target, false));
+    const firstDeadline = await deadline(target);
+    assert(firstDeadline);
+    assert.deepEqual(await drainNotices(), [{ payload: failed, channel: inputChannel }]);
+    assert.deepEqual(deadlines.splice(0), [String(firstDeadline)]);
+    assert.deepEqual(
+        await initialTargets(),
+        [2],
+        'replayed events must not bypass pending retries'
+    );
+    assert.equal(await publish(target, false, '', '1'), null);
+    assert.equal(await deadline(target), firstDeadline);
+    assert.equal(await redis.send('HGET', [progress, target]), null);
+    assert.equal(await redis.send('HGET', [entry(target), 'attempts']), '1');
+
+    // A later task must not wake all workers when the nearest deadline is unchanged.
+    const later = String(await publish('mqtt-2', false, '', '180000'));
+    assert.deepEqual(await drainNotices(), [{ payload: later, channel: inputChannel }]);
+    assert.deepEqual(deadlines, []);
+    await due('mqtt-2');
+    await claim('revoked');
+    assert.equal(await prepare('mqtt-2', 'revoked', false), 0);
+    assert.equal(await deadline('mqtt-2'), null);
+    assert.equal(await redis.send('EXISTS', [entry('mqtt-2')]), 0);
+    assert.deepEqual(await drainNotices(), []);
+    assert.deepEqual(deadlines.splice(0), [String(firstDeadline)]);
+
+    // Even a bad *later* entry in the claim batch must not lease an earlier one.
+    await due(target);
+    await redis.send('SET', [entry('mqtt-2'), 'wrong-type']);
+    await due('mqtt-2');
+    await assert.rejects(claim('aborted'), /WRONGTYPE/);
+    assert.equal(await deadline(target), 0);
+    assert.equal(await redis.send('HGET', [entry(target), 'claim_token']), null);
+    await redis.send('DEL', [entry('mqtt-2')]);
+    const [claimed, next] = await claim('owner');
+    assert.deepEqual(
+        claimed.map(([id]) => id),
+        [retryId(target)]
+    );
+    assert.equal(next, 120000);
+    assert.equal(await deadline('mqtt-2'), null, 'expired hash should be pruned');
+    assert.equal(await prepare(target, 'owner', true), 1);
+    assert.deepEqual((await claim('contender'))[0], []);
+    assert.deepEqual(await drainNotices(), []);
+    assert.deepEqual(deadlines.splice(0), [String(await deadline(target))]);
+
+    // Move the lease into the past and let another worker take it. A late
+    // success, failure or cancellation may not settle the replacement claim.
+    await due(target);
+    assert.equal(await publish(target, true, 'owner'), null);
+    assert.equal(await prepare(target, 'owner', false), 0);
+    assert.equal((await claim('successor'))[0][0][0], retryId(target));
+    const lease = await deadline(target);
+    assert.equal(await publish(target, true, 'owner'), null);
+    assert.equal(await publish(target, false, 'owner'), null);
+    assert.equal(await prepare(target, 'owner', false), 0);
+    assert.equal(await deadline(target), lease);
+    assert.equal(await redis.send('HGET', [progress, target]), null);
+    assert.equal(await prepare(target, 'successor', true), 1);
+    assert.deepEqual(await drainNotices(), []);
+    assert.deepEqual(deadlines.splice(0), [String(lease)]);
+
+    await redis.send('PEXPIRE', [entry(target), '300000']);
+    const retried = String(await publish(target, false, 'successor', '2000'));
+    const rescheduled = await deadline(target);
+    assert(Number(rescheduled) < Number(lease));
+    assert.equal(await redis.send('HGET', [entry(target), 'attempts']), '2');
+    const ttl = Number(await redis.send('PTTL', [entry(target)]));
+    assert(ttl > 0 && ttl <= 300000, 'retry must not extend the original retention period');
+    assert.equal(await publish(target, true, 'successor'), null);
+    assert.deepEqual(await drainNotices(), [{ payload: retried, channel: inputChannel }]);
+    assert.deepEqual(deadlines.splice(0), [String(rescheduled)]);
+
+    await due(target);
+    await claim('last');
+    const lastLease = await deadline(target);
+    const retry = String(await publish(target, true, 'last'));
+    assert.deepEqual(await drainNotices(), [{ payload: retry, channel: inputChannel }]);
+    assert.deepEqual(deadlines.splice(0), [String(lastLease), '']);
+    assert.equal(await redis.send('HGET', [progress, target]), '1');
+    assert.equal(await publish(target, true), null);
+    assert.equal(await deadline(target), null);
+    assert.equal(await redis.send('EXISTS', [entry(target)]), 0);
+    assert.deepEqual(await initialTargets(), [2]);
     assert.deepEqual(await drainNotices(), []);
     console.log(
-        'PASS durable access delivery result input notifications and completion deduplication'
+        'PASS atomic delivery results, retry deadlines, lease takeover and stale-owner fencing'
     );
 } finally {
-    await redis.send('DEL', [stream, progress]);
+    await redis.send('DEL', [
+        stream,
+        progress,
+        schedule,
+        entry('mqtt-1'),
+        entry('mqtt-2'),
+        entry('webhook-1'),
+    ]);
     await subscriber.unsubscribe().catch(() => {});
     subscriber.close();
     redis.close();

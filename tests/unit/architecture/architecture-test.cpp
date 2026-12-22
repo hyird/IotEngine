@@ -369,6 +369,7 @@ void testCommonFileLayout() {
         if (entry.is_directory()) {
             requireFeatureRule(isSnakeCase(path.filename().string()), path, "contract directory must use snake_case");
         } else {
+            requireFeatureRule(path.parent_path() != root, path, "common header must belong to a domain");
             requireFeatureRule(entry.is_regular_file() && path.extension() == ".h" && !path.filename().string().ends_with(".entity.h"), path, "common contains a non-contract file or storage entity");
         }
     }
@@ -996,8 +997,36 @@ void testLayerDependencies() {
     }
 }
 
+// Count production owners, not translation units. A common-to-common include
+// alone is not evidence of reuse, nor are two subdirectories of one feature.
+void requireSharedHeaders(const Dependencies& includes) {
+    constexpr std::string_view prefix = "service/common/";
+    std::unordered_map<std::string_view, std::unordered_set<std::string_view>> consumers;
+    for (const auto& [file, imports] : includes) {
+        if (file.starts_with(prefix)) {
+            continue;
+        }
+        auto owner = businessOwner(file);
+        if (owner.empty()) {
+            constexpr std::string_view root = "service/";
+            owner = file == "service/server.cpp" ? "service/assembly" : std::string_view(file).substr(0, file.find('/', root.size()));
+        }
+        for (const auto& target : imports) {
+            if (target.starts_with(prefix)) {
+                consumers[target].insert(owner);
+            }
+        }
+    }
+    for (const auto& [file, imports] : includes) {
+        if (file.starts_with(prefix) && consumers[file].size() < 2) {
+            throw std::runtime_error("common header needs two independent production consumers: " + file);
+        }
+    }
+}
+
 void testIncludeGraphBoundaries(const IncludeGraph& graph) {
     requireTransitiveBoundaries(graph.includes);
+    requireSharedHeaders(graph.includes);
     for (const auto& [owner, imports] : graph.includes) {
         const bool infrastructure = owner.starts_with("service/common/") ||
             owner.starts_with("service/utils/") ||
@@ -1342,6 +1371,9 @@ void testStorageOwnership(const IncludeGraph& graph) {
             requireFeatureRule(!hasImplicitIdentityGeneration(content), path, "common contract implicitly reads or generates a runtime identity");
             for (const auto name : { "co_await", "task_group", "enable_shared_from_this", "worker_pool", "worker_timer", "stop_source" }) {
                 requireFeatureRule(!containsWord(content, name), path, "common contract owns runtime state or executes I/O");
+            }
+            for (const auto name : { "decodeMqttReport", "orderedDerivedPoints", "validateDeviceParameterDefinitions", "deviceParameterValueMatches" }) {
+                requireFeatureRule(!containsWord(content, name), path, "common contract implements protocol or business rules");
             }
         }
         if (isModulePath(key)) {

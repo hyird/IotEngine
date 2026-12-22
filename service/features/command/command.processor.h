@@ -24,15 +24,15 @@
 #include <ruvia/stop_token.h>
 #include <ruvia/task.h>
 
-#include "service/common/advisory_lock.h"
 #include "service/common/collector/collector.message.h"
 #include "service/common/command/command.message.h"
+#include "service/common/database/advisory_lock.h"
 #include "service/common/edge/edge.message.h"
-#include "service/common/http.h"
+#include "service/common/http/http.h"
 #include "service/common/messaging/envelope.h"
-#include "service/common/redis_scope.h"
-#include "service/common/uuid.h"
-#include "service/common/worker.h"
+#include "service/common/messaging/redis_scope.h"
+#include "service/common/types/uuid.h"
+#include "service/common/worker/identity.h"
 #include "service/features/collector/collector.types.h"
 #include "service/features/command/command.entity.h"
 #include "service/features/command/command.types.h"
@@ -47,6 +47,36 @@
 #include "service/utils/uuid.h"
 
 namespace service::command {
+
+inline constexpr std::array<std::string_view, 2> kResultAcceptingStatuses{ "DISPATCHING", "AWAITING_RESULT" };
+
+constexpr std::string_view expiredDispatchState(bool claimPersisted) {
+    return claimPersisted ? "UNKNOWN" : "REJECTED";
+}
+
+// 超时或回读失败不能证明物理写入没有发生。
+constexpr std::string_view collectorResultState(bool success, std::string_view reason) {
+    if (!success && reason.starts_with("device_negative_ack:")) {
+        return "FAILED";
+    }
+    if (reason.find("write_ack_missing") != std::string_view::npos) {
+        return "UNKNOWN";
+    }
+    if (reason.find("readback_mismatch") != std::string_view::npos) {
+        return "READBACK_MISMATCH";
+    }
+    if (reason.find("readback") != std::string_view::npos) {
+        return "UNKNOWN";
+    }
+    if (success) {
+        return "SUCCEEDED";
+    }
+    if (reason == "command_invalid" || reason.starts_with("command_invalid:") || reason == "stale_session_epoch" ||
+        reason == "dispatch_deadline_expired" || reason == "connection_route_missing" || reason.ends_with("_device_offline")) {
+        return "REJECTED";
+    }
+    return "UNKNOWN";
+}
 
 template <typename Redis>
 ruvia::task<bool> dispatchPendingBatch(const Redis& redis, const message::RedisChannelScope& scope, std::string_view queueKey, PendingQueueKind kind, const std::vector<PendingDispatch>& dispatches, std::size_t maxLength) {
@@ -415,7 +445,7 @@ class CommandDispatchService final {
         using Type = ruvia::db_data_type;
         const auto unclaimed = service::command::entities::CommandAttemptEntity::column<"claimed_at">("a").is_null();
         auto overdueBuilder = expiry.template repository<service::command::entities::CommandOperationEntity>().update_builder("o");
-        ruvia::pg_write_query_builder(overdueBuilder.set(service::command::entities::CommandOperationEntity::column<"status">().set(ruvia::db_expr::case_when({ { unclaimed, ruvia::db_expr::value(service::message::command::expiredDispatchState(false)) } }, ruvia::db_expr::value(service::message::command::expiredDispatchState(true))))).set(service::command::entities::CommandOperationEntity::column<"reason">().set(ruvia::db_expr::case_when({ { unclaimed, ruvia::db_expr::value("dispatch_deadline_expired") } }, ruvia::db_expr::value("result_not_confirmed")))).set(service::command::entities::CommandOperationEntity::column<"completed_at">().set_now())).template update_from<service::command::entities::CommandAttemptEntity>("a").builder().and_where(service::command::entities::CommandOperationEntity::column<"id">("o") == service::command::entities::CommandAttemptEntity::column<"operation_id">("a")).and_where(service::command::entities::CommandAttemptEntity::column<"deadline">("a").to_expr() <= ruvia::db_expr::now()).and_where(service::command::entities::CommandOperationEntity::column<"status">("o").in({ "ACCEPTED", "DISPATCHING", "AWAITING_RESULT" })).returning({ { "id", (service::command::entities::CommandOperationEntity::column<"id">("o").to_expr()).cast(Type::text) } });
+        ruvia::pg_write_query_builder(overdueBuilder.set(service::command::entities::CommandOperationEntity::column<"status">().set(ruvia::db_expr::case_when({ { unclaimed, ruvia::db_expr::value(expiredDispatchState(false)) } }, ruvia::db_expr::value(expiredDispatchState(true))))).set(service::command::entities::CommandOperationEntity::column<"reason">().set(ruvia::db_expr::case_when({ { unclaimed, ruvia::db_expr::value("dispatch_deadline_expired") } }, ruvia::db_expr::value("result_not_confirmed")))).set(service::command::entities::CommandOperationEntity::column<"completed_at">().set_now())).template update_from<service::command::entities::CommandAttemptEntity>("a").builder().and_where(service::command::entities::CommandOperationEntity::column<"id">("o") == service::command::entities::CommandAttemptEntity::column<"operation_id">("a")).and_where(service::command::entities::CommandAttemptEntity::column<"deadline">("a").to_expr() <= ruvia::db_expr::now()).and_where(service::command::entities::CommandOperationEntity::column<"status">("o").in({ "ACCEPTED", "DISPATCHING", "AWAITING_RESULT" })).returning({ { "id", (service::command::entities::CommandOperationEntity::column<"id">("o").to_expr()).cast(Type::text) } });
         return overdueBuilder;
     }
 
@@ -466,7 +496,7 @@ class CommandResultService final {
             const auto explicitState = message.get("result_state");
             const auto state = service::message::command::terminalState(explicitState)
                 ? explicitState
-                : service::message::command::collectorResultState(message.get("success") == "1", message.get("reason"));
+                : collectorResultState(message.get("success") == "1", message.get("reason"));
             auto actual = actualValuesJson(message);
             // A late verified success may resolve UNKNOWN. An ambiguous failure or an
             // unconfirmed rejection must never turn it into a definitive outcome.
@@ -524,7 +554,7 @@ class CommandResultService final {
                     .and_where(Operation::column<"id">("o").to_expr() == ruvia::db_expr::table_column("incoming", "id"))
                     .and_where(Operation::column<"device_id">("o").to_expr() == ruvia::db_expr::table_column("incoming", "device_id"))
                     .and_where(
-                        Operation::column<"status">("o").in(service::message::command::kResultAcceptingStatuses) ||
+                        Operation::column<"status">("o").in(kResultAcceptingStatuses) ||
                         (Operation::column<"status">("o") == "UNKNOWN" && ruvia::db_expr::table_column("incoming", "may_resolve_unknown").is_true())
                     )
                     .returning({ { "id", (Operation::column<"id">("o").to_expr()).cast(Type::text) } });

@@ -10,7 +10,7 @@
 #include <ruvia/controller.h>
 #include <ruvia/jwt.h>
 
-#include "service/common/http.h"
+#include "service/common/http/http.h"
 #include "service/middleware/request_context.h"
 
 namespace service::middleware {

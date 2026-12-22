@@ -18,7 +18,7 @@
 
 #include "service/common/messaging/envelope.h"
 #include "service/common/observability/observability.message.h"
-#include "service/common/worker.h"
+#include "service/common/worker/identity.h"
 #include "service/modules/system/operations/operations.entity.h"
 #include "service/modules/system/operations/operations.types.h"
 

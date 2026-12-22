@@ -9,7 +9,7 @@
 
 #include <ruvia/model_json.h>
 
-#include "service/common/redis_scope.h"
+#include "service/common/messaging/redis_scope.h"
 #include "service/common/telemetry/telemetry.message.h"
 #include "service/features/derived/derived.entity.h"
 #include "service/utils/json.h"
@@ -176,7 +176,7 @@ std::optional<DeviceCalculation> DerivedService::prepare(std::string_view device
         }
         sourceValues.push_back(std::move(value).value());
     }
-    auto definitions = common::orderDerivedPoints(parsed.value(), sourceValues);
+    auto definitions = orderDerivedPoints(parsed.value(), sourceValues);
     if (definitions.empty()) {
         return std::nullopt;
     }

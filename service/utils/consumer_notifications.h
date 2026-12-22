@@ -20,7 +20,7 @@
 #include <ruvia/worker_timer.h>
 
 #include "service/common/live/live.port.h"
-#include "service/common/redis_scope.h"
+#include "service/common/messaging/redis_scope.h"
 #include "service/utils/log.h"
 #include "service/utils/worker_task.h"
 

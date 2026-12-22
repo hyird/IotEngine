@@ -3,7 +3,7 @@
 #include "service/common/configuration/configuration.message.h"
 #include "service/common/live/live.port.h"
 #include "service/common/messaging/envelope.h"
-#include "service/common/timestamp.h"
+#include "service/common/types/timestamp.h"
 #include "service/features/configuration/configuration.processor.h"
 #include "service/utils/consumer_notifications.h"
 #include "service/utils/log.h"

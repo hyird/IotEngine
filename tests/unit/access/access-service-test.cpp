@@ -2,7 +2,7 @@
 #include <stdexcept>
 #include <string>
 
-#include "service/common/secret_key.h"
+#include "service/common/security/secret_key.h"
 #include "service/modules/open_access/open_access.service.h"
 
 #include "tests/fixtures/database/database.fixture.h"

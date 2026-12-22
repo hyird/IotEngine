@@ -19,7 +19,7 @@
 - `features/`：后台任务与设备接入。处理器（`.processor.h/.cpp`）执行业务，Runtime 管本功能调度和启停，Transport 管网络与 SDK，不反向依赖业务。禁直接引 `middleware/`。
 - 管理服务和后台处理器各自负责业务、授权和事务，同层只用公开接口。非模板实现放 `.cpp`，域内私有声明用 `.internal.h`。`entity`、`types`、`config`、`protocol` 无 I/O，不引实现。中间件只管请求横切逻辑，`utils/` 无状态、无业务依赖。
 - **单向依赖 `features/` → `modules/`**：仅可直接引用模块的 `.entity.h` 和 `.service.h`，同 Worker 可调用模块公开 Service。`modules/` 禁直接或间接依赖 `features/`，同 Worker 调用后台能力仅经 `use_worker_state` 绑定的 `*Port` 或 DB/Redis；跨 Worker、进程仅经 DB/Redis。
-- 共享消息与端口归 `common/<领域>/*.message.h` 和 `*.port.h`，通用信封、版本、键、频道、Stream 和锁 ID 只定义一次。`common/` 不放实体、运行对象、查询或业务实现。
+- `common/` 根目录只放业务域或基础能力目录。公共头至少由两个独立生产域直接引用；同域子目录、测试和其他公共头不算独立使用方。共享消息与端口归 `common/<领域>/*.message.h` 和 `*.port.h`，共享信封、版本、键、频道、Stream 和锁 ID 只定义一次。私有契约归所属域；`common/` 不放实体、运行对象、查询或业务实现。
 
 ## Worker 与 C++20
 

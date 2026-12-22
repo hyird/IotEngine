@@ -5,7 +5,7 @@
 #include <ruvia/db_executor.h>
 #include <ruvia/task.h>
 
-#include "service/common/uuid.h"
+#include "service/common/types/uuid.h"
 #include "service/modules/system/audit/audit.entity.h"
 #include "service/utils/uuid.h"
 

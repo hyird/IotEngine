@@ -17,8 +17,8 @@
 #include <ruvia/model_json.h>
 
 #include "service/common/alert/alert.port.h"
-#include "service/common/http.h"
-#include "service/common/uuid.h"
+#include "service/common/http/http.h"
+#include "service/common/types/uuid.h"
 #include "service/modules/alert/alert.entity.h"
 #include "service/modules/alert/alert.error.h"
 #include "service/modules/device/device.service.h"

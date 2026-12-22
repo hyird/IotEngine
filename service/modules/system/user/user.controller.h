@@ -3,7 +3,7 @@
 #include <ruvia/controller.h>
 #include <ruvia/model_binding.h>
 
-#include "service/common/http.h"
+#include "service/common/http/http.h"
 #include "service/middleware/auth.h"
 #include "service/middleware/permission.h"
 #include "service/modules/system/user/user.service.h"

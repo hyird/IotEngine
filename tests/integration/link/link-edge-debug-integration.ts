@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { HttpRequestError } from '../../../web/lib/http';
+import { LiveSubscriptions } from '../../../web/lib/live_subscriptions';
+import { SseTransport } from '../../../web/lib/sse_transport';
 import { apiBase, databaseUrl, redisUrl } from '../../fixtures/integration/architecture-fixture';
 import {
     ADMIN_USER_ID,
@@ -225,15 +228,88 @@ try {
     // private runtime slot, not into the collector's string lease.
     const testOwner = crypto.randomUUID();
     const runtimeKey = `iot:runtime:link:${expiring}:worker:${testOwner}:0`;
-    await redis.send('MSET', [ownerKey, testOwner, runtimeKey, 'invalid']);
+    type LinkPage = { list: { id: string; name: string }[]; total: number };
+    const attempts: number[] = [];
+    const errors: Error[] = [];
+    const resume = Promise.withResolvers<void>();
+    const interrupted = Promise.withResolvers<Error>();
+    const signal = AbortSignal.timeout(15000);
+    const session = { token: token(admin), userId: admin };
+    const subscriptions = new LiveSubscriptions({
+        session: () => session,
+        refresh: async () => false,
+        transport: new SseTransport({
+            fetch: ((url, init) => fetch(apiBase + String(url), init)) as typeof fetch,
+            retryDelay: (attempt) => {
+                attempts.push(attempt);
+                return resume.promise;
+            },
+        }),
+    });
+    const page = subscriptions.create<LinkPage>(
+        { path: '/v1/links/events', scope: { keyword: tag } },
+        'links'
+    );
+    const snapshots: LinkPage[] = [];
+    const deltas: LinkPage[] = [];
+    const release = page.subscribe({
+        next: (value) => snapshots.push(value),
+        delta: (_change, value) => deltas.push(value),
+        connectionError: (error) => {
+            if (error) interrupted.resolve(error);
+        },
+        error: (error) => errors.push(error),
+    });
+    const linkTopic = sharedChannel(redisUrl, 'live:topic:link');
+    const originalName = `${tag}_manual_${expiring}`;
+    const recoveredName = `${tag}_recovered`;
     try {
+        const initial = await page.first(signal);
+        assert.equal(initial.list.find((row) => row.id === expiring)?.name, originalName);
+        await redis.send('MSET', [ownerKey, testOwner, runtimeKey, 'invalid']);
         const response = await fetch(apiBase + '/v1/links?keyword=' + tag, {
             headers: { Authorization: 'Bearer ' + token(admin) },
             signal: AbortSignal.timeout(10000),
         });
         assert.equal(response.status, 503, 'Redis read failure reported a stopped link');
         await response.body?.cancel();
+
+        await redis.send('PUBLISH', [linkTopic, expiring]);
+        signal.throwIfAborted();
+        signal.addEventListener('abort', () => interrupted.reject(signal.reason), { once: true });
+        const failure = await interrupted.promise;
+        assert(failure instanceof HttpRequestError);
+        assert.equal(failure.status, 503);
+        assert.equal(failure.code, 10009);
+        await redis.send('DEL', [ownerKey, runtimeKey]);
+        await db`UPDATE link SET name=${recoveredName} WHERE id=${expiring}`;
+        const recovery = page.first(signal);
+        resume.resolve();
+        const restored = await recovery;
+        assert.equal(restored.list.find((row) => row.id === expiring)?.name, recoveredName);
+        assert.equal(
+            snapshots.at(-1),
+            restored,
+            'failed channel must recover from a full snapshot'
+        );
+        await db`UPDATE link SET name=${originalName} WHERE id=${expiring}`;
+        await redis.send('PUBLISH', [linkTopic, expiring]);
+        const updated = await page
+            .filter((value) =>
+                value.list.some((row) => row.id === expiring && row.name === originalName)
+            )
+            .first(signal);
+        assert.equal(
+            deltas.at(-1),
+            updated,
+            'next entity change must merge against the recovery snapshot'
+        );
+        assert.equal(updated.total, initial.total);
+        assert.deepEqual(attempts, [1]);
+        assert.deepEqual(errors, []);
     } finally {
+        release();
+        resume.resolve();
         await redis.send('DEL', [ownerKey, runtimeKey]);
     }
     await db`DELETE FROM link WHERE id IN (${collectorLinks[0]},${collectorLinks[1]})`;

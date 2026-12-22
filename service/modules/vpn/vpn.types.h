@@ -10,7 +10,7 @@
 
 #include <ruvia/model_schema.h>
 
-#include "service/common/http.h"
+#include "service/common/http/http.h"
 #include "service/utils/network.h"
 
 namespace service::vpn {

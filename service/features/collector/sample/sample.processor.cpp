@@ -4,7 +4,7 @@
 #include <exception>
 #include <utility>
 
-#include "service/common/uuid.h"
+#include "service/common/types/uuid.h"
 #include "service/features/derived/derived.processor.h"
 #include "service/utils/log.h"
 #include "service/utils/redis.h"

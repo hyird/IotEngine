@@ -16,9 +16,9 @@
 #include <ruvia/db_repository.h>
 #include <ruvia/decimal_text.h>
 
-#include "service/common/database.h"
+#include "service/common/database/expression.h"
 #include "service/common/edge/edge.message.h"
-#include "service/common/uuid.h"
+#include "service/common/types/uuid.h"
 #include "service/modules/edge_node/access/access.service.h"
 #include "service/modules/edge_node/edge_node.entity.h"
 #include "service/modules/edge_node/edge_node.service.h"

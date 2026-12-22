@@ -14,8 +14,8 @@
 
 #include "service/assembly/assembly.workers.h"
 #include "service/common/live/live.port.h"
-#include "service/common/redis_scope.h"
-#include "service/common/worker.h"
+#include "service/common/messaging/redis_scope.h"
+#include "service/common/worker/identity.h"
 #include "service/features/access/access.runtime.h"
 #include "service/features/alert/alert.runtime.h"
 #include "service/features/command/command.runtime.h"

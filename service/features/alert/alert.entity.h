@@ -2,11 +2,43 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 
 #include <ruvia/db_entity.h>
 #include <ruvia/db_query.h>
 
 namespace service::alert::persistence {
+
+// Read all dynamic runtime fields before replacing the last working projection.
+// The generation is compared before any mutation, including for an empty set.
+inline constexpr std::string_view kRefreshScript = R"lua(
+if (redis.call('GET', KEYS[3]) or '') ~= ARGV[1] then return 0 end
+local previous = redis.call('SMEMBERS', KEYS[4])
+local had_deadlines = redis.call('ZCARD', KEYS[5]) > 0
+local devices = tonumber(ARGV[3])
+local first = 5 + devices
+local offline = tonumber(ARGV[first - 1])
+if not offline or #ARGV ~= first - 1 + offline * 5 then return redis.error_reply('invalid alert metadata') end
+local deadlines = {}
+for i = first, #ARGV, 5 do
+  local duration, deadline = tonumber(ARGV[i+2]), tonumber(ARGV[i+3])
+  if not duration or not deadline then return redis.error_reply('invalid alert deadline') end
+  local observed = tonumber(redis.call('HGET', ARGV[i+4], 'last_report_at_ms'))
+  deadlines[i] = observed and math.max(deadline, observed + duration) or deadline
+end
+for _, key in ipairs(previous) do redis.call('DEL', key) end
+redis.call('DEL', KEYS[1], KEYS[4], KEYS[5])
+for i = 4, first - 2 do redis.call('SADD', KEYS[1], ARGV[i]) end
+for i = first, #ARGV, 5 do
+  redis.call('HSET', ARGV[i], ARGV[i+1], ARGV[i+2])
+  redis.call('SADD', KEYS[4], ARGV[i])
+  redis.call('ZADD', KEYS[5], deadlines[i], ARGV[i+1])
+end
+redis.call('SET', KEYS[2], offline > 0 and '1' or '0')
+redis.call('SET', KEYS[3], ARGV[2])
+if had_deadlines or offline > 0 then redis.call('PUBLISH', KEYS[6], '1') end
+return 1
+)lua";
 
 RUVIA_DB_ENTITY(AlertEvaluationReceiptEntity, "alert_evaluation_receipt", RUVIA_DB_COLUMN(message_id, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::uuid, .primary_key_ = true }), RUVIA_DB_COLUMN(device_id, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::uuid }), RUVIA_DB_COLUMN(created_at, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::timestamp_tz, .default_expression_ = ruvia::fixed_string{ "now()" } }));
 

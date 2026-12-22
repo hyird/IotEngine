@@ -14,7 +14,7 @@
 #include <ruvia/web_worker.h>
 
 #include "service/common/messaging/envelope.h"
-#include "service/common/redis_scope.h"
+#include "service/common/messaging/redis_scope.h"
 #include "service/features/edge/projection/projection.types.h"
 #include "service/utils/worker_task.h"
 

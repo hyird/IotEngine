@@ -8,8 +8,8 @@
 
 #include <ruvia/model_json.h>
 
-#include "service/common/http.h"
-#include "service/common/uuid.h"
+#include "service/common/http/http.h"
+#include "service/common/types/uuid.h"
 #include "service/utils/json.h"
 #include "service/utils/number.h"
 #include "service/utils/text.h"

@@ -7,9 +7,7 @@
 
 #include <ruvia/model_json.h>
 
-#include "service/common/advisory_lock.h"
-#include "service/common/messaging/envelope.h"
-#include "service/common/redis_scope.h"
+#include "service/common/messaging/redis_scope.h"
 
 namespace service::message::serial_debug {
 inline std::string inputKey(std::string_view nodeId) {
@@ -88,6 +86,10 @@ inline std::string configDeliveryKey(std::string_view nodeId) {
     return "iot:edge:config-delivery:" + std::string(nodeId);
 }
 
+inline std::string configGenerationKey(std::string_view nodeId) {
+    return "iot:edge:config-generation:" + std::string(nodeId);
+}
+
 inline std::string commandQueueKey(std::string_view nodeId) {
     return "iot:v2:edge:commands:" + std::string(nodeId);
 }
@@ -114,29 +116,6 @@ inline std::string logLevelResultKey(const RedisChannelScope& scope, std::string
 } // namespace edge
 
 } // namespace service::message
-
-namespace service::message::edge::dispatch {
-
-inline constexpr std::string_view kGroup{ "iot-engine:edge-dispatch" };
-inline constexpr std::string_view kNodeKind{ "node" };
-
-inline std::string stream(std::size_t workerIndex, std::string_view instance) {
-    return "iot:v2:edge:dispatch:" + std::string(instance) + ":" + std::to_string(workerIndex);
-}
-
-struct Event final {
-    std::string kind;
-    std::string nodeId;
-};
-
-inline Event eventFrom(const service::message::StreamMessage& message) {
-    return {
-        .kind = std::string(message.get("kind")),
-        .nodeId = std::string(message.get("node_id")),
-    };
-}
-
-} // namespace service::message::edge::dispatch
 
 namespace service::message::terminal {
 
@@ -167,35 +146,6 @@ inline constexpr std::string_view kWiredFirst = "wired_first";
 RUVIA_MODEL(Capability, RUVIA_OPTIONAL_FIELD(uplinkPreference, ruvia::model_string), RUVIA_REQUIRED_FIELD(switchPorts, ruvia::model_array<ruvia::model_string>), RUVIA_REQUIRED_FIELD(switchModeActive, bool));
 
 } // namespace service::message::edge::managed_network
-
-namespace service::message::edge::projector_stream {
-
-inline constexpr std::string_view kIngressKind{ "ingress" };
-inline constexpr std::string_view kMetadataKind{ "metadata" };
-inline constexpr std::string_view kStreamPrefix{ "iot:v3:edge:projector:" };
-inline constexpr std::string_view kLeasePrefix{ "iot:v3:edge:projector:lease:" };
-inline constexpr std::string_view kStreamRegistry{ "iot:v3:edge:projector:streams" };
-inline constexpr std::string_view kRecoveryDeadlines{ "iot:v3:edge:projector:deadlines" };
-inline constexpr std::int64_t kStartupLock = service::message::lock::kEdgeProjectorStartup;
-
-inline std::string startupKey(std::string_view instance) {
-    return "iot:v3:edge:projector:startup:" + std::string(instance);
-}
-
-inline std::string stream(std::size_t workerIndex, std::string_view instance) {
-    return std::string(kStreamPrefix) + std::string(instance) + ":" + std::to_string(workerIndex);
-}
-
-inline std::string leaseKey(std::size_t workerIndex, std::string_view instance) {
-    return std::string(kLeasePrefix) + std::string(instance) + ":" +
-        std::to_string(workerIndex);
-}
-
-inline std::string ownerToken(std::size_t workerIndex, std::string_view instance) {
-    return std::string(instance) + ":" + std::to_string(workerIndex);
-}
-
-} // namespace service::message::edge::projector_stream
 
 namespace service::message::serial_debug {
 

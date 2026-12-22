@@ -14,8 +14,8 @@
 #include <ruvia/redis_executor.h>
 #include <ruvia/web_worker.h>
 
-#include "service/common/advisory_lock.h"
-#include "service/common/secret_key.h"
+#include "service/common/database/advisory_lock.h"
+#include "service/common/security/secret_key.h"
 #include "service/common/vpn/vpn.message.h"
 #include "service/common/vpn/wireguard.h"
 #include "service/features/live/live.processor.h"

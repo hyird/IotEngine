@@ -22,7 +22,7 @@
 #include "service/common/collector/collector.message.h"
 #include "service/common/live/live.message.h"
 #include "service/common/messaging/envelope.h"
-#include "service/common/redis_scope.h"
+#include "service/common/messaging/redis_scope.h"
 #include "service/common/telemetry/telemetry.message.h"
 #include "service/features/collector/ownership/ownership.processor.h"
 #include "service/features/collector/state/state.entity.h"

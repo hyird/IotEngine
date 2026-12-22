@@ -21,10 +21,17 @@ RUVIA_DB_PROJECTION(DesktopDevice, RUVIA_DB_COLUMN(document, std::string), RUVIA
 RUVIA_DB_PROJECTION(DesktopPeerConfig, RUVIA_DB_COLUMN(document, std::string), RUVIA_DB_COLUMN(hub_public_key, std::string), RUVIA_DB_COLUMN(hub_endpoint, std::string));
 
 inline constexpr std::string_view kRenewDesktopSessionScript = R"lua(
+local duration=tonumber(ARGV[2])
+if not duration or duration<=0 or duration~=math.floor(duration) or duration>86400000 or
+   not ARGV[1] or ARGV[1]=='' or (ARGV[3]~='open' and ARGV[3]~='renew') then
+  return redis.error_reply('invalid VPN session lease')
+end
 local time=redis.call('TIME')
 local now=time[1]*1000+math.floor(time[2]/1000)
+local expiry=tonumber(redis.call('ZSCORE',KEYS[1],ARGV[1]))
+if ARGV[3]=='renew' and (not expiry or expiry<=now) then return 0 end
 redis.call('ZREMRANGEBYSCORE',KEYS[1],'-inf',now)
-redis.call('ZADD',KEYS[1],now+tonumber(ARGV[2]),ARGV[1])
+redis.call('ZADD',KEYS[1],now+duration,ARGV[1])
 redis.call('PEXPIRE',KEYS[1],ARGV[2])
 return 1
 )lua";

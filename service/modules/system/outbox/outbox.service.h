@@ -10,7 +10,7 @@
 #include <ruvia/redis_executor.h>
 
 #include "service/common/live/live.message.h"
-#include "service/common/worker.h"
+#include "service/common/worker/identity.h"
 #include "service/modules/system/outbox/outbox.tables.entity.h"
 #include "service/utils/log.h"
 

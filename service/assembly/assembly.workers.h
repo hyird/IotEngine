@@ -15,7 +15,7 @@
 #include <ruvia/web_worker.h>
 #include <ruvia/worker_pool.h>
 
-#include "service/common/redis_scope.h"
+#include "service/common/messaging/redis_scope.h"
 #include "service/config/process.h"
 #include "service/features/edge/edge.config.h"
 #include "service/features/gb28181/gb28181.config.h"

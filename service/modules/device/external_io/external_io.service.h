@@ -7,7 +7,8 @@
 #include <ruvia/db_repository.h>
 #include <ruvia/task.h>
 
-#include "service/common/http.h"
+#include "service/common/http/http.h"
+#include "service/common/telemetry/derived_point.h"
 #include "service/modules/device/device.entity.h"
 #include "service/modules/device/device.types.h"
 
@@ -26,6 +27,6 @@ ruvia::task<std::optional<DeviceExternalIoBody>> loadExternalIo(ruvia::db_reposi
 
 ruvia::task<void> clearExternalIo(ruvia::db_transaction& transaction, std::string_view id);
 
-ruvia::task<void> saveExternalIo(ruvia::db_transaction& transaction, std::string_view id, std::string_view linkId, std::string_view primaryModelId, const DeviceExternalIoBody& input);
+ruvia::task<void> saveExternalIo(const common::DerivedPointPort& rules, ruvia::db_transaction& transaction, std::string_view id, std::string_view linkId, std::string_view primaryModelId, const DeviceExternalIoBody& input);
 
 } // namespace service::device

@@ -18,7 +18,7 @@
 
 #include <ruvia/event_loop_ref.h>
 
-#include "service/common/uuid.h"
+#include "service/common/types/uuid.h"
 #include "service/features/gb28181/device/device.protocol.h"
 #include "service/features/gb28181/gb28181.config.h"
 #include "service/features/gb28181/media/media.transport.h"

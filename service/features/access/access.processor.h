@@ -27,14 +27,13 @@
 #include <ruvia/web_worker.h>
 
 #include "service/common/access/access.message.h"
-#include "service/common/advisory_lock.h"
-#include "service/common/http.h"
+#include "service/common/http/http.h"
 #include "service/common/live/live.message.h"
 #include "service/common/messaging/envelope.h"
-#include "service/common/redis_scope.h"
-#include "service/common/timestamp.h"
-#include "service/common/uuid.h"
-#include "service/common/worker.h"
+#include "service/common/messaging/redis_scope.h"
+#include "service/common/types/timestamp.h"
+#include "service/common/types/uuid.h"
+#include "service/common/worker/identity.h"
 #include "service/features/access/access.entity.h"
 #include "service/features/access/access.types.h"
 #include "service/features/live/live.processor.h"
@@ -48,12 +47,10 @@ namespace service::access::session {
 
 template <typename Context>
 ruvia::task<void> refresh(Context& context, bool onlyIfMissing = false) {
-    // Serialize the database snapshot and Redis pointer swap across service instances.
-    // The lock is held only by cold-path configuration projection, never by API reads.
-    const bool refreshed = co_await db(context).in_transaction([&context, onlyIfMissing](ruvia::db_transaction& transaction) -> ruvia::task<bool> {
-        co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kAccessSessionProjection);
-        if (onlyIfMissing && (co_await redis(context).get(service::message::access::session::kActiveVersionKey))) {
-            co_return false;
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        const auto expected = (co_await redis(context).get(service::message::access::session::kActiveVersionKey)).value_or("");
+        if (onlyIfMissing && !expected.empty()) {
+            co_return;
         }
         const auto expiresAtMs = (ruvia::db_expr::coalesce({ (ruvia::pg_expr::extract(ruvia::pg_date_part::epoch, (service::open_access::entities::OpenAccessKeyEntity::column<"expires_at">("key").to_expr())) * ruvia::db_expr::value(std::int64_t{ 1000 })).cast(ruvia::db_data_type::big_int), ruvia::db_expr::value(std::int64_t{ 0 }) })).cast(ruvia::db_data_type::text);
         const std::array bindingOrder{
@@ -64,7 +61,7 @@ ruvia::task<void> refresh(Context& context, bool onlyIfMissing = false) {
             bindingOrder
         );
         const auto bindingIdsOrEmpty = ruvia::db_expr::coalesce({ ruvia::pg_expr::filter(bindingIds, service::open_access::entities::OpenAccessKeyDeviceEntity::column<"device_id">("binding").is_not_null()), (ruvia::db_expr::value("[]")).cast(ruvia::db_data_type::jsonb) });
-        auto snapshotBuilder = transaction.template repository<service::open_access::entities::OpenAccessKeyEntity>().query_builder("key");
+        auto snapshotBuilder = db(context).template repository<service::open_access::entities::OpenAccessKeyEntity>().query_builder("key");
         snapshotBuilder.select({ service::open_access::entities::OpenAccessKeyEntity::column<"access_key_hash">("key").select(), { "id", (service::open_access::entities::OpenAccessKeyEntity::column<"id">("key").to_expr()).cast(ruvia::db_data_type::text) }, service::open_access::entities::OpenAccessKeyEntity::column<"name">("key").select(), { "status", (service::open_access::entities::OpenAccessKeyEntity::column<"status">("key").to_expr()).cast(ruvia::db_data_type::text) }, { "expires_at_ms", expiresAtMs }, { "scopes", (service::open_access::entities::OpenAccessKeyEntity::column<"scopes">("key").to_expr()).cast(ruvia::db_data_type::text) }, { "device_ids", (bindingIdsOrEmpty).cast(ruvia::db_data_type::text) } }).template join<service::open_access::entities::OpenAccessKeyDeviceEntity>(ruvia::db_join_type::left, "binding", service::open_access::entities::OpenAccessKeyDeviceEntity::column<"access_key_id">("binding") == service::open_access::entities::OpenAccessKeyEntity::column<"id">("key")).where(service::open_access::entities::OpenAccessKeyEntity::column<"deleted_at">("key").is_null()).group_by({ service::open_access::entities::OpenAccessKeyEntity::column<"id">("key").to_expr() }).order_by(service::open_access::entities::OpenAccessKeyEntity::column<"id">("key").asc());
         const auto rows = co_await snapshotBuilder.template get_many<persistence::SessionSnapshot>();
 
@@ -82,24 +79,30 @@ ruvia::task<void> refresh(Context& context, bool onlyIfMissing = false) {
                 encoded.push_back(service::message::access::session::encode(row.template get<"id">(), row.template get<"name">(), row.template get<"status">(), row.template get<"expires_at_ms">(), row.template get<"scopes">(), row.template get<"device_ids">()));
                 fields.emplace_back(row.template get<"access_key_hash">(), encoded.back());
             }
-            (void)co_await redis(context).hset(versionKey, fields);
+            auto batch = redis(context).pipeline();
+            batch.hset(versionKey, fields);
+            batch.expire(versionKey, std::chrono::seconds(600));
+            service::utils::redis::requirePipelineSuccess("stage session projection", co_await std::move(batch).exec());
         }
         if (rows.empty()) {
             (void)co_await redis(context).hset(versionKey, "__ready", "1");
+            (void)co_await redis(context).expire(versionKey, std::chrono::seconds(600));
         }
-        (void)co_await redis(context).expire(versionKey, std::chrono::seconds(600));
+        const auto count = std::to_string(rows.empty() ? 1 : rows.size());
         const std::string_view keys[]{ service::message::access::session::kActiveVersionKey, versionKey };
-        const std::string_view args[]{ version, service::message::access::session::kVersionPrefix, "120" };
+        const std::string_view args[]{ version, service::message::access::session::kVersionPrefix, "120", expected, count };
         static const ruvia::redis_script script(persistence::kSessionActivateScript);
         const auto reply = co_await redis(context).eval_script(script, keys, args);
+        if (reply.is_null()) {
+            continue;
+        }
         if (!reply.is_string()) {
             service::utils::redis::throwValue("activate access-session projection", reply);
         }
-        co_return true;
-    });
-    if (refreshed) {
         co_await service::live::publish(redis(context), context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, service::message::live::topic::kAccess);
+        co_return;
     }
+    throw std::runtime_error("access sessions changed repeatedly during publication");
 }
 
 template <typename Context>
@@ -117,9 +120,16 @@ ruvia::task<void> applyChanges(ruvia::web_worker_context& context, std::string_v
 
 namespace service::access::delivery {
 
-ruvia::task<Catalog> loadCatalog(ruvia::web_worker_context& context);
+std::string openMqttTopic(std::string_view deviceId);
 
-ruvia::task<Catalog> reloadCatalog(ruvia::web_worker_context& context, std::string_view receiptConsumer, const std::vector<message::StreamMessage>& messages);
+std::string webhookEnvelope(std::string_view eventType, std::string_view occurredAt, std::string_view deliveryId, std::string_view dataJson);
+
+ruvia::task<BoundDevices> loadBoundDevices(ruvia::web_worker_context& context);
+
+// 首次投递和每批到期认领都从 PostgreSQL 读取当前授权，仅查询本批设备和目标。
+ruvia::task<Catalog> loadCatalog(ruvia::web_worker_context& context, std::span<const std::string_view> deviceIds, std::span<const std::string_view> targetIds = {});
+
+ruvia::task<BoundDevices> reloadCatalog(ruvia::web_worker_context& context, std::string_view receiptConsumer, const std::vector<message::StreamMessage>& messages);
 
 ruvia::task<void> persistResults(ruvia::web_worker_context& context, const std::vector<message::StreamMessage>& messages);
 
@@ -159,12 +169,7 @@ class DeliveryService final {
 
     static constexpr std::int64_t kDeliveryProgressTtlSeconds = 7 * 24 * 60 * 60;
 
-    template <typename Redis>
-    static ruvia::task<std::set<std::string, std::less<>>>
-    completedTargets(const Redis& redis, const Delivery& delivery) {
-        auto targets = co_await redis.hkeys(deliveryProgressKey(delivery.eventType, delivery.id));
-        co_return std::set<std::string, std::less<>>(std::make_move_iterator(targets.begin()), std::make_move_iterator(targets.end()));
-    }
+    static ruvia::task<std::vector<const Target*>> initialTargets(ruvia::web_worker_context& context, const Delivery& delivery, std::span<const Target> candidates);
 
     static ruvia::task<void> enqueueResult(
         ruvia::web_worker_context& context,
@@ -172,11 +177,11 @@ class DeliveryService final {
         const Delivery& delivery,
         const DeliveryResponse& response,
         bool success,
-        bool markCompleted = true
+        std::string_view claimToken,
+        std::int64_t previousAttempts
     );
 
-    // 失败投递自首次失败起保留 7 天（与投递进度一致），到期由 Redis 丢弃；每次失败后按指数退避排期。
-    static constexpr std::chrono::milliseconds kRetryRetention = std::chrono::hours(7 * 24);
+    // 首次失败起保留期与投递进度一致；重排只改变分数，不延长原始 TTL。
     static constexpr std::chrono::milliseconds kRetryInitialDelay{ 1000 };
     static constexpr std::chrono::milliseconds kRetryMaximumDelay = std::chrono::minutes(30);
     // 认领租约覆盖最长 30 秒的投递超时；认领者失联后条目到期，由其他 Worker 接手。
@@ -187,19 +192,15 @@ class DeliveryService final {
     // 第 attempts 次失败后的等待：1 秒起逐次翻倍，封顶 30 分钟。
     static std::chrono::milliseconds retryDelay(std::int64_t attempts);
 
-    // 将失败的事件目标写入重试队列；同一事件目标已在队列中时保持原排期与保留期。
-    static ruvia::task<void> scheduleRetry(ruvia::web_worker_context& context, const Target& target, const Delivery& delivery);
-
     struct RetryClaim final {
         std::vector<DeliveryRetryRecord> records;
-        std::optional<std::int64_t> nextDueMs;
+        std::string token;
+        std::optional<std::chrono::milliseconds> wait;
     };
 
-    // 认领到期条目并返回队列中最近的到期时间，调用方据此按最近截止唤醒，不周期扫描。
     static ruvia::task<RetryClaim> claimRetries(ruvia::web_worker_context& context);
 
-    // 投递成功或目标已失去授权时删除条目；失败时累加次数并按指数退避重新排期。
-    static ruvia::task<void> settleRetry(ruvia::web_worker_context& context, const DeliveryRetryRecord& record, bool done);
+    static ruvia::task<bool> prepareRetry(ruvia::web_worker_context& context, const DeliveryRetryRecord& record, std::string_view token, bool authorized);
 };
 
 } // namespace service::access::delivery

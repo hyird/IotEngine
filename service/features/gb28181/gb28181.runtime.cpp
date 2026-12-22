@@ -12,10 +12,10 @@
 #include <ruvia/timeout_duration.h>
 
 #include "service/common/gb28181/gb28181.message.h"
-#include "service/common/http.h"
+#include "service/common/http/http.h"
 #include "service/common/messaging/envelope.h"
-#include "service/common/redis_scope.h"
-#include "service/common/timestamp.h"
+#include "service/common/messaging/redis_scope.h"
+#include "service/common/types/timestamp.h"
 #include "service/features/gb28181/gb28181.protocol.h"
 #include "service/utils/consumer_notifications.h"
 #include "service/utils/log.h"
@@ -189,27 +189,9 @@ ruvia::task<void> GbProjectionRuntime::project(ruvia::web_worker_context& contex
     }
     bool applied = false;
     if (device) {
-        if (co_await projectionOwnerMatches(redis, device->id, device->online, ownerToken)) {
-            applied = co_await applyDeviceProjection(
-                context,
-                *device,
-                *deviceChanges,
-                control_protocol::stream::owner(device->id),
-                std::string(ownerToken),
-                cursorId
-            );
-        }
+        applied = co_await applyDeviceProjection(context, *device, *deviceChanges, ownerToken, cursorId);
     } else if (streamStatus) {
-        const auto identity = media::StreamStatus::identity(streamStatus->app, streamStatus->stream, streamStatus->schema);
-        if (co_await projectionOwnerMatches(redis, identity, streamStatus->online, ownerToken)) {
-            applied = co_await applyStreamProjection(
-                context,
-                *streamStatus,
-                control_protocol::stream::owner(identity),
-                std::string(ownerToken),
-                cursorId
-            );
-        }
+        applied = co_await applyStreamProjection(context, *streamStatus, ownerToken, cursorId);
     }
     co_await GbControlService::markProjectionDoneAndAcknowledge(redis, identity_.channels, stream, group, message.id, projectionId, receiptStream, applied);
 }

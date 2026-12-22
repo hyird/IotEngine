@@ -21,9 +21,9 @@
 #include <ruvia/worker_pool.h>
 
 #include "service/assembly/assembly.workers.h"
-#include "service/common/http.h"
-#include "service/common/redis_scope.h"
-#include "service/common/uuid.h"
+#include "service/common/http/http.h"
+#include "service/common/messaging/redis_scope.h"
+#include "service/common/types/uuid.h"
 #include "service/config/process.h"
 #include "service/config/schema.h"
 #include "service/config/storage.h"

@@ -17,7 +17,7 @@
 #include <ruvia/worker_ref.h>
 
 #include "service/common/edge/edge.message.h"
-#include "service/common/uuid.h"
+#include "service/common/types/uuid.h"
 #include "service/utils/worker_task.h"
 
 namespace service::edge_node {
@@ -243,12 +243,6 @@ struct Request final {
         }
         return { std::string(id->view()), std::string(event->view()), std::string(data->view()) };
     }
-};
-
-struct SessionIdentity final {
-    const std::string connectionId;
-    std::string accessToken;
-    std::uint64_t revision{};
 };
 
 class EventContext;

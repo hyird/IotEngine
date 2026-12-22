@@ -8,7 +8,8 @@
 #include <ruvia/controller.h>
 #include <ruvia/model_binding.h>
 
-#include "service/common/http.h"
+#include "service/common/http/http.h"
+#include "service/common/worker/port.h"
 #include "service/middleware/auth.h"
 #include "service/middleware/live.h"
 #include "service/middleware/permission.h"
@@ -75,7 +76,7 @@ class ProtocolController final {
     }
 
     ruvia::task<ruvia::http_response> previewMqtt(ruvia::context& c, const MqttPreviewBody& body) {
-        co_return c.json(service::common::ok<MqttPreviewResponse>(ProtocolService::previewMqtt(body)));
+        co_return c.json(service::common::ok<MqttPreviewResponse>(ProtocolService::previewMqtt(common::requirePort<common::MqttReportPort>(c, "MQTT report port is not registered"), common::requirePort<common::DerivedPointPort>(c, "Derived point port is not registered"), body)));
     }
 
     ruvia::task<ruvia::http_response> create(ruvia::context& c, const CreateProtocolBody& body) {

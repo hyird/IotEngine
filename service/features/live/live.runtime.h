@@ -22,7 +22,7 @@
 
 #include "service/common/collector/collector.message.h"
 #include "service/common/live/live.message.h"
-#include "service/common/worker.h"
+#include "service/common/worker/identity.h"
 #include "service/features/live/hub/hub.processor.h"
 #include "service/features/live/live.processor.h"
 #include "service/utils/log.h"

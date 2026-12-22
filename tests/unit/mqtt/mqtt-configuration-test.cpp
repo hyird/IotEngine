@@ -1,6 +1,9 @@
 #include <iostream>
 #include <utility>
 
+#include "service/common/http/http.h"
+#include "service/features/collector/mqtt/mqtt.protocol.h"
+#include "service/features/derived/derived.protocol.h"
 #include "service/modules/protocol/protocol.service.h"
 
 namespace {
@@ -18,7 +21,7 @@ service::protocol::MqttPreviewResult preview(std::string_view config, std::strin
     auto parsed = ruvia::from_json<service::protocol::MqttPreviewBody>(token);
     require(parsed.has_value(), "MQTT preview fixture must parse");
     const auto body = std::move(parsed).value();
-    return service::protocol::ProtocolService::previewMqtt(body);
+    return service::protocol::ProtocolService::previewMqtt(service::collector::mqtt::reportPort(), service::derived::pointPort(), body);
 }
 
 std::string configuration(std::string_view options, std::string_view pointOptions, std::string_view field = "temperature", std::string_view type = "DOUBLE") {
@@ -277,6 +280,24 @@ void testCommandResponseConfiguration() {
     }
 }
 
+void testDevicePropertyBinding() {
+    const auto mqtt = service::collector::mqtt::reportPort();
+    const auto config = ruvia::json_value::parse(configuration(R"("commandTopic":"commands/{param:route}",)", R"(,"writable":true)")).value();
+    const auto check = [&](std::string_view values) {
+        try {
+            service::protocol::ProtocolService::validateMqttDeviceValues(mqtt, config, ruvia::json_value::parse(values).value());
+            return std::string{};
+        } catch (const std::invalid_argument& error) {
+            return std::string(error.what());
+        }
+    };
+    require(check(R"({"serial":"A","route":"west"})").empty(), "valid device command binding rejected");
+    require(check(R"({"serial":"","route":"west"})") == "设备标识固有属性不能为空: serial", "empty MQTT device identifier accepted");
+    require(check(R"({"serial":"A","route":false})") == "固有属性类型不匹配: route", "device property type mismatch accepted");
+    require(check(R"({"serial":"A","route":"a/b"})") == "Topic 固有属性值无效: route", "MQTT property escaped a topic level");
+    require(check(R"({"serial":"A","route":null})") == "Topic 固有属性缺失或不是标量: route", "topic binding accepted null");
+}
+
 void testMultipleReports() {
     const auto report = [](std::string_view id, std::string_view name, std::string_view topic, std::string_view field) {
         return "{\"id\":" + service::utils::jsonQuoted(id) + ",\"name\":" + service::utils::jsonQuoted(name) + ",\"topic\":" + service::utils::jsonQuoted(topic) +
@@ -287,6 +308,14 @@ void testMultipleReports() {
     const auto config = configuration("\"timeSource\":\"payload\",\"timeField\":\"ignored-root-clock\",\"reports\":[" + first + ',' + second + "],", "");
     const auto value = preview(config, "devices/D001/alternate", R"({"value":42})", "D001");
     require(value.get<"records">().size() == 1 && value.get<"records">()[0].get<"points">()[0].get<"value">().view() == "42", "preview did not select second report");
+    auto unknown = report("00000000-0000-4000-8000-000000000004", "未知点位", "devices/{param:serial}/other", "/value");
+    unknown.replace(unknown.find(kPoint), kPoint.size(), "00000000-0000-7000-8000-000000000099");
+    try {
+        (void)preview(configuration("\"reports\":[" + first + ',' + unknown + "],", ""), "devices/D001/temperature", "{}", "D001");
+        throw std::runtime_error("an unmatched message with an unknown binding was accepted");
+    } catch (const service::common::HttpError& error) {
+        require(error.view().code() == "16004" && error.view().message() == "上报消息引用了未知或重复属性", "binding error must retain the protocol rejection");
+    }
     const auto invalidSelector = report("00000000-0000-4000-8000-000000000003", "无效路径", "devices/{param:serial}/other", "/~2");
     for (const auto& bad : { configuration("\"reports\":[],", ""), configuration("\"reports\":[" + first + ',' + first + "],", ""), configuration("\"reports\":[" + first + ',' + invalidSelector + "],", ""), configuration("\"reports\":[" + first + ',' + report("00000000-0000-4000-8000-000000000003", "重叠", "devices/+/temperature", "/value") + "],", "") }) {
         bool rejected = false;
@@ -302,6 +331,7 @@ void testMultipleReports() {
 
 int main() {
     try {
+        testDevicePropertyBinding();
         testMultipleReports();
         testFormatsAndTime();
         testDataTimeSelection();

@@ -13,9 +13,9 @@
 #include <ruvia/db_query.h>
 #include <ruvia/model_json.h>
 
-#include "service/common/database.h"
-#include "service/common/http.h"
-#include "service/common/uuid.h"
+#include "service/common/database/expression.h"
+#include "service/common/http/http.h"
+#include "service/common/types/uuid.h"
 #include "service/modules/system/dept/dept.service.h"
 #include "service/modules/system/identity/identity.service.h"
 #include "service/modules/system/outbox/outbox.service.h"

@@ -26,11 +26,11 @@
 #include <ruvia/web_worker.h>
 #include <ruvia/worker_timer.h>
 
-#include "service/common/http.h"
+#include "service/common/http/http.h"
 #include "service/common/live/live.message.h"
 #include "service/common/live/live.port.h"
 #include "service/common/live/session.port.h"
-#include "service/common/worker.h"
+#include "service/common/worker/identity.h"
 #include "service/middleware/auth.h"
 #include "service/middleware/request_context.h"
 #include "service/utils/json.h"
@@ -583,46 +583,6 @@ ruvia::task<void> serveLiveImpl(
                     }
                 }
                 recoveryPending = recoveryPending || changes.recovered;
-                if (recoveryPending) {
-                    if (const auto* currentUser = context.state().try_get<AuthenticatedUser>(); currentUser && !currentUser->sessionId.empty()) {
-                        std::string authFailure;
-                        try {
-                            const auto& port = authPort(context);
-                            if (port.verifySession != nullptr) {
-                                AccessTokenCheck check{
-                                    AccessTokenState::valid,
-                                    currentUser->userId,
-                                    currentUser->expiresAt,
-                                    currentUser->sessionId,
-                                    currentUser->tokenVersion,
-                                    currentUser->authEpoch,
-                                };
-                                co_await port.verifySession(context, check);
-                            }
-                        } catch (const service::common::HttpError& authError) {
-                            authFailure = live_detail::failurePayload(authError);
-
-                        } catch (const ruvia::db_error& error) {
-                            if (subscription.stop_token().stop_requested() && error.code() == ruvia::backend_error_code::cancelled) {
-                                co_return;
-                            }
-                            LOG_WARN << "SSE recovery session verification failed: " << error.what();
-                            refresh = true;
-                            continue;
-                        } catch (const std::system_error& error) {
-                            if (subscription.stop_token().stop_requested() && error.code() == std::errc::operation_canceled) {
-                                co_return;
-                            }
-                            LOG_WARN << "SSE recovery session verification failed: " << error.what();
-                            refresh = true;
-                            continue;
-                        }
-                        if (!authFailure.empty()) {
-                            co_await stream.write({ .data_ = authFailure, .event_ = "error" });
-                            co_return;
-                        }
-                    }
-                }
                 const bool resend = refresh || recoveryPending || changes.find(service::message::live::topic::kAuth);
                 refresh = false;
                 const auto generation = subscription.generation();
@@ -654,6 +614,49 @@ ruvia::task<void> serveLiveImpl(
                 if (!subscription.ready() || generation != subscription.generation()) {
                     refresh = true;
                     continue;
+                }
+                // Recheck once per business batch after the awaited queries,
+                // before writing any payload. A delayed outbox notification
+                // cannot authorize delivery, and comment heartbeats do no I/O
+                // against the session store.
+                if (resend || scopeUpdated || std::ranges::any_of(payloads, [](const ChannelResult& result) {
+                        return result.payload.has_value();
+                    })) {
+                    if (const auto* currentUser = context.state().try_get<AuthenticatedUser>(); currentUser && !currentUser->sessionId.empty()) {
+                        std::string authFailure;
+                        try {
+                            const auto& port = authPort(context);
+                            if (port.verifySession != nullptr) {
+                                AccessTokenCheck check{
+                                    AccessTokenState::valid,
+                                    currentUser->userId,
+                                    currentUser->expiresAt,
+                                    currentUser->sessionId,
+                                    currentUser->tokenVersion,
+                                    currentUser->authEpoch,
+                                };
+                                co_await port.verifySession(context, check);
+                            }
+                        } catch (const service::common::HttpError& authError) {
+                            authFailure = live_detail::failurePayload(authError);
+                        } catch (const ruvia::db_error& error) {
+                            if (subscription.stop_token().stop_requested() && error.code() == ruvia::backend_error_code::cancelled) {
+                                co_return;
+                            }
+                            LOG_WARN << "SSE session verification failed: " << error.what();
+                            authFailure = live_detail::kInterrupted;
+                        } catch (const std::system_error& error) {
+                            if (subscription.stop_token().stop_requested() && error.code() == std::errc::operation_canceled) {
+                                co_return;
+                            }
+                            LOG_WARN << "SSE session verification failed: " << error.what();
+                            authFailure = live_detail::kInterrupted;
+                        }
+                        if (!authFailure.empty()) {
+                            co_await stream.write({ .data_ = authFailure, .event_ = "error" });
+                            co_return;
+                        }
+                    }
                 }
                 bool closeStream = false;
                 for (std::size_t index = 0; index < channels.size(); ++index) {

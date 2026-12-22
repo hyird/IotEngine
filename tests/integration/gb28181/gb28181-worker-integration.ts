@@ -771,6 +771,41 @@ try {
     );
     console.log('PASS expired projection receipt is reconstructed without replaying an old update');
 
+    // A lease can change while admission waits behind an earlier writer.
+    const contender = '34020000001320000092';
+    const contenderKey = `iot:gb28181:owner:${contender}`;
+    const displaced = randomUUID();
+    const delayedFields = [...replayFields];
+    delayedFields[1] = displaced;
+    delayedFields[delayedFields.indexOf('device_id') + 1] = contender;
+    await redis.send('SET', [contenderKey, owner!, 'EX', '60']);
+    try {
+        await db.begin(async (tx) => {
+            await tx`SELECT pg_advisory_xact_lock(hashtextextended(${contender},28181))`;
+            await appendProjection(delayedFields);
+            await until(async () => {
+                const [waiting] = await tx`SELECT EXISTS (
+                    SELECT 1 FROM pg_locks waiter JOIN pg_locks holder
+                    USING (locktype,database,classid,objid,objsubid)
+                    WHERE holder.pid=pg_backend_pid() AND holder.locktype='advisory'
+                    AND holder.granted AND NOT waiter.granted) AS blocked`;
+                return waiting.blocked || undefined;
+            }, 'projection did not wait for the previous owner');
+            await redis.send('SET', [contenderKey, owner + '1', 'EX', '60']);
+        });
+        assert.equal(
+            await until(
+                async () =>
+                    (await redis.get(`iot:gb28181:projection:done:${displaced}`)) ?? undefined,
+                'displaced projection was not settled'
+            ),
+            '0'
+        );
+        assert.equal((await db`SELECT 1 FROM gb28181_device WHERE id=${contender}`).length, 0);
+    } finally {
+        await redis.del(contenderKey);
+    }
+
     const invalidProjection = randomUUID();
     const invalidFields = [...replayFields];
     invalidFields[1] = invalidProjection;

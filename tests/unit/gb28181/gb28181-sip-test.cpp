@@ -23,8 +23,8 @@
 #include <ruvia/event_loop_ref.h>
 #include <ruvia/worker_pool.h>
 
-#include "service/common/timestamp.h"
-#include "service/common/uuid.h"
+#include "service/common/types/timestamp.h"
+#include "service/common/types/uuid.h"
 #include "service/features/gb28181/device/device.protocol.h"
 #include "service/features/gb28181/media/media.transport.h"
 #include "service/features/gb28181/sip/sip.protocol.h"

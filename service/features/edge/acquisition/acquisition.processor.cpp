@@ -16,11 +16,11 @@
 #include <ruvia/db_repository.h>
 #include <ruvia/model_json.h>
 
-#include "service/common/advisory_lock.h"
+#include "service/common/database/advisory_lock.h"
 #include "service/common/live/live.message.h"
 #include "service/common/messaging/envelope.h"
-#include "service/common/uuid.h"
-#include "service/common/worker.h"
+#include "service/common/types/uuid.h"
+#include "service/common/worker/identity.h"
 #include "service/features/configuration/configuration.processor.h"
 #include "service/features/derived/derived.processor.h"
 #include "service/features/derived/derived.protocol.h"
@@ -42,7 +42,7 @@ namespace {
 class AcquisitionSnapshots final {
   public:
     template <typename Database>
-    static ruvia::task<void> project(Database& database, ruvia::web_worker_context& context, ProjectionState& state, const AcquisitionConfiguration& configured, const std::string& nodeId, std::int64_t receivedAtMs, const pb::TelemetryRecord& record, std::int64_t epoch, ProjectionBatch& batch) {
+    static ruvia::task<void> project(Database& database, pb::DeviceStatusReport& report, ProjectionState& state, const AcquisitionConfiguration& configured, const std::string& nodeId, std::int64_t receivedAtMs, const pb::TelemetryRecord& record, std::int64_t epoch, ProjectionBatch& batch) {
         const auto digest = ruvia::encode_lower_hex(record.configuration_sha256());
         auto key = nodeId + ':' + digest;
         auto& snapshots = state.acquisitionSnapshots;
@@ -62,9 +62,7 @@ class AcquisitionSnapshots final {
         const auto& snapshot = recorded.configuration;
         const bool current = snapshot.epoch >= 0 && snapshot.epoch == epoch && ConfigService::snapshotMatches(snapshot, configured.items, configured.calculations);
         if (current && record.has_device_status() && record.device_status().device_id() == record.device_id()) {
-            pb::DeviceStatusReport report;
             *report.add_devices() = record.device_status();
-            co_await NodeSnapshotProjection::saveDeviceStatus(context, nodeId, report);
         }
         const auto before = batch.telemetry.size();
         TelemetryProjection::collectTelemetry(recorded.devices, nodeId, receivedAtMs, record, batch.telemetry, snapshot.items, snapshot.calculations);
@@ -556,7 +554,8 @@ ruvia::task<void> TelemetryProjection::project(ruvia::web_worker_context& contex
         versioned |= !record.configuration_sha256().empty();
         needsConfiguration |= record.raw_requests_size() != 0 || record.protocol() == pb::PROTOCOL_EXTERNAL_IO;
     }
-    auto projectRecords = [&context, &state, &nodeId, &records, &batch, receivedAtMs, versioned, needsConfiguration](auto& database) -> ruvia::task<void> {
+    pb::DeviceStatusReport report;
+    auto projectRecords = [&report, &state, &nodeId, &records, &batch, receivedAtMs, versioned, needsConfiguration](auto& database) -> ruvia::task<void> {
         std::int64_t epoch = -1;
         if (versioned) {
             epoch = co_await service::configuration::acquisitionEpoch(database, nodeId);
@@ -591,11 +590,14 @@ ruvia::task<void> TelemetryProjection::project(ruvia::web_worker_context& contex
             if (record.configuration_sha256().size() != 32 || record.device_id().size() != 16 || record.record_id().size() != 16) {
                 throw std::runtime_error("invalid edge acquisition snapshot identity");
             }
-            co_await AcquisitionSnapshots::project(database, context, state, configured, nodeId, receivedAtMs, record, epoch, batch);
+            co_await AcquisitionSnapshots::project(database, report, state, configured, nodeId, receivedAtMs, record, epoch, batch);
         }
     };
     if (versioned) {
         co_await service::configuration::lockAcquisition(context, std::move(projectRecords));
+        if (report.devices_size() != 0) {
+            co_await NodeSnapshotProjection::saveDeviceStatus(context, nodeId, report);
+        }
     } else {
         auto database = ruvia::db(context, "coordination");
         co_await projectRecords(database);
@@ -605,50 +607,49 @@ ruvia::task<void> TelemetryProjection::project(ruvia::web_worker_context& contex
 ruvia::task<std::vector<DerivedDeadline>> TelemetryProjection::publishTelemetry(ruvia::web_worker_context& context, ProjectionBatch& projected) {
     std::vector<DerivedDeadline> deadlines;
     co_await recomputeHistoricalDerived(context, projected);
-    co_await service::configuration::fenceAcquisition(context, projected.telemetry, [&context, &projected, &deadlines]() -> ruvia::task<void> {
-        std::vector<service::message::StreamMessage> messages;
-        messages.reserve(projected.telemetry.size());
-        for (auto& parsed : projected.telemetry) {
-            const auto calculation = projected.rawCalculations.find(parsed.messageId);
-            if (!parsed.historyOnly && calculation != projected.rawCalculations.end()) {
-                const auto sourceViews = calculation->second.sourceViews();
-                const auto prepared = service::derived::DerivedService::prepare(parsed.deviceId, calculation->second.config, sourceViews, calculation->second.snapshotDigest);
-                std::optional<std::int64_t> next;
-                bool published = false;
-                if (prepared) {
-                    const auto result = co_await service::derived::DerivedService::append(
-                        ruvia::redis(context),
-                        context.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels,
-                        *prepared,
-                        parsed,
-                        false,
-                        true
-                    );
-                    next = result.nextDeadline;
-                    published = result.published;
-                }
-                deadlines.push_back({ parsed, calculation->second, next });
-                if (published) {
-                    continue;
-                }
+    co_await service::configuration::fenceAcquisition(context, projected.telemetry);
+    std::vector<service::message::StreamMessage> messages;
+    messages.reserve(projected.telemetry.size());
+    for (auto& parsed : projected.telemetry) {
+        const auto calculation = projected.rawCalculations.find(parsed.messageId);
+        if (!parsed.historyOnly && calculation != projected.rawCalculations.end()) {
+            const auto sourceViews = calculation->second.sourceViews();
+            const auto prepared = service::derived::DerivedService::prepare(parsed.deviceId, calculation->second.config, sourceViews, calculation->second.snapshotDigest);
+            std::optional<std::int64_t> next;
+            bool published = false;
+            if (prepared) {
+                const auto result = co_await service::derived::DerivedService::append(
+                    ruvia::redis(context),
+                    context.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels,
+                    *prepared,
+                    parsed,
+                    false,
+                    true
+                );
+                next = result.nextDeadline;
+                published = result.published;
             }
-            service::message::StreamMessage message;
-            message.fields = service::message::parsedFields(parsed);
-            messages.push_back(std::move(message));
+            deadlines.push_back({ parsed, calculation->second, next });
+            if (published) {
+                continue;
+            }
         }
-        co_await service::telemetry::TelemetryService::ingest(context, messages);
-    });
+        service::message::StreamMessage message;
+        message.fields = service::message::parsedFields(parsed);
+        messages.push_back(std::move(message));
+    }
+    co_await service::telemetry::TelemetryService::ingest(context, messages);
     co_await TelemetryUploads::finishTelemetryUploads(ruvia::redis(context), projected.completedUploads);
     co_return deadlines;
 }
 
 ruvia::task<std::optional<std::int64_t>> TelemetryProjection::expireDerived(ruvia::web_worker_context& context, service::message::ParsedDeviceMessage& parsed, const service::configuration::DerivedConfiguration& config) {
     if (config.snapshotDigest.empty()) {
-        return appendDerivedExpiry(context, parsed, config);
+        co_return co_await appendDerivedExpiry(context, parsed, config);
     }
-    return service::configuration::lockAcquisition(context, [&context, &parsed, &config](ruvia::db_transaction& fence) -> ruvia::task<std::optional<std::int64_t>> {
+    const bool current = co_await service::configuration::lockAcquisition(context, [&parsed, &config](ruvia::db_transaction& fence) -> ruvia::task<bool> {
         if (parsed.configurationEpoch < 0 || parsed.configurationEpoch != co_await service::configuration::acquisitionEpoch(fence, parsed.connectionId)) {
-            co_return std::nullopt;
+            co_return false;
         }
         const auto snapshot = co_await ConfigService::loadSnapshotByDigest(fence, parsed.connectionId, config.snapshotDigest);
         if (!snapshot) {
@@ -656,11 +657,12 @@ ruvia::task<std::optional<std::int64_t>> TelemetryProjection::expireDerived(ruvi
         }
         std::map<std::string, service::configuration::DerivedConfiguration> calculations;
         const auto items = co_await ConfigService::loadItems(fence, parsed.connectionId, &calculations);
-        if (!ConfigService::snapshotMatches(*snapshot, items, calculations)) {
-            co_return std::nullopt;
-        }
-        co_return co_await appendDerivedExpiry(context, parsed, config);
+        co_return ConfigService::snapshotMatches(*snapshot, items, calculations);
     });
+    if (!current) {
+        co_return std::nullopt;
+    }
+    co_return co_await appendDerivedExpiry(context, parsed, config);
 }
 
 } // namespace service::edge::projection

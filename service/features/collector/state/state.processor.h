@@ -11,7 +11,7 @@
 #include <ruvia/task.h>
 
 #include "service/common/messaging/envelope.h"
-#include "service/common/redis_scope.h"
+#include "service/common/messaging/redis_scope.h"
 #include "service/features/collector/collector.types.h"
 
 namespace service::collector {

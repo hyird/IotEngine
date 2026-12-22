@@ -14,6 +14,29 @@
 
 namespace service::collector {
 
+// Compare the generation observed before the SQL snapshot. Even a no-op
+// refresh must fence out older reads. Retired generations cannot be reactivated.
+inline constexpr std::string_view kActivateRuntimeScript = R"lua(
+if (redis.call('GET', KEYS[1]) or '') ~= ARGV[1] then return 0 end
+local current = redis.call('GET', KEYS[2])
+local score = redis.call('ZSCORE', KEYS[3], ARGV[3])
+if not score or (tonumber(score) == 0 and current ~= ARGV[3]) then return 0 end
+if current and current ~= ARGV[3] then redis.call('ZADD', KEYS[3], ARGV[4], current) end
+redis.call('SET', KEYS[1], ARGV[2])
+if current ~= ARGV[3] then redis.call('SET', KEYS[2], ARGV[3]) end
+return 1
+)lua";
+
+// Mark first, then unlink in bounded batches. A failed unlink leaves the
+// generation indexed for recovery, never eligible for publication.
+inline constexpr std::string_view kRetireRuntimeScript = R"lua(
+if redis.call('GET', KEYS[1]) == ARGV[1] then return 0 end
+local score = redis.call('ZSCORE', KEYS[2], ARGV[1])
+if not score or tonumber(score) > tonumber(ARGV[2]) then return 0 end
+redis.call('ZADD', KEYS[2], 0, ARGV[1])
+return 1
+)lua";
+
 // Redis 配置快照采用版本化键、动态元素字段和原子发布；Ruvia Redis ORM
 // 的固定 Hash 实体不能映射此多键协议。以下类型是实际读写的存储映射。
 struct LinkTargetDefinition {

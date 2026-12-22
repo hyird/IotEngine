@@ -5,7 +5,7 @@
 #include <vector>
 
 #include "service/common/edge/edge.message.h"
-#include "service/common/redis_scope.h"
+#include "service/common/messaging/redis_scope.h"
 #include "service/features/live/hub/hub.processor.h"
 
 namespace {

@@ -9,7 +9,7 @@
 
 #include <ruvia/model_schema.h>
 
-#include "service/common/http.h"
+#include "service/common/http/http.h"
 #include "service/common/telemetry/derived_point.h"
 #include "service/modules/sync/sync.error.h"
 #include "service/utils/text.h"

@@ -25,7 +25,7 @@
 
 #include "service/common/edge/edge.message.h"
 #include "service/common/messaging/envelope.h"
-#include "service/common/worker.h"
+#include "service/common/worker/identity.h"
 #include "service/features/edge/projection/projection.processor.h"
 #include "service/utils/log.h"
 #include "service/utils/redis.h"

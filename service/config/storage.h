@@ -17,7 +17,7 @@
 #include <ruvia/env.h>
 #include <ruvia/task.h>
 
-#include "service/common/advisory_lock.h"
+#include "service/common/database/advisory_lock.h"
 
 namespace service::config {
 

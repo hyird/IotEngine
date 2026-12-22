@@ -11,7 +11,7 @@
 #include <ruvia/model_json.h>
 
 #include "service/common/access/access.message.h"
-#include "service/common/http.h"
+#include "service/common/http/http.h"
 #include "service/modules/device/device.types.h"
 #include "service/utils/json.h"
 #include "service/utils/mqtt.h"

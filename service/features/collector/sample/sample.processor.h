@@ -12,8 +12,8 @@
 #include <ruvia/task.h>
 
 #include "service/common/messaging/envelope.h"
-#include "service/common/uuid.h"
-#include "service/common/worker.h"
+#include "service/common/types/uuid.h"
+#include "service/common/worker/identity.h"
 #include "service/features/collector/collector.types.h"
 
 namespace service::derived {

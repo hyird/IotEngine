@@ -17,8 +17,8 @@
 #include <ruvia/worker_timer.h>
 
 #include "service/common/messaging/envelope.h"
-#include "service/common/redis_scope.h"
-#include "service/common/worker.h"
+#include "service/common/messaging/redis_scope.h"
+#include "service/common/worker/identity.h"
 #include "service/features/telemetry/telemetry.processor.h"
 #include "service/utils/log.h"
 #include "service/utils/redis.h"

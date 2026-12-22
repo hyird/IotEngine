@@ -2,8 +2,8 @@
 
 #include <exception>
 
-#include "service/common/redis_scope.h"
-#include "service/common/uuid.h"
+#include "service/common/messaging/redis_scope.h"
+#include "service/common/types/uuid.h"
 #include "service/features/packet_log/packet_log.processor.h"
 #include "service/features/packet_log/packet_log.transport.h"
 #include "service/utils/log.h"

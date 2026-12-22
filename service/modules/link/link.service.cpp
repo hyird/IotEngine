@@ -23,15 +23,15 @@
 #include <ruvia/db_repository.h>
 #include <ruvia/http_client.h>
 
-#include "service/common/advisory_lock.h"
 #include "service/common/collector/collector.message.h"
-#include "service/common/database.h"
+#include "service/common/database/advisory_lock.h"
+#include "service/common/database/expression.h"
 #include "service/common/edge/edge.port.h"
-#include "service/common/http.h"
+#include "service/common/http/http.h"
 #include "service/common/packet_log/packet_log.message.h"
-#include "service/common/secret_key.h"
-#include "service/common/timestamp.h"
-#include "service/common/uuid.h"
+#include "service/common/security/secret_key.h"
+#include "service/common/types/timestamp.h"
+#include "service/common/types/uuid.h"
 #include "service/modules/debug/debug.service.h"
 #include "service/modules/device/device.tables.entity.h"
 #include "service/modules/edge_node/edge_node.tables.entity.h"

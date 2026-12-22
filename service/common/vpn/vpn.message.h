@@ -7,24 +7,18 @@
 
 #include <ruvia/model_json.h>
 
-#include "service/common/redis_scope.h"
 #include "service/utils/network.h"
 
 namespace service::message::vpn {
 
 inline constexpr std::int64_t kDesktopSessionLeaseMs{ 45000 };
+inline constexpr std::int64_t kDesktopHandshakeGraceMs{ kDesktopSessionLeaseMs * 4 };
 
 inline std::string desktopSessionKey(std::string_view peerId) {
     return "iot:vpn:desktop:sessions:" + std::string(peerId);
 }
 
-inline std::string hubScheduleKey(std::string_view instanceId) {
-    return "iot:vpn:hub:schedule:" + std::string(instanceId);
-}
-
-inline std::string hubScheduleChannel(const RedisChannelScope& scope, std::string_view instanceId) {
-    return scope.name({ "vpn:hub:schedule:changed:", instanceId });
-}
+inline constexpr std::string_view kHubReleaseTopic{ "vpn-hub" };
 
 // Shared VPN address contract. It contains only immutable values and pure mapping logic.
 using service::utils::network::Ipv4Cidr;
@@ -33,14 +27,6 @@ inline constexpr Ipv4Cidr kOverlayPool{ 0x64600000U, 11 };    // 100.96.0.0/11
 inline constexpr Ipv4Cidr kVirtualLanPool{ 0xac100000U, 12 }; // 172.16.0.0/12
 inline constexpr std::string_view kHubAddress{ "100.96.0.1" };
 inline constexpr std::string_view kHubRoute{ "100.96.0.1/32" };
-
-inline constexpr std::string_view kDesktopSessionDeadlineScript = R"lua(
-local time=redis.call('TIME')
-local now=time[1]*1000+math.floor(time[2]/1000)
-local last=redis.call('ZRANGE',KEYS[1],-1,-1,'WITHSCORES')
-if last[2]==nil then return {now,0} end
-return {now,tonumber(last[2])}
-)lua";
 
 inline std::optional<Ipv4Cidr> mappedVirtualCidr(const Ipv4Cidr& real) noexcept {
     if (real.prefix < kVirtualLanPool.prefix) {
@@ -70,7 +56,9 @@ inline constexpr std::string_view kDefaultNetworkName{ "iot-server" };
 
 // Reconcile vpn_route with the Edge bridge inventory of one edge peer.
 // actorId becomes vpn_route.created_by of newly mapped routes.
-RUVIA_MODEL(EdgeRouteSync, RUVIA_REQUIRED_FIELD(peerId, ruvia::model_string), RUVIA_REQUIRED_FIELD(networkId, ruvia::model_string), RUVIA_REQUIRED_FIELD(edgeNodeId, ruvia::model_string), RUVIA_REQUIRED_FIELD(actorId, ruvia::model_string));
+// A nonzero reservationRevision identifies a staged registration rather
+// than an ordinary refresh of a live peer.
+RUVIA_MODEL(EdgeRouteSync, RUVIA_REQUIRED_FIELD(peerId, ruvia::model_string), RUVIA_REQUIRED_FIELD(networkId, ruvia::model_string), RUVIA_REQUIRED_FIELD(edgeNodeId, ruvia::model_string), RUVIA_REQUIRED_FIELD(actorId, ruvia::model_string), RUVIA_REQUIRED_FIELD(reservationRevision, std::int64_t));
 
 // The Edge projector commits these operations with the source change.
 // Outbox delivery through the local VPN port is at least once.

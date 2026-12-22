@@ -7,7 +7,7 @@
 #include <ruvia/model_binding.h>
 #include <ruvia/task_group.h>
 
-#include "service/common/http.h"
+#include "service/common/http/http.h"
 #include "service/common/live/live.message.h"
 #include "service/middleware/auth.h"
 #include "service/middleware/live.h"

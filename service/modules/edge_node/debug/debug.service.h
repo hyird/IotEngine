@@ -21,11 +21,20 @@
 #include <ruvia/worker_signal.h>
 
 #include "service/common/live/live.port.h"
+#include "service/middleware/auth.h"
 #include "service/middleware/request_context.h"
 #include "service/modules/edge_node/edge_node.types.h"
 #include "service/utils/worker_task.h"
 
 namespace service::edge_node::debug {
+
+// Retain verified claims, not the bearer credential. Each operation owns its
+// check across I/O; reauthentication may replace this identity while it waits.
+struct SessionIdentity final {
+    const std::string connectionId;
+    service::middleware::AccessTokenCheck principal{};
+    std::uint64_t revision{};
+};
 
 // Event operations borrow the upgraded session only on its accepting Worker.
 class EventContext final : public service::middleware::RequestContext {
@@ -146,16 +155,14 @@ class DebugConnection final {
     ruvia::task<void> closeResources(std::string_view retainedOwner);
 
     ruvia::task<void> watchResourceAuthorization(
-        service::utils::WorkerWake& wake,
         service::utils::WorkerWake& confirmWake,
         const service::common::LivePort::Watcher& watcher
     );
 
-    ruvia::task<void> watchTokenExpiry();
-
     ruvia::upgraded_context& context_;
     ruvia::websocket& socket_;
     ruvia::worker_signal writeFinished_;
+    service::utils::WorkerWake authWake_;
     ruvia::task_group tasks_;
     // Connection and task cancellation for handles derived from context_.
     const ruvia::stop_group stop_;

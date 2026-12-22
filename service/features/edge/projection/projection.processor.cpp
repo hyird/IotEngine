@@ -13,14 +13,15 @@
 
 #include "service/common/edge/edge.message.h"
 #include "service/common/live/live.port.h"
-#include "service/common/redis_scope.h"
-#include "service/common/uuid.h"
-#include "service/common/worker.h"
+#include "service/common/messaging/redis_scope.h"
+#include "service/common/types/uuid.h"
+#include "service/common/worker/identity.h"
 #include "service/features/edge/acquisition/acquisition.processor.h"
 #include "service/features/edge/edge.processor.h"
 #include "service/features/edge/edge.protocol.h"
 #include "service/features/edge/node_snapshot/node_snapshot.processor.h"
 #include "service/features/edge/projection/projection.entity.h"
+#include "service/features/edge/stream.protocol.h"
 #include "service/features/edge/task_result/task_result.processor.h"
 #include "service/features/observability/observability.processor.h"
 #include "service/utils/consumer_notifications.h"
@@ -36,9 +37,9 @@ constexpr auto kLeaseTtl = std::chrono::milliseconds(15000);
 
 ruvia::task<bool> leaseScript(const ruvia::redis_executor& redis, const ruvia::redis_script& script, std::string_view key, std::string_view token, std::string_view operation) {
     static const auto ttl = std::to_string(kLeaseTtl.count());
-    std::string stream(service::message::edge::projector_stream::kStreamPrefix);
-    stream.append(key.substr(service::message::edge::projector_stream::kLeasePrefix.size()));
-    const std::string_view keys[]{ key, service::message::edge::projector_stream::kRecoveryDeadlines };
+    std::string stream(service::edge::projector_stream::kStreamPrefix);
+    stream.append(key.substr(service::edge::projector_stream::kLeasePrefix.size()));
+    const std::string_view keys[]{ key, service::edge::projector_stream::kRecoveryDeadlines };
     const std::string_view arguments[]{ token, ttl, stream };
     const auto reply = co_await redis.eval_script(script, keys, arguments);
     if (reply.kind() != ruvia::redis_value::kind_type::integer) {
@@ -49,10 +50,10 @@ ruvia::task<bool> leaseScript(const ruvia::redis_executor& redis, const ruvia::r
 
 // Owner (instance, Worker index) encoded in a projector Stream name.
 std::optional<std::pair<std::string, std::size_t>> ownerFromStream(std::string_view streamName) {
-    if (!streamName.starts_with(service::message::edge::projector_stream::kStreamPrefix)) {
+    if (!streamName.starts_with(service::edge::projector_stream::kStreamPrefix)) {
         return std::nullopt;
     }
-    const auto suffix = streamName.substr(service::message::edge::projector_stream::kStreamPrefix.size());
+    const auto suffix = streamName.substr(service::edge::projector_stream::kStreamPrefix.size());
     const auto separator = suffix.rfind(':');
     if (separator == std::string_view::npos || separator == 0 || separator + 1 >= suffix.size()) {
         return std::nullopt;
@@ -101,9 +102,9 @@ ruvia::task<void> ProjectorStreams::withNotifications(ruvia::web_worker_context&
 }
 
 ProjectorStreamOwner ProjectorStreams::current(std::size_t workerIndex, std::string_view instance) {
-    return { service::message::edge::projector_stream::stream(workerIndex, instance),
-             service::message::edge::projector_stream::leaseKey(workerIndex, instance),
-             service::message::edge::projector_stream::ownerToken(workerIndex, instance) };
+    return { service::edge::projector_stream::stream(workerIndex, instance),
+             service::edge::projector_stream::leaseKey(workerIndex, instance),
+             service::edge::projector_stream::ownerToken(workerIndex, instance) };
 }
 
 ruvia::task<bool> ProjectorStreams::claimLease(const ruvia::redis_executor& redis, std::string_view key, std::string_view token) {
@@ -133,20 +134,20 @@ ruvia::task<bool> ProjectorStreams::releaseLease(const ruvia::redis_executor& re
 }
 
 ruvia::task<void> ProjectorStreams::registerStream(const ruvia::redis_executor& redis, std::string_view streamName) {
-    (void)co_await redis.sadd(service::message::edge::projector_stream::kStreamRegistry, streamName);
+    (void)co_await redis.sadd(service::edge::projector_stream::kStreamRegistry, streamName);
 }
 
 // Drops registry members whose Stream no longer exists.
 ruvia::task<void> ProjectorStreams::cleanupRegistry(const ruvia::redis_executor& redis) {
-    constexpr auto registry = service::message::edge::projector_stream::kStreamRegistry;
+    constexpr auto registry = service::edge::projector_stream::kStreamRegistry;
     const auto streams = co_await redis.smembers(registry);
     for (const auto& streamName : streams) {
         const auto owner = ownerFromStream(streamName);
         if (!owner) {
             throw std::runtime_error("invalid registered edge projector stream");
         }
-        const auto lease = service::message::edge::projector_stream::leaseKey(owner->second, owner->first);
-        const std::string_view keys[]{ registry, streamName, lease, service::message::edge::projector_stream::kRecoveryDeadlines };
+        const auto lease = service::edge::projector_stream::leaseKey(owner->second, owner->first);
+        const std::string_view keys[]{ registry, streamName, lease, service::edge::projector_stream::kRecoveryDeadlines };
         static const ruvia::redis_script script{ kSeedRecoveryDeadlineScript };
         const auto removed = co_await redis.eval_script(script, keys);
         if (removed.kind() != ruvia::redis_value::kind_type::integer) {
@@ -158,7 +159,7 @@ ruvia::task<void> ProjectorStreams::cleanupRegistry(const ruvia::redis_executor&
 // Streams of expired owners whose recovery lease this Worker now holds.
 ruvia::task<std::vector<ProjectorStreamOwner>> ProjectorStreams::discoverDeadStreams(const ruvia::redis_executor& redis, std::string_view currentStream, std::size_t workerIndex, std::string_view instance) {
     std::map<std::string, ProjectorStreamOwner, std::less<>> dead;
-    const std::string_view keys[]{ service::message::edge::projector_stream::kRecoveryDeadlines };
+    const std::string_view keys[]{ service::edge::projector_stream::kRecoveryDeadlines };
     static const ruvia::redis_script script{ kDueRecoveryStreamsScript };
     const auto due = co_await redis.eval_script(script, keys);
     if (due.kind() != ruvia::redis_value::kind_type::array) {
@@ -176,7 +177,7 @@ ruvia::task<std::vector<ProjectorStreamOwner>> ProjectorStreams::discoverDeadStr
         if (!owner) {
             continue;
         }
-        const auto lease = service::message::edge::projector_stream::leaseKey(owner->second, owner->first);
+        const auto lease = service::edge::projector_stream::leaseKey(owner->second, owner->first);
         const auto token = recoveryToken(workerIndex, instance, *owner);
         const auto current = co_await redis.get(lease);
         if (current) {
@@ -202,7 +203,7 @@ ruvia::task<std::vector<ProjectorStreamOwner>> ProjectorStreams::discoverDeadStr
 }
 
 ruvia::task<bool> ProjectorStreams::eraseDeadStream(const ruvia::redis_executor& redis, const ProjectorStreamOwner& deadStream) {
-    const std::string_view keys[]{ deadStream.lease, deadStream.stream, service::message::edge::projector_stream::kStreamRegistry, service::message::edge::projector_stream::kRecoveryDeadlines };
+    const std::string_view keys[]{ deadStream.lease, deadStream.stream, service::edge::projector_stream::kStreamRegistry, service::edge::projector_stream::kRecoveryDeadlines };
     const std::string_view arguments[]{ deadStream.token };
     static const ruvia::redis_script script{ kEraseDeadStreamScript };
     const auto reply = co_await redis.eval_script(script, keys, arguments);
@@ -235,7 +236,7 @@ ruvia::task<bool> ProjectorStreams::acknowledgeFenced(const ruvia::redis_executo
 }
 
 ruvia::task<std::chrono::milliseconds> ProjectorStreams::nextRecoveryDelay(const ruvia::redis_executor& redis) {
-    const std::string_view keys[]{ service::message::edge::projector_stream::kRecoveryDeadlines };
+    const std::string_view keys[]{ service::edge::projector_stream::kRecoveryDeadlines };
     static const ruvia::redis_script script{ kNextRecoveryDeadlineScript };
     const auto reply = co_await redis.eval_script(script, keys);
     if (reply.kind() != ruvia::redis_value::kind_type::integer || reply.integer() <= 0) {
@@ -248,8 +249,8 @@ ruvia::task<void> ProjectionService::initialize(ruvia::web_worker_context& conte
     const auto& identity = context.worker_state<std::optional<service::common::WorkerIdentity>>().value();
     co_await service::utils::initializeOnce(
         context,
-        service::message::edge::projector_stream::kStartupLock,
-        service::message::edge::projector_stream::startupKey(identity.instanceId),
+        identity.channels,
+        "iot:v3:edge:projector:startup:" + identity.instanceId,
         [](ruvia::web_worker_context& owner) -> ruvia::task<void> {
             co_await ProjectorStreams::cleanupRegistry(ruvia::redis(owner));
             co_await NodeSnapshotProjection::hydrateAuth(owner);
