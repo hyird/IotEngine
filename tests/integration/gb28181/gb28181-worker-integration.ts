@@ -302,10 +302,12 @@ try {
                 return { id, subscriptions: Number(subscriptions) };
             });
     };
+    const expectedWorkers = 2 + 2; // Service + Collector
+    const expectedRedisClients = expectedWorkers * 2; // One command and one Pub/Sub connection each.
     const previousSubscribers = new Set((await pubsubClients()).map((client) => client.id));
     assert.equal(
         previousSubscribers.size,
-        4,
+        expectedWorkers,
         '2 Service Workers + 2 Collector Workers must each maintain exactly 1 multiplexed Pub/Sub connection'
     );
     const totalFixtureRedisClients = async () => {
@@ -318,8 +320,8 @@ try {
     };
     assert.equal(
         await totalFixtureRedisClients(),
-        10,
-        '3+2 Redis connection budget: 2 Service (2 cmd + 1 pubsub) + 2 Collector (1 cmd + 1 pubsub) = 10 total TCP connections'
+        expectedRedisClients,
+        'each Worker must have one command and one Pub/Sub connection by default'
     );
     const receiptLockReady = Promise.withResolvers<void>();
     const releaseReceiptLock = Promise.withResolvers<void>();
@@ -358,8 +360,8 @@ try {
         );
         assert.equal(
             await totalFixtureRedisClients(),
-            10,
-            'blocked RPC and projection wait must keep total Redis TCP connections flat at 10'
+            expectedRedisClients,
+            'blocked RPC and projection wait must not open extra Redis connections'
         );
         // Kill all 4 persistent Worker LiveHub Pub/Sub connections (2 Service +
         // 2 Collector) to prove multiplexed recovery re-subscribes dynamic
@@ -379,8 +381,8 @@ try {
         const allAfterKill = await pubsubClients();
         assert.equal(
             allAfterKill.length,
-            4,
-            'recovered workers must restore exactly 4 multiplexed Pub/Sub connections'
+            expectedWorkers,
+            'recovered Workers must restore one multiplexed Pub/Sub connection each'
         );
         assert(
             allAfterKill.every((client) => !allBeforeKill.includes(client.id)),
@@ -406,8 +408,8 @@ try {
     );
     assert.equal(
         await totalFixtureRedisClients(),
-        10,
-        'steady-state Redis TCP connections must remain 10 after recovery'
+        expectedRedisClients,
+        'recovery must restore the steady-state Redis connection budget'
     );
     assert.equal(
         (await db`SELECT custom_name FROM gb28181_device WHERE id=${device}`)[0]?.custom_name,
