@@ -2,6 +2,7 @@
 
 #include <cstdint>
 
+#include <ruvia/model_containers.h>
 #include <ruvia/model_schema.h>
 
 #include "service/modules/command/operations.types.h"

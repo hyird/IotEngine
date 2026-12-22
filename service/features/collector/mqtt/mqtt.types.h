@@ -4,6 +4,7 @@
 #include <string>
 #include <vector>
 
+#include <ruvia/model_containers.h>
 #include <ruvia/model_schema.h>
 
 namespace service::collector::mqtt {

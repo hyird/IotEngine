@@ -6,6 +6,7 @@
 #include <string_view>
 
 #include <ruvia/json_value.h>
+#include <ruvia/model_containers.h>
 #include <ruvia/model_schema.h>
 
 #include "service/common/collector/mqtt_report.h"

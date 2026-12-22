@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <string_view>
 
+#include <ruvia/model_containers.h>
 #include <ruvia/model_schema.h>
 
 #include "service/common/types/uuid.h"

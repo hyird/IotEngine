@@ -6,6 +6,7 @@
 #include <string>
 #include <string_view>
 
+#include <ruvia/model_containers.h>
 #include <ruvia/model_schema.h>
 
 namespace service::message::worker_metrics {

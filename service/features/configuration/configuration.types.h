@@ -1,9 +1,12 @@
 #pragma once
 
+#include <cstdint>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
+#include <ruvia/json_value.h>
+#include <ruvia/model_containers.h>
 #include <ruvia/model_schema.h>
 
 #include "service/common/telemetry/derived_point.h"

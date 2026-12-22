@@ -4,6 +4,7 @@
 #include <optional>
 #include <string>
 
+#include <ruvia/model_containers.h>
 #include <ruvia/model_schema.h>
 
 #include "service/modules/system/identity/identity.types.h"

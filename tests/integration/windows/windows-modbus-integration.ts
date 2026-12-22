@@ -150,11 +150,12 @@ const platform = Bun.serve({
             });
         }
         if (url.pathname === '/v1/auth/refresh') {
+            const body = await request.json();
             if (sessionRevoked) {
+                assert.deepEqual(body, { refresh_token: 'test-third-refresh' });
                 refreshDenied = true;
                 return Response.json({ code: 11006 }, { status: 401 });
             }
-            const body = await request.json();
             refreshCount++;
             if (refreshCount === 1) {
                 assert.deepEqual(body, { refresh_token: 'test-refresh' });
@@ -242,9 +243,11 @@ const platform = Bun.serve({
         assert.equal(request.headers.get('accept'), 'text/event-stream');
         assert.equal(url.pathname, '/v1/modbus-server/events');
         assert.deepEqual(url.searchParams.get('deviceIds')?.split(','), [device, unsharedDevice]);
-        if (sessionRevoked) return Response.json({ code: 11006 }, { status: 401 });
-        if (reads && token === 'Bearer test-first')
-            return Response.json({ code: 11006 }, { status: 401 });
+        // A write already rotated the token used by the recovered stream. Its reconnect
+        // must try the current access token before the refresh endpoint reports revocation.
+        if (sessionRevoked) assert.equal(token, 'Bearer test-third');
+        if (sessionRevoked || (reads && token === 'Bearer test-first'))
+            return Response.json({ code: 11005, message: 'token expired' }, { status: 401 });
         return new Response(
             new ReadableStream<Uint8Array>({
                 start(controller) {
