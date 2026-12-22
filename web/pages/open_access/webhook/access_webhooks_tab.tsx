@@ -1,4 +1,4 @@
-import { Alert, App, Button, Space, Table, Tag, Tooltip } from 'antd';
+import { App, Button, Space, Table, Tag, Tooltip } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useMemo } from 'react';
 import { StatusTag } from '@/components/status_tag';
@@ -172,12 +172,9 @@ export function AccessWebhooksTab({
     ];
     return (
         <div className="space-y-4">
-            <Alert
-                type="info"
-                showIcon
-                title="推送规则"
-                description="Webhook 按事件类型分发，设备范围继承绑定调用配置；若还没有调用配置，请先创建调用配置。"
-            />
+            <p className="text-sm text-slate-500">
+                Webhook 按事件类型分发，设备范围继承绑定的调用配置。若尚无调用配置，请先创建。
+            </p>
             <Table<Access.WebhookItem>
                 rowKey="id"
                 columns={webhookColumns}

@@ -1,4 +1,4 @@
-import { Alert, App, Button, Space, Table, Typography } from 'antd';
+import { App, Button, Space, Table, Typography } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useMemo } from 'react';
 import { StatusTag } from '@/components/status_tag';
@@ -107,12 +107,10 @@ export function AccessMqttTab({
     ];
     return (
         <div className="space-y-4">
-            <Alert
-                type="info"
-                showIcon
-                title="MQTT 事件推送"
-                description="推送授权设备的数据、图片、命令状态和告警。QoS 1 确认成功后完成投递，失败自动重试；可手动刷新查看结果。"
-            />
+            <p className="text-sm text-slate-500">
+                推送授权设备的数据、图片、命令状态和告警。QoS 1
+                确认成功后完成投递，失败自动重试，可手动刷新查看结果。
+            </p>
             <Table<Access.MqttItem>
                 rowKey="id"
                 columns={mqttColumns}

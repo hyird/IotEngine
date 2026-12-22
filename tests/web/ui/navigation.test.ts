@@ -1,7 +1,6 @@
 import { expect, test } from 'bun:test';
 import {
     DEFAULT_MANAGEMENT_PATH,
-    expandedMenuKeys,
     getVisibleNavigationGroups,
     managementPages,
     navigationGroups,
@@ -36,7 +35,6 @@ test('all legacy management URLs and permission codes are preserved exactly once
     expect(managementPages).toHaveLength(Object.keys(expectedPermissions).length);
     expect(new Set(managementPages.map((page) => page.id)).size).toBe(managementPages.length);
     expect(DEFAULT_MANAGEMENT_PATH).toBe('/system/role');
-    expect(expandedMenuKeys).toEqual(['/iot/protocol', '/system']);
 });
 
 test('navigation filters each permission independently and removes empty groups', () => {

@@ -1,6 +1,6 @@
 import { ShareAltOutlined } from '@ant-design/icons';
 import { Button, Empty, Flex, Skeleton, Space, Tag, Tooltip } from 'antd';
-import type { CSSProperties, ReactNode } from 'react';
+import type { ReactNode } from 'react';
 import type { Device, DeviceGroup } from '../device.types';
 import type { DeviceStats, useDeviceGroups } from './use_device_groups';
 
@@ -65,16 +65,14 @@ export function DeviceSections({
             (child) => (groupStats.get(child.id)?.total ?? 0) > 0
         );
         return (
-            <section
-                key={group.id}
-                className="rounded-xl border border-slate-200 bg-slate-50/60 px-3 py-2.5 [margin-left:var(--group-depth-offset)]"
-                style={
-                    {
-                        '--group-depth-offset': depth > 0 ? `${Math.min(depth, 3) * 12}px` : '0px',
-                    } as CSSProperties
-                }
-            >
-                <Flex justify="space-between" align="center" gap={8} wrap>
+            <section key={group.id}>
+                <Flex
+                    justify="space-between"
+                    align="center"
+                    gap={8}
+                    wrap
+                    style={{ paddingInlineStart: Math.min(depth, 3) * 12 }}
+                >
                     <div className="text-[13px] font-semibold leading-5 text-slate-800">
                         {group.name}
                     </div>
@@ -105,7 +103,7 @@ export function DeviceSections({
     const renderUngroupedSection = () => {
         if (!ungroupedDevices.length) return null;
         return (
-            <section className="rounded-xl border border-slate-200 bg-slate-50/60 px-3 py-2.5">
+            <section>
                 <Flex justify="space-between" align="center" gap={8} wrap>
                     <div className="min-w-0 text-[13px] font-semibold leading-5 text-slate-800">
                         未分组
@@ -146,7 +144,7 @@ export function DeviceSections({
                     </div>
                 ))
             ) : (
-                <section className="rounded-xl border border-slate-200 bg-slate-50/60 px-3 py-2.5">
+                <section>
                     <Flex justify="space-between" align="center" gap={8} wrap>
                         <div className="text-[13px] font-semibold leading-5 text-slate-800">
                             {selectedGroup?.name ?? '全部设备'}

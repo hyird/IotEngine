@@ -1,5 +1,5 @@
 import { PlusOutlined, QuestionCircleOutlined, ReloadOutlined } from '@ant-design/icons';
-import { Button, Grid, Input, Result, Space, Tabs, Tag } from 'antd';
+import { Button, Grid, Input, Result, Tabs } from 'antd';
 import { useState } from 'react';
 import { PageContainer } from '@/components/page_container';
 import { usePermissions } from '@/hooks/use_permission';
@@ -48,71 +48,66 @@ function AccessContent() {
     return (
         <PageContainer
             header={
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-2">
-                        <h3 className="m-0 text-base font-medium">开放接入</h3>
-                        {activeTab === TAB_WEBHOOK && (
-                            <Tag color="processing">设备范围继承调用配置，不单独配置</Tag>
-                        )}
-                    </div>
-                    <Space wrap>
-                        <Input.Search
-                            allowClear
-                            value={active.keyword}
-                            placeholder={placeholder}
-                            onChange={(event) => active.setKeyword(event.target.value)}
-                            className="w-full sm:w-[320px]"
-                        />
+                <>
+                    <Input.Search
+                        allowClear
+                        value={active.keyword}
+                        placeholder={placeholder}
+                        onChange={(event) => active.setKeyword(event.target.value)}
+                        className="min-w-40 max-w-80 flex-[1_1_12rem]"
+                    />
+                    <Button
+                        icon={<ReloadOutlined />}
+                        loading={
+                            keys.query.isFetching ||
+                            webhooks.query.isFetching ||
+                            mqtt.query.isFetching ||
+                            logs.query.isFetching
+                        }
+                        onClick={() => {
+                            void keys.query.refetch();
+                            void active.query.refetch();
+                        }}
+                    >
+                        刷新
+                    </Button>
+                    <Button
+                        className="sm:ms-auto"
+                        aria-label="使用说明"
+                        title="使用说明"
+                        icon={<QuestionCircleOutlined />}
+                        onClick={() => setUsageModalOpen(true)}
+                    >
+                        {screens.sm && '使用说明'}
+                    </Button>
+                    {canAdd && (
                         <Button
-                            icon={<ReloadOutlined />}
-                            loading={
-                                keys.query.isFetching ||
-                                webhooks.query.isFetching ||
-                                mqtt.query.isFetching ||
-                                logs.query.isFetching
-                            }
-                            onClick={() => {
-                                void keys.query.refetch();
-                                void active.query.refetch();
-                            }}
+                            type="primary"
+                            icon={<PlusOutlined />}
+                            onClick={() => keys.editor.show(null)}
                         >
-                            刷新
+                            新建调用配置
                         </Button>
+                    )}
+                    {activeTab === TAB_MQTT && canAdd && (
                         <Button
-                            icon={<QuestionCircleOutlined />}
-                            onClick={() => setUsageModalOpen(true)}
+                            icon={<PlusOutlined />}
+                            disabled={!accessKeys.length}
+                            onClick={() => mqtt.editor.show(null)}
                         >
-                            使用说明
+                            新建 MQTT 推送
                         </Button>
-                        {canAdd && (
-                            <Button
-                                type="primary"
-                                icon={<PlusOutlined />}
-                                onClick={() => keys.editor.show(null)}
-                            >
-                                新建调用配置
-                            </Button>
-                        )}
-                        {activeTab === TAB_MQTT && canAdd && (
-                            <Button
-                                icon={<PlusOutlined />}
-                                disabled={!accessKeys.length}
-                                onClick={() => mqtt.editor.show(null)}
-                            >
-                                新建 MQTT 推送
-                            </Button>
-                        )}
-                        {activeTab === TAB_WEBHOOK && canAdd && (
-                            <Button
-                                icon={<PlusOutlined />}
-                                disabled={!accessKeys.length}
-                                onClick={() => webhooks.editor.show(null)}
-                            >
-                                新建 Webhook
-                            </Button>
-                        )}
-                    </Space>
-                </div>
+                    )}
+                    {activeTab === TAB_WEBHOOK && canAdd && (
+                        <Button
+                            icon={<PlusOutlined />}
+                            disabled={!accessKeys.length}
+                            onClick={() => webhooks.editor.show(null)}
+                        >
+                            新建 Webhook
+                        </Button>
+                    )}
+                </>
             }
         >
             <div className="min-h-0 flex-1 overflow-y-auto pr-1">
@@ -131,56 +126,53 @@ function AccessContent() {
                     onRotate={keys.onRotate}
                     onDelete={keys.onDelete}
                 />
-                <div className="rounded-xl border border-slate-200 bg-white">
-                    <Tabs
-                        activeKey={activeTab}
-                        onChange={setActiveTab}
-                        className="px-4 pt-3 pb-4"
-                        items={[
-                            {
-                                key: TAB_WEBHOOK,
-                                label: `Webhook (${webhooks.items.length})`,
-                                children: (
-                                    <AccessWebhooksTab
-                                        webhooks={webhooks.items}
-                                        keyword={webhooks.keyword}
-                                        loading={webhooks.query.isLoading}
-                                        {...actions}
-                                        deviceMap={deviceMap}
-                                        onEdit={webhooks.editor.show}
-                                        onDelete={webhooks.onDelete}
-                                    />
-                                ),
-                            },
-                            {
-                                key: TAB_MQTT,
-                                label: `MQTT (${mqtt.items.length})`,
-                                children: (
-                                    <AccessMqttTab
-                                        items={mqtt.items}
-                                        keyword={mqtt.keyword}
-                                        loading={mqtt.query.isLoading}
-                                        {...actions}
-                                        onEdit={mqtt.editor.show}
-                                        onDelete={mqtt.onDelete}
-                                    />
-                                ),
-                            },
-                            {
-                                key: TAB_LOG,
-                                label: `调用记录 (${logTotal})`,
-                                children: (
-                                    <AccessLogsTab
-                                        state={logs}
-                                        accessKeys={accessKeys}
-                                        fixedActions={fixedActions}
-                                        deviceMap={deviceMap}
-                                    />
-                                ),
-                            },
-                        ]}
-                    />
-                </div>
+                <Tabs
+                    activeKey={activeTab}
+                    onChange={setActiveTab}
+                    items={[
+                        {
+                            key: TAB_WEBHOOK,
+                            label: `Webhook (${webhooks.items.length})`,
+                            children: (
+                                <AccessWebhooksTab
+                                    webhooks={webhooks.items}
+                                    keyword={webhooks.keyword}
+                                    loading={webhooks.query.isLoading}
+                                    {...actions}
+                                    deviceMap={deviceMap}
+                                    onEdit={webhooks.editor.show}
+                                    onDelete={webhooks.onDelete}
+                                />
+                            ),
+                        },
+                        {
+                            key: TAB_MQTT,
+                            label: `MQTT (${mqtt.items.length})`,
+                            children: (
+                                <AccessMqttTab
+                                    items={mqtt.items}
+                                    keyword={mqtt.keyword}
+                                    loading={mqtt.query.isLoading}
+                                    {...actions}
+                                    onEdit={mqtt.editor.show}
+                                    onDelete={mqtt.onDelete}
+                                />
+                            ),
+                        },
+                        {
+                            key: TAB_LOG,
+                            label: `调用记录 (${logTotal})`,
+                            children: (
+                                <AccessLogsTab
+                                    state={logs}
+                                    accessKeys={accessKeys}
+                                    fixedActions={fixedActions}
+                                    deviceMap={deviceMap}
+                                />
+                            ),
+                        },
+                    ]}
+                />
             </div>
             <AccessKeyFormModal
                 editor={keys.editor}

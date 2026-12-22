@@ -55,7 +55,6 @@ export default function ExternalIoConfigPage() {
     return (
         <ProtocolConfigLayout
             shell={shell}
-            title="外部 IO 配置"
             typeSummary={(item) =>
                 `${item.config.edgeNodeModel ?? '未选择型号'} · ${item.config.points?.length ?? 0} 个点位`
             }

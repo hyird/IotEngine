@@ -17,7 +17,7 @@
 - **Muted Steel** (`#475569`) — 次级标签、说明文本与元数据（`colorTextSecondary`）
 - **Quiet Caption** (`#64748B`) — 弱提示与占位信息（`colorTextTertiary`）
 - **Hairline Border** (`#E2E8F0` / `#CBD5E1`) — 容器分隔线（`colorBorderSecondary`）与控件描边（`colorBorder`）
-- **Precision Cobalt** (`#2563EB`) — 唯一主强调色（`colorPrimary`，主按钮、选中状态、焦点环、页面标题指示条），悬停 `#1D4ED8`，浅底 `#EFF6FF`
+- **Precision Cobalt** (`#2563EB`) — 唯一主强调色（`colorPrimary`，主按钮、选中状态、焦点环），悬停 `#1D4ED8`，浅底 `#EFF6FF`
 - **Semantic Status** — 仅用于运行态与告警分级：成功 `#16A34A`、警告 `#D97706`、危险 `#DC2626`、信息 `#0284C7`
 
 ## 3. Typography Rules
@@ -37,6 +37,7 @@
 ## 5. Layout & Responsive Principles
 
 - **Viewport Units**：整页壳层使用 `h-dvh` / `min-h-dvh`，避免移动端地址栏引起的高度跳动。
+- **管理布局**：顶栏只显示一次当前页名，可从页名切换同组页面；侧栏一次展开一个分组，窄屏用抽屉。单一内容面承载筛选、操作、列表和分页，分栏用间距或分隔线，不逐层套卡片。
 - **Single-Layer Scroll**：`PageContainer` 内容区为 `flex-col` 弹性容器，子滚区用 `min-h-0 flex-1` 承接，禁止多重嵌套垂直滚动与硬编码 `calc(100vh - ...)`。
 - **Grid-First Responsive**：多列表单与指标卡片采用 CSS Grid（如 `grid-cols-1 gap-x-4 sm:grid-cols-2`），窄屏（`< 640px`）折叠为单列且无意外横向溢出。
 

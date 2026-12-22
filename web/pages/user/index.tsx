@@ -218,38 +218,31 @@ const SystemUserPage = () => {
     return (
         <PageContainer
             header={
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                    <div className="flex items-center gap-1.5">
-                        <h2 className="m-0 text-lg font-semibold text-slate-900">用户管理</h2>
-                        <HelpTip title="维护用户资料、角色与账号状态" />
-                    </div>
-                    <Space wrap>
-                        <Search
-                            allowClear
-                            placeholder="用户名 / 昵称 / 手机 / 邮箱"
-                            onChange={(e) => debouncedSearch(e.target.value)}
-                            onSearch={doSearch}
-                            className="w-full sm:w-[260px]"
-                        />
-                        {canAdd && (
-                            <Button type="primary" onClick={openCreateModal}>
-                                新建用户
-                            </Button>
-                        )}
-                    </Space>
-                </div>
+                <>
+                    <Search
+                        allowClear
+                        placeholder="用户名 / 昵称 / 手机 / 邮箱"
+                        onChange={(e) => debouncedSearch(e.target.value)}
+                        onSearch={doSearch}
+                        className="min-w-36 max-w-72 flex-[1_1_9rem]"
+                    />
+                    <HelpTip title="维护用户资料、角色与账号状态" />
+                    {canAdd && (
+                        <Button className="ms-auto" type="primary" onClick={openCreateModal}>
+                            新建用户
+                        </Button>
+                    )}
+                </>
             }
             footer={
-                <div className="flex justify-end">
-                    <Pagination
-                        current={pagination.page}
-                        pageSize={pagination.pageSize}
-                        total={userPage?.total || 0}
-                        showSizeChanger
-                        showTotal={(total, range) => `${range[0]}-${range[1]} / 共 ${total} 条`}
-                        onChange={handlePageChange}
-                    />
-                </div>
+                <Pagination
+                    current={pagination.page}
+                    pageSize={pagination.pageSize}
+                    total={userPage?.total || 0}
+                    showSizeChanger
+                    showTotal={(total, range) => `${range[0]}-${range[1]} / 共 ${total} 条`}
+                    onChange={handlePageChange}
+                />
             }
         >
             <div ref={tableAreaRef} className="min-h-0 flex-1 overflow-hidden">

@@ -172,33 +172,36 @@ const DevicePage = () => {
     return (
         <PageContainer
             header={
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                    <h3 className="m-0 text-base font-medium">设备管理</h3>
-                    <Space wrap>
-                        <DeviceGroupPanel
-                            groups={groupTree}
-                            loading={isGroupTreeLoading}
-                            selectedGroupId={selectedGroupId}
-                            onSelect={setSelectedGroupId}
-                            canManageGroup={canManageGroup}
-                            ungroupedCount={groups.ungroupedCount}
-                            onShare={openGroupShare}
-                        />
-                        <Search
-                            allowClear
-                            enterButton
-                            value={searchText}
-                            placeholder="设备名称 / 编码 / 类型"
-                            onChange={(event) => {
-                                const value = event.target.value;
-                                setSearchText(value);
-                                if (!value) setKeyword('');
-                            }}
-                            onSearch={applySearch}
-                            className="w-60"
-                        />
+                <>
+                    <DeviceGroupPanel
+                        groups={groupTree}
+                        loading={isGroupTreeLoading}
+                        selectedGroupId={selectedGroupId}
+                        onSelect={setSelectedGroupId}
+                        canManageGroup={canManageGroup}
+                        ungroupedCount={groups.ungroupedCount}
+                        onShare={openGroupShare}
+                    />
+                    <Search
+                        allowClear
+                        enterButton
+                        value={searchText}
+                        placeholder="设备名称 / 编码 / 类型"
+                        onChange={(event) => {
+                            const value = event.target.value;
+                            setSearchText(value);
+                            if (!value) setKeyword('');
+                        }}
+                        onSearch={applySearch}
+                        className="min-w-36 max-w-64 flex-[1_1_9rem]"
+                    />
+                    <Space className="ms-auto">
                         <Tooltip title="拓扑视图">
-                            <Button icon={<ApartmentOutlined />} onClick={unavailable} />
+                            <Button
+                                aria-label="拓扑视图"
+                                icon={<ApartmentOutlined />}
+                                onClick={unavailable}
+                            />
                         </Tooltip>
                         <Tooltip title="刷新">
                             <Button
@@ -213,7 +216,7 @@ const DevicePage = () => {
                             </Button>
                         )}
                     </Space>
-                </div>
+                </>
             }
         >
             {unknownCommandWarning}

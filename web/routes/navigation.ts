@@ -53,7 +53,7 @@ export interface NavigationGroup {
     pages: readonly ManagementPage[];
 }
 
-// 路由注册、菜单和面包屑共用此定义；目录调整不改变页面地址和权限码。
+// 路由注册、菜单和页标题共用此定义；目录调整不改变页面地址和权限码。
 export const navigationGroups: readonly NavigationGroup[] = [
     {
         key: 'connections',
@@ -192,9 +192,6 @@ export const navigationGroups: readonly NavigationGroup[] = [
 ];
 
 export const managementPages = navigationGroups.flatMap((group) => group.pages);
-export const expandedMenuKeys = navigationGroups.flatMap((group) =>
-    group.menuKey ? [group.menuKey] : []
-);
 
 export function getManagementPagePath(id: ManagementPageId): string {
     const page = managementPages.find((item) => item.id === id);

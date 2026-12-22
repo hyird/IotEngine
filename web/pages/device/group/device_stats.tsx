@@ -1,4 +1,4 @@
-import { Card, Flex, Tag } from 'antd';
+import { Flex, Tag } from 'antd';
 import type { DeviceStats } from './use_device_groups';
 
 const metrics = [
@@ -36,40 +36,28 @@ export function DeviceStatistics({
     protocolStatsEntries: [string, DeviceStats][];
 }) {
     return (
-        <div className="mb-2.5 grid grid-cols-2 gap-2 xl:grid-cols-4">
+        <div className="mb-4 grid grid-cols-2 gap-3 rounded-lg bg-slate-50 p-3 lg:grid-cols-4">
             {metrics.map((item) => (
-                <Card
-                    key={item.label}
-                    size="small"
-                    className="min-w-0"
-                    classNames={{ body: '!px-3 !py-2' }}
-                >
-                    <Flex justify="space-between" align="center" className="mb-1">
-                        <span className="text-xs text-slate-500">{item.label}</span>
-                        <span
-                            className={`text-base font-semibold leading-5 tabular-nums ${item.className}`}
-                        >
-                            {stats[item.field]}
-                            {item.field !== 'total' && (
-                                <span className="text-xs font-normal text-slate-400">
-                                    /{stats.total}
-                                </span>
-                            )}
-                        </span>
-                    </Flex>
-                    <Flex gap={4} wrap>
-                        {protocolStatsEntries.map(([protocol, protocolStats]) => (
-                            <Tag
-                                key={protocol}
-                                color={item.tag}
-                                className="!m-0 !px-1.5 !py-0 !text-[11px] !leading-[18px]"
-                            >
-                                {protocol}: {protocolStats[item.field]}
-                                {item.field !== 'total' && `/${protocolStats.total}`}
-                            </Tag>
-                        ))}
-                    </Flex>
-                </Card>
+                <div key={item.field} className="min-w-0">
+                    <div className="text-sm text-slate-600">{item.label}</div>
+                    <div className={`text-xl font-semibold tabular-nums ${item.className}`}>
+                        {stats[item.field]}
+                    </div>
+                    {protocolStatsEntries.length > 0 && (
+                        <Flex gap={4} wrap className="mt-1">
+                            {protocolStatsEntries.map(([protocol, protocolStats]) => (
+                                <Tag
+                                    key={protocol}
+                                    color={item.tag}
+                                    className="!m-0 !px-1.5 !py-0 !text-[11px] !leading-[18px]"
+                                >
+                                    {protocol}: {protocolStats[item.field]}
+                                    {item.field !== 'total' && `/${protocolStats.total}`}
+                                </Tag>
+                            ))}
+                        </Flex>
+                    )}
+                </div>
             ))}
         </div>
     );

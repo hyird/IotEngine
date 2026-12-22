@@ -1,5 +1,5 @@
 import { DeleteOutlined, DownloadOutlined, EditOutlined, UploadOutlined } from '@ant-design/icons';
-import { Button, Card, Empty, Flex, Popconfirm, Result, Skeleton, Space, Tooltip } from 'antd';
+import { Button, Empty, Flex, Popconfirm, Result, Skeleton, Space, Tooltip } from 'antd';
 import { type ReactNode, useMemo, useRef } from 'react';
 import { PageContainer } from '@/components/page_container';
 import type { DerivedPoint } from '@/utils/derived_point';
@@ -17,7 +17,6 @@ const EMPTY_POINT_OPTIONS: { value: string; label: string }[] = [];
 
 interface ProtocolConfigLayoutProps<P extends ProtocolType = ProtocolType> {
     shell: ProtocolConfigShell<P>;
-    title: string;
     /** 设备类型列表中名称右侧的概要，如点位数量。 */
     typeSummary: (item: ProtocolConfigItem<P>) => ReactNode;
     onCreateType: () => void;
@@ -35,7 +34,6 @@ interface ProtocolConfigLayoutProps<P extends ProtocolType = ProtocolType> {
 /** 协议配置页外壳：左侧设备类型列表与操作，右侧分组配置卡片。 */
 export function ProtocolConfigLayout<P extends ProtocolType = ProtocolType>({
     shell,
-    title,
     typeSummary,
     onCreateType,
     onEditType,
@@ -53,7 +51,7 @@ export function ProtocolConfigLayout<P extends ProtocolType = ProtocolType>({
     );
     if (!shell.canQuery || shell.error) {
         return (
-            <PageContainer title={title}>
+            <PageContainer>
                 <Result
                     status={shell.error ? 'error' : '403'}
                     title={shell.error ? '设备类型加载失败' : '无权访问'}
@@ -62,121 +60,104 @@ export function ProtocolConfigLayout<P extends ProtocolType = ProtocolType>({
             </PageContainer>
         );
     }
+    const showTree = shell.loading || !!activeType;
     return (
-        <PageContainer title={title}>
-            <div className="flex h-full min-h-0 flex-col gap-3 overflow-hidden lg:flex-row lg:gap-0">
-                <div className="h-48 min-h-0 shrink-0 lg:h-full lg:w-[272px] lg:pr-3">
-                    <Card
-                        title={<span className="whitespace-nowrap">设备类型</span>}
-                        className="flex h-full min-h-0 flex-col overflow-hidden"
-                        styles={{
-                            header: { padding: '0 12px' },
-                            body: { flex: 1, minHeight: 0, overflow: 'auto', padding: 10 },
-                        }}
-                        extra={
-                            <Space size={4}>
-                                {shell.canAdd && (
-                                    <Button size="small" type="primary" onClick={onCreateType}>
-                                        新增
+        <PageContainer>
+            <div className={`flex min-h-0 flex-1 flex-col gap-4 ${showTree ? 'lg:flex-row' : ''}`}>
+                <aside
+                    className={
+                        showTree
+                            ? 'flex h-44 shrink-0 flex-col gap-3 border-0 border-b border-solid border-slate-200 pb-3 lg:h-auto lg:w-72 lg:border-e lg:border-b-0 lg:pe-4 lg:pb-0'
+                            : 'shrink-0'
+                    }
+                >
+                    <Flex align="center" justify="space-between" gap={8} wrap className="min-h-8">
+                        <h2 className="m-0 text-sm font-semibold">设备类型</h2>
+                        <Space size={4}>
+                            {shell.canAdd && (
+                                <Button size="small" type="primary" onClick={onCreateType}>
+                                    新增
+                                </Button>
+                            )}
+                            {canEdit && activeType && (
+                                <Tooltip title="编辑">
+                                    <Button
+                                        size="small"
+                                        aria-label="编辑"
+                                        icon={<EditOutlined />}
+                                        onClick={() => onEditType(activeType)}
+                                    />
+                                </Tooltip>
+                            )}
+                            {shell.canDelete && activeType && (
+                                <Popconfirm
+                                    title="确认删除该设备类型？"
+                                    onConfirm={shell.deleteActiveType}
+                                >
+                                    <Tooltip title="删除">
+                                        <Button
+                                            size="small"
+                                            danger
+                                            aria-label="删除"
+                                            icon={<DeleteOutlined />}
+                                            loading={shell.deleting}
+                                        />
+                                    </Tooltip>
+                                </Popconfirm>
+                            )}
+                            {shell.canExport && (
+                                <Tooltip title="导出">
+                                    <Button
+                                        size="small"
+                                        aria-label="导出"
+                                        icon={<DownloadOutlined />}
+                                        disabled={shell.loading || transfer.importing}
+                                        loading={transfer.exporting}
+                                        onClick={transfer.exportConfigs}
+                                    />
+                                </Tooltip>
+                            )}
+                            {shell.canImport && (
+                                <Tooltip title="导入">
+                                    <Button
+                                        size="small"
+                                        aria-label="导入"
+                                        icon={<UploadOutlined />}
+                                        disabled={transfer.exporting}
+                                        loading={transfer.importing}
+                                        onClick={transfer.triggerImport}
+                                    />
+                                </Tooltip>
+                            )}
+                        </Space>
+                    </Flex>
+                    {showTree && (
+                        <div className="min-h-0 flex-1 overflow-auto">
+                            <DeviceTypeTree<P>
+                                items={shell.types}
+                                loading={shell.loading}
+                                selectedId={activeType?.id}
+                                onSelect={shell.selectType}
+                                summary={typeSummary}
+                            />
+                        </div>
+                    )}
+                </aside>
+                <section className="flex min-h-0 min-w-0 flex-1 flex-col gap-3">
+                    {activeType && (
+                        <Flex justify="space-between" align="center" gap={8} wrap>
+                            <div className="min-w-0 font-semibold wrap-anywhere">{heading}</div>
+                            <Space wrap>
+                                {actions}
+                                {canEdit && (
+                                    <Button onClick={() => derivedEditor.current?.create()}>
+                                        新增派生值
                                     </Button>
                                 )}
-                                {canEdit && (
-                                    <Tooltip title="编辑">
-                                        <Button
-                                            size="small"
-                                            aria-label="编辑"
-                                            icon={<EditOutlined />}
-                                            disabled={!activeType}
-                                            onClick={() => activeType && onEditType(activeType)}
-                                        />
-                                    </Tooltip>
-                                )}
-                                {shell.canDelete && (
-                                    <Popconfirm
-                                        title="确认删除该设备类型？"
-                                        disabled={!activeType}
-                                        onConfirm={shell.deleteActiveType}
-                                    >
-                                        <Tooltip title="删除">
-                                            <Button
-                                                size="small"
-                                                danger
-                                                aria-label="删除"
-                                                icon={<DeleteOutlined />}
-                                                disabled={!activeType}
-                                                loading={shell.deleting}
-                                            />
-                                        </Tooltip>
-                                    </Popconfirm>
-                                )}
-                                {shell.canExport && (
-                                    <Tooltip title="导出">
-                                        <Button
-                                            size="small"
-                                            aria-label="导出"
-                                            icon={<DownloadOutlined />}
-                                            disabled={shell.loading || transfer.importing}
-                                            loading={transfer.exporting}
-                                            onClick={transfer.exportConfigs}
-                                        />
-                                    </Tooltip>
-                                )}
-                                {shell.canImport && (
-                                    <Tooltip title="导入">
-                                        <Button
-                                            size="small"
-                                            aria-label="导入"
-                                            icon={<UploadOutlined />}
-                                            disabled={transfer.exporting}
-                                            loading={transfer.importing}
-                                            onClick={transfer.triggerImport}
-                                        />
-                                    </Tooltip>
-                                )}
                             </Space>
-                        }
-                    >
-                        <DeviceTypeTree<P>
-                            items={shell.types}
-                            loading={shell.loading}
-                            selectedId={activeType?.id}
-                            onSelect={shell.selectType}
-                            summary={typeSummary}
-                        />
-                    </Card>
-                </div>
-                <div className="min-h-0 min-w-0 flex-1">
-                    <Card
-                        title={
-                            <Flex justify="space-between" align="center" gap={8} wrap>
-                                <div className="min-w-0 whitespace-normal">
-                                    {activeType ? heading : '暂无设备类型'}
-                                </div>
-                                {activeType && (
-                                    <Space wrap className="shrink-0">
-                                        {actions}
-                                        {canEdit && (
-                                            <Button onClick={() => derivedEditor.current?.create()}>
-                                                新增派生值
-                                            </Button>
-                                        )}
-                                    </Space>
-                                )}
-                            </Flex>
-                        }
-                        className="flex h-full min-h-0 flex-col overflow-hidden"
-                        styles={{
-                            header: { flexShrink: 0 },
-                            body: {
-                                display: 'flex',
-                                flexDirection: 'column',
-                                flex: 1,
-                                minHeight: 0,
-                                overflow: 'auto',
-                                padding: 16,
-                            },
-                        }}
-                    >
+                        </Flex>
+                    )}
+                    <div className="flex min-h-0 flex-1 flex-col overflow-auto">
                         {shell.loading ? (
                             <Skeleton active paragraph={{ rows: 6 }} />
                         ) : activeType ? (
@@ -210,10 +191,15 @@ export function ProtocolConfigLayout<P extends ProtocolType = ProtocolType>({
                                 />
                             </>
                         ) : (
-                            <Empty description="暂无设备类型，请先新增设备类型" />
+                            <Empty
+                                className="m-auto"
+                                description={
+                                    shell.canAdd ? '暂无设备类型，请先新增设备类型' : '暂无设备类型'
+                                }
+                            />
                         )}
-                    </Card>
-                </div>
+                    </div>
+                </section>
             </div>
             {children}
         </PageContainer>

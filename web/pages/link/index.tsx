@@ -1,4 +1,4 @@
-import { Button, Input, Pagination, Result, Space, Tag } from 'antd';
+import { Button, Input, Pagination, Result, Tag } from 'antd';
 import { LiveQueryError } from '@/components/live_query_error';
 import { PageContainer } from '@/components/page_container';
 import { usePermissions } from '@/hooks/use_permission';
@@ -32,38 +32,35 @@ export function IotLinkPage() {
     return (
         <PageContainer
             header={
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                    <Space wrap>
-                        <h3 className="m-0 text-base font-medium">链路管理</h3>
-                        {publicIp?.ip ? <Tag color="blue">公网 IP: {publicIp.ip}</Tag> : null}
-                    </Space>
-                    <Space wrap>
-                        <Search
-                            allowClear
-                            className="w-60 max-w-full"
-                            placeholder="链路名称 / IP地址"
-                            onChange={(event) => debouncedSearch(event.target.value)}
-                            onSearch={doSearch}
-                        />
-                        {canAdd && (
-                            <Button type="primary" onClick={() => editor.show(null)}>
-                                新建链路
-                            </Button>
-                        )}
-                    </Space>
-                </div>
+                <>
+                    <Search
+                        allowClear
+                        className="min-w-36 max-w-64 flex-[1_1_9rem]"
+                        placeholder="链路名称 / IP地址"
+                        onChange={(event) => debouncedSearch(event.target.value)}
+                        onSearch={doSearch}
+                    />
+                    {publicIp?.ip && <Tag color="blue">公网 IP: {publicIp.ip}</Tag>}
+                    {canAdd && (
+                        <Button
+                            className="ms-auto"
+                            type="primary"
+                            onClick={() => editor.show(null)}
+                        >
+                            新建链路
+                        </Button>
+                    )}
+                </>
             }
             footer={
-                <div className="flex justify-end">
-                    <Pagination
-                        current={pagination.page}
-                        pageSize={pagination.pageSize}
-                        total={data?.total ?? 0}
-                        showSizeChanger
-                        showTotal={(total, range) => `${range[0]}-${range[1]} / 共 ${total} 条`}
-                        onChange={(page, pageSize) => setPagination({ page, pageSize })}
-                    />
-                </div>
+                <Pagination
+                    current={pagination.page}
+                    pageSize={pagination.pageSize}
+                    total={data?.total ?? 0}
+                    showSizeChanger
+                    showTotal={(total, range) => `${range[0]}-${range[1]} / 共 ${total} 条`}
+                    onChange={(page, pageSize) => setPagination({ page, pageSize })}
+                />
             }
         >
             <LiveQueryError error={error ?? connectionError} retry={refetch} loading={isFetching} />

@@ -1,5 +1,5 @@
 import { PlusOutlined, ReloadOutlined } from '@ant-design/icons';
-import { Button, Input, Pagination, Result, Space } from 'antd';
+import { Button, Input, Pagination, Result } from 'antd';
 import { HelpTip } from '@/components/help_tip';
 import { PageContainer } from '@/components/page_container';
 import { usePermission } from '@/hooks/use_permission';
@@ -39,49 +39,43 @@ export function SyncPage() {
     return (
         <PageContainer
             header={
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                    <div className="flex items-center gap-1.5">
-                        <h2 className="m-0 text-lg font-semibold text-slate-900">数据同步</h2>
-                        <HelpTip title="源点位值变化时按公式写入目标设备点位" />
-                    </div>
-                    <Space wrap>
-                        <Search
-                            allowClear
-                            placeholder="搜索规则名称"
-                            onChange={(event) => search(event.target.value)}
-                            onSearch={search}
-                            className="w-[240px] max-w-full"
-                        />
+                <>
+                    <Search
+                        allowClear
+                        placeholder="搜索规则名称"
+                        onChange={(event) => search(event.target.value)}
+                        onSearch={search}
+                        className="min-w-32 max-w-64 flex-[1_1_8rem]"
+                    />
+                    <HelpTip title="源点位值变化时按公式写入目标设备点位" />
+                    <Button
+                        className="ms-auto"
+                        icon={<ReloadOutlined />}
+                        loading={isFetching && !isLoading}
+                        onClick={() => refetch()}
+                    >
+                        刷新
+                    </Button>
+                    {canAdd && (
                         <Button
-                            icon={<ReloadOutlined />}
-                            loading={isFetching && !isLoading}
-                            onClick={() => refetch()}
+                            type="primary"
+                            icon={<PlusOutlined />}
+                            onClick={() => editor.show(null)}
                         >
-                            刷新
+                            新增
                         </Button>
-                        {canAdd && (
-                            <Button
-                                type="primary"
-                                icon={<PlusOutlined />}
-                                onClick={() => editor.show(null)}
-                            >
-                                新增
-                            </Button>
-                        )}
-                    </Space>
-                </div>
+                    )}
+                </>
             }
             footer={
-                <div className="flex justify-end">
-                    <Pagination
-                        current={pagination.page}
-                        pageSize={pagination.pageSize}
-                        total={data?.total || 0}
-                        showSizeChanger
-                        showTotal={(total) => `共 ${total} 条`}
-                        onChange={(page, pageSize) => setPagination({ page, pageSize })}
-                    />
-                </div>
+                <Pagination
+                    current={pagination.page}
+                    pageSize={pagination.pageSize}
+                    total={data?.total || 0}
+                    showSizeChanger
+                    showTotal={(total) => `共 ${total} 条`}
+                    onChange={(page, pageSize) => setPagination({ page, pageSize })}
+                />
             }
         >
             <SyncRuleTable

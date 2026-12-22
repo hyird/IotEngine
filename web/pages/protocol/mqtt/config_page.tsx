@@ -45,7 +45,6 @@ export default function MqttConfigPage() {
     return (
         <ProtocolConfigLayout
             shell={shell}
-            title="MQTT 配置"
             typeSummary={(item) => `${item.config.points?.length ?? 0} 个点位`}
             onCreateType={() => edit()}
             onEditType={(item) => edit(item)}

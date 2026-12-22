@@ -1,4 +1,4 @@
-import { Empty, Flex, Skeleton, Space, Tag, Tooltip, Tree } from 'antd';
+import { Flex, Skeleton, Space, Tag, Tooltip, Tree } from 'antd';
 import type { ReactNode } from 'react';
 
 import type { ProtocolConfigItem, ProtocolType } from '../protocol.types';
@@ -21,7 +21,6 @@ export function DeviceTypeTree<P extends ProtocolType>({
     summary,
 }: DeviceTypeTreeProps<P>) {
     if (loading) return <Skeleton active paragraph={{ rows: 6 }} />;
-    if (items.length === 0) return <Empty description="暂无设备类型" />;
     return (
         <Tree
             blockNode

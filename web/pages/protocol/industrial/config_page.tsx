@@ -50,7 +50,6 @@ export default function IndustrialConfigPage({ protocol }: { protocol: Industria
     return (
         <ProtocolConfigLayout
             shell={shell}
-            title={`${label}配置`}
             typeSummary={(item) => `${item.config.points?.length ?? 0}个点位`}
             onCreateType={() => openType()}
             onEditType={openType}

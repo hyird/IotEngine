@@ -1,6 +1,7 @@
 import { ReloadOutlined } from '@ant-design/icons';
-import { Alert, App, Button, Space, Table, Tag, Typography } from 'antd';
+import { App, Button, Space, Table, Tag, Typography } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
+import { HelpTip } from '@/components/help_tip';
 import { StatusTag } from '@/components/status_tag';
 import { formatDateTime } from '@/utils/date_time';
 import type { Access } from '../open_access.types';
@@ -157,13 +158,11 @@ export function AccessKeysSection({
         },
     ];
     return (
-        <div className="mb-4 space-y-4">
-            <Alert
-                type="info"
-                showIcon
-                title="调用配置说明"
-                description="支持创建多个 AccessKey；每个调用配置可单独设置设备范围与访问权限，Webhook 和 MQTT 推送再绑定到对应配置。"
-            />
+        <div className="mb-4">
+            <h2 className="mt-0 mb-3 flex items-center gap-1.5 text-sm font-semibold">
+                调用配置
+                <HelpTip title="可创建多个 AccessKey，分别设置设备范围与访问权限。Webhook 和 MQTT 推送绑定到对应配置。" />
+            </h2>
             <Table<Access.KeyItem>
                 rowKey="id"
                 columns={accessKeyColumns}

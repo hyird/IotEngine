@@ -178,7 +178,6 @@ const S7ConfigPage = () => {
     return (
         <ProtocolConfigLayout
             shell={shell}
-            title="S7配置"
             typeSummary={(item) => `${item.config.areas?.length || 0}个数据区`}
             onCreateType={() => openDeviceTypeModal()}
             onEditType={openDeviceTypeModal}

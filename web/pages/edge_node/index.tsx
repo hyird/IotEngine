@@ -1,6 +1,6 @@
 import { DownloadOutlined, ReloadOutlined } from '@ant-design/icons';
 import { Button, Empty, Flex, Input, Result, Select, Skeleton, Space, Tag, Tooltip } from 'antd';
-import type { CSSProperties, ReactNode } from 'react';
+import type { ReactNode } from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { GroupTreePanel } from '@/components/group_tree_panel';
 import { HelpTip } from '@/components/help_tip';
@@ -155,24 +155,22 @@ export function EdgeNodePage() {
             (child) => (groupView.stats.get(child.id)?.total ?? 0) > 0
         );
         return (
-            <section
-                key={group.id}
-                className="rounded-xl border border-slate-200 bg-slate-50/70 p-2.5 [margin-left:var(--group-depth-offset)]"
-                style={
-                    {
-                        '--group-depth-offset': depth > 0 ? `${depth * 12}px` : '0px',
-                    } as CSSProperties
-                }
-            >
-                <Flex justify="space-between" align="center" gap={8} wrap>
+            <section key={group.id}>
+                <Flex
+                    justify="space-between"
+                    align="center"
+                    gap={8}
+                    wrap
+                    style={{ paddingInlineStart: Math.min(depth, 3) * 12 }}
+                >
                     <div className="text-sm font-semibold text-slate-800">{group.name}</div>
                     {renderSectionStats(direct, stats)}
                 </Flex>
                 {direct.length > 0 && renderNodeCards(direct)}
                 {children.length > 0 && (
-                    <Space orientation="vertical" className="mt-2.5 w-full" size="small">
+                    <Flex vertical gap={12} className="mt-3">
                         {children.map((child) => renderGroupSection(child, depth + 1))}
-                    </Space>
+                    </Flex>
                 )}
             </section>
         );
@@ -180,7 +178,7 @@ export function EdgeNodePage() {
 
     const renderUngroupedSection = (items: Edge.Node[]) =>
         items.length > 0 && (
-            <section className="rounded-xl border border-slate-200 bg-slate-50/70 p-2.5">
+            <section>
                 <Flex justify="space-between" align="center" gap={8} wrap>
                     <div className="flex min-w-0 items-center gap-1.5">
                         <div className="text-sm font-semibold text-slate-800">未分组</div>
@@ -195,67 +193,65 @@ export function EdgeNodePage() {
     return (
         <PageContainer
             header={
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                    <h3 className="m-0 text-base font-medium">边缘节点</h3>
-                    <Space wrap>
+                <>
+                    <GroupTreePanel
+                        groups={edgeGroups}
+                        loading={groupsLoading}
+                        selectedGroupId={selectedGroupId}
+                        onSelect={setSelectedGroupId}
+                        allLabel="全部节点"
+                        ungroupedCount={groupView.ungroupedCount}
+                        groupTitle={groupTitle}
+                        canManage={canEdit}
+                        formNoun="边缘节点分组"
+                        remarkMaxLength={500}
+                        deleteHint="请先移出该分组的子分组和边缘节点。"
+                        saving={groupSave.isPending}
+                        toFormValues={toGroupFormValues}
+                        onSave={(values, onSaved) =>
+                            groupSave.mutate(values, { onSuccess: onSaved })
+                        }
+                        onDelete={(group) => groupDelete.mutateAsync(group.id)}
+                    />
+                    <Input.Search
+                        allowClear
+                        className="min-w-36 max-w-64 flex-[1_1_9rem]"
+                        placeholder="IMEI / 名称 / 型号"
+                        enterButton
+                        value={searchText}
+                        onChange={(event) => {
+                            setSearchText(event.target.value);
+                            if (!event.target.value) setKeyword('');
+                        }}
+                        onSearch={(value) => setKeyword(value.trim())}
+                    />
+                    <Select
+                        allowClear
+                        className="w-[130px]"
+                        placeholder="注册状态"
+                        value={status}
+                        onChange={setStatus}
+                        options={[
+                            { value: 'pending', label: '待处理' },
+                            { value: 'approved', label: '已批准' },
+                        ]}
+                    />
+                    <Tooltip title="刷新">
                         <Button
-                            icon={<DownloadOutlined />}
-                            href={windowsClientDownloadUrl}
-                            download
-                        >
-                            下载 Windows 客户端
-                        </Button>
-                        <GroupTreePanel
-                            groups={edgeGroups}
-                            loading={groupsLoading}
-                            selectedGroupId={selectedGroupId}
-                            onSelect={setSelectedGroupId}
-                            allLabel="全部节点"
-                            ungroupedCount={groupView.ungroupedCount}
-                            groupTitle={groupTitle}
-                            canManage={canEdit}
-                            formNoun="边缘节点分组"
-                            remarkMaxLength={500}
-                            deleteHint="请先移出该分组的子分组和边缘节点。"
-                            saving={groupSave.isPending}
-                            toFormValues={toGroupFormValues}
-                            onSave={(values, onSaved) =>
-                                groupSave.mutate(values, { onSuccess: onSaved })
-                            }
-                            onDelete={(group) => groupDelete.mutateAsync(group.id)}
+                            icon={<ReloadOutlined />}
+                            loading={isFetching}
+                            onClick={() => void refetch()}
                         />
-                        <Input.Search
-                            allowClear
-                            className="w-[240px]"
-                            placeholder="IMEI / 名称 / 型号"
-                            enterButton
-                            value={searchText}
-                            onChange={(event) => {
-                                setSearchText(event.target.value);
-                                if (!event.target.value) setKeyword('');
-                            }}
-                            onSearch={(value) => setKeyword(value.trim())}
-                        />
-                        <Select
-                            allowClear
-                            className="w-[130px]"
-                            placeholder="注册状态"
-                            value={status}
-                            onChange={setStatus}
-                            options={[
-                                { value: 'pending', label: '待处理' },
-                                { value: 'approved', label: '已批准' },
-                            ]}
-                        />
-                        <Tooltip title="刷新">
-                            <Button
-                                icon={<ReloadOutlined />}
-                                loading={isFetching}
-                                onClick={() => void refetch()}
-                            />
-                        </Tooltip>
-                    </Space>
-                </div>
+                    </Tooltip>
+                    <Button
+                        className="ms-auto"
+                        icon={<DownloadOutlined />}
+                        href={windowsClientDownloadUrl}
+                        download
+                    >
+                        下载 Windows 客户端
+                    </Button>
+                </>
             }
         >
             <LiveQueryError
@@ -280,7 +276,7 @@ export function EdgeNodePage() {
                         <Empty description={keyword ? '未找到匹配的边缘节点' : '暂无边缘节点'} />
                     </div>
                 ) : (
-                    <Space orientation="vertical" className="w-full" size="small">
+                    <Flex vertical gap={12}>
                         {groupView.roots.length > 0 ? (
                             <>
                                 {groupView.roots.map((group) => renderGroupSection(group))}
@@ -290,7 +286,7 @@ export function EdgeNodePage() {
                         ) : selectedGroupId === 'ungrouped' ? (
                             renderUngroupedSection(nodes)
                         ) : (
-                            <section className="rounded-xl border border-slate-200 bg-slate-50/70 p-2.5">
+                            <section>
                                 <Flex justify="space-between" align="center" gap={8} wrap>
                                     <div className="text-sm font-semibold text-slate-800">
                                         全部节点
@@ -300,7 +296,7 @@ export function EdgeNodePage() {
                                 {renderNodeCards(nodes)}
                             </section>
                         )}
-                    </Space>
+                    </Flex>
                 )}
             </div>
 

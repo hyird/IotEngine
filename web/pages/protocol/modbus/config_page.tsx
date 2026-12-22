@@ -158,7 +158,6 @@ const ModbusConfigPage = () => {
     return (
         <ProtocolConfigLayout
             shell={shell}
-            title="Modbus配置"
             typeSummary={(item) => `${item.config.registers?.length || 0}个寄存器`}
             onCreateType={() => {
                 setTypeModalState({ mode: 'create' });

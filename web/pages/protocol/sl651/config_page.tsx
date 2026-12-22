@@ -373,7 +373,6 @@ const SL651ConfigPage = () => {
     return (
         <ProtocolConfigLayout
             shell={shell}
-            title="SL651配置"
             typeSummary={(item) => item.config.responseMode || 'M1'}
             onCreateType={() => {
                 setTypeModalState({ mode: 'create' });

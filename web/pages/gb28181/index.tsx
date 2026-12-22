@@ -12,6 +12,17 @@ import { FormModal } from '@/components/form_modal';
 import { LiveQueryError } from '@/components/live_query_error';
 import { PageContainer } from '@/components/page_container';
 import { usePermission } from '@/hooks/use_permission';
+import { SessionDetailsCard } from './components/gb_channel_table';
+import {
+    DeviceListCard,
+    displayText,
+    onlineTag,
+    ptzCapabilityTag,
+    registrationSourceTag,
+    remoteEndpoint,
+} from './components/gb_device_tree';
+import { Gb28181LivePlayer } from './components/gb_preview_player';
+import { PtzPanel } from './components/gb_ptz_panel';
 import {
     useGb28181CatalogQuery,
     useGb28181Devices,
@@ -24,32 +35,20 @@ import {
     usePreviewLease,
 } from './gb28181.service';
 import type { GB28181 } from './gb28181.types';
-import { SessionDetailsCard } from './components/gb_channel_table';
-import {
-    DeviceListCard,
-    displayText,
-    onlineTag,
-    ptzCapabilityTag,
-    registrationSourceTag,
-    remoteEndpoint,
-} from './components/gb_device_tree';
-import { Gb28181LivePlayer } from './components/gb_preview_player';
-import { PtzPanel } from './components/gb_ptz_panel';
 
 export {
     DeviceListCard,
     displayText,
     Gb28181LivePlayer,
     onlineTag,
-    ptzCapabilityTag,
     PtzPanel,
+    ptzCapabilityTag,
     registrationSourceTag,
     remoteEndpoint,
     SessionDetailsCard,
 };
 
 const { Text } = Typography;
-const { Title } = Typography;
 const EMPTY_DEVICES: GB28181.Device[] = [];
 type RenameTarget =
     | {
@@ -301,33 +300,27 @@ export function Gb28181Page() {
         );
     }
     const pageHeader = (
-        <div className="flex flex-wrap items-center justify-between gap-3">
-            <Space size={12} wrap>
-                <Title level={4} className="!mb-0">
-                    视频监控
-                </Title>
-                {healthQuery.data?.status === 'disabled' && <Tag>模块未启用</Tag>}
-                {(healthQuery.isError || healthQuery.data?.status === 'error') && (
-                    <Tag color="error">模块异常</Tag>
-                )}
-            </Space>
-            <Space wrap>
-                <Input.Search
-                    allowClear
-                    placeholder="搜索设备、编号、厂商、地址"
-                    value={keyword}
-                    onChange={(event) => setKeyword(event.target.value)}
-                    className="w-[280px]"
-                />
-                <Button
-                    icon={<ReloadOutlined />}
-                    loading={devicesQuery.isFetching}
-                    onClick={refreshAll}
-                >
-                    刷新
-                </Button>
-            </Space>
-        </div>
+        <>
+            <Input.Search
+                allowClear
+                placeholder="搜索设备、编号、厂商、地址"
+                value={keyword}
+                onChange={(event) => setKeyword(event.target.value)}
+                className="min-w-36 max-w-72 flex-[1_1_9rem]"
+            />
+            {healthQuery.data?.status === 'disabled' && <Tag>模块未启用</Tag>}
+            {(healthQuery.isError || healthQuery.data?.status === 'error') && (
+                <Tag color="error">模块异常</Tag>
+            )}
+            <Button
+                className="ms-auto"
+                icon={<ReloadOutlined />}
+                loading={devicesQuery.isFetching}
+                onClick={refreshAll}
+            >
+                刷新
+            </Button>
+        </>
     );
     return (
         <PageContainer header={pageHeader}>

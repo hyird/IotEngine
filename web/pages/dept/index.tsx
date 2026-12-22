@@ -187,46 +187,36 @@ export function SystemDeptPage() {
     return (
         <PageContainer
             header={
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                    <div className="flex items-center gap-1.5">
-                        <h2 className="m-0 text-lg font-semibold text-slate-900">部门管理</h2>
-                        <HelpTip title="左侧选择部门，右侧查看直属下级部门" />
-                    </div>
-                    <Space wrap>
-                        <Search
-                            allowClear
-                            placeholder="部门名称 / 编码"
-                            onChange={(event) => search(event.target.value)}
-                            className="w-[240px] max-w-full"
-                        />
-                        {canAdd && (
-                            <Button type="primary" onClick={showCreate}>
-                                新建部门
-                            </Button>
-                        )}
-                    </Space>
-                </div>
+                <>
+                    <Search
+                        allowClear
+                        placeholder="部门名称 / 编码"
+                        onChange={(event) => search(event.target.value)}
+                        className="min-w-36 max-w-64 flex-[1_1_9rem]"
+                    />
+                    <HelpTip title="选择部门查看直属下级部门" />
+                    {canAdd && (
+                        <Button className="ms-auto" type="primary" onClick={showCreate}>
+                            新建部门
+                        </Button>
+                    )}
+                </>
             }
             footer={
-                <div className="flex justify-end">
-                    <Pagination
-                        current={pagination.page}
-                        pageSize={pagination.pageSize}
-                        total={data?.total || 0}
-                        showSizeChanger
-                        showTotal={(total) => `共 ${total} 条`}
-                        onChange={(page, pageSize) => setPagination({ page, pageSize })}
-                    />
-                </div>
+                <Pagination
+                    current={pagination.page}
+                    pageSize={pagination.pageSize}
+                    total={data?.total || 0}
+                    showSizeChanger
+                    showTotal={(total) => `共 ${total} 条`}
+                    onChange={(page, pageSize) => setPagination({ page, pageSize })}
+                />
             }
         >
             <div className="flex h-full min-h-0 flex-col gap-4 lg:flex-row">
-                <aside className="flex max-h-56 shrink-0 flex-col overflow-hidden rounded-lg border border-slate-200 bg-slate-50/70 lg:max-h-none lg:w-52">
-                    <div className="flex items-center gap-1.5 border-b border-slate-200 bg-white px-3.5 py-2.5">
-                        <div className="font-medium text-slate-800">部门结构</div>
-                        <HelpTip title="选择节点筛选直属部门" />
-                    </div>
-                    <div className="min-h-0 flex-1 overflow-auto p-2">
+                <aside className="flex max-h-40 shrink-0 flex-col gap-2 overflow-hidden border-0 border-b border-solid border-slate-200 pb-3 lg:max-h-none lg:w-52 lg:border-e lg:border-b-0 lg:pe-4 lg:pb-0">
+                    <h2 className="m-0 text-sm font-semibold leading-7">部门结构</h2>
+                    <div className="min-h-0 flex-1 overflow-auto">
                         <Tree
                             blockNode
                             showLine

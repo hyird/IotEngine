@@ -32,7 +32,7 @@ test('PointAccessFields places visible switch in the first column when writable 
 
 test('PageContainer renders a flex-col body and LiveQueryError reserves bottom spacing', () => {
     const markup = renderToStaticMarkup(
-        <PageContainer title="示例页面">
+        <PageContainer>
             <LiveQueryError error={new Error('连接中断')} retry={() => undefined} />
             <div className="min-h-0 flex-1 overflow-auto">内容区域</div>
         </PageContainer>

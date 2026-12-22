@@ -37,6 +37,7 @@ export {
     type DictItem,
     type ElementOption,
 };
+
 const DATE_TIME_COLUMN_WIDTH = 180;
 
 const AlertPage = () => {
@@ -165,7 +166,7 @@ const AlertPage = () => {
                         }
                     />
                     {/* 概要统计 + 管理入口 */}
-                    <div className="flex items-center justify-between flex-wrap gap-2 mb-4">
+                    <div className="flex w-full flex-wrap items-center justify-between gap-2">
                         {statsLoading ? (
                             <Skeleton.Input
                                 active
@@ -173,7 +174,7 @@ const AlertPage = () => {
                                 style={{ width: 'min(500px, 100%)' }}
                             />
                         ) : (
-                            <Space size="middle" wrap>
+                            <Space wrap>
                                 <span className="font-medium">
                                     活跃告警
                                     <span className="text-lg font-semibold ml-1">
@@ -189,59 +190,53 @@ const AlertPage = () => {
                                 <Tag>涉及设备 {stats?.affected_devices ?? 0}</Tag>
                             </Space>
                         )}
-                        <Button onClick={() => setConfigModalOpen(true)}>规则配置</Button>
                     </div>
 
                     {/* 记录筛选 + 操作 */}
-                    <div className="flex items-center justify-between flex-wrap gap-2">
-                        <Space wrap>
-                            <Select
-                                value={severity}
-                                onChange={(v) => {
-                                    setSeverity(v);
-                                    setPagination((prev) => ({ ...prev, page: 1 }));
-                                }}
-                                options={SEVERITY_OPTIONS}
-                                aria-label="告警级别"
-                                className="w-[120px]"
-                            />
-                            <Select
-                                value={status}
-                                onChange={(v) => {
-                                    setStatus(v);
-                                    setPagination((prev) => ({ ...prev, page: 1 }));
-                                }}
-                                options={STATUS_OPTIONS}
-                                aria-label="告警状态"
-                                className="w-[120px]"
-                            />
-                        </Space>
-                        <Space>
-                            {canAck && selectedRowKeys.length > 0 && (
-                                <Button
-                                    type="primary"
-                                    onClick={onBatchAcknowledge}
-                                    loading={batchAckMutation.isPending}
-                                >
-                                    批量确认 ({selectedRowKeys.length})
-                                </Button>
-                            )}
-                        </Space>
-                    </div>
+                    <Select
+                        value={severity}
+                        onChange={(v) => {
+                            setSeverity(v);
+                            setPagination((prev) => ({ ...prev, page: 1 }));
+                        }}
+                        options={SEVERITY_OPTIONS}
+                        aria-label="告警级别"
+                        className="w-28"
+                    />
+                    <Select
+                        value={status}
+                        onChange={(v) => {
+                            setStatus(v);
+                            setPagination((prev) => ({ ...prev, page: 1 }));
+                        }}
+                        options={STATUS_OPTIONS}
+                        aria-label="告警状态"
+                        className="w-28"
+                    />
+                    <Button className="ms-auto" onClick={() => setConfigModalOpen(true)}>
+                        规则配置
+                    </Button>
+                    {canAck && selectedRowKeys.length > 0 && (
+                        <Button
+                            type="primary"
+                            onClick={onBatchAcknowledge}
+                            loading={batchAckMutation.isPending}
+                        >
+                            批量确认 ({selectedRowKeys.length})
+                        </Button>
+                    )}
                 </>
             }
             footer={
-                <div className="flex justify-end">
-                    <Pagination
-                        current={pagination.page}
-                        pageSize={pagination.pageSize}
-                        total={recordPage?.total ?? 0}
-                        simple={compactPagination}
-                        showSizeChanger={!compactPagination}
-                        showTotal={compactPagination ? undefined : (total) => `共 ${total} 条`}
-                        onChange={(page, pageSize) => setPagination({ page, pageSize })}
-                    />
-                </div>
+                <Pagination
+                    current={pagination.page}
+                    pageSize={pagination.pageSize}
+                    total={recordPage?.total ?? 0}
+                    simple={compactPagination && !!recordPage?.total}
+                    showSizeChanger={!compactPagination}
+                    showTotal={compactPagination ? undefined : (total) => `共 ${total} 条`}
+                    onChange={(page, pageSize) => setPagination({ page, pageSize })}
+                />
             }
         >
             {/* 表头和分页固定，只滚动表体。 */}

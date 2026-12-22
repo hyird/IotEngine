@@ -191,37 +191,30 @@ export function SystemRolePage() {
     return (
         <PageContainer
             header={
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                    <div className="flex items-center gap-1.5">
-                        <h2 className="m-0 text-lg font-semibold text-slate-900">角色管理</h2>
-                        <HelpTip title="维护角色权限与可用状态" />
-                    </div>
-                    <Space wrap>
-                        <Search
-                            allowClear
-                            placeholder="角色名称 / 编码"
-                            onChange={(event) => search(event.target.value)}
-                            className="w-[240px] max-w-full"
-                        />
-                        {canAdd && (
-                            <Button type="primary" onClick={showCreate}>
-                                新建角色
-                            </Button>
-                        )}
-                    </Space>
-                </div>
+                <>
+                    <Search
+                        allowClear
+                        placeholder="角色名称 / 编码"
+                        onChange={(event) => search(event.target.value)}
+                        className="min-w-36 max-w-64 flex-[1_1_9rem]"
+                    />
+                    <HelpTip title="维护角色权限与可用状态" />
+                    {canAdd && (
+                        <Button className="ms-auto" type="primary" onClick={showCreate}>
+                            新建角色
+                        </Button>
+                    )}
+                </>
             }
             footer={
-                <div className="flex justify-end">
-                    <Pagination
-                        current={pagination.page}
-                        pageSize={pagination.pageSize}
-                        total={data?.total || 0}
-                        showSizeChanger
-                        showTotal={(total) => `共 ${total} 条`}
-                        onChange={(page, pageSize) => setPagination({ page, pageSize })}
-                    />
-                </div>
+                <Pagination
+                    current={pagination.page}
+                    pageSize={pagination.pageSize}
+                    total={data?.total || 0}
+                    showSizeChanger
+                    showTotal={(total) => `共 ${total} 条`}
+                    onChange={(page, pageSize) => setPagination({ page, pageSize })}
+                />
             }
         >
             <div ref={tableAreaRef} className="min-h-0 flex-1 overflow-hidden">

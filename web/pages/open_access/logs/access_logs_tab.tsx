@@ -1,4 +1,4 @@
-import { Alert, Button, Popover, Select, Space, Table, Tag, Tooltip, Typography } from 'antd';
+import { Button, Popover, Select, Space, Table, Tag, Tooltip, Typography } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useMemo, useState } from 'react';
 import { formatDateTime } from '@/utils/date_time';
@@ -222,12 +222,9 @@ export function AccessLogsTab({
     ];
     return (
         <div className="space-y-4">
-            <Alert
-                type="info"
-                showIcon
-                title="记录说明"
-                description="主动调用记录第三方查询与控制请求；Webhook 和 MQTT 推送记录平台投递事件的结果。"
-            />
+            <p className="text-sm text-slate-500">
+                主动调用记录第三方查询与控制请求；Webhook 和 MQTT 推送记录平台投递事件的结果。
+            </p>
             <div className="flex flex-wrap gap-3">
                 <Select
                     allowClear

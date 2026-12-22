@@ -1,10 +1,8 @@
-import { theme } from 'antd';
+import { Flex } from 'antd';
 import type { ReactNode } from 'react';
 
 interface PageContainerProps {
-    /** 页面标题 */
-    title?: string;
-    /** 页面标题区域（搜索栏、操作按钮等） - 固定不滚动 */
+    /** 固定的筛选和操作控件。 */
     header?: ReactNode;
     /** 页面主体内容 - 可滚动 */
     children: ReactNode;
@@ -12,52 +10,17 @@ interface PageContainerProps {
     footer?: ReactNode;
 }
 
-/**
- * 页面容器组件
- * - header: 固定在顶部的搜索/操作栏
- * - children: 可滚动的主体内容
- */
-export function PageContainer({ title, header, children, footer }: PageContainerProps) {
-    const { token } = theme.useToken();
-
+/** 页面标题归管理外壳；内容区只让列表或网格滚动。 */
+export function PageContainer({ header, children, footer }: PageContainerProps) {
     return (
-        <section
-            className="flex h-full flex-col overflow-hidden"
-            style={{ background: token.colorBgContainer }}
-        >
-            {(title || header) && (
-                <div
-                    className="shrink-0 border-b px-4 py-4 sm:px-5"
-                    style={{ borderColor: token.colorBorderSecondary }}
-                >
-                    {title && (
-                        <div>
-                            <h1
-                                className="m-0 text-lg font-semibold tracking-tight"
-                                style={{ color: token.colorTextHeading }}
-                            >
-                                {title}
-                            </h1>
-                            <div
-                                className="mt-2 h-0.5 w-8 rounded-full"
-                                style={{ background: token.colorPrimary }}
-                            />
-                        </div>
-                    )}
-                    {header && <div className={title ? 'mt-4' : ''}>{header}</div>}
-                </div>
+        <section className="flex h-full min-w-0 flex-col gap-3 overflow-hidden p-3 sm:gap-4 sm:p-5">
+            {header && (
+                <Flex align="center" wrap gap={8} className="shrink-0">
+                    {header}
+                </Flex>
             )}
-            <div className="flex min-h-0 flex-1 flex-col overflow-hidden px-4 py-4 sm:px-5">
-                {children}
-            </div>
-            {footer && (
-                <div
-                    className="shrink-0 border-t px-4 py-3 sm:px-5"
-                    style={{ borderColor: token.colorBorderSecondary }}
-                >
-                    {footer}
-                </div>
-            )}
+            <div className="flex min-h-0 flex-1 flex-col overflow-hidden">{children}</div>
+            {footer && <footer className="flex shrink-0 justify-end">{footer}</footer>}
         </section>
     );
 }
