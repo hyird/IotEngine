@@ -18,12 +18,14 @@
 - `modules/`：管理 API。Controller 只接路由、参数、中间件与响应，调用本模块管理服务（`.service.h/.cpp`），不引实体或其他模块实现。子业务直接调用所属服务，不设总转发类。组合查询（`.query.h/.cpp`）负责聚合服务结果，实时查询按连接持有可见集合、授权与增量计算；SSE 传输和恢复统一归 `middleware/live/`。
 - `features/`：后台任务与设备接入。按职责命名（如 `owner_lease.cpp`、`command_dispatcher.cpp`），与 `.processor.h/.cpp` 适用相同业务边界，不用管理层的 `Service` 后缀。Runtime 管本功能调度和启停，Transport 管网络与 SDK，不反向依赖业务。禁直接引 `middleware/`。
 - 管理服务和后台处理器各自负责业务、授权和事务，同层只用公开接口。非模板实现放 `.cpp`，域内私有声明用 `.internal.h`。`entity`、`types`、`config`、`protocol` 无 I/O，不引实现。中间件只管请求横切逻辑。`infra/` 按能力组织 Worker 任务、Redis、日志与安全等运行设施，不依赖业务或中间件；`utils/` 仅放无状态计算，和 `common/` 一样不依赖 `infra/`。
-- **单向依赖 `features/` → `modules/`**：仅可直接引用模块的 `.entity.h` 和 `.service.h`，同 Worker 可调用模块公开 Service。`modules/` 禁直接或间接依赖 `features/`，同 Worker 调用后台能力仅经 `use_worker_state` 绑定的 `*Port` 或 DB/Redis；跨 Worker、进程仅经 DB/Redis。
+- **单向依赖 `features/` → `modules/`**：仅可直接引用模块的 `.entity.h` 和 `.service.h`，同 Worker 可调用模块公开 Service。`modules/` 禁直接或间接依赖 `features/`，调用后台能力仅经 `use_worker_state` 绑定的 `*Port` 或 DB/Redis。端口只在本 Worker 调用，跨 Worker 由端口实现按消息契约通信。
 - `common/` 根目录只放业务域或基础能力目录。公共头至少由两个独立生产域直接引用；同域子目录、测试和其他公共头不算独立使用方。共享消息与端口归 `common/<领域>/*.message.h` 和 `*.port.h`，共享信封、版本、键、频道、Stream 和锁 ID 只定义一次。私有契约归所属域；`common/` 不放实体、运行对象、查询或业务实现。
 
 ## Worker 与 C++20
 
-- **Share-Nothing**：Service、Collector 两类 Worker，同类对等，无特殊编号。连接终身归接入 Worker，独占客户端、会话、缓存、订阅、UUID 和任务状态。禁跨 Worker 共享可变状态、回调、转交连接或改派同类工作。无全局 SIP；ZLMediaKit 结果归发起 Worker。
+- **Share-Nothing**：Service、Collector 两类 Worker，同类对等，无特殊编号。连接终身归接入 Worker，独占客户端、会话、缓存、订阅、UUID 和任务状态。禁跨 Worker 访问对方业务对象、共享可变业务状态、传递业务回调、转交连接或改派同类工作。无全局 SIP；ZLMediaKit 结果归发起 Worker。
+- **按归属和可靠性选择通信路径**：同 Worker 直接调用；同进程跨 Worker 可经有界信箱（Mailbox）批量传递拥有自身数据的消息或不可变快照，由目标 Worker 在自己的事件循环处理；跨进程仅经 DB/Redis。需要故障恢复的交接仍须持久化，内存入队不等于可靠确认。
+- 信箱满或关闭时显式背压或拒绝，禁静默丢弃。Live View 等可重建视图允许合并增量，出现缺口或归属变化时先使副本失效，再从新归属方恢复快照。
 - 同 Worker 按语义复用池和订阅，隔离普通命令、阻塞读取与 Pub/Sub。无连接任务按最近截止时间唤醒，认领者完成，幂等覆盖重启和过期回收；禁周期扫描、重复执行和无关唤醒。
 - 模块禁自建线程或执行器。阻塞或重计算经 `ruvia::blocking_pool`，只传独立数据或不可变快照，池满返 `503`。队列先占槽再移动负载。
 - 启动失败逆序回滚。**停准入 → 排空或取消 → 等待在途任务 → 释放依赖**。独立 Collector 在所属循环等 `shutdown()` 再关线程，禁析构阻塞 Worker。
