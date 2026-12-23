@@ -12,6 +12,7 @@ import {
     until,
 } from '../../fixtures/integration/integration-helpers-fixture';
 import { sharedChannel } from '../../fixtures/redis/redis_channel.fixture';
+import { appendTelemetry } from '../../fixtures/redis/telemetry.fixture';
 
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
@@ -510,7 +511,28 @@ try {
     assert(!JSON.stringify(item).includes('mqtt-fixture-password'));
     destination = item.id;
     await request('POST', '/v1/open-access/mqtt-configs', config, 409);
-    const event = await publish('device.data.reported');
+    // Exercise the journal reader after binding a device that was absent
+    // from the startup catalog. Delivery still uses the full realtime view.
+    const event = crypto.randomUUID();
+    const at = String(Date.now());
+    await appendTelemetry(redis, [
+        Object.entries({
+            acquisition_id: event,
+            causation_id: event,
+            link_id: link,
+            device_id: device,
+            device_code: 'D001',
+            protocol: 'Modbus',
+            connection_id: crypto.randomUUID(),
+            occurred_at_ms: at,
+            observed_at_ms: at,
+            model_id: model,
+            storage_policy: 'report',
+            source: 'collector',
+            values_json: JSON.stringify({ values: { [writePoint]: { value: 30 } } }),
+            raw_payload_hex: '[]',
+        }).flat(),
+    ]);
     await until(
         () => messages.some((row) => row.body.deliveryId === event),
         'telemetry was not published'

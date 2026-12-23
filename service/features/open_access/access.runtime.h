@@ -1,5 +1,8 @@
 #pragma once
 
+#include <string>
+
+#include "service/features/open_access/access.types.h"
 #include "service/infra/worker/task_group.h"
 
 namespace service::access {
@@ -14,7 +17,9 @@ class AccessDeliveryRuntime final {
 
   private:
     bool allowPrivateOutbound_;
-    infra::WorkerTaskGroup<> tasks_;
+    delivery::BoundDevices boundDevices_;
+    std::string revision_;
+    infra::WorkerTaskGroup<2> tasks_;
 };
 
 } // namespace service::access

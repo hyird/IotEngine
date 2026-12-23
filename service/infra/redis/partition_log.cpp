@@ -64,6 +64,7 @@ void unpackFields(message::StreamMessage& entry, std::string_view bytes) {
 struct Window {
     unsigned samples = 256;
     unsigned partitions = 8;
+    Clock::time_point nextClaim{};
 
     void adjust(std::size_t processed, Clock::duration elapsed, bool failed) {
         // Reduce simultaneous ownership on slow commits, not just rows per query.
@@ -125,6 +126,9 @@ ruvia::task<void> processClaim(const ruvia::redis_executor& redis, std::span<con
         finish[0] = "retry";
     }
     window.adjust(count, Clock::now() - start, static_cast<bool>(failure));
+    // Pace sparse claims from their start, never extend an existing lease.
+    // A full window or a slow commit needs no additional wait.
+    window.nextClaim = count < 64 ? start + 10ms : start;
     const auto done = co_await redis.eval_script(partitionScript(), keys, finish);
     if (!done.is_integer()) {
         throwReplyError("finish partition lease", done);
@@ -199,6 +203,10 @@ ruvia::task<void> consumePartitions(ruvia::web_worker_context& context, std::str
                 }
             } else if (reply.is_array()) {
                 co_await processClaim(redis, keys, group, worker, std::move(reply), window, apply);
+                const auto remaining = window.nextClaim - Clock::now();
+                if (remaining > Clock::duration::zero()) {
+                    (void)co_await ruvia::sleep_for(context.worker(), std::chrono::ceil<std::chrono::milliseconds>(remaining), stop);
+                }
                 notified = true;
             } else {
                 throwReplyError("claim partition", reply);

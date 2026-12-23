@@ -297,38 +297,29 @@ ruvia::task<void> SynchronizationProcessor::synchronize(ruvia::web_worker_contex
     if (entries.empty()) {
         co_return;
     }
+    std::set<std::string_view, std::less<>> deviceIds;
+    for (const auto& entry : entries) {
+        deviceIds.insert(entry.get("device_id"));
+    }
+    const auto active = co_await projection::activeSources(context, deviceIds);
+    if (active.empty()) {
+        co_return;
+    }
     std::vector<service::message::ParsedDeviceMessage> messages;
     messages.reserve(entries.size());
     for (const auto& entry : entries) {
-        messages.push_back(service::message::parsedFrom(entry));
+        if (active.contains(entry.get("device_id"))) {
+            messages.push_back(service::message::parsedFrom(entry));
+        }
     }
     // 只用采集配置栅栏判定样本是否属于当前配置，随后立即释放共享锁：
     // 写指令提交会锁定目标设备行，持有栅栏会与配置写入方互相等待。
     co_await service::configuration::fenceAcquisition(context, messages);
     namespace contract = service::telemetry::contract;
-    std::set<std::string, std::less<>> deviceIds;
-    std::vector<std::optional<message::PointReport>> reports;
-    for (std::size_t i = 0; i < messages.size(); ++i) {
-        const auto& message = messages[i];
-        if (message.historyOnly) {
-            continue;
-        }
-        if (message.protocol == "SL651") {
-            if (reports.empty()) {
-                reports.resize(messages.size());
-            }
-            reports[i] = contract::pointReport(message.valuesJson);
-            if (contract::emptyReport(*reports[i])) {
-                continue;
-            }
-        }
-        deviceIds.insert(message.deviceId);
-    }
-    if (deviceIds.empty()) {
-        co_return;
-    }
-    const auto active = co_await projection::activeSources(context, deviceIds);
-    if (active.empty()) {
+    std::erase_if(messages, [](const auto& sample) {
+        return sample.historyOnly;
+    });
+    if (messages.empty()) {
         co_return;
     }
     const auto rules = co_await enabledRules(context, active);
@@ -343,13 +334,15 @@ ruvia::task<void> SynchronizationProcessor::synchronize(ruvia::web_worker_contex
     };
 
     std::vector<Sample> samples;
-    for (std::size_t i = 0; i < messages.size(); ++i) {
-        const auto& input = messages[i];
+    for (const auto& input : messages) {
         const auto matched = rules.find(input.deviceId);
-        if (input.historyOnly || matched == rules.end()) {
+        if (matched == rules.end()) {
             continue;
         }
-        auto report = input.protocol == "SL651" ? std::move(*reports[i]) : contract::pointReport(input.valuesJson);
+        auto report = contract::pointReport(input.valuesJson);
+        if (input.protocol == "SL651" && contract::emptyReport(report)) {
+            continue;
+        }
         auto& sample = samples.emplace_back(Sample{ input, matched->second, {} });
         for (const auto& rule : matched->second) {
             auto [entry, inserted] = sample.values.try_emplace(rule.sourcePointId);

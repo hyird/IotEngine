@@ -17,17 +17,20 @@
 
 #include "service/common/access/access.message.h"
 #include "service/common/live/live.port.h"
+#include "service/common/telemetry/telemetry.message.h"
 #include "service/common/worker/identity.h"
 #include "service/features/open_access/access_audit.h"
 #include "service/features/open_access/access_control.h"
 #include "service/features/open_access/delivery_catalog.h"
 #include "service/features/open_access/delivery_results.h"
 #include "service/features/open_access/event_dispatcher.h"
+#include "service/features/open_access/event_publisher.h"
 #include "service/features/open_access/outbound.transport.h"
 #include "service/features/open_access/retry_scheduler.h"
 #include "service/features/open_access/target_delivery.h"
 #include "service/infra/logging/log.h"
 #include "service/infra/redis/consumer_notifications.h"
+#include "service/infra/redis/partition_log.h"
 #include "service/infra/redis/streams.h"
 #include "service/infra/worker/wake.h"
 
@@ -37,7 +40,7 @@ namespace {
 constexpr std::string_view kGroup = "iot-engine:open-webhook";
 constexpr std::size_t kBatchSize = 100;
 
-ruvia::task<void> consume(ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop, bool allowPrivateOutbound) {
+ruvia::task<void> consume(ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop, bool allowPrivateOutbound, delivery::BoundDevices& boundDevices, std::string& revision) {
     const auto& identity = context.worker_state<std::optional<common::WorkerIdentity>>().value();
     const auto redis = ruvia::redis(context).with_options({ .stop_token_ = stop });
     namespace stream = message::access::stream;
@@ -55,8 +58,8 @@ ruvia::task<void> consume(ruvia::web_worker_context& context, infra::StartupSign
         delivery::EventDeliveryDispatcher events(targets);
         delivery::DeliveryRetryScheduler retries(targets);
         co_await session::ensure(context);
-        auto revision = (co_await redis.get(message::access::session::kCatalogRevisionKey)).value_or(std::string{});
-        auto boundDevices = co_await delivery::loadBoundDevices(context);
+        revision = (co_await redis.get(message::access::session::kCatalogRevisionKey)).value_or(std::string{});
+        boundDevices = co_await delivery::loadBoundDevices(context);
         ready.markReady();
         bool recovering = true;
         const auto consumer = identity.instanceId + ":service-" + std::to_string(identity.index);
@@ -163,8 +166,13 @@ ruvia::task<void> consume(ruvia::web_worker_context& context, infra::StartupSign
 } // namespace
 
 void AccessDeliveryRuntime::start(const infra::WorkerLaunch& launch) {
-    tasks_.start(launch, [allowPrivate = allowPrivateOutbound_](ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop, std::size_t) {
-        return consume(context, ready, std::move(stop), allowPrivate);
+    tasks_.start(launch, [this](ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop, std::size_t index) {
+        if (index == 0) {
+            return consume(context, ready, std::move(stop), allowPrivateOutbound_, boundDevices_, revision_);
+        }
+        return infra::redis::consumePartitions(context, message::telemetry::kJournal, "delivery", ready, stop, [this, &context](const auto& entries) {
+            return event::publishTelemetry(context, boundDevices_, revision_, entries);
+        });
     });
 }
 

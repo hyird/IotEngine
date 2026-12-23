@@ -338,6 +338,7 @@ add_library(iot-engine-core STATIC
     service/features/open_access/delivery_results.cpp
     service/features/open_access/delivery_store.cpp
     service/features/open_access/event_dispatcher.cpp
+    service/features/open_access/event_publisher.cpp
     service/features/open_access/mqtt.transport.cpp
     service/features/open_access/retry_scheduler.cpp
     service/features/open_access/target_delivery.cpp

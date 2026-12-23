@@ -41,6 +41,7 @@
 #include "service/common/command/command.message.h"
 #include "service/common/configuration/configuration.message.h"
 #include "service/common/edge/edge.message.h"
+#include "service/common/live/live.message.h"
 #include "service/common/messaging/envelope.h"
 #include "service/common/messaging/redis_scope.h"
 #include "service/common/messaging/stream.h"
@@ -68,6 +69,7 @@
 #include "service/features/collector/sample/sample.types.h"
 #include "service/features/collector/scheduling/scheduling.protocol.h"
 #include "service/features/collector/scheduling/scheduling.runtime.h"
+#include "service/features/collector/session/session.runtime.h"
 #include "service/features/collector/sl651/sl651.protocol.h"
 #include "service/features/collector/snapshot/snapshot.protocol.h"
 #include "service/features/collector/state/state.entity.h"
@@ -2320,9 +2322,105 @@ ruvia::task<void> verifyConnectionLanes(ruvia::event_loop_ref loop) {
     require(scheduler.size() == 1, "a stale callback consumed a replacement deadline");
 }
 
+ruvia::task<void> verifyPollAdvance(const ruvia::redis_executor& redis, ruvia::event_loop_ref loop) {
+    using namespace std::chrono_literals;
+    const auto worker = loop.worker();
+    auto& io = ruvia::asio_context(loop);
+    asio::ip::tcp::acceptor server(io, { asio::ip::make_address("127.0.0.1"), 0 });
+    asio::ip::tcp::socket peer(io);
+    auto snapshot = clientReconcileSnapshot();
+    auto& link = snapshot.links.front();
+    link.targets.resize(1);
+    link.targets.front().port = server.local_endpoint().port();
+    snapshot.devices.back().slaveId = 2;
+    for (auto& device : snapshot.devices) {
+        device.targetId = link.targets.front().id;
+        device.readInterval = 60;
+        device.elements.push_back({ .id = "point", .dataType = "UINT16", .registerType = "HOLDING_REGISTER", .quantity = 1 });
+    }
+
+    const service::common::WorkerIdentity identity{ "instance", 0, 1, kChannels };
+    (void)co_await redis.set(service::message::collector::linkOwnerKey(link.id), identity.instanceId);
+    // 故意让首个提交失败。第二台设备必须已经收到查询，且旧会话随后必须明确失败。
+    (void)co_await redis.set(service::message::telemetry::kJournal, "wrong-type");
+    auto events = redis.subscription();
+    const auto debugChannel = service::message::live::channel(kChannels, service::message::live::topic::kPacketDebug);
+    co_await subscribeConfirmed(events, debugChannel);
+
+    service::common::UuidV7State uuid;
+    ruvia::task_group scope(worker);
+    collector::DeadlineScheduler scheduler(loop);
+    ruvia::worker_signal ready(worker), closed(worker);
+    std::string closeReason;
+    std::optional<collector::SessionRuntime> sessions;
+    collector::TcpTransport tcp(uuid, io, scheduler.borrowTcpDeadlines(), 0, 1, [&sessions](auto info) {
+        sessions->connected(std::move(info));
+    },
+                                [&sessions](auto packet) {
+                                    sessions->received(std::move(packet));
+                                },
+                                [&sessions, &closed, &closeReason](std::string id, std::string reason) {
+                                    closeReason = reason;
+                                    sessions->disconnected(std::move(id), std::move(reason));
+                                    closed.notify();
+                                },
+                                {});
+    collector::TargetLeaseManager leases(redis, identity, scheduler, scope, {});
+    const std::string incarnation = "poll-worker";
+    sessions.emplace(redis, uuid, identity, incarnation, "group", "consumer", worker, scope, scheduler, tcp, leases);
+    bool expired = false;
+    const auto timeout = scheduler.scheduleAfter(3s, [&expired, &server, &peer, &closed] {
+        expired = true;
+        std::error_code ignored;
+        server.close(ignored);
+        peer.close(ignored);
+        closed.notify();
+    });
+    std::error_code ioError;
+    const auto completed = [&ready, &ioError](std::error_code error, std::size_t = 0) {
+        ioError = error;
+        ready.notify();
+    };
+    server.async_accept(peer, completed);
+    sessions->initialize(collector::makeRuntimeSnapshot(std::move(snapshot)));
+    co_await ready.wait();
+    std::array<std::uint8_t, 12> request{};
+    if (!ioError) {
+        asio::async_read(peer, asio::buffer(request), completed);
+        co_await ready.wait();
+    }
+    const auto firstUnit = request[6];
+    if (!ioError && request[7] == 3) {
+        const auto response = modbusReadResponseForRequest(request, true);
+        asio::async_write(peer, asio::buffer(response), completed);
+        co_await ready.wait();
+        if (!ioError) {
+            asio::async_read(peer, asio::buffer(request), completed);
+            co_await ready.wait();
+        }
+    }
+    if (!ioError && !expired) {
+        co_await closed.wait();
+    }
+    scheduler.cancel(timeout);
+    leases.stop();
+    tcp.stop();
+    sessions->stop();
+    co_await sessions->join();
+    co_await scope.join();
+    co_await sessions->releaseRoutes();
+    scheduler.stop();
+    require(!expired && !ioError && firstUnit == 1 && request[6] == 2 && request[7] == 3, "Modbus did not advance the next poll before Redis rejected the first");
+    require(closeReason == "poll_publication_failed", "failed deferred publication did not stop the affected connection");
+    (void)co_await redis.publish(debugChannel, "barrier");
+    co_await expectPubSub(events, debugChannel, "barrier");
+    (void)co_await redisCommand(redis, { "DEL", service::message::telemetry::kJournal });
+}
+
 void testCollectorRuntimeOwners() {
     runRedisTest([](const ruvia::redis_executor& redis, ruvia::event_loop_ref loop) -> ruvia::task<void> {
         co_await verifyConnectionLanes(loop);
+        co_await verifyPollAdvance(redis, loop);
         const auto worker = loop.worker();
         {
             ruvia::task_group scope(worker);

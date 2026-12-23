@@ -387,7 +387,13 @@ try {
         const [both] = (await claim('history')) as string[];
         assert.equal(await command('retry', 'history', 'a', both, '0', '1'), 1);
         const [fast] = (await claim('latest')) as string[];
+        await assert.rejects(command('ack', 'latest', 'a', fast, '0', '0'));
         assert.equal(await command('ack', 'latest', 'a', fast, '0', '1'), 1);
+        assert.deepEqual(await redis.send('HMGET', [root, 'entries', 'bytes', 'pending']), [
+            '2',
+            '5',
+            '2',
+        ]);
         await redis.send('ZADD', [`${root}:ready:history:2`, '0', '0', '0', '1']);
         const [failed] = (await claim('history')) as string[];
         assert.equal(await command('retry', 'history', 'a', failed, '0'), 1);
@@ -398,6 +404,11 @@ try {
         await redis.send('ZADD', [`${root}:ready:history:2`, '0', '0']);
         const [recovered] = (await claim('history')) as string[];
         assert.equal(await ack('history', recovered), 1);
+        assert.deepEqual(await redis.send('HMGET', [root, 'entries', 'bytes', 'pending']), [
+            '0',
+            '0',
+            '0',
+        ]);
         assert.equal(await command('resize', '2', '1'), 3);
         await claim('history');
         await claim('latest');
@@ -411,7 +422,7 @@ try {
         const beforeLatest = await received();
 
         const latestSource = await Bun.file(
-            'service/features/telemetry/latest/latest.processor.h'
+            'service/features/telemetry/latest/latest.entity.h'
         ).text();
         const latestLua = latestSource.match(/kUpdateLatestScript = R"lua\(([\s\S]*?)\)lua"/)![1];
         await subscribe(latestKeys[1]);
@@ -425,10 +436,10 @@ try {
                 '1',
                 'Modbus',
                 now,
-                now,
                 'collector',
                 '60000',
-                '{"values":{}}',
+                '',
+                '[]',
             ]);
         assert.equal(await updateLatest(), 1);
         assert.equal(await updateLatest(), 1);

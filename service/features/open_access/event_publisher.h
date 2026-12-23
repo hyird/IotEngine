@@ -1,17 +1,17 @@
 #pragma once
 
-#include <cstddef>
 #include <cstdint>
+#include <string>
 #include <string_view>
 #include <vector>
 
 #include <ruvia/task.h>
+#include <ruvia/web_worker.h>
 
 #include "service/common/access/access.message.h"
 #include "service/common/messaging/redis_scope.h"
-#include "service/common/telemetry/parsed.message.h"
-#include "service/features/messaging/messaging.transport.h"
-#include "service/infra/redis/commands.h"
+#include "service/common/messaging/stream.h"
+#include "service/features/open_access/access.types.h"
 
 namespace service::access::event {
 
@@ -32,26 +32,6 @@ void queue(Pipeline& pipeline, const service::message::RedisChannelScope& scope,
     );
 }
 
-template <typename Redis>
-ruvia::task<void> publishMany(
-    const Redis& redis,
-    const service::message::RedisChannelScope& scope,
-    const std::vector<message::ParsedDeviceMessage>& messages
-) {
-    if (messages.empty()) {
-        co_return;
-    }
-    (void)co_await service::infra::redis::evalShaPipeline(
-        redis,
-        service::messaging::stream::publishEventScript(),
-        "publish open-access events",
-        messages.size(),
-        [&](auto& pipeline, std::string_view scriptSha, std::size_t index) {
-            const auto& parsed = messages[index];
-            const auto eventType = parsed.eventKind == "image" ? "device.image.reported" : "device.data.reported";
-            queue(pipeline, scope, scriptSha, parsed.messageId, eventType, parsed.deviceId, parsed.deviceCode, parsed.observedAtMs, parsed.valuesJson);
-        }
-    );
-}
+ruvia::task<void> publishTelemetry(ruvia::web_worker_context& context, const delivery::BoundDevices& boundDevices, const std::string& revision, const std::vector<message::StreamMessage>& entries);
 
 } // namespace service::access::event

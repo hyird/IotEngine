@@ -187,6 +187,39 @@ try {
     assert.deepEqual(await stored(unlimited), [0, 1, 2], 'interval 0 stores every sample');
     console.log('PASS interval 0 is unlimited');
 
+    const replay = await createDevice();
+    await send(replay, [{ at: 10, interval: 0 }]);
+    const acquisition = crypto.randomUUID();
+    const report = sampleFields(replay, { at: 20, interval: 0 }, acquisition);
+    const withFrames = (hex: string) => {
+        const fields = [...report];
+        fields[fields.indexOf('raw_payload_hex') + 1] = JSON.stringify([hex]);
+        return fields;
+    };
+    await appendTelemetry(redis, [
+        report,
+        sampleFields(replay, { at: 5, interval: 0 }, crypto.randomUUID()),
+        withFrames('00AB'),
+        withFrames('FF'),
+    ]);
+    await until(
+        async () =>
+            (
+                await db`SELECT 1 FROM device_data_acquisition
+                WHERE device_id=${replay} AND id=${acquisition} AND raw_payload_hex='["00AB"]'::jsonb`
+            ).length === 1,
+        'first non-empty raw payload did not win'
+    );
+    assert.deepEqual(await stored(replay), [5, 10, 20]);
+    const [replayed] = await db`SELECT last_observed_id, previous_data FROM device_data_ingest_state
+        WHERE device_id=${replay}`;
+    assert.equal(replayed.last_observed_id, acquisition);
+    assert.equal(replayed.previous_data.values[point].value, 10);
+    const [replayPoints] = await db`SELECT count(*)::int AS total FROM device_data
+        WHERE device_id=${replay} AND acquisition_id=${acquisition}`;
+    assert.equal(replayPoints.total, 1);
+    console.log('PASS raw retries keep the first frame and the previous distinct observation');
+
     const mixed = await createDevice();
     const humidity = crypto.randomUUID();
     const readings = (temperature: number, moisture: number) =>

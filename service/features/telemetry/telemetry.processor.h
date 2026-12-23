@@ -32,8 +32,7 @@
 namespace service::telemetry {
 
 enum class Consumer { History,
-                      Latest,
-                      Delivery };
+                      Latest };
 
 class TelemetryProcessor {
   public:
@@ -94,16 +93,19 @@ class TelemetryProcessor {
     template <typename Database>
     static auto persistenceQuery(Database&& database, HistoryMessages messages, bool authoritativeDerivedHistory) {
         auto persistedBuilder = database.template repository<service::device::entities::DeviceDataEntity>().query_builder("update_barrier");
-        appendStoragePolicy(persistedBuilder, messages, authoritativeDerivedHistory);
+        const auto plan = appendStoragePolicy(persistedBuilder, messages, authoritativeDerivedHistory);
 
         auto insertedAcqBuilder = database.template repository<service::device::entities::DeviceDataAcquisitionEntity>().insert_builder();
         auto insertedBuilder = database.template repository<service::device::entities::DeviceDataEntity>().insert_builder();
         auto storedAnchorsBuilder = database.template repository<persistence::DeviceDataStorageStateEntity>().insert_builder();
-        appendHistoryWrites(persistedBuilder, insertedAcqBuilder, insertedBuilder, storedAnchorsBuilder);
+        appendHistoryWrites(persistedBuilder, insertedAcqBuilder, insertedBuilder, storedAnchorsBuilder, plan);
 
-        auto latestValuesBuilder = database.template repository<latest::persistence::DeviceLatestValueEntity>().insert_builder();
-        auto stateUpdatedBuilder = database.template repository<persistence::DeviceDataIngestStateEntity>().update_builder("state");
-        appendLatestWrites(persistedBuilder, latestValuesBuilder, stateUpdatedBuilder);
+        if (plan.hasObservations) {
+            auto latestValuesBuilder = database.template repository<latest::persistence::DeviceLatestValueEntity>().insert_builder();
+            auto stateUpdatedBuilder = database.template repository<persistence::DeviceDataIngestStateEntity>().update_builder("state");
+            appendLatestWrites(persistedBuilder, latestValuesBuilder, stateUpdatedBuilder, plan);
+        }
+        persistedBuilder.select({ { "sample_count", ruvia::db_expr::count() } }).from_cte("ordered");
         return persistedBuilder;
     }
 
@@ -115,11 +117,18 @@ class TelemetryProcessor {
     static ruvia::task<void> persistSnapshotDerived(ruvia::web_worker_context&, ruvia::db_transaction& transaction, std::string_view nodeId, std::string_view digest, std::string_view deviceId, const std::vector<message::ParsedDeviceMessage>& messages, bool replace = false, std::optional<std::int64_t> lowerBoundMs = std::nullopt);
 
   private:
-    static void appendStoragePolicy(ruvia::db_query_builder<service::device::entities::DeviceDataEntity>& persistedBuilder, HistoryMessages messages, bool authoritativeDerivedHistory);
+    struct HistoryPlan {
+        bool filterHistory = false;
+        bool hasObservations = false;
+        bool singlePerDevice = true;
+        bool hasPayload = false;
+    };
 
-    static void appendHistoryWrites(ruvia::db_query_builder<service::device::entities::DeviceDataEntity>& persistedBuilder, ruvia::db_write_query_builder<service::device::entities::DeviceDataAcquisitionEntity>& insertedAcqBuilder, ruvia::db_write_query_builder<service::device::entities::DeviceDataEntity>& insertedBuilder, ruvia::db_write_query_builder<persistence::DeviceDataStorageStateEntity>& storedAnchorsBuilder);
+    static HistoryPlan appendStoragePolicy(ruvia::db_query_builder<service::device::entities::DeviceDataEntity>& persistedBuilder, HistoryMessages messages, bool authoritativeDerivedHistory);
 
-    static void appendLatestWrites(ruvia::db_query_builder<service::device::entities::DeviceDataEntity>& persistedBuilder, ruvia::db_write_query_builder<latest::persistence::DeviceLatestValueEntity>& latestValuesBuilder, ruvia::db_write_query_builder<persistence::DeviceDataIngestStateEntity>& stateUpdatedBuilder);
+    static void appendHistoryWrites(ruvia::db_query_builder<service::device::entities::DeviceDataEntity>& persistedBuilder, ruvia::db_write_query_builder<service::device::entities::DeviceDataAcquisitionEntity>& insertedAcqBuilder, ruvia::db_write_query_builder<service::device::entities::DeviceDataEntity>& insertedBuilder, ruvia::db_write_query_builder<persistence::DeviceDataStorageStateEntity>& storedAnchorsBuilder, HistoryPlan plan);
+
+    static void appendLatestWrites(ruvia::db_query_builder<service::device::entities::DeviceDataEntity>& persistedBuilder, ruvia::db_write_query_builder<latest::persistence::DeviceLatestValueEntity>& latestValuesBuilder, ruvia::db_write_query_builder<persistence::DeviceDataIngestStateEntity>& stateUpdatedBuilder, HistoryPlan plan);
 
     static ruvia::task<void> persistTransaction(ruvia::db_transaction& transaction, HistoryMessages messages, std::span<const std::string_view> deviceIds, bool authoritativeDerivedHistory = false);
 };

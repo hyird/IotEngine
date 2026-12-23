@@ -15,7 +15,8 @@ end
 local function get(field, default)
     return redis.call('HGET', root, field) or default
 end
-local layout = get('groups')
+local config = redis.call('HMGET',root,'groups','version','partitions','previous','prefix')
+local layout = config[1]
 if op == 'init' then
     if not ARGV[2] or not string.match(ARGV[2], '^[a-z,]+$') then error('invalid groups') end
     if layout and layout ~= ARGV[2] then error('partition log group migration required') end
@@ -46,16 +47,16 @@ end
 if not layout then error('partition log not initialized') end
 local groups = {}
 for name in string.gmatch(layout,'[a-z]+') do groups[#groups+1] = name end
-local version = integer(get('version'), 1, 2147483647)
-local width = integer(get('partitions'), 1, 256)
-local previous = tonumber(get('previous'))
+local version = integer(config[2], 1, 2147483647)
+local width = integer(config[3], 1, 256)
+local previous = tonumber(config[4])
 local function queue(g, v) return root..':ready:'..g..':'..v end
 local function stream(v, p) return root..':p:'..v..':'..p end
 local function waiters(g) return root..':idle:'..g end
 local clock = redis.call('TIME')
 local now = tonumber(clock[1])*1000 + math.floor(tonumber(clock[2])/1000)
 local lease = 30000
-local prefix = get('prefix')
+local prefix = config[5]
 -- Only wake a waiting reader. A coalesced watchdog deadline covers the race
 -- where the chosen subscriber dies after PUBLISH but before the claim.
 local function wake(g)
@@ -109,7 +110,8 @@ if op == 'append' then
             if not partitions[p] then
                 local exists = check(key,'stream')
                 if check(key..':meta','hash') ~= exists then error('incomplete partition metadata') end
-                partitions[p] = {key=key, new=not exists, bytes=tonumber(redis.call('HGET',key..':meta','bytes') or '0'), largest=tonumber(redis.call('HGET',key..':meta','largest') or '0')}
+                local sizes = redis.call('HMGET',key..':meta','bytes','largest')
+                partitions[p] = {key=key, new=not exists, bytes=tonumber(sizes[1] or '0'), largest=tonumber(sizes[2] or '0')}
             end
             bytes = bytes+#data
             entries[#entries+1] = {partition=partitions[p], data=data, receipt=receipt, replay=duplicate and '1' or '0'}
@@ -182,20 +184,22 @@ if op == 'claim' then
     redis.call('ZREM',waiters(g),channel)
     local token = redis.call('HINCRBY',root,'generation',1)
     local result = {tostring(token),tostring(v)}
-    local budget = 4194304
+    local budget, claimed, replay = 4194304, 0, false
     for i=1,math.min(#due,parallel) do
         local p = due[i]
         local key = stream(v,p)
         local meta = key..':meta'
-        local largest = tonumber(redis.call('HGET',meta,'largest'))
-        if limit == 0 or (largest > budget and #result > 2) then break end
+        if limit == 0 then break end
+        local state = redis.call('HMGET',meta,'largest','lease:'..g,'size:'..g)
+        local largest, pending = tonumber(state[1]), state[2]
+        if largest > budget and #result > 2 then break end
         local count = math.min(limit,math.max(1,math.floor(budget/largest)))
-        local pending = redis.call('HGET',meta,'lease:'..g)
         if pending then
             -- Replay one partition alone: a failing device cannot repeatedly
             -- roll back unrelated partitions that shared its original claim.
             if #result > 2 then break end
-            count = tonumber(redis.call('HGET',meta,'size:'..g))
+            count = tonumber(state[3])
+            replay = true
         end
         local reply = redis.call('XREADGROUP','GROUP',g,'lane','COUNT',count,'STREAMS',key,pending and '0' or '>')
         if not reply or #reply[1][2] == 0 then error('partition ready index mismatch') end
@@ -203,59 +207,75 @@ if op == 'claim' then
         local last = rows[#rows]
         redis.call('HSET',meta,'lease:'..g,token,'end:'..g,last[1],'size:'..g,#rows,'offset:'..g,last[2][4])
         redis.call('ZADD',q,now+lease,p)
-        if not pending then redis.call('HINCRBY',root,'pending',#rows) else redis.call('HINCRBY',root,'replays',#rows) end
+        claimed = claimed + #rows
         result[#result+1] = {p,rows}
         budget = budget-largest*#rows
         limit = math.max(0,limit-#rows)
         if pending then break end
     end
+    redis.call('HINCRBY',root,replay and 'replays' or 'pending',claimed)
     if #due > #result-2 then wake(g) end
     return result
 end
 if op ~= 'ack' and op ~= 'retry' then error('unknown operation') end
 local token = ARGV[4]
-local batches = {}
+local batches, seen = {}, {}
+local fields = {'lease:'..g,'size:'..g,'end:'..g,'offset:'..g,'tail','released','bytes'}
+for _,name in ipairs(groups) do fields[#fields+1] = 'bytes:'..name end
 for i=5,#ARGV do
     local p = integer(ARGV[i],0,255)
+    if seen[p] then error('duplicate partition') end
+    seen[p] = true
     local key = stream(v,p)
     local meta = key..':meta'
-    if redis.call('HGET',meta,'lease:'..g) ~= token or tonumber(redis.call('ZSCORE',q,p) or '0') <= now then return 0 end
-    local count = tonumber(redis.call('HGET',meta,'size:'..g))
-    local last = redis.call('HGET',meta,'end:'..g)
-    local pending = redis.call('XPENDING',key,g,'-',last,count)
-    if #pending ~= count or pending[count][1] ~= last then error('partition PEL mismatch') end
-    batches[#batches+1] = {p=p,key=key,meta=meta,last=last,pending=pending}
+    local state = redis.call('HMGET',meta,unpack(fields))
+    if state[1] ~= token or tonumber(redis.call('ZSCORE',q,p) or '0') <= now then return 0 end
+    local count, last = tonumber(state[2]),state[3]
+    local batch = {p=p,key=key,meta=meta,last=last,state=state}
+    if op == 'ack' then
+        local pending = redis.call('XPENDING',key,g,'-',last,count)
+        if #pending ~= count or pending[count][1] ~= last then error('partition PEL mismatch') end
+        batch.ids = {}
+        for j,row in ipairs(pending) do batch.ids[j] = row[1] end
+    end
+    batches[#batches+1] = batch
 end
+local acknowledged, trimmed, freed = 0, 0, 0
 for _,batch in ipairs(batches) do
     local key, meta, p = batch.key,batch.meta,batch.p
     if op == 'retry' then
         redis.call('ZADD',q,now+250,p)
         redis.call('HSET',meta,'lease:'..g,'retry')
     else
-        local ids = {}
-        for _,row in ipairs(batch.pending) do ids[#ids+1] = row[1] end
-        redis.call('XACK',key,g,unpack(ids))
-        redis.call('HINCRBY',root,'pending',-#ids)
-        local offset = redis.call('HGET',meta,'offset:'..g)
+        redis.call('XACK',key,g,unpack(batch.ids))
+        acknowledged = acknowledged + #batch.ids
+        local state = batch.state
+        local offset = state[4]
         redis.call('HSET',meta,'ack:'..g,batch.last,'bytes:'..g,offset)
         redis.call('HDEL',meta,'lease:'..g,'end:'..g,'size:'..g,'offset:'..g)
-        if redis.call('HGET',meta,'tail') == batch.last then redis.call('ZREM',q,p)
+        if state[5] == batch.last then redis.call('ZREM',q,p)
         else redis.call('ZADD',q,now,p) end
         -- Byte offsets strictly increase in stream order. Never trim past the
         -- slowest required group, including groups which have not read yet.
         local low, cut = tonumber(offset),batch.last
-        for _,name in ipairs(groups) do
-            local n = tonumber(redis.call('HGET',meta,'bytes:'..name) or '0')
-            if n < low then low,cut = n,redis.call('HGET',meta,'ack:'..name) end
+        local slowest
+        for i,name in ipairs(groups) do
+            local n = tonumber(state[7+i] or '0')
+            if name ~= g and n < low then low,slowest = n,name end
         end
-        local released = tonumber(redis.call('HGET',meta,'released') or '0')
+        local released = tonumber(state[6] or '0')
         if low > released then
-            local removed = redis.call('XTRIM',key,'MINID',cut) + redis.call('XDEL',key,cut)
-            redis.call('HINCRBY',root,'entries',-removed)
-            redis.call('HINCRBY',root,'bytes',released-low)
+            if slowest then cut = redis.call('HGET',meta,'ack:'..slowest) end
+            trimmed = trimmed + redis.call('XTRIM',key,'MINID',cut) + redis.call('XDEL',key,cut)
+            freed = freed + low - released
             redis.call('HSET',meta,'released',low)
-            if low == tonumber(redis.call('HGET',meta,'bytes')) then redis.call('HSET',meta,'largest',0) end
+            if low == tonumber(state[7]) then redis.call('HSET',meta,'largest',0) end
         end
     end
+end
+if acknowledged > 0 then redis.call('HINCRBY',root,'pending',-acknowledged) end
+if trimmed > 0 then
+    redis.call('HINCRBY',root,'entries',-trimmed)
+    redis.call('HINCRBY',root,'bytes',-freed)
 end
 return 1

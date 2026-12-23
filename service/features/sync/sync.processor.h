@@ -71,25 +71,30 @@ ruvia::task<void> refresh(Context& context) {
 
 // 返回批次中拥有启用规则的源设备；投影尚未就绪时先刷新。
 template <typename Context>
-ruvia::task<std::set<std::string, std::less<>>> activeSources(Context& context, const std::set<std::string, std::less<>>& deviceIds) {
+ruvia::task<std::set<std::string, std::less<>>> activeSources(Context& context, const std::set<std::string_view, std::less<>>& deviceIds) {
+    std::vector<std::string_view> membership;
+    membership.reserve(2 + deviceIds.size());
+    membership.insert(membership.end(), { "SMISMEMBER", kSourceDevicesKey });
+    membership.insert(membership.end(), deviceIds.begin(), deviceIds.end());
     for (int attempt = 0; attempt < 2; ++attempt) {
         auto pipeline = redis(context).pipeline();
         pipeline.exists(kReadyKey);
-        for (const auto& deviceId : deviceIds) {
-            pipeline.sis_member(kSourceDevicesKey, deviceId);
-        }
-        const auto replies = co_await std::move(pipeline).template exec_each<bool>();
-        if (!replies.front()) {
+        pipeline.command(membership);
+        const auto replies = co_await std::move(pipeline).exec();
+        service::infra::redis::requirePipelineSuccess("read data sync metadata", replies);
+        if (!replies.front().integer()) {
             co_await refresh(context);
             continue;
         }
+        if (!replies[1].is_array() || replies[1].array().size() != deviceIds.size()) {
+            service::infra::redis::throwReplyError("read data sync membership", replies[1]);
+        }
         std::set<std::string, std::less<>> active;
-        std::size_t index = 1;
-        for (const auto& deviceId : deviceIds) {
-            if (replies[index]) {
-                active.insert(deviceId);
+        std::size_t index = 0;
+        for (const auto deviceId : deviceIds) {
+            if (replies[1].array()[index++].integer()) {
+                active.emplace(deviceId);
             }
-            ++index;
         }
         co_return active;
     }

@@ -26,12 +26,18 @@ SessionRuntime::SessionRuntime(ruvia::redis_executor redis, common::UuidV7State&
       routes_(redis_, uuidState_, identity_, workerInstanceId, connections_, [this](std::string_view id, std::string reason) {
           tcp_.close(id, std::move(reason));
       }),
-      packets_(identity_.index, engine_, connections_, routes_.index()), commands_(redis_, uuidState_, identity_, group_, consumer, message::deadLetterStream(identity_.index, identity_.instanceId)), derived_(redis_, uuidState_, identity_, worker_, scope), ingress_(lanes_, [this](IngressPacket packet) {
+      packets_(identity_.index, engine_, connections_, routes_.index()), commands_(redis_, uuidState_, identity_, group_, consumer, message::deadLetterStream(identity_.index, identity_.instanceId)), derived_(redis_, uuidState_, identity_, worker_, scope, [this](const message::ParsedDeviceMessage& sample, std::uint64_t epoch, std::string_view reason) {
+          LOG_ERROR << "[Collector] poll_publication_failed: connection_id=" << sample.connectionId << " device_id=" << sample.deviceId << " acquisition_id=" << sample.acquisitionId << " " << reason;
+          if (connections_.live(sample.connectionId, epoch)) {
+              tcp_.close(sample.connectionId, "poll_publication_failed");
+          }
+      }),
+      ingress_(lanes_, [this](IngressPacket packet) {
           return consumeIngress(std::move(packet));
       },
-                                                                                                                                                                                                                                                                         [this](IngressQueue::ConnectionEvent event) {
-                                                                                                                                                                                                                                                                             return consumeConnectionEvent(std::move(event));
-                                                                                                                                                                                                                                                                         }),
+               [this](IngressQueue::ConnectionEvent event) {
+                   return consumeConnectionEvent(std::move(event));
+               }),
       deadlines_(scheduler, ingress_, [this](std::string id, std::uint64_t token) {
           return protocolDue(std::move(id), token);
       },
@@ -44,6 +50,20 @@ void SessionRuntime::stop() noexcept {
     ingress_.stop();
     deadlines_.stop();
     routes_.stop();
+}
+
+ruvia::task<void> SessionRuntime::join() {
+    std::exception_ptr failure;
+    try {
+        co_await lanes_.join();
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    // 所有生产者均已退出；业务 scope 此时仍可完成 Redis 提交。
+    co_await derived_.flushPolls();
+    if (failure) {
+        std::rethrow_exception(failure);
+    }
 }
 
 auto SessionRuntime::protocols() -> ProtocolSessionFactoryRegistry {
@@ -87,7 +107,8 @@ ruvia::task<void> SessionRuntime::refresh(const RuntimeReconcilePlan& plan) {
 }
 
 ruvia::task<void> SessionRuntime::refreshClient(std::string connectionId) {
-    // 旧代次的协议动作全部结束后才替换会话，且在首次挂起之前同步切换 TCP 代次。
+    // 等待旧代次最后一批样本，再检查网络状态并同步切换 TCP 代次。
+    co_await derived_.flushPolls(connectionId);
     if (!connections_.network(connectionId)) {
         co_return;
     }
@@ -100,6 +121,7 @@ ruvia::task<void> SessionRuntime::refreshClient(std::string connectionId) {
     deadlines_.refresh(connectionId);
     co_await routes_.refresh(*refresh);
     co_await applyActions(connectionId, refresh->retiredEpoch, std::move(refresh->retiredActions));
+    debugPolls_.erase(connectionId);
     co_await finishDebugResponse(connectionId, refresh->retiredEpoch, false, "configuration_reloaded");
     co_await failPendingForConnection(connectionId, "configuration_reloaded");
     co_await applyActions(connectionId, refresh->sessionEpoch, std::move(refresh->startedActions));
@@ -188,6 +210,7 @@ ruvia::task<void> SessionRuntime::dispatch(const std::string& stream, const mess
 }
 
 ruvia::task<void> SessionRuntime::dispatchTarget(const std::string& stream, const std::string& entryId, const message::ProtocolTask& task, bool high, const std::string& connectionId) {
+    co_await derived_.flushPolls(connectionId);
     const auto makeCommand = [&](std::string id) {
         return ProtocolCommand{
             .id = std::move(id),
@@ -282,6 +305,7 @@ auto SessionRuntime::consumeConnectionEvent(IngressQueue::ConnectionEvent event)
             }
             co_await applyActions(connectionId, event.info.sessionEpoch, std::move(actions));
         } else if (connections_.session(connectionId) == event.info.sessionEpoch) {
+            co_await derived_.flushPolls(connectionId);
             auto actions = engine_.disconnected(connectionId, event.reason);
             // 断开需先摘除路由，再等待可能耗时的命令终结通知。
             co_await finishDebugResponse(connectionId, event.info.sessionEpoch, false, event.reason);
@@ -301,6 +325,9 @@ auto SessionRuntime::consumeConnectionEvent(IngressQueue::ConnectionEvent event)
         if (event.connected) {
             tcp_.close(connectionId, "connection_event_failed");
         }
+    }
+    if (!event.connected && !connections_.session(connectionId)) {
+        debugPolls_.erase(connectionId);
     }
 }
 
@@ -333,6 +360,7 @@ auto SessionRuntime::consumeIngress(IngressPacket packet) -> ruvia::task<void> {
         // 完整解析帧在 PublishParsed 中记录；同一网络读取不能再记录一遍。
         // 非完整帧（包括分片、握手和解析失败）仍保留传输层原文。
         if (engine_.snapshot()->isDebugLink(packet.linkId)) {
+            co_await derived_.flushPolls(packet.connectionId);
             const bool completeFrame = std::any_of(actions.begin(), actions.end(), [&](const auto& action) {
                 return (action.kind == ProtocolActionKind::PublishParsed ||
                         action.kind == ProtocolActionKind::ObserveParsed) &&
@@ -385,9 +413,27 @@ ruvia::task<void> SessionRuntime::applyActions(std::string connectionId, std::ui
     if (auto* session = dynamic_cast<mqtt::Session*>(engine_.session(connectionId)); session && session->hasChanges() && !co_await checkpointMqtt(connectionId, sessionEpoch)) {
         co_return;
     }
+    const auto* network = connections_.network(connectionId);
+    const bool debug = network && engine_.snapshot()->isDebugLink(network->linkId);
+    const bool independent = network && network->sessionEpoch == sessionEpoch && !stopping_ && !debug && !debugPolls_.contains(connectionId) &&
+        std::ranges::none_of(actions, [](const auto& action) {
+                                 return !action.commandId.empty() || action.publicationToken != 0 ||
+                                     action.kind == ProtocolActionKind::Close || action.kind == ProtocolActionKind::BindDevice ||
+                                     (action.kind == ProtocolActionKind::PublishParsed && !action.acquisitionSummary);
+                             });
+    if (!independent) {
+        co_await derived_.flushPolls(connectionId);
+    }
     for (auto& action : actions) {
         if (action.connectionId.empty()) {
             action.connectionId = connectionId;
+        }
+        if (action.commandId.empty() && !action.acquisitionId.empty() && !action.deviceId.empty() &&
+            (action.kind == ProtocolActionKind::Send || action.kind == ProtocolActionKind::ObserveParsed)) {
+            const auto* current = connections_.network(connectionId);
+            if (engine_.snapshot()->isDebugLink(current ? current->linkId : action.parsed.linkId)) {
+                debugPolls_[connectionId].insert_or_assign(action.deviceId, action.acquisitionId);
+            }
         }
         if (action.responseSuccess.has_value()) {
             const auto failure = std::find_if(actions.begin(), actions.end(), [](const auto& value) {
@@ -396,9 +442,21 @@ ruvia::task<void> SessionRuntime::applyActions(std::string connectionId, std::ui
             co_await finishDebugResponse(action.connectionId, sessionEpoch, *action.responseSuccess, failure == actions.end() ? std::string_view{} : std::string_view(failure->reason));
         }
         switch (action.kind) {
-            case ProtocolActionKind::FinishAcquisition:
-                co_await CollectorPacketProcessor::completeAcquisition(redis_, identity_.channels, action);
+            case ProtocolActionKind::FinishAcquisition: {
+                bool recorded = false;
+                if (const auto polls = debugPolls_.find(connectionId); polls != debugPolls_.end()) {
+                    recorded = std::erase_if(polls->second, [&](const auto& device) {
+                                   return device.second == action.acquisitionId;
+                               }) != 0;
+                    if (polls->second.empty()) {
+                        debugPolls_.erase(polls);
+                    }
+                }
+                if (!action.acquisitionSummary || debug || recorded) {
+                    co_await CollectorPacketProcessor::completeAcquisition(redis_, identity_.channels, action);
+                }
                 break;
+            }
             case ProtocolActionKind::Send:
                 co_await sendDirect(
                     action.connectionId,
@@ -447,6 +505,9 @@ ruvia::task<void> SessionRuntime::applyActions(std::string connectionId, std::ui
                     break;
                 }
                 packets_.parsed(action.parsed, sessionEpoch);
+                if (independent && derived_.trySubmitPoll(action, sessionEpoch)) {
+                    break;
+                }
                 if (const auto outcome = co_await derived_.append(action.parsed, action.parsed.protocol == "MQTT" && action.publicationToken != 0); outcome.revision != 0) {
                     deadlines_.scheduleDerived(action.parsed.deviceId, action.connectionId, outcome.revision, outcome.nextDeadline);
                 }

@@ -42,7 +42,7 @@ class TelemetryIngestRuntime final {
         std::string_view name;
     };
 
-    static constexpr std::array<Route, 3> kRoutes{ { { Consumer::History, "history" }, { Consumer::Latest, "latest" }, { Consumer::Delivery, "delivery" } } };
+    static constexpr std::array<Route, 2> kRoutes{ { { Consumer::History, "history" }, { Consumer::Latest, "latest" } } };
 
     ruvia::task<void> consume(ruvia::web_worker_context& context, const Route& route, infra::StartupSignal& ready, ruvia::stop_token stop);
 

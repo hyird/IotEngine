@@ -19,8 +19,93 @@ namespace {
 RUVIA_MODEL(DeviceState, RUVIA_REQUIRED_FIELD(state, ruvia::model_string), RUVIA_REQUIRED_FIELD(reason, ruvia::model_string), RUVIA_OPTIONAL_FIELD(lastReportAt, std::int64_t, RUVIA_NULLABLE, RUVIA_EMIT_NULL), RUVIA_OPTIONAL_FIELD(onlineUntil, std::int64_t, RUVIA_NULLABLE, RUVIA_EMIT_NULL), RUVIA_OPTIONAL_FIELD(updatedAt, std::int64_t, RUVIA_NULLABLE, RUVIA_EMIT_NULL));
 
 using message::telemetry::LatestPoint;
-RUVIA_MODEL(PointUpdate, RUVIA_REQUIRED_FIELD(point, LatestPoint), RUVIA_OPTIONAL_FIELD(derived, bool), RUVIA_OPTIONAL_FIELD(valueText, ruvia::model_string));
-RUVIA_MODEL(PointUpdates, RUVIA_REQUIRED_FIELD(values, ruvia::model_map<PointUpdate>));
+// Private Lua patch: raw string/bool, exact text, name, type, unit, quality,
+// derived and hidden. Omit common defaults instead of sending a LatestPoint.
+RUVIA_MODEL(PointUpdate, RUVIA_OPTIONAL_FIELD(v, ruvia::json_value), RUVIA_OPTIONAL_FIELD(x, ruvia::model_string), RUVIA_OPTIONAL_FIELD(n, ruvia::model_string), RUVIA_OPTIONAL_FIELD(t, ruvia::model_string), RUVIA_OPTIONAL_FIELD(u, ruvia::model_string), RUVIA_OPTIONAL_FIELD(q, ruvia::model_string), RUVIA_OPTIONAL_FIELD(d, bool), RUVIA_OPTIONAL_FIELD(h, bool));
+
+PointUpdate pointUpdate(message::telemetry::ReportedPoint& sample) {
+    PointUpdate update;
+    if (auto name = std::move(sample).take<"name">()) {
+        update.set<"n">(std::move(*name));
+    }
+    if (auto type = std::move(sample).take<"dataType">()) {
+        update.set<"t">(std::move(*type));
+    }
+    if (auto unit = std::move(sample).take<"unit">()) {
+        update.set<"u">(std::move(*unit));
+    }
+    if (auto quality = std::move(sample).take<"quality">(); quality && quality->view() != "good") {
+        update.set<"q">(std::move(*quality));
+    }
+    if (!sample.get<"visible">().value_or(true)) {
+        update.set<"h">(true);
+    }
+    const bool derived = sample.get<"derived">().value_or(false);
+    if (derived) {
+        update.set<"d">(true);
+    }
+    // Keep numeric text out of Lua's double conversion. Derived BOOL points
+    // still need the raw boolean when the configured type overrides the wire.
+    if (auto value = std::move(sample).take<"value">()) {
+        if (derived) {
+            if (auto text = std::move(sample).take<"value_text">()) {
+                update.set<"x">(std::move(*text));
+            }
+        }
+        if (value->is_number() || value->is_object() || value->is_array()) {
+            if (!update.get<"x">()) {
+                update.set<"x">(value->view());
+            }
+        } else {
+            update.set<"v">(std::move(*value));
+        }
+    }
+    return update;
+}
+
+constexpr std::size_t kReportsPerScript = 16;
+constexpr std::size_t kPointsPerScript = 128;
+constexpr std::size_t kPayloadBytesPerScript = 64 * 1024;
+
+struct Report {
+    const message::ParsedDeviceMessage* message;
+    std::string observed;
+    std::string window;
+    std::string points;
+};
+
+struct UpdateBatch {
+    std::size_t begin;
+    std::size_t count = 0;
+    std::size_t points = 0;
+    std::size_t bytes = 0;
+};
+
+void appendReport(const message::ParsedDeviceMessage& input, std::vector<Report>& reports, std::vector<UpdateBatch>& batches) {
+    auto report = ruvia::parse_json<message::telemetry::ReportedValues>(input.valuesJson).value();
+    std::string payload = "[";
+    payload.reserve(std::min(input.valuesJson.size(), kPayloadBytesPerScript));
+    std::size_t count = 0;
+    for (auto& entry : report.ensure<"values">()) {
+        if (count++) {
+            payload.push_back(',');
+        }
+        ruvia::append_json(payload, static_cast<const ruvia::model_string&>(entry.key_));
+        payload.push_back(',');
+        ruvia::append_json(payload, pointUpdate(entry.value_));
+    }
+    payload.push_back(']');
+    // One report is one atomic projection, even when it exceeds the batching
+    // budget. Empty reports still advance freshness.
+    if (batches.empty() || batches.back().count == kReportsPerScript || batches.back().points + count > kPointsPerScript || batches.back().bytes + payload.size() > kPayloadBytesPerScript) {
+        batches.push_back({ reports.size() });
+    }
+    auto& batch = batches.back();
+    ++batch.count;
+    batch.points += count;
+    batch.bytes += payload.size();
+    reports.push_back({ &input, std::to_string(input.observedAtMs), std::to_string(input.onlineWindowMs), std::move(payload) });
+}
 
 std::string metadataJson(const persistence::PointMetadata& row, std::string_view existing) {
     auto point = ruvia::from_entity<LatestPoint>(row);
@@ -52,47 +137,47 @@ std::string metadataJson(const persistence::PointMetadata& row, std::string_view
 
 } // namespace
 
-std::string pointUpdatesJson(std::string_view valuesJson) {
-    auto report = ruvia::parse_json<message::telemetry::ReportedValues>(valuesJson).value();
-    PointUpdates result;
-    auto& updates = result.ensure<"values">();
-    auto& values = report.ensure<"values">();
-    updates.reserve(values.size());
-    for (auto& entry : values) {
-        auto& sample = entry.value_;
-        auto& update = updates.insert_or_assign(entry.key_.view(), PointUpdate{});
-        auto& point = update.ensure<"point">();
-        if (auto name = std::move(sample).take<"name">()) {
-            point.set<"name">(std::move(*name));
+ruvia::task<void> update(const ruvia::redis_executor& redis, const message::RedisChannelScope& scope, const std::vector<message::ParsedDeviceMessage>& messages) {
+    if (messages.empty()) {
+        co_return;
+    }
+    std::vector<Report> reports;
+    std::vector<UpdateBatch> batches;
+    reports.reserve(messages.size());
+    batches.reserve((messages.size() + kReportsPerScript - 1) / kReportsPerScript);
+    for (const auto& input : messages) {
+        appendReport(input, reports, batches);
+    }
+    static const ruvia::redis_script script{ persistence::kUpdateLatestScript };
+    const auto wake = message::wake::channel(scope, message::wake::kFreshness);
+    const std::string_view keys[]{ kOnlineDeadlinesBase, wake };
+    const auto replies = co_await infra::redis::evalShaPipeline(redis, script, "device latest update", batches.size(), [&](auto& pipeline, std::string_view sha, std::size_t index) {
+        const auto& batch = batches[index];
+        std::array<std::string_view, kReportsPerScript * 8> args;
+        auto out = args.begin();
+        for (const auto& report : std::span(reports).subspan(batch.begin, batch.count)) {
+            const auto& input = *report.message;
+            const std::string_view fields[]{ input.deviceId, input.deviceCode, input.protocol, report.observed, input.source, report.window, input.sequence, report.points };
+            out = std::ranges::copy(fields, out).out;
         }
-        if (auto type = std::move(sample).take<"dataType">()) {
-            point.set<"dataType">(std::move(*type));
-        }
-        if (auto unit = std::move(sample).take<"unit">()) {
-            point.set<"unit">(std::move(*unit));
-        }
-        point.set<"visible">(sample.get<"visible">().value_or(true))
-            .set<"quality">(std::move(sample).take<"quality">().value_or(ruvia::model_string("good")));
-        const bool derived = sample.get<"derived">().value_or(false);
-        if (derived) {
-            update.set<"derived">(true);
-        }
-        // cjson 会把所有 JSON 数字转换成 double；显示文本必须在进入 Lua 前确定。
-        if (auto value = std::move(sample).take<"value">()) {
-            auto text = std::move(sample).take<"value_text">();
-            if (derived && text) {
-                update.set<"valueText">(std::move(*text));
-            }
-            if (value->is_number() || value->is_object() || value->is_array()) {
-                if (!update.get<"valueText">()) {
-                    update.set<"valueText">(value->view());
-                }
-            } else {
-                point.set<"value">(std::move(*value));
+        pipeline.eval_sha(sha, keys, std::span(args.begin(), out));
+    });
+    std::vector<std::string_view> touched;
+    touched.reserve(messages.size());
+    for (std::size_t i = 0; i < batches.size(); ++i) {
+        const auto& batch = batches[i];
+        const auto mask = replies[i].integer();
+        for (std::size_t j = 0; j < batch.count; ++j) {
+            if (mask & (1LL << j)) {
+                touched.push_back(reports[batch.begin + j].message->deviceId);
             }
         }
     }
-    return ruvia::to_json(result);
+    if (!touched.empty()) {
+        std::ranges::sort(touched);
+        const std::vector<std::string> ids(touched.begin(), std::ranges::unique(touched).begin());
+        co_await publishRealtimeChange(redis, scope, ids);
+    }
 }
 
 std::string stateJson(std::string_view state, std::string_view reason, std::string_view lastReport, std::string_view onlineUntil, std::string_view updatedAt) {

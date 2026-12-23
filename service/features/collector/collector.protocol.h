@@ -96,7 +96,7 @@ class AcquisitionCycle final {
             actions.push_back(std::move(result));
         }
         if (started_ || collected_) {
-            actions.push_back({ .kind = ProtocolActionKind::FinishAcquisition, .reason = failed_ ? (collected_ ? "partial" : "failed") : "success", .acquisitionId = id_ });
+            actions.push_back({ .kind = ProtocolActionKind::FinishAcquisition, .reason = failed_ ? (collected_ ? "partial" : "failed") : "success", .acquisitionId = id_, .acquisitionSummary = true });
         }
         id_.clear();
         collected_.reset();

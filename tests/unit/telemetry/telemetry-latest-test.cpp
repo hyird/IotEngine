@@ -206,6 +206,96 @@ ruvia::task<void> verifyLatest(const ruvia::redis_executor& redis) {
     require(flag.get<"value">()->view() == R"("0")" && flag.get<"visible">() == false && flag.get<"access">()->view() == "rw" && flag.get<"sort">() == 4, "a report overrode configured visibility, access or BOOL type");
     require(!(co_await redis.hget(latestKey, "removed")), "report restored an unconfigured point");
 
+    // Repeated partial reports must merge in order, even when an older
+    // observation contributes only a point absent from a newer report.
+    const auto runtimeKey = service::message::telemetry::runtimeKey("device-a");
+    (void)co_await redis.command("PEXPIRE", latestKey, "60000");
+    (void)co_await redis.command("PEXPIRE", runtimeKey, "60000");
+    auto next = report("device-a", now + 10);
+    next.valuesJson = R"({"values":{"counter":{"value":77,"name":"A","unit":"m"},"switch":{"value":true}}})";
+    auto older = report("device-a", now + 9);
+    older.valuesJson = R"({"values":{"counter":{"value":33},"level":{"value":55}}})";
+    auto newest = report("device-a", now + 11);
+    newest.valuesJson = R"({"values":{"counter":{"value":88},"switch":{"value":"false"}}})";
+    co_await latest::update(redis, kChannels, { next, older, newest });
+    co_await expectMessage(subscription, channel, "device-a");
+    const auto merged = ruvia::parse_json<service::message::telemetry::LatestPoint>(co_await field(redis, latestKey, "counter")).value();
+    require(merged.get<"value">()->view() == R"("88")" && merged.get<"name">()->view() == "A" && merged.get<"unit">()->view() == "m", "partial update lost earlier metadata");
+    const auto late = ruvia::parse_json<service::message::telemetry::LatestPoint>(co_await field(redis, latestKey, "level")).value();
+    require(late.get<"value">()->view() == R"("55")" && late.get<"observedAt">() == now + 9 && (co_await field(redis, runtimeKey, "last_report_at_ms")) == std::to_string(now + 11), "late point missing or device freshness regressed");
+    require((co_await redis.command<std::int64_t>("PTTL", latestKey)) > 0 && (co_await redis.command<std::int64_t>("PTTL", runtimeKey)) > 0, "projection replaced hash TTLs");
+
+    // Revoke a previously active field and change another one's metadata.
+    (void)co_await redis.hset(latestKey, "_element_ids", R"({"level":true,"switch":true})", "switch", R"({"visible":false,"access":"ro","dataType":"BOOL","sort":7})");
+    const auto before = co_await field(redis, latestKey, "counter");
+    auto refreshed = report("device-a", now + 12);
+    refreshed.valuesJson = R"({"values":{"counter":{"value":99},"switch":{"value":true,"visible":true},"level":{"value":"a\"b","unit":"cm","name":"quoted \"name\""}}})";
+    co_await latest::update(redis, kChannels, { refreshed, newest });
+    co_await expectMessage(subscription, channel, "device-a");
+    const auto changed = ruvia::parse_json<service::message::telemetry::LatestPoint>(co_await field(redis, latestKey, "switch")).value();
+    require(changed.get<"access">()->view() == "ro" && changed.get<"visible">() == false && changed.get<"value">()->view() == R"("1")" && changed.get<"sort">() == 7, "report restored revoked access or stale BOOL metadata");
+    require((co_await field(redis, latestKey, "counter")) == before, "removed field was updated after revocation");
+    auto escaped = report("device-a", now + 13);
+    escaped.valuesJson = R"({"values":{"level":{"value":"new"}}})";
+    co_await latest::update(redis, kChannels, { escaped });
+    co_await expectMessage(subscription, channel, "device-a");
+    const auto text = ruvia::parse_json<service::message::telemetry::LatestPoint>(co_await field(redis, latestKey, "level")).value();
+    require(text.get<"name">()->view() == "quoted \"name\"" && text.get<"unit">()->view() == "cm" && text.get<"value">()->view() == R"("new")", "escaped metadata was dropped on the next observation");
+
+    // A wide report and following partial reports exceed one script. A single
+    // publication must cover all slices and both ends of the ordered input.
+    auto wideReport = report("device-b", now + 20);
+    wideReport.valuesJson = R"({"values":{)";
+    for (int i = 0; i != 300; ++i) {
+        if (i) {
+            wideReport.valuesJson += ',';
+        }
+        wideReport.valuesJson += "\"p" + std::to_string(i) + "\":{\"value\":" + std::to_string(i) + "}";
+    }
+    wideReport.valuesJson += "}}";
+    std::vector<service::message::ParsedDeviceMessage> reports;
+    reports.push_back(std::move(wideReport));
+    for (int i = 0; i != 40; ++i) {
+        auto item = report("device-b", now + 19);
+        item.valuesJson = R"({"values":{"p0":{"value":-1},"other":{"value":)" + std::to_string(i) + "}}}";
+        item.sequence = service::telemetry::contract::streamSequence("1700000000010-" + std::to_string(i));
+        reports.push_back(std::move(item));
+    }
+    reports.push_back(report("device-a", now + 21));
+    co_await latest::update(redis, kChannels, reports);
+    co_await expectMessage(subscription, channel, "device-a,device-b");
+    co_await expectQuiet(redis, subscription, channel);
+    const auto bKey = service::message::telemetry::latestKey("device-b");
+    for (const auto& [name, expected] : std::vector<std::pair<std::string, std::string>>{ { "p0", "0" }, { "p299", "299" }, { "other", "39" } }) {
+        const auto point = ruvia::parse_json<service::message::telemetry::LatestPoint>(co_await field(redis, bKey, name)).value();
+        require(service::message::telemetry::latestPointText(point) == expected, "wide or out-of-order report lost a field");
+    }
+
+    auto large = report("device-b", now + 22);
+    const std::string data(36000, 'x');
+    large.valuesJson = R"({"values":{"first":{"value":")" + data + R"("},"second":{"value":")" + data + R"("},"_element_ids":{"value":"bad"}}})";
+    co_await latest::update(redis, kChannels, { large });
+    co_await expectMessage(subscription, channel, "device-b");
+    for (const auto* id : { "first", "second" }) {
+        const auto point = ruvia::parse_json<service::message::telemetry::LatestPoint>(co_await field(redis, bKey, id)).value();
+        require(service::message::telemetry::latestPointText(point) == data, "large point was truncated in the latest projection");
+    }
+    require(!(co_await redis.hget(bKey, "_element_ids")), "a data field replaced the projection directory");
+
+    // A wrong key type anywhere in a script must fail before its first write.
+    const auto bRuntime = service::message::telemetry::runtimeKey("device-b");
+    const auto saved = co_await field(redis, bRuntime, "last_report_at_ms");
+    (void)co_await redis.hset(service::message::telemetry::runtimeKey("device-c"), "device_id", "device-c");
+    (void)co_await redis.set(service::message::telemetry::latestKey("device-c"), "wrong-type");
+    bool failed = false;
+    try {
+        co_await latest::update(redis, kChannels, { report("device-b", now + 50), report("device-c", now + 51) });
+    } catch (const ruvia::redis_error& error) {
+        failed = error.code() == ruvia::backend_error_code::command_failed;
+    }
+    require(failed && (co_await field(redis, bRuntime, "last_report_at_ms")) == saved, "invalid latest hash partially committed a batch");
+    co_await expectQuiet(redis, subscription, channel);
+
     // Due online deadline: claim, mark stale and publish the expired id once.
     (void)co_await redis.hset(service::message::telemetry::runtimeKey("device-a"), "online_until_ms", "1");
     (void)co_await redis.zadd(latest::onlineDeadlinesKey(), 1.0, "device-a");

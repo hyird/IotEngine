@@ -10,6 +10,7 @@
 #include <string_view>
 #include <tuple>
 #include <utility>
+#include <vector>
 
 #include <ruvia/event_loop_ref.h>
 #include <ruvia/redis_executor.h>
@@ -33,6 +34,7 @@
 #include "service/features/live/live.processor.h"
 #include "service/features/telemetry/latest/latest.processor.h"
 #include "service/infra/redis/consumer_notifications.h"
+#include "service/infra/redis/partition_log.h"
 #include "service/infra/redis/streams.h"
 #include "service/infra/worker/wake.h"
 #include "service/modules/device/device.entity.h"
@@ -112,7 +114,7 @@ ruvia::task<void> seedRoute(const ruvia::redis_executor& redis, std::string_view
     (void)co_await command(redis, { "SET", owner, instance, "PX", "5000" });
 }
 
-ruvia::task<void> verifyMqttRecovery(const ruvia::redis_executor& redis, const ruvia::worker_ref& worker) {
+ruvia::task<void> verifyMqttRecovery(const ruvia::redis_executor& redis) {
     using namespace service::collector;
     mqtt::SessionOwner owner{ "link", "broker", "worker-a", "client-a" };
     require(co_await ownership::retainTarget(redis, owner.linkId, owner.targetId, owner.token), "MQTT target not acquired");
@@ -133,17 +135,91 @@ ruvia::task<void> verifyMqttRecovery(const ruvia::redis_executor& redis, const r
     mqtt::SessionChanges completed{ false, { { "r7", "" } } };
     co_await mqtt::commitSession(redis, replacement, std::move(completed));
     require(!(co_await mqtt::loadSession(redis, replacement)).contains("r7"), "completed MQTT delivery stayed in flight");
+}
+
+ruvia::task<void> verifySamplePublication(const ruvia::redis_executor& redis, const ruvia::worker_ref& worker) {
+    using namespace service::collector;
+    using service::message::telemetry::kJournal;
 
     service::common::UuidV7State uuid;
     const service::common::WorkerIdentity identity{ "instance", 0, 1, kChannels };
     co_await service::telemetry::initializeJournal(redis, kChannels);
     ruvia::task_group scope(worker);
-    CollectorDerivedProcessor collector(redis, uuid, identity, worker, scope);
+    std::vector<std::pair<std::string, std::uint64_t>> failed;
+    CollectorDerivedProcessor collector(redis, uuid, identity, worker, scope, [&](const auto& input, std::uint64_t epoch, std::string_view) {
+        failed.emplace_back(input.acquisitionId, epoch);
+    });
     service::message::ParsedDeviceMessage sample{ .acquisitionId = "replay", .messageId = "replay", .deviceId = "sensor", .protocol = "MQTT", .valuesJson = R"({"values":{}})" };
     (void)co_await collector.append(sample, true);
     (void)co_await collector.append(sample, true);
     require((co_await field(redis, service::message::telemetry::kJournal, "entries")) == "1", "replayed MQTT sample entered telemetry twice");
+    const auto poll = [](std::string id) {
+        ProtocolAction action;
+        action.acquisitionSummary = true;
+        action.parsed = { .acquisitionId = id, .messageId = id, .deviceId = "sensor", .protocol = "Modbus", .connectionId = "gateway", .source = "query", .valuesJson = R"({"values":{"a":{"value":12}}})" };
+        return action;
+    };
+
+    auto dependent = poll("command");
+    dependent.commandId = "command";
+    require(!collector.trySubmitPoll(dependent, 1), "control response bypassed persistence");
+    dependent.commandId.clear();
+    dependent.publicationToken = 1;
+    require(!collector.trySubmitPoll(dependent, 1), "ACK-dependent response bypassed persistence");
+    dependent.publicationToken = 0;
+    dependent.acquisitionSummary = false;
+    require(!collector.trySubmitPoll(dependent, 1), "non-poll sample bypassed persistence");
+    RuntimeSnapshot configured;
+    auto& sensor = configured.devices.emplace_back();
+    sensor.id = "sensor";
+    sensor.calculationConfig = R"({"registers":[{"id":"a"}],"derivedPoints":[{"id":"double","kind":"expression","valueType":"number","expression":"p * 2","inputs":[{"alias":"p","pointId":"a"}]}]})";
+    collector.reload(configured);
+    dependent.acquisitionSummary = true;
+    const bool deferredDerived = collector.trySubmitPoll(dependent, 1);
+    co_await collector.flushPolls();
+    require(!deferredDerived, "poll bypassed the configured derived state transition");
+    collector.reload({});
+
+    // 不让出 Worker，Redis 回执不可能先到。多个样本可连续推进，但必须在有界窗口处停下。
+    auto initial = poll("poll-0");
+    auto replacement = poll("replacement");
+    std::size_t accepted = collector.trySubmitPoll(initial, 1) ? 1 : 0;
+    const bool crossedEpoch = collector.trySubmitPoll(replacement, 2);
+    auto next = poll("poll-1");
+    while (accepted < 1024 && collector.trySubmitPoll(next, 1)) {
+        next = poll("poll-" + std::to_string(++accepted));
+    }
+    const bool retained = next.parsed.acquisitionId == "poll-" + std::to_string(accepted);
+    (void)co_await collector.append(next.parsed, false);
+    require(!crossedEpoch && replacement.parsed.acquisitionId == "replacement", "an old poll window absorbed a new session epoch");
+    require(accepted >= 2 && accepted < 1024 && retained, "poll window blocked the first successor, failed to apply backpressure or consumed a rejected sample");
+
+    const std::string_view keys[]{ kJournal };
+    const std::string_view args[]{ "claim", "history", "poll-reader", "256", "8" };
+    const auto reply = co_await redis.eval_script(service::infra::redis::partitionScript(), keys, args);
+    require(reply.is_array() && reply.array().size() == 3, "poll history was not available after the ordered barrier");
+    const auto& entries = reply.array()[2].array()[1].array();
+    require(entries.size() == accepted + 2, "a poll was lost or duplicated across the window boundary");
+    for (std::size_t index = 0; index <= accepted; ++index) {
+        const auto id = "poll-" + std::to_string(index);
+        const auto record = entries[index + 1].array()[1].array()[1].string();
+        const std::array marker{ service::message::StreamField{ "acquisition_id", id } };
+        require(record.find(service::infra::redis::packFields(marker)) != std::string_view::npos, "poll journal order changed across a batch boundary");
+    }
+
+    (void)co_await command(redis, { "RENAME", kJournal, "saved-poll-journal" });
+    (void)co_await redis.set(kJournal, "wrong-type");
+    auto first = poll("failed-1");
+    auto second = poll("failed-2");
+    const bool admitted = collector.trySubmitPoll(first, 7) && collector.trySubmitPoll(second, 7);
+    co_await collector.flushPolls();
+    (void)co_await command(redis, { "RENAME", "saved-poll-journal", kJournal });
+    require(admitted && failed == std::vector<std::pair<std::string, std::uint64_t>>{ { "failed-1", 7 }, { "failed-2", 7 } }, "failed Redis batch did not report every original acquisition and epoch");
+    auto recovered = poll("recovered");
+    const bool resumed = collector.trySubmitPoll(recovered, 8);
+    co_await collector.flushPolls("gateway");
     co_await scope.join();
+    require(resumed && failed.size() == 2 && (co_await field(redis, kJournal, "entries")) == std::to_string(accepted + 3), "drain or publication failure stranded the replacement session");
 }
 
 ruvia::task<void> verifyReadLease(const ruvia::redis_executor& redis, const ruvia::worker_ref& worker) {
@@ -725,7 +801,8 @@ ruvia::task<void> verifyRoutes(ruvia::event_loop_ref loop, ruvia::event_loop_ref
             co_await verifyConsumerRecovery(redis, worker);
             co_await verifyDatabaseNotifications(loop, configuration, redis);
             co_await verifyReadLease(redis, worker);
-            co_await verifyMqttRecovery(redis, worker);
+            co_await verifyMqttRecovery(redis);
+            co_await verifySamplePublication(redis, worker);
             auto presence = redis.subscription();
             co_await subscribe(presence, service::message::collector::presenceChannel(kChannels, kInstanceId));
             co_await verifyRouteIdentity(redis);

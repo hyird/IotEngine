@@ -52,7 +52,7 @@ class SessionRuntime final {
 
     void stop() noexcept;
 
-    [[nodiscard]] auto join() { return lanes_.join(); }
+    [[nodiscard]] ruvia::task<void> join();
 
     ruvia::task<void> releaseRoutes() { return routes_.releaseAll(); }
 
@@ -91,6 +91,8 @@ class SessionRuntime final {
     IngressQueue ingress_;
     SessionDeadlines deadlines_;
     std::map<std::string, EgressLogContext, std::less<>> debugPendingSends_;
+    // 运行中关闭调试仍须终结已经记录的轮次。每连接、每设备至多一个。
+    std::map<std::string, std::map<std::string, std::string, std::less<>>, std::less<>> debugPolls_;
     bool stopping_ = false;
 };
 
