@@ -79,7 +79,7 @@ ruvia::task<TransmissionReservation> CollectorCommandProcessor::reserveTransmiss
     const message::ProtocolTask& task,
     std::int64_t nowMs
 ) {
-    if (nowMs - task.createdAtMs >= 60000) {
+    if (task.createdAtMs <= nowMs - message::kCommandLifetimeMs) {
         co_return TransmissionReservation::Expired;
     }
     // 发送前的幂等认领锁：保留一天，避免同一命令被重复发送。

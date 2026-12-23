@@ -6,9 +6,9 @@
 #include <cstdint>
 #include <exception>
 #include <functional>
-#include <map>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -439,8 +439,8 @@ void applyLatestElements(Item& item, const ruvia::redis_value& reply) {
     }
 }
 
-template <typename Item>
-ruvia::task<void> fillLatest(service::middleware::RequestContext& c, const std::map<std::string, Item*, std::less<>>& items) {
+template <typename Items>
+ruvia::task<void> fillLatest(service::middleware::RequestContext& c, Items& items) {
     if (items.empty()) {
         co_return;
     }
@@ -449,40 +449,33 @@ ruvia::task<void> fillLatest(service::middleware::RequestContext& c, const std::
     const auto presence = service::message::collector::presenceChannel(scope, {});
     const std::array<std::string_view, 2> args{ service::message::collector::kLinkOwnerPrefix, presence };
 
-    struct ReplyBinding {
-        Item* item;
-        bool edgeTcp;
+    // 两次遍历同一组 DTO，流水线的回复与查询顺序一一对应，无需按 ID 建第二份索引。
+    const auto edgeTcp = [](const auto& item) {
+        const auto& transport = item.template get<"edgeTransport">();
+        return item.template get<"edgeNodeId">() && transport && transport->view() == "tcp";
     };
-
-    std::vector<ReplyBinding> bindings;
-    bindings.reserve(items.size());
-    for (const auto& [id, item] : items) {
-        if (!item->template get<"deviceCode">()) {
-            continue;
-        }
+    for (const auto& item : items) {
+        const auto id = item.template get<"id">()->view();
         // 原子核验连接租约与链路归属；读取不会延长租约，也不读取历史连接身份。
         const auto runtime = service::message::telemetry::runtimeKey(id);
         const auto connection = service::message::collector::connectionKey(id);
         const std::array<std::string_view, 2> keys{ runtime, connection };
         pipeline.eval(entities::kDeviceConnectionStateScript, keys, args);
         pipeline.hget_all(service::message::telemetry::latestKey(id));
-        const auto& node = item->template get<"edgeNodeId">();
-        const auto& transport = item->template get<"edgeTransport">();
-        const bool edgeTcp = node && transport && transport->view() == "tcp";
-        if (edgeTcp) {
-            pipeline.exists(service::message::edge::sessionKey(node->view()));
-            pipeline.hmget(service::message::edge::deviceStatusKey(node->view(), item->template get<"id">()->view()), "state", "reason", "client_count", "last_activity_at_ms");
+        if (edgeTcp(item)) {
+            const auto node = item.template get<"edgeNodeId">()->view();
+            pipeline.exists(service::message::edge::sessionKey(node));
+            pipeline.hmget(service::message::edge::deviceStatusKey(node, id), "state", "reason", "client_count", "last_activity_at_ms");
         }
-        bindings.push_back({ item, edgeTcp });
     }
     // 每台设备有两或四个异构回复。按槽降级，不能因单个键出错丢弃整批。
     const auto replies = co_await std::move(pipeline).exec();
     std::size_t index = 0;
-    for (const auto& [item, edgeTcp] : bindings) {
-        applyRuntime(*item, replies[index++]);
-        applyLatestElements(*item, replies[index++]);
-        if (edgeTcp) {
-            applyEdgeRuntime(*item, replies[index], replies[index + 1]);
+    for (auto& item : items) {
+        applyRuntime(item, replies[index++]);
+        applyLatestElements(item, replies[index++]);
+        if (edgeTcp(item)) {
+            applyEdgeRuntime(item, replies[index], replies[index + 1]);
             index += 2;
         }
     }
@@ -507,12 +500,10 @@ ruvia::task<DevicePageDataDto> DeviceQueryService::list(service::middleware::Req
     const auto rows = co_await queryBuilder.get_many<entities::DeviceDetails>();
     ruvia::model_boxed_array<DeviceItemDto> items{};
     items.reserve(rows.size());
-    std::map<std::string, DeviceItemDto*, std::less<>> itemsById;
     for (const auto& row : rows) {
-        auto& item = items.emplace_back(deviceItem(row, actor));
-        itemsById.emplace(row.get<"id">(), &item);
+        items.emplace_back(deviceItem(row, actor));
     }
-    co_await fillLatest(c, itemsById);
+    co_await fillLatest(c, items);
     result.set<"list">(std::move(items)).set<"total">(static_cast<std::int64_t>(rows.size()));
     co_return result;
 }
@@ -542,7 +533,6 @@ ruvia::task<DeviceRealtimePageDto> DeviceQueryService::realtime(service::middlew
     const auto rows = co_await queryBuilder.get_many<entities::DeviceRealtime>();
     ruvia::model_boxed_array<DeviceRealtimeDto> items{};
     items.reserve(rows.size());
-    std::map<std::string, DeviceRealtimeDto*, std::less<>> itemsById;
     for (const auto& row : rows) {
         const auto capabilities = DeviceAccessPolicy::capabilities(
             actor,
@@ -566,9 +556,8 @@ ruvia::task<DeviceRealtimePageDto> DeviceQueryService::realtime(service::middlew
         if (!row.is_null<"edge_transport">()) {
             item.set<"edgeTransport">(row.get<"edge_transport">());
         }
-        itemsById.emplace(row.get<"id">(), &item);
     }
-    co_await fillLatest(c, itemsById);
+    co_await fillLatest(c, items);
     // 网关不能用上一个 Collector 的缓存宣告 Modbus 就绪；Edge 串口等仍按遥测窗口判断。
     if (view == RealtimeView::ModbusGateway) {
         for (std::size_t i = 0; i < rows.size(); ++i) {
@@ -640,11 +629,11 @@ ruvia::task<DeviceItemDto> DeviceQueryService::load(service::middleware::Request
         service::common::fail(18001, "设备不存在", 404);
     }
     auto item = deviceItem(*row, actor, bindings);
-    std::map<std::string, DeviceItemDto*, std::less<>> itemById{ { std::string(id), &item } };
     if (auto io = co_await DeviceExternalIoService::load(db(c).repository<entities::ExternalIoSourceEntity>(), id)) {
         item.set<"externalIo">(std::move(*io));
     }
-    co_await fillLatest(c, itemById);
+    std::span items{ &item, 1 };
+    co_await fillLatest(c, items);
     co_return item;
 }
 

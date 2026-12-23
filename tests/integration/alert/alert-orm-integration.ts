@@ -12,13 +12,14 @@ import {
     until,
 } from '../../fixtures/integration/integration-helpers-fixture';
 import { openSnapshotSubscription } from '../../fixtures/live/sse-fixture';
+import { sharedChannel } from '../../fixtures/redis/redis_channel.fixture';
 
 const db = new Bun.SQL(databaseUrl);
 const streams: Awaited<ReturnType<typeof openSnapshotSubscription>>[] = [];
 const redis = new Bun.RedisClient(redisUrl);
 const admin = ADMIN_USER_ID;
 const deniedUser = crypto.randomUUID();
-const device = crypto.randomUUID();
+const [peerDevice, device] = [crypto.randomUUID(), crypto.randomUUID()].sort();
 const link = crypto.randomUUID();
 const model = crypto.randomUUID();
 const point = crypto.randomUUID();
@@ -50,24 +51,24 @@ async function snapshot(stream: Awaited<ReturnType<typeof subscribe>>, eventName
     return JSON.parse(event.data).data;
 }
 
-async function rule(suffix: string, condition: object) {
+async function rule(suffix: string, condition: object, deviceId = device) {
     const name = `${prefix}-${suffix}`;
     await request('POST', '/v1/alerts/rules', {
         name,
-        device_id: device,
+        device_id: deviceId,
         severity: 'warning',
         conditions: [condition],
         silence_duration: 0,
         recovery_condition: 'reverse',
         recovery_wait_seconds: 0,
     });
-    const rows = await db`SELECT id FROM alert_rule WHERE name=${name} AND device_id=${device}`;
+    const rows = await db`SELECT id FROM alert_rule WHERE name=${name} AND device_id=${deviceId}`;
     assert.equal(rows.length, 1);
     return rows[0].id as string;
 }
 
-async function publish(value: number, observedAt: number, messageId = crypto.randomUUID()) {
-    const fields = [
+function sampleFields(value: number, observedAt: number, messageId: string, deviceId = device) {
+    return [
         'acquisition_id',
         messageId,
         'raw_packet_ids',
@@ -79,13 +80,13 @@ async function publish(value: number, observedAt: number, messageId = crypto.ran
         'link_id',
         link,
         'device_id',
-        device,
+        deviceId,
         'device_code',
-        '1',
+        deviceId === device ? '1' : '2',
         'protocol',
         'Modbus',
         'connection_id',
-        device,
+        deviceId,
         'occurred_at_ms',
         String(observedAt),
         'observed_at_ms',
@@ -103,6 +104,10 @@ async function publish(value: number, observedAt: number, messageId = crypto.ran
         'raw_payload_hex',
         '[]',
     ];
+}
+
+async function publish(value: number, observedAt: number, messageId = crypto.randomUUID()) {
+    const fields = sampleFields(value, observedAt, messageId);
     await publishFixtureEvent(redis, 'iot:v3:telemetry', fields, 'telemetry');
     await until(
         async () =>
@@ -113,9 +118,139 @@ async function publish(value: number, observedAt: number, messageId = crypto.ran
     return { messageId, fields };
 }
 
+async function checkAtomicAlertWave() {
+    const stream = 'iot:v3:telemetry:alerts';
+    const group = 'iot-engine:telemetry-persistence:alerts';
+    const peerMessage = crypto.randomUUID();
+    const message = crypto.randomUUID();
+    const at = Date.now();
+    await db`INSERT INTO device(id,name,link_id,protocol_config_id,protocol_params,created_by)
+        VALUES(${peerDevice},${`${prefix}-peer`},${link},${model},'{"device_code":"2","slave_id":2,"modbus_mode":"TCP"}'::jsonb,${admin})`;
+    // One earlier device and 257 rules on the next one. Trigger only the
+    // first and last rules so a failed tail could leak a real alert.
+    const condition = { type: 'threshold', elementKey: point, operator: '>', value: 50 };
+    const [edges] = await db`WITH numbered AS (
+        SELECT id, row_number() OVER (ORDER BY id) AS n
+        FROM (SELECT gen_random_uuid() AS id FROM generate_series(1,257)) ids
+    ), inserted AS (
+        INSERT INTO alert_rule(id,name,device_id,severity,conditions,silence_duration,recovery_wait_seconds,created_by)
+        SELECT id, ${`${prefix}-wave-`}::text || n, ${device}, 'warning',
+               jsonb_build_array(CASE WHEN n IN (1,257) THEN ${condition}::jsonb
+                    ELSE ${{ ...condition, value: 1000 }}::jsonb END),
+               0, 0, ${admin}
+        FROM numbered RETURNING id
+    ) SELECT (array_agg(id ORDER BY id))[1] AS first, (array_agg(id ORDER BY id))[257] AS last FROM inserted`;
+    // The API refreshes the shared rule projection for both devices.
+    const peerRule = await rule('peer', condition, peerDevice);
+    const sendWave = async () => {
+        const peer = sampleFields(61, at, peerMessage, peerDevice);
+        return (await redis.send('EVAL', [
+            `local split=tonumber(ARGV[1])+1
+             local a=redis.call('XADD',KEYS[1],'*',unpack(ARGV,2,split))
+             local b=redis.call('XADD',KEYS[1],'*',unpack(ARGV,split+1))
+             redis.call('PUBLISH',KEYS[2],b)
+             return {a,b}`,
+            '2',
+            stream,
+            sharedChannel(redisUrl, `consumer:input:${stream}`),
+            String(peer.length),
+            ...peer,
+            ...sampleFields(61, at, message),
+        ])) as string[];
+    };
+    const acknowledged = async (ids: string[]) =>
+        ((await redis.send('XRANGE', [stream, ids[0], ids[1]])) as unknown[]).length === 0;
+    const fault = `reject_alert_${message.replaceAll('-', '')}`;
+    await db.unsafe(`CREATE FUNCTION ${fault}() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN RAISE EXCEPTION 'injected final alert rule failure'; END $$`);
+    let ids: string[];
+    try {
+        await db.unsafe(`CREATE TRIGGER ${fault} BEFORE INSERT ON alert_rule_state
+            FOR EACH ROW WHEN (NEW.rule_id = '${edges.last}'::uuid) EXECUTE FUNCTION ${fault}()`);
+        ids = await sendWave();
+        await until(async () => {
+            const pending = (await redis.send('XPENDING', [
+                stream,
+                group,
+                ids[1],
+                ids[1],
+                '1',
+            ])) as unknown[][];
+            return Number(pending[0]?.[3]) >= 2 || (await acknowledged(ids));
+        }, 'alert wave was not retried after a failure in the last rule');
+        assert.equal(
+            (await db`SELECT 1 FROM alert_evaluation_receipt WHERE message_id=${message}`).length,
+            0,
+            'a partial rule batch committed the message receipt'
+        );
+        assert.equal(
+            (
+                await db`SELECT 1 FROM alert_input_state WHERE device_id=${device} AND message_id=${message}`
+            ).length,
+            0,
+            'a failed evaluation advanced the previous-value cursor'
+        );
+        assert.equal(
+            (
+                await db`SELECT 1 FROM alert_rule_state s JOIN alert_rule r ON r.id=s.rule_id
+            WHERE r.device_id=${device} AND r.deleted_at IS NULL`
+            ).length,
+            0
+        );
+        assert.equal(
+            (await db`SELECT 1 FROM open_alert_record WHERE rule_id=${edges.first}`).length,
+            0
+        );
+        assert.equal(
+            (await db`SELECT 1 FROM alert_event_outbox WHERE rule_id=${edges.first}`).length,
+            0
+        );
+    } finally {
+        await db.unsafe(`DROP TRIGGER IF EXISTS ${fault} ON alert_rule_state`);
+        await db.unsafe(`DROP FUNCTION ${fault}()`);
+    }
+    await until(() => acknowledged(ids), 'alert wave was not recovered after repairing its tail');
+    assert.equal(
+        (
+            await db`SELECT 1 FROM alert_evaluation_receipt WHERE message_id IN (${message},${peerMessage})`
+        ).length,
+        2
+    );
+    const [states] =
+        await db`SELECT count(*)::int AS total, count(*) FILTER (WHERE s.matched)::int AS matched
+        FROM alert_rule_state s JOIN alert_rule r ON r.id=s.rule_id
+        WHERE r.device_id=${device} AND r.deleted_at IS NULL`;
+    assert.equal(states.total, 257);
+    assert.equal(states.matched, 2);
+    const records = await db`SELECT rule_id FROM open_alert_record
+        WHERE rule_id IN (${edges.first},${edges.last},${peerRule}) AND status='active'`;
+    assert.deepEqual(
+        new Set(records.map((row) => row.rule_id)),
+        new Set([edges.first, edges.last, peerRule])
+    );
+
+    // Replaying an already committed wave after resolution must not reopen it.
+    const recovery = crypto.randomUUID();
+    await publishFixtureEvent(redis, stream, sampleFields(10, at + 1, recovery));
+    await until(
+        async () =>
+            (await db`SELECT 1 FROM alert_evaluation_receipt WHERE message_id=${recovery}`)
+                .length === 1,
+        'cross-batch recovery did not commit'
+    );
+    const replay = await sendWave();
+    await until(() => acknowledged(replay), 'cross-batch replay was not acknowledged');
+    const resolved =
+        await db`SELECT status FROM open_alert_record WHERE rule_id IN (${edges.first},${edges.last})`;
+    assert.equal(resolved.length, 2);
+    assert(resolved.every((row) => row.status === 'resolved'));
+    await db`UPDATE alert_rule SET deleted_at=NOW() WHERE device_id=${device} AND deleted_at IS NULL`;
+    await request('DELETE', `/v1/alerts/rules/${peerRule}`);
+}
+
 try {
     await ensureAuthSession(db, admin);
-    assert.equal((await fetch(apiBase + '/v1/alerts/rules')).status, 401);
+    assert.equal((await fetch(`${apiBase}/v1/alerts/rules`)).status, 401);
     await db`INSERT INTO sys_user(id,username,password_hash) VALUES(${deniedUser},${deniedUser},'unused-test-password')`;
     await ensureAuthSession(db, deniedUser);
     const deniedToken = signAccessToken(deniedUser, { username: deniedUser });
@@ -422,14 +557,15 @@ try {
         ids: [rate, bit, offline, batchOffline, ...applied.createdIds],
     });
     assert.equal((await request('GET', `/v1/alerts/rules?keyword=${prefix}`)).total, 0);
+    await checkAtomicAlertWave();
     console.log(
-        'PASS alert HTTP/SSE: rules/templates CRUD, trigger and acknowledgement pushes, shared records/stats SSE, pagination, thresholds, recovery, receipts and change storage'
+        'PASS alert HTTP/SSE: rules/templates CRUD, trigger and acknowledgement pushes, shared records/stats SSE, pagination, thresholds, recovery, atomic multi-device replay and change storage'
     );
 } finally {
     for (const stream of streams) await stream.close();
-    await db`UPDATE alert_rule SET deleted_at=NOW() WHERE device_id=${device}`;
+    await db`UPDATE alert_rule SET deleted_at=NOW() WHERE device_id IN (${device},${peerDevice}) AND deleted_at IS NULL`;
     await db`UPDATE alert_rule_template SET deleted_at=NOW() WHERE protocol_config_id=${model}`;
-    await db`UPDATE device SET deleted_at=NOW() WHERE id=${device}`;
+    await db`UPDATE device SET deleted_at=NOW() WHERE id IN (${device},${peerDevice})`;
     await db`UPDATE link SET deleted_at=NOW() WHERE id=${link}`;
     await db`UPDATE protocol_config SET deleted_at=NOW() WHERE id=${model}`;
     await db`DELETE FROM sys_user WHERE id=${deniedUser}`;

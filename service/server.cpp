@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <exception>
 #include <filesystem>
@@ -116,6 +117,10 @@ ruvia::db_config prepareDatabase(
     // schema migrations, storage policy reconciliation, and admin bootstrap.
     ruvia::worker_pool loops({ .loop_count_ = 1 });
     ruvia::db_client client(loops.loop(0), db);
+    // Only the offline migrator may need to build indexes across years of chunks.
+    if (!runAdminBootstrap) {
+        db.command_timeout_ = std::chrono::hours(2);
+    }
     const ruvia::db_migrator migrator(loops.loop(0), db, { .table_ = service::config::kSchemaMigrationTable });
     auto preparation = prepareDatabaseOnLoop(
         client,

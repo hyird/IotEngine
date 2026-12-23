@@ -195,10 +195,18 @@ try {
         'an in-flight command cannot disappear from expiry processing'
     );
     const queue = `iot:channel:command:worker:${instance}:0:high`;
+    const tasks = (await redis.send('XRANGE', [queue, '-', '+'])) as [string, string[]][];
+    assert.equal(tasks.length, 1, 'request replay must not enqueue twice');
+    const fields = tasks[0][1];
+    const createdAt = Number(fields[fields.indexOf('created_at_ms') + 1]);
+    assert(Number.isSafeInteger(createdAt) && createdAt > 0);
+    const [attempt] =
+        await db`SELECT extract(epoch FROM deadline) * 1000 = ${createdAt + 60_000}::bigint AS aligned
+        FROM command_attempt WHERE operation_id=${commandId}`;
     assert.equal(
-        Number(await redis.send('XLEN', [queue])),
-        1,
-        'request replay must not enqueue twice'
+        attempt.aligned,
+        true,
+        'database and Collector must expire at the same millisecond'
     );
     // Arm a future deadline once, then perform only reads. Expiry must wake the
     // result worker without another database mutation or result notification.
@@ -236,8 +244,14 @@ try {
         async () => (await commandStatus()) === 'SUCCEEDED',
         'late confirmed result must resolve UNKNOWN'
     );
-    await publishFixtureEvent(redis, 'iot:v3:command-result', result, 'command-result');
-    await Bun.sleep(1200);
+    const results = 'iot:v3:command-result';
+    const waitForAck = (entry: string) =>
+        until(async () => {
+            const entries = (await redis.send('XRANGE', [results, entry, entry])) as unknown[];
+            return entries.length === 0;
+        }, 'result worker did not acknowledge the batch');
+    const duplicate = await publishFixtureEvent(redis, results, result, 'command-result');
+    await waitForAck(String(duplicate));
     const events = await db`SELECT count(*)::int AS count FROM outbox_event
         WHERE event_type='device.command.updated' AND payload->'data'->>'commandId'=${commandId}
         AND payload->'data'->>'status'='SUCCEEDED'`;
@@ -282,6 +296,135 @@ try {
         'expired commands must not dispatch'
     );
     assert.equal(await commandStatus(), 'SUCCEEDED', 'expiry must not reopen a completed command');
+
+    const failed = id(),
+        recoveredCommand = id(),
+        ambiguous = id(),
+        priorUnknown = id(),
+        accepted = id();
+    await db`INSERT INTO command_operation(id,request_id,ordinal,device_id,device_code,protocol,status,completed_at)
+        VALUES(${failed},${expiryRequest},2,${device},'0000000001','Modbus','DISPATCHING',NULL),
+              (${recoveredCommand},${expiryRequest},3,${device},'0000000001','Modbus','AWAITING_RESULT',NULL),
+              (${ambiguous},${expiryRequest},4,${device},'0000000001','Modbus','AWAITING_RESULT',NULL),
+              (${priorUnknown},${expiryRequest},5,${device},'0000000001','Modbus','UNKNOWN',now()),
+              (${accepted},${expiryRequest},6,${device},'0000000001','Modbus','ACCEPTED',NULL)`;
+    const receipt = (
+        command: string,
+        state: string,
+        success: boolean,
+        reason: string,
+        owner: string = device
+    ) =>
+        JSON.stringify([
+            'message_id',
+            id(),
+            'command_id',
+            command,
+            'device_id',
+            owner,
+            'result_state',
+            state,
+            'success',
+            success ? '1' : '0',
+            'reason',
+            reason,
+            'actual_value_count',
+            '1',
+            'actual_value_0_element_id',
+            point,
+            'actual_value_0_value',
+            reason,
+        ]);
+    // Append atomically so all competing results are visible to the same group read.
+    const last = await redis.send('EVAL', [
+        `local last
+         for _, fields in ipairs(ARGV) do
+             last=redis.call('XADD',KEYS[1],'*',unpack(cjson.decode(fields)))
+             redis.call('PUBLISH',KEYS[2],last)
+         end
+         redis.call('PUBLISH',KEYS[3],'1')
+         return last`,
+        '3',
+        results,
+        sharedChannel(redisUrl, `consumer:input:${results}`),
+        sharedChannel(redisUrl, 'wake:command-dispatch'),
+        receipt(recoveredCommand, 'SUCCEEDED', true, 'wrong device', secondDevice),
+        receipt(failed, 'FAILED', false, 'first failure'),
+        receipt(recoveredCommand, 'UNKNOWN', false, 'lost ack'),
+        receipt(ambiguous, 'UNKNOWN', false, 'still unknown'),
+        receipt(priorUnknown, 'REJECTED', false, 'not authoritative'),
+        receipt(failed.toUpperCase(), 'SUCCEEDED', true, 'cannot override failure'),
+        receipt(
+            recoveredCommand.toUpperCase(),
+            'SUCCEEDED',
+            true,
+            'confirmed',
+            device.toUpperCase()
+        ),
+        receipt(recoveredCommand, 'SUCCEEDED', true, 'later confirmation'),
+        receipt(ambiguous, 'SUCCEEDED', false, 'unverified'),
+        receipt(ambiguous, 'FAILED', false, 'later failure'),
+        receipt(priorUnknown, 'SUCCEEDED', true, 'resolved'),
+        receipt(accepted, 'SUCCEEDED', true, 'not dispatched'),
+        receipt(commandId, 'FAILED', false, 'already complete'),
+    ]);
+    await waitForAck(String(last));
+    const expected = [
+        [failed, 'FAILED', 'first failure'],
+        [recoveredCommand, 'SUCCEEDED', 'confirmed'],
+        [ambiguous, 'UNKNOWN', 'still unknown'],
+        [priorUnknown, 'SUCCEEDED', 'resolved'],
+    ];
+    type Outcome = { id: string; status: string; reason: string; value: string };
+    const outcomes: Outcome[] =
+        await db`SELECT id, status, reason, actual_values->0->>'value' AS value
+        FROM command_operation WHERE request_id=${expiryRequest} AND ordinal>=2
+        AND completed_at IS NOT NULL ORDER BY ordinal`;
+    const snapshots: Outcome[] = await db`SELECT payload->'data'->>'commandId' AS id,
+        payload->'data'->>'status' AS status, payload->'data'->>'reason' AS reason,
+        payload->'data'->'actualValues'->0->>'value' AS value FROM outbox_event
+        WHERE aggregate_id=${device} AND event_type='device.command.updated'
+        AND payload->'data'->>'commandId' IN (${failed},${recoveredCommand},${ambiguous},${priorUnknown},${accepted})
+        ORDER BY outbox_event.id`;
+    for (const rows of [outcomes, snapshots]) {
+        assert.deepEqual(
+            rows.map((row) => [row.id, row.status, row.reason, row.value]),
+            expected.map(([operation, status, reason]) => [operation, status, reason, reason])
+        );
+    }
+    assert.equal(await commandStatus(), 'SUCCEEDED');
+    console.log(
+        'PASS matching first receipt, confirmed late success and one ordered final event per command'
+    );
+
+    // A skipped, still-dispatchable command must be retried before its deadline
+    // even when releasing its row lock does not publish a second notification.
+    const marker = id();
+    await db`INSERT INTO command_operation(id,request_id,ordinal,device_id,device_code,protocol,status)
+        VALUES(${marker},${expiryRequest},7,${device},'0000000001','Modbus','ACCEPTED')`;
+    await db.begin(async (tx) => {
+        await tx`SELECT id FROM command_operation WHERE id=${accepted} AND status='ACCEPTED' FOR NO KEY UPDATE`;
+        await db`INSERT INTO command_attempt(operation_id,queue_key,queue_kind,payload,submitted_by,max_length,deadline)
+            VALUES(${accepted},${queue},'stream','["field","pending"]'::jsonb,${admin},100,now()+interval '1 minute'),
+                  (${marker},${queue},'stream','["field","expired"]'::jsonb,${admin},100,now())`;
+        await redis.send('PUBLISH', [sharedChannel(redisUrl, 'wake:command-dispatch'), '1']);
+        await until(
+            () => expiredAs(marker, 'REJECTED', 'dispatch_deadline_expired'),
+            'dispatch did not reach the expiry phase while the pending row was locked'
+        );
+    });
+    await until(
+        async () =>
+            (
+                await db`SELECT 1 FROM command_operation WHERE id=${accepted} AND status='AWAITING_RESULT'`
+            ).length === 1,
+        'skipped pending command was left waiting for its deadline'
+    );
+    assert.equal(
+        Number(await redis.send('XLEN', [queue])),
+        2,
+        'pending command must dispatch once'
+    );
 
     const source = await Bun.file('service/features/command/command.entity.h').text();
     const script = source.match(/kPendingBatchDispatchScript = R"lua\(([\s\S]*?)\)lua"/)![1];

@@ -12,6 +12,7 @@
 #include <vector>
 
 #include <ruvia/model_json.h>
+#include <ruvia/model_schema.h>
 #include <ruvia/redis_executor.h>
 
 #include "service/common/http/http.h"
@@ -68,6 +69,31 @@ ruvia::task<std::optional<ChangeSet::Ids>> changedDevices(RequestContext& reques
     co_return devices;
 }
 
+template <typename Page>
+std::string assignPage(LiveCollection& visible, const Page& page) {
+    return visible.assignPage(LiveCollection::modelRows(page.template get<"list">().value()), page.template get<"total">().value());
+}
+
+// Only after devices has been encoded can its telemetry be moved into the
+// narrower wire model. Realtime has its own canonical UUID order.
+std::string assignRealtime(LiveCollection& visible, DevicePageDataDto& page) {
+    auto& items = page.ensure<"list">();
+    std::vector<LiveCollection::Row> rows;
+    rows.reserve(items.size());
+    for (auto& device : items) {
+        DeviceRealtimeDto realtime;
+        ruvia::visit_model_fields(realtime, [&](auto descriptor, auto& slot) {
+            constexpr auto field = decltype(descriptor)::source_name;
+            if (auto value = std::move(device).take<field>()) {
+                slot.assign(std::move(*value));
+            }
+        });
+        rows.push_back({ std::string(realtime.get<"id">()->view()), ruvia::json_value(realtime) });
+    }
+    std::ranges::sort(rows, {}, &LiveCollection::Row::id);
+    return visible.assignPage(std::move(rows), page.get<"total">().value());
+}
+
 // The collection and optional Modbus scope outlive every callback. Scope changes
 // rebuild the channel descriptors without discarding already delivered rows.
 template <typename Read>
@@ -75,7 +101,7 @@ LiveChannel deviceRows(std::string event, std::vector<std::string> topics, LiveC
     auto snapshot = [&visible, read, scope](RequestContext& request) -> ruvia::task<std::string> {
         co_await service::middleware::requirePermission(request, "iot:device:query");
         const auto page = co_await read(request, scope);
-        co_return visible.assignPage(LiveCollection::modelRows(page.template get<"list">().value()), page.template get<"total">().value());
+        co_return assignPage(visible, page);
     };
     auto update = [&visible, read, snapshot, scope](RequestContext& request, const ChangeSet& changes) -> ruvia::task<std::optional<std::string>> {
         co_await service::middleware::requirePermission(request, "iot:device:query");
@@ -186,11 +212,25 @@ ruvia::task<void> DeviceLiveQuery::updateScope(ruvia::context& c, const DeviceSe
     co_await service::middleware::updateLiveScope(c, { params.get<"sessionId">().view(), userId, "device" }, body);
 }
 
-std::vector<LiveChannel> DeviceLiveQuery::channels(std::string_view debugDeviceId, std::string_view commandIds) {
+std::vector<LiveChannel> DeviceLiveQuery::channels(std::string_view debugDeviceId, std::string_view commandIds, std::optional<DevicePageDataDto>* firstPage) {
     std::vector<LiveChannel> channels;
     channels.reserve(6); // Three base channels, packets, commands, and the middleware's user channel.
     channels.push_back(deviceRows("devices", { std::string(topic::kDevice), std::string(topic::kDeviceState), std::string(topic::kDeviceGroup), std::string(topic::kLink), std::string(topic::kProtocol), std::string(topic::kEdge) }, devices_, &DeviceQueryService::list));
     channels.back().scopeKey = "devices";
+    // The first batch visits devices then realtime before delivery, or stops
+    // the stream. Disarm before awaiting, even on denial or a failed query.
+    if (firstPage) {
+        channels.back().snapshot = [this, firstPage](RequestContext& request) mutable -> ruvia::task<std::string> {
+            auto* output = std::exchange(firstPage, nullptr);
+            co_await service::middleware::requirePermission(request, "iot:device:query");
+            auto page = co_await DeviceQueryService::list(request);
+            auto payload = assignPage(devices_, page);
+            if (output) {
+                output->emplace(std::move(page));
+            }
+            co_return payload;
+        };
+    }
     // 分组树的设备计数随设备增删、换组变化；设备主题只来自配置写入，不含遥测。
     channels.push_back({ "groups", { std::string(topic::kDeviceGroup), std::string(topic::kDevice) }, [](RequestContext& request) -> ruvia::task<std::string> {
                             co_await service::middleware::requirePermission(request, "iot:device-group:query");
@@ -202,6 +242,19 @@ std::vector<LiveChannel> DeviceLiveQuery::channels(std::string_view debugDeviceI
                          "groups" });
     channels.push_back(realtimeChannel(realtime_));
     channels.back().scopeKey = "realtime";
+    if (firstPage) {
+        auto& snapshot = channels.back().snapshot;
+        snapshot = [this, firstPage, independent = std::move(snapshot)](RequestContext& request) -> ruvia::task<std::string> {
+            if (!*firstPage) {
+                co_return co_await independent(request);
+            }
+            // Consume even if authorization fails. Scope changes and updates
+            // use the independent readers; no data survives a rejected batch.
+            auto page = std::exchange(*firstPage, std::nullopt);
+            co_await service::middleware::requirePermission(request, "iot:device:query");
+            co_return assignRealtime(realtime_, *page);
+        };
+    }
 
     // A commands-only scope change does not trigger another packets snapshot.
     if (debugDeviceId_ != debugDeviceId) {
@@ -234,7 +287,8 @@ std::vector<LiveChannel> DeviceLiveQuery::channels(std::string_view debugDeviceI
 
 ruvia::task<void> DeviceLiveQuery::serve(ruvia::context& c, const DeviceEventsQuery& events) & {
     auto userId = service::middleware::requireAuth(c).userId;
-    auto initial = channels(fieldValue(events.get<"debugDeviceId">()), fieldValue(events.get<"commandIds">()));
+    std::optional<DevicePageDataDto> firstPage;
+    auto initial = channels(fieldValue(events.get<"debugDeviceId">()), fieldValue(events.get<"commandIds">()), &firstPage);
     auto sessionId = service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>());
     std::vector<std::string> extraTopics{ std::string(topic::kPacketDebug), std::string(topic::kCommand) };
     co_await service::middleware::serveLiveDynamic(

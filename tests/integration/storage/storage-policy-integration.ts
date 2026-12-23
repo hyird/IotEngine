@@ -76,7 +76,7 @@ async function assertPolicy(enabled: boolean, chunkHours: number) {
     const history = await db`SELECT migration_id FROM sys_schema_migrations ORDER BY migration_id`;
     assert.deepEqual(
         history.map((row) => row.migration_id),
-        ['0001_initial'],
+        ['0001_initial', '0002_database_paths'],
         'migration history must hold only schema migrations'
     );
     for (const table of ['device_data', 'device_data_acquisition']) {
@@ -109,7 +109,28 @@ try {
     );
     assert.equal((await db`SELECT migration_id FROM sys_schema_migrations`).length, 0);
     await db`DROP TABLE public.vpn_network`;
+
+    // A failure in the next version must leave the baseline usable. Resume
+    // from that exact schema with an existing row, not another empty install.
+    await db`CREATE TABLE public.edge_acquisition_segment (sentinel integer)`;
+    await migrate(true, 168, false);
+    const baseline = await db`SELECT migration_id,checksum FROM sys_schema_migrations`;
+    assert.equal(baseline.length, 1);
+    assert.equal(baseline[0].migration_id, '0001_initial');
+    const receipt = crypto.randomUUID();
+    await db`INSERT INTO alert_evaluation_receipt(message_id,device_id) VALUES (${receipt},gen_random_uuid())`;
+    await db`DROP TABLE public.edge_acquisition_segment`;
     await migrate(true, 168);
+    assert.equal(
+        (await db`SELECT checksum FROM sys_schema_migrations WHERE migration_id='0001_initial'`)[0]
+            .checksum,
+        baseline[0].checksum
+    );
+    assert.equal(
+        (await db`SELECT 1 FROM alert_evaluation_receipt WHERE message_id=${receipt}`).length,
+        1,
+        'upgrade lost the existing deduplication receipt'
+    );
     await assertPolicy(true, 168);
     let before = await policyState();
     await migrate(true, 168);

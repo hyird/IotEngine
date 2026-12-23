@@ -1,5 +1,6 @@
 #pragma once
 
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -22,7 +23,7 @@ class DeviceLiveQuery final {
     static ruvia::task<void> updateScope(ruvia::context& c, const DeviceSessionParams& params, const DeviceEventsScopeBody& body);
 
   private:
-    std::vector<service::middleware::LiveChannel> channels(std::string_view debugDeviceId, std::string_view commandIds);
+    std::vector<service::middleware::LiveChannel> channels(std::string_view debugDeviceId, std::string_view commandIds, std::optional<DevicePageDataDto>* firstPage = nullptr);
 
     service::middleware::LiveCollection devices_;
     service::middleware::LiveCollection realtime_;

@@ -18,6 +18,7 @@
 #include <ruvia/db_executor.h>
 #include <ruvia/db_installer.h>
 #include <ruvia/db_pg_query.h>
+#include <ruvia/db_pg_repository.h>
 #include <ruvia/db_query.h>
 #include <ruvia/db_repository.h>
 #include <ruvia/model_scalars.h>
@@ -124,18 +125,11 @@ ruvia::task<void> publishConfigEnvelope(
 
 // 查询组合放在普通函数中，协程只负责等待执行：MSVC 14.5x 对含大量临时表达式的协程
 // 无法完成对称转移所需的尾调用（C4737）。
-auto pendingOutboxQuery(ruvia::db_transaction& transaction, std::int32_t lane, int limit) {
-    const auto occurredAtMs = ruvia::db_expr::call("floor", { ruvia::pg_expr::extract(ruvia::pg_date_part::epoch, (ruvia::db_expr::column(service::system::entities::OutboxEventEntity::column<"occurred_at">().name()))) * 1000 });
-    auto pendingBuilder = transaction.template repository<service::system::entities::OutboxEventEntity>().query_builder();
-    pendingBuilder.select({ { "id", Outbox::column<"id">().to_expr().cast(ruvia::db_data_type::text) } })
-        .add_select({ Outbox::column<"event_type">().select() })
-        .add_select({ Outbox::column<"aggregate_type">().select() })
-        .add_select({ Outbox::column<"aggregate_id">().select() })
-        .add_select({ Outbox::column<"action">().select() })
-        .add_select({ Outbox::column<"schema_version">().select() })
-        .add_select({ { "occurred_at_ms", occurredAtMs.cast(ruvia::db_data_type::big_int) } })
-        .add_select({ { "device_code", ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get_text(Outbox::column<"payload">().to_expr(), "device_code"), ruvia::db_expr::value("") }) } })
-        .add_select({ { "data", ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get(Outbox::column<"payload">().to_expr(), "data"), ruvia::pg_expr::jsonb_build_object({}) }).cast(ruvia::db_data_type::text) } })
+auto claimOutboxQuery(ruvia::db_executor& database, std::int32_t lane, int limit, std::string_view claimId, std::chrono::seconds lease) {
+    using Type = ruvia::db_data_type;
+    const auto events = database.repository<Outbox>();
+    auto pendingBuilder = events.query_builder();
+    pendingBuilder.select({ Outbox::column<"id">().select(), Outbox::column<"available_at">().select() })
         .and_where(Outbox::column<"lane">() == lane)
         .and_where(Outbox::column<"published_at">().is_null())
         .and_where(Outbox::column<"dead_lettered_at">().is_null())
@@ -145,7 +139,41 @@ auto pendingOutboxQuery(ruvia::db_transaction& transaction, std::int32_t lane, i
         .add_order_by(Outbox::column<"id">().asc())
         .lock({ .mode_ = ruvia::db_row_lock::update, .skip_locked_ = true })
         .limit(limit);
-    return pendingBuilder;
+    // UPDATE RETURNING 不保证顺序，且 available_at 已被改为租约到期时间。
+    // 只锁定候选键，返回认领前的截止时间，最终按原顺序投递。
+    const std::array<ruvia::pg_named_argument, 1> interval{ { { "secs", ruvia::db_expr::value(lease.count()) } } };
+    auto claim = events.update_builder("event");
+    claim.set(Outbox::column<"claim_id">().set(ruvia::db_expr::value(claimId).cast(Type::uuid)))
+        .set(Outbox::column<"available_at">().set(ruvia::pg_expr::clock_timestamp() + ruvia::pg_expr::call("make_interval", {}, interval)));
+    ruvia::pg_write_query_builder(claim).update_from_cte("pending").builder().where(Outbox::column<"id">("event") == Outbox::column<"id">("pending")).returning({
+        Outbox::column<"id">("event").select(),
+        Outbox::column<"event_type">("event").select(),
+        Outbox::column<"aggregate_type">("event").select(),
+        Outbox::column<"aggregate_id">("event").select(),
+        Outbox::column<"action">("event").select(),
+        Outbox::column<"schema_version">("event").select(),
+        Outbox::column<"occurred_at">("event").select(),
+        Outbox::column<"payload">("event").select(),
+        Outbox::column<"available_at">("pending").select(),
+    });
+    auto result = events.query_builder("claimed");
+    const auto occurredAtMs = ruvia::pg_expr::extract(ruvia::pg_date_part::epoch, Outbox::column<"occurred_at">("claimed").to_expr()) * 1000;
+    const auto payload = Outbox::column<"payload">("claimed").to_expr();
+    result.with("pending", pendingBuilder).with("claimed", claim).from_cte("claimed").select({
+                                                                                                 { "id", Outbox::column<"id">("claimed").to_expr().cast(Type::text) },
+                                                                                                 Outbox::column<"event_type">("claimed").select(),
+                                                                                                 Outbox::column<"aggregate_type">("claimed").select(),
+                                                                                                 Outbox::column<"aggregate_id">("claimed").select(),
+                                                                                                 Outbox::column<"action">("claimed").select(),
+                                                                                                 Outbox::column<"schema_version">("claimed").select(),
+                                                                                                 { "occurred_at_ms", ruvia::db_expr::call("floor", { occurredAtMs }).cast(Type::big_int) },
+                                                                                                 { "device_code", ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get_text(payload, "device_code"), ruvia::db_expr::value("") }) },
+                                                                                                 { "data", ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get(payload, "data"), ruvia::pg_expr::jsonb_build_object({}) }).cast(Type::text) },
+                                                                                             })
+        .order_by(Outbox::column<"available_at">("claimed").asc())
+        .add_order_by(Outbox::column<"occurred_at">("claimed").asc())
+        .add_order_by(Outbox::column<"id">("claimed").asc());
+    return result;
 }
 
 auto ownsClaim(std::string_view claimId) {
@@ -259,24 +287,8 @@ ruvia::task<bool> OutboxProcessor::dispatch(ruvia::web_worker_context& context, 
     const auto claimId = service::infra::nextUuidV7(context.worker_state<service::common::UuidV7State>());
     const auto lease = std::chrono::seconds(60);
     const ruvia::operation_deadline claimDeadline(lease);
-    const auto rows = co_await database.in_transaction([lane, &claimId, lease](ruvia::db_transaction& transaction) -> ruvia::task<ruvia::entity_rows<persistence::PendingEvent>> {
-        auto pending = pendingOutboxQuery(transaction, static_cast<std::int32_t>(lane), lane == Lane::Vpn ? 1 : 100);
-        auto batch = co_await pending.get_many<persistence::PendingEvent>();
-        if (!batch.empty()) {
-            std::vector<std::string_view> ids;
-            ids.reserve(batch.size());
-            for (const auto& row : batch) {
-                ids.push_back(row.get<"id">());
-            }
-            const std::array<ruvia::pg_named_argument, 1> interval{ { { "secs", ruvia::db_expr::value(lease.count()) } } };
-            auto claim = transaction.repository<Outbox>().update_builder();
-            claim.set(Outbox::column<"claim_id">().set(ruvia::db_expr::value(claimId).cast(ruvia::db_data_type::uuid)))
-                .set(Outbox::column<"available_at">().set(ruvia::pg_expr::clock_timestamp() + ruvia::pg_expr::call("make_interval", {}, interval)))
-                .where(Outbox::column<"id">().in(ids));
-            (void)co_await claim.execute();
-        }
-        co_return batch;
-    });
+    auto claim = claimOutboxQuery(database, static_cast<std::int32_t>(lane), lane == Lane::Vpn ? 1 : 100, claimId, lease);
+    const auto rows = co_await claim.get_many<persistence::PendingEvent>();
     if (rows.empty()) {
         co_return false;
     }
@@ -437,13 +449,16 @@ void OutboxProcessor::updateAgeAlert() {
     updateAlert("outbox_oldest_age", age, policy_.oldestAgeAlertMs);
 }
 
-ruvia::task<std::chrono::steady_clock::time_point> OutboxProcessor::cleanupReceipts(ruvia::web_worker_context& context) {
-    const auto wait = co_await ruvia::db(context).in_transaction([this](ruvia::db_transaction& transaction) -> ruvia::task<std::chrono::milliseconds> {
+ruvia::task<std::chrono::steady_clock::time_point> OutboxProcessor::cleanupReceipts(ruvia::web_worker_context& context, ReceiptKind kind) {
+    const auto wait = co_await ruvia::db(context).in_transaction([this, kind](ruvia::db_transaction& transaction) -> ruvia::task<std::chrono::milliseconds> {
         if (!co_await ruvia::pg_transaction(transaction).try_advisory_lock(service::message::lock::kOutboxReceiptCleanup)) {
             co_return std::chrono::milliseconds(100);
         }
         auto prune = transaction.repository<service::system::entities::OutboxEventEntity>().query_builder();
-        prune.from_nothing().select(ruvia::db_expr::call("prune_outbox", { ruvia::db_expr::value(static_cast<std::int32_t>(policy_.receiptRetentionDays)) }), "delay");
+        const auto delayExpression = kind == ReceiptKind::Alert
+            ? ruvia::db_expr::call("prune_alert_receipts")
+            : ruvia::db_expr::call("prune_outbox", { ruvia::db_expr::value(static_cast<std::int32_t>(policy_.receiptRetentionDays)) });
+        prune.from_nothing().select(delayExpression, "delay");
         const auto delay = co_await prune.get_scalar<std::int64_t>();
         co_return std::chrono::milliseconds(delay.value());
     });

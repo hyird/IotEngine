@@ -42,7 +42,8 @@ ruvia::task<void> OutboxRuntime::deliver(ruvia::web_worker_context& context, Sch
 
 ruvia::task<void> OutboxRuntime::maintain(ruvia::web_worker_context& context, Schedule& schedule, ruvia::stop_token stop) {
     auto diagnostics = Clock::now();
-    auto cleanup = Clock::now();
+    auto outboxCleanup = Clock::time_point::max();
+    auto alertCleanup = Clock::time_point::max();
     auto earliestSample = Clock::now();
     bool dirty = false;
     bool wasCoordinator = false;
@@ -51,6 +52,13 @@ ruvia::task<void> OutboxRuntime::maintain(ruvia::web_worker_context& context, Sc
             wasCoordinator = schedule.coordinator;
             diagnostics = Clock::now();
             dirty = wasCoordinator;
+            if (wasCoordinator) {
+                // 接管时重新读取两个独立的到期时间；禁用 Outbox 保留策略不影响告警去重。
+                alertCleanup = diagnostics;
+                if (policy_.receiptRetentionDays > 0) {
+                    outboxCleanup = diagnostics;
+                }
+            }
             if (!wasCoordinator) {
                 oldestOutboxAtMs_ = 0;
                 updateAgeAlert();
@@ -72,13 +80,16 @@ ruvia::task<void> OutboxRuntime::maintain(ruvia::web_worker_context& context, Sc
                 earliestSample = Clock::now() + std::chrono::seconds(1);
             }
         }
-        if (schedule.coordinator && policy_.receiptRetentionDays > 0 && Clock::now() >= cleanup) {
-            try {
-                cleanup = co_await cleanupReceipts(context);
-            } catch (const std::exception& error) {
-                observability_.incrementCounter("iot_engine_outbox_receipt_cleanup_failures_total");
-                LOG_ERROR << "outbox cleanup failed: " << error.what();
-                cleanup = Clock::now() + std::chrono::seconds(1);
+        for (const auto kind : { ReceiptKind::Outbox, ReceiptKind::Alert }) {
+            auto& cleanup = kind == ReceiptKind::Alert ? alertCleanup : outboxCleanup;
+            if (schedule.coordinator && Clock::now() >= cleanup) {
+                try {
+                    cleanup = co_await cleanupReceipts(context, kind);
+                } catch (const std::exception& error) {
+                    observability_.incrementCounter(kind == ReceiptKind::Alert ? "iot_engine_alert_receipt_cleanup_failures_total" : "iot_engine_outbox_receipt_cleanup_failures_total");
+                    LOG_ERROR << (kind == ReceiptKind::Alert ? "alert" : "outbox") << " receipt cleanup failed: " << error.what();
+                    cleanup = Clock::now() + std::chrono::seconds(1);
+                }
             }
         }
         if (const auto age = nextAgeAlert(); age && Clock::now() >= *age) {
@@ -95,9 +106,7 @@ ruvia::task<void> OutboxRuntime::maintain(ruvia::web_worker_context& context, Sc
         }
         auto deadline = diagnostics;
         if (schedule.coordinator) {
-            if (policy_.receiptRetentionDays > 0) {
-                deadline = (std::min)(deadline, cleanup);
-            }
+            deadline = (std::min)({ deadline, outboxCleanup, alertCleanup });
             if (dirty) {
                 deadline = (std::min)(deadline, earliestSample);
             }

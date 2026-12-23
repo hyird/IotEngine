@@ -21,6 +21,8 @@
 #include "service/config/migrations/0001_initial/sync.h"
 #include "service/config/migrations/0001_initial/telemetry.h"
 #include "service/config/migrations/0001_initial/vpn.h"
+#include "service/config/migrations/0002_database_paths/replay.h"
+#include "service/config/migrations/0002_database_paths/storage.h"
 
 namespace service::config {
 
@@ -55,11 +57,21 @@ ruvia::db_migration initialMigration() {
     return ruvia::db_migration({ .id_ = "0001_initial", .sql_ = std::move(sql) });
 }
 
+ruvia::db_migration databasePathsMigration() {
+    using namespace migrations::database_paths;
+    std::string sql("DO $paths$\nBEGIN\n");
+    sql.append(kReplay);
+    sql.append(kStorage);
+    sql.append("END;\n$paths$;");
+    return ruvia::db_migration({ .id_ = "0002_database_paths", .sql_ = std::move(sql) });
+}
+
 } // namespace
 
 const std::vector<ruvia::db_migration> kSchemaMigrations = [] {
     std::vector<ruvia::db_migration> migrations;
     migrations.push_back(initialMigration());
+    migrations.push_back(databasePathsMigration());
     return migrations;
 }();
 

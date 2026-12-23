@@ -7,6 +7,7 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -348,13 +349,15 @@ class AlertEvaluator final {
     static ruvia::task<void> evaluateTelemetry(ruvia::web_worker_context& context, const std::vector<service::message::StreamMessage>& entries);
 
     // 记录设备最新告警输入并返回本批样本前值；乱序或重放的样本不覆盖更新的输入。
+    template <typename Database>
     static ruvia::task<std::vector<std::string>> recordInputBatch(
-        ruvia::web_worker_context& context,
+        Database& database,
         const std::vector<const service::message::ParsedDeviceMessage*>& values
     );
 
     static ruvia::task<void> evaluateSamples(
         ruvia::web_worker_context& context,
+        ruvia::db_transaction& transaction,
         const std::vector<const service::message::ParsedDeviceMessage*>& messages,
         const std::vector<std::string>& previousData,
         const std::vector<bool>& active
@@ -380,21 +383,19 @@ class AlertEvaluator final {
         std::string recordId;
         std::string message;
         std::int64_t occurredAtMs{ 0 };
-        std::string receiptId;
     };
 
-    static ruvia::task<void>
-    applyEvaluations(ruvia::web_worker_context& context, const std::vector<Evaluation>& evaluations);
+    template <typename Database>
+    static ruvia::task<void> applyEvaluations(Database& database, std::span<const Evaluation> evaluations);
 
     static Evaluation evaluation(
         persistence::RuleEvaluation&& row,
         std::string recordId,
-        std::int64_t occurredAtMs,
-        std::string_view receiptId = {}
+        std::int64_t occurredAtMs
     );
 
-    static ruvia::task<void>
-    applyBatch(ruvia::web_worker_context& context, const std::vector<Evaluation>& evaluations, std::size_t begin, std::size_t end);
+    template <typename Database>
+    static ruvia::task<void> applyBatch(Database& database, std::span<const Evaluation> evaluations);
 
     template <typename Database>
     static ruvia::task<void> publishOutboxRows(
@@ -444,7 +445,11 @@ class AlertEvaluator final {
 
     static ruvia::db_query offlineEvaluationQuery(const std::set<std::string, std::less<>>& ruleIds);
 
-    static ruvia::db_query telemetryEvaluationQuery(const std::vector<const service::message::ParsedDeviceMessage*>& messages, const std::vector<std::string_view>& previousData);
+    static ruvia::db_query_builder<entities::AlertRuleEntity> telemetryEvaluationQuery(
+        ruvia::db_transaction& transaction,
+        const std::vector<const service::message::ParsedDeviceMessage*>& messages,
+        const std::vector<std::string_view>& previousData
+    );
 
     static void activeRules(auto& target) {
         using Rule = service::alert::entities::AlertRuleEntity;

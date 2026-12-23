@@ -9,6 +9,7 @@ import {
     openSnapshotSubscription,
     type SnapshotSubscription,
 } from '../../fixtures/live/sse-fixture';
+import { sharedChannel } from '../../fixtures/redis/redis_channel.fixture';
 
 const db = new Bun.SQL(databaseUrl),
     redis = new Bun.RedisClient(redisUrl);
@@ -290,7 +291,7 @@ try {
     assert.deepEqual(
         (
             await db`SELECT point_id,channel FROM device_external_io_binding WHERE device_id=${device} ORDER BY channel`
-        ).map((row) => [row.point_id, row.channel]),
+        ).map((row: { point_id: string; channel: string }) => [row.point_id, row.channel]),
         [
             [analog, 'AI0'],
             [output, 'do0'],
@@ -327,7 +328,7 @@ try {
         const bindings = async () =>
             (
                 await tx`SELECT point_id,channel FROM device_external_io_binding WHERE device_id=${device} ORDER BY channel`
-            ).map((row) => [row.point_id, row.channel]);
+            ).map((row: { point_id: string; channel: string }) => [row.point_id, row.channel]);
         assert.deepEqual(await bindings(), [
             [analog, 'AI0'],
             [output, 'do0'],
@@ -469,7 +470,8 @@ try {
         'configuration was not applied'
     );
     const sendRecord = (record: Buffer) => socket!.send(envelope(40, field(1, record)));
-    const t = Date.now();
+    // Keep the entire replay timeline before reception, even on a fast worker.
+    const t = Date.now() - 2000;
     const common = (
         id: string,
         protocol: number,
@@ -520,7 +522,13 @@ try {
             ).length > 0,
         'raw IO value not persisted'
     );
-    const rows =
+    const rows: {
+        protocol: string;
+        source: string;
+        point_id: string;
+        value_int: bigint | null;
+        value_double: number | null;
+    }[] =
         await db`SELECT protocol,source,point_id,value_int,value_double FROM device_data WHERE device_id=${device}`;
     assert(
         rows.some(
@@ -649,15 +657,15 @@ try {
     );
     assert.equal(live.value, '12', 'late IO sample regressed the live derived value');
 
+    const rawReading = (id: string, time: number, value: number) =>
+        Buffer.concat([
+            ...common(id, 2, primary, time),
+            field(14, Buffer.from([0, 7, 0, 0, 0, 5, 1, 3, 2, 0, value])),
+            field(20, Buffer.from([0, 7, 0, 0, 0, 6, 1, 3, 0, 100, 0, 1])),
+        ]);
     // Exercise durable incremental state and a late replay spanning multiple pages.
     for (let index = 0; index < 300; index++)
-        sendRecord(
-            Buffer.concat([
-                ...common(crypto.randomUUID(), 2, primary, t + 3 + index * 2),
-                field(14, Buffer.from([0, 7, 0, 0, 0, 5, 1, 3, 2, 0, 10])),
-                field(20, Buffer.from([0, 7, 0, 0, 0, 6, 1, 3, 0, 100, 0, 1])),
-            ])
-        );
+        sendRecord(rawReading(crypto.randomUUID(), t + 3 + index * 2, 10));
     await until(
         async () =>
             Number(
@@ -667,14 +675,11 @@ try {
             ) >= 304,
         'incremental acquisition journal did not commit all inputs'
     );
+    // Upgraded installations have a head but no segments until the next rebuild.
+    const digestHex = previousDigest.toString('hex');
+    await db`DELETE FROM edge_acquisition_segment WHERE node_id=${node} AND digest=${digestHex} AND device_id=${device}`;
     const historicalLate = crypto.randomUUID();
-    sendRecord(
-        Buffer.concat([
-            ...common(historicalLate, 2, primary, t + 104),
-            field(14, Buffer.from([0, 7, 0, 0, 0, 5, 1, 3, 2, 0, 6])),
-            field(20, Buffer.from([0, 7, 0, 0, 0, 6, 1, 3, 0, 100, 0, 1])),
-        ])
-    );
+    sendRecord(rawReading(historicalLate, t + 104, 6));
     await until(
         async () =>
             (
@@ -846,6 +851,146 @@ try {
         const value = await redis.send('HGET', [`iot:v2:device:${device}:latest`, derived]);
         return value !== null && JSON.parse(String(value)).value === '16';
     }, 'new configuration did not calculate its own values');
+
+    // Feed a single projector read atomically: the gateway intentionally drops
+    // duplicate record IDs before they reach the durable replay path.
+    const streams = (await redis.send('SMEMBERS', ['iot:v3:edge:projector:streams'])) as string[];
+    const stream = streams.find((name) => /^iot:v3:edge:projector:[\da-f-]{36}:\d+$/.test(name));
+    assert(stream);
+    const project = async (records: Buffer[], conflict?: { wire: Buffer; newId: string }) => {
+        if (conflict) records.push(conflict.wire);
+        const ids = (await redis.send('EVAL', [
+            `local ids = {}
+            for i=2,#ARGV do
+                local wire=ARGV[i]:gsub('..',function(pair) return string.char(tonumber(pair,16)) end)
+                ids[#ids+1]=redis.call('XADD',KEYS[1],'*','kind','ingress','wire',wire,'received_at_ms',ARGV[1])
+            end
+            redis.call('PUBLISH',KEYS[2],ids[#ids])
+            return ids`,
+            '2',
+            stream,
+            sharedChannel(redisUrl, `consumer:input:${stream}`),
+            String(Date.now()),
+            ...records.map((record) => envelope(40, field(1, record)).toString('hex')),
+        ])) as string[];
+        if (conflict) {
+            const bad = ids.pop();
+            assert(bad);
+            try {
+                await until(async () => {
+                    const pending = (await redis.send('XPENDING', [
+                        stream,
+                        'iot-engine:edge-projector',
+                        bad,
+                        bad,
+                        '1',
+                    ])) as unknown[][];
+                    return Number(pending[0]?.[3]) >= 2;
+                }, 'conflicting replay was not rejected and retried');
+                assert.equal(
+                    (
+                        await db`SELECT 1 FROM edge_acquisition_sample WHERE node_id=${node} AND digest=${digestHex} AND device_id=${device} AND record_id=${conflict.newId}`
+                    ).length,
+                    0,
+                    'failed journal batch committed a partial insert'
+                );
+            } finally {
+                // Only discard the invalid fixture entry. Its pending siblings must
+                // recover normally and commit a complete replay on the next attempt.
+                await redis.send('XDEL', [stream, bad]);
+            }
+        }
+        const last = ids.at(-1);
+        assert(last);
+        await until(
+            async () =>
+                Number(
+                    await redis.send('EVAL', [
+                        "return #redis.call('XRANGE',KEYS[1],ARGV[1],ARGV[1])",
+                        '1',
+                        stream,
+                        last,
+                    ])
+                ) === 0,
+            'journal batch did not recover and commit'
+        );
+    };
+    const sumsAt = async (time: number) => {
+        const values =
+            await db`SELECT COALESCE(value_text, value_int::text, value_double::text) AS value
+            FROM device_data WHERE device_id=${device} AND source='derived' AND configuration_digest=${digestHex}
+            AND report_time=to_timestamp(${time}/1000.0) AND point_id=${derived} ORDER BY value`;
+        return values.map((row: { value: string }) => row.value);
+    };
+    const prefix = async () => {
+        const rows = await db`SELECT xmin::text AS version FROM device_data_acquisition
+            WHERE device_id=${device} AND connection_id=${node} AND source='derived' AND configuration_digest=${digestHex}
+            AND report_time=to_timestamp(${t + 104}/1000.0)`;
+        assert.equal(rows.length, 1, 'derived acquisition prefix missing or duplicated');
+        return rows[0].version;
+    };
+    const beforeReplay = await prefix();
+
+    // 305 journaled inputs plus 207 seal the second segment. The next ID
+    // at its exact timestamp supplies the other source, on the following page.
+    const boundary = `5${crypto.randomUUID().slice(1)}`;
+    const boundaryIo = `7${crypto.randomUUID().slice(1)}`;
+    const boundaryRaw = rawReading(boundary, t + 808, 7);
+    await project([
+        ...Array.from({ length: 206 }, (_, index) =>
+            rawReading(crypto.randomUUID(), t + 602 + index, 10)
+        ),
+        boundaryRaw,
+        boundaryRaw,
+    ]);
+    assert.equal(
+        (
+            await db`SELECT record_id FROM edge_acquisition_segment WHERE node_id=${node} AND digest=${digestHex} AND device_id=${device} ORDER BY observed_at_ms DESC LIMIT 1`
+        )[0].record_id,
+        boundary
+    );
+    await project([
+        boundaryRaw,
+        Buffer.concat([...common(boundaryIo, 7, io, t + 808), field(9, oldAi)]),
+        rawReading(crypto.randomUUID(), t + 810, 10),
+    ]);
+    assert.deepEqual(await sumsAt(t + 808), ['8', '9']);
+
+    const middle = crypto.randomUUID();
+    await project([rawReading(middle, t + 809, 6)], {
+        wire: rawReading(middle, t + 809, 4),
+        newId: middle,
+    });
+    assert.deepEqual(
+        await sumsAt(t + 808),
+        ['8', '9'],
+        'checkpoint millisecond lost its remaining output'
+    );
+    assert.deepEqual(
+        await sumsAt(t + 809),
+        ['7'],
+        'replay did not advance through the checkpoint millisecond'
+    );
+
+    // An earlier ID in that same millisecond invalidates the segment itself.
+    // A conflict against a persisted ID must roll back the new insert too.
+    const first = `3${crypto.randomUUID().slice(1)}`;
+    await project([rawReading(first, t + 808, 5)], {
+        wire: rawReading(boundary, t + 808, 9),
+        newId: first,
+    });
+    assert.deepEqual(
+        await sumsAt(t + 808),
+        ['6', '7'],
+        'same-time late input did not replace stale outputs'
+    );
+    assert.equal(
+        await prefix(),
+        beforeReplay,
+        'suffix repair rewrote the unaffected history prefix'
+    );
+    await project([rawReading(crypto.randomUUID(), t + 811, 9)]);
+    assert.deepEqual(await sumsAt(t + 811), ['10'], 'append did not resume the repaired head');
     const oldRaw = crypto.randomUUID(),
         oldIo = crypto.randomUUID(),
         lateTime = Date.now();

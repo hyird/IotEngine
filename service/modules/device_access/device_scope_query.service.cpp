@@ -88,9 +88,7 @@ ruvia::db_predicate permits(std::string_view alias, DeviceAccessLevel minimum) {
 
 ruvia::db_query visibleGroupIds(const DeviceActor& actor) {
     ruvia::db_query visible;
-    visible.select(Device::column<"group_id">("scoped").to_expr())
-        .from("visible_device", "scoped")
-        .where(Device::column<"group_id">("scoped").is_not_null());
+    visible.select(ruvia::db_expr::column("group_id")).from("visible_counts");
     ruvia::db_query ownedGroups;
     ownedGroups.select(Group::column<"id">("owned").to_expr())
         .from(Group::table_name(), "owned")
@@ -128,16 +126,20 @@ ruvia::db_query DeviceScopeQuery::visibleIds(const DeviceActor& actor) {
 
 ruvia::db_query DeviceScopeQuery::visibleGroups(const DeviceActor& actor) {
     auto groups = rankedDevices(actor);
-    ruvia::db_query visibleDevices;
-    visibleDevices.select(Device::column<"group_id">("d").to_expr()).from("ranked_device", "d").where(permits("d", DeviceAccessLevel::view));
+    const auto groupId = Device::column<"group_id">("d");
+    ruvia::db_query counts;
+    counts.select({ groupId.to_expr(), ruvia::db_expr::count().as("device_count") })
+        .from("ranked_device", "d")
+        .where(groupId.is_not_null() && permits("d", DeviceAccessLevel::view))
+        .group_by({ groupId.to_expr() });
     const std::array<ruvia::borrowed_text, 1> idCols{ { "id" } };
-    groups.with("visible_device", std::move(visibleDevices))
+    groups.with("visible_counts", std::move(counts))
         .with("visible_group", visibleGroupIds(actor), { .recursive_ = true, .columns_ = idCols });
-    ruvia::db_query count;
-    count.select(ruvia::db_expr::count()).from("visible_device", "scoped").where(Device::column<"group_id">("scoped") == Group::column<"id">("g"));
-    groups.select({ ruvia::db_selection::star("g"), ruvia::db_expr::subquery(count).as("device_count") })
+    const auto count = ruvia::db_expr::coalesce({ ruvia::db_expr::table_column("counts", "device_count"), sql::integer(0) });
+    groups.select({ ruvia::db_selection::star("g"), count.as("device_count") })
         .from(Group::table_name(), "g")
         .join(ruvia::db_join_type::inner, "visible_group", "visible", ruvia::db_expr::table_column("visible", "id") == Group::column<"id">("g").to_expr())
+        .join(ruvia::db_join_type::left, "visible_counts", "counts", ruvia::db_expr::table_column("counts", "group_id") == Group::column<"id">("g").to_expr())
         .where(Group::column<"deleted_at">("g").is_null());
     return groups;
 }

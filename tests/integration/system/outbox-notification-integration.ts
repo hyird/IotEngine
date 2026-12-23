@@ -222,6 +222,28 @@ try {
     }
     console.log('PASS query changes publish one entity or the whole topic');
 
+    // Reverse the physical insertion order. Claiming updates available_at to
+    // the lease deadline, but publication must still use the original order.
+    const orderedTopic = `ordered-${crypto.randomUUID()}`;
+    const received: string[] = [];
+    const subscriber = new Bun.RedisClient(redisUrl);
+    try {
+        await subscriber.subscribe(sharedChannel(redisUrl, `live:topic:${orderedTopic}`), (id) => {
+            received.push(id);
+        });
+        const batch = await db`INSERT INTO outbox_event
+            (id,event_type,aggregate_type,aggregate_id,action,schema_version,lane,available_at)
+            SELECT gen_random_uuid(),'query.changed',${orderedTopic},n::text,'test',2,1,
+                   now() - make_interval(secs => 10 - n)
+            FROM generate_series(5,1,-1) AS n RETURNING id`;
+        ids.push(...batch.map((row) => row.id));
+        await until(() => received.length >= batch.length, 'ordered delivery did not drain');
+        assert.deepEqual(received, ['1', '2', '3', '4', '5']);
+    } finally {
+        await subscriber.unsubscribe().catch(() => {});
+        subscriber.close();
+    }
+
     const future = await insert(2);
     await Bun.sleep(500);
     assert.equal(await published(future), false, 'future event published before its deadline');
@@ -240,6 +262,7 @@ try {
     const lease = 'iot:coordinator:outbox:lease';
     const temporaryHolder = crypto.randomUUID();
     let recovering: string;
+    const receiptDevice = crypto.randomUUID();
     await redis.send('SET', [lease, temporaryHolder, 'PX', '15000']);
     try {
         await until(
@@ -248,6 +271,21 @@ try {
             10000
         );
         recovering = await insert();
+        await db`INSERT INTO alert_evaluation_receipt(message_id,device_id,created_at)
+            SELECT gen_random_uuid(),${receiptDevice},
+                   CASE WHEN n=0 THEN now() ELSE now()-interval '8 days' END
+            FROM generate_series(0,2001) n`;
+        const [cleanup] = await db`SELECT prune_alert_receipts() AS delay`;
+        assert.equal(Number(cleanup.delay), 100, 'overdue receipt backlog must be resumed');
+        assert.equal(
+            Number(
+                (
+                    await db`SELECT count(*) AS remaining FROM alert_evaluation_receipt WHERE device_id=${receiptDevice}`
+                )[0].remaining
+            ),
+            1002,
+            'one cleanup must remove only a bounded batch'
+        );
     } finally {
         await redis.send('EVAL', [
             "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end; return 0",
@@ -263,6 +301,12 @@ try {
     );
     await until(() => coordinatorActive(), 'coordinator lease did not recover', 10000);
     assert.equal((await listenerPids()).length, 1, 'lease handover leaked a LISTEN session');
+    await until(async () => {
+        const remaining = await db`SELECT created_at > now()-interval '7 days' AS fresh
+            FROM alert_evaluation_receipt WHERE device_id=${receiptDevice}`;
+        return remaining.length === 1 && remaining[0].fresh;
+    }, 'coordinator must resume expired receipts without another alert evaluation');
+    await db`DELETE FROM alert_evaluation_receipt WHERE device_id=${receiptDevice}`;
     console.log('PASS coordinator failover/reacquire catches up committed events');
 
     // This fixture owns Redis. Temporarily make the destination reject XADD to

@@ -9,6 +9,7 @@ import {
     redisUrl,
 } from '../../fixtures/integration/architecture-fixture';
 import { ADMIN_USER_ID, until } from '../../fixtures/integration/integration-helpers-fixture';
+
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
 const admin = ADMIN_USER_ID;
@@ -21,6 +22,7 @@ const scheme = crypto.randomUUID();
 type Sample = {
     at: number;
     value?: number;
+    valuesJson?: string;
     interval: number;
     policy?: 'report' | 'change';
     model?: string;
@@ -42,9 +44,13 @@ async function createDevice() {
     return device;
 }
 function sampleFields(device: string, sample: Sample, id: string) {
-    const values = JSON.stringify({
-        values: { [point]: { name: 'temperature', unit: 'C', value: sample.value ?? sample.at } },
-    });
+    const values =
+        sample.valuesJson ??
+        JSON.stringify({
+            values: {
+                [point]: { name: 'temperature', unit: 'C', value: sample.value ?? sample.at },
+            },
+        });
     return [
         'acquisition_id',
         id,
@@ -91,11 +97,18 @@ async function publish(device: string, sample: Sample) {
     await publishFixtureEvent(redis, stream, sampleFields(device, sample, id), 'telemetry');
     return id;
 }
-// Appends all samples in one script so Dispatch and History read them as one batch.
+// Append atomically and wait for the newest observation (last in these batches).
 async function publishBatch(device: string, samples: Sample[]) {
-    const ids = samples.map(() => crypto.randomUUID());
-    const entries = samples.map((sample, index) => sampleFields(device, sample, ids[index]!));
-    const arguments_ = entries.flatMap((fields) => [String(fields.length), ...fields]);
+    const ids: string[] = [];
+    const arguments_: string[] = [];
+    for (const sample of samples) {
+        const id = crypto.randomUUID();
+        const fields = sampleFields(device, sample, id);
+        ids.push(id);
+        arguments_.push(String(fields.length), ...fields);
+    }
+    const newest = ids.at(-1);
+    assert.ok(newest);
     await redis.send('EVAL', [
         `local cursor=1
 for entry=1,tonumber(ARGV[1]) do
@@ -107,11 +120,12 @@ end
 return 1`,
         '1',
         stream,
-        String(entries.length),
+        String(samples.length),
         ...arguments_,
     ]);
     // Wake Dispatch through the fixture path with a sample of another device.
     await publish(await createDevice(), { at: 0, interval: 0 });
+    await processed(device, newest);
     return ids;
 }
 // Waits until History processed the message: observed samples advance the ingest state,
@@ -196,6 +210,102 @@ try {
     assert.deepEqual(await stored(unlimited), [0, 1, 2], 'interval 0 stores every sample');
     console.log('PASS interval 0 is unlimited');
 
+    const mixed = await createDevice();
+    const humidity = crypto.randomUUID();
+    const readings = (temperature: number, moisture: number) =>
+        JSON.stringify({
+            values: { [point]: { value: temperature }, [humidity]: { value: moisture } },
+        });
+    await send(mixed, [{ at: 0, interval: 0, valuesJson: readings(1, 20) }]);
+    const mixedIds = await publishBatch(mixed, [
+        { at: 1, interval: 0, policy: 'change', value: 1 },
+        { at: 2, interval: 0, value: 2 },
+        { at: 3, interval: 60, policy: 'change', historyOnly: true, value: 99 },
+        { at: 4, interval: 0, policy: 'change', valuesJson: readings(2, 20) },
+        { at: 5, interval: 0, policy: 'change', valuesJson: readings(2, 21) },
+        { at: 6, interval: 0, policy: 'change', value: 2 },
+    ]);
+    assert.deepEqual(
+        await stored(mixed),
+        [0, 2, 3, 5],
+        'report is a change baseline, history_only is not, and one changed point stores the whole report'
+    );
+    const written = await db`SELECT point_id, value_int::int AS value FROM device_data
+        WHERE device_id=${mixed} AND acquisition_id=${mixedIds[4]}`;
+    assert.deepEqual(Object.fromEntries(written.map((row) => [row.point_id, row.value])), {
+        [point]: 2,
+        [humidity]: 21,
+    });
+    const [mixedState] =
+        await db`SELECT previous_data, updated_at::text AS updated FROM device_data_ingest_state WHERE device_id=${mixed}`;
+    assert.equal(mixedState.previous_data.values[humidity].value, 21);
+    await send(mixed, [{ at: 100, interval: 0, historyOnly: true, value: 88 }]);
+    const [unchanged] =
+        await db`SELECT updated_at::text AS updated FROM device_data_ingest_state WHERE device_id=${mixed}`;
+    assert.equal(
+        unchanged.updated,
+        mixedState.updated,
+        'a history-only write must not touch the ingest state'
+    );
+    const [mixedLatest] =
+        await db`SELECT record_id, value FROM device_latest_value WHERE device_id=${mixed} AND element_id=${point}`;
+    assert.equal(mixedLatest.record_id, mixedIds[5]);
+    assert.equal(mixedLatest.value.value, 2);
+    await publishBatch(mixed, [
+        { at: 14, interval: 10, value: 3 },
+        { at: 15, interval: 10, policy: 'change', value: 3 },
+        { at: 16, interval: 10, policy: 'change', value: 4 },
+        { at: 17, interval: 0, value: 5 },
+        { at: 26, interval: 10, policy: 'change', value: 6 },
+        { at: 27, interval: 10, policy: 'change', value: 7 },
+    ]);
+    assert.deepEqual(
+        await stored(mixed),
+        [0, 2, 3, 5, 16, 17, 27, 100],
+        'zero intervals advance the anchor and skipped reports still set the change baseline'
+    );
+    console.log('PASS mixed storage policies share per-point observations and accepted anchors');
+
+    const typed = await createDevice();
+    // Keep the integer literals out of JavaScript's Number conversion.
+    await send(typed, [
+        {
+            at: 0,
+            interval: 0,
+            valuesJson: `{"values":{
+        "min":{"value":-9223372036854775808},"max":{"value":9223372036854775807},
+        "below":{"value":-9223372036854775809},"above":{"value":9223372036854775808},
+        "unsigned":{"value":18446744073709551615},"fraction":{"value":-1.25},
+        "flag":{"value":false},"missing":{"value":null},"text":{"value":"001"},
+        "nested":{"value":{"a":1}}
+    }}`,
+        },
+    ]);
+    const typedRows =
+        await db`SELECT point_id,value_int::text AS integer_value,value_double,value_bool,value_text,quality
+        FROM device_data WHERE device_id=${typed}`;
+    const byPoint = Object.fromEntries(typedRows.map((row) => [row.point_id, row]));
+    assert.equal(byPoint.min.integer_value, '-9223372036854775808');
+    assert.equal(byPoint.max.integer_value, '9223372036854775807');
+    for (const [key, value] of Object.entries({
+        below: '-9223372036854775809',
+        above: '9223372036854775808',
+        unsigned: '18446744073709551615',
+    })) {
+        assert.equal(byPoint[key].integer_value, null);
+        assert.equal(byPoint[key].value_text, value);
+    }
+    assert.equal(byPoint.fraction.integer_value, null);
+    assert.equal(byPoint.fraction.value_double, -1.25);
+    assert.equal(byPoint.fraction.value_text, null);
+    assert.equal(byPoint.flag.value_bool, false);
+    assert.equal(byPoint.missing.quality, 'missing');
+    assert.equal(byPoint.text.value_text, '001');
+    assert.deepEqual(JSON.parse(byPoint.nested.value_text), { a: 1 });
+    console.log(
+        'PASS historical point conversion preserves exact integer boundaries and JSON types'
+    );
+
     const attached = await createDevice();
     await send(attached, [
         { at: 0, interval: 60 },
@@ -235,11 +345,10 @@ try {
     // Samples published out of order in one batch are judged one by one in observation order
     // against the advancing anchor, not only against the state before the batch.
     const batch = await createDevice();
-    const ids = await publishBatch(
+    await publishBatch(
         batch,
         [161, 100, 130, 99, 222].map((at) => ({ at, interval: 60 }))
     );
-    await processed(batch, ids[4]!);
     assert.deepEqual(
         await stored(batch),
         [99, 161, 222],

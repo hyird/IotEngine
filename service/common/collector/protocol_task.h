@@ -15,6 +15,8 @@
 
 namespace service::message {
 
+inline constexpr std::int64_t kCommandLifetimeMs = 60'000;
+
 struct ProtocolTask {
     std::string messageId;
     std::string causationId;

@@ -297,9 +297,9 @@ try {
     const historyAt = (minute: number) => new Date(Date.UTC(2026, 1, 1, 0, minute)).toISOString();
     const insertHistory = async (
         reportTime: string,
-        values: Record<string, { value: number | boolean; value_type: string }>
+        values: Record<string, { value: number | boolean; value_type: string }>,
+        acqId = crypto.randomUUID()
     ) => {
-        const acqId = crypto.randomUUID();
         const connId = crypto.randomUUID();
         await db`INSERT INTO device_data_acquisition(id,device_id,link_id,protocol,report_time,connection_id,source,occurred_at)
             VALUES(${acqId},${device},${link},'Modbus',${reportTime},${connId},'collector',${reportTime})`;
@@ -359,6 +359,53 @@ try {
         secondPage.list.map((row: { reportTime: string }) => Date.parse(row.reportTime)),
         [Date.parse(historyAt(0))]
     );
+    assert.deepEqual(await request('GET', `${historyPath}&page=2147483649&pageSize=100`), {
+        list: [],
+        total: 3,
+        page: 2147483649,
+        pageSize: 100,
+        totalPages: 1,
+    });
+    await request('GET', `${historyPath}&page=92233720368547760&pageSize=100`, undefined, 10002);
+    // Equal times order by UUID, and an acquisition UUID may recur at a different time.
+    type HistoryRow = {
+        id: string;
+        values: Record<string, { value: number }>;
+        rawPayloadHex: string[];
+        functionCode: string | null;
+    };
+    const [olderId, newerId] = [crypto.randomUUID(), crypto.randomUUID()].sort();
+    await insertHistory(historyAt(11), { level: { value: 11, value_type: 'number' } }, olderId);
+    await insertHistory(historyAt(11), {}, newerId);
+    await insertHistory(historyAt(12), { level: { value: 12, value_type: 'number' } }, olderId);
+    await db`UPDATE device_data_acquisition SET raw_payload_hex='["0C"]',function_code='03'
+        WHERE device_id=${device} AND id=${olderId} AND report_time=${historyAt(12)}`;
+    const tiedPath = `/v1/devices/${device}/history?startTime=${encodeURIComponent(historyAt(11))}&endTime=${encodeURIComponent(historyAt(12))}`;
+    const tiedPage = await request('GET', `${tiedPath}&page=1&pageSize=2`);
+    assert.equal(tiedPage.total, 3);
+    assert.deepEqual(
+        tiedPage.list.map((row: HistoryRow) => [
+            row.id,
+            row.values.level?.value,
+            row.rawPayloadHex,
+            row.functionCode,
+        ]),
+        [
+            [olderId, 12, ['0C'], '03'],
+            [newerId, undefined, [], null],
+        ]
+    );
+    assert.deepEqual(tiedPage.list[1].values, {});
+    const lastPage = await request('GET', `${tiedPath}&page=2&pageSize=2`);
+    assert.deepEqual(
+        lastPage.list.map((row: HistoryRow) => [row.id, row.values.level.value, row.rawPayloadHex]),
+        [[olderId, 11, []]]
+    );
+    // A bad stored point is a server-side projection error, not a bad time range.
+    await db`UPDATE device_data SET value_type='json', value_text='not-json', value_int=NULL, value_double=NULL
+        WHERE device_id=${device} AND acquisition_id=${olderId} AND report_time=${historyAt(11)}`;
+    await request('GET', tiedPath, undefined, 10004);
+    assert.deepEqual(await request('GET', `${tiedPath}&page=1&pageSize=2`), tiedPage);
     for (const partial of ['page=1', 'pageSize=20', 'page=0&pageSize=20', 'page=1&pageSize=101'])
         await request('GET', `${historyPath}&${partial}`, undefined, 10001);
     await request(
@@ -394,6 +441,18 @@ try {
         `/v1/devices/${device}/history?${bulkRange}&page=1&pageSize=100`
     );
     assert.deepEqual([bulkPage.total, bulkPage.list.length], [50001, 100]);
+    const bulkLast = await request(
+        'GET',
+        `/v1/devices/${device}/history?${bulkRange}&page=501&pageSize=100`
+    );
+    assert.deepEqual(
+        [
+            bulkLast.total,
+            bulkLast.totalPages,
+            bulkLast.list.map((row: { reportTime: string }) => Date.parse(row.reportTime)),
+        ],
+        [50001, 501, [bulkStart.getTime() + 1000]]
+    );
     await db`DELETE FROM device_data WHERE device_id=${device} AND report_time >= ${bulkStart}`;
     await db`DELETE FROM device_data_acquisition WHERE device_id=${device} AND report_time >= ${bulkStart}`;
     await db`INSERT INTO device_data_acquisition(id,device_id,link_id,protocol,report_time,connection_id,source,occurred_at)
@@ -569,10 +628,6 @@ try {
         3,
         'a view share grants unpaged history'
     );
-    const shared = await subscribe('/v1/devices/events', user);
-    assert(
-        (await snapshot(shared, 'devices')).list.some((row: { id: string }) => row.id === device)
-    );
     await redis.send('HSET', [
         `iot:v2:device:${device}:latest`,
         '_element_ids',
@@ -592,6 +647,34 @@ try {
             (row: Row) => row.id === device
         )
     );
+    const shared = await subscribe('/v1/devices/events', user);
+    const sharedDevices = await snapshot(shared, 'devices');
+    const sharedRealtime = await snapshot(shared, 'realtime');
+    assert.deepEqual(
+        sharedDevices.list.map((row: Row) => row.id),
+        [device]
+    );
+    assert.deepEqual(
+        sharedRealtime.list.map((row: Row) => row.id),
+        [device]
+    );
+    const metadata = sharedDevices.list[0];
+    const metrics = sharedRealtime.list[0];
+    assert.equal(metrics.name, undefined);
+    assert.equal(metrics.access_level, 'view');
+    assert.equal(metrics.can_edit, false);
+    assert.equal(metrics.can_command, false);
+    assert.equal(metrics.elements[0].id, modbusPointId);
+    for (const field of [
+        'device_code',
+        'elements',
+        'reportTime',
+        'runtimeState',
+        'connected',
+        'access_level',
+        'can_command',
+    ])
+        assert.deepEqual(metrics[field], metadata[field], `initial snapshots disagree on ${field}`);
     const accessiblePoints = await request('GET', modbusPoints, undefined, 0, user);
     assert.deepEqual(accessiblePoints, [
         {
@@ -634,6 +717,11 @@ try {
     assert(
         !(await snapshot(shared, 'devices')).list.some((row: { id: string }) => row.id === device)
     );
+    assert.deepEqual(
+        (await snapshot(shared, 'realtime')).list,
+        [],
+        'revocation clears the initial realtime view'
+    );
     await request('PUT', `/v1/devices/groups/${group}/shares`, {
         shares: [{ subject_type: 'user', subject_id: user, access_level: 'view' }],
     });
@@ -644,9 +732,12 @@ try {
         'a group view share grants paged history'
     );
     const emptyChild = crypto.randomUUID();
+    const ancestor = crypto.randomUUID();
     try {
         await db`INSERT INTO device_group(id,name,parent_id,created_by)
-            VALUES(${emptyChild},${`${tag}_empty`},${group},${admin})`;
+            VALUES(${emptyChild},${`${tag}_empty`},${group},${admin}),
+                  (${ancestor},${`${tag}_parent`},NULL,${admin})`;
+        await db`UPDATE device_group SET parent_id=${ancestor} WHERE id=${group}`;
         await request('PUT', `/v1/devices/${device}/shares`, {
             shares: [{ subject_type: 'user', subject_id: user, access_level: 'operate' }],
         });
@@ -659,6 +750,11 @@ try {
         await groupView.close();
         assert.equal(groups.find((row) => row.id === group)?.deviceCount, 1);
         assert.equal(groups.find((row) => row.id === emptyChild)?.deviceCount, 0);
+        assert.equal(
+            groups.find((row) => row.id === ancestor)?.deviceCount,
+            0,
+            'an unshared ancestor is visible but counts only direct devices'
+        );
         await request('PUT', `/v1/devices/${device}/shares`, { shares: [] });
         const inherited = await request('GET', `/v1/devices/${device}`, undefined, 0, user);
         assert.equal(
@@ -668,7 +764,8 @@ try {
         );
         assert.equal(inherited.can_command, false);
     } finally {
-        await db`DELETE FROM device_group WHERE id=${emptyChild}`;
+        await db`UPDATE device_group SET parent_id=NULL WHERE id=${group}`;
+        await db`DELETE FROM device_group WHERE id IN (${emptyChild},${ancestor})`;
     }
     await request('PUT', `/v1/devices/groups/${group}/shares`, { shares: [] });
     // Each channel enforces its own permission without terminating authorized channels.
@@ -745,7 +842,14 @@ try {
         const stream = await subscribe('/v1/devices/events');
         for (const eventName of ['devices', 'realtime']) {
             const data = await snapshot(stream, eventName);
-            assert.equal(data.list.filter((row: { id: string }) => ids.has(row.id)).length, 400);
+            const order = data.list.map((row: Row) => row.id).filter((id: string) => ids.has(id));
+            assert.equal(order.length, 400);
+            if (eventName === 'realtime') assert.deepEqual(order, [...ids].sort());
+            else
+                assert.deepEqual(
+                    order.filter((id: string) => device_ids.includes(id)),
+                    device_ids
+                );
             assert(Buffer.byteLength(JSON.stringify(data)) > 64 * 1024);
         }
         await stream.close();

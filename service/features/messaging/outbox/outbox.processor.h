@@ -33,7 +33,9 @@ class OutboxProcessor {
     ruvia::task<void> retireDiagnostics(ruvia::web_worker_context& context);
     [[nodiscard]] std::optional<Clock::time_point> nextAgeAlert() const;
     void updateAgeAlert();
-    ruvia::task<Clock::time_point> cleanupReceipts(ruvia::web_worker_context& context);
+    enum class ReceiptKind { Outbox,
+                             Alert };
+    ruvia::task<Clock::time_point> cleanupReceipts(ruvia::web_worker_context& context, ReceiptKind kind);
     void updateAlert(std::string name, std::int64_t value, std::int64_t threshold);
 
     observability::RuntimeDiagnostics& observability_;

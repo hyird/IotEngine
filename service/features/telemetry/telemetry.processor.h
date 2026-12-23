@@ -202,18 +202,17 @@ class TelemetryProcessor {
   protected:
     template <typename Database>
     static auto persistenceQuery(Database&& database, std::span<const message::ParsedDeviceMessage> messages, bool authoritativeDerivedHistory = false) {
-        const auto emptyJson = ruvia::db_expr::value("{}").cast(ruvia::db_data_type::jsonb);
         auto persistedBuilder = database.template repository<service::device::entities::DeviceDataEntity>().query_builder("update_barrier");
-        appendStoragePolicy(persistedBuilder, messages, authoritativeDerivedHistory, emptyJson);
+        appendStoragePolicy(persistedBuilder, messages, authoritativeDerivedHistory);
 
         auto insertedAcqBuilder = database.template repository<service::device::entities::DeviceDataAcquisitionEntity>().insert_builder();
         auto insertedBuilder = database.template repository<service::device::entities::DeviceDataEntity>().insert_builder();
         auto storedAnchorsBuilder = database.template repository<persistence::DeviceDataStorageStateEntity>().insert_builder();
-        appendHistoryWrites(persistedBuilder, insertedAcqBuilder, insertedBuilder, storedAnchorsBuilder, emptyJson);
+        appendHistoryWrites(persistedBuilder, insertedAcqBuilder, insertedBuilder, storedAnchorsBuilder);
 
         auto latestValuesBuilder = database.template repository<latest::persistence::DeviceLatestValueEntity>().insert_builder();
         auto stateUpdatedBuilder = database.template repository<persistence::DeviceDataIngestStateEntity>().update_builder("state");
-        appendLatestWrites(persistedBuilder, latestValuesBuilder, stateUpdatedBuilder, emptyJson);
+        appendLatestWrites(persistedBuilder, latestValuesBuilder, stateUpdatedBuilder);
         return persistedBuilder;
     }
 
@@ -221,14 +220,15 @@ class TelemetryProcessor {
     static ruvia::task<void> persist(ruvia::web_worker_context& context, const std::vector<message::ParsedDeviceMessage>& messages);
 
   public:
-    static ruvia::task<void> persistSnapshotDerived(ruvia::web_worker_context&, ruvia::db_transaction& transaction, std::string_view nodeId, std::string_view digest, std::string_view deviceId, const std::vector<message::ParsedDeviceMessage>& messages, bool replace = false);
+    // replace 删除指定毫秒起（含该毫秒的全部记录）的派生历史；未指定下界时替换全部。
+    static ruvia::task<void> persistSnapshotDerived(ruvia::web_worker_context&, ruvia::db_transaction& transaction, std::string_view nodeId, std::string_view digest, std::string_view deviceId, const std::vector<message::ParsedDeviceMessage>& messages, bool replace = false, std::optional<std::int64_t> lowerBoundMs = std::nullopt);
 
   private:
-    static void appendStoragePolicy(ruvia::db_query_builder<service::device::entities::DeviceDataEntity>& persistedBuilder, std::span<const message::ParsedDeviceMessage> messages, bool authoritativeDerivedHistory, const ruvia::db_expr& emptyJson);
+    static void appendStoragePolicy(ruvia::db_query_builder<service::device::entities::DeviceDataEntity>& persistedBuilder, std::span<const message::ParsedDeviceMessage> messages, bool authoritativeDerivedHistory);
 
-    static void appendHistoryWrites(ruvia::db_query_builder<service::device::entities::DeviceDataEntity>& persistedBuilder, ruvia::db_write_query_builder<service::device::entities::DeviceDataAcquisitionEntity>& insertedAcqBuilder, ruvia::db_write_query_builder<service::device::entities::DeviceDataEntity>& insertedBuilder, ruvia::db_write_query_builder<persistence::DeviceDataStorageStateEntity>& storedAnchorsBuilder, const ruvia::db_expr& emptyJson);
+    static void appendHistoryWrites(ruvia::db_query_builder<service::device::entities::DeviceDataEntity>& persistedBuilder, ruvia::db_write_query_builder<service::device::entities::DeviceDataAcquisitionEntity>& insertedAcqBuilder, ruvia::db_write_query_builder<service::device::entities::DeviceDataEntity>& insertedBuilder, ruvia::db_write_query_builder<persistence::DeviceDataStorageStateEntity>& storedAnchorsBuilder);
 
-    static void appendLatestWrites(ruvia::db_query_builder<service::device::entities::DeviceDataEntity>& persistedBuilder, ruvia::db_write_query_builder<latest::persistence::DeviceLatestValueEntity>& latestValuesBuilder, ruvia::db_write_query_builder<persistence::DeviceDataIngestStateEntity>& stateUpdatedBuilder, const ruvia::db_expr& emptyJson);
+    static void appendLatestWrites(ruvia::db_query_builder<service::device::entities::DeviceDataEntity>& persistedBuilder, ruvia::db_write_query_builder<latest::persistence::DeviceLatestValueEntity>& latestValuesBuilder, ruvia::db_write_query_builder<persistence::DeviceDataIngestStateEntity>& stateUpdatedBuilder);
 
     static ruvia::task<void> persistTransaction(ruvia::db_transaction& transaction, std::span<const message::ParsedDeviceMessage> messages, bool authoritativeDerivedHistory = false);
 };

@@ -5,8 +5,10 @@
 #include <cmath>
 #include <limits>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 
 #include <ruvia/binary_text_encoding.h>
@@ -17,6 +19,7 @@
 #include <ruvia/model_json.h>
 
 #include "service/common/database/advisory_lock.h"
+#include "service/common/database/expression.h"
 #include "service/common/live/live.message.h"
 #include "service/common/messaging/envelope.h"
 #include "service/common/messaging/stream.h"
@@ -49,8 +52,7 @@ RUVIA_MODEL(ExternalIoKind, RUVIA_REQUIRED_FIELD(kind, ruvia::model_string));
 // The immutable catalog shares the same bounded lifetime as the decoded snapshot.
 class AcquisitionSnapshots final {
   public:
-    template <typename Database>
-    static ruvia::task<void> project(Database& database, pb::DeviceStatusReport& report, ProjectionState& state, const AcquisitionConfiguration& configured, const std::string& nodeId, std::int64_t receivedAtMs, const pb::TelemetryRecord& record, std::int64_t epoch, ProjectionBatch& batch) {
+    static ruvia::task<void> project(ruvia::db_executor& database, pb::DeviceStatusReport& report, ProjectionState& state, const AcquisitionConfiguration& configured, const std::string& nodeId, std::int64_t receivedAtMs, const pb::TelemetryRecord& record, std::int64_t epoch, ProjectionBatch& batch) {
         const auto digest = ruvia::encode_lower_hex(record.configuration_sha256());
         auto key = nodeId + ':' + digest;
         auto& snapshots = state.acquisitionSnapshots;
@@ -92,143 +94,306 @@ class AcquisitionSnapshots final {
     }
 };
 
-service::message::ParsedDeviceMessage decodeAcquisitionSample(const service::edge::persistence::AcquisitionSampleEntity& row, const service::message::ParsedDeviceMessage& prototype) {
-    const auto parsedDocument = ruvia::parse_json<AcquisitionSampleDocument>(row.get<"payload">());
-    if (!parsedDocument.has_value()) {
+using Journal = persistence::AcquisitionSampleEntity;
+using Head = persistence::AcquisitionCalculationEntity;
+using Segment = persistence::AcquisitionSegmentEntity;
+using Input = message::ParsedDeviceMessage;
+using Derived = service::derived::DerivedPointProcessor;
+
+constexpr std::size_t kSegmentSize = 256;
+
+template <typename Entity>
+ruvia::db_predicate journalScope(const Input& sample) {
+    return Entity::template column<"node_id">() == std::string_view(sample.connectionId) &&
+        Entity::template column<"digest">() == std::string_view(sample.configurationDigest) &&
+        Entity::template column<"device_id">() == std::string_view(sample.deviceId);
+}
+
+template <typename Entity>
+Entity journalRow(const Input& sample) {
+    Entity row;
+    row.template set<"node_id">(sample.connectionId);
+    row.template set<"digest">(sample.configurationDigest);
+    row.template set<"device_id">(sample.deviceId);
+    row.template set<"record_id">(sample.messageId);
+    row.template set<"observed_at_ms">(sample.observedAtMs);
+    return row;
+}
+
+// Replay needs neither packet bytes nor the original upload's live state.
+Input replayInput(const Input& sample) {
+    return {
+        .acquisitionId = sample.messageId,
+        .configurationDigest = sample.configurationDigest,
+        .configurationEpoch = sample.configurationEpoch,
+        .messageId = sample.messageId,
+        .linkId = sample.linkId,
+        .deviceId = sample.deviceId,
+        .modelId = sample.modelId,
+        .protocol = sample.protocol,
+        .connectionId = sample.connectionId,
+        .occurredAtMs = sample.occurredAtMs,
+        .observedAtMs = sample.observedAtMs,
+        .storagePolicy = sample.storagePolicy,
+        .valuesJson = sample.valuesJson
+    };
+}
+
+Input decodeAcquisitionSample(const Journal& row, const Input& prototype) {
+    const auto document = ruvia::parse_json<AcquisitionSampleDocument>(row.get<"payload">());
+    if (!document) {
         throw std::runtime_error("invalid acquisition sample document");
     }
-    const auto& document = parsedDocument.value();
-    auto input = prototype;
+    Input input;
     input.messageId = input.acquisitionId = row.get<"record_id">();
-    input.linkId = document.get<"linkId">().view();
-    input.modelId = document.get<"modelId">().view();
-    input.protocol = document.get<"protocol">().view();
-    input.occurredAtMs = document.get<"occurredAtMs">();
+    input.configurationDigest = prototype.configurationDigest;
+    input.configurationEpoch = prototype.configurationEpoch;
+    input.deviceId = prototype.deviceId;
+    input.connectionId = prototype.connectionId;
+    input.linkId = document->get<"linkId">().view();
+    input.modelId = document->get<"modelId">().view();
+    input.protocol = document->get<"protocol">().view();
+    input.occurredAtMs = document->get<"occurredAtMs">();
     input.observedAtMs = row.get<"observed_at_ms">();
-    input.valuesJson = document.get<"valuesJson">().view();
-    input.storagePolicy = document.get<"storagePolicy">().view();
+    input.valuesJson = document->get<"valuesJson">().view();
+    input.storagePolicy = document->get<"storagePolicy">().view();
     return input;
 }
 
-ruvia::task<std::vector<service::message::ParsedDeviceMessage>> loadHistoricalPage(ruvia::db_transaction& transaction, const service::message::ParsedDeviceMessage& prototype, const std::optional<std::pair<std::int64_t, std::string>>& cursor) {
-    using Entity = service::edge::persistence::AcquisitionSampleEntity;
-    ruvia::db_find_options options;
-    options.where_ = Entity::column<"node_id">() == std::string_view(prototype.connectionId) && Entity::column<"digest">() == std::string_view(prototype.configurationDigest) && Entity::column<"device_id">() == std::string_view(prototype.deviceId);
-    if (cursor) {
-        options.where_ = options.where_ && ((Entity::column<"observed_at_ms">() > cursor->first) || ((Entity::column<"observed_at_ms">() == cursor->first) && (Entity::column<"record_id">() > std::string_view(cursor->second))));
+void validateReplay(const Input& sample, const Input& previous) {
+    // Delivery time can change on retry; the first journaled time remains authoritative.
+    const auto protectedFields = [](const Input& input) {
+        return std::tie(input.observedAtMs, input.linkId, input.modelId, input.protocol, input.valuesJson, input.storagePolicy);
+    };
+    if (protectedFields(sample) != protectedFields(previous)) {
+        throw std::runtime_error("replayed acquisition sample changed its protected payload");
     }
-    const std::array<ruvia::db_order_term, 2> order{ { { Entity::column<"observed_at_ms">().to_expr() }, { Entity::column<"record_id">().to_expr() } } };
-    options.order_ = order;
-    options.limit_ = 256;
-    const auto rows = co_await transaction.repository<Entity>().find(options);
-    std::vector<service::message::ParsedDeviceMessage> inputs;
-    inputs.reserve(rows.size());
-    for (const auto& row : rows) {
-        inputs.push_back(decodeAcquisitionSample(row, prototype));
-    }
-    co_return inputs;
 }
 
-// Journal, calculation checkpoint and derived history commit before ingress ACK.
-// Ordered samples advance a durable checkpoint. Late samples rebuild in bounded
-// pages, independent of arrival order, Redis state and PostgreSQL parameter limits.
+struct JournalBatch {
+    std::unordered_map<std::string_view, const Input*> byId;
+    std::vector<Journal> rows;
+
+    explicit JournalBatch(const std::vector<const Input*>& samples) {
+        byId.reserve(samples.size());
+        rows.reserve(samples.size());
+        for (const auto* sample : samples) {
+            const auto [found, unique] = byId.emplace(sample->messageId, sample);
+            if (!unique) {
+                validateReplay(*sample, *found->second);
+                continue;
+            }
+            AcquisitionSampleDocument document;
+            document.set<"linkId">(sample->linkId).set<"modelId">(sample->modelId).set<"protocol">(sample->protocol).set<"occurredAtMs">(sample->occurredAtMs).set<"valuesJson">(sample->valuesJson).set<"storagePolicy">(sample->storagePolicy);
+            const auto payload = ruvia::to_json(document);
+            rows.push_back(journalRow<Journal>(*sample));
+            rows.back().set<"payload">(std::string_view(payload.data(), payload.size()));
+        }
+    }
+
+    ruvia::task<std::vector<const Input*>> insert(ruvia::db_transaction& transaction) const {
+        const auto journal = transaction.repository<Journal>();
+        auto write = journal.insert_builder(rows);
+        write.on_conflict({ .do_nothing_ = true }).returning({ Journal::column<"record_id">().select() });
+        auto ids = co_await write.get_scalars<std::string>();
+        std::vector<const Input*> inserted;
+        inserted.reserve(ids.size());
+        for (const auto& id : ids) {
+            inserted.push_back(byId.at(id));
+        }
+        if (ids.size() != rows.size()) {
+            std::ranges::sort(ids);
+            std::vector<std::string_view> conflicts;
+            conflicts.reserve(rows.size() - ids.size());
+            for (const auto& [id, sample] : byId) {
+                if (!std::ranges::binary_search(ids, id)) {
+                    conflicts.push_back(id);
+                }
+            }
+            const auto previous = co_await journal.find({ .where_ = journalScope<Journal>(*byId.begin()->second) && Journal::column<"record_id">().in(conflicts) });
+            if (previous.size() != conflicts.size()) {
+                throw std::runtime_error("acquisition sample was not persisted");
+            }
+            for (const auto& row : previous) {
+                const auto& sample = *byId.at(row.get<"record_id">());
+                validateReplay(sample, decodeAcquisitionSample(row, sample));
+            }
+        }
+        std::ranges::sort(inserted, {}, [](const Input* input) {
+            return std::tie(input->observedAtMs, input->messageId);
+        });
+        co_return inserted;
+    }
+};
+
+struct ReplayPage {
+    std::vector<Input> inputs;
+    bool final{};
+};
+
+ruvia::task<ReplayPage> loadHistoricalPage(ruvia::db_transaction& transaction, const Input& prototype, const std::optional<Input>& previous) {
+    auto query = transaction.repository<Journal>().query_builder();
+    query.where(journalScope<Journal>(prototype));
+    if (previous) {
+        const ruvia::db_tuple timeline{ Journal::column<"observed_at_ms">().to_expr(), Journal::column<"record_id">().to_expr() };
+        const ruvia::db_tuple cursor{ ruvia::db_expr::value(previous->observedAtMs), common::database::uuid(previous->messageId) };
+        query.and_where(timeline > cursor);
+    }
+    query.order_by(Journal::column<"observed_at_ms">().asc()).add_order_by(Journal::column<"record_id">().asc()).limit(kSegmentSize + 1);
+    const auto rows = co_await query.get_many();
+    ReplayPage page;
+    page.final = rows.size() <= kSegmentSize;
+    page.inputs.reserve((std::min)(rows.size(), kSegmentSize));
+    for (const auto& row : rows) {
+        if (page.inputs.size() == kSegmentSize) {
+            break;
+        }
+        page.inputs.push_back(decodeAcquisitionSample(row, prototype));
+    }
+    co_return page;
+}
+
+struct ReplayCursor {
+    service::derived::State state;
+    std::optional<Input> previous;
+    std::size_t segmentSamples{};
+    std::optional<std::int64_t> lowerBoundMs;
+
+    template <typename Checkpoint>
+    ruvia::task<void> restore(ruvia::db_transaction& transaction, const Input& sample, const Checkpoint& checkpoint) {
+        const auto row = co_await transaction.repository<Journal>().find_first({ .where_ = journalScope<Journal>(sample) && Journal::column<"record_id">() == std::string_view(checkpoint.template get<"record_id">()) });
+        if (!row || row->template get<"observed_at_ms">() != checkpoint.template get<"observed_at_ms">()) {
+            throw std::runtime_error("historical calculation checkpoint lost its input");
+        }
+        previous = decodeAcquisitionSample(*row, sample);
+        state = service::derived::StateCodec::decode(checkpoint.template get<"state">());
+    }
+
+    ruvia::task<bool> resume(ruvia::db_transaction& transaction, const Input& earliest) {
+        const auto head = co_await transaction.repository<Head>().find_first({ .where_ = journalScope<Head>(earliest) });
+        if (head && std::tie(earliest.observedAtMs, earliest.messageId) > std::tie(head->get<"observed_at_ms">(), head->get<"record_id">())) {
+            co_await restore(transaction, earliest, *head);
+            segmentSamples = static_cast<std::size_t>(head->get<"segment_samples">());
+            co_return true;
+        }
+
+        auto segments = transaction.repository<Segment>();
+        auto invalid = journalScope<Segment>(earliest);
+        if (head) {
+            // replayHistory clamps future observations to reception time. Any such
+            // input in the affected suffix may have produced an earlier report.
+            // Missing observations sort first but report at reception: in that case
+            // no timestamp cut can safely separate the prefix.
+            const auto observed = Journal::column<"observed_at_ms">();
+            const auto received = ruvia::pg_expr::json_get_text(Journal::column<"payload">().to_expr(), "occurredAtMs").cast(ruvia::db_data_type::big_int);
+            auto bound = transaction.repository<Journal>().query_builder();
+            bound.select({ { "first_report", ruvia::db_expr::min(ruvia::db_expr::least({ observed.to_expr(), received })) } })
+                .where(journalScope<Journal>(earliest) && ((observed >= earliest.observedAtMs) || (observed <= std::int64_t{ 0 })));
+            const auto firstReport = (co_await bound.get_scalar<std::int64_t>()).value();
+            if (firstReport > 0) {
+                auto prior = segments.query_builder();
+                prior.where(invalid && (Segment::column<"observed_at_ms">() < firstReport))
+                    .order_by(Segment::column<"observed_at_ms">().desc())
+                    .add_order_by(Segment::column<"record_id">().desc());
+                if (const auto segment = co_await prior.get_first()) {
+                    co_await restore(transaction, earliest, *segment);
+                    lowerBoundMs = firstReport;
+                    invalid = invalid && (Segment::column<"observed_at_ms">() >= firstReport);
+                }
+            }
+        }
+        (void)co_await segments.delete_by(invalid);
+        co_return false;
+    }
+
+    ruvia::task<void> save(ruvia::db_transaction& transaction, bool finalPage) const {
+        if (segmentSamples != 0 && !finalPage) {
+            co_return;
+        }
+        const auto encoded = service::derived::StateCodec::encode(state);
+        if (segmentSamples == 0) {
+            auto segment = journalRow<Segment>(*previous);
+            segment.set<"state">(encoded);
+            (void)co_await transaction.repository<Segment>().insert(segment);
+        }
+        if (finalPage) {
+            auto next = journalRow<Head>(*previous);
+            next.set<"state">(encoded).set<"segment_samples">(static_cast<std::int32_t>(segmentSamples));
+            const std::array<ruvia::borrowed_text, 3> conflictColumns{ Head::column<"node_id">().name(), Head::column<"digest">().name(), Head::column<"device_id">().name() };
+            (void)co_await transaction.repository<Head>().upsert(next, { .conflict_target_ = conflictColumns });
+        }
+    }
+};
+
+ruvia::task<bool> replayJournal(ruvia::web_worker_context& context, ruvia::db_transaction& transaction, std::span<const Input* const> inserted, const service::derived::DeviceCalculation& prepared) {
+    const auto& sample = *inserted.front();
+    ReplayCursor cursor;
+    const bool append = co_await cursor.resume(transaction, sample);
+    bool replace = !append;
+    bool changed = false;
+    for (;;) {
+        ReplayPage page;
+        if (append) {
+            const auto chunk = inserted.first((std::min)(kSegmentSize - cursor.segmentSamples, inserted.size()));
+            page.inputs.reserve(chunk.size());
+            for (const auto* input : chunk) {
+                page.inputs.push_back(replayInput(*input));
+            }
+            inserted = inserted.subspan(chunk.size());
+            page.final = inserted.empty();
+        } else {
+            page = co_await loadHistoricalPage(transaction, sample, cursor.previous);
+        }
+        auto outputs = Derived::replayHistory(prepared, page.inputs, &cursor.state, cursor.previous ? &*cursor.previous : nullptr);
+        // A checkpoint can split a millisecond. Advance through the remaining
+        // IDs and deadlines but keep the untouched prefix in both history tables.
+        if (cursor.lowerBoundMs) {
+            std::erase_if(outputs, [&](const Input& output) {
+                return output.observedAtMs < *cursor.lowerBoundMs;
+            });
+        }
+        if (replace || !outputs.empty()) {
+            co_await service::telemetry::TelemetryProcessor::persistSnapshotDerived(context, transaction, sample.connectionId, sample.configurationDigest, sample.deviceId, outputs, replace, cursor.lowerBoundMs);
+            changed = true;
+            replace = false;
+        }
+        cursor.previous = std::move(page.inputs.back());
+        cursor.segmentSamples = (cursor.segmentSamples + page.inputs.size()) % kSegmentSize;
+        co_await cursor.save(transaction, page.final);
+        if (page.final) {
+            co_return changed;
+        }
+    }
+}
+
+// Journal inputs, sparse checkpoints, derived history and the head commit together.
 ruvia::task<void> recomputeHistoricalDerived(ruvia::web_worker_context& context, const ProjectionBatch& batch) {
-    using Entity = service::edge::persistence::AcquisitionSampleEntity;
-    using Checkpoint = service::edge::persistence::AcquisitionCalculationEntity;
-    using Derived = service::derived::DerivedPointProcessor;
-    using Key = std::tuple<std::string, std::string, std::string>;
-    std::map<Key, std::vector<const service::message::ParsedDeviceMessage*>> groups;
+    using Key = std::tuple<std::string_view, std::string_view, std::string_view>;
+    std::map<Key, std::vector<const Input*>> groups;
     for (const auto& sample : batch.telemetry) {
         if (!sample.configurationDigest.empty() && batch.rawCalculations.contains(sample.messageId)) {
             groups[{ sample.connectionId, sample.configurationDigest, sample.deviceId }].push_back(&sample);
         }
     }
     for (const auto& [key, samples] : groups) {
-        const auto& [nodeId, digest, deviceId] = key;
-        const auto& config = batch.rawCalculations.at(samples.front()->messageId);
+        const auto& sample = *samples.front();
+        const auto& config = batch.rawCalculations.at(sample.messageId);
         const auto sourceViews = config.sourceViews();
-        const auto prepared = Derived::prepare(deviceId, config.config, sourceViews, digest);
+        const auto prepared = Derived::prepare(sample.deviceId, config.config, sourceViews, sample.configurationDigest);
         if (!prepared) {
             continue;
         }
-        const bool changed = co_await ruvia::db(context).in_transaction([&context, &nodeId, &digest, &deviceId, &samples, &prepared](ruvia::db_transaction& transaction) -> ruvia::task<bool> {
-            co_await ruvia::pg_transaction(transaction).advisory_lock(deviceId, service::message::lock::kTelemetryDeviceSeed);
-            std::vector<service::message::ParsedDeviceMessage> insertedInputs;
-            for (const auto* sample : samples) {
-                AcquisitionSampleDocument document;
-                document.set<"linkId">(sample->linkId).set<"modelId">(sample->modelId).set<"protocol">(sample->protocol).set<"occurredAtMs">(sample->occurredAtMs).set<"valuesJson">(sample->valuesJson).set<"storagePolicy">(sample->storagePolicy);
-                const auto payload = ruvia::to_json(document);
-                Entity row;
-                row.set<"node_id">(nodeId).set<"digest">(digest).set<"device_id">(deviceId).set<"record_id">(sample->messageId).set<"observed_at_ms">(sample->observedAtMs).set<"payload">(std::string_view(payload.data(), payload.size()));
-                const auto inserted = co_await transaction.repository<Entity>().upsert(row, { .do_nothing_ = true });
-                if (inserted.affected_rows() != 0) {
-                    insertedInputs.push_back(*sample);
-                } else {
-                    ruvia::db_find_options existing;
-                    existing.where_ = Entity::column<"node_id">() == std::string_view(nodeId) && Entity::column<"digest">() == std::string_view(digest) && Entity::column<"device_id">() == std::string_view(deviceId) && Entity::column<"record_id">() == std::string_view(sample->messageId);
-                    const auto previous = co_await transaction.repository<Entity>().find_first(existing);
-                    if (!previous) {
-                        throw std::runtime_error("acquisition sample was not persisted");
-                    }
-                    auto parsedPrevious = ruvia::parse_json<AcquisitionSampleDocument>(previous->get<"payload">());
-                    if (!parsedPrevious.has_value()) {
-                        throw std::runtime_error("invalid persisted acquisition sample document");
-                    }
-                    auto previousDocument = std::move(parsedPrevious).value();
-                    previousDocument.set<"occurredAtMs">(sample->occurredAtMs);
-                    if (ruvia::to_json(previousDocument) != payload || previous->get<"observed_at_ms">() != sample->observedAtMs) {
-                        throw std::runtime_error("replayed acquisition sample changed its protected payload");
-                    }
-                }
+        const JournalBatch journal(samples);
+        const bool changed = co_await ruvia::db(context).in_transaction([&context, &sample, &journal, &prepared](ruvia::db_transaction& transaction) -> ruvia::task<bool> {
+            co_await ruvia::pg_transaction(transaction).advisory_lock(sample.deviceId, service::message::lock::kTelemetryDeviceSeed);
+            const auto inserted = co_await journal.insert(transaction);
+            if (inserted.empty()) {
+                co_return false;
             }
-            bool historyChanged = false;
-            if (!insertedInputs.empty()) {
-                std::ranges::sort(insertedInputs, {}, [](const auto& value) {
-                    return std::tie(value.observedAtMs, value.messageId);
-                });
-                ruvia::db_find_options current;
-                current.where_ = Checkpoint::column<"node_id">() == std::string_view(nodeId) && Checkpoint::column<"digest">() == std::string_view(digest) && Checkpoint::column<"device_id">() == std::string_view(deviceId);
-                const auto checkpoint = co_await transaction.repository<Checkpoint>().find_first(current);
-                const bool append = checkpoint && std::tie(insertedInputs.front().observedAtMs, insertedInputs.front().messageId) > std::tuple{ checkpoint->get<"observed_at_ms">(), std::string(checkpoint->get<"record_id">()) };
-                service::derived::State state;
-                std::optional<service::message::ParsedDeviceMessage> previous;
-                if (append) {
-                    state = service::derived::StateCodec::decode(checkpoint->get<"state">());
-                    ruvia::db_find_options last;
-                    last.where_ = Entity::column<"node_id">() == std::string_view(nodeId) && Entity::column<"digest">() == std::string_view(digest) && Entity::column<"device_id">() == std::string_view(deviceId) && Entity::column<"record_id">() == std::string_view(checkpoint->get<"record_id">());
-                    const auto row = co_await transaction.repository<Entity>().find_first(last);
-                    if (!row) {
-                        throw std::runtime_error("historical calculation checkpoint lost its input");
-                    }
-                    previous = decodeAcquisitionSample(*row, *samples.front());
-                    const auto output = Derived::replayHistory(*prepared, insertedInputs, &state, &*previous);
-                    co_await service::telemetry::TelemetryProcessor::persistSnapshotDerived(context, transaction, nodeId, digest, deviceId, output);
-                    historyChanged = !output.empty();
-                    previous = insertedInputs.back();
-                } else {
-                    co_await service::telemetry::TelemetryProcessor::persistSnapshotDerived(context, transaction, nodeId, digest, deviceId, {}, true);
-                    std::optional<std::pair<std::int64_t, std::string>> cursor;
-                    for (;;) {
-                        auto inputs = co_await loadHistoricalPage(transaction, *samples.front(), cursor);
-                        if (inputs.empty()) {
-                            break;
-                        }
-                        const auto output = Derived::replayHistory(*prepared, inputs, &state, previous ? &*previous : nullptr);
-                        co_await service::telemetry::TelemetryProcessor::persistSnapshotDerived(context, transaction, nodeId, digest, deviceId, output);
-                        previous = std::move(inputs.back());
-                        cursor.emplace(previous->observedAtMs, previous->messageId);
-                    }
-                    historyChanged = true;
-                }
-                Checkpoint next;
-                next.set<"node_id">(nodeId).set<"digest">(digest).set<"device_id">(deviceId).set<"record_id">(previous->messageId).set<"observed_at_ms">(previous->observedAtMs).set<"state">(service::derived::StateCodec::encode(state));
-                const std::array<ruvia::borrowed_text, 3> conflictColumns{ Checkpoint::column<"node_id">().name(), Checkpoint::column<"digest">().name(), Checkpoint::column<"device_id">().name() };
-                (void)co_await transaction.repository<Checkpoint>().upsert(next, { .conflict_target_ = conflictColumns });
-            }
-            co_return historyChanged;
+            co_return co_await replayJournal(context, transaction, inserted, *prepared);
         });
         if (changed) {
-            co_await service::live::publish(ruvia::redis(context), context.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, service::message::live::topic::kDeviceHistory, std::vector<std::string>{ deviceId });
+            co_await service::live::publish(ruvia::redis(context), context.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, service::message::live::topic::kDeviceHistory, std::vector<std::string>{ sample.deviceId });
         }
     }
 }
@@ -560,53 +725,52 @@ ruvia::task<void> TelemetryProjection::project(ruvia::web_worker_context& contex
         versioned |= !record.configuration_sha256().empty();
         needsConfiguration |= record.raw_requests_size() != 0 || record.protocol() == pb::PROTOCOL_EXTERNAL_IO;
     }
-    pb::DeviceStatusReport report;
-    auto projectRecords = [&report, &state, &nodeId, &records, &batch, receivedAtMs, versioned, needsConfiguration](auto& database) -> ruvia::task<void> {
-        std::int64_t epoch = -1;
+    std::int64_t epoch = -1;
+    auto database = ruvia::db(context);
+    auto configuration = state.acquisitionConfigurations.find(nodeId);
+    if (versioned || (needsConfiguration && configuration == state.acquisitionConfigurations.end())) {
+        AcquisitionConfiguration current;
         if (versioned) {
-            epoch = co_await service::configuration::acquisitionEpoch(database, nodeId);
-        }
-        // Versioned telemetry may precede a committed configuration change's notification.
-        auto configuration = state.acquisitionConfigurations.find(nodeId);
-        if (versioned || (needsConfiguration && configuration == state.acquisitionConfigurations.end())) {
-            AcquisitionConfiguration current;
+            // Notifications can lag the commit. Capture the epoch and its current
+            // configuration together, then release the lock before decoding records.
+            co_await service::configuration::lockAcquisition(context, [&](ruvia::db_transaction& transaction) -> ruvia::task<void> {
+                epoch = co_await service::configuration::acquisitionEpoch(transaction, nodeId);
+                current.items = co_await ConfigSnapshotPublisher::loadItems(transaction, nodeId, &current.calculations);
+            });
+        } else {
             current.items = co_await ConfigSnapshotPublisher::loadItems(database, nodeId, &current.calculations);
-            configuration = state.acquisitionConfigurations.insert_or_assign(nodeId, std::move(current)).first;
         }
-        const AcquisitionConfiguration empty;
-        const auto& configured = configuration == state.acquisitionConfigurations.end() ? empty : configuration->second;
-        const auto node = state.catalog.find(nodeId);
-        for (const auto& record : records.records()) {
-            // Only incomplete parts retain their nonzero part count.
-            if (record.part_count() != 0) {
-                continue;
+        configuration = state.acquisitionConfigurations.insert_or_assign(nodeId, std::move(current)).first;
+    }
+
+    pb::DeviceStatusReport report;
+    const AcquisitionConfiguration empty;
+    const auto& configured = configuration == state.acquisitionConfigurations.end() ? empty : configuration->second;
+    const auto node = state.catalog.find(nodeId);
+    for (const auto& record : records.records()) {
+        // Only incomplete parts retain their nonzero part count.
+        if (record.part_count() != 0) {
+            continue;
+        }
+        if (record.configuration_sha256().empty()) {
+            if (node != state.catalog.end()) {
+                collectTelemetry(node->second, nodeId, receivedAtMs, record, batch.telemetry, configured.items, configured.calculations);
             }
-            if (record.configuration_sha256().empty()) {
-                if (node != state.catalog.end()) {
-                    collectTelemetry(node->second, nodeId, receivedAtMs, record, batch.telemetry, configured.items, configured.calculations);
+            if ((record.raw_requests_size() || record.protocol() == pb::PROTOCOL_EXTERNAL_IO) && record.device_id().size() == 16 && record.record_id().size() == 16) {
+                const auto calculation = configured.calculations.find(service::common::uuidText(record.device_id()));
+                if (calculation != configured.calculations.end()) {
+                    batch.rawCalculations[service::common::uuidText(record.record_id())] = calculation->second;
                 }
-                if ((record.raw_requests_size() || record.protocol() == pb::PROTOCOL_EXTERNAL_IO) && record.device_id().size() == 16 && record.record_id().size() == 16) {
-                    const auto calculation = configured.calculations.find(service::common::uuidText(record.device_id()));
-                    if (calculation != configured.calculations.end()) {
-                        batch.rawCalculations[service::common::uuidText(record.record_id())] = calculation->second;
-                    }
-                }
-                continue;
             }
-            if (record.configuration_sha256().size() != 32 || record.device_id().size() != 16 || record.record_id().size() != 16) {
-                throw std::runtime_error("invalid edge acquisition snapshot identity");
-            }
-            co_await AcquisitionSnapshots::project(database, report, state, configured, nodeId, receivedAtMs, record, epoch, batch);
+            continue;
         }
-    };
-    if (versioned) {
-        co_await service::configuration::lockAcquisition(context, std::move(projectRecords));
-        if (report.devices_size() != 0) {
-            co_await NodeSnapshotProjection::saveDeviceStatus(context, nodeId, report);
+        if (record.configuration_sha256().size() != 32 || record.device_id().size() != 16 || record.record_id().size() != 16) {
+            throw std::runtime_error("invalid edge acquisition snapshot identity");
         }
-    } else {
-        auto database = ruvia::db(context);
-        co_await projectRecords(database);
+        co_await AcquisitionSnapshots::project(database, report, state, configured, nodeId, receivedAtMs, record, epoch, batch);
+    }
+    if (report.devices_size() != 0 && epoch == co_await service::configuration::acquisitionEpoch(database, nodeId)) {
+        co_await NodeSnapshotProjection::saveDeviceStatus(context, nodeId, report);
     }
 }
 

@@ -263,11 +263,15 @@ ruvia::task<void> expireOverdue(ruvia::web_worker_context& context) {
 }
 
 auto dispatchDelayQuery(ruvia::web_worker_context& context) {
-    // 未认领的命令需尽快处理；无在途命令时 MIN 返回 NULL，只等待通知。
-    const auto wakeAt = ruvia::db_expr::case_when({ { pendingAttempt(), ruvia::db_expr::now() } }, Attempt::column<"deadline">("a").to_expr());
-    const auto delayMs = ruvia::pg_expr::extract(ruvia::pg_date_part::epoch, (ruvia::db_expr::min)(wakeAt)-ruvia::pg_expr::clock_timestamp()) * 1000;
-    auto builder = activeAttemptsQuery(db(context).repository<Attempt>());
-    builder.select(ruvia::db_expr::call("ceil", { delayMs }).cast(Type::big_int), "delay");
+    // 有待认领命令时 EXISTS 命中即返回；否则只按最近截止唤醒，无在途命令时只等通知。
+    const auto attempts = db(context).repository<Attempt>();
+    auto pending = activeAttemptsQuery(attempts);
+    pending.select({ Attempt::column<"operation_id">("a").select() }).and_where(pendingAttempt());
+    auto nearest = activeAttemptsQuery(attempts);
+    nearest.select({ Attempt::column<"deadline">("a").select() }).order_by(Attempt::column<"deadline">("a").asc()).limit(1);
+    const auto delayMs = ruvia::pg_expr::extract(ruvia::pg_date_part::epoch, nearest.subquery() - ruvia::pg_expr::clock_timestamp()) * 1000;
+    auto builder = attempts.query_builder();
+    builder.from_nothing().select(ruvia::db_expr::case_when({ { pending.exists(), ruvia::db_expr::value(0).cast(Type::big_int) } }, ruvia::db_expr::call("ceil", { delayMs }).cast(Type::big_int)), "delay");
     return builder;
 }
 

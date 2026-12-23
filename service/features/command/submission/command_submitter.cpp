@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -119,7 +120,7 @@ ruvia::task<std::vector<std::string>> appendPrepared(service::common::UuidV7Stat
     std::vector<std::string> commandIds;
     commandIds.reserve(prepared.dispatches.size());
 
-    const std::array<std::string_view, 7> attemptColumns{ Attempt::column<"operation_id">().name(), Attempt::column<"queue_key">().name(), Attempt::column<"queue_kind">().name(), Attempt::column<"payload">().name(), Attempt::column<"submitted_by">().name(), Attempt::column<"node_id">().name(), Attempt::column<"max_length">().name() };
+    const std::array<std::string_view, 8> attemptColumns{ Attempt::column<"operation_id">().name(), Attempt::column<"queue_key">().name(), Attempt::column<"queue_kind">().name(), Attempt::column<"payload">().name(), Attempt::column<"submitted_by">().name(), Attempt::column<"node_id">().name(), Attempt::column<"max_length">().name(), Attempt::column<"deadline">().name() };
     ruvia::db_values_builder attemptValues(attemptColumns);
     ruvia::db_query operationInput;
     std::int32_t ordinal = 0;
@@ -159,6 +160,8 @@ ruvia::task<std::vector<std::string>> appendPrepared(service::common::UuidV7Stat
             ruvia::db_expr::value(submission.actor),
             ruvia::db_expr::value(prepared.nodeId),
             ruvia::db_expr::value(static_cast<std::int32_t>(prepared.maximum)),
+            // Collector 按任务创建时间判定过期，不能用更早的事务开始时间；Edge 保留数据库默认值。
+            prepared.kind == PendingQueueKind::Stream ? ruvia::db_expr::value(ruvia::utc_milliseconds{ std::chrono::milliseconds{ task.createdAtMs + message::kCommandLifetimeMs } }).cast(Type::timestamp_tz) : ruvia::db_expr::default_value(),
         });
         commandIds.push_back(task.messageId);
     }
