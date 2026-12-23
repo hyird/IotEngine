@@ -33,7 +33,7 @@ namespace {
 
 using Type = ruvia::db_data_type;
 using Rule = entities::AlertRuleEntity;
-using Record = entities::OpenAlertRecordEntity;
+using Record = entities::AlertRecordEntity;
 using Device = service::device::entities::DeviceEntity;
 
 ruvia::task<void> ensureDevice(service::middleware::RequestContext& c, std::string_view id) {
@@ -77,6 +77,14 @@ ruvia::task<void> ensureRuleName(service::middleware::RequestContext& c, std::st
 
 ruvia::task<void> resolveAndRemove(service::middleware::RequestContext& c, ruvia::db_predicate records, ruvia::db_predicate rules) {
     co_await db(c).in_transaction([&records, &rules](ruvia::db_transaction& transaction) -> ruvia::task<void> {
+        // Fence evaluators first: one already holding the rule may still
+        // commit a record. Resolve from the snapshot after that writer exits.
+        auto rulesBuilder = transaction.repository<Rule>().update_builder();
+        rulesBuilder.set(Rule::column<"deleted_at">().set_now())
+            .set(Rule::column<"updated_at">().set_now())
+            .and_where(rules)
+            .and_where(Rule::column<"deleted_at">().is_null());
+        (void)co_await rulesBuilder.execute();
         auto recordsBuilder = transaction.repository<Record>().update_builder();
         recordsBuilder.set(Record::column<"status">().set("resolved"))
             .set(Record::column<"resolved_at">().set_now())
@@ -84,12 +92,6 @@ ruvia::task<void> resolveAndRemove(service::middleware::RequestContext& c, ruvia
             .and_where(records)
             .and_where(Record::column<"status">().in({ "active", "acknowledged" }));
         (void)co_await recordsBuilder.execute();
-        auto rulesBuilder = transaction.repository<Rule>().update_builder();
-        rulesBuilder.set(Rule::column<"deleted_at">().set_now())
-            .set(Rule::column<"updated_at">().set_now())
-            .and_where(rules)
-            .and_where(Rule::column<"deleted_at">().is_null());
-        (void)co_await rulesBuilder.execute();
     });
     co_await rule::notifyCommitted(c);
 }

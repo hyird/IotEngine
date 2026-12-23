@@ -230,7 +230,7 @@ ruvia::task<void> listenForOutboxChanges(
     const ruvia::worker_ref& worker,
     const ruvia::db_config& database,
     ruvia::stop_token stop,
-    std::function<void()> wake
+    std::function<void(std::optional<std::string_view>)> wake
 ) {
     constexpr auto initialDelay = std::chrono::milliseconds(500);
     auto retry = initialDelay;
@@ -242,15 +242,11 @@ ruvia::task<void> listenForOutboxChanges(
             retry = initialDelay;
             // Listen first, then recover the durable snapshot. Include notifications
             // already buffered alongside ReadyForQuery in this same wake.
-            bool changed = true;
+            wake(std::nullopt);
             while (!stop.stop_requested()) {
                 while (auto* message = PQnotifies(connection.get())) {
+                    wake(std::string_view(message->extra));
                     PQfreemem(message);
-                    changed = true;
-                }
-                if (changed) {
-                    wake();
-                    changed = false;
                 }
                 co_await socket.wait(Interest::Read, stop);
                 consume(connection.get());

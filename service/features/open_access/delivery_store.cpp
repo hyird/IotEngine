@@ -32,7 +32,7 @@ std::string deliveryLogText(std::string_view text, std::size_t maxBytes) {
 
 } // namespace
 
-ruvia::task<std::vector<const Target*>> initialTargets(ruvia::web_worker_context& context, const Delivery& delivery, std::span<const Target> candidates) {
+ruvia::task<std::vector<const Target*>> initialTargets(ruvia::web_worker_context& context, const Delivery& delivery, std::span<const std::shared_ptr<const Target>> candidates) {
     const auto progress = deliveryProgressKey(delivery.eventType, delivery.id);
     const auto prefix = DeliveryRetryRecord::retryId(delivery.eventType, delivery.id, {});
     const std::string_view keys[]{ progress, DeliveryRetryRecord::kScheduleKey };
@@ -41,7 +41,7 @@ ruvia::task<std::vector<const Target*>> initialTargets(ruvia::web_worker_context
     args.push_back(DeliveryRetryRecord::kEntryPrefix);
     args.push_back(prefix);
     for (const auto& target : candidates) {
-        args.push_back(target.id);
+        args.push_back(target->id);
     }
     static const ruvia::redis_script script(persistence::kInitialTargetsScript);
     const auto reply = co_await ruvia::redis(context).eval_script(script, keys, args);
@@ -54,7 +54,7 @@ ruvia::task<std::vector<const Target*>> initialTargets(ruvia::web_worker_context
         if (index.kind() != ruvia::redis_value::kind_type::integer || index.integer() < 0 || static_cast<std::size_t>(index.integer()) >= candidates.size()) {
             infra::redis::throwReplyError("read initial delivery target index", reply);
         }
-        targets.push_back(&candidates[static_cast<std::size_t>(index.integer())]);
+        targets.push_back(candidates[static_cast<std::size_t>(index.integer())].get());
     }
     co_return targets;
 }
@@ -116,8 +116,10 @@ ruvia::task<void> enqueueResult(
         logId,
         "access_key_id",
         target.accessKeyId,
-        target.mqtt ? "mqtt_id" : "webhook_id",
+        "target_id",
         target.id,
+        "target_kind",
+        target.kind(),
         "event_type",
         delivery.eventType,
         "status",

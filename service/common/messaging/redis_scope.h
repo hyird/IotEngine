@@ -61,7 +61,6 @@ inline std::string deadlineChannel(const RedisChannelScope& scope, std::string_v
 namespace service::message::wake {
 
 inline constexpr std::string_view kFreshness{ "freshness" };
-inline constexpr std::string_view kFreshnessAlerts{ "freshness-alerts" };
 inline constexpr std::string_view kCommandDispatch{ "command-dispatch" };
 inline constexpr std::string_view kGb28181Owners{ "gb28181-owners" };
 inline constexpr std::string_view kEdgeIoDeadline{ "edge-io-deadline" };

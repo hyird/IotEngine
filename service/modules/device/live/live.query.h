@@ -1,5 +1,6 @@
 #pragma once
 
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -8,6 +9,7 @@
 #include <ruvia/context.h>
 #include <ruvia/task.h>
 
+#include "service/common/telemetry/telemetry.port.h"
 #include "service/middleware/live/live.channel.h"
 #include "service/middleware/live/live.collection.h"
 #include "service/modules/command/command.types.h"
@@ -27,6 +29,7 @@ class DeviceLiveQuery final {
 
     service::middleware::LiveCollection devices_;
     service::middleware::LiveCollection realtime_;
+    std::unique_ptr<common::LiveSubscription> subscription_;
     std::string debugDeviceId_;
     std::string commandIds_;
     bool debugAuthorized_{};

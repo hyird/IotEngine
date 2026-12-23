@@ -7,15 +7,13 @@
 #include <vector>
 
 #include <ruvia/model_json.h>
-#include <ruvia/redis_executor.h>
 
 #include "service/common/access/realtime.types.h"
 #include "service/common/command/command.message.h"
 #include "service/common/telemetry/latest.message.h"
-#include "service/common/telemetry/telemetry.message.h"
 #include "service/common/types/timestamp.h"
 #include "service/common/types/uuid.h"
-#include "service/features/open_access/access.entity.h"
+#include "service/features/telemetry/latest/latest.processor.h"
 #include "service/infra/worker/uuid_v7.h"
 #include "service/utils/number.h"
 
@@ -102,28 +100,23 @@ Command eventCommand(std::string_view payload) {
     return command;
 }
 
-ruvia::json_value formatRealtimeData(std::string_view deviceId, const DeviceCatalog& device, std::span<const ruvia::redis_key_value> reply) {
-    auto latest = persistence::deliverySnapshot(reply);
-    const auto points = latest.ordered();
+ruvia::json_value formatRealtimeData(std::string_view deviceId, const DeviceCatalog& device, const message::telemetry::LiveDevice& live) {
     wire::RealtimeData data;
     data.set<"device">(wire::deviceReference(deviceId, device.code, device.name));
     auto& values = data.ensure<"points">();
-    values.reserve(points.size());
-    for (auto* entry : points) {
-        auto& [id, point] = *entry;
-        if (const auto& encode = point.get<"encode">(); encode && encode->view() == "JPEG") {
+    values.reserve(live.points.size());
+    for (const auto& point : live.points) {
+        if (point.encode == "JPEG") {
             continue;
         }
         auto& value = values.emplace_back();
-        auto name = std::move(point).take<"name">();
-        const auto& access = point.get<"access">();
-        value.set<"id">(id)
-            .set<"name">(name ? std::move(*name) : ruvia::model_string(id))
-            .set<"access">(access && access->view() == "rw" ? "rw" : "ro")
-            .set<"unit">(std::move(point).take<"unit">().value_or(ruvia::model_string{}))
-            .set<"value">(message::telemetry::takeLatestPointValue(std::move(point)));
-        if (const auto observed = point.get<"observedAt">(); observed && *observed > 0) {
-            value.set<"time">(service::common::utcTimestampFromMilliseconds(*observed));
+        value.set<"id">(point.id)
+            .set<"name">(point.name())
+            .set<"access">(point.writable ? "rw" : "ro")
+            .set<"unit">(point.unit())
+            .set<"value">(message::telemetry::latestPointValue(point));
+        if (point.reading && point.reading->at > 0) {
+            value.set<"time">(service::common::utcTimestampFromMilliseconds(point.reading->at));
         } else {
             value.set_null<"time">();
         }
@@ -179,25 +172,26 @@ ruvia::task<RealtimeBatch> loadRealtimeDataBatch(
     if (deviceIds.empty()) {
         co_return result;
     }
-    auto pipeline = ruvia::redis(context).pipeline();
-    std::vector<std::pair<std::string_view, const DeviceCatalog*>> ordered;
+    std::vector<std::string_view> ordered;
     ordered.reserve(deviceIds.size());
     for (const auto& deviceId : deviceIds) {
         const auto found = catalog.find(deviceId);
         if (found == catalog.end() || !found->second.targets.contains("device.data.reported")) {
             continue;
         }
-        ordered.emplace_back(deviceId, &found->second);
-        pipeline.hget_all(service::message::telemetry::latestKey(deviceId));
+        ordered.push_back(deviceId);
     }
     if (ordered.empty()) {
         co_return result;
     }
-    const auto replies = co_await std::move(pipeline).exec_each<std::vector<ruvia::redis_key_value>>();
+    const auto snapshots = co_await service::telemetry::latest::readLive(context, ordered);
     result.reserve(ordered.size());
     for (std::size_t index = 0; index < ordered.size(); ++index) {
-        const auto [deviceId, deviceCatalog] = ordered[index];
-        result.emplace(deviceId, formatRealtimeData(deviceId, *deviceCatalog, replies[index]));
+        const auto deviceId = ordered[index];
+        if (!snapshots[index]) {
+            throw std::runtime_error("realtime delivery device missing");
+        }
+        result.emplace(deviceId, formatRealtimeData(deviceId, catalog.find(deviceId)->second, *snapshots[index]));
     }
     co_return result;
 }

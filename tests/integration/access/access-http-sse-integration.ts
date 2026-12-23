@@ -366,7 +366,15 @@ try {
         })
     ).id;
     assert.equal((await webhooks())[0].id, webhook);
+    const secret = async () =>
+        (
+            await db`SELECT secret FROM open_delivery_target WHERE kind='webhook' AND id=${webhook}`
+        )[0].secret;
+    const ciphertext = await secret();
+    assert(typeof ciphertext === 'string' && ciphertext.startsWith('v1:'));
+    assert(!ciphertext.includes('test-only-webhook-secret'));
     await request('PUT', `/v1/open-access/webhooks/${webhook}`, { name: `${tag}_updated` });
+    assert.equal(await secret(), ciphertext);
     stored = (await webhooks())[0];
     assert.equal(stored.timeoutSeconds, 9);
     assert.equal(stored.skipTlsVerify, true);
@@ -377,6 +385,7 @@ try {
         skipTlsVerify: false,
     });
     assert.equal((await webhooks())[0].hasSecret, false);
+    assert.equal(await secret(), null);
     assert.equal((await webhooks())[0].skipTlsVerify, false);
     for (const configuration of [
         { name: 42 },
@@ -386,6 +395,8 @@ try {
         { eventTypes: [] },
         { eventTypes: ['unsupported'] },
         { url: 'ftp://example.test/events' },
+        { url: 'mqtt://example.test' },
+        { url: 'https://example.test:65536/events' },
         { headers: [] },
         { accessKeyId: 'invalid' },
     ])
@@ -437,7 +448,9 @@ try {
         const oracle = await db`WITH fields AS (SELECT * FROM json_each(${headers}::text::json))
                 SELECT NOT EXISTS (SELECT 1 FROM fields WHERE key !~ ${pattern} OR json_typeof(value) <> 'string' OR (value #>> '{}') ~ ${control} OR lower(key) IN (SELECT jsonb_array_elements_text(${JSON.stringify(reserved)}::text::jsonb)))
                 AND NOT EXISTS (SELECT 1 FROM fields GROUP BY lower(key) HAVING count(*) > 1) AS valid`;
-        const before = (await db`SELECT headers FROM open_webhook WHERE id=${webhook}`)[0].headers;
+        const before = (
+            await db`SELECT headers FROM open_delivery_target WHERE kind='webhook' AND id=${webhook}`
+        )[0].headers;
         await request(
             'PUT',
             `/v1/open-access/webhooks/${webhook}`,
@@ -447,7 +460,9 @@ try {
             true
         );
         assert.deepEqual(
-            (await db`SELECT headers FROM open_webhook WHERE id=${webhook}`)[0].headers,
+            (
+                await db`SELECT headers FROM open_delivery_target WHERE kind='webhook' AND id=${webhook}`
+            )[0].headers,
             oracle[0].valid ? JSON.parse(headers) : before
         );
     }
@@ -516,7 +531,8 @@ try {
 } finally {
     // Soft-delete like the API: late access audits and delivery results still
     // reference these rows, and a missing row would fail their persistence.
-    if (webhook) await db`UPDATE open_webhook SET deleted_at=NOW() WHERE id=${webhook}`;
+    if (webhook)
+        await db`UPDATE open_delivery_target SET deleted_at=NOW() WHERE kind='webhook' AND id=${webhook}`;
     if (key) {
         await db`DELETE FROM open_access_log WHERE access_key_id=${key}`;
         await db`DELETE FROM open_access_key_device WHERE access_key_id=${key}`;

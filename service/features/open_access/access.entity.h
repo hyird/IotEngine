@@ -13,22 +13,10 @@
 #include <ruvia/redis_executor.h>
 
 #include "service/common/access/access.message.h"
-#include "service/common/telemetry/latest.message.h"
 #include "service/features/open_access/access.types.h"
 #include "service/utils/number.h"
 
 namespace service::access::persistence {
-
-// 对外投递需要完整快照。任一点损坏时拒绝本次投递，不发布残缺的实时数据。
-inline message::telemetry::LatestPoints deliverySnapshot(std::span<const ruvia::redis_key_value> reply) {
-    message::telemetry::LatestPoints latest;
-    for (const auto& entry : reply) {
-        if (!latest.add(entry.key(), entry.value())) {
-            throw std::invalid_argument("invalid latest point value");
-        }
-    }
-    return latest;
-}
 
 // 访问会话投影激活：KEYS[1]=当前版本指针，KEYS[2]=新版本 Hash；ARGV[1]=新版本，ARGV[2]=版本键前缀，
 // ARGV[3..5]=旧版本保留秒数、读库前的版本、预期字段数。并发替换时丢弃候选并重新读库。
@@ -105,9 +93,14 @@ elseif hasEntry then
 end
 local fields = {}
 for index = 10, #ARGV, 2 do fields[ARGV[index]] = ARGV[index + 1] end
-if not fields.event_type or not fields.access_key_id or not fields.device_id or not fields.device_code
-    or not fields.request_payload or id ~= fields.event_type .. ':' .. ARGV[8] .. ':' .. target then
+if fields.target_id ~= target or (fields.target_kind ~= 'webhook' and fields.target_kind ~= 'mqtt')
+    or not fields.event_type or not fields.access_key_id or fields.access_key_id == '' or not fields.device_id
+    or not fields.device_code or not fields.request_payload or id ~= fields.event_type .. ':' .. ARGV[8] .. ':' .. target then
   return redis.error_reply('invalid delivery fields')
+end
+if token ~= '' and (redis.call('HGET', KEYS[5], 'target_kind') ~= fields.target_kind or
+    redis.call('HGET', KEYS[5], 'access_key_id') ~= fields.access_key_id) then
+  return redis.error_reply('invalid delivery retry owner')
 end
 local changesQueue = not success or lease or hasEntry
 local before = changesQueue and redis.call('ZRANGE', KEYS[4], 0, 0, 'WITHSCORES')[2]
@@ -122,7 +115,7 @@ if success then
 else
   if token == '' then
     local ttl = redis.call('PTTL', KEYS[5])
-    redis.call('HSET', KEYS[5], 'target_id', target, 'access_key_id', fields.access_key_id,
+    redis.call('HSET', KEYS[5], 'target_id', target, 'target_kind', fields.target_kind, 'access_key_id', fields.access_key_id,
         'event_id', ARGV[8], 'event_type', fields.event_type, 'device_id', fields.device_id,
         'device_code', fields.device_code, 'occurred_at', ARGV[9], 'body', fields.request_payload, 'attempts', attempts)
     if ttl < 0 then redis.call('EXPIRE', KEYS[5], ARGV[3]) end
@@ -142,7 +135,7 @@ return result
 
 RUVIA_DB_PROJECTION(SessionSnapshot, RUVIA_DB_COLUMN(access_key_hash, std::string), RUVIA_DB_COLUMN(id, std::string), RUVIA_DB_COLUMN(name, std::string), RUVIA_DB_COLUMN(status, std::string), RUVIA_DB_COLUMN(expires_at_ms, std::string), RUVIA_DB_COLUMN(scopes, std::string), RUVIA_DB_COLUMN(device_ids, std::string));
 
-RUVIA_DB_PROJECTION(DeliveryTarget, RUVIA_DB_COLUMN(device_id, std::string), RUVIA_DB_COLUMN(device_name, std::string), RUVIA_DB_COLUMN(device_code, std::string), RUVIA_DB_COLUMN(id, std::string), RUVIA_DB_COLUMN(access_key_id, std::string), RUVIA_DB_COLUMN(url, std::string), RUVIA_DB_COLUMN(secret, std::string), RUVIA_DB_COLUMN(headers, std::string), RUVIA_DB_COLUMN(timeout_seconds, std::int64_t), RUVIA_DB_COLUMN(skip_tls_verify, bool), RUVIA_DB_COLUMN(expires_at_ms, std::int64_t, ruvia::db_column_options{ .nullable_ = true }), RUVIA_DB_COLUMN(event_type, std::string, ruvia::db_column_options{ .nullable_ = true }), RUVIA_DB_COLUMN(username, std::string), RUVIA_DB_COLUMN(password, std::string));
+RUVIA_DB_PROJECTION(DeliveryTarget, RUVIA_DB_COLUMN(device_id, std::string), RUVIA_DB_COLUMN(device_name, std::string), RUVIA_DB_COLUMN(device_code, std::string), RUVIA_DB_COLUMN(id, std::string), RUVIA_DB_COLUMN(access_key_id, std::string), RUVIA_DB_COLUMN(kind, std::string), RUVIA_DB_COLUMN(url, std::string), RUVIA_DB_COLUMN(secret, std::string, ruvia::db_column_options{ .nullable_ = true }), RUVIA_DB_COLUMN(headers, std::string), RUVIA_DB_COLUMN(timeout_seconds, std::int64_t), RUVIA_DB_COLUMN(skip_tls_verify, bool), RUVIA_DB_COLUMN(expires_at_ms, std::int64_t, ruvia::db_column_options{ .nullable_ = true }), RUVIA_DB_COLUMN(event_types, std::string), RUVIA_DB_COLUMN(scopes, std::string), RUVIA_DB_COLUMN(username, std::string, ruvia::db_column_options{ .nullable_ = true }), RUVIA_DB_COLUMN(password, std::string, ruvia::db_column_options{ .nullable_ = true }));
 
 // 排期与租约统一使用 Redis 时钟。先读完整批次，避免较晚的错误类型导致前面的条目被部分认领。
 // KEYS：排期、截止通知频道；ARGV：租约毫秒、批量、条目前缀、本次令牌。返回认领项与最近等待毫秒。
@@ -213,6 +206,7 @@ struct DeliveryRetryRecord final {
 
     std::string id;
     std::string targetId;
+    std::string targetKind;
     std::string accessKeyId;
     std::int64_t attempts{ 0 };
     Delivery delivery;
@@ -239,6 +233,8 @@ struct DeliveryRetryRecord final {
             std::string value(values[index + 1].string());
             if (name == "target_id") {
                 record.targetId = std::move(value);
+            } else if (name == "target_kind") {
+                record.targetKind = std::move(value);
             } else if (name == "access_key_id") {
                 record.accessKeyId = std::move(value);
             } else if (name == "attempts") {
@@ -257,7 +253,8 @@ struct DeliveryRetryRecord final {
                 record.delivery.body = std::move(value);
             }
         }
-        if (record.targetId.empty() || record.delivery.id.empty() || !message::supportedEvent(record.delivery.eventType) ||
+        if (record.targetId.empty() || (record.targetKind != "webhook" && record.targetKind != "mqtt") || record.accessKeyId.empty() ||
+            record.delivery.id.empty() || !message::supportedEvent(record.delivery.eventType) ||
             record.id != retryId(record.delivery.eventType, record.delivery.id, record.targetId) ||
             record.attempts <= 0 || record.attempts > 2147483647) {
             throw std::runtime_error("read delivery retry: invalid target, event or attempts");

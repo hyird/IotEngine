@@ -28,8 +28,8 @@ RUVIA_DB_ENTITY(
 );
 
 RUVIA_DB_ENTITY(
-    OpenAlertRecordEntity,
-    "open_alert_record",
+    AlertRecordEntity,
+    "alert_record",
     RUVIA_DB_COLUMN(id, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::uuid, .primary_key_ = true }),
     RUVIA_DB_COLUMN(rule_id, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::uuid, .nullable_ = true }),
     RUVIA_DB_COLUMN(device_id, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::uuid }),

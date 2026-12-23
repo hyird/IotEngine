@@ -15,6 +15,7 @@ import {
     type SnapshotSubscription,
 } from '../../fixtures/live/sse-fixture';
 import { sharedChannel } from '../../fixtures/redis/redis_channel.fixture';
+import { appendTelemetry } from '../../fixtures/redis/telemetry.fixture';
 
 const dbUrl = databaseUrl;
 const ports = (Bun.env.LIVE_QUERY_API_PORTS ?? '')
@@ -24,7 +25,6 @@ const ports = (Bun.env.LIVE_QUERY_API_PORTS ?? '')
 assert.equal(ports.length, 2, 'LIVE_QUERY_API_PORTS must contain exactly two ports');
 const db = new Bun.SQL(dbUrl);
 const admin = ADMIN_USER_ID;
-const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
 const token = (user = admin) => signAccessToken(user, { username: 'live-multi-instance-test' });
 const wait = (milliseconds: number) => Bun.sleep(milliseconds);
 interface LinkItem {
@@ -298,6 +298,89 @@ async function sessionRevocation() {
         await db`DELETE FROM sys_role WHERE code=${tag}`;
     }
 }
+async function telemetryAcrossInstances() {
+    const device = crypto.randomUUID();
+    const model = crypto.randomUUID();
+    const point = crypto.randomUUID();
+    const redis = new Bun.RedisClient(redisUrl);
+    const views: SnapshotSubscription[] = [];
+    const config = {
+        registers: [
+            {
+                id: point,
+                name: 'T',
+                registerType: 'HOLDING_REGISTER',
+                dataType: 'UINT16',
+                address: 0,
+                quantity: 1,
+            },
+        ],
+        storagePolicy: 'report',
+    };
+    const read = async (view: SnapshotSubscription, expected?: string) => {
+        for (;;) {
+            const event = await view.next(5000);
+            assert.notEqual(event.event, 'error', event.data);
+            if (event.event !== 'realtime') continue;
+            const { data, delta } = JSON.parse(event.data);
+            const rows = delta?.upsert ?? data.list ?? data;
+            const row = rows.find((value: { id: string }) => value.id === device);
+            if (!row) continue;
+            assert.equal(row.elements[0].id, point);
+            if (expected === undefined || row.elements[0].value === expected) return;
+        }
+    };
+    try {
+        await db`INSERT INTO protocol_config(id,name,protocol,config,created_by) VALUES(${model},${model},'Modbus',${config}::jsonb,${admin})`;
+        await db`INSERT INTO device(id,name,link_id,protocol_config_id,protocol_params,created_by)
+            VALUES(${device},${device},${linkId},${model},'{"device_code":"1","slave_id":1,"modbus_mode":"TCP"}'::jsonb,${admin})`;
+        for (const port of ports) {
+            views.push(
+                await openSnapshotSubscription('/v1/devices/events', token(), {
+                    baseUrl: `http://127.0.0.1:${port}`,
+                })
+            );
+        }
+        await Promise.all(views.map((view) => read(view)));
+        for (const value of [19, 23]) {
+            const id = crypto.randomUUID();
+            const at = String(Date.now());
+            await appendTelemetry(redis, [
+                Object.entries({
+                    acquisition_id: id,
+                    causation_id: id,
+                    device_id: device,
+                    device_code: '1',
+                    model_id: model,
+                    link_id: linkId,
+                    protocol: 'Modbus',
+                    source: 'collector',
+                    connection_id: crypto.randomUUID(),
+                    storage_policy: 'report',
+                    observed_at_ms: at,
+                    occurred_at_ms: at,
+                    online_window_ms: '60000',
+                    raw_packet_ids: '[]',
+                    raw_payload_hex: '[]',
+                    values_json: JSON.stringify({ values: { [point]: { value } } }),
+                }).flat(),
+            ]);
+            await Promise.all(views.map((view) => read(view, String(value))));
+        }
+        for (const port of ports) {
+            const detail = await api(port, 'GET', `/v1/devices/${device}`);
+            assert.equal(detail.elements[0].value, '23');
+        }
+        console.log('PASS both instances deliver committed readings to SSE and HTTP');
+    } finally {
+        await Promise.all(views.map((view) => view.close()));
+        redis.close();
+        await db`DELETE FROM telemetry_frame WHERE device_id=${device}`;
+        await db`DELETE FROM device WHERE id=${device}`;
+        await db`DELETE FROM protocol_config WHERE id=${model}`;
+    }
+}
+
 const linkView = (snapshot: LinkSnapshot) => {
     assert.equal(snapshot?.code, 0, JSON.stringify(snapshot).slice(0, 500));
     return (snapshot.data?.list ?? snapshot.delta?.upsert)?.find((item) => item.id === linkId);
@@ -326,6 +409,7 @@ try {
     await sessionRevocation();
     await db`INSERT INTO link(id,name,protocol,endpoint,created_by,execution,status)
         VALUES(${linkId},${marker},'Modbus',${endpoint(1)}::jsonb,${admin},'collector','disabled')`;
+    await telemetryAcrossInstances();
     streams = await Promise.all(ports.map((port) => open(port, eventsPath)));
     const initial = await Promise.all(streams.map((stream) => stream.next()));
     assert(

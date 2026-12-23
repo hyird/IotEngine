@@ -26,9 +26,8 @@ const Target* currentTarget(const Catalog& catalog, const DeliveryRetryRecord& r
         return nullptr;
     }
     for (const auto& target : targets->second) {
-        // 原有待办不含 access_key_id，仍需通过当前设备和事件授权；新待办不可跨 Key 转移。
-        if (target.id == record.targetId && (record.accessKeyId.empty() || target.accessKeyId == record.accessKeyId)) {
-            return &target;
+        if (target->id == record.targetId && target->kind() == record.targetKind && target->accessKeyId == record.accessKeyId) {
+            return target.get();
         }
     }
     return nullptr;

@@ -96,16 +96,17 @@ async function enqueueDatabaseCommand(deviceId: string, protocol: string, nodeId
     const deadline = new Date(deadlineMs).toISOString().replace(/Z$/, '987+00:00');
     await db`INSERT INTO command_request(id,actor,idempotency_key,device_id,payload)
         VALUES(${requestId},${admin},${crypto.randomUUID()},${deviceId},'[]'::jsonb)`;
-    await db`INSERT INTO command_operation(id,request_id,ordinal,device_id,device_code,protocol,status,elements,actual_values)
-        VALUES(${commandId},${requestId},0,${deviceId},'000000123456',${protocol},'AWAITING_RESULT','[]'::jsonb,'[]'::jsonb)`;
-    await db`INSERT INTO command_attempt(operation_id,queue_key,queue_kind,payload,submitted_by,node_id,max_length,deadline)
-        VALUES(${commandId},${`iot:v2:edge:commands:${nodeId}`},'list','[]'::jsonb,${admin},${nodeId},1024,${deadline}::timestamptz)`;
     const request = Buffer.concat([
         field(1, bytes(commandId)),
         field(2, bytes(deviceId)),
         field(4, 5000),
     ]);
     const wire = field(50, request);
+    await db`INSERT INTO command_operation(id,request_id,ordinal,device_id,device_code,protocol,status,
+            queue_key,queue_kind,payload,node_id,max_length,claimed_at,dispatched_at,deadline)
+        VALUES(${commandId},${requestId},0,${deviceId},'000000123456',${protocol},'AWAITING_RESULT',
+            ${`iot:v2:edge:commands:${nodeId}`},'list',jsonb_build_array(${wire.toString('hex')}::text),
+            ${nodeId},1024,now(),now(),${deadline}::timestamptz)`;
     const pushBinary = `local wire=ARGV[1]:gsub('..',function(pair) return string.char(tonumber(pair,16)) end); return redis.call('RPUSH',KEYS[1],wire)`;
     await redis.send('EVAL', [
         pushBinary,
@@ -368,12 +369,11 @@ try {
         socket.send(envelope(40, field(1, record)));
         await until(
             async () =>
-                (await db`SELECT 1 FROM device_data_acquisition WHERE device_id=${device}`).length >
-                0,
+                (await db`SELECT 1 FROM telemetry_frame WHERE device_id=${device}`).length > 0,
             `${protocol} edge telemetry not persisted`
         );
-        const [persisted] =
-            await db`SELECT COALESCE(value_text, value_int::text, value_double::text) AS value FROM device_data WHERE device_id=${device} AND point_id=${point}`;
+        const [persisted] = await db`SELECT points -> ${point}::text ->> 'value' AS value
+            FROM telemetry_frame WHERE device_id=${device} AND id=${report}`;
         assert.equal(persisted.value, protocol === 'DLT645' ? '12345678901234.56' : '42');
         const accepted = await request(`/v1/devices/${device}/commands`, {
             idempotency_key: crypto.randomUUID(),
@@ -391,11 +391,11 @@ try {
         const operationId = accepted.data.command_ids[0];
         const [persistedDeadline] =
             await db`SELECT floor(extract(epoch FROM deadline)*1000)::bigint::text AS deadline_ms
-            FROM command_attempt WHERE operation_id=${operationId}`;
+            FROM command_operation WHERE id=${operationId}`;
         assert.equal(
             command.get(8),
             BigInt(persistedDeadline.deadline_ms),
-            'wire deadline must equal the persisted attempt deadline'
+            'wire deadline must equal the persisted operation deadline'
         );
         if (protocol === 'MC') {
             const stream = await openSnapshotSubscription(
@@ -468,7 +468,8 @@ try {
             await until(
                 async () =>
                     (
-                        await db`SELECT 1 FROM device_data WHERE device_id=${device} AND point_id=${point} AND COALESCE(value_text, value_int::text, value_double::text)='13'`
+                        await db`SELECT 1 FROM telemetry_frame WHERE device_id=${device}
+                            AND points -> ${point}::text @> '{"value_type":"number","value":13}' LIMIT 1`
                     ).length > 0,
                 'successful actual readback was not persisted as telemetry'
             );
@@ -480,9 +481,9 @@ try {
                 'late ambiguous result overwrote verified success'
             );
             assert.equal(
-                JSON.parse(
-                    (await redis.send('HGET', [`iot:v2:device:${device}:latest`, point])) as string
-                ).value,
+                (
+                    await db`SELECT points->${point}::text->>'value' AS value FROM telemetry_state WHERE device_id=${device}`
+                )[0].value,
                 '13',
                 'a result without an actual reading erased the last readback'
             );
@@ -518,7 +519,8 @@ try {
                 await until(
                     async () =>
                         (
-                            await db`SELECT 1 FROM device_data WHERE device_id=${device} AND point_id=${point} AND COALESCE(value_text, value_int::text, value_double::text)=${String(actual)}`
+                            await db`SELECT 1 FROM telemetry_frame WHERE device_id=${device}
+                                AND points -> ${point}::text -> 'value' = to_jsonb(${actual}::int) LIMIT 1`
                         ).length > 0,
                     `${expectedStatus} actual readback did not reach history`
                 );
@@ -536,7 +538,8 @@ try {
             await until(
                 async () =>
                     (
-                        await db`SELECT 1 FROM device_data_acquisition WHERE device_id=${device} AND id=${oldId}`
+                        await db`SELECT 1 FROM telemetry_frame WHERE device_id=${device} AND id=${oldId}
+                            AND points -> ${point}::text @> '{"value_type":"number","value":5}'`
                     ).length > 0,
                 'late actual readback was not retained in history'
             );
@@ -545,9 +548,9 @@ try {
                 'late readback latest consumer did not finish'
             );
             assert.equal(
-                JSON.parse(
-                    (await redis.send('HGET', [`iot:v2:device:${device}:latest`, point])) as string
-                ).value,
+                (
+                    await db`SELECT points->${point}::text->>'value' AS value FROM telemetry_state WHERE device_id=${device}`
+                )[0].value,
                 '9',
                 'late readback overwrote a newer actual value'
             );
@@ -555,7 +558,7 @@ try {
             await Bun.sleep(100);
             assert.equal(
                 (
-                    await db`SELECT count(*)::int AS count FROM device_data_acquisition WHERE device_id=${device} AND id=${oldId}`
+                    await db`SELECT count(*)::int AS count FROM telemetry_frame WHERE device_id=${device} AND id=${oldId}`
                 )[0].count,
                 1,
                 'replayed command envelope duplicated readback history'
@@ -581,19 +584,23 @@ try {
             await nextRealtime('11');
             await until(
                 async () =>
-                    (await db`SELECT 1 FROM device_data_acquisition WHERE id=${filteredId}`)
-                        .length > 0,
+                    (
+                        await db`SELECT 1 FROM telemetry_frame WHERE id=${filteredId}
+                            AND points -> ${point}::text @> '{"value_type":"number","value":11}'`
+                    ).length > 0,
                 'filtered readback did not reach history'
             );
             assert.equal(
                 (
-                    await db`SELECT EXISTS(SELECT 1 FROM device_data WHERE acquisition_id=${filteredId} AND point_id=${unrelated}) AS polluted`
+                    await db`SELECT points ? ${unrelated}::text AS polluted FROM telemetry_frame WHERE id=${filteredId}`
                 )[0].polluted,
                 false,
                 'unrelated actual point polluted command readback history'
             );
             assert.equal(
-                await redis.send('HGET', [`iot:v2:device:${device}:latest`, unrelated]),
+                (
+                    await db`SELECT points->${unrelated}::text AS value FROM telemetry_state WHERE device_id=${device}`
+                )[0].value,
                 null,
                 'unrelated actual point polluted latest'
             );
@@ -617,7 +624,7 @@ try {
             assert.equal(exact.get(4), 5000n, 'database-backed command timeout_ms changed');
             const [claim] = await db`SELECT sent_at IS NOT NULL AS sent,
                 floor(extract(epoch FROM deadline)*1000)::bigint::text AS deadline_ms
-                FROM command_attempt WHERE operation_id=${persisted.commandId}`;
+                FROM command_operation WHERE id=${persisted.commandId}`;
             assert.equal(claim.sent, true, 'gateway did not persist its one-time send claim');
             assert.equal(
                 exact.get(8),
@@ -721,7 +728,7 @@ try {
     await Bun.sleep(250);
     assert.equal(attempted.length, 0, 'an unrelated Pong released the physical command');
     let [unsent] =
-        await db`SELECT sent_at IS NULL AS unsent FROM command_attempt WHERE operation_id=${recovery.commandId}`;
+        await db`SELECT sent_at IS NULL AS unsent FROM command_operation WHERE id=${recovery.commandId}`;
     assert.equal(unsent.unsent, true, 'the gateway claimed an unconfirmed connection');
     assert.equal(
         Number(await redis.send('LLEN', [`iot:v2:edge:commands:${node}`])),
@@ -736,7 +743,7 @@ try {
     ]);
     assert.equal(attempted.length, 0, 'an unresponsive connection received the physical command');
     [unsent] =
-        await db`SELECT sent_at IS NULL AS unsent FROM command_attempt WHERE operation_id=${recovery.commandId}`;
+        await db`SELECT sent_at IS NULL AS unsent FROM command_operation WHERE id=${recovery.commandId}`;
     assert.equal(unsent.unsent, true, 'probe timeout marked the command as sent');
     await until(
         async () => Number(await redis.send('EXISTS', [`iot:edge:session:${node}`])) === 0,

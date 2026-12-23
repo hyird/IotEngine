@@ -161,7 +161,7 @@ try {
     await api('PUT', '', { ...config, northHost: 'tcp://127.0.0.1' }, 400);
     await api('PUT', '', { ...config, channelId: crypto.randomUUID() }, 409);
     assert.equal((await api('GET')).data.channels.length, 1);
-    const before = (await db`SELECT count(*)::int AS count FROM device_data_acquisition`)[0].count;
+    const before = (await db`SELECT count(*)::int AS count FROM telemetry_frame`)[0].count;
     const trace = Buffer.concat([
         field(1, 1),
         field(2, 'south-rx'),
@@ -191,7 +191,7 @@ try {
     assert.equal(status.traces[0].direction, 'south-rx');
     assert.equal(status.traces[0].payload, Buffer.from('00FF', 'hex').toString('base64'));
     assert.equal(
-        (await db`SELECT count(*)::int AS count FROM device_data_acquisition`)[0].count,
+        (await db`SELECT count(*)::int AS count FROM telemetry_frame`)[0].count,
         before,
         'DTU debugging entered telemetry storage'
     );

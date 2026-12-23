@@ -30,8 +30,24 @@ CREATE TABLE public.command_operation (
     created_at timestamptz NOT NULL DEFAULT now(),
     completed_at timestamptz,
     model_id uuid,
+    queue_key text CHECK (queue_key <> ''),
+    queue_kind text CHECK (queue_kind IN ('stream', 'list')),
+    payload jsonb CHECK (jsonb_typeof(payload) = 'array'),
+    node_id uuid,
+    max_length integer CHECK (max_length > 0),
+    claimed_at timestamptz,
+    dispatched_at timestamptz,
+    sent_at timestamptz,
+    deadline timestamptz,
     UNIQUE (request_id, ordinal),
     FOREIGN KEY (device_id, request_id) REFERENCES public.command_request(device_id, id),
+    -- An operation without a delivery is visible to status readers but never scheduled.
+    CONSTRAINT command_operation_delivery_check CHECK (
+        ROW(queue_key, queue_kind, payload, node_id, max_length, claimed_at, dispatched_at, sent_at, deadline) IS NULL OR
+        (ROW(queue_key, queue_kind, payload, max_length, deadline) IS NOT NULL
+         AND (queue_kind = 'list') = (node_id IS NOT NULL)
+         AND (node_id IS NOT NULL OR sent_at IS NULL))
+    ),
     CONSTRAINT command_operation_status_check CHECK (
         (completed_at IS NULL AND status IN ('ACCEPTED', 'DISPATCHING', 'AWAITING_RESULT')) OR
         (completed_at IS NOT NULL AND status IN ('SUCCEEDED', 'REJECTED', 'UNKNOWN', 'READBACK_MISMATCH', 'FAILED'))
@@ -39,22 +55,10 @@ CREATE TABLE public.command_operation (
 );
 
 CREATE INDEX idx_command_operation_device ON public.command_operation (device_id, created_at DESC);
-CREATE INDEX idx_command_operation_active ON public.command_operation (status, created_at, id)
-    WHERE completed_at IS NULL;
-
-CREATE TABLE public.command_attempt (
-    operation_id uuid PRIMARY KEY REFERENCES public.command_operation(id),
-    queue_key text NOT NULL,
-    queue_kind text NOT NULL CHECK (queue_kind IN ('stream', 'list')),
-    payload jsonb NOT NULL CHECK (jsonb_typeof(payload) = 'array'),
-    submitted_by text NOT NULL,
-    node_id text NOT NULL DEFAULT '',
-    max_length integer NOT NULL CHECK (max_length > 0),
-    claimed_at timestamptz,
-    dispatched_at timestamptz,
-    sent_at timestamptz,
-    deadline timestamptz NOT NULL DEFAULT now() + interval '1 minute'
-);
+CREATE INDEX idx_command_operation_pending ON public.command_operation (status, created_at, id)
+    WHERE completed_at IS NULL AND deadline IS NOT NULL AND claimed_at IS NULL;
+CREATE INDEX idx_command_operation_deadline ON public.command_operation (deadline, id)
+    WHERE completed_at IS NULL AND deadline IS NOT NULL;
 )sql";
 
 } // namespace service::config::migrations::initial

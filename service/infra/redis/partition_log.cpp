@@ -1,6 +1,7 @@
 #include "service/infra/redis/partition_log.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <exception>
 #include <memory>
@@ -43,7 +44,6 @@ using namespace std::chrono_literals;
 using Clock = std::chrono::steady_clock;
 
 void unpackFields(message::StreamMessage& entry, std::string_view bytes) {
-    entry.fields.reserve(28);
     while (!bytes.empty()) {
         const auto equal = bytes.find('=');
         const auto colon = bytes.find(':');
@@ -82,54 +82,66 @@ struct Window {
 
 ruvia::task<void> processClaim(const ruvia::redis_executor& redis, std::span<const std::string_view> keys, std::string_view group, std::string_view worker, ruvia::redis_value reply, Window& window, const ApplyBatch& apply) {
     const auto start = Clock::now();
-    auto parts = std::move(reply).take_array();
-    if (parts.size() < 3 || !parts[0].is_string() || !parts[1].is_string()) {
+    const auto parts = reply.array();
+    constexpr std::size_t maxPartitions = 16;
+    if (parts.size() < 4 || parts.size() > 3 + maxPartitions || !parts[0].is_string() || !parts[1].is_string() || !parts[2].is_array() || parts[2].array().size() != 3) {
         throw std::runtime_error("invalid partition claim");
     }
-    std::vector<std::string_view> finish{ "ack", group, worker, parts[0].string() };
-    finish.reserve(parts.size() + 2);
+    const auto revisions = parts[2].array();
     std::size_t count = 0;
-    for (auto& part : std::span(parts).subspan(2)) {
-        if (!part.is_array() || part.array().size() != 2 || !part.array()[0].is_string() || !part.array()[1].is_array()) {
+    for (const auto& part : parts.subspan(3)) {
+        if (!part.is_array() || part.array().size() != 3 || !part.array()[0].is_string() || !part.array()[1].is_integer() || !part.array()[2].is_array() || part.array()[2].array().empty()) {
             throw std::runtime_error("invalid partition result");
         }
-        finish.push_back(part.array()[0].string());
-        count += part.array()[1].array().size();
+        count += part.array()[2].array().size();
     }
+    std::string payload;
     std::exception_ptr failure;
     try {
         std::vector<message::StreamMessage> messages;
         messages.reserve(count);
-        for (const auto& part : std::span(parts).subspan(2)) {
-            for (const auto& row : part.array()[1].array()) {
-                if (!row.is_array() || row.array().size() != 2 || !row.array()[0].is_string() || !row.array()[1].is_array()) {
+        for (const auto& part : parts.subspan(3)) {
+            const auto partition = part.array()[0].string();
+            const bool reset = part.array()[1].integer() != 0;
+            for (const auto& row : part.array()[2].array()) {
+                if (!row.is_array() || row.array().size() != 3 || !row.array()[0].is_string() || !row.array()[1].is_string() || !row.array()[2].is_string()) {
                     throw std::runtime_error("invalid partition row");
-                }
-                const auto& fields = row.array()[1].array();
-                if (fields.size() != 6 || !fields[1].is_string() || !fields[5].is_string()) {
-                    throw std::runtime_error("invalid partition record");
-                }
-                if (fields[5].string() == "1" && group != "history") {
-                    continue;
                 }
                 auto& entry = messages.emplace_back();
                 entry.id = row.array()[0].string();
-                unpackFields(entry, fields[1].string());
+                entry.fields.reserve(messages.size() == 1 ? 34 : 31);
+                unpackFields(entry, row.array()[1].string());
                 entry.fields.push_back({ "partition_version", std::string(parts[1].string()) });
+                entry.fields.push_back({ "partition_id", std::string(partition) });
+                if (reset) {
+                    entry.fields.push_back({ "partition_reset", "1" });
+                }
+                if (row.array()[2].string() == "1") {
+                    entry.fields.push_back({ "raw_replay", "1" });
+                }
             }
         }
-        if (!messages.empty()) {
-            co_await apply(messages);
-        }
+        auto& fields = messages.front().fields;
+        fields.push_back({ "alert_revision", std::string(revisions[0].string()) });
+        fields.push_back({ "sync_revision", std::string(revisions[1].string()) });
+        fields.push_back({ "delivery_revision", std::string(revisions[2].string()) });
+        payload = co_await apply(messages);
     } catch (...) {
         failure = std::current_exception();
-        finish[0] = "retry";
     }
     window.adjust(count, Clock::now() - start, static_cast<bool>(failure));
     // Pace sparse claims from their start, never extend an existing lease.
     // A full window or a slow commit needs no additional wait.
     window.nextClaim = count < 64 ? start + 10ms : start;
-    const auto done = co_await redis.eval_script(partitionScript(), keys, finish);
+    std::array<std::string_view, 5 + maxPartitions> finish{ failure ? "retry" : "ack", group, worker, parts[0].string() };
+    std::size_t used = 4;
+    if (!payload.empty()) {
+        finish[used++] = payload;
+    }
+    for (const auto& part : parts.subspan(3)) {
+        finish[used++] = part.array()[0].string();
+    }
+    const auto done = co_await redis.eval_script(partitionScript(), keys.first(payload.empty() ? 1 : 2), std::span(finish).first(used));
     if (!done.is_integer()) {
         throwReplyError("finish partition lease", done);
     }
@@ -142,7 +154,7 @@ ruvia::task<void> processClaim(const ruvia::redis_executor& redis, std::span<con
 }
 } // namespace
 
-ruvia::task<void> consumePartitions(ruvia::web_worker_context& context, std::string_view root, std::string_view group, StartupSignal& ready, ruvia::stop_token stop, ApplyBatch apply) {
+ruvia::task<void> consumePartitions(ruvia::web_worker_context& context, std::string_view root, std::string_view group, StartupSignal& ready, ruvia::stop_token stop, std::array<std::string_view, 3> revisions, std::string channel, ApplyBatch apply) {
     const auto& identity = context.worker_state<std::optional<common::WorkerIdentity>>().value();
     const auto redis = ruvia::redis(context).with_options({ .stop_token_ = stop });
     const auto& hub = context.worker_state<std::shared_ptr<common::LivePort>>();
@@ -152,8 +164,8 @@ ruvia::task<void> consumePartitions(ruvia::web_worker_context& context, std::str
     WakeLatch wake(context.worker());
     std::optional<Clock::time_point> deadline;
     bool notified = true;
-    auto watcher = hub->watch({ personal, guard }, [&personal, &notified, &deadline, &wake](std::string_view channel, std::string_view value) {
-        if (channel == personal) {
+    auto watcher = hub->watch({ personal, guard }, [&personal, &notified, &deadline, &wake](std::string_view source, std::string_view value) {
+        if (source == personal) {
             notified = true;
         } else if (const auto delay = ruvia::parse_integer<unsigned>(value); delay && *delay <= 30000) {
             const auto next = Clock::now() + std::chrono::milliseconds(*delay);
@@ -167,7 +179,8 @@ ruvia::task<void> consumePartitions(ruvia::web_worker_context& context, std::str
                                   notified = confirmed;
                                   wake.notify();
                               });
-    const std::string_view keys[]{ root };
+    const std::string_view keys[]{ root, channel };
+    const std::string_view claimKeys[]{ root, revisions[0], revisions[1], revisions[2] };
     Window window;
     auto backoff = 100ms;
     while (!stop.stop_requested()) {
@@ -193,7 +206,7 @@ ruvia::task<void> consumePartitions(ruvia::web_worker_context& context, std::str
             const auto limit = std::to_string(window.samples);
             const auto parallel = std::to_string(window.partitions);
             const std::string_view args[]{ "claim", group, worker, limit, parallel };
-            auto reply = co_await redis.eval_script(partitionScript(), keys, args);
+            auto reply = co_await redis.eval_script(partitionScript(), claimKeys, args);
             if (reply.is_integer()) {
                 if (reply.integer() > 0) {
                     const auto next = Clock::now() + std::chrono::milliseconds(reply.integer());
@@ -233,7 +246,7 @@ ruvia::task<void> consumePartitions(ruvia::web_worker_context& context, std::str
     }
     const std::string_view leave[]{ "leave", group, worker };
     try {
-        const auto result = co_await ruvia::redis(context).with_options({ .timeout_ = 1s }).eval_script(partitionScript(), keys, leave);
+        const auto result = co_await ruvia::redis(context).with_options({ .timeout_ = 1s }).eval_script(partitionScript(), std::span(keys).first(1), leave);
         if (!result.is_integer()) {
             throwReplyError("unregister partition waiter", result);
         }

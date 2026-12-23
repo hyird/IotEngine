@@ -1,5 +1,6 @@
 #pragma once
 
+#include <memory>
 #include <string>
 
 #include <ruvia/context.h>
@@ -7,6 +8,7 @@
 
 #include "service/common/http/http.h"
 #include "service/common/live/live.message.h"
+#include "service/common/telemetry/telemetry.port.h"
 #include "service/modules/open_access/authorization/session.types.h"
 
 namespace service::open_access {
@@ -30,6 +32,7 @@ class AccessLiveQuery final {
     View view_;
     std::string deviceId_;
     AccessSession session_;
+    std::unique_ptr<common::LiveSubscription> subscription_;
     bool audited_{};
 };
 

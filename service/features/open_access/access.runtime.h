@@ -15,11 +15,14 @@ class AccessDeliveryRuntime final {
 
     void stop() noexcept { tasks_.stop(); }
 
+    [[nodiscard]] const delivery::BindingIndex& bindings() const& noexcept { return bindings_; }
+
+    const delivery::BindingIndex& bindings() const&& = delete;
+
   private:
     bool allowPrivateOutbound_;
-    delivery::BoundDevices boundDevices_;
-    std::string revision_;
-    infra::WorkerTaskGroup<2> tasks_;
+    delivery::BindingIndex bindings_;
+    infra::WorkerTaskGroup<> tasks_;
 };
 
 } // namespace service::access

@@ -26,7 +26,7 @@ class CollectorStateProcessor final {
   public:
     static ruvia::task<DeviceRouteOwner> bindRoute(const ruvia::redis_executor& redis, const message::RedisChannelScope& scope, const ProtocolAction& action, std::uint64_t sessionEpoch, std::size_t workerIndex, std::string_view workerInstanceId, std::string linkId, std::string_view instanceId);
 
-    static ruvia::task<void> markDeviceOffline(const ruvia::redis_executor& redis, const message::RedisChannelScope& scope, std::string_view deviceId, std::string_view connectionId, std::uint64_t sessionEpoch, std::size_t workerIndex, std::string_view workerInstanceId, std::string_view reason, std::string_view instanceId);
+    static ruvia::task<void> markDeviceOffline(const ruvia::redis_executor& redis, const message::RedisChannelScope& scope, std::string_view deviceId, std::string_view connectionId, std::uint64_t sessionEpoch, std::size_t workerIndex, std::string_view workerInstanceId, std::string_view instanceId);
 
     static ruvia::task<bool> renewRoute(const ruvia::redis_executor& redis, std::string_view deviceId, std::string_view connectionId, std::uint64_t sessionEpoch, std::size_t workerIndex, std::string_view workerInstanceId, std::string_view instanceId);
 

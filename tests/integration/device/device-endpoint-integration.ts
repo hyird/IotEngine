@@ -7,7 +7,7 @@ import {
 } from '../../fixtures/integration/integration-helpers-fixture';
 
 const db = new Bun.SQL(databaseUrl);
-let actor: string | null = ADMIN_USER_ID;
+const actor: string | null = ADMIN_USER_ID;
 const admin = ADMIN_USER_ID;
 const tag = `protocol_http_${crypto.randomUUID()}`;
 const token = (userId) => signAccessToken(userId);
@@ -29,8 +29,10 @@ async function request(method: string, path: string, data?: unknown, code = 0, r
 const node = crypto.randomUUID(),
     model = crypto.randomUUID();
 await db`INSERT INTO edge_node(id,platform_id,imei,name,enrollment_status,capability) VALUES(${node},'00000000-0000-7000-8000-000000000001','999999999999996','设备连接验收','approved','{"deviceConfig":true}'::jsonb)`;
-await db`INSERT INTO edge_node_serial(node_id,path,available) VALUES(${node},'/dev/ttyS1',true)`;
-await db`INSERT INTO edge_node_interface(node_id,name,ipv4) VALUES(${node},'br-lan','192.168.1.1')`;
+await db`INSERT INTO edge_node_resource(node_id,kind,resource_key,available,ipv4,address_mode) VALUES
+    (${node},'serial','/dev/ttyS1',true,NULL,NULL),
+    (${node},'interface','br-lan',false,'192.168.1.1',NULL),
+    (${node},'network','lan',false,'192.168.1.1','static')`;
 await db`INSERT INTO protocol_config(id,name,protocol,config,created_by) VALUES(${model},${tag},'Modbus','{"byteOrder":"BIG_ENDIAN","readInterval":10,"storagePolicy":"report","registers":[]}'::jsonb,${admin})`;
 const endpoint = {
     transport: 'serial',
@@ -59,7 +61,7 @@ const body = {
 try {
     await ensureAuthSession(db, admin);
     await request('POST', '/v1/devices', body);
-    let device = (await db`SELECT id,link_id FROM device WHERE name=${tag}`)[0];
+    const device = (await db`SELECT id,link_id FROM device WHERE name=${tag}`)[0];
     const deviceId = device.id,
         firstLink = device.link_id;
     const detail = await request('GET', `/v1/devices/${deviceId}`);
@@ -136,6 +138,17 @@ try {
         ip: '192.168.1.50',
         port: 502,
     };
+    // A logical network with an IPv4 address is not a physical TCP endpoint.
+    await request(
+        'PUT',
+        `/v1/devices/${deviceId}`,
+        {
+            ...body,
+            modbus_mode: 'TCP',
+            edge_connection: { ...connection, endpoint: { ...tcp, interface: 'lan' } },
+        },
+        15009
+    );
     await request('PUT', `/v1/devices/${deviceId}`, {
         ...body,
         modbus_mode: 'TCP',

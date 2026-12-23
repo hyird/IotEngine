@@ -60,7 +60,6 @@ struct ExternalIoPoint {
 struct DerivedConfiguration {
     std::string config;
     std::vector<std::string> sources;
-    std::string snapshotDigest;
 
     std::vector<std::string_view> sourceViews() const {
         return { sources.begin(), sources.end() };

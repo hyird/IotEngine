@@ -10,14 +10,6 @@
 
 namespace service::message::telemetry {
 
-inline std::string latestKey(std::string_view deviceId) {
-    return "iot:v2:device:" + std::string(deviceId) + ":latest";
-}
-
-inline std::string runtimeKey(std::string_view deviceId) {
-    return "iot:v2:runtime:device:" + std::string(deviceId);
-}
-
 inline std::string canonicalPointText(std::string_view value, std::string_view dataType) {
     if (dataType != "BOOL") {
         return std::string(value);
@@ -50,15 +42,12 @@ inline std::string canonicalPointJson(std::string_view value, std::string_view d
     return canonicalPointValue(ruvia::json_value::parse(value).value(), dataType).take_string();
 }
 
-inline constexpr std::string_view kJournal = "iot:v4:telemetry";
-inline constexpr std::string_view kJournalGroups = "history,latest,alerts,delivery,sync";
+inline constexpr std::string_view kJournal = "iot:v5:telemetry";
+inline constexpr std::string_view kJournalGroup = "ingest";
+inline constexpr std::string_view kCommittedChannel{ "telemetry:committed" };
 
-inline constexpr std::string_view kOnlineDeadlinesBase{ "iot:v2:schedule:device:online-deadlines" };
-inline constexpr std::string_view kDerivedReceiptPrefix{ "iot:derived:receipt:" };
-
-inline std::string derivedReceiptKey(std::string_view messageId) {
-    return std::string(kDerivedReceiptPrefix) + std::string(messageId);
-}
+inline constexpr std::string_view kAlertRevision{ "iot:alert:metadata-ready" };
+inline constexpr std::string_view kSyncRevision{ "iot:sync:ready" };
 
 } // namespace service::message::telemetry
 

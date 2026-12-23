@@ -276,6 +276,9 @@ try {
     const registrationKey = crypto.getRandomValues(Buffer.alloc(32)).toString('base64');
     await db`INSERT INTO edge_node(id,platform_id,imei,enrollment_status,capability) VALUES
         (${peerNode},${platform},${imei()},'approved',jsonb_build_object('vpn',jsonb_build_object('supportsVpn',true,'publicKey',${registrationKey}::text)))`;
+    // Only a logical bridge network can authorize VPN mappings, not a same-named NIC.
+    await db`INSERT INTO edge_node_resource(node_id,kind,resource_key,is_up,is_bridge,ipv4,prefix_length)
+        VALUES(${peerNode},'interface','lan',true,true,'192.168.78.1',24)`;
     const createBody = { name: 'Created edge', peerType: 'edge', edgeNodeId: peerNode };
     const unmapped = await apiCall('POST', '/vpn/peers', createBody);
     assert.equal(unmapped.code, 21008, 'an EdgeNode without a bridge LAN cannot be mapped');
@@ -285,8 +288,8 @@ try {
         0,
         'a failed mapping must discard the new peer'
     );
-    await db`INSERT INTO edge_node_network(node_id,name,address_mode,device,is_up,is_bridge,ipv4,prefix_length) VALUES
-        (${peerNode},'lan','static','br-lan',true,true,'192.168.78.1',24)`;
+    await db`INSERT INTO edge_node_resource(node_id,kind,resource_key,address_mode,device,is_up,is_bridge,ipv4,prefix_length)
+        VALUES(${peerNode},'network','lan','static','br-lan',true,true,'192.168.78.1',24)`;
     const created = await apiCall('POST', '/vpn/peers', createBody);
     assert.equal(created.code, 0);
     const peerRow = async () =>

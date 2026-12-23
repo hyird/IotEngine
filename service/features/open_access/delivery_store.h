@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -19,7 +20,7 @@ namespace service::access::delivery {
 
 inline constexpr std::int64_t kDeliveryProgressTtlSeconds = 7 * 24 * 60 * 60;
 
-ruvia::task<std::vector<const Target*>> initialTargets(ruvia::web_worker_context& context, const Delivery& delivery, std::span<const Target> candidates);
+ruvia::task<std::vector<const Target*>> initialTargets(ruvia::web_worker_context& context, const Delivery& delivery, std::span<const std::shared_ptr<const Target>> candidates);
 
 ruvia::task<void> enqueueResult(
     ruvia::web_worker_context& context,

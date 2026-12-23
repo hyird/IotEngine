@@ -73,7 +73,7 @@ ruvia::task<std::string> pageResult(
     ruvia::db_query rows;
     const std::vector<ruvia::db_order_term> order{ { ruvia::db_expr::column(timeColumn), ruvia::order_direction::desc }, { ruvia::db_expr::column("id"), ruvia::order_direction::desc } };
     rows.select(ruvia::pg_expr::jsonb_agg(fieldJson(fields), order)).from("listed");
-    auto resultBuilder = db(c).repository<service::alert::entities::OpenAlertRecordEntity>().query_builder("counted");
+    auto resultBuilder = db(c).repository<service::alert::entities::AlertRecordEntity>().query_builder("counted");
     resultBuilder.from_cte("counted");
     const auto total = ruvia::db_expr::table_column("counted", "total");
     const auto pageSize = ruvia::db_expr::value(parameters.get<"pageSize">()).cast(Type::big_int);

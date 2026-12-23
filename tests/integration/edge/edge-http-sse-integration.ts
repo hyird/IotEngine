@@ -1,13 +1,13 @@
-import { sharedChannel } from '../../fixtures/redis/redis_channel.fixture';
 import assert from 'node:assert/strict';
 import { apiBase, databaseUrl, redisUrl } from '../../fixtures/integration/architecture-fixture';
-import { openSnapshotSubscription } from '../../fixtures/live/sse-fixture';
 import {
     ADMIN_USER_ID,
     ensureAuthSession,
     signAccessToken,
     until,
 } from '../../fixtures/integration/integration-helpers-fixture';
+import { openSnapshotSubscription } from '../../fixtures/live/sse-fixture';
+import { sharedChannel } from '../../fixtures/redis/redis_channel.fixture';
 
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
@@ -520,7 +520,7 @@ try {
     let gatewayChanges = 0,
         gatewayOrderChanges = 0;
     let gatewayDigest = Buffer.alloc(32, 0x11);
-    let gatewayAddresses = Array.from({ length: 9 }, (_, i) => i * 10);
+    const gatewayAddresses = Array.from({ length: 9 }, (_, i) => i * 10);
     const gatewayWidths = [1, 4, 2, 1, 4, 4, 4, 4, 4];
     let gatewaySettings = Buffer.concat([field(1, 0), field(2, 502), field(3, 'br-lan')]);
     const gatewayRequests: Map<number, bigint | Buffer>[] = [];
@@ -787,6 +787,7 @@ try {
         'Legacy network report not projected'
     );
     assert.equal(Object.hasOwn(lanNetwork(await request('GET', detailPath))!, 'dhcpServer'), false);
+    await queueNetwork({ ...dhcpClient, device: 'lan' }, 17003);
     for (const dhcpServer of [true, false]) {
         await queueNetwork({ ...staticLan, dhcpServer }, 17004);
     }
@@ -969,7 +970,29 @@ try {
             10001
         );
     }
-    await db`INSERT INTO edge_node_network(node_id,name,address_mode,device) VALUES(${pending},'wan','dhcp','eth9')`;
+    // Kind-specific constraints must still reject malformed and mixed resources.
+    await assert.rejects(
+        db`INSERT INTO edge_node_resource(node_id,kind,resource_key)
+            VALUES(${pending},'network','wan')`,
+        /check constraint/i
+    );
+    await assert.rejects(
+        db`INSERT INTO edge_node_resource(node_id,kind,resource_key,dhcp_server)
+            VALUES(${pending},'interface','eth9',false)`,
+        /check constraint/i
+    );
+    await assert.rejects(
+        db`INSERT INTO edge_node_resource(node_id,kind,resource_key)
+            VALUES(${pending},'interface',repeat('a',33))`,
+        /check constraint/i
+    );
+    await assert.rejects(
+        db`INSERT INTO edge_node_resource(node_id,kind,resource_key,ipv4)
+            VALUES(${pending},'serial','/dev/ttyS1','10.0.0.1')`,
+        /check constraint/i
+    );
+    await db`INSERT INTO edge_node_resource(node_id,kind,resource_key,address_mode,device)
+        VALUES(${pending},'network','wan','dhcp','eth9')`;
     for (const interfaceName of ['eth0', 'wan', 'unknown']) {
         await request(
             'PUT',

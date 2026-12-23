@@ -17,20 +17,17 @@
 
 #include "service/common/access/access.message.h"
 #include "service/common/live/live.port.h"
-#include "service/common/telemetry/telemetry.message.h"
 #include "service/common/worker/identity.h"
 #include "service/features/open_access/access_audit.h"
 #include "service/features/open_access/access_control.h"
 #include "service/features/open_access/delivery_catalog.h"
 #include "service/features/open_access/delivery_results.h"
 #include "service/features/open_access/event_dispatcher.h"
-#include "service/features/open_access/event_publisher.h"
 #include "service/features/open_access/outbound.transport.h"
 #include "service/features/open_access/retry_scheduler.h"
 #include "service/features/open_access/target_delivery.h"
 #include "service/infra/logging/log.h"
 #include "service/infra/redis/consumer_notifications.h"
-#include "service/infra/redis/partition_log.h"
 #include "service/infra/redis/streams.h"
 #include "service/infra/worker/wake.h"
 
@@ -166,13 +163,8 @@ ruvia::task<void> consume(ruvia::web_worker_context& context, infra::StartupSign
 } // namespace
 
 void AccessDeliveryRuntime::start(const infra::WorkerLaunch& launch) {
-    tasks_.start(launch, [this](ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop, std::size_t index) {
-        if (index == 0) {
-            return consume(context, ready, std::move(stop), allowPrivateOutbound_, boundDevices_, revision_);
-        }
-        return infra::redis::consumePartitions(context, message::telemetry::kJournal, "delivery", ready, stop, [this, &context](const auto& entries) {
-            return event::publishTelemetry(context, boundDevices_, revision_, entries);
-        });
+    tasks_.start(launch, [this](ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop, std::size_t) {
+        return consume(context, ready, std::move(stop), allowPrivateOutbound_, bindings_.devices, bindings_.revision);
     });
 }
 

@@ -798,7 +798,7 @@ message CommandRequest {
   uint32 readback_count = 5;
   uint32 fast_read_duration_sec = 6;
   uint32 fast_read_interval_sec = 7;
-  // Optional UTC Unix epoch deadline, derived from the persisted command_attempt.deadline.
+  // Optional UTC Unix epoch deadline, derived from the persisted command_operation.deadline.
   optional int64 start_before_ms = 8;
 }
 

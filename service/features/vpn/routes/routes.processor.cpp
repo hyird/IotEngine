@@ -41,8 +41,8 @@ struct BridgeRecord final {
     const service::vpn::entities::VpnRouteEntity* existing{};
 };
 
-BridgeRecord bridgeRecord(const service::edge_node::entities::EdgeNodeNetworkEntity& row) {
-    const std::string_view name = row.get<"device">().empty() ? row.get<"name">() : row.get<"device">();
+BridgeRecord bridgeRecord(const service::edge_node::entities::EdgeNodeResourceEntity& row) {
+    const std::string_view name = row.get<"device">().empty() ? row.get<"resource_key">() : row.get<"device">();
     if (!row.get<"is_up">()) {
         return { name, {}, "LAN 链路已断开" };
     }
@@ -144,13 +144,14 @@ Mapping planMapping(const BridgeRecord& bridge, const std::vector<BridgeRecord>&
 // change during suspension, so the virtual reservation survives loss of a
 // lease, a link or an entire interface. All allocations share the same lock.
 ruvia::task<bool> syncEdgeBridgeRoutes(ruvia::db_transaction& db, std::string_view peerId, std::string_view networkId, std::string_view edgeNodeId, std::string_view actorId, service::common::UuidV7State& uuidState, SyncOrigin origin) {
-    using Bridge = service::edge_node::entities::EdgeNodeNetworkEntity;
+    using Resource = service::edge_node::entities::EdgeNodeResourceEntity;
     using Route = service::vpn::entities::VpnRouteEntity;
-    auto bridgeQuery = db.template repository<Bridge>().query_builder();
-    bridgeQuery.select({ Bridge::column<"name">().select(), Bridge::column<"device">().select(), Bridge::column<"address_mode">().select(), Bridge::column<"is_up">().select(), Bridge::column<"ipv4">().select(), Bridge::column<"prefix_length">().select() })
-        .where(Bridge::column<"node_id">() == edgeNodeId)
-        .and_where(Bridge::column<"is_bridge">().is_true())
-        .add_order_by(Bridge::column<"name">().to_expr());
+    auto bridgeQuery = db.template repository<Resource>().query_builder();
+    bridgeQuery.select({ Resource::column<"resource_key">().select(), Resource::column<"device">().select(), Resource::column<"address_mode">().select(), Resource::column<"is_up">().select(), Resource::column<"ipv4">().select(), Resource::column<"prefix_length">().select() })
+        .where(Resource::column<"node_id">() == edgeNodeId)
+        .and_where(Resource::column<"kind">() == "network")
+        .and_where(Resource::column<"is_bridge">().is_true())
+        .order_by(Resource::column<"resource_key">().asc());
     const auto bridgeRows = co_await bridgeQuery.get_many();
     std::vector<BridgeRecord> bridges;
     bridges.reserve(bridgeRows.size());

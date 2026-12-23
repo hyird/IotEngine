@@ -42,7 +42,13 @@ const initialTargets = () =>
 const resultScript = script('kDeliveryResultScript');
 const claimScript = script('kClaimRetryScript');
 const prepareScript = script('kPrepareRetryScript');
-const publish = (target: string, completed: boolean, token = '', delay = '60000') =>
+const publish = (
+    target: string,
+    completed: boolean,
+    token = '',
+    delay = '60000',
+    kind = target.startsWith('mqtt-') ? 'mqtt' : 'webhook'
+) =>
     redis.send('EVAL', [
         resultScript,
         '6',
@@ -63,6 +69,10 @@ const publish = (target: string, completed: boolean, token = '', delay = '60000'
         new Date().toISOString(),
         'target',
         target,
+        'target_id',
+        target,
+        'target_kind',
+        kind,
         'event_type',
         eventType,
         'access_key_id',
@@ -131,6 +141,7 @@ try {
         );
     }
     await assert.rejects(publish('mqtt-1', false, '', '-1'), /invalid delivery arguments/);
+    await assert.rejects(publish('mqtt-1', false, '', '1', 'unknown'), /invalid delivery fields/);
     assert.deepEqual(await drainNotices(), []);
     assert.deepEqual(deadlines, []);
     assert.deepEqual(await initialTargets(), [0, 1, 2]);
@@ -191,6 +202,11 @@ try {
     assert.equal(next, 120000);
     assert.equal(await deadline('mqtt-2'), null, 'expired hash should be pruned');
     assert.equal(await prepare(target, 'owner', true), 1);
+    await assert.rejects(
+        publish(target, true, 'owner', '1', 'webhook'),
+        /invalid delivery retry owner/
+    );
+    assert.equal(await redis.send('HGET', [progress, target]), null);
     assert.deepEqual((await claim('contender'))[0], []);
     assert.deepEqual(await drainNotices(), []);
     assert.deepEqual(deadlines.splice(0), [String(await deadline(target))]);

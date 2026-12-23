@@ -1,17 +1,15 @@
 #pragma once
 
 #include <cstdint>
-#include <string>
+#include <span>
 #include <string_view>
-#include <vector>
 
 #include <ruvia/task.h>
 #include <ruvia/web_worker.h>
 
 #include "service/common/access/access.message.h"
 #include "service/common/messaging/redis_scope.h"
-#include "service/common/messaging/stream.h"
-#include "service/features/open_access/access.types.h"
+#include "service/common/telemetry/parsed.message.h"
 
 namespace service::access::event {
 
@@ -32,6 +30,6 @@ void queue(Pipeline& pipeline, const service::message::RedisChannelScope& scope,
     );
 }
 
-ruvia::task<void> publishTelemetry(ruvia::web_worker_context& context, const delivery::BoundDevices& boundDevices, const std::string& revision, const std::vector<message::StreamMessage>& entries);
+ruvia::task<void> publishTelemetry(ruvia::web_worker_context& context, std::span<const message::ParsedDeviceMessage* const> samples);
 
 } // namespace service::access::event

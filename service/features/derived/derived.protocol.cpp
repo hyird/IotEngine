@@ -260,9 +260,10 @@ common::DerivedPointPort pointPort() {
 
 namespace {
 template <ruvia::model_field_type Scalar>
-struct PointWire final : ruvia::model_base<PointWire<Scalar>, RUVIA_REQUIRED_FIELD(name, ruvia::model_string), RUVIA_REQUIRED_FIELD(value, Scalar, RUVIA_NULLABLE), RUVIA_REQUIRED_FIELD(value_text, ruvia::model_string), RUVIA_REQUIRED_FIELD(unit, ruvia::model_string), RUVIA_REQUIRED_FIELD(quality, ruvia::model_string), RUVIA_REQUIRED_FIELD(sample_time_ms, std::int64_t), RUVIA_REQUIRED_FIELD(derived, bool), RUVIA_REQUIRED_FIELD(visible, bool), RUVIA_OPTIONAL_FIELD(scalarType, std::uint64_t)> {};
+struct PointWire final : ruvia::model_base<PointWire<Scalar>, RUVIA_REQUIRED_FIELD(name, ruvia::model_string), RUVIA_REQUIRED_FIELD(value, Scalar, RUVIA_NULLABLE), RUVIA_REQUIRED_FIELD(value_text, ruvia::model_string), RUVIA_REQUIRED_FIELD(unit, ruvia::model_string), RUVIA_REQUIRED_FIELD(quality, ruvia::model_string), RUVIA_REQUIRED_FIELD(sample_time_ms, std::int64_t), RUVIA_REQUIRED_FIELD(derived, bool), RUVIA_REQUIRED_FIELD(visible, bool), RUVIA_OPTIONAL_FIELD(dataType, ruvia::model_string), RUVIA_OPTIONAL_FIELD(scalarType, std::uint64_t)> {};
 
-RUVIA_MODEL(WindowWire, RUVIA_REQUIRED_FIELD(unit, ruvia::model_string), RUVIA_REQUIRED_FIELD(overflowUntil, std::int64_t), RUVIA_REQUIRED_FIELD(samples, ruvia::model_array<PointWire<double>>));
+RUVIA_MODEL(WindowSample, RUVIA_REQUIRED_FIELD(sample_time_ms, std::int64_t), RUVIA_REQUIRED_FIELD(value, double));
+RUVIA_MODEL(WindowWire, RUVIA_REQUIRED_FIELD(unit, ruvia::model_string), RUVIA_REQUIRED_FIELD(overflowUntil, std::int64_t), RUVIA_REQUIRED_FIELD(samples, ruvia::model_array<WindowSample>));
 RUVIA_MODEL(StateWire, RUVIA_REQUIRED_FIELD(latest, ruvia::model_map<ruvia::json_value>), RUVIA_REQUIRED_FIELD(windows, ruvia::model_map<WindowWire>));
 
 // 采集值和旧检查点都可能缺少元数据；新检查点的写入字段仍然必填。
@@ -282,6 +283,9 @@ PointWire<Scalar> pointWire(const common::DerivedPoint& definition, const Sample
     point.template set<"sample_time_ms">(sample.at);
     point.template set<"derived">(true);
     point.template set<"visible">(definition.visible);
+    if (!definition.id.empty()) {
+        point.template set<"dataType">(derivedDataType(definition));
+    }
     return point;
 }
 
@@ -323,7 +327,7 @@ std::string StateCodec::encode(const State& state) {
         auto& samples = encoded.ensure<"samples">();
         samples.reserve(window.samples.size());
         for (const auto& [at, value] : window.samples) {
-            samples.push_back(pointWire(definition, Sample{ value, "", at, "good" }, value));
+            samples.emplace_back().set<"sample_time_ms">(at).set<"value">(value);
         }
     }
     return ruvia::to_json(result);

@@ -46,7 +46,7 @@ const port = (probe.address() as net.AddressInfo).port;
 await new Promise<void>((resolve) => probe.close(() => resolve()));
 let socket: net.Socket | undefined;
 let received = Buffer.alloc(0);
-const stream = 'iot:v4:telemetry';
+const stream = 'iot:v5:telemetry';
 const savedStream = `${stream}:publication-test-backup`;
 let fault = false;
 let saved = false;
@@ -197,14 +197,11 @@ try {
     await until(
         async () =>
             Number(
-                (
-                    await db`SELECT count(*) AS n FROM device_data_acquisition WHERE device_id=${device}`
-                )[0].n
+                (await db`SELECT count(*) AS n FROM telemetry_frame WHERE device_id=${device}`)[0].n
             ) > 0,
         'first report was not persisted'
     );
-    const [{ id: first }] =
-        await db`SELECT id FROM device_data_acquisition WHERE device_id=${device}`;
+    const [{ id: first }] = await db`SELECT id FROM telemetry_frame WHERE device_id=${device}`;
     assert.match(first, /^[0-9a-f]{8}-[0-9a-f]{4}-8[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i);
     const debugRows = async (scope: string, id: string) => {
         const rounds = (await redis.send('ZRANGE', [
@@ -261,7 +258,7 @@ try {
         );
     }
     const initial = (
-        await db`SELECT id,extract(epoch FROM report_time)*1000 AS sample_time FROM device_data_acquisition WHERE device_id=${device}`
+        await db`SELECT id,extract(epoch FROM report_time)*1000 AS sample_time FROM telemetry_frame WHERE device_id=${device}`
     )[0];
     assert.equal(Number(initial.sample_time), Date.parse('2026-09-15T03:04:00Z'));
     for (const second of [0x10, 0x15]) {
@@ -269,7 +266,7 @@ try {
         socket!.destroy();
         if (second === 0x15)
             assert.equal(
-                Number(await redis.send('DEL', [`iot:derived:receipt:${initial.id}`])),
+                Number(await redis.send('DEL', [`${stream}:receipt:${initial.id}`])),
                 1,
                 'receipt-loss test must remove an existing report receipt'
             );
@@ -307,18 +304,14 @@ try {
     await until(
         async () =>
             Number(
-                (
-                    await db`SELECT count(*) AS n FROM device_data_acquisition WHERE device_id=${device}`
-                )[0].n
+                (await db`SELECT count(*) AS n FROM telemetry_frame WHERE device_id=${device}`)[0].n
             ) >= 3,
         'new observation or corrected value was discarded'
     );
     await Bun.sleep(500);
     assert.equal(
         Number(
-            (
-                await db`SELECT count(*) AS n FROM device_data_acquisition WHERE device_id=${device}`
-            )[0].n
+            (await db`SELECT count(*) AS n FROM telemetry_frame WHERE device_id=${device}`)[0].n
         ),
         3,
         'replay created duplicate history'

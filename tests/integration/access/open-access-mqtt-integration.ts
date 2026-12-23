@@ -12,13 +12,14 @@ import {
     until,
 } from '../../fixtures/integration/integration-helpers-fixture';
 import { sharedChannel } from '../../fixtures/redis/redis_channel.fixture';
-import { appendTelemetry } from '../../fixtures/redis/telemetry.fixture';
+import { appendTelemetry, journalDrained } from '../../fixtures/redis/telemetry.fixture';
 
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
 const admin = ADMIN_USER_ID;
 const user = crypto.randomUUID();
-const name = `open_mqtt_${crypto.randomUUID()}`;
+const role = crypto.randomUUID();
+const name = `delivery_${crypto.randomUUID()}`;
 const device = crypto.randomUUID(),
     link = crypto.randomUUID(),
     model = crypto.randomUUID();
@@ -30,7 +31,7 @@ type DeliveryBody = {
     deliveryId: string;
     time: string;
     data: {
-        points?: { id: string; value: unknown; access: string }[];
+        points?: { id: string; name: string; unit: string; value: unknown; access: string }[];
         command?: { status: string };
     };
 };
@@ -280,7 +281,7 @@ async function publishOrderedPair() {
     await until(
         async () =>
             (
-                await db`SELECT 1 FROM open_access_log WHERE webhook_id=${webhook}
+                await db`SELECT 1 FROM open_access_log WHERE target_id=${webhook} AND action='webhook'
                     AND request_payload->>'deliveryId'=${alert}
                     HAVING bool_or(status='failed' AND http_status=503)
                        AND bool_or(status='success' AND http_status=200)`
@@ -310,6 +311,8 @@ async function recoverAbandonedRetry(reconnect: boolean) {
         entry,
         'target_id',
         webhook,
+        'target_kind',
+        'webhook',
         'access_key_id',
         key,
         'attempts',
@@ -452,24 +455,44 @@ try {
     };
     await ensureAuthSession(db, admin);
     await request('PUT', `/v1/protocols/${model}`, { config: modelConfig });
-    await until(async () => {
-        const raw = await redis.send('HGET', [`iot:v2:device:${device}:latest`, writePoint]);
-        return !!raw && JSON.parse(String(raw)).access === 'rw';
-    }, 'model write capability was not projected');
-    const latestKey = `iot:v2:device:${device}:latest`;
-    for (const [id, value] of [
-        [readPoint, 25.6],
-        [writePoint, 30],
-    ] as const) {
-        const metadata = JSON.parse(String(await redis.send('HGET', [latestKey, id])));
-        await redis.send('HSET', [
-            latestKey,
-            id,
-            JSON.stringify({ ...metadata, value, observedAt: Date.now() }),
+    const report = async (point: string, value: number) => {
+        const event = crypto.randomUUID();
+        const at = String(Date.now());
+        await appendTelemetry(redis, [
+            Object.entries({
+                acquisition_id: event,
+                causation_id: event,
+                link_id: link,
+                device_id: device,
+                device_code: 'D001',
+                protocol: 'Modbus',
+                connection_id: crypto.randomUUID(),
+                occurred_at_ms: at,
+                observed_at_ms: at,
+                model_id: model,
+                storage_policy: 'report',
+                source: 'collector',
+                values_json: JSON.stringify({ values: { [point]: { value } } }),
+                raw_payload_hex: '[]',
+            }).flat(),
         ]);
-    }
+        return event;
+    };
+    // The first point must come from the checkpoint, not the delivery's partial report.
+    await report(readPoint, 25.6);
+    await until(() => journalDrained(redis), 'initial temperature was not acknowledged');
+    const initial = await request('GET', `/v1/devices/${device}`);
+    assert.deepEqual(
+        initial.elements.map(({ id, value }: { id: string; value: string }) => [id, value]),
+        [
+            [readPoint, '25.6'],
+            [writePoint, '-'],
+        ]
+    );
     await request('GET', '/v1/open-access/mqtt-configs', undefined, 401, null);
     await db`INSERT INTO sys_user(id,username,password_hash) VALUES(${user},${user},'test-unused')`;
+    await db`INSERT INTO sys_role(id,name,code,permissions) VALUES(${role},${role},${role},'["iot:open-access:query"]'::jsonb)`;
+    await db`INSERT INTO sys_user_role(id,user_id,role_id) VALUES(${crypto.randomUUID()},${user},${role})`;
     await ensureAuthSession(db, user);
     await request('POST', '/v1/open-access/mqtt-configs', {}, 403, user);
     key = (
@@ -510,29 +533,61 @@ try {
     assert(!Object.hasOwn(item, 'topic'), 'MQTT configuration must not expose a custom Topic');
     assert(!JSON.stringify(item).includes('mqtt-fixture-password'));
     destination = item.id;
+    assert.notEqual(destination, webhook);
+    assert.equal(item.brokerUrl, config.brokerUrl);
+    assert.deepEqual(
+        listed.filter((row: { accessKeyId: string }) => row.accessKeyId === key),
+        [item]
+    );
+    const hooksUrl = `/v1/open-access/webhooks?accessKeyId=${key}`;
+    const mqttUrl = `/v1/open-access/mqtt-configs?accessKeyId=${key}`;
+    const hooks = await request('GET', hooksUrl);
+    assert.deepEqual(
+        hooks.map((row: { id: string }) => row.id),
+        [webhook]
+    );
+    assert(!Object.hasOwn(hooks[0], 'username'));
+    assert(!Object.hasOwn(item, 'secret'));
+    assert.equal(
+        (await request('GET', '/v1/open-access/keys')).find((row: { id: string }) => row.id === key)
+            .webhookCount,
+        1
+    );
     await request('POST', '/v1/open-access/mqtt-configs', config, 409);
+    await request(
+        'POST',
+        '/v1/open-access/webhooks',
+        { accessKeyId: key, name, url: hooks[0].url },
+        409
+    );
+    await request('PUT', `/v1/open-access/webhooks/${destination}`, { name }, 404);
+    await request('PUT', `/v1/open-access/mqtt-configs/${webhook}`, config, 404);
+    await request('DELETE', `/v1/open-access/webhooks/${destination}`, undefined, 404);
+    await request('DELETE', `/v1/open-access/mqtt-configs/${webhook}`, undefined, 404);
+    // Even an open_webhook grant naming an MQTT UUID cannot authorize MQTT reads.
+    for (const target of [webhook, destination]) {
+        await db`INSERT INTO sys_resource_grant(id,subject_type,subject_id,resource_type,resource_id,actions,created_by)
+            VALUES(${crypto.randomUUID()},'user',${user},'open_webhook',${target},'["read"]'::jsonb,${admin})`;
+    }
+    assert.deepEqual(await request('GET', hooksUrl, undefined, 200, user), hooks);
+    assert.deepEqual(await request('GET', mqttUrl, undefined, 200, user), []);
+    await assert.rejects(
+        async () => {
+            await db`UPDATE open_delivery_target SET username='forbidden' WHERE id=${webhook}`;
+        },
+        { errno: '23514' },
+        'a webhook must not accept MQTT credentials'
+    );
+    await assert.rejects(
+        async () => {
+            await db`UPDATE open_delivery_target SET skip_tls_verify=true WHERE id=${destination}`;
+        },
+        { errno: '23514' },
+        'MQTT must not inherit a webhook TLS bypass'
+    );
     // Exercise the journal reader after binding a device that was absent
     // from the startup catalog. Delivery still uses the full realtime view.
-    const event = crypto.randomUUID();
-    const at = String(Date.now());
-    await appendTelemetry(redis, [
-        Object.entries({
-            acquisition_id: event,
-            causation_id: event,
-            link_id: link,
-            device_id: device,
-            device_code: 'D001',
-            protocol: 'Modbus',
-            connection_id: crypto.randomUUID(),
-            occurred_at_ms: at,
-            observed_at_ms: at,
-            model_id: model,
-            storage_policy: 'report',
-            source: 'collector',
-            values_json: JSON.stringify({ values: { [writePoint]: { value: 30 } } }),
-            raw_payload_hex: '[]',
-        }).flat(),
-    ]);
+    const event = await report(writePoint, 30);
     await until(
         () => messages.some((row) => row.body.deliveryId === event),
         'telemetry was not published'
@@ -540,11 +595,19 @@ try {
     const telemetry = messages.find((row) => row.body.deliveryId === event);
     assert(telemetry?.body.data.points, 'telemetry event did not include points');
     assert.equal(telemetry.topic, `iot/${device}`);
-    assert.equal(telemetry.body.data.points[0].value, 25.6);
-    assert.equal(telemetry.body.data.points[0].id, readPoint);
-    assert.equal(telemetry.body.data.points[0].access, 'ro');
-    assert.equal(telemetry.body.data.points[1].id, writePoint);
-    assert.equal(telemetry.body.data.points[1].access, 'rw');
+    assert.deepEqual(
+        telemetry.body.data.points.map(({ id, name, unit, value, access }) => [
+            id,
+            name,
+            unit,
+            value,
+            access,
+        ]),
+        [
+            [readPoint, '温度', 'C', 25.6, 'ro'],
+            [writePoint, '设定值', 'C', 30, 'rw'],
+        ]
+    );
     await until(
         () => webhookBodies.some((body) => body.deliveryId === event),
         'Webhook copy was not delivered'
@@ -558,7 +621,7 @@ try {
     await until(
         async () =>
             (
-                await db`SELECT 1 FROM open_access_log WHERE mqtt_id=${destination} AND status='success'`
+                await db`SELECT 1 FROM open_access_log WHERE target_id=${destination} AND action='mqtt' AND status='success'`
             ).length > 0,
         'MQTT success was not persisted'
     );
@@ -586,7 +649,7 @@ try {
     await until(
         async () =>
             (
-                await db`SELECT 1 FROM open_access_log WHERE mqtt_id=${destination}
+                await db`SELECT 1 FROM open_access_log WHERE target_id=${destination} AND action='mqtt'
                     AND request_payload->>'deliveryId'=${retry} AND status='failed'
                     AND response_payload->>'acknowledged'='false' AND message LIKE '%CONNACK=%'`
             ).length > 0,
@@ -610,7 +673,7 @@ try {
     );
     if (Bun.env.OPEN_MQTT_VERIFY_HOSTNAME === '1') {
         const failures = (
-            await db`SELECT count(*)::int AS n FROM open_access_log WHERE mqtt_id=${destination} AND status='failed'`
+            await db`SELECT count(*)::int AS n FROM open_access_log WHERE target_id=${destination} AND action='mqtt' AND status='failed'`
         )[0].n;
         const wrongHost = new URL(config.brokerUrl);
         wrongHost.hostname = '127.0.0.1';
@@ -622,7 +685,7 @@ try {
         await until(
             async () =>
                 (
-                    await db`SELECT count(*)::int AS n FROM open_access_log WHERE mqtt_id=${destination} AND status='failed'`
+                    await db`SELECT count(*)::int AS n FROM open_access_log WHERE target_id=${destination} AND action='mqtt' AND status='failed'`
                 )[0].n > failures,
             'TLS hostname mismatch was not rejected'
         );
@@ -634,25 +697,107 @@ try {
         );
     }
     const logs = await request('GET', `/v1/open-access/logs?mqttId=${destination}`);
-    assert(
-        logs.list.every(
-            (row: { action: string; mqttId: string }) =>
-                row.action === 'mqtt' && row.mqttId === destination
-        )
-    );
+    assert(logs.list.length > 0);
+    for (const row of logs.list) {
+        assert.equal(row.action, 'mqtt');
+        assert.equal(row.mqttId, destination);
+        assert.equal(row.mqttName, name);
+        assert.equal(row.httpMethod, 'PUBLISH');
+        assert.equal(row.httpStatus, null);
+        assert.equal(row.webhookId, null);
+        assert.equal(row.webhookName, null);
+    }
     assert(!JSON.stringify(logs).includes('mqtt-fixture-password'));
-    const storedCiphertext = (await db`SELECT password FROM open_mqtt WHERE id=${destination}`)[0]
-        .password;
+    const sharedLogs = await request(
+        'GET',
+        `/v1/open-access/logs?accessKeyId=${key}`,
+        undefined,
+        200,
+        user
+    );
+    assert(sharedLogs.list.length > 0);
+    for (const row of sharedLogs.list) {
+        assert.equal(row.action, 'webhook');
+        assert.equal(row.webhookId, webhook);
+        assert.equal(row.webhookName, name);
+        assert.equal(row.httpMethod, 'POST');
+        assert.equal(row.mqttId, null);
+        assert.equal(row.mqttName, null);
+    }
+    for (const filter of [`mqttId=${webhook}`, `webhookId=${destination}`]) {
+        const wrongKind = await request('GET', `/v1/open-access/logs?${filter}`);
+        assert.deepEqual(wrongKind.list, []);
+        assert.equal(wrongKind.total, 0);
+    }
+    await until(async () => {
+        const [mqtt] = await request('GET', mqttUrl);
+        return mqtt.lastSuccessAt && mqtt.lastFailureAt && !mqtt.lastError;
+    }, 'MQTT recovery did not clear the failure while retaining both timestamps');
+    const [hook] = await request('GET', hooksUrl);
+    assert(hook.lastSuccessAt && hook.lastFailureAt && !hook.lastError);
+    assert.equal(hook.lastHttpStatus, 200);
+    await assert.rejects(
+        async () => {
+            await db`UPDATE open_access_log SET action='webhook' WHERE id=${logs.list[0].id}`;
+        },
+        { errno: '23503' },
+        'an MQTT log cannot reference a webhook resource'
+    );
+    // A replayed log ID cannot roll a recovered target back to a failure.
+    const previous = (await request('GET', mqttUrl))[0];
+    const resultStream = 'iot:channel:open-access:delivery-result';
+    const replay = await publishFixtureEvent(
+        redis,
+        resultStream,
+        Object.entries({
+            log_id: logs.list[0].id,
+            access_key_id: key,
+            target_id: destination,
+            target_kind: 'mqtt',
+            event_type: 'device.data.reported',
+            status: 'failed',
+            target: config.brokerUrl,
+            http_status: '0',
+            device_id: device,
+            device_code: 'D001',
+            message: 'duplicate result',
+            request_payload: '{}',
+            response_payload: '{}',
+            completed_at_ms: String(Date.now() + 60000),
+        }).flat()
+    );
+    assert(typeof replay === 'string');
+    await until(async () => {
+        const remaining = await redis.send('XRANGE', [resultStream, replay, replay]);
+        return Array.isArray(remaining) && remaining.length === 0;
+    }, 'duplicate delivery result was not acknowledged');
+    assert.deepEqual((await request('GET', mqttUrl))[0], previous);
+    const storedPassword = async () =>
+        (
+            await db`SELECT password FROM open_delivery_target WHERE kind='mqtt' AND id=${destination}`
+        )[0].password;
+    const storedCiphertext = await storedPassword();
     assert(typeof storedCiphertext === 'string' && storedCiphertext.startsWith('v1:'));
     assert(!storedCiphertext.includes(config.password));
     await request('PUT', `/v1/open-access/mqtt-configs/${destination}`, {
         ...config,
         password: undefined,
     });
-    assert.equal(
-        (await db`SELECT password FROM open_mqtt WHERE id=${destination}`)[0].password,
-        storedCiphertext
+    assert.equal(await storedPassword(), storedCiphertext);
+    await request(
+        'PUT',
+        `/v1/open-access/mqtt-configs/${destination}`,
+        { ...config, username: null, password: undefined },
+        400
     );
+    await request('PUT', `/v1/open-access/mqtt-configs/${destination}`, {
+        ...config,
+        username: null,
+        password: null,
+    });
+    assert.equal(await storedPassword(), null);
+    assert.equal((await request('GET', mqttUrl))[0].hasPassword, false);
+    await request('PUT', `/v1/open-access/mqtt-configs/${destination}`, config);
     await recoverAbandonedRetry(false);
     await recoverAbandonedRetry(true);
 
@@ -716,17 +861,18 @@ try {
     if (key) await db`DELETE FROM open_access_log WHERE access_key_id=${key}`;
     // Soft-delete like the API: late access audits and delivery results still
     // reference these rows, and a missing row would fail their persistence.
-    if (webhook) await db`UPDATE open_webhook SET deleted_at=NOW() WHERE id=${webhook}`;
-    if (destination) await db`UPDATE open_mqtt SET deleted_at=NOW() WHERE id=${destination}`;
     if (key) {
+        await db`UPDATE open_delivery_target SET deleted_at=NOW() WHERE access_key_id=${key} AND deleted_at IS NULL`;
         await db`DELETE FROM open_access_key_device WHERE access_key_id=${key}`;
         await db`UPDATE open_access_key SET deleted_at=NOW() WHERE id=${key}`;
     }
     await db`UPDATE device SET deleted_at=NOW() WHERE id=${device}`;
     await db`UPDATE link SET status='disabled',deleted_at=NOW() WHERE id=${link}`;
     await db`UPDATE protocol_config SET deleted_at=NOW() WHERE id=${model}`;
+    await db`DELETE FROM sys_resource_grant WHERE subject_type='user' AND subject_id=${user}`;
+    await db`DELETE FROM sys_user_role WHERE user_id=${user}`;
+    await db`DELETE FROM sys_role WHERE id=${role}`;
     await db`DELETE FROM sys_user WHERE id=${user}`;
-    await redis.send('DEL', [`iot:v2:device:${device}:latest`]);
     redis.close();
     await db.close();
 }

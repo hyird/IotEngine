@@ -457,8 +457,7 @@ ruvia::task<void> ensureUnique(ruvia::db_transaction& transaction, std::string_v
 } // namespace
 
 ruvia::task<void> DeviceService::create(service::middleware::RequestContext& c, const CreateDeviceBody& input) {
-    const std::string deviceCode(input.get<"deviceCode">().view());
-    const auto [id, snapshotEvent] = co_await db(c).in_transaction([&c, &input](ruvia::db_transaction& transaction) -> ruvia::task<std::pair<std::string, std::string>> {
+    const auto snapshotEvent = co_await db(c).in_transaction([&c, &input](ruvia::db_transaction& transaction) -> ruvia::task<std::string> {
         co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kAcquisitionConfiguration);
         const auto& body = input;
         std::string resolvedLinkId = str(body.get<"linkId">());
@@ -515,17 +514,9 @@ ruvia::task<void> DeviceService::create(service::middleware::RequestContext& c, 
             id
         );
         co_await service::system::OutboxService::enqueueConfigEvent(transaction, "device", "created", id, service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>()));
-        auto eventId = co_await service::common::stageEdgeSnapshot(c, transaction, edgeNodeId, c.userId);
-        co_return std::pair{ std::move(id), std::move(eventId) };
+        co_return co_await service::common::stageEdgeSnapshot(c, transaction, edgeNodeId, c.userId);
     });
     co_await service::system::OutboxService::notifyCommitted(c);
-    try {
-        co_await service::common::requirePort<service::common::TelemetryPort>(c, "Telemetry port is not registered")
-            .initializeDevice(service::common::connectionContext(c), id, deviceCode);
-    } catch (const std::exception& error) {
-        // PostgreSQL is authoritative; startup hydration or the first report repairs Redis.
-        LOG_WARN << "device telemetry initialize failed: device=" << id << " error=" << error.what();
-    }
     if (!snapshotEvent.empty()) {
         (void)co_await service::common::queueEdgeSnapshot(c, snapshotEvent);
     }
@@ -724,7 +715,6 @@ ruvia::task<void> DeviceService::update(service::middleware::RequestContext& c, 
         co_await service::common::requirePort<service::common::TelemetryPort>(c, "Telemetry port is not registered")
             .projectDevice(service::common::connectionContext(c), id);
     } catch (const std::exception& error) {
-        // PostgreSQL remains authoritative; startup hydration repairs Redis read models.
         LOG_WARN << "device telemetry project failed: device=" << id << " error=" << error.what();
     }
     for (const auto& eventId : events) {
@@ -755,7 +745,6 @@ ruvia::task<void> DeviceService::remove(service::middleware::RequestContext& c, 
         co_await service::common::requirePort<service::common::TelemetryPort>(c, "Telemetry port is not registered")
             .eraseDevice(service::common::connectionContext(c), id);
     } catch (const std::exception& error) {
-        // The next startup hydration removes stale Redis state for deleted devices.
         LOG_WARN << "device telemetry erase failed: device=" << id << " error=" << error.what();
     }
     if (!snapshotEvent.empty()) {

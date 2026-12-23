@@ -20,6 +20,10 @@ ruvia::task<void> OutboxRuntime::deliver(ruvia::web_worker_context& context, Sch
         deadline.reset();
         while (schedule.coordinator && !stop.stop_requested()) {
             try {
+                if (lane == Lane::Offline) {
+                    deadline = co_await checkOffline(context, stop);
+                    break;
+                }
                 observability_.incrementCounter("iot_engine_outbox_dispatch_checks_total");
                 if (!co_await dispatch(context, lane, stop)) {
                     deadline = co_await nextAvailable(context, lane);
@@ -43,7 +47,6 @@ ruvia::task<void> OutboxRuntime::deliver(ruvia::web_worker_context& context, Sch
 ruvia::task<void> OutboxRuntime::maintain(ruvia::web_worker_context& context, Schedule& schedule, ruvia::stop_token stop) {
     auto diagnostics = Clock::now();
     auto outboxCleanup = Clock::time_point::max();
-    auto alertCleanup = Clock::time_point::max();
     auto earliestSample = Clock::now();
     bool dirty = false;
     bool wasCoordinator = false;
@@ -52,12 +55,8 @@ ruvia::task<void> OutboxRuntime::maintain(ruvia::web_worker_context& context, Sc
             wasCoordinator = schedule.coordinator;
             diagnostics = Clock::now();
             dirty = wasCoordinator;
-            if (wasCoordinator) {
-                // 接管时重新读取两个独立的到期时间；禁用 Outbox 保留策略不影响告警去重。
-                alertCleanup = diagnostics;
-                if (policy_.receiptRetentionDays > 0) {
-                    outboxCleanup = diagnostics;
-                }
+            if (wasCoordinator && policy_.receiptRetentionDays > 0) {
+                outboxCleanup = diagnostics;
             }
             if (!wasCoordinator) {
                 oldestOutboxAtMs_ = 0;
@@ -80,16 +79,13 @@ ruvia::task<void> OutboxRuntime::maintain(ruvia::web_worker_context& context, Sc
                 earliestSample = Clock::now() + std::chrono::seconds(1);
             }
         }
-        for (const auto kind : { ReceiptKind::Outbox, ReceiptKind::Alert }) {
-            auto& cleanup = kind == ReceiptKind::Alert ? alertCleanup : outboxCleanup;
-            if (schedule.coordinator && Clock::now() >= cleanup) {
-                try {
-                    cleanup = co_await cleanupReceipts(context, kind);
-                } catch (const std::exception& error) {
-                    observability_.incrementCounter(kind == ReceiptKind::Alert ? "iot_engine_alert_receipt_cleanup_failures_total" : "iot_engine_outbox_receipt_cleanup_failures_total");
-                    LOG_ERROR << (kind == ReceiptKind::Alert ? "alert" : "outbox") << " receipt cleanup failed: " << error.what();
-                    cleanup = Clock::now() + std::chrono::seconds(1);
-                }
+        if (schedule.coordinator && Clock::now() >= outboxCleanup) {
+            try {
+                outboxCleanup = co_await cleanupReceipts(context);
+            } catch (const std::exception& error) {
+                observability_.incrementCounter("iot_engine_outbox_receipt_cleanup_failures_total");
+                LOG_ERROR << "outbox receipt cleanup failed: " << error.what();
+                outboxCleanup = Clock::now() + std::chrono::seconds(1);
             }
         }
         if (const auto age = nextAgeAlert(); age && Clock::now() >= *age) {
@@ -106,7 +102,7 @@ ruvia::task<void> OutboxRuntime::maintain(ruvia::web_worker_context& context, Sc
         }
         auto deadline = diagnostics;
         if (schedule.coordinator) {
-            deadline = (std::min)({ deadline, outboxCleanup, alertCleanup });
+            deadline = (std::min)(deadline, outboxCleanup);
             if (dirty) {
                 deadline = (std::min)(deadline, earliestSample);
             }
@@ -127,7 +123,7 @@ ruvia::task<void> OutboxRuntime::run(ruvia::web_worker_context& context, service
     constexpr auto leaseTtl = std::chrono::seconds(5);
     // Bound both lease operations plus the renewal delay below the TTL.
     const auto redis = ruvia::redis(context).with_options({ .timeout_ = std::chrono::seconds(1) });
-    Schedule schedule{ Wake(context.worker()), Wake(context.worker()), Wake(context.worker()), Wake(context.worker()) };
+    Schedule schedule{ Wake(context.worker()), Wake(context.worker()), Wake(context.worker()), Wake(context.worker()), Wake(context.worker()) };
     const auto& hub = context.worker_state<std::shared_ptr<common::LivePort>>();
     const auto subscription = hub->watch(
         { message::live::outboxNotifyChannel(identity.channels) },
@@ -147,6 +143,7 @@ ruvia::task<void> OutboxRuntime::run(ruvia::web_worker_context& context, service
     tasks.spawn(deliver(context, schedule, Lane::Business, schedule.business, lifetime.token()));
     tasks.spawn(deliver(context, schedule, Lane::Refresh, schedule.refresh, lifetime.token()));
     tasks.spawn(deliver(context, schedule, Lane::Vpn, schedule.vpn, lifetime.token()));
+    tasks.spawn(deliver(context, schedule, Lane::Offline, schedule.offline, lifetime.token()));
     tasks.spawn(maintain(context, schedule, lifetime.token()));
     ready.markReady();
     constexpr auto renewalDelay = std::chrono::seconds(2);
@@ -160,8 +157,13 @@ ruvia::task<void> OutboxRuntime::run(ruvia::web_worker_context& context, service
                 schedule.coordinator = true;
                 observability_.setGauge("iot_engine_outbox_coordinator_active", 1);
                 if (!lifetime.token().stop_requested()) {
-                    listener.spawn(listenForOutboxChanges(context.worker(), database_, listener.token(), [&schedule] {
-                        schedule.notify();
+                    listener.spawn(listenForOutboxChanges(context.worker(), database_, listener.token(), [&schedule](std::optional<std::string_view> payload) {
+                        if (!payload || *payload == "alert") {
+                            schedule.offline.notify();
+                        }
+                        if (!payload || payload->empty()) {
+                            schedule.notify();
+                        }
                     }));
                 }
                 while (co_await ruvia::sleep_for(context.worker(), renewalDelay, lifetime.token()) == ruvia::sleep_status::elapsed) {
@@ -178,6 +180,7 @@ ruvia::task<void> OutboxRuntime::run(ruvia::web_worker_context& context, service
         listener.request_stop();
         if (schedule.coordinator && !lifetime.token().stop_requested()) {
             schedule.coordinator = false;
+            schedule.offline.notify();
             observability_.setGauge("iot_engine_outbox_coordinator_active", 0);
             schedule.notify();
         }

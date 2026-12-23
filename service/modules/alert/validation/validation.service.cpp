@@ -30,7 +30,7 @@ bool isConditionText(std::string_view text) {
     return text.empty() || (!std::isspace(static_cast<unsigned char>(text.front())) && !std::isspace(static_cast<unsigned char>(text.back())) && text.find('\0') == std::string_view::npos);
 }
 
-// 与执行器的 PostgreSQL 数值守卫一致：不接受指数、正号或缺少整数/小数部分的写法。
+// 规则中的十进制数不接受指数、正号或缺少整数/小数部分的写法。
 bool decimalText(std::string_view text, bool allowNegative) {
     if (text.size() > 64) {
         return false;

@@ -32,7 +32,7 @@ ruvia::task<bool> RouteRegistry::bind(const ProtocolAction& action, std::uint64_
         confirm(action.connectionId, { .deviceId = action.deviceId, .deviceCode = action.deviceCode, .sessionEpoch = epoch })) {
         co_return true;
     }
-    co_await offline(action.deviceId, action.connectionId, epoch, "connection_closed_during_registration");
+    co_await offline(action.deviceId, action.connectionId, epoch);
     forget(action.connectionId, action.deviceId, epoch);
     co_return false;
 }
@@ -101,8 +101,8 @@ ruvia::task<void> RouteRegistry::registerDevice(const ProtocolAction& action, st
     );
 }
 
-ruvia::task<void> RouteRegistry::offline(std::string_view deviceId, std::string_view connectionId, std::uint64_t epoch, std::string_view reason) {
-    return CollectorStateProcessor::markDeviceOffline(redis_, identity_.channels, deviceId, connectionId, epoch, identity_.index, workerInstanceId_, reason, identity_.instanceId);
+ruvia::task<void> RouteRegistry::offline(std::string_view deviceId, std::string_view connectionId, std::uint64_t epoch) {
+    return CollectorStateProcessor::markDeviceOffline(redis_, identity_.channels, deviceId, connectionId, epoch, identity_.index, workerInstanceId_, identity_.instanceId);
 }
 
 // Redis 操作可能让出执行权；不能让迟到的清理摘掉同一设备的新代次。
@@ -153,7 +153,7 @@ ruvia::task<void> RouteRegistry::renew() {
     for (std::size_t index = 0; index < live.size(); ++index) {
         const auto& [connectionId, deviceId, epoch] = live[index];
         if (stopping_ || !connections_.live(connectionId, epoch)) {
-            co_await offline(deviceId, connectionId, epoch, "connection_closed_during_renewal");
+            co_await offline(deviceId, connectionId, epoch);
             forget(connectionId, deviceId, epoch);
         } else if (index >= results.size() || !results[index]) {
             close_(connectionId, "connection_route_lease_expired");
@@ -186,12 +186,12 @@ ruvia::task<void> RouteRegistry::refresh(const ProtocolSessionRefresh& refresh) 
         }
     }
     for (const auto& [deviceId, epoch] : retired) {
-        co_await offline(deviceId, refresh.connectionId, epoch, "configuration_reloaded");
+        co_await offline(deviceId, refresh.connectionId, epoch);
         forget(refresh.connectionId, deviceId, epoch);
     }
 }
 
-ruvia::task<void> RouteRegistry::disconnect(std::string_view connectionId, std::uint64_t epoch, std::string_view reason) {
+ruvia::task<void> RouteRegistry::disconnect(std::string_view connectionId, std::uint64_t epoch) {
     const auto bound = index_.routes_.find(connectionId);
     if (bound == index_.routes_.end()) {
         co_return;
@@ -207,7 +207,7 @@ ruvia::task<void> RouteRegistry::disconnect(std::string_view connectionId, std::
     }
     for (const auto& [deviceId, generation] : devices) {
         try {
-            co_await offline(deviceId, connectionId, generation, reason);
+            co_await offline(deviceId, connectionId, generation);
             forget(connectionId, deviceId, generation);
         } catch (const std::exception& error) {
             // 身份留待停止时重试；真实 socket 已移除，租约不会再续期并在 15 秒内过期。
@@ -223,7 +223,7 @@ ruvia::task<void> RouteRegistry::releaseAll() {
         for (const auto& [epoch, devices] : sessions) {
             for (const auto& [deviceId, code] : devices.codesByDeviceId_) {
                 try {
-                    co_await offline(deviceId, connectionId, epoch, "local_closed");
+                    co_await offline(deviceId, connectionId, epoch);
                 } catch (const std::exception& error) {
                     LOG_ERROR << "[Collector] shutdown_route_cleanup_failed: " << error.what();
                 } catch (...) {

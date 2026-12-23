@@ -28,9 +28,10 @@
 #include "service/common/database/expression.h"
 #include "service/common/edge/edge.message.h"
 #include "service/common/http/http.h"
+#include "service/common/messaging/envelope.h"
 #include "service/common/telemetry/defaults.h"
 #include "service/common/telemetry/latest.message.h"
-#include "service/common/telemetry/telemetry.message.h"
+#include "service/common/telemetry/telemetry.port.h"
 #include "service/common/types/timestamp.h"
 #include "service/common/types/uuid.h"
 #include "service/common/worker/identity.h"
@@ -305,27 +306,20 @@ DeviceItemDto deviceItem(const entities::DeviceDetails& row, const DeviceActor& 
 }
 
 template <typename Item>
-void applyRuntime(Item& item, const ruvia::redis_value& reply) {
-    const auto reportTime = redisArrayField(reply, 1);
-    if (!reportTime.empty()) {
-        const auto milliseconds = toInt(reportTime);
-        if (milliseconds > 0) {
-            item.template set<"reportTime">(
-                service::common::utcTimestampFromMilliseconds(milliseconds)
-            );
-        }
+void applyRuntime(Item& item, const ruvia::redis_value& reply, const service::message::telemetry::LiveDevice* live, std::int64_t now) {
+    if (live && live->lastReportAtMs > 0) {
+        item.template set<"reportTime">(service::common::utcTimestampFromMilliseconds(live->lastReportAtMs));
     }
-    const bool connected = !redisArrayField(reply, 0).empty();
+    const bool connected = reply.is_string() && !reply.string().empty();
     item.template set<"connected">(connected);
     item.template set<"connectionState">(
         connected ? "connected" : "disconnected"
     );
-    // 在线状态由遥测运行投影按设备在线窗口计算并在到期时推送，客户端不再自行推导。
-    const auto state = redisArrayField(reply, 2);
-    item.template set<"runtimeState">(state == "online" ? "online" : "offline");
-    const auto reason = redisArrayField(reply, 3);
-    if (!reason.empty()) {
-        item.template set<"runtimeReason">(reason);
+    // 连接租约和采集活跃度互不推断。到期后依然保留最近一次上报及其点值。
+    const bool online = live && live->online(now);
+    item.template set<"runtimeState">(online ? "online" : "offline");
+    if (!online) {
+        item.template set<"runtimeReason">(live && live->lastReportAtMs > 0 ? "data_stale" : "no_data");
     }
 }
 
@@ -387,61 +381,43 @@ void applyEdgeRuntime(
 }
 
 template <typename Item>
-void applyLatestElements(Item& item, const ruvia::redis_value& reply) {
-    if (reply.kind() != ruvia::redis_value::kind_type::array) {
-        return;
-    }
-    service::message::telemetry::LatestPoints latest;
-
-    const auto entries = reply.array();
-    for (std::size_t index = 0; index + 1 < entries.size(); index += 2) {
-        if (!entries[index].is_string() ||
-            !entries[index + 1].is_string()) {
-            continue;
-        }
-        // 单个损坏的点不影响同设备其他点；目录损坏不能放开过滤。
-        (void)latest.add(entries[index].string(), entries[index + 1].string());
-    }
-
-    const auto elements = latest.ordered();
+void applyLatestElements(Item& item, const service::message::telemetry::LiveDevice& live) {
     ruvia::model_boxed_array<DeviceElementDto> dtos{};
-    dtos.reserve(elements.size());
-    std::int64_t reportTime = 0;
-    for (auto* entry : elements) {
-        auto& [id, element] = *entry;
+    dtos.reserve(live.points.size());
+    for (const auto& element : live.points) {
         auto& dto = dtos.emplace_back();
-        const auto& dataType = element.get<"dataType">();
-        dto.set<"id">(id)
+        dto.set<"id">(element.id)
             .set<"value">(service::message::telemetry::latestPointText(element))
-            .set<"visible">(element.get<"visible">().value_or(true))
-            .set<"scale">(element.get<"scale">().value_or(1.0))
-            .set<"decimals">(element.get<"decimals">().value_or(-1));
-        auto name = std::move(element).take<"name">();
-        dto.set<"name">(name ? std::move(*name) : ruvia::model_string(id))
-            .set<"unit">(std::move(element).take<"unit">().value_or(ruvia::model_string{}))
-            .set<"quality">(std::move(element).take<"quality">().value_or(ruvia::model_string("missing")));
-        if (dataType && !dataType->view().empty()) {
-            dto.set<"dataType">(*std::move(element).take<"dataType">());
+            .set<"visible">(element.visible())
+            .set<"scale">(1.0)
+            .set<"decimals">(element.decimals)
+            .set<"name">(element.name())
+            .set<"unit">(element.unit())
+            .set<"quality">(element.reading ? std::string_view(element.reading->quality) : "missing");
+        if (!element.dataType().empty()) {
+            dto.set<"dataType">(element.dataType());
         }
-        if (auto group = std::move(element).take<"group">(); group && !group->view().empty()) {
-            dto.set<"group">(std::move(*group));
+        if (!element.group.empty()) {
+            dto.set<"group">(element.group);
         }
-        if (auto encode = std::move(element).take<"encode">(); encode && !encode->view().empty()) {
-            dto.set<"encode">(std::move(*encode));
+        if (!element.encode.empty()) {
+            dto.set<"encode">(element.encode);
         }
-        reportTime = std::max(reportTime, element.get<"observedAt">().value_or(0));
     }
     item.template set<"elements">(std::move(dtos));
-    if (reportTime > 0 && !item.template get<"reportTime">()) {
-        item.template set<"reportTime">(
-            service::common::utcTimestampFromMilliseconds(reportTime)
-        );
-    }
 }
 
 template <typename Items>
-ruvia::task<void> fillLatest(service::middleware::RequestContext& c, Items& items) {
-    if (items.empty()) {
+ruvia::task<void> fillLatest(service::middleware::RequestContext& c, Items& items, common::LiveSubscription* subscription, const std::vector<std::string>* checked) {
+    std::vector<std::string_view> ids;
+    ids.reserve(items.size());
+    for (const auto& item : items) {
+        ids.push_back(item.template get<"id">()->view());
+    }
+    if (subscription) {
+        subscription->updateVisible(ids, checked);
+    }
+    if (ids.empty()) {
         co_return;
     }
     auto pipeline = redis(c).pipeline();
@@ -457,23 +433,27 @@ ruvia::task<void> fillLatest(service::middleware::RequestContext& c, Items& item
     for (const auto& item : items) {
         const auto id = item.template get<"id">()->view();
         // 原子核验连接租约与链路归属；读取不会延长租约，也不读取历史连接身份。
-        const auto runtime = service::message::telemetry::runtimeKey(id);
         const auto connection = service::message::collector::connectionKey(id);
-        const std::array<std::string_view, 2> keys{ runtime, connection };
+        const std::array<std::string_view, 1> keys{ connection };
         pipeline.eval(entities::kDeviceConnectionStateScript, keys, args);
-        pipeline.hget_all(service::message::telemetry::latestKey(id));
         if (edgeTcp(item)) {
             const auto node = item.template get<"edgeNodeId">()->view();
             pipeline.exists(service::message::edge::sessionKey(node));
             pipeline.hmget(service::message::edge::deviceStatusKey(node, id), "state", "reason", "client_count", "last_activity_at_ms");
         }
     }
-    // 每台设备有两或四个异构回复。按槽降级，不能因单个键出错丢弃整批。
+    // 每台设备有一或三个异构连接回复。单个无效租约不影响遥测读取。
     const auto replies = co_await std::move(pipeline).exec();
+    const auto snapshots = co_await common::requirePort<common::TelemetryPort>(c, "Telemetry port is not registered").readLive(c.connection(), ids);
+    const auto now = service::message::utcNowMilliseconds();
     std::size_t index = 0;
+    std::size_t row = 0;
     for (auto& item : items) {
-        applyRuntime(item, replies[index++]);
-        applyLatestElements(item, replies[index++]);
+        const auto& live = snapshots[row++];
+        applyRuntime(item, replies[index++], live.get(), now);
+        if (live) {
+            applyLatestElements(item, *live);
+        }
         if (edgeTcp(item)) {
             applyEdgeRuntime(item, replies[index], replies[index + 1]);
             index += 2;
@@ -483,7 +463,7 @@ ruvia::task<void> fillLatest(service::middleware::RequestContext& c, Items& item
 
 } // namespace
 
-ruvia::task<DevicePageDataDto> DeviceQueryService::list(service::middleware::RequestContext& c, const std::vector<std::string>* onlyIds) {
+ruvia::task<DevicePageDataDto> DeviceQueryService::list(service::middleware::RequestContext& c, const std::vector<std::string>* onlyIds, common::LiveSubscription* subscription) {
     DevicePageDataDto result{};
     const auto ids = onlyIds ? service::common::changeUuids(*onlyIds) : std::vector<ruvia::uuid>{};
     if (onlyIds && ids.empty()) {
@@ -503,12 +483,12 @@ ruvia::task<DevicePageDataDto> DeviceQueryService::list(service::middleware::Req
     for (const auto& row : rows) {
         items.emplace_back(deviceItem(row, actor));
     }
-    co_await fillLatest(c, items);
+    co_await fillLatest(c, items, subscription, onlyIds);
     result.set<"list">(std::move(items)).set<"total">(static_cast<std::int64_t>(rows.size()));
     co_return result;
 }
 
-ruvia::task<DeviceRealtimePageDto> DeviceQueryService::realtime(service::middleware::RequestContext& c, const std::vector<std::string>* onlyIds, RealtimeView view) {
+ruvia::task<DeviceRealtimePageDto> DeviceQueryService::realtime(service::middleware::RequestContext& c, const std::vector<std::string>* onlyIds, RealtimeView view, common::LiveSubscription& subscription) {
     DeviceRealtimePageDto result{};
     const auto ids = onlyIds ? service::common::changeUuids(*onlyIds) : std::vector<ruvia::uuid>{};
     if (onlyIds && ids.empty()) {
@@ -557,7 +537,7 @@ ruvia::task<DeviceRealtimePageDto> DeviceQueryService::realtime(service::middlew
             item.set<"edgeTransport">(row.get<"edge_transport">());
         }
     }
-    co_await fillLatest(c, items);
+    co_await fillLatest(c, items, &subscription, onlyIds);
     // 网关不能用上一个 Collector 的缓存宣告 Modbus 就绪；Edge 串口等仍按遥测窗口判断。
     if (view == RealtimeView::ModbusGateway) {
         for (std::size_t i = 0; i < rows.size(); ++i) {
@@ -633,7 +613,7 @@ ruvia::task<DeviceItemDto> DeviceQueryService::load(service::middleware::Request
         item.set<"externalIo">(std::move(*io));
     }
     std::span items{ &item, 1 };
-    co_await fillLatest(c, items);
+    co_await fillLatest(c, items, nullptr, nullptr);
     co_return item;
 }
 

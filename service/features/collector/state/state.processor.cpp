@@ -7,7 +7,6 @@
 #include "service/common/messaging/envelope.h"
 #include "service/common/messaging/redis_scope.h"
 #include "service/common/messaging/stream.h"
-#include "service/common/telemetry/telemetry.message.h"
 #include "service/features/collector/state/state.entity.h"
 #include "service/features/messaging/messaging.transport.h"
 #include "service/infra/redis/commands.h"
@@ -65,21 +64,18 @@ ruvia::task<void> storeSnapshot(const ruvia::redis_executor& redis, const std::s
 
 ruvia::task<DeviceRouteOwner> CollectorStateProcessor::bindRoute(const ruvia::redis_executor& redis, const message::RedisChannelScope& scope, const ProtocolAction& action, std::uint64_t sessionEpoch, std::size_t workerIndex, std::string_view workerInstanceId, std::string linkId, std::string_view instanceId) {
     const auto key = message::collector::connectionKey(action.deviceId);
-    const auto runtimeKey = service::message::telemetry::runtimeKey(action.deviceId);
     const auto ownerKey = message::collector::linkOwnerKey(linkId);
     const auto revisionKey = message::live::channel(scope, message::live::topic::kDeviceState);
     const auto worker = std::to_string(workerIndex);
     const auto epoch = std::to_string(sessionEpoch);
-    const auto now = std::to_string(message::utcNowMilliseconds());
     const auto ttl = std::to_string(message::collector::kConnectionTtlMilliseconds);
-    const std::string_view keys[]{ key, runtimeKey, revisionKey, ownerKey, message::collector::kConnectionDeadlinesKey };
+    const std::string_view keys[]{ key, revisionKey, ownerKey, message::collector::kConnectionDeadlinesKey };
     const std::string_view args[]{
         action.deviceId,
         action.deviceCode,
         worker,
         action.connectionId,
         epoch,
-        now,
         instanceId,
         linkId,
         workerInstanceId,
@@ -96,15 +92,13 @@ ruvia::task<DeviceRouteOwner> CollectorStateProcessor::bindRoute(const ruvia::re
     co_return owner;
 }
 
-ruvia::task<void> CollectorStateProcessor::markDeviceOffline(const ruvia::redis_executor& redis, const message::RedisChannelScope& scope, std::string_view deviceId, std::string_view connectionId, std::uint64_t sessionEpoch, std::size_t workerIndex, std::string_view workerInstanceId, std::string_view reason, std::string_view instanceId) {
+ruvia::task<void> CollectorStateProcessor::markDeviceOffline(const ruvia::redis_executor& redis, const message::RedisChannelScope& scope, std::string_view deviceId, std::string_view connectionId, std::uint64_t sessionEpoch, std::size_t workerIndex, std::string_view workerInstanceId, std::string_view instanceId) {
     const auto key = message::collector::connectionKey(deviceId);
-    const auto runtimeKey = service::message::telemetry::runtimeKey(deviceId);
     const auto revisionKey = message::live::channel(scope, message::live::topic::kDeviceState);
-    const auto now = std::to_string(message::utcNowMilliseconds());
     const auto worker = std::to_string(workerIndex);
     const auto epoch = std::to_string(sessionEpoch);
-    const std::string_view keys[]{ key, runtimeKey, revisionKey, message::collector::kConnectionDeadlinesKey };
-    const std::string_view args[]{ instanceId, worker, workerInstanceId, connectionId, epoch, reason, now, deviceId };
+    const std::string_view keys[]{ key, revisionKey, message::collector::kConnectionDeadlinesKey };
+    const std::string_view args[]{ instanceId, worker, workerInstanceId, connectionId, epoch, deviceId };
     static const ruvia::redis_script script{ CollectorDeviceRouteRecord::eraseScript };
     const auto reply = co_await redis.eval_script(script, keys, args);
     if (reply.kind() != ruvia::redis_value::kind_type::integer) {

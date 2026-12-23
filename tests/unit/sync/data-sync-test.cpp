@@ -49,14 +49,14 @@ std::string convert(std::string_view expression, const service::sync::SourceValu
 
 void testSourceValues() {
     using service::sync::sourceValue;
-    const auto values = ruvia::parse_json<service::message::PointReport>(R"json({"values":{
+    const auto values = ruvia::parse_json<service::message::telemetry::ReportedValues>(R"json({"values":{
         "number":{"value":2500,"unit":"kPa"},
         "fraction":{"value":2.50},
         "text":{"value":"12.5"},
         "word":{"value":"RUN"},
         "flag":{"value":true},
         "stale":{"value":null,"quality":"stale"},
-        "scalar":7
+        "nested":{"value":{"raw":7}}
     }})json")
                             .value();
     require(sourceValue(values, "number")->text == "2500" && *sourceValue(values, "number")->number == 2500, "numeric sample was not parsed");
@@ -72,8 +72,8 @@ void testSourceValues() {
     require(sourceValue(values, "flag")->text == "1" && *sourceValue(values, "flag")->number == 1, "boolean sample was not mapped to 1");
     require(!sourceValue(values, "stale"), "null value must not be a sample");
     require(!sourceValue(values, "missing"), "absent point must not be a sample");
-    require(sourceValue(values, "scalar")->text == "7", "bare scalar point was not read");
-    const auto empty = ruvia::parse_json<service::message::PointReport>(R"({"values":{}})").value();
+    require(!sourceValue(values, "nested"), "structured value became a scalar command");
+    const auto empty = ruvia::parse_json<service::message::telemetry::ReportedValues>(R"({"values":{}})").value();
     require(!sourceValue(empty, "number"), "empty values produced a sample");
 }
 

@@ -70,33 +70,25 @@ template <typename Database>
 auto requeueDesiredQuery(Database&& database, std::string_view nodeId, std::optional<std::uint64_t> reportedRevision = std::nullopt) {
     using Node = service::edge_node::entities::EdgeNodeEntity;
     using Revision = persistence::EdgeConfigRevisionEntity;
-    using Snapshot = persistence::EdgeAcquisitionSnapshotEntity;
     using Epoch = service::edge_node::entities::AcquisitionEpochEntity;
     using ruvia::db_data_type;
     using ruvia::db_expr;
     const auto status = Node::column<"status">("node").to_expr();
     const auto node = Node::column<"id">("node").to_expr();
     const auto desired = configVersion(status, "desiredVersion");
-    const auto empty = Revision::column<"empty_snapshot">("revision").to_expr();
-    const auto known = Revision::column<"revision">("revision").is_not_null();
-    const auto hasSnapshot = known && (empty.is_not_null() || Snapshot::column<"revision">("snapshot").is_not_null());
-    const auto snapshotEpoch = db_expr::coalesce({
-        ruvia::pg_expr::json_get_text(empty, "epoch").cast(db_data_type::big_int),
-        ruvia::pg_expr::json_get_text(Snapshot::column<"payload">("snapshot").to_expr(), "epoch").cast(db_data_type::big_int),
-        db_expr::value(std::int64_t{ -1 }),
-    });
+    const auto hasSnapshot = Revision::column<"revision">("revision").is_not_null();
+    const auto snapshotEpoch = ruvia::pg_expr::json_get_text(Revision::column<"payload">("revision").to_expr(), "epoch").cast(db_data_type::big_int);
     const auto currentEpoch = db_expr::coalesce({ Epoch::column<"epoch">("epoch").to_expr(), db_expr::value(std::int64_t{ -1 }) });
     auto queryBuilder = database.template repository<Node>().query_builder("node");
     queryBuilder.select({
                             { "desired_revision", desired },
                             { "state", configState(status) },
                             { "message", db_expr::coalesce({ ruvia::pg_expr::json_path_text(status, { "config", "message" }), db_expr::value(std::string_view{}) }) },
-                            { "stale_snapshot", db_expr::case_when({ { hasSnapshot, snapshotEpoch < currentEpoch } }, known) },
+                            { "stale_snapshot", hasSnapshot && (snapshotEpoch < currentEpoch) },
                             { "has_snapshot", hasSnapshot },
                             Revision::column<"delivery_generation">("revision").select(),
                         })
         .template join<Revision>(ruvia::db_join_type::left, "revision", (Revision::column<"node_id">("revision").to_expr() == node) && (Revision::column<"revision">("revision").to_expr() == desired))
-        .template join<Snapshot>(ruvia::db_join_type::left, "snapshot", (Snapshot::column<"node_id">("snapshot") == Revision::column<"node_id">("revision")) && (Snapshot::column<"revision">("snapshot") == Revision::column<"revision">("revision")))
         .template join<Epoch>(ruvia::db_join_type::left, "epoch", Epoch::column<"node_id">("epoch").to_expr() == node)
         .where(node == db_expr::value(nodeId).cast(db_data_type::uuid))
         .and_where(Node::column<"enrollment_status">("node") == "approved")

@@ -9,6 +9,7 @@
 
 #include <ruvia/task.h>
 
+#include "service/common/telemetry/telemetry.port.h"
 #include "service/middleware/request_context.h"
 #include "service/modules/device/device.types.h"
 
@@ -30,9 +31,9 @@ class DeviceQueryService final {
 
     // `onlyIds` re-reads just those devices through the same scoped query (live
     // updates), so rows keep exactly the snapshot row shape.
-    static ruvia::task<DevicePageDataDto> list(service::middleware::RequestContext& c, const std::vector<std::string>* onlyIds = nullptr);
+    static ruvia::task<DevicePageDataDto> list(service::middleware::RequestContext& c, const std::vector<std::string>* onlyIds = nullptr, common::LiveSubscription* subscription = nullptr);
 
-    static ruvia::task<DeviceRealtimePageDto> realtime(service::middleware::RequestContext& c, const std::vector<std::string>* onlyIds = nullptr, RealtimeView view = RealtimeView::Devices);
+    static ruvia::task<DeviceRealtimePageDto> realtime(service::middleware::RequestContext& c, const std::vector<std::string>* onlyIds, RealtimeView view, common::LiveSubscription& subscription);
 
     // Devices whose list/realtime rows show data of the given links, protocol
     // configurations, edge nodes or groups (including descendants of a group:

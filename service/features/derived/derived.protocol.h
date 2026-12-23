@@ -93,15 +93,27 @@ struct State {
 // Pure calculation, used with one immutable input snapshot and configuration.
 class Calculation final {
   public:
-    explicit Calculation(std::vector<common::DerivedPoint> definitions) : definitions_(std::move(definitions)) {}
+    explicit Calculation(std::vector<common::DerivedPoint> definitions) : definitions_(std::move(definitions)) {
+        programs_.reserve(definitions_.size());
+        std::size_t windows = 0;
+        for (const auto& point : definitions_) {
+            auto& program = programs_.emplace_back();
+            if (point.kind == "expression") {
+                program.expression.emplace(point.expression);
+            } else {
+                ++windows;
+            }
+            program.conditions.reserve(point.unitRules.size());
+            for (const auto& rule : point.unitRules) {
+                program.conditions.emplace_back(rule.condition);
+            }
+        }
+        windowCapacity_ = 4096 / (std::max)(std::size_t{ 1 }, windows);
+    }
 
     [[nodiscard]] const std::vector<common::DerivedPoint>& definitions() const noexcept { return definitions_; }
 
     std::map<std::string, Sample> advance(State& state, const std::map<std::string, Sample>& incoming, std::int64_t now) const {
-        const auto windowCount = std::count_if(definitions_.begin(), definitions_.end(), [](const auto& point) {
-            return point.kind != "expression";
-        });
-        const std::size_t windowCapacity = 4096 / (std::max)(std::ptrdiff_t{ 1 }, windowCount);
         std::set<std::string> updated;
         for (const auto& [id, sample] : incoming) {
             const auto found = state.latest.find(id);
@@ -113,7 +125,9 @@ class Calculation final {
             updated.insert(id);
         }
         std::map<std::string, Sample> outputs;
-        for (const auto& definition : definitions_) {
+        for (std::size_t index = 0; index < definitions_.size(); ++index) {
+            const auto& definition = definitions_[index];
+            const auto& program = programs_[index];
             const auto previous = state.latest.find(definition.id);
             Sample result;
             result.at = now;
@@ -151,6 +165,10 @@ class Calculation final {
                     return value.first == definition.sourceAlias;
                 });
                 auto& window = state.windows[definition.id];
+                if (window.overflowUntil && window.overflowUntil <= now) {
+                    window.overflowUntil = 0;
+                    changed = true;
+                }
                 const auto sourceValue = source == definition.inputs.end() ? state.latest.end() : state.latest.find(source->second);
                 if (sourceValue != state.latest.end() && updated.contains(source->second) && sourceValue->second.value && sourceValue->second.quality == "good") {
                     if (window.unit != sourceValue->second.unit) {
@@ -161,7 +179,7 @@ class Calculation final {
                     while (!window.samples.empty() && window.samples.front().first <= now - definition.windowSeconds * 1000) {
                         window.samples.pop_front();
                     }
-                    if (window.samples.size() == windowCapacity) {
+                    if (window.samples.size() == windowCapacity_) {
                         window.overflowUntil = window.samples.front().first + definition.windowSeconds * 1000;
                         window.samples.pop_front();
                     }
@@ -180,15 +198,15 @@ class Calculation final {
                 for (const auto& [alias, id] : definition.inputs) {
                     (void)resolve(alias);
                 }
-                for (const auto& rule : definition.unitRules) {
-                    if (utils::Expression(rule.condition).evaluate(resolve) != 0) {
-                        result.unit = rule.unit;
+                for (std::size_t i = 0; i < program.conditions.size(); ++i) {
+                    if (program.conditions[i].evaluate(resolve) != 0) {
+                        result.unit = definition.unitRules[i].unit;
                         break;
                     }
                 }
                 double value{};
                 if (definition.kind == "expression") {
-                    value = utils::Expression(definition.expression).evaluate(resolve);
+                    value = program.expression->evaluate(resolve);
                 } else {
                     const auto& window = state.windows.at(definition.id);
                     if (window.overflowUntil > now) {
@@ -255,6 +273,7 @@ class Calculation final {
             }
             if (const auto window = state.windows.find(definition.id); window != state.windows.end() && !window->second.samples.empty()) {
                 add(window->second.samples.front().first + definition.windowSeconds * 1000);
+                add(window->second.overflowUntil);
             }
         }
         return deadline;
@@ -267,10 +286,17 @@ class Calculation final {
     }
 
   private:
+    struct Program {
+        std::optional<utils::Expression> expression;
+        std::vector<utils::Expression> conditions;
+    };
+
     std::vector<common::DerivedPoint> definitions_;
+    std::vector<Program> programs_;
+    std::size_t windowCapacity_{};
 };
 
-// Redis 中的实时状态和历史重放检查点必须使用相同的编码。
+// 实时设备状态和历史重放检查点使用相同的编码。
 struct StateCodec final {
     static std::string encode(const State& state);
     static Sample sample(const ruvia::json_value& value, std::int64_t timestamp);

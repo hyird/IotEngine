@@ -398,10 +398,10 @@ async function verifyOfflineQueue(
         modelId = (await db`SELECT id FROM protocol_config WHERE name=${clientId}`)[0].id;
         linkId = await createLink(clientId, targetId, proxy.port);
         deviceId = await createDevice(clientId, code, linkId, targetId, modelId);
-        const samples = () => db`SELECT point_id, value_bool,
-            COALESCE(value_text, value_int::text, value_double::text) AS value,
-            EXTRACT(EPOCH FROM occurred_at)*1000 AS time FROM device_data
-            WHERE device_id=${deviceId} AND point_id IN (${point},${enabledPoint})
+        const samples = () => db`SELECT p.key AS point_id,p.value AS sample,
+            EXTRACT(EPOCH FROM occurred_at)*1000 AS time FROM telemetry_frame
+            CROSS JOIN LATERAL jsonb_each(points) AS p
+            WHERE device_id=${deviceId} AND p.key IN (${point},${enabledPoint})
             ORDER BY occurred_at`;
         const start = Date.now() - 5000;
         const temperature = (value: number, time: number) =>
@@ -499,14 +499,15 @@ async function verifyOfflineQueue(
             (await samples()).map((row) => [
                 row.point_id,
                 Number(row.time),
-                row.value_bool ?? Number(row.value),
+                row.sample.value_type,
+                row.sample.value,
             ]),
             [
-                [point, start, 210],
-                [point, start + 1, 220],
-                [enabledPoint, start + 2, true],
-                [point, start + 3, 230],
-                [enabledPoint, start + 5, false],
+                [point, start, 'number', 210],
+                [point, start + 1, 'number', 220],
+                [enabledPoint, start + 2, 'boolean', 1],
+                [point, start + 3, 'number', 230],
+                [enabledPoint, start + 5, 'boolean', 0],
             ],
             'offline delivery, retransmission or subscription sync lost or duplicated a sample'
         );
@@ -721,15 +722,18 @@ try {
     await until(
         async () =>
             (
-                await db`SELECT DISTINCT device_id FROM device_data_acquisition WHERE device_id IN (${devices[0]},${devices[1]}) AND protocol='MQTT'`
+                await db`SELECT DISTINCT device_id FROM telemetry_frame
+                    WHERE device_id IN (${devices[0]},${devices[1]}) AND protocol='MQTT' AND points ? ${point}::text`
             ).length === 2,
         'MQTT batch did not reach both devices'
     );
     for (const [index, id] of devices.entries()) {
-        const [row] = await db`SELECT
-            (SELECT COALESCE(value_text, value_int::text, value_double::text) FROM device_data WHERE device_id=${id} AND point_id=${point} ORDER BY occurred_at DESC LIMIT 1) AS value,
-            (SELECT COALESCE(value_text, value_int::text, value_double::text) FROM device_data WHERE device_id=${id} AND point_id=${derived} ORDER BY occurred_at DESC LIMIT 1) AS derived_value,
-            (SELECT EXTRACT(EPOCH FROM occurred_at)*1000 FROM device_data WHERE device_id=${id} AND point_id=${point} ORDER BY occurred_at DESC LIMIT 1) AS time`;
+        const [row] = await db`SELECT points -> ${point}::text -> 'value' AS value,
+            EXTRACT(EPOCH FROM occurred_at)*1000 AS time,
+            (SELECT points -> ${derived}::text -> 'value' FROM telemetry_frame
+             WHERE device_id=${id} AND points ? ${derived}::text ORDER BY occurred_at DESC LIMIT 1) AS derived_value
+            FROM telemetry_frame WHERE device_id=${id} AND points ? ${point}::text
+            ORDER BY occurred_at DESC LIMIT 1`;
         assert(Math.abs(Number(row.value) - (index === 0 ? 256 : 281)) < 0.00001);
         assert(Math.abs(Number(row.derived_value) - (index === 0 ? 24.6 : 27.1)) < 0.00001);
         assert.equal(Number(row.time), time);
@@ -737,7 +741,8 @@ try {
     await until(
         async () =>
             (
-                await db`SELECT acquisition_id AS id FROM device_data WHERE device_id=${devices[0]} AND point_id=${enabledPoint} AND value_bool=true LIMIT 1`
+                await db`SELECT 1 FROM telemetry_frame WHERE device_id=${devices[0]}
+                    AND points -> ${enabledPoint}::text @> '{"value_type":"boolean","value":1}' LIMIT 1`
             ).length === 1,
         'second MQTT report did not use its own mapping'
     );

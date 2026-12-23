@@ -36,8 +36,7 @@ class TelemetryProjection final {
   public:
     static ruvia::task<void> project(ruvia::web_worker_context& context, ProjectionState& state, const std::string& nodeId, std::int64_t receivedAtMs, pb::TelemetryBatch& records, ProjectionBatch& batch);
     static void collectTelemetry(const metadata::NodeSnapshot& devices, std::string_view nodeId, std::int64_t receivedAtMs, const pb::TelemetryRecord& record, std::vector<service::message::ParsedDeviceMessage>& messages, const std::vector<pb::ConfigItem>& parsingItems = {}, const std::map<std::string, service::configuration::DerivedConfiguration>& calculations = {});
-    static ruvia::task<std::vector<DerivedDeadline>> publishTelemetry(ruvia::web_worker_context& context, ProjectionBatch& projected);
-    static ruvia::task<std::optional<std::int64_t>> expireDerived(ruvia::web_worker_context& context, service::message::ParsedDeviceMessage& parsed, const service::configuration::DerivedConfiguration& config);
+    static ruvia::task<void> publishTelemetry(ruvia::web_worker_context& context, ProjectionBatch& projected);
 };
 
 } // namespace service::edge::projection

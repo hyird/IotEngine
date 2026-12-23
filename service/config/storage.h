@@ -110,7 +110,7 @@ inline ruvia::db_expr storagePolicyHours(std::int64_t hours) {
     return ruvia::pg_expr::call("make_interval", {}, arguments);
 }
 
-// Which parts of the installed device_data policy differ from the configuration.
+// Which parts of the installed acquisition policy differ from the configuration.
 struct DeviceDataStoragePolicyChanges final {
     bool chunkInterval{};
     bool compression{};
@@ -129,25 +129,22 @@ inline std::optional<std::string> deviceDataStoragePolicyStatement(
     ruvia::pg_schema schema;
     auto timescale = schema.timescale();
     if (changes.compression) {
-        timescale.remove_compression_policy("device_data", { .if_exists_ = true });
-        timescale.remove_compression_policy("device_data_acquisition", { .if_exists_ = true });
+        timescale.remove_compression_policy("telemetry_frame", { .if_exists_ = true });
     }
     if (changes.chunkInterval) {
-        timescale.set_chunk_time_interval("device_data", storagePolicyHours(policy.chunkIntervalHours));
-        timescale.set_chunk_time_interval("device_data_acquisition", storagePolicyHours(policy.chunkIntervalHours));
+        timescale.set_chunk_time_interval("telemetry_frame", storagePolicyHours(policy.chunkIntervalHours));
     }
     if (changes.compression && policy.compressionEnabled) {
-        timescale.add_compression_policy("device_data", storagePolicyHours(policy.compressionAfterHours), { .if_not_exists_ = true });
-        timescale.add_compression_policy("device_data_acquisition", storagePolicyHours(policy.compressionAfterHours), { .if_not_exists_ = true });
+        timescale.add_compression_policy("telemetry_frame", storagePolicyHours(policy.compressionAfterHours), { .if_not_exists_ = true });
     }
     auto statements = schema.compile("device_data_storage_policy");
     if (statements.size() != 1) {
-        throw std::logic_error("device_data storage policy must compile to one statement");
+        throw std::logic_error("acquisition storage policy must compile to one statement");
     }
     return std::string(statements.front().sql());
 }
 
-// Reconciles device_data with the configured policy in one transaction.
+// Reconciles the history hypertable with the configured policy in one transaction.
 // A matching installation is left untouched, so restarts keep the compression
 // job; any failure rolls the whole change back. Returns whether it changed.
 inline ruvia::task<bool> applyDeviceDataStoragePolicy(
@@ -158,13 +155,13 @@ inline ruvia::task<bool> applyDeviceDataStoragePolicy(
     return database.in_transaction([policy](ruvia::db_transaction& transaction) -> ruvia::task<bool> {
         co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kDeviceDataStoragePolicy);
 
-        const auto hypertables = ruvia::db_expr::list({ ruvia::db_expr::value("device_data"), ruvia::db_expr::value("device_data_acquisition") });
+        const auto acquisition = ruvia::db_expr::column("hypertable_name") == ruvia::db_expr::value("telemetry_frame");
         ruvia::db_query dimension;
         dimension
             .select({ ruvia::pg_expr::filter(ruvia::db_expr::count(), ruvia::db_expr::column("time_interval") == storagePolicyHours(policy.chunkIntervalHours)).as("matching") })
             .from("timescaledb_information.dimensions")
             .where(ruvia::db_expr::column("hypertable_schema") == ruvia::db_expr::value("public"))
-            .and_where(ruvia::db_expr::binary(ruvia::db_expr::column("hypertable_name"), ruvia::db_binary_operator::in, hypertables).is_true())
+            .and_where(acquisition)
             .and_where(ruvia::db_expr::column("column_name") == ruvia::db_expr::value("report_time"));
 
         const auto compressAfter = ruvia::pg_expr::json_get_text(ruvia::db_expr::column("config"), "compress_after").cast(ruvia::db_data_type::interval);
@@ -173,7 +170,7 @@ inline ruvia::task<bool> applyDeviceDataStoragePolicy(
             .select({ ruvia::db_expr::count().as("jobs"), ruvia::pg_expr::filter(ruvia::db_expr::count(), compressAfter == storagePolicyHours(policy.compressionAfterHours)).as("matching") })
             .from("timescaledb_information.jobs")
             .where(ruvia::db_expr::column("hypertable_schema") == ruvia::db_expr::value("public"))
-            .and_where(ruvia::db_expr::binary(ruvia::db_expr::column("hypertable_name"), ruvia::db_binary_operator::in, hypertables).is_true())
+            .and_where(acquisition)
             .and_where(ruvia::db_expr::column("proc_name") == ruvia::db_expr::value("policy_compression"));
         auto inspection = transaction.pipeline();
         inspection.query(dimension).query(jobs);
@@ -184,8 +181,8 @@ inline ruvia::task<bool> applyDeviceDataStoragePolicy(
         const auto jobCount = installedJobs.front()[0].as<std::int64_t>().value();
         const auto matchingJobs = installedJobs.front()[1].as<std::int64_t>().value();
         const DeviceDataStoragePolicyChanges changes{
-            .chunkInterval = dimensions.front()[0].as<std::int64_t>().value() != 2,
-            .compression = policy.compressionEnabled ? jobCount != 2 || matchingJobs != 2 : jobCount != 0,
+            .chunkInterval = dimensions.front()[0].as<std::int64_t>().value() != 1,
+            .compression = policy.compressionEnabled ? jobCount != 1 || matchingJobs != 1 : jobCount != 0,
         };
         const auto statement = deviceDataStoragePolicyStatement(policy, changes);
         if (statement) {

@@ -27,7 +27,7 @@ class RouteRegistry final {
     ruvia::task<bool> bind(const ProtocolAction& action, std::uint64_t sessionEpoch);
     ruvia::task<void> renew();
     ruvia::task<void> refresh(const ProtocolSessionRefresh& refresh);
-    ruvia::task<void> disconnect(std::string_view connectionId, std::uint64_t sessionEpoch, std::string_view reason);
+    ruvia::task<void> disconnect(std::string_view connectionId, std::uint64_t sessionEpoch);
 
     void stop() noexcept { stopping_ = true; }
 
@@ -35,7 +35,7 @@ class RouteRegistry final {
 
   private:
     ruvia::task<void> registerDevice(const ProtocolAction& action, std::uint64_t epoch, std::string linkId);
-    ruvia::task<void> offline(std::string_view deviceId, std::string_view connectionId, std::uint64_t epoch, std::string_view reason);
+    ruvia::task<void> offline(std::string_view deviceId, std::string_view connectionId, std::uint64_t epoch);
     [[nodiscard]] bool confirm(std::string_view connectionId, DeviceBinding binding);
     void forget(std::string_view connectionId, std::string_view deviceId, std::uint64_t epoch);
 

@@ -405,17 +405,16 @@ try {
     await until(
         async () =>
             (
-                await db`SELECT 1 FROM device_data WHERE device_id=${device} AND source='derived' AND point_id=${derived} AND COALESCE(value_text, value_int::text, value_double::text)='10'`
+                await db`SELECT 1 FROM telemetry_frame WHERE device_id=${device}
+                    AND source='derived' AND points -> ${derived}::text @> '{"value_type":"number","value":10}' LIMIT 1`
             ).length > 0,
         'standalone derived history missing'
     );
     await until(
         async () =>
-            JSON.parse(
-                String(
-                    (await redis.send('HGET', [`iot:v2:device:${device}:latest`, derived])) ?? '{}'
-                )
-            ).value === '10',
+            (
+                await db`SELECT points->${derived}::text->>'value' AS value FROM telemetry_state WHERE device_id=${device}`
+            )[0]?.value === '10',
         'standalone derived latest missing'
     );
     const accepted = await request(`/v1/devices/${device}/commands`, {

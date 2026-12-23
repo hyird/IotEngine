@@ -131,11 +131,11 @@ LiveChannel deviceRows(std::string event, std::vector<std::string> topics, LiveC
     return { std::move(event), std::move(topics), std::move(snapshot), std::move(update) };
 }
 
-LiveChannel realtimeChannel(LiveCollection& visible, const std::vector<std::string>* scope = nullptr) {
+LiveChannel realtimeChannel(LiveCollection& visible, common::LiveSubscription& subscription, const std::vector<std::string>* scope = nullptr) {
     // Group reparenting can change inherited visibility throughout the subtree.
     const auto view = scope ? DeviceQueryService::RealtimeView::ModbusGateway : DeviceQueryService::RealtimeView::Devices;
-    return deviceRows("realtime", { std::string(topic::kDeviceRealtime), std::string(topic::kDeviceState), std::string(topic::kDevice), std::string(topic::kDeviceGroup), std::string(topic::kLink), std::string(topic::kProtocol), std::string(topic::kEdge) }, visible, [view](RequestContext& request, const std::vector<std::string>* ids) {
-        return DeviceQueryService::realtime(request, ids, view);
+    return deviceRows("realtime", { std::string(topic::kDeviceRealtime), std::string(topic::kDeviceState), std::string(topic::kDevice), std::string(topic::kDeviceGroup), std::string(topic::kLink), std::string(topic::kProtocol), std::string(topic::kEdge) }, visible, [view, &subscription](RequestContext& request, const std::vector<std::string>* ids) {
+        return DeviceQueryService::realtime(request, ids, view, subscription);
     },
                       scope);
 }
@@ -215,7 +215,9 @@ ruvia::task<void> DeviceLiveQuery::updateScope(ruvia::context& c, const DeviceSe
 std::vector<LiveChannel> DeviceLiveQuery::channels(std::string_view debugDeviceId, std::string_view commandIds, std::optional<DevicePageDataDto>* firstPage) {
     std::vector<LiveChannel> channels;
     channels.reserve(6); // Three base channels, packets, commands, and the middleware's user channel.
-    channels.push_back(deviceRows("devices", { std::string(topic::kDevice), std::string(topic::kDeviceState), std::string(topic::kDeviceGroup), std::string(topic::kLink), std::string(topic::kProtocol), std::string(topic::kEdge) }, devices_, &DeviceQueryService::list));
+    channels.push_back(deviceRows("devices", { std::string(topic::kDevice), std::string(topic::kDeviceState), std::string(topic::kDeviceGroup), std::string(topic::kLink), std::string(topic::kProtocol), std::string(topic::kEdge) }, devices_, [this](RequestContext& request, const std::vector<std::string>* ids) {
+        return DeviceQueryService::list(request, ids, subscription_.get());
+    }));
     channels.back().scopeKey = "devices";
     // The first batch visits devices then realtime before delivery, or stops
     // the stream. Disarm before awaiting, even on denial or a failed query.
@@ -223,7 +225,7 @@ std::vector<LiveChannel> DeviceLiveQuery::channels(std::string_view debugDeviceI
         channels.back().snapshot = [this, firstPage](RequestContext& request) mutable -> ruvia::task<std::string> {
             auto* output = std::exchange(firstPage, nullptr);
             co_await service::middleware::requirePermission(request, "iot:device:query");
-            auto page = co_await DeviceQueryService::list(request);
+            auto page = co_await DeviceQueryService::list(request, nullptr, subscription_.get());
             auto payload = assignPage(devices_, page);
             if (output) {
                 output->emplace(std::move(page));
@@ -240,7 +242,7 @@ std::vector<LiveChannel> DeviceLiveQuery::channels(std::string_view debugDeviceI
                          false,
                          false,
                          "groups" });
-    channels.push_back(realtimeChannel(realtime_));
+    channels.push_back(realtimeChannel(realtime_, *subscription_));
     channels.back().scopeKey = "realtime";
     if (firstPage) {
         auto& snapshot = channels.back().snapshot;
@@ -287,6 +289,7 @@ std::vector<LiveChannel> DeviceLiveQuery::channels(std::string_view debugDeviceI
 
 ruvia::task<void> DeviceLiveQuery::serve(ruvia::context& c, const DeviceEventsQuery& events) & {
     auto userId = service::middleware::requireAuth(c).userId;
+    subscription_ = common::requirePort<common::TelemetryPort>(c, "Telemetry port is not registered").subscribe(c);
     std::optional<DevicePageDataDto> firstPage;
     auto initial = channels(fieldValue(events.get<"debugDeviceId">()), fieldValue(events.get<"commandIds">()), &firstPage);
     auto sessionId = service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>());
@@ -321,7 +324,8 @@ ruvia::task<void> ModbusDeviceLiveQuery::serve(ruvia::context& c, const ModbusDe
     const auto ids = validatedIds(query.get<"deviceIds">().view(), 128);
     LiveCollection visible;
     std::vector<LiveChannel> channels;
-    channels.push_back(realtimeChannel(visible, &ids));
+    auto subscription = common::requirePort<common::TelemetryPort>(c, "Telemetry port is not registered").subscribe(c);
+    channels.push_back(realtimeChannel(visible, *subscription, &ids));
     co_await service::middleware::serveLive(service::middleware::EventStreamRequest{ c }, service::middleware::requireAuth(c).userId, std::move(channels), [&c] {
         (void)service::middleware::requireAuth(c);
     });

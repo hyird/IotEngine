@@ -88,18 +88,6 @@ std::vector<std::string> bridgePorts(std::string_view json) {
     return ports;
 }
 
-ruvia::task<std::unordered_set<std::string>> manageableInterfaces(service::middleware::RequestContext& c, std::string_view nodeId) {
-    auto queryBuilder = db(c).repository<entities::EdgeNodeInterfaceEntity>().query_builder();
-    queryBuilder.select({ entities::EdgeNodeInterfaceEntity::column<"name">().select() }).where(ruvia::db_expr::column(entities::EdgeNodeInterfaceEntity::column_name<"node_id">()) == ruvia::db_expr::value(nodeId).cast(Type::uuid)).and_where(ruvia::db_expr::column(entities::EdgeNodeInterfaceEntity::column_name<"name">()) != ruvia::db_expr::value("lo").cast(Type::text)).and_where(ruvia::db_expr::column(entities::EdgeNodeInterfaceEntity::column_name<"is_bridge">()).is_false());
-    auto ifaceNames = co_await queryBuilder.get_scalars<std::string>();
-    std::unordered_set<std::string> result;
-    result.reserve(ifaceNames.size());
-    for (auto& name : ifaceNames) {
-        result.emplace(std::move(name));
-    }
-    co_return result;
-}
-
 void validateNetworkConfig(
     std::string_view name,
     std::string_view mode,
@@ -245,39 +233,33 @@ ruvia::task<void> NetworkService::queueNetwork(service::middleware::RequestConte
     std::unordered_set<std::string> available;
     std::unordered_map<std::string, std::vector<std::string>> existingNetworks;
     if (!configs.empty()) {
-        available = co_await manageableInterfaces(c, nodeId);
+        using Resource = entities::EdgeNodeResourceEntity;
+        auto query = db(c).repository<Resource>().query_builder();
+        query.select({
+                         Resource::column<"kind">().select(),
+                         Resource::column<"resource_key">().select(),
+                         Resource::column<"is_bridge">().select(),
+                         Resource::column<"device">().select(),
+                         Resource::column<"bridge_ports">().select(),
+                     })
+            .where(Resource::column<"node_id">() == nodeId)
+            .and_where(Resource::column<"kind">() == "interface" || Resource::column<"kind">() == "network");
+        const auto rows = co_await query.get_many();
         std::unordered_map<std::string, std::vector<std::string>> bridgeMembers;
-        {
-            auto bridgeBuilder = db(c).repository<entities::EdgeNodeInterfaceEntity>().query_builder();
-            bridgeBuilder
-                .select({
-                    entities::EdgeNodeInterfaceEntity::column<"name">().select(),
-                    { "bridge_ports", ruvia::db_expr::coalesce({ ruvia::db_expr::column(entities::EdgeNodeInterfaceEntity::column_name<"bridge_ports">()), ruvia::db_expr::value("[]").cast(Type::jsonb) }).cast(Type::text) },
-                })
-                .where(ruvia::db_expr::column(entities::EdgeNodeInterfaceEntity::column_name<"node_id">()) == ruvia::db_expr::value(nodeId).cast(Type::uuid))
-                .and_where(ruvia::db_expr::column(entities::EdgeNodeInterfaceEntity::column_name<"is_bridge">()).is_true());
-            const auto bridgeRows = co_await bridgeBuilder.get_many();
-            for (const auto& row : bridgeRows) {
-                const auto& bridgeName = row.get<"name">();
-                if (bridgeName.empty()) {
-                    continue;
-                }
-                bridgeMembers.emplace(bridgeName, bridgePorts(row.get<"bridge_ports">()));
+        for (const auto& row : rows) {
+            if (row.get<"kind">() != "interface") {
+                continue;
+            }
+            const auto& name = row.get<"resource_key">();
+            if (row.get<"is_bridge">()) {
+                bridgeMembers.emplace(name, bridgePorts(row.get<"bridge_ports">()));
+            } else if (name != "lo") {
+                available.emplace(name);
             }
         }
-        auto existingBuilder = db(c).repository<entities::EdgeNodeNetworkEntity>().query_builder();
-        existingBuilder
-            .select({
-                entities::EdgeNodeNetworkEntity::column<"name">().select(),
-                entities::EdgeNodeNetworkEntity::column<"is_bridge">().select(),
-                entities::EdgeNodeNetworkEntity::column<"device">().select(),
-                { "bridge_ports", ruvia::db_expr::coalesce({ ruvia::db_expr::column(entities::EdgeNodeNetworkEntity::column_name<"bridge_ports">()), ruvia::db_expr::value("[]").cast(Type::jsonb) }).cast(Type::text) },
-            })
-            .where(ruvia::db_expr::column(entities::EdgeNodeNetworkEntity::column_name<"node_id">()) == ruvia::db_expr::value(nodeId).cast(Type::uuid));
-        const auto rows = co_await existingBuilder.get_many();
         for (const auto& row : rows) {
-            const auto& logicalName = row.get<"name">();
-            if (logicalName.empty() || logicalName == "loopback") {
+            const auto& logicalName = row.get<"resource_key">();
+            if (row.get<"kind">() != "network" || logicalName == "loopback") {
                 continue;
             }
             const bool isBridge = row.get<"is_bridge">();

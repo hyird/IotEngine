@@ -318,10 +318,13 @@ file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated/partition_script.h"
 
 add_library(iot-engine-core STATIC
     service/assembly/component_lifecycle.cpp
+    service/features/alert/alert.processor.cpp
     service/features/configuration/configuration.processor.cpp
     service/features/configuration/configuration.runtime.cpp
     service/features/derived/derived.processor.cpp
     service/features/derived/derived.protocol.cpp
+    service/features/derived/derived.runtime.cpp
+    service/features/derived/timer.processor.cpp
     service/features/live/hub/hub.processor.cpp
     service/features/live/live.runtime.cpp
     service/features/live/session/session.processor.cpp
@@ -348,7 +351,6 @@ add_library(iot-engine-core STATIC
     service/features/ingest/journal.processor.cpp
     service/features/telemetry/latest/latest.processor.cpp
     service/features/telemetry/telemetry.processor.cpp
-    service/features/telemetry/telemetry.runtime.cpp
     service/infra/redis/consumer_notifications.cpp
     service/infra/redis/partition_log.cpp
     service/middleware/live/live.collection.cpp
@@ -580,7 +582,6 @@ if(MSVC)
 endif()
 
 add_library(iot-engine-runtime STATIC
-    service/features/alert/alert.processor.cpp
     service/features/alert/alert.runtime.cpp
     service/features/command/command.runtime.cpp
     service/features/command/command_events.cpp
@@ -588,7 +589,8 @@ add_library(iot-engine-runtime STATIC
     service/features/command/result/result_projector.cpp
     service/features/command/submission/command_submitter.cpp
     service/features/sync/sync.processor.cpp
-    service/features/sync/sync.runtime.cpp)
+    service/features/telemetry_flow/dispatch.processor.cpp
+    service/features/telemetry_flow/telemetry.runtime.cpp)
 target_link_libraries(iot-engine-runtime PUBLIC
     iot-engine-core
     iot-engine-collector
@@ -796,9 +798,8 @@ iot_engine_add_test(worker-isolation
     LIBRARIES iot-engine-core)
 
 iot_engine_add_test(alert-runtime LARGE
-    SOURCES tests/unit/alert/alert-runtime-test.cpp service/features/alert/alert.processor.cpp
-    LIBRARIES iot-engine-core
-    DEFINITIONS IOT_ENGINE_TESTING)
+    SOURCES tests/unit/alert/alert-runtime-test.cpp
+    LIBRARIES iot-engine-core)
 
 iot_engine_add_test(data-sync
     SOURCES tests/unit/sync/data-sync-test.cpp

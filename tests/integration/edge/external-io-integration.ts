@@ -394,24 +394,23 @@ try {
             }),
         'IO model edit did not sync to its edge node'
     );
-    await until(async () => {
-        const analogValue = await redis.send('HGET', [`iot:v2:device:${device}:latest`, analog]);
-        const outputValue = await redis.send('HGET', [`iot:v2:device:${device}:latest`, output]);
-        return (
-            analogValue !== null &&
-            JSON.parse(String(analogValue)).group === '模拟量' &&
-            outputValue !== null &&
-            JSON.parse(String(outputValue)).group === '开关量'
-        );
-    }, 'attached IO scheme group edit did not refresh its host device metadata');
-    await until(async () => {
-        const points = await Promise.all(
-            [point, ioDerived, output, analog].map(async (id) =>
-                JSON.parse(String(await redis.send('HGET', [`iot:v2:device:${device}:latest`, id])))
-            )
-        );
-        return points.every((value, index) => value.sort === index);
-    }, 'attached IO mixed pointOrder did not use its own model or preserve primary device point order');
+    const livePoints = async () => {
+        const result = await fetch(`${apiBase}/v1/devices/${device}`, {
+            headers: { Authorization: `Bearer ${token}` },
+        });
+        assert.equal(result.status, 200);
+        const elements: { id: string; group?: string; value: string }[] = (await result.json()).data
+            .elements;
+        return new Map(elements.map((entry) => [entry.id, entry]));
+    };
+    const metadata = await livePoints();
+    assert.equal(metadata.get(analog)?.group, '模拟量');
+    assert.equal(metadata.get(output)?.group, '开关量');
+    assert.deepEqual(
+        [...metadata.keys()].filter((id) => [point, ioDerived, output, analog].includes(id)),
+        [point, ioDerived, output, analog],
+        'attached IO order must preserve primary device point order'
+    );
     await request(`/v1/edge-nodes/${node}/sync`, {});
     await until(
         async () =>
@@ -443,7 +442,7 @@ try {
     );
     const previousDigest = commit.get(2) as Buffer;
     const [persisted] =
-        await db`SELECT payload FROM edge_acquisition_snapshot WHERE node_id=${node} AND revision=${desired.revision}`;
+        await db`SELECT payload FROM edge_config_revision WHERE node_id=${node} AND revision=${desired.revision}`;
     const calculation = persisted.payload.calculations.find(
         (entry: { deviceId: string }) => entry.deviceId === device
     );
@@ -503,14 +502,16 @@ try {
     await until(
         async () =>
             (
-                await db`SELECT 1 FROM device_data WHERE device_id=${device} AND point_id=${derived} AND COALESCE(value_text, value_int::text, value_double::text)='12'`
+                await db`SELECT 1 FROM telemetry_frame WHERE device_id=${device}
+                    AND source='derived' AND points -> ${derived}::text @> '{"value_type":"number","value":12}' LIMIT 1`
             ).length > 0,
         'cross-source derived value not persisted'
     );
     await until(
         async () =>
             (
-                await db`SELECT 1 FROM device_data WHERE device_id=${device} AND point_id=${combined} AND COALESCE(value_text, value_int::text, value_double::text)='14'`
+                await db`SELECT 1 FROM telemetry_frame WHERE device_id=${device}
+                    AND points -> ${combined}::text @> '{"value_type":"number","value":14}' LIMIT 1`
             ).length > 0,
         'chained cross-source value not persisted'
     );
@@ -519,33 +520,11 @@ try {
     await until(
         async () =>
             (
-                await db`SELECT 1 FROM device_data WHERE device_id=${device} AND protocol='ExternalIO' AND source='edge' AND point_id=${analog} AND COALESCE(value_text, value_int::text, value_double::text)='2'`
+                await db`SELECT 1 FROM telemetry_frame WHERE device_id=${device}
+                    AND protocol='ExternalIO' AND source='edge'
+                    AND points -> ${analog}::text @> '{"value_type":"number","value":2}' LIMIT 1`
             ).length > 0,
         'raw IO value not persisted'
-    );
-    const rows: {
-        protocol: string;
-        source: string;
-        point_id: string;
-        value_int: bigint | null;
-        value_double: number | null;
-    }[] =
-        await db`SELECT protocol,source,point_id,value_int,value_double FROM device_data WHERE device_id=${device}`;
-    assert(
-        rows.some(
-            (row) =>
-                row.protocol === 'ExternalIO' &&
-                row.point_id === analog &&
-                Number(row.value_int ?? row.value_double) === 2
-        )
-    );
-    assert(
-        rows.some(
-            (row) =>
-                row.source === 'derived' &&
-                row.point_id === derived &&
-                Number(row.value_int ?? row.value_double) === 12
-        )
     );
     const accepted = await request(`/v1/devices/${device}/commands`, {
         idempotency_key: crypto.randomUUID(),
@@ -590,13 +569,14 @@ try {
     await until(
         async () =>
             (
-                await db`SELECT 1 FROM device_data WHERE device_id=${device} AND model_id=${io} AND protocol='ExternalIO' AND point_id=${output} AND value_bool=true`
+                await db`SELECT 1 FROM telemetry_frame WHERE device_id=${device}
+                    AND model_id=${io} AND protocol='ExternalIO'
+                    AND points -> ${output}::text @> '{"value_type":"boolean","value":1}' LIMIT 1`
             ).length > 0,
         'ExternalIO DO command readback did not reach history with its own model'
     );
     await until(async () => {
-        const value = await redis.send('HGET', [`iot:v2:device:${device}:latest`, output]);
-        return value !== null && JSON.parse(String(value)).value === '1';
+        return (await livePoints()).get(output)?.value === '1';
     }, 'ExternalIO DO command readback did not refresh latest');
     for (;;) {
         const event = await readbackStream.next();
@@ -620,7 +600,9 @@ try {
         async () =>
             Number(
                 (
-                    await db`SELECT count(*) AS count FROM device_data WHERE device_id=${device} AND protocol='ExternalIO' AND source='edge' AND point_id=${analog} AND COALESCE(value_text, value_int::text, value_double::text)='2'`
+                    await db`SELECT count(*) AS count FROM telemetry_frame WHERE device_id=${device}
+                        AND protocol='ExternalIO' AND source='edge'
+                        AND points -> ${analog}::text @> '{"value_type":"number","value":2}'`
                 )[0].count
             ) >= 2,
         'IO report policy inherited the acquisition protocol change policy'
@@ -636,27 +618,24 @@ try {
     await until(
         async () =>
             (
-                await db`SELECT 1 FROM device_data WHERE device_id=${device} AND point_id=${analog} AND COALESCE(value_text, value_int::text, value_double::text)='1'`
+                await db`SELECT 1 FROM telemetry_frame WHERE device_id=${device} AND id=${late}
+                    AND points -> ${analog}::text @> '{"value_type":"number","value":1}'`
             ).length > 0,
         'late IO sample missing from history'
     );
     await until(async () => {
-        const value = await redis.send('HGET', [`iot:v2:device:${device}:latest`, derived]);
-        const sourceValue = await redis.send('HGET', [`iot:v2:device:${device}:latest`, ioDerived]);
-        const chainedValue = await redis.send('HGET', [`iot:v2:device:${device}:latest`, combined]);
+        const points = await livePoints();
         return (
-            value !== null &&
-            JSON.parse(String(value)).value === '12' &&
-            sourceValue !== null &&
-            JSON.parse(String(sourceValue)).value === '4' &&
-            chainedValue !== null &&
-            JSON.parse(String(chainedValue)).value === '14'
+            points.get(derived)?.value === '12' &&
+            points.get(ioDerived)?.value === '4' &&
+            points.get(combined)?.value === '14'
         );
     }, 'combined value did not reach the live device view');
-    const live = JSON.parse(
-        String(await redis.send('HGET', [`iot:v2:device:${device}:latest`, derived]))
+    assert.equal(
+        (await livePoints()).get(derived)?.value,
+        '12',
+        'late IO sample regressed the live derived value'
     );
-    assert.equal(live.value, '12', 'late IO sample regressed the live derived value');
 
     const rawReading = (id: string, time: number, value: number) =>
         Buffer.concat([
@@ -671,34 +650,45 @@ try {
         async () =>
             Number(
                 (
-                    await db`SELECT count(*) AS count FROM edge_acquisition_sample WHERE node_id=${node} AND digest=${previousDigest.toString('hex')} AND device_id=${device}`
+                    await db`SELECT count(*) AS count FROM edge_acquisition_sample WHERE node_id=${node} AND revision=${desired.revision} AND device_id=${device}`
                 )[0].count
             ) >= 304,
         'incremental acquisition journal did not commit all inputs'
     );
-    // Upgraded installations have a head but no segments until the next rebuild.
     const digestHex = previousDigest.toString('hex');
-    await db`DELETE FROM edge_acquisition_segment WHERE node_id=${node} AND digest=${digestHex} AND device_id=${device}`;
+    const checkpoints =
+        () => db`SELECT record_id,observed_at_ms,segment_samples FROM edge_replay_checkpoint
+        WHERE node_id=${node} AND revision=${desired.revision} AND device_id=${device} ORDER BY segment_no`;
+    assert.deepEqual(
+        (await checkpoints()).map((row) => row.segment_samples),
+        [256, 48]
+    );
     const historicalLate = crypto.randomUUID();
     sendRecord(rawReading(historicalLate, t + 104, 6));
     await until(
         async () =>
             (
-                await db`SELECT 1 FROM device_data WHERE device_id=${device} AND source='derived' AND configuration_digest=${previousDigest.toString('hex')} AND report_time=to_timestamp(${t + 104}/1000.0) AND point_id=${derived} AND COALESCE(value_text, value_int::text, value_double::text)='8'`
+                await db`SELECT 1 FROM telemetry_frame WHERE device_id=${device}
+                    AND source='derived' AND configuration_digest=${digestHex}
+                    AND report_time=to_timestamp(${t + 104}/1000.0)
+                    AND points -> ${derived}::text @> '{"value_type":"number","value":8}'`
             ).length > 0,
         'late input did not repair historical values across replay page boundaries'
     );
-    const [checkpoint] =
-        await db`SELECT observed_at_ms FROM edge_acquisition_calculation WHERE node_id=${node} AND digest=${previousDigest.toString('hex')} AND device_id=${device}`;
+    const repaired = await checkpoints();
+    assert.deepEqual(
+        repaired.map((row) => row.segment_samples),
+        [256, 49]
+    );
     assert.equal(
-        Number(checkpoint.observed_at_ms),
+        Number(repaired[1].observed_at_ms),
         t + 601,
         'late replay regressed the durable calculation cursor'
     );
     await until(
         async () =>
             (
-                await db`SELECT 1 FROM device_latest_value WHERE device_id=${device} AND element_id=${derived} AND value->>'value'='12'`
+                await db`SELECT 1 FROM telemetry_state WHERE device_id=${device} AND points -> ${derived}::text ->> 'value'='12'`
             ).length > 0,
         'current derived values were not persisted for restart recovery'
     );
@@ -849,8 +839,7 @@ try {
         ])
     );
     await until(async () => {
-        const value = await redis.send('HGET', [`iot:v2:device:${device}:latest`, derived]);
-        return value !== null && JSON.parse(String(value)).value === '16';
+        return (await livePoints()).get(derived)?.value === '16';
     }, 'new configuration did not calculate its own values');
 
     // Feed a single projector read atomically: the gateway intentionally drops
@@ -890,7 +879,7 @@ try {
                 }, 'conflicting replay was not rejected and retried');
                 assert.equal(
                     (
-                        await db`SELECT 1 FROM edge_acquisition_sample WHERE node_id=${node} AND digest=${digestHex} AND device_id=${device} AND record_id=${conflict.newId}`
+                        await db`SELECT 1 FROM edge_acquisition_sample WHERE node_id=${node} AND revision=${desired.revision} AND device_id=${device} AND record_id=${conflict.newId}`
                     ).length,
                     0,
                     'failed journal batch committed a partial insert'
@@ -917,14 +906,14 @@ try {
         );
     };
     const sumsAt = async (time: number) => {
-        const values =
-            await db`SELECT COALESCE(value_text, value_int::text, value_double::text) AS value
-            FROM device_data WHERE device_id=${device} AND source='derived' AND configuration_digest=${digestHex}
-            AND report_time=to_timestamp(${time}/1000.0) AND point_id=${derived} ORDER BY value`;
-        return values.map((row: { value: string }) => row.value);
+        const values = await db`SELECT points -> ${derived}::text -> 'value' AS value
+            FROM telemetry_frame WHERE device_id=${device} AND source='derived'
+            AND configuration_digest=${digestHex} AND report_time=to_timestamp(${time}/1000.0)
+            AND points ? ${derived}::text ORDER BY value`;
+        return values.map((row: { value: number }) => row.value);
     };
     const prefix = async () => {
-        const rows = await db`SELECT xmin::text AS version FROM device_data_acquisition
+        const rows = await db`SELECT xmin::text AS version FROM telemetry_frame
             WHERE device_id=${device} AND connection_id=${node} AND source='derived' AND configuration_digest=${digestHex}
             AND report_time=to_timestamp(${t + 104}/1000.0)`;
         assert.equal(rows.length, 1, 'derived acquisition prefix missing or duplicated');
@@ -944,18 +933,18 @@ try {
         boundaryRaw,
         boundaryRaw,
     ]);
-    assert.equal(
-        (
-            await db`SELECT record_id FROM edge_acquisition_segment WHERE node_id=${node} AND digest=${digestHex} AND device_id=${device} ORDER BY observed_at_ms DESC LIMIT 1`
-        )[0].record_id,
-        boundary
+    const sealed = await checkpoints();
+    assert.deepEqual(
+        sealed.map((row) => row.segment_samples),
+        [256, 256]
     );
+    assert.equal(sealed[1].record_id, boundary);
     await project([
         boundaryRaw,
         Buffer.concat([...common(boundaryIo, 7, io, t + 808), field(9, oldAi)]),
         rawReading(crypto.randomUUID(), t + 810, 10),
     ]);
-    assert.deepEqual(await sumsAt(t + 808), ['8', '9']);
+    assert.deepEqual(await sumsAt(t + 808), [8, 9]);
 
     const middle = crypto.randomUUID();
     await project([rawReading(middle, t + 809, 6)], {
@@ -964,12 +953,12 @@ try {
     });
     assert.deepEqual(
         await sumsAt(t + 808),
-        ['8', '9'],
+        [8, 9],
         'checkpoint millisecond lost its remaining output'
     );
     assert.deepEqual(
         await sumsAt(t + 809),
-        ['7'],
+        [7],
         'replay did not advance through the checkpoint millisecond'
     );
 
@@ -982,7 +971,7 @@ try {
     });
     assert.deepEqual(
         await sumsAt(t + 808),
-        ['6', '7'],
+        [6, 7],
         'same-time late input did not replace stale outputs'
     );
     assert.equal(
@@ -991,7 +980,7 @@ try {
         'suffix repair rewrote the unaffected history prefix'
     );
     await project([rawReading(crypto.randomUUID(), t + 811, 9)]);
-    assert.deepEqual(await sumsAt(t + 811), ['10'], 'append did not resume the repaired head');
+    assert.deepEqual(await sumsAt(t + 811), [10], 'append did not resume the repaired head');
     const oldRaw = crypto.randomUUID(),
         oldIo = crypto.randomUUID(),
         lateTime = Date.now();
@@ -1012,24 +1001,27 @@ try {
     await until(
         async () =>
             (
-                await db`SELECT 1 FROM device_data WHERE acquisition_id=${oldRaw} AND point_id=${point} AND COALESCE(value_text, value_int::text, value_double::text)='99'`
+                await db`SELECT 1 FROM telemetry_frame WHERE id=${oldRaw}
+                    AND points -> ${point}::text @> '{"value_type":"number","value":99}'`
             ).length > 0 &&
             (
-                await db`SELECT 1 FROM device_data WHERE acquisition_id=${oldIo} AND point_id=${analog} AND COALESCE(value_text, value_int::text, value_double::text)='99'`
+                await db`SELECT 1 FROM telemetry_frame WHERE id=${oldIo}
+                    AND points -> ${analog}::text @> '{"value_type":"number","value":99}'`
             ).length > 0,
         'old snapshot samples did not replay into history'
     );
     await until(
         async () =>
             (
-                await db`SELECT 1 FROM device_data WHERE device_id=${device} AND source='derived' AND configuration_digest=${previousDigest.toString('hex')} AND point_id=${derived} AND COALESCE(value_text, value_int::text, value_double::text)='198'`
+                await db`SELECT 1 FROM telemetry_frame WHERE device_id=${device}
+                    AND source='derived' AND configuration_digest=${digestHex}
+                    AND points -> ${derived}::text @> '{"value_type":"number","value":198}' LIMIT 1`
             ).length > 0,
         'old snapshot cross-source derived history was not recomputed'
     );
     assert.equal(
         Number(
-            (await db`SELECT count(*) AS count FROM device_data_acquisition WHERE id=${oldRaw}`)[0]
-                .count
+            (await db`SELECT count(*) AS count FROM telemetry_frame WHERE id=${oldRaw}`)[0].count
         ),
         1,
         'replaying a sample twice must not duplicate history'
@@ -1043,26 +1035,17 @@ try {
         ])
     );
     await until(
-        async () =>
-            (await db`SELECT 1 FROM device_data_acquisition WHERE id=${oldEqual}`).length > 0,
+        async () => (await db`SELECT 1 FROM telemetry_frame WHERE id=${oldEqual}`).length > 0,
         'old snapshot sample equal to the current value was incorrectly discarded'
     );
-    const latestPrimary = JSON.parse(
-        String(await redis.send('HGET', [`iot:v2:device:${device}:latest`, point]))
-    );
-    const latestIo = JSON.parse(
-        String(await redis.send('HGET', [`iot:v2:device:${device}:latest`, analog]))
-    );
-    const latestDerived = JSON.parse(
-        String(await redis.send('HGET', [`iot:v2:device:${device}:latest`, derived]))
-    );
-    assert.equal(latestPrimary.value, '11');
-    assert.equal(latestIo.value, '5');
-    assert.equal(latestDerived.value, '16');
+    const latest = await livePoints();
+    assert.equal(latest.get(point)?.value, '11');
+    assert.equal(latest.get(analog)?.value, '5');
+    assert.equal(latest.get(derived)?.value, '16');
 
     // Queue a sample after projection while an exclusive config transaction
-    // holds every final consumer at its version fence. Commit a changed scheme
-    // before releasing them; all four consumers must re-check the old epoch.
+    // holds the common admission fence. Commit a changed scheme before
+    // dispatch so no realtime handler can use the old epoch.
     const raced = crypto.randomUUID(),
         raceTime = Date.now();
     const [activeEpoch] = await db`SELECT epoch FROM edge_acquisition_epoch WHERE node_id=${node}`;
@@ -1110,19 +1093,18 @@ try {
         await tx`UPDATE protocol_config SET name=name||' raced' WHERE id=${io}`;
     });
     await until(
-        async () => (await db`SELECT 1 FROM device_data_acquisition WHERE id=${raced}`).length > 0,
+        async () => (await db`SELECT 1 FROM telemetry_frame WHERE id=${raced}`).length > 0,
         'sample queued across configuration switch was not retained as history'
     );
     await until(() => journalDrained(redis), 'stale journal records were not drained');
     assert.equal(
-        JSON.parse(String(await redis.send('HGET', [`iot:v2:device:${device}:latest`, point])))
-            .value,
+        (await livePoints()).get(point)?.value,
         '11',
         'queued old version overwrote realtime values'
     );
     assert.notEqual(
         (
-            await db`SELECT data->'values'->${point}->>'value' AS value FROM alert_input_state WHERE device_id=${device}`
+            await db`SELECT alert_data->'values'->${point}->>'value' AS value FROM telemetry_state WHERE device_id=${device}`
         )[0]?.value,
         '777',
         'queued old version entered current alert evaluation'
@@ -1224,7 +1206,7 @@ try {
     console.error(
         'IO integration diagnostics',
         JSON.stringify(
-            await db`SELECT protocol,source,point_id,value_int,value_double,value_bool,value_text FROM device_data WHERE device_id=${device} ORDER BY report_time DESC LIMIT 16`
+            await db`SELECT protocol,source,points FROM telemetry_frame WHERE device_id=${device} ORDER BY report_time DESC LIMIT 16`
         )
     );
     throw error;

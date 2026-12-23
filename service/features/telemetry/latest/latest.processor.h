@@ -1,13 +1,12 @@
 #pragma once
 
-#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
-#include <limits>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <span>
@@ -16,10 +15,8 @@
 #include <utility>
 #include <vector>
 
-#include <ruvia/db_installer.h>
-#include <ruvia/db_pg_query.h>
-#include <ruvia/db_repository.h>
-#include <ruvia/model_json.h>
+#include <ruvia/context.h>
+#include <ruvia/db_executor.h>
 #include <ruvia/redis_executor.h>
 #include <ruvia/task.h>
 #include <ruvia/web_worker.h>
@@ -27,49 +24,85 @@
 #include "service/common/collector/collector.message.h"
 #include "service/common/live/live.message.h"
 #include "service/common/messaging/redis_scope.h"
-#include "service/common/messaging/stream.h"
-#include "service/common/telemetry/parsed.message.h"
-#include "service/common/telemetry/telemetry.message.h"
-#include "service/common/worker/identity.h"
+#include "service/common/telemetry/telemetry.port.h"
+#include "service/features/ingest/telemetry.protocol.h"
 #include "service/features/live/live.processor.h"
-#include "service/features/messaging/messaging.transport.h"
 #include "service/features/telemetry/latest/latest.entity.h"
 #include "service/infra/redis/commands.h"
-#include "service/modules/device/device.tables.entity.h"
-#include "service/utils/number.h"
 
 namespace service::telemetry::latest {
 
-inline constexpr std::string_view kOnlineDeadlinesBase =
-    service::message::telemetry::kOnlineDeadlinesBase;
+// 仅为有订阅的、已提交的实时上报生成一次。点值拥有独立存储，跨 Worker 不借用采集帧。
+struct LiveDelta final {
+    std::string deviceId;
+    std::int64_t lastReportAtMs{};
+    std::int64_t onlineUntilMs{};
+    std::vector<std::pair<std::string, std::shared_ptr<const message::telemetry::LiveReading>>> points;
+};
+
+[[nodiscard]] LiveDelta makeDelta(const contract::Observation& observation);
+
+// 每个 Service Worker 只保存有读者的设备。跨挂起点只交付不可变快照；变更时按需写时复制。
+class LiveView final {
+  public:
+    using Snapshot = std::shared_ptr<const message::telemetry::LiveDevice>;
+
+    void setWake(std::function<void()> wake) { wake_ = std::move(wake); }
+
+    [[nodiscard]] bool subscribed(std::string_view id) const { return slots_.contains(id); }
+
+    [[nodiscard]] std::unique_ptr<common::LiveSubscription> subscribe();
+    [[nodiscard]] std::optional<std::int64_t> nextDeadline() const;
+    [[nodiscard]] std::vector<std::string> expire(std::int64_t nowMs);
+
+    void invalidate(std::span<const std::string> ids = {});
+    void update(std::span<const LiveDelta> deltas);
+    [[nodiscard]] Snapshot cached(std::string_view id) const;
+
+    [[nodiscard]] std::uint64_t generation() const { return generation_; }
+
+    [[nodiscard]] Snapshot restore(const persistence::LiveCheckpoint& row, std::uint64_t started, std::int64_t nowMs);
+    ruvia::task<message::telemetry::LiveBatch> read(ruvia::db_executor database, std::span<const std::string_view> ids);
+
+  private:
+    class Subscription;
+
+    struct Pending {
+        std::int64_t lastReportAtMs{};
+        std::int64_t onlineUntilMs{};
+        std::map<std::string, std::shared_ptr<const message::telemetry::LiveReading>, std::less<>> points;
+    };
+
+    struct Slot {
+        std::size_t subscribers{};
+        std::uint64_t invalidated{};
+        std::shared_ptr<message::telemetry::LiveDevice> current;
+        std::unique_ptr<Pending> pending;
+        std::int64_t deadline{};
+    };
+
+    using Slots = std::map<std::string, Slot, std::less<>>;
+    void retain(std::string_view id);
+    void release(std::string_view id);
+    void schedule(Slots::iterator it, std::int64_t deadline);
+
+    Slots slots_;
+    // ID 借用 slots_ 中的键；最后一位读者离开时先删除截止项，再释放 ID。
+    std::set<std::pair<std::int64_t, std::string_view>> deadlines_;
+    std::uint64_t generation_{};
+    std::function<void()> wake_;
+};
+
+std::unique_ptr<common::LiveSubscription> subscribe(ruvia::context& context);
+ruvia::task<message::telemetry::LiveBatch> readLive(ruvia::context& context, std::span<const std::string_view> ids);
+ruvia::task<message::telemetry::LiveBatch> readLive(ruvia::web_worker_context& context, std::span<const std::string_view> ids);
+ruvia::task<void> projectDevice(ruvia::context& context, std::string_view id);
+ruvia::task<void> projectProtocol(ruvia::context& context, std::string_view id);
 
 // Publishes realtime changes of the given devices; empty ids mean every device.
 template <typename Redis>
 ruvia::task<void> publishRealtimeChange(const Redis& redis, const service::message::RedisChannelScope& scope, std::span<const std::string> ids = {}) {
     co_await service::live::publish(redis, scope, service::message::live::topic::kDeviceRealtime, ids);
-}
-
-inline std::string onlineDeadlinesKey() {
-    return std::string(kOnlineDeadlinesBase);
-}
-
-std::string stateJson(std::string_view state, std::string_view reason, std::string_view lastReport, std::string_view onlineUntil, std::string_view updatedAt);
-
-template <typename Pipeline>
-ruvia::task<void> executeProjectionPipeline(Pipeline pipeline, std::string_view operation) {
-    const auto replies = co_await std::move(pipeline).exec();
-    service::infra::redis::requirePipelineSuccess(operation, replies);
-}
-
-template <typename Redis>
-ruvia::task<void> initializeDevice(const Redis& redis, const service::message::RedisChannelScope& scope, std::string_view deviceId, std::string_view deviceCode) {
-    const auto now = std::to_string(co_await service::infra::redis::clockMilliseconds(redis));
-    auto pipeline = redis.pipeline();
-    pipeline.hset(service::message::telemetry::runtimeKey(deviceId), "device_id", deviceId, "device_code", deviceCode, "state", "offline", "state_reason", "no_connection", "updated_at_ms", now);
-    pipeline.hset(service::message::telemetry::latestKey(deviceId), "_device_id", deviceId, "_device_code", deviceCode, "_state", stateJson("offline", "no_connection", {}, {}, now), "_updated_at_ms", now);
-    (void)co_await std::move(pipeline).template exec_as<std::int64_t, std::int64_t>();
-    const std::string ids[]{ std::string(deviceId) };
-    co_await publishRealtimeChange(redis, scope, ids);
 }
 
 template <typename Redis>
@@ -83,82 +116,8 @@ ruvia::task<void> eraseDevice(const Redis& redis, const service::message::RedisC
     if (reply.kind() != ruvia::redis_value::kind_type::integer || reply.integer() != 1) {
         service::infra::redis::throwReplyError("erase device connection deadline", reply);
     }
-    (void)co_await redis.del(service::message::telemetry::runtimeKey(deviceId));
-    (void)co_await redis.del(service::message::telemetry::latestKey(deviceId));
-    (void)co_await redis.zrem(kOnlineDeadlinesBase, deviceId);
     const std::string ids[]{ std::string(deviceId) };
     co_await publishRealtimeChange(redis, scope, ids);
-}
-
-template <typename Redis>
-ruvia::task<void> signalFreshness(const Redis& redis, const service::message::RedisChannelScope& scope) {
-    co_await service::messaging::stream::publishWake(
-        redis,
-        scope,
-        service::message::wake::kFreshness
-    );
-}
-
-ruvia::task<void> update(const ruvia::redis_executor& redis, const service::message::RedisChannelScope& scope, const std::vector<service::message::ParsedDeviceMessage>& messages);
-
-// Claims one due online deadline (the atomic ZREM) and marks the device stale.
-// KEYS: online deadlines. ARGV: device id, now (ms). Returns 1 when the
-// device turned offline; a renewed deadline is re-armed and returns 0.
-inline constexpr std::string_view kExpireStaleScript = R"lua(
-local function number_or(value, fallback)
-  local number = tonumber(value)
-  if number == nil then return fallback end
-  return number
-end
-local runtime_key = 'iot:v2:runtime:device:' .. ARGV[1]
-local latest_key = 'iot:v2:device:' .. ARGV[1] .. ':latest'
-local now = tonumber(ARGV[2])
-if redis.call('ZREM', KEYS[1], ARGV[1]) ~= 1 then return 0 end
-local expected = tonumber(redis.call('HGET', runtime_key, 'online_until_ms') or '-1')
-if expected <= now then
-  local state_json = cjson.encode({
-    state = 'offline',
-    reason = 'data_stale',
-    lastReportAt = number_or(redis.call('HGET', runtime_key, 'last_report_at_ms'), 0),
-    onlineUntil = expected,
-    updatedAt = now
-  })
-  redis.call('HSET', runtime_key, 'state', 'offline', 'state_reason', 'data_stale',
-             'updated_at_ms', ARGV[2])
-  redis.call('HSET', latest_key, '_state', state_json, '_updated_at_ms', ARGV[2])
-  return 1
-end
-redis.call('ZADD', KEYS[1], expected, ARGV[1])
-return 0
-)lua";
-
-template <typename Redis>
-ruvia::task<void> expireStaleForKey(const Redis& redis, const service::message::RedisChannelScope& scope, std::string_view deadlineKey) {
-    const auto now = std::to_string(co_await service::infra::redis::clockMilliseconds(redis));
-    auto due = co_await redis.template command<std::vector<std::string>>("ZRANGEBYSCORE", deadlineKey, "-inf", now, "LIMIT", "0", "1000");
-    if (due.empty()) {
-        co_return;
-    }
-    static const ruvia::redis_script script{ kExpireStaleScript };
-    const std::string_view keys[]{ deadlineKey };
-    const auto expired = co_await service::infra::redis::evalShaPipeline(redis, script, "expire device online deadline", due.size(), [&](auto& batch, std::string_view sha, std::size_t index) {
-        const std::string_view args[]{ due[index], now };
-        batch.eval_sha(sha, keys, args);
-    });
-    std::vector<std::string> ids;
-    for (std::size_t index = 0; index < due.size(); ++index) {
-        if (expired[index].integer() == 1) {
-            ids.push_back(std::move(due[index]));
-        }
-    }
-    if (!ids.empty()) {
-        co_await publishRealtimeChange(redis, scope, ids);
-    }
-}
-
-template <typename Redis>
-ruvia::task<void> expireStale(const Redis& redis, const service::message::RedisChannelScope& scope) {
-    co_await expireStaleForKey(redis, scope, kOnlineDeadlinesBase);
 }
 
 template <typename Redis>
@@ -180,219 +139,15 @@ ruvia::task<void> expireConnections(const Redis& redis, const service::message::
 }
 
 template <typename Redis>
-ruvia::task<std::optional<std::int64_t>> nextDeadlineForKey(
-    const Redis& redis,
-    std::string_view deadlineKey
-) {
-    const auto entries = co_await redis.zrange_with_scores(deadlineKey, 0, 0);
+ruvia::task<std::optional<std::int64_t>> nextDeadline(const Redis& redis) {
+    const auto entries = co_await redis.zrange_with_scores(service::message::collector::kConnectionDeadlinesKey, 0, 0);
     if (entries.empty()) {
         co_return std::nullopt;
     }
     co_return service::infra::redis::deadlineScore(entries.front().score());
 }
 
-template <typename Redis>
-ruvia::task<std::optional<std::int64_t>> nextDeadline(const Redis& redis) {
-    const auto online = co_await nextDeadlineForKey(redis, onlineDeadlinesKey());
-    const auto connection = co_await nextDeadlineForKey(
-        redis,
-        persistence::DeviceConnectionDeadline::key()
-    );
-    if (!online) {
-        co_return connection;
-    }
-    if (!connection) {
-        co_return online;
-    }
-    co_return std::min(*online, *connection);
-}
-
 std::optional<std::chrono::milliseconds>
 deadlineWait(std::int64_t now, std::optional<std::int64_t> deadline);
-
-enum class ProjectionScope { Device,
-                             Protocol };
-
-namespace detail {
-
-void selectPointMetadata(ruvia::db_query_builder<persistence::DeviceLatestValueEntity>& pointsBuilder, const ruvia::db_predicate& selected);
-
-ruvia::task<void> refreshPointMetadata(const ruvia::redis_executor& redis, std::span<const persistence::PointMetadata* const> rows);
-
-} // namespace detail
-
-template <typename Context>
-ruvia::task<void> project(Context& context, ProjectionScope scope, const std::vector<std::string>& ids, bool resetRuntime, bool preserveExisting = false, bool notify = true) {
-    if (ids.empty()) {
-        co_return;
-    }
-    using Type = ruvia::db_data_type;
-    const auto selected = [&]() {
-        using Device = service::device::entities::DeviceEntity;
-        if (scope == ProjectionScope::Device) {
-            return Device::column<"id">("d").in(ids);
-        }
-        using Source = service::device::entities::ExternalIoSourceEntity;
-        ruvia::db_query sources;
-        sources.select(Source::column<"device_id">("s").to_expr())
-            .from(Source::table_name(), "s")
-            .where(Source::column<"protocol_config_id">("s").in(ids));
-        return Device::column<"protocol_config_id">("d").in(ids) || Device::column<"id">("d").in(sources);
-    }();
-    const auto redisExecutor = redis(context);
-    const auto nowMs = co_await service::infra::redis::clockMilliseconds(redisExecutor);
-    const auto now = std::to_string(nowMs);
-    const auto timeout = ruvia::pg_expr::json_get_text(service::device::entities::DeviceEntity::column<"protocol_params">("d").to_expr(), "online_timeout");
-    const auto parsedTimeout = ruvia::db_expr::case_when({ { ruvia::pg_expr::regex(ruvia::db_expr::coalesce({ timeout, ruvia::db_expr::value("") }), "^[0-9]{1,8}$"), ruvia::db_expr::least({ ruvia::db_expr::greatest({ (timeout).cast(Type::big_int), ruvia::db_expr::value(std::int64_t{ 1 }) }), ruvia::db_expr::value(std::int64_t{ 31536000 }) }) } });
-    auto deviceQueryBuilder = db(context).template repository<service::device::entities::DeviceEntity>().query_builder("d");
-    deviceQueryBuilder.select({ { "id", (service::device::entities::DeviceEntity::column<"id">("d").to_expr()).cast(Type::text) }, { "device_code", ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get_text(service::device::entities::DeviceEntity::column<"protocol_params">("d").to_expr(), "device_code"), ruvia::db_expr::value("") }) }, { "online_window_ms", ruvia::db_expr::coalesce({ parsedTimeout, ruvia::db_expr::value(std::int64_t{ 300 }) }) * ruvia::db_expr::value(std::int64_t{ 1000 }) } }).and_where(service::device::entities::DeviceEntity::column<"deleted_at">("d").is_null()).and_where(selected).add_order_by(service::device::entities::DeviceEntity::column<"id">("d").asc());
-    const auto devices = co_await deviceQueryBuilder.template get_many<persistence::DeviceMetadata>();
-    if (devices.empty()) {
-        co_return;
-    }
-
-    std::set<std::string, std::less<>> recoveryDeviceIds;
-    std::map<std::string_view, std::int64_t, std::less<>> preservedDeadlines;
-    if (preserveExisting) {
-        auto existencePipeline = redisExecutor.pipeline();
-        for (const auto& row : devices) {
-            const auto& deviceId = row.template get<"id">();
-            existencePipeline.hmget(service::message::telemetry::latestKey(deviceId), "_device_id", "_element_ids");
-            existencePipeline.hmget(service::message::telemetry::runtimeKey(deviceId), "device_id", "online_until_ms");
-        }
-        const auto replies = co_await std::move(existencePipeline).template exec_each<std::vector<std::optional<std::string>>>();
-        for (std::size_t index = 0; index < devices.size(); ++index) {
-            const auto& deviceId = devices[index].template get<"id">();
-            const auto& latest = replies[index * 2];
-            const auto& runtime = replies[index * 2 + 1];
-            if (latest.at(0) != deviceId || !latest.at(1) || latest[1]->empty() || runtime.at(0) != deviceId) {
-                recoveryDeviceIds.emplace(deviceId);
-            } else if (runtime.at(1)) {
-                const auto deadline = service::utils::parseInt64(std::optional<std::string_view>{ *runtime[1] });
-                if (deadline) {
-                    preservedDeadlines.emplace(deviceId, *deadline);
-                } else {
-                    recoveryDeviceIds.emplace(deviceId);
-                }
-            }
-        }
-    } else {
-        for (const auto& row : devices) {
-            recoveryDeviceIds.emplace(row.template get<"id">());
-        }
-    }
-
-    auto metaPipeline = redisExecutor.pipeline();
-    std::map<std::string, std::int64_t, std::less<>> onlineWindows;
-    std::map<std::string_view, ruvia::model_map<bool>, std::less<>> elementIds;
-    for (const auto& row : devices) {
-        const auto& deviceId = row.template get<"id">();
-        const auto& deviceCode = row.template get<"device_code">();
-        const auto latestKey = service::message::telemetry::latestKey(deviceId);
-        const auto runtimeKey = service::message::telemetry::runtimeKey(deviceId);
-        const bool recovering = recoveryDeviceIds.contains(deviceId);
-        onlineWindows.insert_or_assign(
-            deviceId,
-            row.template get<"online_window_ms">()
-        );
-        elementIds.try_emplace(deviceId);
-        if (recovering) {
-            metaPipeline.del(latestKey);
-            metaPipeline.del(runtimeKey);
-        }
-        metaPipeline.hset(latestKey, "_device_id", deviceId, "_device_code", deviceCode, "_updated_at_ms", now);
-        metaPipeline.command("HSETNX", latestKey, "_state", stateJson("offline", "no_data", {}, {}, now));
-        if (resetRuntime || recovering) {
-            metaPipeline.hset(runtimeKey, "device_id", deviceId, "device_code", deviceCode, "updated_at_ms", now, "state", "offline", "state_reason", recovering ? "no_data" : "startup");
-        } else {
-            metaPipeline.hset(runtimeKey, "device_id", deviceId, "device_code", deviceCode, "updated_at_ms", now);
-        }
-        if (recovering) {
-            metaPipeline.zrem(kOnlineDeadlinesBase, deviceId);
-        } else if (const auto deadline = preservedDeadlines.find(deviceId); deadline != preservedDeadlines.end()) {
-            metaPipeline.zadd(kOnlineDeadlinesBase, static_cast<double>(deadline->second), deviceId);
-        }
-    }
-    co_await executeProjectionPipeline(std::move(metaPipeline), "project latest metadata");
-
-    auto pointsBuilder = db(context).template repository<service::telemetry::latest::persistence::DeviceLatestValueEntity>().query_builder("numbered");
-    detail::selectPointMetadata(pointsBuilder, selected);
-    const auto elements = co_await pointsBuilder.template get_many<persistence::PointMetadata>();
-    std::map<std::string, std::int64_t, std::less<>> lastReports;
-    std::vector<const persistence::PointMetadata*> selectedPoints;
-    selectedPoints.reserve(elements.size());
-    // SL651 的多个功能可复用同一 ID，保留查询顺序中最后一份配置。
-    for (std::size_t index = elements.size(); index != 0; --index) {
-        const auto& row = elements[index - 1];
-        const auto& deviceId = row.template get<"device_id">();
-        const auto& id = row.template get<"id">();
-        auto& configured = elementIds[deviceId];
-        if (configured.contains(id)) {
-            continue;
-        }
-        configured.insert_or_assign(id, true);
-        selectedPoints.push_back(&row);
-        if (row.template has_value<"observedAt">()) {
-            auto& lastReport = lastReports[deviceId];
-            lastReport = (std::max)(lastReport, row.template get<"observedAt">());
-        }
-    }
-    if (!selectedPoints.empty()) {
-        co_await detail::refreshPointMetadata(redisExecutor, selectedPoints);
-    }
-    if (!elementIds.empty()) {
-        auto pipeline = redisExecutor.pipeline();
-        for (const auto& [deviceId, ids] : elementIds) {
-            pipeline.hset(service::message::telemetry::latestKey(deviceId), "_element_ids", ruvia::to_json(ids));
-        }
-        (void)co_await std::move(pipeline).template exec_each<std::int64_t>();
-    }
-
-    if (!lastReports.empty()) {
-        auto reportPipeline = redisExecutor.pipeline();
-        for (const auto& [deviceId, lastReport] : lastReports) {
-            const auto rawWindow =
-                onlineWindows.contains(deviceId) ? onlineWindows.at(deviceId) : std::int64_t{ 300000 };
-            const auto window = std::clamp<std::int64_t>(rawWindow, 1000, std::int64_t{ 31536000 } * 1000);
-            const auto onlineUntil = lastReport > (std::numeric_limits<std::int64_t>::max)() - window
-                ? (std::numeric_limits<std::int64_t>::max)()
-                : lastReport + window;
-            const auto online = onlineUntil >= nowMs;
-            const auto state = online ? std::string_view("online") : std::string_view("offline");
-            const auto reason = online ? std::string_view{} : std::string_view("data_stale");
-            const auto lastReportText = std::to_string(lastReport);
-            const auto onlineUntilText = std::to_string(onlineUntil);
-            reportPipeline.hset(service::message::telemetry::runtimeKey(deviceId), "last_report_at_ms", lastReportText, "online_until_ms", onlineUntilText, "state", state, "state_reason", reason, "updated_at_ms", now);
-            reportPipeline.hset(service::message::telemetry::latestKey(deviceId), "_state", stateJson(state, reason, lastReportText, onlineUntilText, now), "_updated_at_ms", now);
-            reportPipeline.zadd(kOnlineDeadlinesBase, static_cast<double>(onlineUntil), deviceId);
-        }
-        (void)co_await std::move(reportPipeline).template exec_each<std::int64_t>();
-    }
-    if (notify) {
-        co_await signalFreshness(redisExecutor, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels);
-        std::vector<std::string> projectedIds;
-        projectedIds.reserve(devices.size());
-        for (const auto& row : devices) {
-            projectedIds.emplace_back(row.template get<"id">());
-        }
-        co_await publishRealtimeChange(redisExecutor, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, projectedIds);
-    }
-}
-
-template <typename Context>
-ruvia::task<void> projectDevice(Context& context, std::string_view id) {
-    const std::vector<std::string> ids{ std::string(id) };
-    co_await project(context, ProjectionScope::Device, ids, false, true);
-}
-
-template <typename Context>
-ruvia::task<void> projectProtocol(Context& context, std::string_view id) {
-    const std::vector<std::string> ids{ std::string(id) };
-    co_await project(context, ProjectionScope::Protocol, ids, false, true);
-}
-
-ruvia::task<void> hydrateRecords(ruvia::web_worker_context& context);
-
-ruvia::task<void> hydrate(ruvia::web_worker_context& context);
 
 } // namespace service::telemetry::latest

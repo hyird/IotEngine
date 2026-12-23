@@ -318,96 +318,75 @@ auto taskSelect(ruvia::db_executor database, std::string_view nodeId) {
     return queryBuilder;
 }
 
-ruvia::task<ruvia::model_boxed_array<InterfaceDto>> interfaces(service::middleware::RequestContext& c, std::string_view id) {
-    const auto name = entities::EdgeNodeInterfaceEntity::column<"name">("iface").to_expr();
-    const auto displayName = entities::EdgeNodeInterfaceEntity::column<"display_name">("iface").to_expr();
-    const auto mac = textDefault(entities::EdgeNodeInterfaceEntity::column<"mac">("iface").to_expr());
-    const auto up = entities::EdgeNodeInterfaceEntity::column<"is_up">("iface").to_expr();
-    const auto bridge = entities::EdgeNodeInterfaceEntity::column<"is_bridge">("iface").to_expr();
-    const auto ipv4Expr = textDefault(entities::EdgeNodeInterfaceEntity::column<"ipv4">("iface").to_expr());
-    const auto prefixLength = ruvia::db_expr::coalesce({ entities::EdgeNodeInterfaceEntity::column<"prefix_length">("iface").to_expr(), ruvia::db_expr::value(0).cast(Type::integer) });
-    const auto gateway = textDefault(entities::EdgeNodeInterfaceEntity::column<"gateway">("iface").to_expr());
-    const auto bridgePortsJson = ruvia::db_expr::coalesce({ entities::EdgeNodeInterfaceEntity::column<"bridge_ports">("iface").to_expr(), ruvia::db_expr::value("[]").cast(Type::jsonb) });
-    const auto bridgeValue = ruvia::db_expr::table_column("bridge_value", kBridgePortColumn);
-    const std::array<ruvia::db_order_term, 1> bridgeOrder{ { { bridgeValue, ruvia::order_direction::asc, ruvia::db_nulls_order::default_ } } };
-    const auto bridgePorts = ruvia::db_expr::coalesce({ ruvia::pg_expr::ordered_aggregate("string_agg", { bridgeValue, ruvia::db_expr::value(",").cast(Type::text) }, bridgeOrder), ruvia::db_expr::value("").cast(Type::text) });
-    auto queryBuilder = db(c).repository<entities::EdgeNodeInterfaceEntity>().query_builder("iface");
-
-    const std::array<ruvia::pg_source_column, 1> sourceColumns4{ { { .name_ = kBridgePortColumn } } };
-    ruvia::pg_query_builder(queryBuilder.select({ { "name", name }, { "display_name", displayName }, { "mac", mac }, { "is_up", up }, { "is_bridge", bridge }, { "ipv4", ipv4Expr }, { "prefix_length", prefixLength }, { "gateway", gateway }, { "bridge_ports", bridgePorts } })).join_function(ruvia::pg_join_type::left, ruvia::db_expr::call("jsonb_array_elements_text", { bridgePortsJson }), "bridge_value", ruvia::db_expr::value(true).cast(Type::boolean).is_true(), { .lateral_ = true, .columns_ = sourceColumns4 }).builder().where(entities::EdgeNodeInterfaceEntity::column<"node_id">("iface").to_expr() == ruvia::db_expr::value(id).cast(Type::uuid)).group_by({ name, displayName, mac, up, bridge, ipv4Expr, prefixLength, gateway }).order_by(name);
-    const auto rows = co_await queryBuilder.get_many();
-    ruvia::model_boxed_array<InterfaceDto> result{};
-    for (const auto& row : rows) {
-        auto& item = result.emplace_back();
-        item.set<"name">(row.get<"name">())
-            .set<"displayName">(row.get<"display_name">())
-            .set<"mac">(row.get<"mac">())
-            .set<"up">(row.get<"is_up">())
-            .set<"bridge">(row.get<"is_bridge">())
-            .set<"ipv4">(row.get<"ipv4">())
-            .set<"prefixLength">(row.get<"prefix_length">())
-            .set<"gateway">(row.get<"gateway">())
-            .set<"bridgePorts">(splitList(row.get<"bridge_ports">()));
-    }
-    co_return result;
+void fillNetworkFields(auto& item, const entities::EdgeNodeResourceEntity& row) {
+    item.template set<"name">(row.get<"resource_key">());
+    item.template set<"up">(row.get<"is_up">());
+    item.template set<"bridge">(row.get<"is_bridge">());
+    item.template set<"ipv4">(row.get<"ipv4">());
+    item.template set<"prefixLength">(row.get<"prefix_length">());
+    item.template set<"gateway">(row.get<"gateway">());
+    item.template set<"bridgePorts">(splitList(row.get<"bridge_ports">()));
 }
 
-ruvia::task<ruvia::model_boxed_array<NetworkDto>> networks(service::middleware::RequestContext& c, std::string_view id, bool supportsDhcpServer) {
-    const auto name = entities::EdgeNodeNetworkEntity::column<"name">("network").to_expr();
-    const auto mode = entities::EdgeNodeNetworkEntity::column<"address_mode">("network").to_expr();
-    const auto device = entities::EdgeNodeNetworkEntity::column<"device">("network").to_expr();
-    const auto up = entities::EdgeNodeNetworkEntity::column<"is_up">("network").to_expr();
-    const auto bridge = entities::EdgeNodeNetworkEntity::column<"is_bridge">("network").to_expr();
-    const auto ipv4Expr = textDefault(entities::EdgeNodeNetworkEntity::column<"ipv4">("network").to_expr());
-    const auto prefixLength = ruvia::db_expr::coalesce({ entities::EdgeNodeNetworkEntity::column<"prefix_length">("network").to_expr(), ruvia::db_expr::value(0).cast(Type::integer) });
-    const auto gateway = textDefault(entities::EdgeNodeNetworkEntity::column<"gateway">("network").to_expr());
-    const auto dhcpServer = entities::EdgeNodeNetworkEntity::column<"dhcp_server">("network").to_expr();
-    const auto bridgePortsJson = ruvia::db_expr::coalesce({ entities::EdgeNodeNetworkEntity::column<"bridge_ports">("network").to_expr(), ruvia::db_expr::value("[]").cast(Type::jsonb) });
+ruvia::task<void> loadResources(service::middleware::RequestContext& c, std::string_view id, EdgeNodeDto& node) {
+    using Resource = entities::EdgeNodeResourceEntity;
+    const auto& capability = *node.get<"capability">();
+    const bool supportsDhcpServer = capability.get<"networkConfig">().value_or(false) &&
+        capability.get<"networkConfigVersion">().value_or(0) >= kDhcpServerNetworkConfigVersion;
+    const auto kind = Resource::column<"kind">("resource");
+    const auto key = Resource::column<"resource_key">("resource");
+    const auto nodeId = Resource::column<"node_id">("resource");
     const auto bridgeValue = ruvia::db_expr::table_column("bridge_value", kBridgePortColumn);
     const std::array<ruvia::db_order_term, 1> bridgeOrder{ { { bridgeValue, ruvia::order_direction::asc, ruvia::db_nulls_order::default_ } } };
     const auto bridgePorts = ruvia::db_expr::coalesce({ ruvia::pg_expr::ordered_aggregate("string_agg", { bridgeValue, ruvia::db_expr::value(",").cast(Type::text) }, bridgeOrder), ruvia::db_expr::value("").cast(Type::text) });
-    auto queryBuilder = db(c).repository<entities::EdgeNodeNetworkEntity>().query_builder("network");
-
-    const std::array<ruvia::pg_source_column, 1> sourceColumns5{ { { .name_ = kBridgePortColumn } } };
-    ruvia::pg_query_builder(queryBuilder.select({ { "name", name }, { "address_mode", mode }, { "device", device }, { "is_up", up }, { "is_bridge", bridge }, { "ipv4", ipv4Expr }, { "prefix_length", prefixLength }, { "gateway", gateway }, { "bridge_ports", bridgePorts }, { "dhcp_server", dhcpServer } }))
-        .join_function(ruvia::pg_join_type::left, ruvia::db_expr::call("jsonb_array_elements_text", { bridgePortsJson }), "bridge_value", ruvia::db_expr::value(true).cast(Type::boolean).is_true(), { .lateral_ = true, .columns_ = sourceColumns5 })
+    const std::array<ruvia::pg_source_column, 1> sourceColumns{ { { .name_ = kBridgePortColumn } } };
+    auto query = db(c).repository<Resource>().query_builder("resource");
+    query.select({
+        kind.select(),
+        key.select(),
+        Resource::column<"display_name">("resource").select(),
+        Resource::column<"mac">("resource").coalesce_text(),
+        Resource::column<"is_up">("resource").select(),
+        Resource::column<"is_bridge">("resource").select(),
+        Resource::column<"ipv4">("resource").coalesce_text(),
+        Resource::column<"prefix_length">("resource").coalesce(0),
+        Resource::column<"gateway">("resource").coalesce_text(),
+        { "bridge_ports", bridgePorts },
+        Resource::column<"address_mode">("resource").select(),
+        Resource::column<"device">("resource").select(),
+        Resource::column<"dhcp_server">("resource").select(),
+        Resource::column<"available">("resource").select(),
+        Resource::column<"rs485">("resource").select(),
+    });
+    ruvia::pg_query_builder(query)
+        .join_function(ruvia::pg_join_type::left, ruvia::db_expr::call("jsonb_array_elements_text", { Resource::column<"bridge_ports">("resource").to_expr() }), "bridge_value", ruvia::db_expr::value(true).cast(Type::boolean).is_true(), { .lateral_ = true, .columns_ = sourceColumns })
         .builder()
-        .where(entities::EdgeNodeNetworkEntity::column<"node_id">("network").to_expr() == ruvia::db_expr::value(id).cast(Type::uuid))
-        .group_by({ name, mode, device, up, bridge, ipv4Expr, prefixLength, gateway, dhcpServer })
-        .order_by(name);
-    const auto rows = co_await queryBuilder.get_many();
-    ruvia::model_boxed_array<NetworkDto> result{};
+        .where(nodeId == id)
+        .group_by({ nodeId.to_expr(), kind.to_expr(), key.to_expr() })
+        .order_by(kind.asc())
+        .add_order_by(key.asc());
+    const auto rows = co_await query.get_many();
+    ruvia::model_boxed_array<InterfaceDto> interfaces{};
+    ruvia::model_boxed_array<NetworkDto> networks{};
+    ruvia::model_boxed_array<SerialDto> serialPorts{};
     for (const auto& row : rows) {
-        auto& item = result.emplace_back();
-        item.set<"name">(row.get<"name">())
-            .set<"mode">(row.get<"address_mode">())
-            .set<"device">(row.get<"device">())
-            .set<"up">(row.get<"is_up">())
-            .set<"bridge">(row.get<"is_bridge">())
-            .set<"ipv4">(row.get<"ipv4">())
-            .set<"prefixLength">(row.get<"prefix_length">())
-            .set<"gateway">(row.get<"gateway">())
-            .set<"bridgePorts">(splitList(row.get<"bridge_ports">()));
-        if (supportsDhcpServer && !row.is_null<"dhcp_server">()) {
-            item.set<"dhcpServer">(row.get<"dhcp_server">());
+        if (row.get<"kind">() == "interface") {
+            auto& item = interfaces.emplace_back();
+            fillNetworkFields(item, row);
+            item.set<"displayName">(row.get<"display_name">()).set<"mac">(row.get<"mac">());
+        } else if (row.get<"kind">() == "network") {
+            auto& item = networks.emplace_back();
+            fillNetworkFields(item, row);
+            item.set<"mode">(row.get<"address_mode">()).set<"device">(row.get<"device">());
+            if (supportsDhcpServer && !row.is_null<"dhcp_server">()) {
+                item.set<"dhcpServer">(row.get<"dhcp_server">());
+            }
+        } else {
+            auto& item = serialPorts.emplace_back();
+            item.set<"path">(row.get<"resource_key">()).set<"displayName">(row.get<"display_name">()).set<"available">(row.get<"available">()).set<"rs485">(row.get<"rs485">());
         }
     }
-    co_return result;
-}
-
-ruvia::task<ruvia::model_boxed_array<SerialDto>> serialPorts(service::middleware::RequestContext& c, std::string_view id) {
-    auto queryBuilder = db(c).repository<entities::EdgeNodeSerialEntity>().query_builder();
-    queryBuilder.select({ entities::EdgeNodeSerialEntity::column<"path">().select(), entities::EdgeNodeSerialEntity::column<"display_name">().select(), entities::EdgeNodeSerialEntity::column<"available">().select(), entities::EdgeNodeSerialEntity::column<"rs485">().select() }).where(ruvia::db_expr::column(entities::EdgeNodeSerialEntity::column_name<"node_id">()) == ruvia::db_expr::value(id).cast(Type::uuid)).order_by(ruvia::db_expr::column(entities::EdgeNodeSerialEntity::column_name<"path">()));
-    const auto rows = co_await queryBuilder.get_many();
-    ruvia::model_boxed_array<SerialDto> result{};
-    for (const auto& row : rows) {
-        auto& item = result.emplace_back();
-        item.set<"path">(row.get<"path">())
-            .set<"displayName">(row.get<"display_name">())
-            .set<"available">(row.get<"available">())
-            .set<"rs485">(row.get<"rs485">());
-    }
-    co_return result;
+    node.set<"interfaces">(std::move(interfaces)).set<"networks">(std::move(networks)).set<"serialPorts">(std::move(serialPorts));
 }
 
 ruvia::task<ruvia::model_boxed_array<TaskDto>> tasks(service::middleware::RequestContext& c, std::string_view id) {
@@ -574,12 +553,7 @@ ruvia::task<EdgeNodeDto> EdgeInventoryService::detail(service::middleware::Reque
         service::common::fail(17001, "边缘节点不存在", 404);
     }
     EdgeNodeDto node = std::move(nodes.front());
-    node.set<"interfaces">(co_await interfaces(c, id));
-    const auto& capability = *node.get<"capability">();
-    const bool supportsDhcpServer = capability.get<"networkConfig">().value_or(false) &&
-        capability.get<"networkConfigVersion">().value_or(0) >= kDhcpServerNetworkConfigVersion;
-    node.set<"networks">(co_await networks(c, id, supportsDhcpServer));
-    node.set<"serialPorts">(co_await serialPorts(c, id));
+    co_await loadResources(c, id, node);
     node.set<"tasks">(co_await tasks(c, id));
     co_return node;
 }

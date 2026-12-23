@@ -110,7 +110,6 @@ ruvia::task<std::optional<DeviceRoute>> deviceRoute(const ruvia::redis_executor&
 ruvia::task<std::vector<std::string>> appendPrepared(service::common::UuidV7State& uuidState, ruvia::db_transaction& transaction, const Prepared& prepared, std::string_view requestId, const CommandSubmission& submission) {
     using Type = ruvia::db_data_type;
     using Operation = service::command::entities::CommandOperationEntity;
-    using Attempt = service::command::entities::CommandAttemptEntity;
     using Device = service::device::entities::DeviceEntity;
     using IoSource = service::device::entities::ExternalIoSourceEntity;
     if (prepared.dispatches.empty() || prepared.dispatches.size() > 256) {
@@ -120,8 +119,6 @@ ruvia::task<std::vector<std::string>> appendPrepared(service::common::UuidV7Stat
     std::vector<std::string> commandIds;
     commandIds.reserve(prepared.dispatches.size());
 
-    const std::array<std::string_view, 8> attemptColumns{ Attempt::column<"operation_id">().name(), Attempt::column<"queue_key">().name(), Attempt::column<"queue_kind">().name(), Attempt::column<"payload">().name(), Attempt::column<"submitted_by">().name(), Attempt::column<"node_id">().name(), Attempt::column<"max_length">().name(), Attempt::column<"deadline">().name() };
-    ruvia::db_values_builder attemptValues(attemptColumns);
     ruvia::db_query operationInput;
     std::int32_t ordinal = 0;
     for (const auto& dispatch : prepared.dispatches) {
@@ -151,17 +148,9 @@ ruvia::task<std::vector<std::string>> appendPrepared(service::common::UuidV7Stat
             ruvia::db_expr::value(task.deviceCode),
             ruvia::db_expr::value(task.protocol),
             ruvia::db_expr::value(ruvia::to_json(elements)).cast(Type::jsonb),
-        });
-        attemptValues.row({
-            (ruvia::db_expr::value(task.messageId)).cast(Type::uuid),
-            ruvia::db_expr::value(prepared.queue),
-            ruvia::db_expr::value(kind),
             ruvia::db_expr::value(ruvia::to_json(payload)).cast(Type::jsonb),
-            ruvia::db_expr::value(submission.actor),
-            ruvia::db_expr::value(prepared.nodeId),
-            ruvia::db_expr::value(static_cast<std::int32_t>(prepared.maximum)),
-            // Collector 按任务创建时间判定过期，不能用更早的事务开始时间；Edge 保留数据库默认值。
-            prepared.kind == PendingQueueKind::Stream ? ruvia::db_expr::value(ruvia::utc_milliseconds{ std::chrono::milliseconds{ task.createdAtMs + message::kCommandLifetimeMs } }).cast(Type::timestamp_tz) : ruvia::db_expr::default_value(),
+            // Collector 与任务创建时间对齐，Edge 使用数据库事务时间。
+            prepared.kind == PendingQueueKind::Stream ? ruvia::db_expr::value(ruvia::utc_milliseconds{ std::chrono::milliseconds{ task.createdAtMs + message::kCommandLifetimeMs } }).cast(Type::timestamp_tz) : ruvia::db_expr::now() + ruvia::pg_expr::interval("1 minute"),
         });
         commandIds.push_back(task.messageId);
     }
@@ -187,20 +176,38 @@ ruvia::task<std::vector<std::string>> appendPrepared(service::common::UuidV7Stat
             ruvia::db_expr::value("ACCEPTED"),
             ruvia::db_expr::table_column("incoming", "elements"),
             modelId,
+            ruvia::db_expr::value(prepared.queue),
+            ruvia::db_expr::value(kind),
+            ruvia::db_expr::table_column("incoming", "payload"),
+            prepared.nodeId.empty() ? ruvia::db_expr::null() : ruvia::db_expr::value(prepared.nodeId).cast(Type::uuid),
+            ruvia::db_expr::value(static_cast<std::int32_t>(prepared.maximum)).cast(Type::integer),
+            ruvia::db_expr::table_column("incoming", "deadline"),
         })
         .from("incoming", "incoming")
         .join(ruvia::db_join_type::inner, Device::table_name(), "d", Device::column<"id">("d").to_expr() == (ruvia::db_expr::value(submission.deviceId)).cast(Type::uuid));
-    const std::array<std::string_view, 9> operationColumns{ Operation::column<"id">().name(), Operation::column<"request_id">().name(), Operation::column<"ordinal">().name(), Operation::column<"device_id">().name(), Operation::column<"device_code">().name(), Operation::column<"protocol">().name(), Operation::column<"status">().name(), Operation::column<"elements">().name(), Operation::column<"model_id">().name() };
-    const std::array<ruvia::borrowed_text, 5> operationIncomingCols{ { "id", "ordinal", "device_code", "protocol", "elements" } };
+    const std::array<std::string_view, 15> operationColumns{
+        Operation::column<"id">().name(),
+        Operation::column<"request_id">().name(),
+        Operation::column<"ordinal">().name(),
+        Operation::column<"device_id">().name(),
+        Operation::column<"device_code">().name(),
+        Operation::column<"protocol">().name(),
+        Operation::column<"status">().name(),
+        Operation::column<"elements">().name(),
+        Operation::column<"model_id">().name(),
+        Operation::column<"queue_key">().name(),
+        Operation::column<"queue_kind">().name(),
+        Operation::column<"payload">().name(),
+        Operation::column<"node_id">().name(),
+        Operation::column<"max_length">().name(),
+        Operation::column<"deadline">().name()
+    };
+    const std::array<ruvia::borrowed_text, 7> operationIncomingCols{ { "id", "ordinal", "device_code", "protocol", "elements", "payload", "deadline" } };
     auto operationBuilder = transaction.repository<Operation>().insert_builder();
     operationBuilder
         .with("incoming", operationInput, { .columns_ = operationIncomingCols })
         .insert_from(operationColumns, operationSource);
     (void)co_await operationBuilder.execute();
-
-    auto attemptBuilder = transaction.repository<Attempt>().insert_builder();
-    attemptBuilder.insert_from(attemptColumns, attemptValues.query());
-    (void)co_await attemptBuilder.execute();
 
     co_await appendAcceptedEvents(transaction, uuidState, commandIds);
     co_return commandIds;

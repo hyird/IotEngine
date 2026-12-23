@@ -27,4 +27,12 @@ RUVIA_DB_ENTITY(
     RUVIA_DB_COLUMN(claim_id, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::uuid, .nullable_ = true })
 );
 
+RUVIA_DB_ENTITY(
+    OutboxConsumerReceiptEntity,
+    "outbox_consumer_receipt",
+    RUVIA_DB_COLUMN(consumer_name, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::varchar, .primary_key_ = true, .length_ = 150 }),
+    RUVIA_DB_COLUMN(event_id, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::uuid, .primary_key_ = true }),
+    RUVIA_DB_COLUMN(processed_at, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::timestamp_tz, .default_expression_ = ruvia::fixed_string{ "now()" } })
+);
+
 } // namespace service::system::entities

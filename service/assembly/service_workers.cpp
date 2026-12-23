@@ -14,6 +14,7 @@
 
 #include "service/assembly/component_lifecycle.h"
 #include "service/assembly/workers.h"
+#include "service/common/live/live.message.h"
 #include "service/common/live/live.port.h"
 #include "service/common/messaging/redis_scope.h"
 #include "service/common/worker/identity.h"
@@ -30,9 +31,7 @@
 #include "service/features/live/live.runtime.h"
 #include "service/features/messaging/messaging.runtime.h"
 #include "service/features/open_access/access.runtime.h"
-#include "service/features/sync/sync.runtime.h"
-#include "service/features/telemetry/latest/latest.processor.h"
-#include "service/features/telemetry/telemetry.runtime.h"
+#include "service/features/telemetry_flow/telemetry.runtime.h"
 #include "service/features/vpn/vpn.processor.h"
 #include "service/features/vpn/vpn.runtime.h"
 #include "service/modules/edge_node/firmware/recovery.service.h"
@@ -56,14 +55,13 @@ struct ServiceWorkerComponents final {
     std::shared_ptr<vpn::VpnHubProcessor> vpnHub;
     live::LiveChangeRuntime liveChanges;
     messaging::outbox::OutboxRuntime outboxRuntime;
-    telemetry::TelemetryIngestRuntime telemetry;
     command::CommandDispatchRuntime commandProcessing;
     access::AccessDeliveryRuntime openDeliveries;
+    telemetry::TelemetryIngestRuntime telemetry{ openDeliveries.bindings() };
     edge::SessionDispatchRuntime sessionDispatcherRuntime;
     edge::projection::ProjectionRuntime edgeProjection;
     edge::gateway::FirmwareCleanupRuntime firmwareCleanup;
     alert::AlertRuntime alerts;
-    sync::DataSyncRuntime dataSync;
     vpn::VpnHubRuntime vpnHubRuntime;
     configuration::ConfigReconciliationRuntime configReconciler;
     std::optional<gb28181::GbProjectionRuntime> gbProjection;
@@ -109,14 +107,13 @@ void registerServiceWorkerLifecycle(ServiceWorkerComponents& components, ruvia::
     auto& lifecycle = components.componentLifecycle;
     lifecycle.addRuntime("live-queries", components.liveChanges, worker, {});
     lifecycle.addRuntime("outbox", components.outboxRuntime, worker, { "live-queries" });
-    lifecycle.addRuntime("telemetry", components.telemetry, worker, { "live-queries" });
     lifecycle.addRuntime("command-results", components.commandProcessing, worker, { "live-queries" });
     lifecycle.addRuntime("open-access-delivery", components.openDeliveries, worker, { "live-queries" });
     lifecycle.addRuntime("edge-dispatcher", components.sessionDispatcherRuntime, worker, { "live-queries" });
     lifecycle.addRuntime("edge-projector", components.edgeProjection, worker, { "edge-dispatcher" });
     lifecycle.addRuntime("firmware-cleanup", components.firmwareCleanup, worker, {});
     lifecycle.addRuntime("alerts", components.alerts, worker, { "live-queries" });
-    lifecycle.addRuntime("data-sync", components.dataSync, worker, { "live-queries" });
+    lifecycle.addRuntime("telemetry", components.telemetry, worker, { "alerts", "open-access-delivery", "command-results" });
     lifecycle.addRuntime("vpn", components.vpnHubRuntime, worker, { "live-queries" });
     lifecycle.addRuntime("config-reconciler", components.configReconciler, worker, { "live-queries" });
     if (components.gbProjection) {
@@ -125,6 +122,15 @@ void registerServiceWorkerLifecycle(ServiceWorkerComponents& components, ruvia::
 }
 
 void prepareServiceWorkers(const ServiceWorkers& owners, std::span<const ruvia::web_worker_ref> workers, const std::string& instanceId, const message::RedisChannelScope& channels, const std::filesystem::path& directory) {
+    auto endpoints = std::make_shared<telemetry::LiveEndpoints>();
+    endpoints->reserve(workers.size());
+    for (std::size_t i = 0; i < workers.size(); ++i) {
+        const auto& hub = owners[i]->liveHub;
+        endpoints->push_back({ workers[i], hub, hub->trackSubscribers({ message::live::channel(channels, message::live::topic::kDeviceRealtime), message::live::channel(channels, message::live::topic::kDeviceHistory) }) });
+    }
+    for (const auto& owner : owners) {
+        owner->telemetry.bind(endpoints);
+    }
     std::vector<ruvia::root_task<void>> readiness;
     readiness.reserve(workers.size());
     std::exception_ptr failure;
@@ -147,7 +153,6 @@ void prepareServiceWorkers(const ServiceWorkers& owners, std::span<const ruvia::
                     co_await service::telemetry::initializeJournal(ruvia::redis(context), identity.channels);
                     (void)co_await service::edge_node::FirmwareRecovery::recover(context, directory);
                     co_await service::configuration::ConfigurationProcessor::initialize(context);
-                    co_await service::telemetry::latest::hydrate(context);
                 }
             );
             if (!submitted.accepted()) {

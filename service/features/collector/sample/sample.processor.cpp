@@ -11,14 +11,10 @@
 
 #include <ruvia/worker_signal.h>
 
-#include "service/common/messaging/envelope.h"
 #include "service/common/telemetry/parsed.message.h"
-#include "service/common/types/uuid.h"
-#include "service/features/collector/sample/sample.types.h"
 #include "service/features/derived/derived.processor.h"
 #include "service/features/ingest/journal.processor.h"
 #include "service/infra/logging/log.h"
-#include "service/infra/worker/uuid_v7.h"
 #include "service/infra/worker/wake.h"
 
 namespace service::collector {
@@ -37,7 +33,7 @@ std::size_t journalBytes(const message::ParsedDeviceMessage& sample) noexcept {
     std::size_t bytes = 1024 + sample.acquisitionId.size() + sample.configurationDigest.size() + sample.eventKind.size() +
         2 * sample.messageId.size() + sample.causationId.size() + sample.linkId.size() + 2 * sample.deviceId.size() +
         sample.modelId.size() + sample.deviceCode.size() + sample.protocol.size() + sample.connectionId.size() +
-        sample.storagePolicy.size() + sample.source.size() + sample.sequence.size() + sample.valuesJson.size();
+        sample.storagePolicy.size() + sample.source.size() + sample.sequence.size() + sample.valuesJson.size() + sample.derivedJson.size();
     for (const auto& id : sample.rawPacketIds) {
         bytes += id.size() + 3;
     }
@@ -53,7 +49,7 @@ std::size_t journalBytes(const message::ParsedDeviceMessage& sample) noexcept {
 
 } // namespace
 
-struct CollectorDerivedProcessor::Batch {
+struct CollectorSampleProcessor::Batch {
     explicit Batch(const ruvia::worker_ref& worker) : flush(worker), completed(worker) {}
 
     infra::WakeLatch flush;
@@ -73,17 +69,17 @@ struct CollectorDerivedProcessor::Batch {
 };
 
 // 背压节点只存在于调用方的协程帧内。按到达顺序放行，避免超大样本被小样本持续抢占。
-struct CollectorDerivedProcessor::Admission {
+struct CollectorSampleProcessor::Admission {
     ruvia::worker_signal ready;
     Admission* previous_ = nullptr;
     Admission* next_ = nullptr;
     bool queued_ = false;
 };
 
-CollectorDerivedProcessor::CollectorDerivedProcessor(ruvia::redis_executor redis, service::common::UuidV7State& uuidState, const common::WorkerIdentity& identity, ruvia::worker_ref worker, ruvia::task_group& scope, PollFailure pollFailure)
-    : redis_(std::move(redis)), uuidState_(uuidState), identity_(identity), worker_(std::move(worker)), scope_(scope), pollFailure_(std::move(pollFailure)) {}
+CollectorSampleProcessor::CollectorSampleProcessor(ruvia::redis_executor redis, const common::WorkerIdentity& identity, ruvia::worker_ref worker, ruvia::task_group& scope, PollFailure pollFailure)
+    : redis_(std::move(redis)), identity_(identity), worker_(std::move(worker)), scope_(scope), pollFailure_(std::move(pollFailure)) {}
 
-bool CollectorDerivedProcessor::canAdmit(std::size_t bytes) {
+bool CollectorSampleProcessor::canAdmit(std::size_t bytes) {
     if (collecting_ && bytes > kBatchBytes - collecting_->bytes) {
         collecting_->flush.notify();
         collecting_.reset();
@@ -92,13 +88,13 @@ bool CollectorDerivedProcessor::canAdmit(std::size_t bytes) {
     return activeBatches_ == 0 || ((collecting_ || activeBatches_ < kActiveBatches) && bytes <= kActiveBytes && activeBytes_ <= kActiveBytes - bytes);
 }
 
-void CollectorDerivedProcessor::wakeNext() {
+void CollectorSampleProcessor::wakeNext() {
     if (auto* next = blocked_.front()) {
         next->ready.notify();
     }
 }
 
-void CollectorDerivedProcessor::stage(Batch& batch, const message::ParsedDeviceMessage& sample, bool deduplicate, std::size_t bytes) {
+void CollectorSampleProcessor::stage(Batch& batch, const message::ParsedDeviceMessage& sample, bool deduplicate, std::size_t bytes) {
     batch.entries[batch.size++] = { &sample, deduplicate };
     batch.bytes += bytes;
     if (collecting_) {
@@ -110,10 +106,10 @@ void CollectorDerivedProcessor::stage(Batch& batch, const message::ParsedDeviceM
     }
 }
 
-bool CollectorDerivedProcessor::trySubmitPoll(ProtocolAction& action, std::uint64_t sessionEpoch) {
+bool CollectorSampleProcessor::trySubmitPoll(ProtocolAction& action, std::uint64_t sessionEpoch) {
     auto& parsed = action.parsed;
     if (action.kind != ProtocolActionKind::PublishParsed || !action.acquisitionSummary || action.publicationToken != 0 ||
-        !action.commandId.empty() || calculations_.contains(parsed.deviceId) || blocked_.front() || scope_.stop_requested()) {
+        !action.commandId.empty() || blocked_.front() || scope_.stop_requested()) {
         return false;
     }
     // 同一连接只能追加到同一未封口批。跨批须等前批确认，不能依赖 Redis 池的连接顺序。
@@ -121,6 +117,7 @@ bool CollectorDerivedProcessor::trySubmitPoll(ProtocolAction& action, std::uint6
     if (pending != pendingPolls_.end() && (pending->second.epoch != sessionEpoch || pending->second.batch != collecting_ || pending->second.count >= kPollsPerConnection)) {
         return false;
     }
+    attachPlan(parsed);
     const auto bytes = journalBytes(parsed);
     if (bytes >= kBatchBytes || !canAdmit(bytes) || (pending != pendingPolls_.end() && !collecting_)) {
         return false;
@@ -145,7 +142,7 @@ bool CollectorDerivedProcessor::trySubmitPoll(ProtocolAction& action, std::uint6
     return true;
 }
 
-ruvia::task<void> CollectorDerivedProcessor::flushPolls(std::optional<std::string_view> connectionId) {
+ruvia::task<void> CollectorSampleProcessor::flushPolls(std::optional<std::string_view> connectionId) {
     do {
         const auto pending = connectionId ? pendingPolls_.find(*connectionId) : pendingPolls_.begin();
         if (pending == pendingPolls_.end()) {
@@ -160,7 +157,7 @@ ruvia::task<void> CollectorDerivedProcessor::flushPolls(std::optional<std::strin
     } while (!connectionId);
 }
 
-ruvia::task<void> CollectorDerivedProcessor::publish(std::shared_ptr<Batch> batch) {
+ruvia::task<void> CollectorSampleProcessor::publish(std::shared_ptr<Batch> batch) {
     ++activeBatches_;
     activeBytes_ += batch->bytes;
     try {
@@ -207,115 +204,65 @@ ruvia::task<void> CollectorDerivedProcessor::publish(std::shared_ptr<Batch> batc
     }
 }
 
-void CollectorDerivedProcessor::reload(const RuntimeSnapshot& snapshot) {
-    std::map<std::string, Entry, std::less<>> next;
+void CollectorSampleProcessor::reload(const RuntimeSnapshot& snapshot) {
+    plans_.clear();
     for (const auto& device : snapshot.devices) {
         if (device.calculationConfig.empty()) {
             continue;
         }
-        if (const auto previous = calculations_.find(device.id);
-            previous != calculations_.end() && previous->second.calculation->configuration == device.calculationConfig) {
-            next.insert_or_assign(device.id, previous->second);
-            continue;
-        }
         try {
-            if (auto prepared = service::derived::DerivedPointProcessor::prepare(device.id, device.calculationConfig)) {
-                next.insert_or_assign(device.id, Entry{ std::make_shared<const service::derived::DeviceCalculation>(std::move(*prepared)), ++revision_ });
+            auto plan = derived::DerivedPointProcessor::project(device.id, device.calculationConfig);
+            if (!plan.empty()) {
+                plans_.insert_or_assign(device.id, std::move(plan));
             }
         } catch (const std::exception& error) {
             LOG_WARN << "[Collector] derived_config_invalid: device_id=" << device.id << " " << error.what();
         }
     }
-    calculations_ = std::move(next);
 }
 
-ruvia::task<CollectorDerivedProcessor::Outcome> CollectorDerivedProcessor::append(message::ParsedDeviceMessage& parsed, bool deduplicate) {
+void CollectorSampleProcessor::attachPlan(message::ParsedDeviceMessage& parsed) const {
+    if (const auto plan = plans_.find(parsed.deviceId); plan != plans_.end()) {
+        parsed.derivedJson = plan->second;
+    } else {
+        parsed.derivedJson.clear();
+    }
+}
+
+ruvia::task<void> CollectorSampleProcessor::append(message::ParsedDeviceMessage& parsed, bool deduplicate) {
+    attachPlan(parsed);
     if (pendingPolls_.contains(parsed.connectionId)) {
         co_await flushPolls(parsed.connectionId);
     }
-    const auto current = calculations_.find(parsed.deviceId);
-    if (current == calculations_.end()) {
-        const auto bytes = journalBytes(parsed);
+    const auto bytes = journalBytes(parsed);
+    if (scope_.stop_requested()) {
+        publicationStopped();
+    }
+    if (blocked_.front() || !canAdmit(bytes)) {
+        Admission admission{ ruvia::worker_signal(worker_) };
+        blocked_.push_back(admission);
+        do {
+            co_await admission.ready.wait();
+        } while (!scope_.stop_requested() && !canAdmit(bytes));
+        (void)blocked_.remove(admission);
+        wakeNext();
         if (scope_.stop_requested()) {
             publicationStopped();
         }
-        if (blocked_.front() || !canAdmit(bytes)) {
-            Admission admission{ ruvia::worker_signal(worker_) };
-            blocked_.push_back(admission);
-            do {
-                co_await admission.ready.wait();
-            } while (!scope_.stop_requested() && !canAdmit(bytes));
-            (void)blocked_.remove(admission);
-            wakeNext();
-            if (scope_.stop_requested()) {
-                publicationStopped();
-            }
-        }
+    }
 
-        // 首个调用者负责限时和提交；其余调用者在原协程中持有各自的样本，直至同一结果返回。
-        const auto batch = collecting_ ? collecting_ : std::make_shared<Batch>(worker_);
-        const bool first = !collecting_;
-        stage(*batch, parsed, deduplicate, bytes);
-        if (first) {
-            co_await publish(batch);
-        } else {
-            co_await batch->completed.wait();
-        }
-        if (batch->failure) {
-            std::rethrow_exception(batch->failure);
-        }
-        co_return Outcome{};
+    // 首个调用者负责限时和提交；其余调用者在原协程中持有各自的样本，直至同一结果返回。
+    const auto batch = collecting_ ? collecting_ : std::make_shared<Batch>(worker_);
+    const bool first = !collecting_;
+    stage(*batch, parsed, deduplicate, bytes);
+    if (first) {
+        co_await publish(batch);
+    } else {
+        co_await batch->completed.wait();
     }
-    // 持有本次使用的解析结果；等待 Redis 期间快照更新不会使其失效。
-    const auto entry = current->second;
-    const auto result = co_await service::derived::DerivedPointProcessor::append(redis_, identity_.channels, *entry.calculation, parsed, false, deduplicate);
-    const auto latest = calculations_.find(parsed.deviceId);
-    if (latest == calculations_.end() || latest->second.revision != entry.revision) {
-        co_return Outcome{};
+    if (batch->failure) {
+        std::rethrow_exception(batch->failure);
     }
-    co_return Outcome{ result.nextDeadline, entry.revision };
-}
-
-ruvia::task<CollectorDerivedProcessor::Outcome> CollectorDerivedProcessor::expire(const DeviceDefinition& device, std::string_view connectionId, std::optional<std::uint64_t> revision) {
-    if (pendingPolls_.contains(connectionId)) {
-        co_await flushPolls(connectionId);
-    }
-    const auto current = calculations_.find(device.id);
-    if (current == calculations_.end() || (revision && current->second.revision != *revision)) {
-        co_return Outcome{};
-    }
-    const auto entry = current->second;
-    message::ParsedDeviceMessage parsed;
-    parsed.messageId = service::infra::nextUuidV7(uuidState_);
-    parsed.acquisitionId = parsed.messageId;
-    parsed.causationId = parsed.messageId;
-    parsed.linkId = device.linkId;
-    parsed.deviceId = device.id;
-    parsed.modelId = device.modelId;
-    parsed.deviceCode = device.code;
-    parsed.protocol = device.protocol;
-    parsed.connectionId = connectionId;
-    parsed.observedAtMs = parsed.occurredAtMs = message::utcNowMilliseconds();
-    parsed.storagePolicy = device.storagePolicy;
-    parsed.storageIntervalSeconds = device.storageIntervalSeconds;
-    parsed.onlineWindowMs = std::clamp<std::int64_t>(device.onlineTimeout, 1, 86400) * 1000;
-    parsed.source = "derived";
-    AcquisitionSummary summary;
-    summary.set<"values">(ruvia::model_map<ruvia::json_value>{});
-    parsed.valuesJson = ruvia::to_json(summary);
-    Outcome outcome{ .revision = entry.revision };
-    try {
-        const auto result = co_await service::derived::DerivedPointProcessor::append(redis_, identity_.channels, *entry.calculation, parsed, true);
-        outcome.nextDeadline = result.nextDeadline;
-    } catch (const std::exception& error) {
-        LOG_WARN << "[Collector] derived_expiry_failed: " << error.what();
-        outcome.nextDeadline = message::utcNowMilliseconds() + 1000;
-    }
-    const auto latest = calculations_.find(parsed.deviceId);
-    if (latest == calculations_.end() || latest->second.revision != entry.revision) {
-        co_return Outcome{};
-    }
-    co_return outcome;
 }
 
 } // namespace service::collector

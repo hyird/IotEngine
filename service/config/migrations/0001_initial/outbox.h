@@ -24,7 +24,10 @@ CREATE TABLE public.outbox_event (
     claim_id uuid,
     CHECK ((lane = 1) = (event_type = 'query.changed')),
     CHECK (event_type <> 'query.changed' OR schema_version = 2),
-    CHECK (event_type <> 'auth.revoked' OR (aggregate_type = 'session' AND schema_version = 1))
+    CHECK (event_type <> 'auth.revoked' OR (aggregate_type = 'session' AND schema_version = 1)),
+    CHECK (event_type NOT IN ('device.alert.triggered', 'device.alert.resolved') OR
+           (aggregate_type = 'alert' AND schema_version = 1 AND
+            payload #>> '{data,alert,id}' IS NOT NULL AND payload #>> '{data,alert,id}' <> id::text))
 );
 
 CREATE INDEX idx_outbox_event_pending ON public.outbox_event (lane, available_at, occurred_at, id)

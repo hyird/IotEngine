@@ -108,24 +108,40 @@ std::string mac(const pb::InterfaceCapability& item) {
     return output;
 }
 
-ruvia::db_expr bridgePorts(const google::protobuf::RepeatedPtrField<std::string>& ports) {
+using Resource = service::edge_node::entities::EdgeNodeResourceEntity;
+
+void setNetworkFields(Resource& row, const auto& item) {
+    row.set<"resource_key">(item.name());
+    row.set<"is_up">(item.up());
+    row.set<"is_bridge">(item.bridge());
+    if (item.ipv4().empty()) {
+        row.set_null<"ipv4">();
+    } else {
+        row.set<"ipv4">(item.ipv4());
+    }
+    // Keep the report even when the VPN cannot map the prefix.
+    if (item.prefix_length() <= 32) {
+        row.set<"prefix_length">(item.prefix_length());
+    } else {
+        row.set_null<"prefix_length">();
+    }
+    if (item.gateway().empty()) {
+        row.set_null<"gateway">();
+    } else {
+        row.set<"gateway">(item.gateway());
+    }
     ruvia::model_array<ruvia::model_string> names;
-    names.reserve(ports.size());
-    for (const auto& port : ports) {
+    names.reserve(item.bridge_ports_size());
+    for (const auto& port : item.bridge_ports()) {
         names.emplace_back(port);
     }
-    return ruvia::db_expr::value(ruvia::to_json(names)).cast(ruvia::db_data_type::jsonb);
+    row.set<"bridge_ports">(ruvia::to_json(names));
 }
 
 ruvia::db_expr unsupportedExternalIo() {
     message::edge::ExternalIoCapability io;
     io.set<"supported">(false).set<"channels">(ruvia::model_array<message::edge::ExternalIoChannelCapability>{});
     return ruvia::db_expr::value(ruvia::to_json(io)).cast(ruvia::db_data_type::jsonb);
-}
-
-ruvia::db_expr reportedPrefix(std::uint32_t prefix) {
-    // The network snapshot remains useful even if its prefix cannot be mapped.
-    return prefix <= 32 ? ruvia::db_expr::value(prefix) : ruvia::db_expr::null().cast(ruvia::db_data_type::integer);
 }
 
 std::string_view addressMode(pb::NetworkAddressMode mode) {
@@ -174,30 +190,77 @@ std::optional<service::message::edge::managed_network::Capability> managedNetwor
     return capability;
 }
 
-// The node lock covers all three inventories. Only missing keys are removed;
-// the ORM compares inserted fields with IS DISTINCT FROM before stamping updated_at.
-template <typename Entity, ruvia::fixed_string Key, typename Items, typename Append>
-ruvia::task<bool> syncInventory(ruvia::db_transaction& transaction, std::string_view nodeId, const Items& items, std::span<const std::string_view> columns, Append append) {
-    const auto key = Entity::template column<Key>();
-    const auto node = Entity::template column<"node_id">();
-    auto remove = transaction.repository<Entity>().delete_builder();
+struct InventoryDelta {
+    bool changed{};
+    bool networksChanged{};
+
+    void record(const std::vector<std::string>& kinds) {
+        changed |= !kinds.empty();
+        networksChanged |= std::find(kinds.begin(), kinds.end(), "network") != kinds.end();
+    }
+};
+
+// The node lock covers the entire report. A key only protects a row of its
+// own kind; a missing section removes all rows of that kind.
+ruvia::task<InventoryDelta> syncInventory(ruvia::db_transaction& transaction, std::string_view nodeId, const pb::CapabilityReport& report) {
+    const auto node = Resource::column<"node_id">();
+    const auto kind = Resource::column<"kind">();
+    const auto key = Resource::column<"resource_key">();
+    auto remove = transaction.repository<Resource>().delete_builder();
     remove.where(node == nodeId);
-    if (items.empty()) {
-        co_return (co_await remove.execute()).affected_rows() != 0;
+    std::vector<Resource> resources;
+    resources.reserve(report.interfaces_size() + report.networks_size() + report.serial_ports_size());
+    const auto append = [&resources, &remove, nodeId, kind, key](std::string_view type, const auto& items, auto project) {
+        if (items.empty()) {
+            return;
+        }
+        std::vector<std::string_view> keys;
+        keys.reserve(items.size());
+        for (const auto& item : items) {
+            auto& row = resources.emplace_back();
+            row.set<"node_id">(nodeId).set<"kind">(type);
+            project(row, item);
+            keys.emplace_back(row.get<"resource_key">());
+        }
+        remove.and_where(kind != type || key.not_in(keys));
+    };
+    append("interface", report.interfaces(), [](Resource& row, const pb::InterfaceCapability& item) {
+        setNetworkFields(row, item);
+        row.set<"display_name">(item.display_name());
+        if (auto address = mac(item); !address.empty()) {
+            row.set<"mac">(std::move(address));
+        } else {
+            row.set_null<"mac">();
+        }
+    });
+    append("network", report.networks(), [nodeId](Resource& row, const pb::NetworkCapability& item) {
+        if (item.mode() == pb::NETWORK_ADDRESS_STATIC && !service::utils::network::networkCidr(item.ipv4(), item.prefix_length())) {
+            LOG_WARN << "invalid static IPv4 report from EdgeNode " << nodeId << " on " << item.name();
+        }
+        setNetworkFields(row, item);
+        row.set<"address_mode">(addressMode(item.mode())).set<"device">(item.device());
+        if (item.has_dhcp_server()) {
+            row.set<"dhcp_server">(item.dhcp_server());
+        } else {
+            row.set_null<"dhcp_server">();
+        }
+    });
+    append("serial", report.serial_ports(), [](Resource& row, const pb::SerialCapability& item) {
+        row.set<"resource_key">(item.path()).set<"display_name">(item.display_name()).set<"available">(item.available()).set<"rs485">(item.rs485());
+    });
+
+    InventoryDelta delta;
+    remove.returning({ kind.select() });
+    delta.record(co_await remove.get_scalars<std::string>());
+    if (!resources.empty()) {
+        const std::array<ruvia::borrowed_text, 3> target{ node.name(), kind.name(), key.name() };
+        auto insert = transaction.repository<Resource>().insert_builder();
+        insert.values(std::span<const Resource>(resources))
+            .on_conflict({ .conflict_target_ = target, .skip_update_if_no_values_changed_ = true })
+            .returning({ kind.select() });
+        delta.record(co_await insert.get_scalars<std::string>());
     }
-    std::vector<std::string_view> keys;
-    keys.reserve(items.size());
-    ruvia::db_values_builder values(columns);
-    for (const auto& item : items) {
-        keys.push_back(append(values, item));
-    }
-    remove.and_where(key.not_in(keys));
-    const auto removed = (co_await remove.execute()).affected_rows();
-    const std::array<ruvia::borrowed_text, 2> target{ node.name(), key.name() };
-    auto insert = transaction.repository<Entity>().insert_builder();
-    insert.insert_from(columns, values.query()).on_conflict({ .conflict_target_ = target, .skip_update_if_no_values_changed_ = true });
-    const auto written = (co_await insert.execute()).affected_rows();
-    co_return removed != 0 || written != 0;
+    co_return delta;
 }
 
 } // namespace
@@ -417,9 +480,6 @@ ruvia::task<void> NodeSnapshotProjection::saveCapabilities(
     std::int64_t receivedAtMs
 ) {
     using Node = service::edge_node::entities::EdgeNodeEntity;
-    using Interface = service::edge_node::entities::EdgeNodeInterfaceEntity;
-    using Network = service::edge_node::entities::EdgeNodeNetworkEntity;
-    using Serial = service::edge_node::entities::EdgeNodeSerialEntity;
     const auto& report = envelope.capability_report();
     const auto vpnPublicKey = report.has_vpn() && service::common::wireguard::validManagedKey(report.vpn().public_key())
         ? std::string_view(report.vpn().public_key())
@@ -428,8 +488,6 @@ ruvia::task<void> NodeSnapshotProjection::saveCapabilities(
     const bool notify = co_await service::configuration::lockAcquisition(context, [&context, nodeId, &report, &envelope, receivedAtMs, vpnPublicKey, &recovery](ruvia::db_transaction& transaction) -> ruvia::task<bool> {
         using ruvia::db_expr;
         using ruvia::db_data_type;
-        using service::common::database::boolean;
-        using service::common::database::uuid;
         const auto capabilityColumn = Node::column<"capability">().to_expr();
         const auto epoch = std::to_string(envelope.session_epoch());
         const auto sequence = std::to_string(envelope.sequence());
@@ -532,51 +590,7 @@ ruvia::task<void> NodeSnapshotProjection::saveCapabilities(
             co_return false;
         }
 
-        const auto node = uuid(nodeId);
-        const auto nullable = [](std::string_view value) {
-            return db_expr::null_if(db_expr::value(value), db_expr::value(""));
-        };
-        const std::array interfaceColumns{ Interface::column<"node_id">().name(), Interface::column<"name">().name(), Interface::column<"display_name">().name(), Interface::column<"mac">().name(), Interface::column<"is_up">().name(), Interface::column<"is_bridge">().name(), Interface::column<"ipv4">().name(), Interface::column<"prefix_length">().name(), Interface::column<"gateway">().name(), Interface::column<"bridge_ports">().name() };
-        const bool interfacesChanged = co_await syncInventory<Interface, "name">(transaction, nodeId, report.interfaces(), interfaceColumns, [&node, nullable](ruvia::db_values_builder& values, const pb::InterfaceCapability& item) -> std::string_view {
-            values.row({
-                node,
-                db_expr::value(item.name()),
-                db_expr::value(item.display_name()),
-                db_expr::null_if(db_expr::value(mac(item)), db_expr::value("")),
-                boolean(item.up()),
-                boolean(item.bridge()),
-                nullable(item.ipv4()),
-                reportedPrefix(item.prefix_length()),
-                nullable(item.gateway()),
-                bridgePorts(item.bridge_ports()),
-            });
-            return item.name();
-        });
-        const std::array networkColumns{ Network::column<"node_id">().name(), Network::column<"name">().name(), Network::column<"address_mode">().name(), Network::column<"device">().name(), Network::column<"is_up">().name(), Network::column<"is_bridge">().name(), Network::column<"ipv4">().name(), Network::column<"prefix_length">().name(), Network::column<"gateway">().name(), Network::column<"bridge_ports">().name(), Network::column<"dhcp_server">().name() };
-        const bool networksChanged = co_await syncInventory<Network, "name">(transaction, nodeId, report.networks(), networkColumns, [&node, nodeId, nullable](ruvia::db_values_builder& values, const pb::NetworkCapability& item) -> std::string_view {
-            if (item.mode() == pb::NETWORK_ADDRESS_STATIC && !service::utils::network::networkCidr(item.ipv4(), item.prefix_length())) {
-                LOG_WARN << "invalid static IPv4 report from EdgeNode " << nodeId << " on " << item.name();
-            }
-            values.row({
-                node,
-                db_expr::value(item.name()),
-                db_expr::value(addressMode(item.mode())),
-                db_expr::value(item.device()),
-                boolean(item.up()),
-                boolean(item.bridge()),
-                nullable(item.ipv4()),
-                reportedPrefix(item.prefix_length()),
-                nullable(item.gateway()),
-                bridgePorts(item.bridge_ports()),
-                (item.has_dhcp_server() ? db_expr::value(item.dhcp_server()) : db_expr::null()).cast(db_data_type::boolean),
-            });
-            return item.name();
-        });
-        const std::array serialColumns{ Serial::column<"node_id">().name(), Serial::column<"path">().name(), Serial::column<"display_name">().name(), Serial::column<"available">().name(), Serial::column<"rs485">().name() };
-        const bool serialChanged = co_await syncInventory<Serial, "path">(transaction, nodeId, report.serial_ports(), serialColumns, [&node](ruvia::db_values_builder& values, const pb::SerialCapability& item) -> std::string_view {
-            values.row({ node, db_expr::value(item.path()), db_expr::value(item.display_name()), boolean(item.available()), boolean(item.rs485()) });
-            return item.path();
-        });
+        const auto inventory = co_await syncInventory(transaction, nodeId, report);
 
         const auto cursor = ruvia::pg_expr::jsonb_build_object({
             text("reportReceivedAtMs"),
@@ -595,14 +609,14 @@ ruvia::task<void> NodeSnapshotProjection::saveCapabilities(
         }
         (void)co_await capabilityBuilder.execute();
         const bool notifyVpn = report.has_vpn() && report.vpn().supports_vpn() && !vpnPublicKey.empty() &&
-            (networksChanged || delta->get<"vpn_changed">() || co_await VpnTaskEvents::vpnNeedsRetry(transaction, nodeId, epoch, vpnPublicKey));
+            (inventory.networksChanged || delta->get<"vpn_changed">() || co_await VpnTaskEvents::vpnNeedsRetry(transaction, nodeId, epoch, vpnPublicKey));
         if (notifyVpn) {
             service::message::vpn::EdgeCapability capability;
             capability.set<"nodeId">(nodeId).set<"publicKey">(vpnPublicKey).set<"sessionEpoch">(epoch);
             co_await VpnTaskEvents::enqueueVpn(context, transaction, nodeId, service::message::vpn::kEdgeCapabilityOperation, ruvia::to_json(capability));
         }
         co_await ConfigSnapshotPublisher::stageReportRecovery(context, transaction, nodeId, recovery);
-        co_return changed || interfacesChanged || networksChanged || serialChanged || notifyVpn;
+        co_return changed || inventory.changed || notifyVpn;
     });
     co_await ConfigSnapshotPublisher::finishRecovery(context, recovery, notify);
 }

@@ -45,6 +45,7 @@
 #include "service/common/vpn/vpn.message.h"
 #include "service/common/vpn/vpn.port.h"
 #include "service/common/worker/identity.h"
+#include "service/features/alert/alert.processor.h"
 #include "service/features/live/live.processor.h"
 #include "service/features/messaging/messaging.config.h"
 #include "service/features/messaging/messaging.entity.h"
@@ -243,7 +244,7 @@ ruvia::task<void> publishEvent(ruvia::web_worker_context& context, const persist
         if (aggregate == service::message::live::topic::kEdgeIo) {
             co_await service::messaging::stream::publishWake(ruvia::redis(context), identity.channels, service::message::wake::kEdgeIoDeadline);
         }
-    } else if (aggregate == "command") {
+    } else if (aggregate == "command" || aggregate == "alert") {
         const auto reply = co_await service::message::access::stream::encodeEventPublication(
             identity.channels,
             eventId,
@@ -259,7 +260,9 @@ ruvia::task<void> publishEvent(ruvia::web_worker_context& context, const persist
         if (!reply.is_null() && !reply.is_string()) {
             service::infra::redis::throwReplyError("publish open-access event", reply);
         }
-        co_await service::messaging::stream::publishWake(ruvia::redis(context), identity.channels, service::message::wake::kCommandDispatch);
+        if (aggregate == "command") {
+            co_await service::messaging::stream::publishWake(ruvia::redis(context), identity.channels, service::message::wake::kCommandDispatch);
+        }
     } else {
         const auto version = std::to_string(schemaVersion);
         const auto timestamp = std::to_string(occurredAtMs);
@@ -462,15 +465,28 @@ void OutboxProcessor::updateAgeAlert() {
     updateAlert("outbox_oldest_age", age, policy_.oldestAgeAlertMs);
 }
 
-ruvia::task<std::chrono::steady_clock::time_point> OutboxProcessor::cleanupReceipts(ruvia::web_worker_context& context, ReceiptKind kind) {
-    const auto wait = co_await ruvia::db(context).in_transaction([this, kind](ruvia::db_transaction& transaction) -> ruvia::task<std::chrono::milliseconds> {
+ruvia::task<std::optional<OutboxProcessor::Clock::time_point>> OutboxProcessor::checkOffline(ruvia::web_worker_context& context, ruvia::stop_token stop) {
+    while (!stop.stop_requested()) {
+        const auto deadline = co_await alert::AlertEvaluator::nextOfflineDeadline(context);
+        if (!deadline) {
+            co_return std::nullopt;
+        }
+        const auto delay = *deadline - message::utcNowMilliseconds();
+        if (delay > 0) {
+            co_return ruvia::deadline_after(std::chrono::milliseconds(delay));
+        }
+        co_await alert::AlertEvaluator::evaluateOfflineDue(context);
+    }
+    co_return std::nullopt;
+}
+
+ruvia::task<std::chrono::steady_clock::time_point> OutboxProcessor::cleanupReceipts(ruvia::web_worker_context& context) {
+    const auto wait = co_await ruvia::db(context).in_transaction([this](ruvia::db_transaction& transaction) -> ruvia::task<std::chrono::milliseconds> {
         if (!co_await ruvia::pg_transaction(transaction).try_advisory_lock(service::message::lock::kOutboxReceiptCleanup)) {
             co_return std::chrono::milliseconds(100);
         }
         auto prune = transaction.repository<service::system::entities::OutboxEventEntity>().query_builder();
-        const auto delayExpression = kind == ReceiptKind::Alert
-            ? ruvia::db_expr::call("prune_alert_receipts")
-            : ruvia::db_expr::call("prune_outbox", { ruvia::db_expr::value(static_cast<std::int32_t>(policy_.receiptRetentionDays)) });
+        const auto delayExpression = ruvia::db_expr::call("prune_outbox", { ruvia::db_expr::value(static_cast<std::int32_t>(policy_.receiptRetentionDays)) });
         prune.from_nothing().select(delayExpression, "delay");
         const auto delay = co_await prune.get_scalar<std::int64_t>();
         co_return std::chrono::milliseconds(delay.value());

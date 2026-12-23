@@ -219,9 +219,11 @@ async function recoverCommittedSnapshot() {
             'failed Redis delivery was not retained'
         );
         assert.equal(await redis.send('GET', [queue]), 'blocked');
-        const [saved] = await db`SELECT revision::text,created_by FROM edge_config_revision
+        const [saved] =
+            await db`SELECT revision::text,created_by,sha256,payload FROM edge_config_revision
             WHERE node_id=${node}`;
         assert.equal(saved.created_by, admin);
+        assert.equal(saved.payload.wires.length, 2);
         await redis.send('DEL', [queue]);
         await redis.send('SET', [version, 'corrupt']);
         await until(published, 'failed Redis delivery did not recover');
@@ -267,8 +269,10 @@ async function recoverCommittedSnapshot() {
         assert.equal(failed.status, 502);
         assert.equal((await failed.json()).code, 17005);
         assert.equal((await db`SELECT 1 FROM edge_dtu WHERE node_id=${node}`).length, 0);
-        const [next] = await db`SELECT revision::text FROM edge_config_revision
+        const [next] = await db`SELECT revision::text,sha256,payload FROM edge_config_revision
             WHERE node_id=${node} AND revision>${saved.revision}::bigint`;
+        assert.equal(next.sha256, saved.sha256);
+        assert.notDeepEqual(next.payload.wires, saved.payload.wires);
         const [pending] = await db`SELECT id FROM outbox_event WHERE event_type='edge.snapshot'
             AND aggregate_id=${node} AND published_at IS NULL`;
         assert(pending);
@@ -425,7 +429,7 @@ async function repairSnapshots(legacy: bigint) {
         await until(() => bootstrap.commits.length > 0, 'empty snapshot not sent');
         const empty = bootstrap.commits[0];
         assert(empty.revision > legacy);
-        const [before] = await db`SELECT sha256,item_count FROM edge_config_revision
+        const [before] = await db`SELECT sha256,item_count,payload FROM edge_config_revision
             WHERE node_id=${node} AND revision=${empty.revision.toString()}::bigint`;
         assert.equal(before.item_count, 0);
         assert.equal(before.sha256, empty.digest.toString('hex'));
@@ -490,7 +494,7 @@ async function repairSnapshots(legacy: bigint) {
                     ?.published_at,
             'delayed device event not acknowledged'
         );
-        const [after] = await db`SELECT sha256,item_count FROM edge_config_revision
+        const [after] = await db`SELECT sha256,item_count,payload FROM edge_config_revision
             WHERE node_id=${node} AND revision=${empty.revision.toString()}::bigint`;
         assert.deepEqual(after, before, 'empty snapshot changed on recovery');
         // A version-only receipt from the empty configuration must not
@@ -508,9 +512,22 @@ async function repairSnapshots(legacy: bigint) {
             Buffer.concat([field(1, original.revision), field(2, original.digest)])
         );
         await applied(original.revision);
-        const [oldSnapshot] =
-            await db`SELECT payload->>'epoch' AS epoch FROM edge_acquisition_snapshot
+        const [oldSnapshot] = await db`SELECT payload->>'epoch' AS epoch FROM edge_config_revision
             WHERE node_id=${node} AND revision=${initial.toString()}::bigint`;
+        await assert.rejects(
+            db`INSERT INTO edge_config_revision (node_id,revision,sha256,item_count,payload)
+                SELECT node_id,revision+1,sha256,item_count,payload FROM edge_config_revision
+                WHERE node_id=${node} AND revision=${initial.toString()}::bigint`,
+            /duplicate key/i
+        );
+
+        const restored = await connect(initial);
+        await restored.heartbeat(initial, 13);
+        await restored.heartbeat(0n, 14);
+        await until(() => restored.commits.length > 0, 'device snapshot not restored');
+        assert.deepEqual(restored.commits, [original], 'recovery rebuilt the device snapshot');
+        restored.send(33, Buffer.concat([field(1, initial), field(2, original.digest)]));
+        await applied(initial);
 
         const live = await connect(initial);
         await live.heartbeat(initial, 1);
@@ -633,14 +650,13 @@ async function repairSnapshots(legacy: bigint) {
             'legacy heartbeat did not complete the revision'
         );
         await applied(recovered.revision);
-        const revisions = await db`SELECT revision.revision::text AS revision, snapshot.digest,
-            snapshot.payload->>'epoch' AS epoch, revision.created_by, revision.status
-            FROM edge_config_revision revision JOIN edge_acquisition_snapshot snapshot USING (node_id, revision)
-            WHERE revision.node_id=${node} ORDER BY revision.revision`;
+        const revisions =
+            await db`SELECT revision::text, sha256, payload->>'epoch' AS epoch, created_by, status
+            FROM edge_config_revision r WHERE node_id=${node} AND item_count>0 ORDER BY r.revision`;
         assert.deepEqual(
             revisions.map((row) => [
                 row.revision,
-                row.digest,
+                row.sha256,
                 row.epoch,
                 row.created_by,
                 row.status,
@@ -832,8 +848,8 @@ async function recoverCapability() {
         // Pruning delivery receipts must not lose the immutable empty revision.
         await db`DELETE FROM outbox_event WHERE aggregate_id=${node} AND event_type='edge.snapshot'`;
         await assert.rejects(
-            db`UPDATE edge_config_revision SET empty_snapshot=NULL WHERE node_id=${node}`,
-            /check constraint/i
+            db`UPDATE edge_config_revision SET payload=NULL WHERE node_id=${node}`,
+            /not-null constraint/i
         );
         await report(43);
         assert.equal(await redis.send('GET', [version]), revision);
@@ -909,6 +925,8 @@ async function replayBacklog() {
         ),
     ];
     const obsolete = [
+        // Same key as the retained network: removing this interface must not touch it.
+        field(1, field(1, 'lan')),
         field(1, field(1, 'eth2')),
         field(2, field(1, '/dev/ttyS2')),
         field(5, field(1, 'guest')),
@@ -919,14 +937,15 @@ async function replayBacklog() {
         field(24, Buffer.concat([field(1, 200), field(2, 300), field(3, 1000), field(4, 1)])),
     ]);
     async function inventory() {
-        const [row] = await db`SELECT capability,updated_at::text AS updated,
-            (SELECT jsonb_object_agg(i.name,to_jsonb(i) || jsonb_build_object('version',i.xmin::text))
-             FROM edge_node_interface i WHERE i.node_id=n.id) AS interfaces,
-            (SELECT jsonb_object_agg(b.name,to_jsonb(b) || jsonb_build_object('version',b.xmin::text))
-             FROM edge_node_network b WHERE b.node_id=n.id) AS networks,
-            (SELECT jsonb_object_agg(s.path,to_jsonb(s) || jsonb_build_object('version',s.xmin::text))
-             FROM edge_node_serial s WHERE s.node_id=n.id) AS serials
-            FROM edge_node n WHERE n.id=${node}`;
+        const [row] = await db`SELECT n.capability,n.updated_at::text AS updated,
+            jsonb_object_agg(r.resource_key,to_jsonb(r) || jsonb_build_object('version',r.xmin::text))
+                FILTER (WHERE r.kind='interface') AS interfaces,
+            jsonb_object_agg(r.resource_key,to_jsonb(r) || jsonb_build_object('version',r.xmin::text))
+                FILTER (WHERE r.kind='network') AS networks,
+            jsonb_object_agg(r.resource_key,to_jsonb(r) || jsonb_build_object('version',r.xmin::text))
+                FILTER (WHERE r.kind='serial') AS serials
+            FROM edge_node n LEFT JOIN edge_node_resource r ON r.node_id=n.id
+            WHERE n.id=${node} GROUP BY n.id`;
         return row;
     }
     async function events() {
@@ -970,7 +989,8 @@ async function replayBacklog() {
             'VPN failure did not reach independent retry'
         );
         const [snapshot] = await db`SELECT n.model,n.last_seen_at,n.status,b.address_mode,b.ipv4
-            FROM edge_node n JOIN edge_node_network b ON b.node_id=n.id WHERE n.id=${node} AND b.name='lan'`;
+            FROM edge_node n JOIN edge_node_resource b ON b.node_id=n.id
+            WHERE n.id=${node} AND b.kind='network' AND b.resource_key='lan'`;
         assert.equal(snapshot.model, 'current');
         assert.equal(snapshot.last_seen_at.getTime(), received + 1);
         assert.equal(snapshot.status.outbox.records, 42);
@@ -992,6 +1012,8 @@ async function replayBacklog() {
         const initialEvents = await events();
         assert.equal(initialEvents.vpn, 1);
         assert(initialEvents.refresh > 0);
+        assert.equal(initial.interfaces.lan.address_mode, null);
+        assert.equal(initial.networks.lan.address_mode, 'dhcp');
         assert.equal(initial.interfaces.eth1.mac, '01:23:45:67:89:ab');
         assert.deepEqual(initial.interfaces.eth1.bridge_ports, ['port1', 'port2']);
         assert.equal(initial.networks.wan.dhcp_server, false);
@@ -1035,6 +1057,7 @@ async function replayBacklog() {
         assert.deepEqual(delta.interfaces.eth0, initial.interfaces.eth0);
         assert.deepEqual(delta.networks.lan, initial.networks.lan);
         assert.deepEqual(delta.serials['/dev/ttyS0'], initial.serials['/dev/ttyS0']);
+        assert.equal(delta.interfaces.lan, undefined);
         assert.equal(delta.interfaces.eth2, undefined);
         assert.equal(delta.networks.guest, undefined);
         assert.equal(delta.serials['/dev/ttyS2'], undefined);
@@ -1053,9 +1076,16 @@ async function replayBacklog() {
         await flush();
         assert.equal((await inventory()).capability.terminal, true);
         assert.equal((await events()).vpn, 2, 'terminal capability does not change VPN routes');
+        const withInterface = Buffer.concat([revised, field(4, 1), field(1, field(1, 'lan'))]);
+        add(node, 22, 9, received + 7, 26, withInterface);
+        await flush();
+        const interfaceOnly = await inventory();
+        assert.equal(interfaceOnly.interfaces.lan.address_mode, null);
+        assert.deepEqual(interfaceOnly.networks, delta.networks);
+        assert.equal((await events()).vpn, 2, 'interface changes do not change VPN routes');
 
         await redis.send('SET', [session, `23|${worker}|${instance}`, 'EX', '60']);
-        add(node, 23, 1, received + 8, 26, Buffer.concat([revised, field(4, 1)]));
+        add(node, 23, 1, received + 8, 26, withInterface);
         await flush();
         assert.equal((await inventory()).capability.reportEpoch, '23');
         assert.equal((await events()).vpn, 3, 'reconnect must reissue unchanged VPN capability');

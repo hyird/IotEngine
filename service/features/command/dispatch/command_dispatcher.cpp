@@ -28,10 +28,9 @@
 namespace service::command {
 namespace {
 
-using Attempt = entities::CommandAttemptEntity;
 using Operation = entities::CommandOperationEntity;
 using Type = ruvia::db_data_type;
-using ClaimedAttempts = ruvia::entity_rows<Attempt>;
+using ClaimedCommands = ruvia::entity_rows<persistence::ClaimedCommand>;
 
 struct DispatchOutcome final {
     std::string_view id;
@@ -41,59 +40,61 @@ struct DispatchOutcome final {
     bool published{ false };
 };
 
-// completed_at 与终态由数据库约束绑定；三个调度查询共用同一个在途命令部分索引。
-auto activeAttemptsQuery(ruvia::db_repository<Attempt> attempts) {
-    auto builder = attempts.query_builder("a");
-    builder.inner_join<Operation>("o", Operation::column<"id">("o") == Attempt::column<"operation_id">("a"))
-        .where(Operation::column<"completed_at">("o").is_null());
+// deadline 只存在于有投递信息的操作；无投递记录的状态行不参与认领、过期或唤醒。
+auto activeDeliveries(ruvia::db_repository<Operation> operations) {
+    auto builder = operations.query_builder("o");
+    builder.where(Operation::column<"completed_at">("o").is_null())
+        .and_where(Operation::column<"deadline">("o").is_not_null());
     return builder;
 }
 
-auto pendingAttempt() {
-    return (Operation::column<"status">("o") == "ACCEPTED") && Attempt::column<"claimed_at">("a").is_null();
+auto pendingDelivery() {
+    return (Operation::column<"status">("o") == "ACCEPTED") && Operation::column<"claimed_at">("o").is_null();
 }
 
-// 查询组合放在普通函数中，避免 MSVC 对含大量临时表达式的协程报 C4737。
-auto pendingAttemptsQuery(ruvia::db_transaction& tx) {
-    auto builder = activeAttemptsQuery(tx.repository<Attempt>());
-    builder.select({
-                       { "operation_id", Attempt::column<"operation_id">("a").to_expr().cast(Type::text) },
-                       Attempt::column<"queue_key">("a").select(),
-                       Attempt::column<"queue_kind">("a").select(),
-                       { "payload", Attempt::column<"payload">("a").to_expr().cast(Type::text) },
-                       Attempt::column<"node_id">("a").select(),
-                       Attempt::column<"max_length">("a").select(),
-                   })
-        .and_where(pendingAttempt())
-        .and_where(Attempt::column<"deadline">("a").to_expr() > ruvia::db_expr::now())
+// 一次原子认领，先按创建顺序锁定候选键，写入后再排序（RETURNING 不保证顺序）。
+auto claimCommandsQuery(ruvia::db_repository<Operation> operations) {
+    auto pending = activeDeliveries(operations);
+    pending.select({ Operation::column<"id">("o").select() })
+        .and_where(pendingDelivery())
+        .and_where(Operation::column<"deadline">("o").to_expr() > ruvia::db_expr::now())
         .order_by(Operation::column<"created_at">("o").asc())
         .add_order_by(Operation::column<"id">("o").asc())
         .lock({ .mode_ = ruvia::db_row_lock::update, .skip_locked_ = true })
         .limit(16);
-    return builder;
-}
 
-auto claimOperationsUpdate(ruvia::db_transaction& tx, const ClaimedAttempts& claimed) {
-    std::vector<std::string_view> ids;
-    ids.reserve(claimed.size());
-    for (const auto& row : claimed) {
-        ids.push_back(row.get<"operation_id">());
-    }
-    auto attempts = tx.repository<Attempt>().update_builder();
-    attempts.set(Attempt::column<"claimed_at">().set_now())
-        .where(Attempt::column<"operation_id">().in(ids))
-        .returning({ Attempt::column<"operation_id">().select() });
-
-    auto operations = tx.repository<Operation>().update_builder("o");
-    operations.with("claimed", attempts.query()).set(Operation::column<"status">().set("DISPATCHING"));
-    ruvia::pg_write_query_builder(operations)
-        .update_from_cte("claimed")
+    auto claim = operations.update_builder("o");
+    claim.set(Operation::column<"claimed_at">().set_now())
+        .set(Operation::column<"status">().set("DISPATCHING"));
+    ruvia::pg_write_query_builder(claim)
+        .update_from_cte("pending")
         .builder()
-        .where(Operation::column<"id">("o").to_expr() == ruvia::db_expr::table_column("claimed", "operation_id"));
-    return operations;
+        .where(Operation::column<"id">("o") == Operation::column<"id">("pending"))
+        .returning({
+            Operation::column<"id">("o").select(),
+            Operation::column<"created_at">("o").select(),
+            Operation::column<"queue_key">("o").select(),
+            Operation::column<"queue_kind">("o").select(),
+            Operation::column<"payload">("o").select(),
+            Operation::column<"node_id">("o").select(),
+            Operation::column<"max_length">("o").select(),
+        });
+
+    auto result = operations.query_builder("claimed");
+    result.with("pending", pending).with("claimed", claim).from_cte("claimed").select({
+                                                                                          { "id", Operation::column<"id">("claimed").to_expr().cast(Type::text) },
+                                                                                          Operation::column<"queue_key">("claimed").select(),
+                                                                                          Operation::column<"queue_kind">("claimed").select(),
+                                                                                          { "payload", Operation::column<"payload">("claimed").to_expr().cast(Type::text) },
+                                                                                          Operation::column<"node_id">("claimed").coalesce_text(),
+                                                                                          Operation::column<"max_length">("claimed").select(),
+                                                                                      })
+        .order_by(Operation::column<"created_at">("claimed").asc())
+        .add_order_by(Operation::column<"id">("claimed").asc());
+    return result;
 }
 
-auto outcomeOperationsUpdate(ruvia::db_transaction& update, const std::vector<DispatchOutcome>& outcomes) {
+auto outcomeOperationsUpdate(ruvia::db_repository<Operation> operations, const std::vector<DispatchOutcome>& outcomes) {
     ruvia::db_query incoming;
     for (const auto& outcome : outcomes) {
         incoming.values({
@@ -104,37 +105,33 @@ auto outcomeOperationsUpdate(ruvia::db_transaction& update, const std::vector<Di
     }
     const std::array<ruvia::borrowed_text, 3> columns{ { "id", "status", "reason" } };
     const auto status = ruvia::db_expr::table_column("incoming", "status");
-    const auto completed = ruvia::db_expr::case_when({ { status == ruvia::db_expr::value("AWAITING_RESULT"), ruvia::db_expr::null() } }, ruvia::db_expr::now());
-    auto builder = update.repository<Operation>().update_builder("o");
+    const auto published = status == ruvia::db_expr::value("AWAITING_RESULT");
+    const auto dispatching = Operation::column<"status">("o") == "DISPATCHING";
+    // Redis 入队与记录结果之间可能已有回执或超时。此时只补投递时间，不覆盖终态。
+    auto builder = operations.update_builder("o");
     builder.with("incoming", incoming, { .columns_ = columns })
-        .set(Operation::column<"status">().set(status))
-        .set(Operation::column<"reason">().set(ruvia::db_expr::table_column("incoming", "reason")))
-        .set(Operation::column<"completed_at">().set(completed));
+        .set(Operation::column<"status">().set(ruvia::db_expr::case_when({ { dispatching, status } }, Operation::column<"status">("o").to_expr())))
+        .set(Operation::column<"reason">().set(ruvia::db_expr::case_when({ { dispatching, ruvia::db_expr::table_column("incoming", "reason") } }, Operation::column<"reason">("o").to_expr())))
+        .set(Operation::column<"completed_at">().set(ruvia::db_expr::case_when({ { published, Operation::column<"completed_at">("o").to_expr() } }, ruvia::db_expr::now())))
+        .set(Operation::column<"dispatched_at">().set(ruvia::db_expr::case_when({ { published, ruvia::db_expr::now() } }, Operation::column<"dispatched_at">("o").to_expr())));
     ruvia::pg_write_query_builder(builder)
         .update_from_cte("incoming")
         .builder()
         .where(Operation::column<"id">("o").to_expr() == ruvia::db_expr::table_column("incoming", "id"))
-        .and_where(Operation::column<"status">("o") == "DISPATCHING");
+        .and_where(dispatching || published);
     return builder;
 }
 
-auto dispatchedAttemptsUpdate(ruvia::db_transaction& update, const std::vector<std::string_view>& publishedOpIds) {
-    auto dispatchedBuilder = update.repository<Attempt>().update_builder();
-    dispatchedBuilder
-        .set(Attempt::column<"dispatched_at">().set_now())
-        .and_where(Attempt::column<"operation_id">().in(publishedOpIds));
-    return dispatchedBuilder;
-}
-
 auto overdueOperationsUpdate(ruvia::db_transaction& expiry) {
-    // 与认领一样锁定两行，避免等待并发认领后用旧 claimed_at 把已下发的命令判作拒绝。
-    auto due = activeAttemptsQuery(expiry.repository<Attempt>());
-    due.select({ Attempt::column<"operation_id">("a").select(), Attempt::column<"claimed_at">("a").select() })
-        .and_where(Attempt::column<"deadline">("a").to_expr() <= ruvia::db_expr::now())
+    auto due = activeDeliveries(expiry.repository<Operation>());
+    due.select({ Operation::column<"id">("o").select(), Operation::column<"claimed_at">("o").select() })
+        .and_where(Operation::column<"deadline">("o").to_expr() <= ruvia::db_expr::now())
+        .order_by(Operation::column<"deadline">("o").asc())
+        .add_order_by(Operation::column<"id">("o").asc())
         .lock({ .mode_ = ruvia::db_row_lock::update, .skip_locked_ = true })
         .limit(256);
 
-    const auto unclaimed = Attempt::column<"claimed_at">("due").is_null();
+    const auto unclaimed = Operation::column<"claimed_at">("due").is_null();
     const auto status = ruvia::db_expr::case_when({ { unclaimed, ruvia::db_expr::value(CommandDispatcher::expiredState(false)) } }, ruvia::db_expr::value(CommandDispatcher::expiredState(true)));
     const auto reason = ruvia::db_expr::case_when({ { unclaimed, ruvia::db_expr::value("dispatch_deadline_expired") } }, ruvia::db_expr::value("result_not_confirmed"));
     auto builder = expiry.repository<Operation>().update_builder("o");
@@ -144,28 +141,12 @@ auto overdueOperationsUpdate(ruvia::db_transaction& expiry) {
     ruvia::pg_write_query_builder(builder)
         .update_from(due, "due")
         .builder()
-        .where(Operation::column<"id">("o") == Attempt::column<"operation_id">("due"))
+        .where(Operation::column<"id">("o") == Operation::column<"id">("due"))
         .returning({ { "id", Operation::column<"id">("o").to_expr().cast(Type::text) } });
     return builder;
 }
 
-ruvia::task<ClaimedAttempts> claimPendingAttempts(ruvia::web_worker_context& context) {
-    auto attempts = co_await db(context).in_transaction([](ruvia::db_transaction& tx) -> ruvia::task<ClaimedAttempts> {
-        auto pendingBuilder = pendingAttemptsQuery(tx);
-        auto claimed = co_await pendingBuilder.get_many();
-        if (!claimed.empty()) {
-            auto operationBuilder = claimOperationsUpdate(tx, claimed);
-            (void)co_await operationBuilder.execute();
-        }
-        co_return claimed;
-    });
-    if (!attempts.empty()) {
-        co_await service::live::notifyOutboxIfWorker(context);
-    }
-    co_return attempts;
-}
-
-ruvia::task<std::vector<DispatchOutcome>> deliverClaimedAttempts(ruvia::web_worker_context& context, const ClaimedAttempts& claimed) {
+ruvia::task<std::vector<DispatchOutcome>> deliverClaimedCommands(ruvia::web_worker_context& context, const ClaimedCommands& claimed) {
     std::vector<DispatchOutcome> outcomes;
     outcomes.reserve(claimed.size());
     for (const auto& row : claimed) {
@@ -178,7 +159,7 @@ ruvia::task<std::vector<DispatchOutcome>> deliverClaimedAttempts(ruvia::web_work
             }
             auto& values = payload.value();
             PendingDispatch item;
-            item.task.messageId = row.get<"operation_id">();
+            item.task.messageId = row.get<"id">();
             const bool list = row.get<"queue_kind">() == "list";
             if (list) {
                 if (values.size() != 1) {
@@ -206,38 +187,35 @@ ruvia::task<std::vector<DispatchOutcome>> deliverClaimedAttempts(ruvia::web_work
         // occur after Redis committed the enqueue, so the outcome must stay unknown.
         const std::string_view next = published ? "AWAITING_RESULT" : failure == "queue_capacity_exceeded" ? "REJECTED"
                                                                                                            : "UNKNOWN";
-        outcomes.push_back({ row.get<"operation_id">(), row.get<"node_id">(), next, std::move(failure), published });
+        outcomes.push_back({ row.get<"id">(), row.get<"node_id">(), next, std::move(failure), published });
     }
     co_return outcomes;
 }
 
 ruvia::task<void> persistDispatchOutcomes(ruvia::web_worker_context& context, const std::vector<DispatchOutcome>& outcomes) {
-    std::vector<std::string_view> publishedOpIds;
     std::vector<std::string_view> unpublishedOpIds;
-    publishedOpIds.reserve(outcomes.size());
     for (const auto& outcome : outcomes) {
-        (outcome.published ? publishedOpIds : unpublishedOpIds).push_back(outcome.id);
+        if (!outcome.published) {
+            unpublishedOpIds.push_back(outcome.id);
+        }
     }
-    co_await db(context).in_transaction([&](ruvia::db_transaction& update) -> ruvia::task<void> {
-        auto outcomeBuilder = outcomeOperationsUpdate(update, outcomes);
-        if (unpublishedOpIds.empty()) {
-            (void)co_await outcomeBuilder.execute();
-        } else {
-            // 结果或超时可能先提交；只为本次确实改变了状态的命令写终态事件。
+    if (unpublishedOpIds.empty()) {
+        auto outcomeBuilder = outcomeOperationsUpdate(db(context).repository<Operation>(), outcomes);
+        (void)co_await outcomeBuilder.execute();
+    } else {
+        co_await db(context).in_transaction([&](ruvia::db_transaction& update) -> ruvia::task<void> {
+            auto outcomeBuilder = outcomeOperationsUpdate(update.repository<Operation>(), outcomes);
+            // 只为本次确实改变了状态的命令写终态事件。
             outcomeBuilder.returning({ { "id", Operation::column<"id">("o").to_expr().cast(Type::text) } });
             const auto changed = co_await outcomeBuilder.get_scalars<std::string>();
             std::erase_if(unpublishedOpIds, [&changed](std::string_view id) {
                 return std::ranges::find(changed, id) == changed.end();
             });
-        }
-        if (!publishedOpIds.empty()) {
-            auto dispatchedBuilder = dispatchedAttemptsUpdate(update, publishedOpIds);
-            (void)co_await dispatchedBuilder.execute();
-        }
-        if (!unpublishedOpIds.empty()) {
-            co_await appendUpdatedEvents(update, context.worker_state<common::UuidV7State>(), unpublishedOpIds);
-        }
-    });
+            if (!unpublishedOpIds.empty()) {
+                co_await appendUpdatedEvents(update, context.worker_state<common::UuidV7State>(), unpublishedOpIds);
+            }
+        });
+    }
     co_await service::live::notifyOutboxIfWorker(context);
     for (const auto& outcomeItem : outcomes) {
         if (outcomeItem.published && !outcomeItem.nodeId.empty()) {
@@ -264,13 +242,13 @@ ruvia::task<void> expireOverdue(ruvia::web_worker_context& context) {
 
 auto dispatchDelayQuery(ruvia::web_worker_context& context) {
     // 有待认领命令时 EXISTS 命中即返回；否则只按最近截止唤醒，无在途命令时只等通知。
-    const auto attempts = db(context).repository<Attempt>();
-    auto pending = activeAttemptsQuery(attempts);
-    pending.select({ Attempt::column<"operation_id">("a").select() }).and_where(pendingAttempt());
-    auto nearest = activeAttemptsQuery(attempts);
-    nearest.select({ Attempt::column<"deadline">("a").select() }).order_by(Attempt::column<"deadline">("a").asc()).limit(1);
+    const auto operations = db(context).repository<Operation>();
+    auto pending = activeDeliveries(operations);
+    pending.select({ Operation::column<"id">("o").select() }).and_where(pendingDelivery());
+    auto nearest = activeDeliveries(operations);
+    nearest.select({ Operation::column<"deadline">("o").select() }).order_by(Operation::column<"deadline">("o").asc()).limit(1);
     const auto delayMs = ruvia::pg_expr::extract(ruvia::pg_date_part::epoch, nearest.subquery() - ruvia::pg_expr::clock_timestamp()) * 1000;
-    auto builder = attempts.query_builder();
+    auto builder = operations.query_builder();
     builder.from_nothing().select(ruvia::db_expr::case_when({ { pending.exists(), ruvia::db_expr::value(0).cast(Type::big_int) } }, ruvia::db_expr::call("ceil", { delayMs }).cast(Type::big_int)), "delay");
     return builder;
 }
@@ -332,9 +310,11 @@ ruvia::task<bool> CommandDispatcher::enqueue(const ruvia::redis_executor& redis,
 // Claim is committed BEFORE touching the physical delivery path. A crashed or ambiguous
 // attempt is never replayed automatically: old EdgeNode cannot promise durable deduplication.
 ruvia::task<std::optional<std::chrono::milliseconds>> CommandDispatcher::dispatch(ruvia::web_worker_context& context) {
-    const auto claimed = co_await claimPendingAttempts(context);
+    auto claim = claimCommandsQuery(db(context).repository<Operation>());
+    const auto claimed = co_await claim.get_many<persistence::ClaimedCommand>();
     if (!claimed.empty()) {
-        const auto outcomes = co_await deliverClaimedAttempts(context, claimed);
+        co_await service::live::notifyOutboxIfWorker(context);
+        const auto outcomes = co_await deliverClaimedCommands(context, claimed);
         co_await persistDispatchOutcomes(context, outcomes);
     }
     co_await expireOverdue(context);

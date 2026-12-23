@@ -24,7 +24,8 @@ class OutboxProcessor {
 
     enum class Lane : std::int32_t { Business,
                                      Refresh,
-                                     Vpn };
+                                     Vpn,
+                                     Offline };
 
     ruvia::task<std::optional<Clock::time_point>> nextAvailable(ruvia::web_worker_context& context, Lane lane);
     ruvia::task<bool> dispatch(ruvia::web_worker_context& context, Lane lane, ruvia::stop_token stop);
@@ -33,9 +34,8 @@ class OutboxProcessor {
     ruvia::task<void> retireDiagnostics(ruvia::web_worker_context& context);
     [[nodiscard]] std::optional<Clock::time_point> nextAgeAlert() const;
     void updateAgeAlert();
-    enum class ReceiptKind { Outbox,
-                             Alert };
-    ruvia::task<Clock::time_point> cleanupReceipts(ruvia::web_worker_context& context, ReceiptKind kind);
+    ruvia::task<Clock::time_point> cleanupReceipts(ruvia::web_worker_context& context);
+    static ruvia::task<std::optional<Clock::time_point>> checkOffline(ruvia::web_worker_context& context, ruvia::stop_token stop);
     void updateAlert(std::string name, std::int64_t value, std::int64_t threshold);
 
     observability::RuntimeDiagnostics& observability_;

@@ -71,7 +71,6 @@ class SessionRuntime final {
     ruvia::task<void> finishCommand(std::string_view commandId, bool success, std::string_view reason);
     ruvia::task<void> failUndeliverable(std::string_view stream, std::string_view entryId, const message::ProtocolTask& task, std::string_view reason);
     ruvia::task<void> failPendingForConnection(std::string_view connectionId, std::string_view reason);
-    ruvia::task<void> expireDerived(std::string deviceId, std::string connectionId, std::optional<std::uint64_t> revision);
     ruvia::task<void> protocolDue(std::string connectionId, std::uint64_t token);
 
     ruvia::redis_executor redis_;
@@ -87,7 +86,7 @@ class SessionRuntime final {
     RouteRegistry routes_;
     CollectorPacketProcessor packets_;
     CollectorCommandProcessor commands_;
-    CollectorDerivedProcessor derived_;
+    CollectorSampleProcessor samples_;
     IngressQueue ingress_;
     SessionDeadlines deadlines_;
     std::map<std::string, EgressLogContext, std::less<>> debugPendingSends_;

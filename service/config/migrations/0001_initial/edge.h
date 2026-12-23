@@ -57,9 +57,10 @@ CREATE UNIQUE INDEX idx_edge_node_platform_imei ON public.edge_node (platform_id
 CREATE INDEX idx_edge_node_sort_order ON public.edge_node (sort_order, created_at DESC, id);
 CREATE INDEX idx_edge_node_status_seen ON public.edge_node (enrollment_status, last_seen_at DESC);
 
-CREATE TABLE public.edge_node_interface (
+CREATE TABLE public.edge_node_resource (
     node_id uuid NOT NULL REFERENCES public.edge_node(id) ON DELETE CASCADE,
-    name varchar(32) NOT NULL,
+    kind varchar(12) NOT NULL,
+    resource_key varchar(96) NOT NULL,
     display_name varchar(64) NOT NULL DEFAULT '',
     mac varchar(17),
     is_up boolean NOT NULL DEFAULT false,
@@ -68,39 +69,25 @@ CREATE TABLE public.edge_node_interface (
     prefix_length integer,
     gateway varchar(15),
     bridge_ports jsonb NOT NULL DEFAULT '[]',
-    updated_at timestamptz NOT NULL DEFAULT now(),
-    PRIMARY KEY (node_id, name),
-    CHECK (jsonb_typeof(bridge_ports) = 'array'),
-    CHECK (prefix_length BETWEEN 0 AND 32)
-);
-
-CREATE TABLE public.edge_node_network (
-    node_id uuid NOT NULL REFERENCES public.edge_node(id) ON DELETE CASCADE,
-    name varchar(32) NOT NULL,
-    address_mode varchar(12) NOT NULL,
+    address_mode varchar(12),
     device varchar(32) NOT NULL DEFAULT '',
-    is_up boolean NOT NULL DEFAULT false,
-    is_bridge boolean NOT NULL DEFAULT false,
-    ipv4 varchar(15),
-    prefix_length integer,
-    gateway varchar(15),
-    bridge_ports jsonb NOT NULL DEFAULT '[]',
-    updated_at timestamptz NOT NULL DEFAULT now(),
     dhcp_server boolean,
-    PRIMARY KEY (node_id, name),
-    CHECK (address_mode IN ('dhcp', 'static', 'none')),
-    CHECK (jsonb_typeof(bridge_ports) = 'array'),
-    CHECK (prefix_length BETWEEN 0 AND 32)
-);
-
-CREATE TABLE public.edge_node_serial (
-    node_id uuid NOT NULL REFERENCES public.edge_node(id) ON DELETE CASCADE,
-    path varchar(96) NOT NULL,
-    display_name varchar(64) NOT NULL DEFAULT '',
     available boolean NOT NULL DEFAULT false,
     rs485 boolean NOT NULL DEFAULT false,
     updated_at timestamptz NOT NULL DEFAULT now(),
-    PRIMARY KEY (node_id, path)
+    PRIMARY KEY (node_id, kind, resource_key),
+    CHECK (kind IN ('interface', 'network', 'serial')),
+    CHECK (resource_key <> '' AND (kind = 'serial' OR char_length(resource_key) <= 32)),
+    CHECK (jsonb_typeof(bridge_ports) = 'array'),
+    CHECK (prefix_length BETWEEN 0 AND 32),
+    CHECK (kind = 'interface' OR mac IS NULL),
+    CHECK ((kind = 'network') = (address_mode IS NOT NULL)),
+    CHECK (address_mode IN ('dhcp', 'static', 'none')),
+    CHECK (kind = 'network' OR (device = '' AND dhcp_server IS NULL)),
+    CHECK (kind <> 'network' OR display_name = ''),
+    CHECK (kind = 'serial' OR (NOT available AND NOT rs485)),
+    CHECK (kind <> 'serial' OR (NOT is_up AND NOT is_bridge AND ipv4 IS NULL
+        AND prefix_length IS NULL AND gateway IS NULL AND bridge_ports = '[]'::jsonb))
 );
 
 CREATE TABLE public.edge_dtu (

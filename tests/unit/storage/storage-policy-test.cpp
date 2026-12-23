@@ -60,9 +60,9 @@ int main() {
         storage::DeviceDataStoragePolicy defaults;
         storage::validateDeviceDataStoragePolicy(defaults);
         require(defaults.compressionEnabled, "compression must default to enabled");
-        require(defaults.chunkIntervalHours == 168, "device_data chunks must default to seven days");
-        require(defaults.compressionAfterHours == 168, "device_data compression must default to seven days");
-        require(defaults.mutableWindowHours == 48, "device_data mutable window must default to two days");
+        require(defaults.chunkIntervalHours == 168, "history chunks must default to seven days");
+        require(defaults.compressionAfterHours == 168, "history compression must default to seven days");
+        require(defaults.mutableWindowHours == 48, "history mutable window must default to two days");
 
         require(storage::parseStoragePolicyFlag("flag", "ON"), "case-insensitive true flag parsing failed");
         require(!storage::parseStoragePolicyFlag("flag", "false"), "false flag parsing failed");
@@ -92,7 +92,7 @@ int main() {
         require(enabled.starts_with("DO "), "storage policy operations must compile into one transaction");
         require(enabled.find("remove_compression_policy") != std::string::npos, "policy replacement must remove the previous job");
         require(enabled.find("set_chunk_time_interval") != std::string::npos, "configured chunk interval was not rendered");
-        require(enabled.find("device_data_acquisition") != std::string::npos, "storage policy must also cover device_data_acquisition");
+        require(enabled.find("telemetry_frame") != std::string::npos, "storage policy must cover acquisition history");
         require(enabled.find("make_interval") != std::string::npos && enabled.find("168") != std::string::npos, "configured policy intervals were not rendered");
         require(enabled.find("add_compression_policy") != std::string::npos, "enabled policy must add the compression job");
         require(enabled.find(storage::kSchemaMigrationTable) == std::string::npos, "storage policy must not touch schema migration history");

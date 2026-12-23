@@ -50,7 +50,6 @@
 #include "service/common/telemetry/telemetry.message.h"
 #include "service/common/types/uuid.h"
 #include "service/common/worker/identity.h"
-#include "service/features/alert/alert.processor.h"
 #include "service/features/collector/collector.processor.h"
 #include "service/features/collector/collector.protocol.h"
 #include "service/features/collector/command/command.processor.h"
@@ -95,40 +94,12 @@
 #include "service/utils/hex.h"
 #include "service/utils/number.h"
 
-#include "tests/fixtures/redis/redis_reply.fixture.h"
 #include "tests/fixtures/redis/redis_server.fixture.h"
 
 namespace collector = service::collector;
 
 namespace {
 inline const service::message::RedisChannelScope kChannels{ 0 };
-
-template <typename Result>
-Result runTask(ruvia::task<Result> task) {
-    ruvia::worker_pool pool({ .loop_count_ = 1 });
-    pool.start();
-    auto completion = pool.loop(0).submit(std::move(task)).take_value();
-    if constexpr (std::is_void_v<Result>) {
-        std::move(completion).take_value();
-        pool.request_stop();
-        pool.join();
-    } else {
-        auto result = std::move(completion).take_value();
-        pool.request_stop();
-        pool.join();
-        return result;
-    }
-}
-
-struct FailingLatestPipeline {
-    ruvia::redis_value error = test::redisError("injected latest projection failure");
-
-    ruvia::task<std::vector<ruvia::redis_value>> exec() && {
-        std::vector<ruvia::redis_value> replies;
-        replies.push_back(std::move(error));
-        co_return replies;
-    }
-};
 
 void require(bool condition, std::string_view message) {
     if (!condition) {
@@ -2184,32 +2155,20 @@ void testSessionDeadlines() {
                 deadlines.schedule(id, token, std::chrono::milliseconds(0));
             }
             co_return;
-        },
-        [&](std::string device, std::string id, std::uint64_t revision) -> ruvia::task<void> {
-            events.push_back(device + "/" + id + std::to_string(revision));
-            co_return;
         }
     );
-    const auto now = service::message::utcNowMilliseconds();
     deadlines.schedule("live", 1, std::chrono::hours(1));
     deadlines.schedule("live", 1, std::chrono::milliseconds(0));
     deadlines.schedule("closed", 2, std::chrono::milliseconds(0));
-    deadlines.scheduleDerived("d", "old", 2, now);
-    deadlines.scheduleDerived("d", "closed", 3, now);
-    deadlines.refresh("old");
     deadlines.disconnect("closed");
-    deadlines.scheduleDerived("gone", "refresh", 4, now);
-    deadlines.refresh("refresh");
-    deadlines.scheduleDerived("cancelled", "live", 5, now);
-    deadlines.scheduleDerived("cancelled", "live", 5, std::nullopt);
+    deadlines.schedule("cancelled", 3, std::chrono::milliseconds(0));
+    deadlines.cancel("cancelled", 3);
     fixture.io.run_for(std::chrono::milliseconds(100));
-    require(std::ranges::count(events, "live1") == 2 && std::ranges::count(events, "d/closed3") == 1 && events.size() == 3, "refresh, disconnect or a reentrant deadline lost the current generation");
+    require(std::ranges::count(events, "live1") == 2 && events.size() == 2, "cancel, disconnect or a reentrant deadline lost the current generation");
     require(fixture.scheduler.size() == 0, "consumed or replaced deadlines retained callbacks");
     deadlines.schedule("live", 6, std::chrono::milliseconds(0));
-    deadlines.scheduleDerived("pending", "live", 6, now);
     deadlines.stop();
     deadlines.schedule("late", 7, std::chrono::milliseconds(0));
-    deadlines.scheduleDerived("late", "live", 7, now);
     require(fixture.scheduler.size() == 0, "stop retained pending work or admitted a late reschedule");
     fixture.stop();
 }
@@ -2286,8 +2245,7 @@ ruvia::task<void> verifyConnectionLanes(ruvia::event_loop_ref loop) {
         events.emplace_back("timeout");
         (void)engine.deadline(id, token);
         co_return;
-    },
-                      collector::SessionDeadlines::DerivedDue{});
+    });
     const auto actions = engine.connected(info);
     const auto response = modbusReadResponseForRequest(first(actions, collector::ProtocolActionKind::Send).bytes, true);
     const auto token = first(actions, collector::ProtocolActionKind::ScheduleDeadline).deadlineToken;
@@ -3025,16 +2983,6 @@ void testEdgeSessionOwnership() {
     require(!service::edge::session_state::parse("22|1|bad-instance").has_value(), "invalid owner instance was accepted");
 }
 
-void testLatestProjectionRejectsRedisErrors() {
-    bool rejected = false;
-    try {
-        runTask(service::telemetry::latest::executeProjectionPipeline(FailingLatestPipeline{}, "test latest projection"));
-    } catch (const std::runtime_error&) {
-        rejected = true;
-    }
-    require(rejected, "latest-value projection ignored a Redis pipeline error");
-}
-
 void testEventPublicationNotifiesConsumers() {
     runRedisTest([](const ruvia::redis_executor& redis) -> ruvia::task<void> {
         const auto stream = service::message::access::stream::event();
@@ -3068,20 +3016,6 @@ void testEventPublicationNotifiesConsumers() {
         (void)co_await redis.publish(inputChannel, "event-barrier");
         co_await expectPubSub(input, inputChannel, "event-barrier");
         require(redisInteger(co_await redisCommand(redis, { "XLEN", stream })) == 1, "idempotent replay duplicated an event");
-    });
-}
-
-void testAlertScheduleSkipsInvalidStoredDuration() {
-    runRedisTest([](const ruvia::redis_executor& redis) -> ruvia::task<void> {
-        (void)co_await redisCommand(redis, { "HSET", service::alert::metadata::offlineDurationKey("device-1"), "invalid-rule", "not-a-duration", "valid-rule", "1000" });
-        service::message::ParsedDeviceMessage message;
-        message.deviceId = "device-1";
-        message.deviceCode = "D1";
-        message.observedAtMs = 1700000000000;
-        co_await service::alert::metadata::schedule(redis, kChannels, std::vector{ message });
-        const auto deadlines = service::alert::metadata::offlineDeadlinesKey();
-        const auto validRuleDeadline = co_await redisCommand(redis, { "ZSCORE", deadlines, "valid-rule" });
-        require((co_await redisCommand(redis, { "ZSCORE", deadlines, "invalid-rule" })).kind() == ruvia::redis_value::kind_type::null && validRuleDeadline.string() == "1700000001000" && redisInteger(co_await redisCommand(redis, { "ZCARD", deadlines })) == 1, "alert scheduling did not skip invalid duration while retaining the valid rule");
     });
 }
 
@@ -3232,7 +3166,7 @@ void testPacketLog() {
         const collector::ProtocolSessionRefresh refresh{ .connectionId = info.connectionId, .startedActions = { first }, .retiredEpoch = retiredEpoch, .sessionEpoch = info.sessionEpoch };
         co_await routes.refresh(refresh);
         require(!(co_await routes.bind(second, ingress.sessionEpoch)), "a late action registered an old device in the new session");
-        co_await routes.disconnect(info.connectionId, ingress.sessionEpoch, "late_disconnect");
+        co_await routes.disconnect(info.connectionId, ingress.sessionEpoch);
         packets.ingressRejected(ingress);
         ingress.sessionEpoch = info.sessionEpoch;
         ingress.remoteAddress = info.remoteAddress;
@@ -3253,7 +3187,7 @@ void testPacketLog() {
             rejected = true;
         }
         require(rejected && routes.index().deviceCodes(info.connectionId, info.sessionEpoch) == first.deviceCode, "unconfirmed registration appeared in the diagnostic bindings");
-        co_await routes.disconnect(info.connectionId, info.sessionEpoch, "closed");
+        co_await routes.disconnect(info.connectionId, info.sessionEpoch);
         require(redisInteger(co_await redisCommand(redis, { "EXISTS", key })) == 0 && !routes.index().bindings(info.connectionId, info.sessionEpoch), "disconnect did not remove the current device by ID");
         packetLog::shutdown();
         require(!packetLog::enabled(packetLog::Level::Error), "packet log stayed enabled after shutdown");
@@ -4387,13 +4321,7 @@ void testEdgeParsedMessageContract() {
     parsed.storageIntervalSeconds = 86400;
     streamMessage.fields = service::message::parsedFields(parsed);
     require(service::message::parsedFrom(streamMessage).storageIntervalSeconds == 86400, "parsed message lost its storage interval");
-    // Stream entries written before the field existed decode as unlimited.
-    auto legacy = streamMessage;
-    std::erase_if(legacy.fields, [](const auto& field) {
-        return field.name == "storage_interval_seconds";
-    });
-    require(service::message::parsedFrom(legacy).storageIntervalSeconds == 0, "legacy parsed message without a storage interval was not unlimited");
-    for (const auto* invalid : { "-1", "86401", "1.5", "x" }) {
+    for (const auto* invalid : { "", "-1", "86401", "1.5", "x" }) {
         auto rejected = streamMessage;
         for (auto& field : rejected.fields) {
             if (field.name == "storage_interval_seconds") {
@@ -4551,9 +4479,6 @@ int main() {
         run("freshness deadline wait", testFreshnessDeadlineWait);
         run("edge session ownership", testEdgeSessionOwnership);
         run("atomic event publication notifications", testEventPublicationNotifiesConsumers);
-        run("latest projection Redis errors", testLatestProjectionRejectsRedisErrors);
-        run("alert schedule invalid stored duration",
-            testAlertScheduleSkipsInvalidStoredDuration);
         run("decimal signs", testDecimalSigns);
         run("command value decimal parsing", testCommandValueDecimalParsing);
         run("external IO current unit", testExternalIoCurrentUnit);

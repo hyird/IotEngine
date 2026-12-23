@@ -21,7 +21,11 @@ BEGIN
         ids := ARRAY[''];
     ELSE
         owners := format('SELECT %I::text AS id FROM changed_rows', TG_ARGV[1]);
-        IF TG_OP = 'UPDATE' AND TG_ARGV[1] <> 'id' THEN
+        IF TG_OP = 'UPDATE' AND TG_TABLE_NAME = 'command_operation' THEN
+            owners := 'SELECT n.id::text FROM changed_rows n LEFT JOIN previous_rows o USING (id)
+                WHERE ROW(n.status,n.reason,n.actual_values,n.completed_at,n.device_id,n.device_code,n.protocol,n.created_at)
+                IS DISTINCT FROM ROW(o.status,o.reason,o.actual_values,o.completed_at,o.device_id,o.device_code,o.protocol,o.created_at)';
+        ELSIF TG_OP = 'UPDATE' AND TG_ARGV[1] <> 'id' THEN
             owners := owners || format(' UNION ALL SELECT %I::text FROM previous_rows', TG_ARGV[1]);
         END IF;
         EXECUTE format('SELECT array_agg(id) FROM (SELECT DISTINCT id FROM (%s) AS owners LIMIT )sql");
@@ -60,7 +64,7 @@ DECLARE
 BEGIN
     FOR source IN SELECT * FROM (VALUES
         ('alert_rule', 'alert-rule', 'id'),
-        ('alert_rule_template', 'alert-rule', NULL),
+        ('alert_template', 'alert-rule', NULL),
         ('command_operation', 'command', 'id'),
         ('device', 'device', 'id'),
         ('device_group', 'device-group', 'id'),
@@ -71,9 +75,7 @@ BEGIN
         ('edge_firmware', 'edge', NULL),
         ('edge_node', 'edge', 'id'),
         ('edge_node_group', 'edge-group', 'id'),
-        ('edge_node_interface', 'edge', 'node_id'),
-        ('edge_node_network', 'edge', 'node_id'),
-        ('edge_node_serial', 'edge', 'node_id'),
+        ('edge_node_resource', 'edge', 'node_id'),
         ('edge_task', NULL, NULL),
         ('gb28181_channel', 'gb28181', 'device_id'),
         ('gb28181_device', 'gb28181', 'id'),
@@ -82,9 +84,8 @@ BEGIN
         ('open_access_key', 'auth', NULL),
         ('open_access_key_device', 'auth', NULL),
         ('open_access_log', 'access', NULL),
-        ('open_alert_record', 'alert', 'id'),
-        ('open_mqtt', 'access', NULL),
-        ('open_webhook', 'access', NULL),
+        ('alert_record', 'alert', 'id'),
+        ('open_delivery_target', 'access', NULL),
         ('protocol_config', 'protocol', 'id'),
         ('sys_department', 'auth', NULL),
         ('sys_resource_grant', 'auth', NULL),
@@ -104,7 +105,7 @@ BEGIN
             CONTINUE WHEN operation = 'UPDATE' AND source.relation IN ('edge_node', 'sys_user', 'open_access_key');
             transition := CASE
                 WHEN operation = 'DELETE' THEN 'OLD TABLE AS changed_rows'
-                WHEN operation = 'UPDATE' AND source.owner_column <> 'id'
+                WHEN operation = 'UPDATE' AND (source.owner_column <> 'id' OR source.relation = 'command_operation')
                     THEN 'OLD TABLE AS previous_rows NEW TABLE AS changed_rows'
                 ELSE 'NEW TABLE AS changed_rows'
             END;

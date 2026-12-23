@@ -52,6 +52,10 @@ struct ParsedDeviceMessage {
     std::string sequence;
     std::string valuesJson;
     std::vector<std::vector<std::uint8_t>> rawPayloads;
+    // 仅带有派生定义的原始样本携带投影，禁止传输协议连接配置。
+    std::string derivedJson;
+    // 消费时用实时配置核对过期任务；本地裁决，不接受流中的标志。
+    bool derivedRevoked = false;
 };
 
 inline std::int64_t effectiveObservedAt(std::int64_t observedAtMs, std::int64_t occurredAtMs) noexcept {
@@ -100,33 +104,37 @@ inline ruvia::model_array<ruvia::model_string> rawPacketIds(const ParsedDeviceMe
 }
 
 inline std::vector<StreamField> parsedFields(const ParsedDeviceMessage& message) {
-    return { { "event_id", message.messageId },
-             { "acquisition_id", message.acquisitionId },
-             { "raw_packet_ids", ruvia::to_json(rawPacketIds(message)) },
-             { "event_type", "device.data.parsed" },
-             { "schema_version", std::string(kMessageSchemaVersion) },
-             { "aggregate_id", message.deviceId },
-             { "model_id", message.modelId },
-             { "event_kind", message.eventKind },
-             { "history_only", message.historyOnly ? "1" : "0" },
-             { "configuration_digest", message.configurationDigest },
-             { "configuration_epoch", std::to_string(message.configurationEpoch) },
-             { "message_id", message.messageId },
-             { "causation_id", message.causationId },
-             { "link_id", message.linkId },
-             { "device_id", message.deviceId },
-             { "device_code", message.deviceCode },
-             { "protocol", message.protocol },
-             { "connection_id", message.connectionId },
-             { "occurred_at_ms", std::to_string(message.occurredAtMs) },
-             { "observed_at_ms", std::to_string(message.observedAtMs) },
-             { "storage_policy", message.storagePolicy },
-             { "storage_interval_seconds", std::to_string(message.storageIntervalSeconds) },
-             { "online_window_ms", std::to_string(message.onlineWindowMs) },
-             { "source", message.source },
-             { "sequence", message.sequence },
-             { "values_json", message.valuesJson },
-             { "raw_payload_hex", rawPayloadsJson(message.rawPayloads) } };
+    std::vector<StreamField> fields{ { "event_id", message.messageId },
+                                     { "acquisition_id", message.acquisitionId },
+                                     { "raw_packet_ids", ruvia::to_json(rawPacketIds(message)) },
+                                     { "event_type", "device.data.parsed" },
+                                     { "schema_version", std::string(kMessageSchemaVersion) },
+                                     { "aggregate_id", message.deviceId },
+                                     { "model_id", message.modelId },
+                                     { "event_kind", message.eventKind },
+                                     { "history_only", message.historyOnly ? "1" : "0" },
+                                     { "configuration_digest", message.configurationDigest },
+                                     { "configuration_epoch", std::to_string(message.configurationEpoch) },
+                                     { "message_id", message.messageId },
+                                     { "causation_id", message.causationId },
+                                     { "link_id", message.linkId },
+                                     { "device_id", message.deviceId },
+                                     { "device_code", message.deviceCode },
+                                     { "protocol", message.protocol },
+                                     { "connection_id", message.connectionId },
+                                     { "occurred_at_ms", std::to_string(message.occurredAtMs) },
+                                     { "observed_at_ms", std::to_string(message.observedAtMs) },
+                                     { "storage_policy", message.storagePolicy },
+                                     { "storage_interval_seconds", std::to_string(message.storageIntervalSeconds) },
+                                     { "online_window_ms", std::to_string(message.onlineWindowMs) },
+                                     { "source", message.source },
+                                     { "sequence", message.sequence },
+                                     { "values_json", message.valuesJson },
+                                     { "raw_payload_hex", rawPayloadsJson(message.rawPayloads) } };
+    if (!message.derivedJson.empty()) {
+        fields.push_back({ "derived_json", message.derivedJson });
+    }
+    return fields;
 }
 
 inline ParsedDeviceMessage parsedFrom(const StreamMessage& message) {
@@ -158,10 +166,11 @@ inline ParsedDeviceMessage parsedFrom(const StreamMessage& message) {
         }
     }
     parsed.eventKind = message.get("event_kind").empty() ? "sample" : std::string(message.get("event_kind"));
-    if (parsed.eventKind != "sample" && parsed.eventKind != "image") {
+    if (parsed.eventKind != "sample" && parsed.eventKind != "image" && parsed.eventKind != "derived_expiry") {
         throw std::runtime_error("Invalid telemetry event kind");
     }
     parsed.configurationDigest = std::string(message.get("configuration_digest"));
+    parsed.derivedJson = message.get("derived_json");
     const auto configurationEpoch = message.get("configuration_epoch");
     if (!configurationEpoch.empty()) {
         parsed.configurationEpoch = integer("configuration_epoch");
@@ -189,13 +198,9 @@ inline ParsedDeviceMessage parsedFrom(const StreamMessage& message) {
     if (parsed.storagePolicy != "report" && parsed.storagePolicy != "change") {
         throw std::runtime_error("Invalid parsed packet storage policy");
     }
-    // 升级前写入流的条目没有该字段，按 0（不限）处理。
-    if (const auto interval = message.get("storage_interval_seconds"); !interval.empty()) {
-        const auto seconds = ruvia::parse_integer<std::int64_t>(interval);
-        if (!seconds || *seconds < 0 || *seconds > kStorageIntervalSecondsMaximum) {
-            throw std::runtime_error("Invalid parsed packet storage interval");
-        }
-        parsed.storageIntervalSeconds = *seconds;
+    parsed.storageIntervalSeconds = integer("storage_interval_seconds");
+    if (parsed.storageIntervalSeconds < 0 || parsed.storageIntervalSeconds > kStorageIntervalSecondsMaximum) {
+        throw std::runtime_error("Invalid parsed packet storage interval");
     }
     const auto onlineWindow = message.get("online_window_ms");
     if (!onlineWindow.empty()) {

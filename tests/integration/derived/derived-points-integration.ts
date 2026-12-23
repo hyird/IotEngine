@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
-import { apiBase, databaseUrl, redisUrl } from '../../fixtures/integration/architecture-fixture';
+import { apiBase, databaseUrl } from '../../fixtures/integration/architecture-fixture';
 import {
     ADMIN_USER_ID,
     issueAccessToken,
     until,
 } from '../../fixtures/integration/integration-helpers-fixture';
-const db = new Bun.SQL(databaseUrl),
-    redis = new Bun.RedisClient(redisUrl);
+
+const db = new Bun.SQL(databaseUrl);
 const uuid = () => crypto.randomUUID(),
     admin = ADMIN_USER_ID;
 const link = uuid(),
@@ -76,29 +76,21 @@ const server = Bun.listen<{ buffer: Buffer }>({
         close() {},
     },
 });
+type LivePoint = {
+    id: string;
+    group?: string;
+    dataType?: string;
+    visible: boolean;
+    value: string;
+    quality: string;
+    unit: string;
+};
+async function livePoints(id: string): Promise<LivePoint[]> {
+    return (await http('GET', `/v1/devices/${id}`)).elements;
+}
 const latest = async () => {
-    const latestAcquisition =
-        await db`SELECT acquisition_id FROM device_data WHERE device_id=${device} AND point_id=${derived} ORDER BY report_time DESC,acquisition_id DESC LIMIT 1`;
-    if (!latestAcquisition.length) return {};
-    const rows =
-        await db`SELECT point_id,unit,quality,value_int,value_double,value_bool,value_text FROM device_data WHERE device_id=${device} AND acquisition_id=${latestAcquisition[0].acquisition_id}`;
-    return Object.fromEntries(
-        rows.map((row: any) => [
-            row.point_id,
-            {
-                unit: row.unit,
-                quality: row.quality,
-                value:
-                    row.value_bool ??
-                    row.value_double ??
-                    (row.value_int !== null && row.value_int !== undefined
-                        ? Number(row.value_int)
-                        : row.value_text !== null && row.value_text !== undefined
-                          ? Number(row.value_text)
-                          : null),
-            },
-        ])
-    );
+    const [state] = await db`SELECT points FROM telemetry_state WHERE device_id=${device}`;
+    return state?.points ?? {};
 };
 try {
     const registers = [
@@ -204,7 +196,7 @@ try {
             points[average]?.value === 2500 &&
             points[extended]?.value === 87.33
         );
-    }, 'collector did not calculate initial derived values');
+    }, 'service did not calculate initial derived values');
     await until(async () => {
         const points = await latest();
         return (
@@ -216,28 +208,46 @@ try {
             points[overflow]?.value === null
         );
     }, 'typed outputs were not used by storage/downstream calculations');
-    const exact =
-        await db`SELECT (SELECT value_int::text FROM device_data WHERE device_id=${device} AND point_id=${signed64} ORDER BY report_time DESC,acquisition_id DESC LIMIT 1) AS signed,(SELECT value_text FROM device_data WHERE device_id=${device} AND point_id=${unsigned64} ORDER BY report_time DESC,acquisition_id DESC LIMIT 1) AS unsigned`;
-    assert.equal(exact[0].signed, '-9223372036854775808');
-    assert.equal(exact[0].unsigned, '18446744073709549568');
+    // Cast JSON numbers to text in PostgreSQL, before JavaScript can round them.
+    const [exact] = await db`SELECT points,
+        (points -> ${signed64}::text -> 'value')::text AS signed,
+        (points -> ${unsigned64}::text -> 'value')::text AS unsigned
+        FROM telemetry_frame WHERE device_id=${device} AND points ? ${derived}::text
+        ORDER BY report_time DESC,id DESC LIMIT 1`;
+    assert.equal(exact.signed, '-9223372036854775808');
+    assert.equal(exact.unsigned, '18446744073709549568');
+    assert.deepEqual(
+        [derived, average, extended, rounded, truncated, float32, chained, overflow].map(
+            (id) => exact.points[id].value
+        ),
+        [2500, 2500, 87.33, -2, -1, Math.fround(0.1), -20, null],
+        'historical frame must retain typed outputs and invalid values'
+    );
+    assert.equal(exact.points[overflow].quality, 'overflow');
     await http('PUT', `/v1/protocols/${model}`, { config });
-    await until(async () => {
-        const value = await redis.send('HGET', [`iot:v2:device:${device}:latest`, rounded]);
-        return value !== null && JSON.parse(String(value)).dataType === 'INT16';
-    }, 'device point metadata discarded the declared derived output type');
+    const configured = await livePoints(device);
+    assert.equal(configured.find((point) => point.id === rounded)?.dataType, 'INT16');
+    assert.equal(configured.find((point) => point.id === pressure)?.visible, false);
     unitMode = 1;
     await until(async () => {
         const points = await latest();
         return points[derived]?.value === 2.5 && points[derived]?.unit === 'MPa';
     }, 'value/unit snapshot did not change together');
-    const histories =
-        await db`SELECT DISTINCT unit FROM device_data WHERE device_id=${device} AND point_id=${derived}`;
+    const histories = await db`SELECT DISTINCT points -> ${derived}::text ->> 'unit' AS unit
+        FROM telemetry_frame WHERE device_id=${device} AND points ? ${derived}::text`;
     assert(
         histories.some((row) => row.unit === 'kPa') && histories.some((row) => row.unit === 'MPa'),
         'history lost per-sample units'
     );
-    const stateKeys = (await redis.send('KEYS', [`iot:derived:state:${device}:*`])) as string[];
-    assert.equal(stateKeys.length, 1, 'state not persisted in Redis');
+    const [checkpoint] = await db`SELECT derived->'state' AS state, derived_due_ms
+        FROM telemetry_state WHERE device_id=${device}`;
+    assert.equal(checkpoint.state.latest[derived].value, 2.5);
+    assert.equal(checkpoint.state.latest[derived].unit, 'MPa');
+    assert.equal(checkpoint.state.windows[average].samples.at(-1).value, 2500);
+    assert(Number(checkpoint.derived_due_ms) > checkpoint.state.latest[pressure].sample_time_ms);
+    const current = (await livePoints(device)).find((point) => point.id === derived);
+    assert.equal(Number(current?.value), 2.5);
+    assert.equal(current?.unit, 'MPa');
     silent = true;
     await until(async () => {
         const points = await latest();
@@ -245,24 +255,29 @@ try {
     }, 'no-sample expiration did not invalidate derived value');
     const expired = (await latest())[derived];
     assert.equal(expired.unit, '', 'invalid conditional unit was guessed');
+    const stale = (await livePoints(device)).find((point) => point.id === derived);
+    assert.equal(stale?.quality, 'stale');
+    assert.equal(stale?.value, '-');
+    assert.equal(stale?.unit, '', 'the live view must not substitute the configured default unit');
+    const [expiration] = await db`SELECT points -> ${derived}::text AS point
+        FROM telemetry_frame WHERE device_id=${device} AND points ? ${derived}::text
+        ORDER BY report_time DESC,id DESC LIMIT 1`;
+    assert.equal(expiration.point.quality, 'stale');
+    assert.equal(expiration.point.value, null);
+    assert.equal(expiration.point.unit, '');
     const movedConfig = {
         ...config,
         pointOrder: [average, mode, derived],
         derivedPoints: config.derivedPoints.map((point) => ({ ...point, group: '运行统计' })),
     };
     await http('PUT', `/v1/protocols/${model}`, { config: movedConfig });
-    await until(async () => {
-        const value = await redis.send('HGET', [`iot:v2:device:${device}:latest`, derived]);
-        return value !== null && JSON.parse(String(value)).group === '运行统计';
-    }, 'derived group edit did not refresh device metadata');
-    await until(async () => {
-        const points = await Promise.all(
-            [average, mode, derived, pressure].map(async (id) =>
-                JSON.parse(String(await redis.send('HGET', [`iot:v2:device:${device}:latest`, id])))
-            )
-        );
-        return points.every((point, index) => point.sort === index);
-    }, 'mixed native/derived pointOrder did not refresh metadata or append unlisted native points');
+    const reordered = await livePoints(device);
+    assert.equal(reordered.find((point) => point.id === derived)?.group, '运行统计');
+    assert.deepEqual(
+        reordered.map((point) => point.id),
+        [average, mode, derived, pressure, extended, ...typedPoints.map((point) => point.id)],
+        'mixed pointOrder must append unlisted native and derived points in source order'
+    );
     const slConfig = {
         storagePolicy: 'report',
         responseMode: 'M3',
@@ -310,46 +325,32 @@ try {
     await db`INSERT INTO protocol_config(id,name,protocol,config,created_by) VALUES(${slModel},${slModel},'SL651',${slConfig}::jsonb,${admin})`;
     await db`INSERT INTO link(id,name,protocol,endpoint,status,execution,created_by) VALUES(${slLink},${slLink},'SL651',${endpoint}::jsonb,'disabled','collector',${admin})`;
     await db`INSERT INTO device(id,name,link_id,protocol_config_id,protocol_params,created_by) VALUES(${slDevice},${slDevice},${slLink},${slModel},${{ device_code: '0000001234', target_id: target }}::jsonb,${admin})`;
-    // SQL fixtures bypass device APIs; a protocol save is the real projection trigger.
-    await http('PUT', `/v1/protocols/${slModel}`, { config: slConfig });
-    await until(async () => {
-        const values = await Promise.all(
-            [slFirst, slSecond, slDerived].map(
-                async (id) => await redis.send('HGET', [`iot:v2:device:${slDevice}:latest`, id])
-            )
-        );
-        return values.every(
-            (value, index) => value !== null && JSON.parse(String(value)).sort === index
-        );
-    }, 'legacy SL651 metadata did not preserve function element order');
+    assert.deepEqual(
+        (await livePoints(slDevice)).map((point) => point.id),
+        [slFirst, slSecond, slDerived],
+        'legacy SL651 metadata did not preserve function element order'
+    );
     await http('PUT', `/v1/protocols/${slModel}`, {
         config: { ...slConfig, pointOrder: [slDerived, slFunc] },
     });
-    await until(async () => {
-        const values = await Promise.all(
-            [slDerived, slFirst, slSecond].map(
-                async (id) => await redis.send('HGET', [`iot:v2:device:${slDevice}:latest`, id])
-            )
-        );
-        return values.every(
-            (value, index) => value !== null && JSON.parse(String(value)).sort === index
-        );
-    }, 'SL651 pointOrder must use function IDs and retain function element order');
+    assert.deepEqual(
+        (await livePoints(slDevice)).map((point) => point.id),
+        [slDerived, slFirst, slSecond],
+        'SL651 pointOrder must use function IDs and retain function element order'
+    );
     console.log(
-        'PASS real Modbus -> Redis calculation -> history: conditional units, averages, timer expiration and invalid quality'
+        'PASS real Modbus -> service calculation -> checkpoint, history and live view: conditional units, averages, timer expiration and invalid quality'
     );
 } catch (error) {
-    const keys = (await redis.send('KEYS', [`iot:derived:state:${device}:*`])) as string[];
     console.error(
         'Derived diagnostics',
         JSON.stringify(
             {
                 latest: await latest(),
                 history:
-                    await db`SELECT source,point_id,value_int,value_double,value_bool,value_text FROM device_data WHERE device_id=${device} ORDER BY report_time DESC LIMIT 10`,
-                states: await Promise.all(
-                    keys.map(async (key) => JSON.parse((await redis.get(key)) ?? '{}').latest)
-                ),
+                    await db`SELECT source,points::text FROM telemetry_frame WHERE device_id=${device} ORDER BY report_time DESC LIMIT 10`,
+                checkpoint:
+                    await db`SELECT derived,derived_due_ms FROM telemetry_state WHERE device_id=${device}`,
             },
             null,
             2
@@ -365,6 +366,5 @@ try {
     await db`UPDATE protocol_config SET deleted_at=NOW(),updated_at=NOW() WHERE id=${slModel}`;
     await db`UPDATE link SET deleted_at=NOW(),updated_at=NOW() WHERE id=${link}`;
     await db`UPDATE protocol_config SET deleted_at=NOW(),updated_at=NOW() WHERE id=${model}`;
-    redis.close();
     await db.close();
 }

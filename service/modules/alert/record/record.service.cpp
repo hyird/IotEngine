@@ -29,7 +29,7 @@ namespace {
 
 using service::middleware::LiveCollection;
 using Type = ruvia::db_data_type;
-using Record = entities::OpenAlertRecordEntity;
+using Record = entities::AlertRecordEntity;
 using Rule = entities::AlertRuleEntity;
 using Device = service::device::entities::DeviceEntity;
 

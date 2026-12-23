@@ -16,6 +16,4 @@ RUVIA_DB_ENTITY(OutboxCountEntity, "outbox_count", RUVIA_DB_COLUMN(stripe, std::
 
 RUVIA_DB_PROJECTION(OutboxMetrics, RUVIA_DB_COLUMN(pending, std::int64_t), RUVIA_DB_COLUMN(dead_lettered, std::int64_t), RUVIA_DB_COLUMN(oldest_at_ms, std::int64_t));
 
-RUVIA_DB_ENTITY(OutboxConsumerReceiptEntity, "outbox_consumer_receipt", RUVIA_DB_COLUMN(consumer_name, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::varchar, .primary_key_ = true, .length_ = 150 }), RUVIA_DB_COLUMN(event_id, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::uuid, .primary_key_ = true }), RUVIA_DB_COLUMN(processed_at, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::timestamp_tz, .default_expression_ = ruvia::fixed_string{ "now()" } }));
-
 } // namespace service::messaging::persistence

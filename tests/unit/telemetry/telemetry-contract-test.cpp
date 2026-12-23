@@ -1,5 +1,6 @@
 #include <cstdint>
 #include <iostream>
+#include <memory>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
@@ -19,27 +20,32 @@ void require(bool value, const char* message) {
 
 void testLatestPoints() {
     namespace telemetry = service::message::telemetry;
-    telemetry::LatestPoints latest;
-    require(latest.add("removed", R"({"sort":1,"value":"old"})") && latest.add("flow", R"({"value":18446744073709551615,"sort":2,"visible":false})") && latest.add("flag", R"({"dataType":"BOOL","value":false,"sort":2})"), "valid latest points rejected");
-    require(latest.ordered().size() == 3, "absent point directory was treated as empty");
-    require(latest.add("_element_ids", R"({"flow":true,"flag":true})"), "point directory rejected");
-    const auto entries = latest.ordered();
-    require(entries.size() == 2 && entries.front()->first == "flag" && entries.back()->first == "flow", "removed points leaked or sort tie broke inconsistently");
-    auto& flag = entries.front()->second;
-    auto& flow = entries.back()->second;
+    const auto point = [](std::string_view raw, std::string_view type) {
+        telemetry::LatestPoint result;
+        result.configuredType = type;
+        auto reading = std::make_shared<telemetry::LiveReading>();
+        reading->value = ruvia::json_value::parse(raw).value();
+        result.reading = std::move(reading);
+        return result;
+    };
+    const auto flag = point("false", "BOOL");
+    const auto flow = point("18446744073709551615", "UINT64");
     const auto flagText = telemetry::latestPointText(flag);
     const auto flowText = telemetry::latestPointText(flow);
-    require(flagText.view() == "0" && flowText.view() == "18446744073709551615" && flow.get<"visible">() == false, "device display changed numeric precision, BOOL or visibility");
-    const auto flagValue = telemetry::takeLatestPointValue(std::move(flag));
-    const auto flowValue = telemetry::takeLatestPointValue(std::move(flow));
+    require(flagText.view() == "0" && flowText.view() == "18446744073709551615", "device display changed numeric precision or BOOL");
+    const auto flagValue = telemetry::latestPointValue(flag);
+    const auto flowValue = telemetry::latestPointValue(flow);
     require(flagValue.view() == "0" && flowValue.view() == "18446744073709551615", "open access coerced numeric values into strings");
-    require(latest.add("_element_ids", "{}") && latest.ordered().empty(), "empty point directory leaked cached telemetry");
-    auto missing = ruvia::parse_json<telemetry::LatestPoint>(R"({"observedAt":null})").value();
-    auto cleared = ruvia::parse_json<telemetry::LatestPoint>(R"({"value":null})").value();
-    require(!missing.is_present<"value">() && missing.is_null<"observedAt">() && cleared.is_null<"value">() && !cleared.is_present<"observedAt">(), "latest projection confused missing and explicit null");
+    const auto code = point(R"("0001")", "STRING");
+    const auto json = point(R"([1,true,{"n":42}])", "JSON");
+    const auto codeValue = telemetry::latestPointValue(code);
+    const auto jsonValue = telemetry::latestPointValue(json);
+    require(codeValue.view() == R"("0001")" && jsonValue.view() == R"([1,true,{"n":42}])", "native text or compound point was converted");
+    const telemetry::LatestPoint missing;
+    const auto cleared = point("null", "BOOL");
     const auto absentText = telemetry::latestPointText(missing);
     const auto clearedText = telemetry::latestPointText(cleared);
-    require(absentText.view() == "-" && clearedText.view() == "-" && telemetry::takeLatestPointValue(std::move(missing)).is_null() && telemetry::takeLatestPointValue(std::move(cleared)).is_null(), "missing points must display '-' but produce JSON null externally");
+    require(absentText.view() == "-" && clearedText.view() == "-" && telemetry::latestPointValue(missing).is_null() && telemetry::latestPointValue(cleared).is_null(), "missing points must display '-' but produce JSON null externally");
 }
 
 int main() {
@@ -95,6 +101,21 @@ int main() {
         require(input.eventKind == "image", "JPEG was not classified as media");
         require(input.valuesJson.find("\"quality\":\"invalid\"") != std::string::npos, "invalid media quality lost");
         require(input.valuesJson.find("\"revision\"") == std::string::npos, "removed model revision was emitted");
+        {
+            auto edge = input;
+            edge.protocol = "SL651";
+            edge.valuesJson = R"({"function_code":"36","values":{"image":{"dataType":"JPEG","value":"INVALID_JPEG"},"binary":{"dataType":"HEX","value":"0001"}}})";
+            service::telemetry::contract::normalize(edge);
+            const auto report = ruvia::parse_json<service::message::PointReport>(edge.valuesJson).value();
+            const auto image = report.get<"values">().get<ruvia::json_object>("image").take_value().value();
+            const auto binary = report.get<"values">().get<ruvia::json_object>("binary").take_value().value();
+            const auto matches = [](const ruvia::json_object& point, std::string_view field, std::string_view expected) {
+                const auto value = point.get<ruvia::model_string>(field).take_value();
+                return value && value->view() == expected;
+            };
+            require(edge.eventKind == "image" && matches(image, "type", "JPEG") && matches(image, "value_type", "media") && matches(image, "quality", "invalid"), "Edge SL651 image bypassed media delivery or history filtering");
+            require(matches(binary, "value_type", "string") && matches(binary, "value", "0001"), "Edge SL651 HEX value was misclassified as an image");
+        }
         input.valuesJson = R"({"values":{"bad":{"unit":"C"}}})";
         bool rejected = false;
         try {
@@ -106,16 +127,16 @@ int main() {
         input.protocol = "SL651";
         input.valuesJson = R"({"function_code":"2F","values":{ }})";
         service::telemetry::contract::normalize(input);
-        require(service::telemetry::contract::isSl651EmptyReport(input), "SL651 heartbeat was treated as an element sample");
+        require(service::telemetry::contract::Observation(input).activityOnly(), "SL651 heartbeat was treated as an element sample");
         input.valuesJson = R"({"function_code":"32","values":{}})";
-        require(service::telemetry::contract::isSl651EmptyReport(input), "SL651 empty report would create an empty history row");
+        require(service::telemetry::contract::Observation(input).activityOnly(), "SL651 empty report would create an empty history row");
         input.valuesJson = R"({"function_code":"32","values":{"flow":{"value":0}}})";
-        require(!service::telemetry::contract::isSl651EmptyReport(input), "SL651 zero measurement was discarded");
+        require(!service::telemetry::contract::Observation(input).activityOnly(), "SL651 zero measurement was discarded");
         input.valuesJson = R"({"values":{"flow":{"value":null}}})";
-        require(!service::telemetry::contract::isSl651EmptyReport(input), "SL651 missing-quality point was discarded");
+        require(!service::telemetry::contract::Observation(input).activityOnly(), "SL651 missing-quality point was discarded");
         input.protocol = "Modbus";
         input.valuesJson = R"({"values":{}})";
-        require(!service::telemetry::contract::isSl651EmptyReport(input), "SL651 empty report rule leaked to another protocol");
+        require(!service::telemetry::contract::Observation(input).activityOnly(), "SL651 empty report rule leaked to another protocol");
         input.protocol = "SL651";
         input.deviceId = "00000000-0000-7000-8000-000000000003";
         input.messageId = service::infra::nextUuidV7(uuidState);

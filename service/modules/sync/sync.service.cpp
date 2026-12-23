@@ -8,9 +8,9 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
-#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -19,14 +19,13 @@
 #include <ruvia/db_query.h>
 #include <ruvia/db_repository.h>
 #include <ruvia/model_json.h>
-#include <ruvia/redis_executor.h>
 
 #include "service/common/database/advisory_lock.h"
 #include "service/common/http/http.h"
 #include "service/common/sync/sync.port.h"
 #include "service/common/telemetry/derived_point.h"
 #include "service/common/telemetry/latest.message.h"
-#include "service/common/telemetry/telemetry.message.h"
+#include "service/common/telemetry/telemetry.port.h"
 #include "service/common/types/timestamp.h"
 #include "service/common/types/uuid.h"
 #include "service/infra/worker/uuid_v7.h"
@@ -64,14 +63,9 @@ struct NormalizedRule {
     std::string status;
 };
 
-struct CatalogPoint {
-    std::string id;
-    std::string name;
-    std::string dataType;
-    std::string unit;
-    bool writable{};
-    std::int64_t sort{};
-};
+ruvia::task<message::telemetry::LiveBatch> readLive(service::middleware::RequestContext& c, std::span<const std::string_view> ids) {
+    return common::requirePort<common::TelemetryPort>(c, "Telemetry port is not registered").readLive(c.connection(), ids);
+}
 
 // 每个派生点的同设备输入点位。
 using DerivedInputs = std::map<std::string, std::vector<std::string>, std::less<>>;
@@ -89,41 +83,6 @@ void validateExpression(std::string_view text) {
     } catch (const std::invalid_argument& error) {
         service::common::fail(kSyncExpressionInvalid, error.what(), 400);
     }
-}
-
-ruvia::task<std::map<std::string, CatalogPoint, std::less<>>> pointCatalog(service::middleware::RequestContext& c, std::string_view deviceId) {
-    const auto key = service::message::telemetry::latestKey(deviceId);
-    const auto entries = co_await redis(c).hget_all(key);
-    std::map<std::string, CatalogPoint, std::less<>> result;
-    const auto ids = std::ranges::find_if(entries, [](const auto& entry) {
-        return entry.key() == "_element_ids";
-    });
-    if (ids == entries.end()) {
-        co_return result;
-    }
-    const auto configured = ruvia::parse_json<ruvia::model_map<bool>>(ids->value()).value();
-    for (const auto& entry : entries) {
-        const auto field = entry.key();
-        if (field.empty() || field.front() == '_' || !configured.contains(field)) {
-            continue;
-        }
-        auto parsed = ruvia::parse_json<service::message::telemetry::LatestPoint>(entry.value()).value();
-        CatalogPoint point;
-        point.id = field;
-        auto name = std::move(parsed).take<"name">();
-        point.name = name && !name->empty() ? std::move(*name).take_string() : point.id;
-        if (auto type = std::move(parsed).take<"dataType">()) {
-            point.dataType = std::move(*type).take_string();
-        }
-        if (auto unit = std::move(parsed).take<"unit">()) {
-            point.unit = std::move(*unit).take_string();
-        }
-        const auto& access = parsed.get<"access">();
-        point.writable = access && access->view() == "rw";
-        point.sort = parsed.get<"sort">().value_or(0);
-        result.insert_or_assign(point.id, std::move(point));
-    }
-    co_return result;
 }
 
 template <typename Database>
@@ -180,20 +139,16 @@ ruvia::task<std::vector<std::string>> pointNames(service::middleware::RequestCon
     if (points.empty()) {
         co_return names;
     }
-    auto pipeline = redis(c).pipeline();
-    for (const auto& [deviceId, pointId] : points) {
-        pipeline.hget(service::message::telemetry::latestKey(deviceId), pointId);
+    std::vector<std::string_view> ids;
+    ids.reserve(points.size());
+    for (const auto& point : points) {
+        ids.push_back(point.first);
     }
-    const auto replies = co_await std::move(pipeline).exec_each<std::optional<std::string>>();
+    const auto snapshots = co_await readLive(c, ids);
     for (std::size_t index = 0; index < points.size(); ++index) {
-        if (replies[index]) {
-            auto parsed = ruvia::parse_json<service::message::telemetry::LatestPoint>(*replies[index]).value();
-            if (auto name = std::move(parsed).take<"name">(); name && !name->empty()) {
-                names.push_back(std::move(*name).take_string());
-                continue;
-            }
-        }
-        names.push_back(points[index].second);
+        const auto& id = points[index].second;
+        const auto* point = snapshots[index] ? snapshots[index]->find(id) : nullptr;
+        names.push_back(point ? point->name() : id);
     }
     co_return names;
 }
@@ -237,13 +192,13 @@ ruvia::task<NormalizedRule> validated(service::middleware::RequestContext& c, co
     }
     validateExpression(rule.expression);
     co_await requireAccess(c, rule.sourceDeviceId, rule.targetDeviceId, rule.status == "enabled");
-    const auto sourceCatalog = co_await pointCatalog(c, rule.sourceDeviceId);
-    if (!sourceCatalog.contains(rule.sourcePointId)) {
+    const std::string_view ids[]{ rule.sourceDeviceId, rule.targetDeviceId };
+    const auto snapshots = co_await readLive(c, ids);
+    if (!snapshots[0] || !snapshots[0]->find(rule.sourcePointId)) {
         service::common::fail(kSyncPointInvalid, "源点位不在源设备点位目录中", 400);
     }
-    const auto targetCatalog = co_await pointCatalog(c, rule.targetDeviceId);
-    const auto target = targetCatalog.find(rule.targetPointId);
-    if (target == targetCatalog.end() || !target->second.writable) {
+    const auto* target = snapshots[1] ? snapshots[1]->find(rule.targetPointId) : nullptr;
+    if (!target || !target->writable || target->derived) {
         service::common::fail(kSyncPointInvalid, "目标点位必须是目标设备的可写原生点位", 400);
     }
     co_return rule;
@@ -443,32 +398,22 @@ ruvia::task<SyncRulePageDto> SyncRuleService::list(service::middleware::RequestC
 
 ruvia::task<ruvia::model_boxed_array<SyncPointDto>> SyncRuleService::points(service::middleware::RequestContext& c, std::string_view deviceId) {
     co_await service::device::DeviceAccessService::require(c, deviceId, service::device::DeviceAccessLevel::view);
-    const auto catalog = co_await pointCatalog(c, deviceId);
-    const auto derived = co_await derivedPoints(db(c), std::set<std::string, std::less<>>{ std::string(deviceId) });
-    std::set<std::string, std::less<>> derivedIds;
-    if (const auto found = derived.find(deviceId); found != derived.end()) {
-        for (const auto& [id, inputs] : found->second) {
-            derivedIds.insert(id);
-        }
-    }
-    std::vector<const CatalogPoint*> ordered;
-    ordered.reserve(catalog.size());
-    for (const auto& [id, point] : catalog) {
-        ordered.push_back(&point);
-    }
-    std::ranges::sort(ordered, [](const CatalogPoint* left, const CatalogPoint* right) {
-        return std::tie(left->sort, left->id) < std::tie(right->sort, right->id);
-    });
+    const std::string_view ids[]{ deviceId };
+    const auto snapshots = co_await readLive(c, ids);
     ruvia::model_boxed_array<SyncPointDto> result;
-    for (const auto* point : ordered) {
-        const bool isDerived = derivedIds.contains(point->id);
+    const auto& device = snapshots.front();
+    if (!device) {
+        co_return result;
+    }
+    result.reserve(device->points.size());
+    for (const auto& point : device->points) {
         result.emplace_back()
-            .set<"id">(point->id)
-            .set<"name">(point->name)
-            .set<"kind">(isDerived ? "derived" : "native")
-            .set<"dataType">(point->dataType)
-            .set<"unit">(point->unit)
-            .set<"writable">(!isDerived && point->writable);
+            .set<"id">(point.id)
+            .set<"name">(point.name())
+            .set<"kind">(point.derived ? "derived" : "native")
+            .set<"dataType">(point.dataType())
+            .set<"unit">(point.unit())
+            .set<"writable">(!point.derived && point.writable);
     }
     co_return result;
 }

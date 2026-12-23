@@ -9,26 +9,18 @@
 #include "service/modules/device/device.tables.entity.h"
 
 namespace service::device::entities {
-// 连接租约与永久遥测投影分别存储。跨键有效性读取需要 Redis Lua，
-// ORM 无法原子读取连接 TTL、链路归属、最后上报时间和遥测运行状态。
-// 返回 {connection_id, last_report_at_ms, state, state_reason}；连接无效时 connection_id 为空。
+// 必须在 Redis 内原子校验路由身份、连接租约、链路归属和进程存活；不读写遥测状态。
 inline constexpr std::string_view kDeviceConnectionStateScript = R"lua(
-local runtime = redis.call('HMGET', KEYS[1], 'last_report_at_ms', 'state', 'state_reason')
-local report = runtime[1] or ''
-local state = runtime[2] or ''
-local reason = runtime[3] or ''
-local route = redis.call('HMGET', KEYS[2],
+if redis.call('PTTL', KEYS[1]) <= 0 then return '' end
+local route = redis.call('HMGET', KEYS[1],
   'connection_id', 'instance_id', 'worker_id', 'worker_instance_id', 'session_epoch', 'link_id')
-if redis.call('PTTL', KEYS[2]) <= 0 then return {'', report, state, reason} end
 for index = 1, 6 do
-  if not route[index] or route[index] == '' then return {'', report, state, reason} end
+  if not route[index] or route[index] == '' then return '' end
 end
-if not string.match(route[3], '^%d+$') or not string.match(route[5], '^[1-9]%d*$') then
-  return {'', report, state, reason}
-end
-if redis.call('GET', ARGV[1] .. route[6]) ~= route[2] then return {'', report, state, reason} end
-if redis.call('PUBSUB', 'NUMSUB', ARGV[2] .. route[2])[2] == 0 then return {'', report, state, reason} end
-return {route[1], report, state, reason}
+if not string.match(route[3], '^%d+$') or not string.match(route[5], '^[1-9]%d*$') then return '' end
+if redis.call('GET', ARGV[1] .. route[6]) ~= route[2] then return '' end
+if redis.call('PUBSUB', 'NUMSUB', ARGV[2] .. route[2])[2] == 0 then return '' end
+return route[1]
 )lua";
 
 RUVIA_DB_PROJECTION(DebugState, RUVIA_DB_COLUMN(debug_enabled, bool), RUVIA_DB_COLUMN(edge_node_id, std::string));

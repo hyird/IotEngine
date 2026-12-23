@@ -86,15 +86,23 @@ ruvia::task<void> EdgeEndpoint::requireNodeSupport(ruvia::db_transaction& tx) co
     if (!co_await nodeQueryBuilder.get_exists()) {
         service::common::fail(kInvalidRequestErrorCode, "节点未批准或不支持采集配置", 400);
     }
+    using Resource = service::edge_node::entities::EdgeNodeResourceEntity;
     if (transport == "serial") {
-        auto serialQueryBuilder = tx.repository<service::edge_node::entities::EdgeNodeSerialEntity>().query_builder();
-        serialQueryBuilder.select({ { "value0", sql::integer(1) } }).where(service::edge_node::entities::EdgeNodeSerialEntity::column<"node_id">().to_expr() == sql::uuid(nodeId)).and_where(service::edge_node::entities::EdgeNodeSerialEntity::column<"path">().to_expr() == interfaceName).and_where(service::edge_node::entities::EdgeNodeSerialEntity::column<"available">().is_true());
+        auto serialQueryBuilder = tx.repository<Resource>().query_builder();
+        serialQueryBuilder.where(Resource::column<"node_id">() == nodeId)
+            .and_where(Resource::column<"kind">() == "serial")
+            .and_where(Resource::column<"resource_key">() == interfaceName)
+            .and_where(Resource::column<"available">().is_true());
         if (!co_await serialQueryBuilder.get_exists()) {
             service::common::fail(kStateConflictErrorCode, "所选串口不存在或当前不可用", 409);
         }
     } else if (transport == "tcp") {
-        auto networkQueryBuilder = tx.repository<service::edge_node::entities::EdgeNodeInterfaceEntity>().query_builder();
-        networkQueryBuilder.select({ service::edge_node::entities::EdgeNodeInterfaceEntity::column<"ipv4">().select() }).where(service::edge_node::entities::EdgeNodeInterfaceEntity::column<"node_id">().to_expr() == sql::uuid(nodeId)).and_where(service::edge_node::entities::EdgeNodeInterfaceEntity::column<"name">().to_expr() == interfaceName).and_where(ruvia::db_expr::coalesce({ service::edge_node::entities::EdgeNodeInterfaceEntity::column<"ipv4">().to_expr(), ruvia::db_expr::value("") }) != "");
+        auto networkQueryBuilder = tx.repository<Resource>().query_builder();
+        networkQueryBuilder.select({ Resource::column<"ipv4">().select() })
+            .where(Resource::column<"node_id">() == nodeId)
+            .and_where(Resource::column<"kind">() == "interface")
+            .and_where(Resource::column<"resource_key">() == interfaceName)
+            .and_where(Resource::column<"ipv4">() != "");
         const auto network = co_await networkQueryBuilder.get_scalar<std::string>();
         if (!network) {
             service::common::fail(kStateConflictErrorCode, "所选网口不存在或未上报 IPv4", 409);

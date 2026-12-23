@@ -25,7 +25,13 @@ namespace service::open_access {
 namespace sql = service::common::database;
 
 ruvia::task<std::string> AccessLogService::list(service::middleware::RequestContext& c, const AccessLogParams& filters) {
-    const auto scope = co_await KeyAuthorization::readScope(c, "owner_key", entities::OpenAccessLogEntity::column<"webhook_id">("log").to_expr());
+    using Log = entities::OpenAccessLogEntity;
+    using Target = entities::OpenDeliveryTargetEntity;
+    const auto webhookId = ruvia::db_expr::case_when(
+        { { Log::column<"action">("log") == "webhook", Log::column<"target_id">("log").to_expr() } },
+        ruvia::db_expr::null()
+    );
+    const auto scope = co_await KeyAuthorization::readScope(c, "owner_key", webhookId);
     const auto pageNumber = filters.get<"page">();
     const auto pageSize = filters.get<"pageSize">();
     if (pageNumber - 1 > (std::numeric_limits<std::int64_t>::max)() / pageSize) {
@@ -43,9 +49,15 @@ ruvia::task<std::string> AccessLogService::list(service::middleware::RequestCont
             predicate.and_where(ruvia::db_expr::table_column("log", column) == *text);
         }
     };
+    const auto addTarget = [&](const std::optional<ruvia::model_string>& value, std::string_view kind) {
+        if (value) {
+            predicate.and_where(Log::column<"action">("log") == kind);
+            predicate.and_where(Log::column<"target_id">("log").to_expr() == sql::uuid(value->view()));
+        }
+    };
     addUuid(filters.get<"accessKeyId">(), "access_key_id");
-    addUuid(filters.get<"webhookId">(), "webhook_id");
-    addUuid(filters.get<"mqttId">(), "mqtt_id");
+    addTarget(filters.get<"webhookId">(), "webhook");
+    addTarget(filters.get<"mqttId">(), "mqtt");
     addUuid(filters.get<"deviceId">(), "device_id");
     addText(filters.get<"direction">(), "direction");
     addText(filters.get<"action">(), "action");
@@ -74,14 +86,19 @@ ruvia::task<std::string> AccessLogService::list(service::middleware::RequestCont
         .limit(static_cast<std::uint64_t>(pagination.pageSize))
         .offset(static_cast<std::uint64_t>(pagination.offset));
     ruvia::db_query page;
-    page.select({ ruvia::db_selection::star("page_rows"), entities::OpenAccessKeyEntity::column<"name">("key").as("access_key_name"), entities::OpenWebhookEntity::column<"name">("webhook").as("webhook_name"), entities::OpenMqttEntity::column<"name">("mqtt").as("mqtt_name") })
+    page.select({ ruvia::db_selection::star("page_rows"), entities::OpenAccessKeyEntity::column<"name">("key").as("access_key_name"), Target::column<"name">("target").as("target_name") })
         .from("page_rows")
-        .join(ruvia::db_join_type::left, entities::OpenAccessKeyEntity::table_name(), "key", entities::OpenAccessKeyEntity::column<"id">("key") == entities::OpenAccessLogEntity::column<"access_key_id">("page_rows"))
-        .join(ruvia::db_join_type::left, entities::OpenWebhookEntity::table_name(), "webhook", entities::OpenWebhookEntity::column<"id">("webhook") == entities::OpenAccessLogEntity::column<"webhook_id">("page_rows"))
-        .join(ruvia::db_join_type::left, entities::OpenMqttEntity::table_name(), "mqtt", entities::OpenMqttEntity::column<"id">("mqtt") == entities::OpenAccessLogEntity::column<"mqtt_id">("page_rows"));
+        .join(ruvia::db_join_type::left, entities::OpenAccessKeyEntity::table_name(), "key", entities::OpenAccessKeyEntity::column<"id">("key") == Log::column<"access_key_id">("page_rows"))
+        .join(ruvia::db_join_type::left, Target::table_name(), "target", (Target::column<"id">("target") == Log::column<"target_id">("page_rows")) && (Target::column<"access_key_id">("target") == Log::column<"access_key_id">("page_rows")));
     auto queryBuilder = db(c).repository<entities::OpenAccessLogEntity>().query_builder("counted");
     queryBuilder.with("counted", counted).with("page_rows", pageRows).with("page", page);
-    const auto item = ruvia::pg_expr::jsonb_build_object({ sql::text("id"), sql::text(entities::OpenAccessLogEntity::column<"id">("page").to_expr()), sql::text("accessKeyId"), sql::text(entities::OpenAccessLogEntity::column<"access_key_id">("page").to_expr()), sql::text("accessKeyName"), ruvia::db_expr::table_column("page", "access_key_name"), sql::text("webhookId"), sql::text(entities::OpenAccessLogEntity::column<"webhook_id">("page").to_expr()), sql::text("webhookName"), ruvia::db_expr::table_column("page", "webhook_name"), sql::text("mqttId"), sql::text(entities::OpenAccessLogEntity::column<"mqtt_id">("page").to_expr()), sql::text("mqttName"), ruvia::db_expr::table_column("page", "mqtt_name"), sql::text("direction"), entities::OpenAccessLogEntity::column<"direction">("page").to_expr(), sql::text("action"), entities::OpenAccessLogEntity::column<"action">("page").to_expr(), sql::text("eventType"), entities::OpenAccessLogEntity::column<"event_type">("page").to_expr(), sql::text("status"), entities::OpenAccessLogEntity::column<"status">("page").to_expr(), sql::text("httpMethod"), entities::OpenAccessLogEntity::column<"http_method">("page").to_expr(), sql::text("target"), entities::OpenAccessLogEntity::column<"target">("page").to_expr(), sql::text("requestIp"), entities::OpenAccessLogEntity::column<"request_ip">("page").to_expr(), sql::text("httpStatus"), entities::OpenAccessLogEntity::column<"http_status">("page").to_expr(), sql::text("deviceId"), sql::text(entities::OpenAccessLogEntity::column<"device_id">("page").to_expr()), sql::text("deviceCode"), entities::OpenAccessLogEntity::column<"device_code">("page").to_expr(), sql::text("message"), entities::OpenAccessLogEntity::column<"message">("page").to_expr(), sql::text("requestPayload"), entities::OpenAccessLogEntity::column<"request_payload">("page").to_expr(), sql::text("responsePayload"), entities::OpenAccessLogEntity::column<"response_payload">("page").to_expr(), sql::text("createdAt"), ruvia::db_expr::call("iot_utc_timestamp", { entities::OpenAccessLogEntity::column<"created_at">("page").to_expr() }) });
+    const auto targetField = [](std::string_view kind, std::string_view column) {
+        return ruvia::db_expr::case_when(
+            { { Log::column<"action">("page") == kind, ruvia::db_expr::table_column("page", column) } },
+            ruvia::db_expr::null()
+        );
+    };
+    const auto item = ruvia::pg_expr::jsonb_build_object({ sql::text("id"), sql::text(Log::column<"id">("page").to_expr()), sql::text("accessKeyId"), sql::text(Log::column<"access_key_id">("page").to_expr()), sql::text("accessKeyName"), ruvia::db_expr::table_column("page", "access_key_name"), sql::text("webhookId"), targetField("webhook", "target_id"), sql::text("webhookName"), targetField("webhook", "target_name"), sql::text("mqttId"), targetField("mqtt", "target_id"), sql::text("mqttName"), targetField("mqtt", "target_name"), sql::text("direction"), Log::column<"direction">("page").to_expr(), sql::text("action"), Log::column<"action">("page").to_expr(), sql::text("eventType"), Log::column<"event_type">("page").to_expr(), sql::text("status"), Log::column<"status">("page").to_expr(), sql::text("httpMethod"), Log::column<"http_method">("page").to_expr(), sql::text("target"), Log::column<"target">("page").to_expr(), sql::text("requestIp"), Log::column<"request_ip">("page").to_expr(), sql::text("httpStatus"), Log::column<"http_status">("page").to_expr(), sql::text("deviceId"), sql::text(Log::column<"device_id">("page").to_expr()), sql::text("deviceCode"), Log::column<"device_code">("page").to_expr(), sql::text("message"), Log::column<"message">("page").to_expr(), sql::text("requestPayload"), Log::column<"request_payload">("page").to_expr(), sql::text("responsePayload"), Log::column<"response_payload">("page").to_expr(), sql::text("createdAt"), ruvia::db_expr::call("iot_utc_timestamp", { Log::column<"created_at">("page").to_expr() }) });
     const std::array<ruvia::db_order_term, 2> logOrder{ { entities::OpenAccessLogEntity::column<"created_at">("page").desc(),
                                                           entities::OpenAccessLogEntity::column<"id">("page").desc() } };
     const auto list = ruvia::db_expr::coalesce({ ruvia::pg_expr::jsonb_agg(item, logOrder), emptyJsonArray() });

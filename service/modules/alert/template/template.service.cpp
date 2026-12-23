@@ -33,7 +33,7 @@ namespace service::alert {
 namespace {
 
 using Type = ruvia::db_data_type;
-using Template = entities::AlertRuleTemplateEntity;
+using Template = entities::AlertTemplateEntity;
 using Rule = entities::AlertRuleEntity;
 using Device = service::device::entities::DeviceEntity;
 using ProtocolConfig = service::protocol::entities::ProtocolConfigEntity;

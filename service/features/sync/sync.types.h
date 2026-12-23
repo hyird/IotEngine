@@ -16,7 +16,7 @@
 #include <ruvia/decimal_text.h>
 #include <ruvia/json_value.h>
 
-#include "service/common/telemetry/parsed.message.h"
+#include "service/common/telemetry/latest.message.h"
 #include "service/features/collector/collector.protocol.h"
 #include "service/utils/crypto.h"
 #include "service/utils/expression.h"
@@ -95,32 +95,24 @@ inline SourceValue sourceValueFromText(std::string_view text) {
     return SourceValue{ std::string(text), std::nullopt };
 }
 
-RUVIA_MODEL(SourcePoint, RUVIA_REQUIRED_FIELD(value, ruvia::json_value, RUVIA_NULLABLE));
-
-// 规范化点位带 value，原生标量也可作为源值。缺失、null 或非标量不是有效样本。
-inline std::optional<SourceValue> sourceValue(const message::PointReport& report, std::string_view pointId) {
-    const auto point = report.get<"values">().get<ruvia::json_value>(pointId).take_value();
-    if (!point) {
+// 发布端已将测点统一为带 value 的对象；缺失、null 或非标量不触发同步。
+inline std::optional<SourceValue> sourceValue(const message::telemetry::ReportedValues& report, std::string_view pointId) {
+    const auto* point = report.get<"values">().find(pointId);
+    if (!point || !point->get<"value">()) {
         return std::nullopt;
     }
-    const auto scalar = [](const ruvia::json_value& value) -> std::optional<SourceValue> {
-        if (value.is_boolean()) {
-            const bool flag = *value.get<bool>();
-            return SourceValue{ flag ? "1" : "0", flag ? 1.0 : 0.0 };
-        }
-        if (value.is_number()) {
-            return sourceValueFromText(value.view());
-        }
-        if (value.is_string()) {
-            return sourceValueFromText(value.get<ruvia::model_string>()->view());
-        }
-        return std::nullopt;
-    };
-    if (!point->is_object()) {
-        return scalar(*point);
+    const auto& value = *point->get<"value">();
+    if (value.is_boolean()) {
+        const bool flag = *value.get<bool>();
+        return SourceValue{ flag ? "1" : "0", flag ? 1.0 : 0.0 };
     }
-    const auto sample = ruvia::from_json<SourcePoint>(*point);
-    return sample && sample->get<"value">() ? scalar(*sample->get<"value">()) : std::nullopt;
+    if (value.is_number()) {
+        return sourceValueFromText(value.view());
+    }
+    if (value.is_string()) {
+        return sourceValueFromText(value.get<ruvia::model_string>()->view());
+    }
+    return std::nullopt;
 }
 
 // 迟到或重放判定：(观测时间, 消息 ID) 不新于已处理样本时跳过。

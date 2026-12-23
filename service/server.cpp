@@ -1,5 +1,4 @@
 #include <algorithm>
-#include <chrono>
 #include <cstddef>
 #include <exception>
 #include <filesystem>
@@ -17,6 +16,7 @@
 #include <ruvia/db_client.h>
 #include <ruvia/db_installer.h>
 #include <ruvia/db_migration.h>
+#include <ruvia/db_result.h>
 #include <ruvia/http_client_types.h>
 #include <ruvia/http_error.h>
 #include <ruvia/redis_executor.h>
@@ -95,6 +95,11 @@ ruvia::task<DatabaseMigrationReport> prepareDatabaseOnLoop(
             (void)co_await service::identity::bootstrapInitialAdmin(database, initialAdminPassword);
         }
         report.emplace(DatabaseMigrationReport{ std::move(schema), storagePolicyChanged });
+    } catch (const ruvia::db_error& error) {
+        // The driver exposes SQLSTATE, not the server's exception text.
+        failure = error.sqlstate() == "IE001"
+            ? std::make_exception_ptr(std::runtime_error("IotEngine requires an empty database or its installed baseline"))
+            : std::current_exception();
     } catch (...) {
         failure = std::current_exception();
     }
@@ -117,10 +122,6 @@ ruvia::db_config prepareDatabase(
     // schema migrations, storage policy reconciliation, and admin bootstrap.
     ruvia::worker_pool loops({ .loop_count_ = 1 });
     ruvia::db_client client(loops.loop(0), db);
-    // Only the offline migrator may need to build indexes across years of chunks.
-    if (!runAdminBootstrap) {
-        db.command_timeout_ = std::chrono::hours(2);
-    }
     const ruvia::db_migrator migrator(loops.loop(0), db, { .table_ = service::config::kSchemaMigrationTable });
     auto preparation = prepareDatabaseOnLoop(
         client,
@@ -136,7 +137,7 @@ ruvia::db_config prepareDatabase(
     const auto report = std::move(root).take_value();
     std::cout << "database migrations: applied=" << report.schema.applied().size()
               << ", skipped=" << report.schema.skipped().size() << '\n';
-    std::cout << "device_data storage policy: chunk="
+    std::cout << "telemetry_frame storage policy: chunk="
               << storagePolicy.chunkIntervalHours << "h, compression="
               << (storagePolicy.compressionEnabled
                       ? std::to_string(storagePolicy.compressionAfterHours) + "h"

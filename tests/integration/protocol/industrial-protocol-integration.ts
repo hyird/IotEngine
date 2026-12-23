@@ -1,14 +1,15 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { apiBase, databaseUrl, redisUrl } from '../../fixtures/integration/architecture-fixture';
-import { sharedChannel } from '../../fixtures/redis/redis_channel.fixture';
-
-import { openSnapshotSubscription } from '../../fixtures/live/sse-fixture';
 import {
     ADMIN_USER_ID,
     issueAccessToken,
     until,
 } from '../../fixtures/integration/integration-helpers-fixture';
+
+import { openSnapshotSubscription } from '../../fixtures/live/sse-fixture';
+import { sharedChannel } from '../../fixtures/redis/redis_channel.fixture';
+
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
 const admin = ADMIN_USER_ID;
@@ -224,7 +225,8 @@ async function verify(protocol: 'MC' | 'FINS' | 'DLT645', version: string) {
         await until(
             async () =>
                 (
-                    await db`SELECT 1 FROM device_data WHERE device_id=${device} AND point_id='00000000-0000-7000-8000-000000000111' AND COALESCE(value_text, value_int::text, value_double::text) IN ('42','42.00')`
+                    await db`SELECT 1 FROM telemetry_frame WHERE device_id=${device}
+                        AND points -> ${point.id}::text ->> 'value' IN ('42','42.00') LIMIT 1`
                 ).length > 0,
             `${protocol} ${version} did not collect a persisted value`
         );

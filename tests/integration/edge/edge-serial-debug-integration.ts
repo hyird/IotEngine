@@ -161,7 +161,8 @@ try {
             ).length > 0,
         'serial capability missing'
     );
-    await db`INSERT INTO edge_node_serial(node_id,path,available) VALUES(${node},'/dev/ttyS1',true)`;
+    await db`INSERT INTO edge_node_resource(node_id,kind,resource_key,available)
+        VALUES(${node},'serial','/dev/ttyS1',true)`;
     assert.equal(
         (await fetch(apiBase + '/v1/channel')).status,
         404,

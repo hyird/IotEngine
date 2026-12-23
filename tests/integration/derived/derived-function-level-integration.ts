@@ -170,7 +170,7 @@ async function connect(node: Node, level?: number) {
                 await db`SELECT 1 FROM edge_node WHERE id=${node.id} AND capability->>'derivedPoints'='true' AND capability->>'deviceConfig'='true'`
             ).length > 0 &&
             (
-                await db`SELECT 1 FROM edge_node_serial WHERE node_id=${node.id} AND path='/dev/ttyS1' AND available`
+                await db`SELECT 1 FROM edge_node_resource WHERE node_id=${node.id} AND kind='serial' AND resource_key='/dev/ttyS1' AND available`
             ).length > 0,
         `capability of ${node.name} not projected`
     );

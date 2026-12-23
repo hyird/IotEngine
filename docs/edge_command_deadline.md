@@ -2,7 +2,7 @@
 
 ## 合同与边界
 
-- `command_attempt.deadline` 是 PostgreSQL 持久化的**执行启动截止时间**。平台将其向下取整为 Unix 毫秒，经 `CommandRequest.start_before_ms = 8` 发送；不能从节点收到命令的时刻重新计算。
+- `command_operation.deadline` 是 PostgreSQL 持久化的**执行启动截止时间**。平台将其向下取整为 Unix 毫秒，经 `CommandRequest.start_before_ms = 8` 发送；不能从节点收到命令的时刻重新计算。
 - `CommandRequest.timeout_ms = 5000` 仍表示设备响应等待时间，不是启动截止时间或队列生存期。节点在首次南向写入前检查截止时间、数据库时间映射有效期及失效代次；一旦任何字节可能已发出，不因随后过期而中断或重发该写入。
 - 新节点通过 `Hello.supports_command_start_before = 36` 声明能力。平台仅对声明能力的连接提供同一 PostgreSQL 数据库的 `clock_timestamp()` 样本（`HelloAck.database_time_ms = 7`，及回显 `Heartbeat.nonce = 26` 的 `HeartbeatAck.nonce = 6` / `database_time_ms = 7`）。原有 `platform_time_ms` 保留，但不得用于命令截止时间换算。
 - 节点按单调时钟测量样本往返：RTT 超过 2 秒、映射年龄达到 330 秒、样本缺失、nonce 不匹配或观察到不一致的数据库时钟时，拒绝尚未启动的命令。换算只在数据库时钟于样本间稳定、相对单调时钟的速率误差不超过 1000 ppm 的前提下建立保守上界；**未观察到的数据库时钟突变、线程停顿到 `write()` 调用之间的竞态以及设备实际接收时刻，都不能由协议严格保证**。不能向用户承诺无条件的物理执行截止时间。
@@ -14,7 +14,7 @@
 
 - `ctest --test-dir <构建目录> -R '^(edge-projector|industrial-edge-integration|telemetry-latest)$' --output-on-failure` 运行单元与隔离集成回归；CTest 自动准备集成测试的 API/PostgreSQL/Redis 环境。
 - `edge-projector` 覆盖成功、失败、超时、不匹配的真实标量序列化，空标量不覆盖、ExternalIO 布尔类型和精确小数。
-- `industrial-edge-integration` 模拟真实 Edge WebSocket 配置与命令结果，仅发送 `COMMAND_RESULT`（不补发采集遥测），验证同一 `/v1/devices/events` 连接收到真实回读值，同时 `device_data` 和 Redis latest 一致；包括成功、`READBACK_MISMATCH`、失败、缺失值、迟到值及重放幂等。测试内等待数据库/消费者完成仅用于断言，不是业务轮询。
+- `industrial-edge-integration` 模拟真实 Edge WebSocket 配置与命令结果，仅发送 `COMMAND_RESULT`（不补发采集遥测），验证同一 `/v1/devices/events` 连接收到真实回读值，并核对 `telemetry_frame` 和 Live View；包括成功、`READBACK_MISMATCH`、失败、缺失值、迟到值及重放幂等。测试内等待数据库/消费者完成仅用于断言，不是业务轮询。
 
 ## 兼容顺序与回退
 

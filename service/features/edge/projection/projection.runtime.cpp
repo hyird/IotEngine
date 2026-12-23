@@ -1,6 +1,7 @@
 #include "service/features/edge/projection/projection.runtime.h"
 
 #include <ruvia/timeout_duration.h>
+#include <ruvia/worker_timer.h>
 
 #include "service/common/edge/edge.message.h"
 #include "service/common/messaging/envelope.h"
@@ -293,7 +294,6 @@ auto ProjectionRuntime::projectBatch(ruvia::web_worker_context& context, ReadSet
         if (kind == service::edge::projector_stream::kMetadataKind) {
             const auto nodeId = message.get("node_id");
             if (!nodeId.empty()) {
-                cancelDerivedExpiries(nodeId);
                 co_await EdgeProjector::refreshMetadata(context, state_, nodeId);
             }
         } else if (kind == service::edge::projector_stream::kIngressKind) {
@@ -303,9 +303,7 @@ auto ProjectionRuntime::projectBatch(ruvia::web_worker_context& context, ReadSet
     if (leaseLost_) {
         co_return false;
     }
-    for (auto& expiry : co_await TelemetryProjection::publishTelemetry(context, projected)) {
-        scheduleDerivedExpiry(context, std::move(expiry));
-    }
+    co_await TelemetryProjection::publishTelemetry(context, projected);
     if (leaseLost_) {
         co_return false;
     }
@@ -326,8 +324,6 @@ auto ProjectionRuntime::lostLease(ruvia::web_worker_context& context, ReadSet& r
 }
 
 auto ProjectionRuntime::release(ruvia::web_worker_context& context, const ReadSet& reads) -> ruvia::task<void> {
-    // Retire timers and invalidate in-progress expiries before closing spawn admission.
-    derivedExpiry_.clear();
     if (heartbeatStarted_ && leaseScope_) {
         leaseScope_->request_stop();
         try {
@@ -360,7 +356,6 @@ auto ProjectionRuntime::markLeaseLost(ruvia::web_worker_context& context) noexce
     if (std::exchange(leaseLost_, true)) {
         return;
     }
-    derivedExpiry_.clear();
     constexpr std::string_view reason = "worker lease lost";
     context.worker_state<SessionDispatcher>().failSessions(reason);
     tasks_.fail(reason);
@@ -395,78 +390,6 @@ auto ProjectionRuntime::maintainLeases(ruvia::web_worker_context& context, Proje
             LOG_WARN << "edge projector lease renewal failed: " << error.what();
             co_return;
         }
-    }
-}
-
-auto ProjectionRuntime::cancelDerivedExpiries(std::string_view nodeId) -> void {
-    std::erase_if(derivedExpiry_, [nodeId](const auto& entry) {
-        return entry.second.nodeId == nodeId;
-    });
-}
-
-bool ProjectionRuntime::currentExpiry(const DerivedDeadline& expiry, std::uint64_t generation) const noexcept {
-    if (!canProject() || leaseScope_->stop_requested()) {
-        return false;
-    }
-    const auto current = derivedExpiry_.find(expiry.parsed.deviceId);
-    return current != derivedExpiry_.end() && current->second.generation == generation;
-}
-
-void ProjectionRuntime::scheduleDerivedExpiry(ruvia::web_worker_context& context, DerivedDeadline&& expiry) {
-    if (!expiry.deadline) {
-        derivedExpiry_.erase(expiry.parsed.deviceId);
-        return;
-    }
-    const auto now = service::message::utcNowMilliseconds();
-    const auto delay = std::chrono::milliseconds(*expiry.deadline > now ? *expiry.deadline - now : 1);
-    scheduleDerivedExpiryAfter(context, std::move(expiry), delay);
-}
-
-void ProjectionRuntime::scheduleDerivedExpiryAfter(ruvia::web_worker_context& context, DerivedDeadline&& expiry, std::chrono::milliseconds delay) {
-    if (!canProject() || leaseScope_->stop_requested()) {
-        return;
-    }
-    // Map nodes keep registrations stationary. Keep the generation visible during
-    // I/O so metadata invalidation can revoke a running expiry as well as a timer.
-    auto& entry = derivedExpiry_[expiry.parsed.deviceId];
-    entry.timer.cancel();
-    entry.nodeId = expiry.parsed.connectionId;
-    entry.generation = ++derivedGeneration_;
-    if (!entry.timer.schedule(context.worker(), ruvia::deadline_after(delay), [this, &context, generation = entry.generation, expiry = std::move(expiry)](ruvia::worker_timer_status status) mutable noexcept {
-            if (status != ruvia::worker_timer_status::expired || !currentExpiry(expiry, generation)) {
-                return;
-            }
-            try {
-                leaseScope_->spawn(expireDerived(context, std::move(expiry), generation));
-            } catch (...) {
-                tasks_.fail("edge derived expiry dispatch failed");
-            }
-        })) {
-        tasks_.fail("edge derived expiry timer queue stopped");
-    }
-}
-
-auto ProjectionRuntime::expireDerived(ruvia::web_worker_context& context, DerivedDeadline expiry, std::uint64_t generation) -> ruvia::task<void> {
-    bool retry = false;
-    try {
-        expiry.deadline = co_await TelemetryProjection::expireDerived(context, expiry.parsed, expiry.config);
-    } catch (const std::exception& error) {
-        LOG_WARN << "edge derived expiry failed: " << error.what();
-        retry = true;
-    }
-    if (!currentExpiry(expiry, generation)) {
-        co_return;
-    }
-    try {
-        if (retry) {
-            scheduleDerivedExpiryAfter(context, std::move(expiry), std::chrono::seconds(1));
-        } else {
-            scheduleDerivedExpiry(context, std::move(expiry));
-        }
-    } catch (const std::exception& error) {
-        // An unobserved child failure would stop renewal without waking the reader.
-        LOG_ERROR << "edge derived expiry reschedule failed: " << error.what();
-        tasks_.fail("edge derived expiry reschedule failed");
     }
 }
 

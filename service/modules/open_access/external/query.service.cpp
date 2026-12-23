@@ -22,6 +22,7 @@
 #include "service/common/http/http.h"
 #include "service/common/telemetry/latest.message.h"
 #include "service/common/telemetry/telemetry.message.h"
+#include "service/common/telemetry/telemetry.port.h"
 #include "service/common/types/timestamp.h"
 #include "service/modules/alert/alert.tables.entity.h"
 #include "service/modules/device/device.tables.entity.h"
@@ -130,32 +131,29 @@ ruvia::task<ruvia::json_value> ExternalQueryService::realtime(ruvia::context& c,
     service::message::access::RealtimeData data;
     data.set<"device">(service::message::access::deviceReference(deviceId, device->code, device->name));
     auto& points = data.ensure<"points">();
-    if (device->points.empty()) {
-        co_return ruvia::json_value(data);
+    // 只暴露已发布的 UP 目录；条件单位必须随本次读数一起返回，包括失效时的空单位。
+    const std::string_view ids[]{ device->id };
+    const auto snapshots = co_await common::requirePort<common::TelemetryPort>(c, "Telemetry port is not registered").readLive(c, ids);
+    const auto& live = snapshots.front();
+    if (!live) {
+        common::fail(kNotFoundErrorCode, "设备不存在", 404);
     }
-    // 只取当前运行版本对外公布的点，按目录顺序输出，名称和单位不信任缓存覆盖。
-    std::vector<std::string_view> fields;
-    fields.reserve(device->points.size());
-    for (const auto& point : device->points) {
-        fields.emplace_back(point.id);
-    }
-    const auto latest = co_await ruvia::redis(c).hmget(service::message::telemetry::latestKey(device->id), std::span<const std::string_view>(fields));
     points.reserve(device->points.size());
-    for (std::size_t index = 0; index < device->points.size(); ++index) {
-        auto& point = device->points[index];
+    for (auto& point : device->points) {
+        const auto* current = live->find(point.id);
         auto& item = points.emplace_back();
-        item.set<"id">(std::move(point.id)).set<"name">(std::move(point.name)).set<"unit">(std::move(point.unit));
-        if (!latest[index]) {
+        item.set<"id">(std::move(point.id)).set<"name">(std::move(point.name));
+        if (current && current->conditionalUnit && current->reading) {
+            item.set<"unit">(current->unit());
+        } else {
+            item.set<"unit">(std::move(point.unit));
+        }
+        if (!current || !current->reading) {
             item.set_null<"value">().set_null<"time">();
             continue;
         }
-        auto current = ruvia::parse_json<service::message::telemetry::LatestPoint>(*latest[index]).value();
-        if (const auto observed = current.get<"observedAt">()) {
-            item.set<"time">(service::common::utcTimestampFromMilliseconds(*observed));
-        } else {
-            item.set_null<"time">();
-        }
-        item.set<"value">(service::message::telemetry::takeLatestPointValue(std::move(current)));
+        item.set<"time">(common::utcTimestampFromMilliseconds(current->reading->at));
+        item.set<"value">(message::telemetry::latestPointValue(*current));
     }
     co_return ruvia::json_value(data);
 }
@@ -174,39 +172,39 @@ ruvia::task<std::string> ExternalQueryService::alerts(ruvia::context& c, const A
     const auto applyFilters = [&](ruvia::db_query& query, std::string_view recordAlias, std::string_view bindingAlias) {
         auto predicate = ruvia::db_expr::table_column(bindingAlias, entities::OpenAccessKeyDeviceEntity::column_name<"access_key_id">()) == sql::uuid(session.id);
         if (!deviceFilter.empty()) {
-            predicate.and_where(ruvia::db_expr::table_column(recordAlias, service::alert::entities::OpenAlertRecordEntity::column_name<"device_id">()) == sql::uuid(deviceFilter));
+            predicate.and_where(ruvia::db_expr::table_column(recordAlias, service::alert::entities::AlertRecordEntity::column_name<"device_id">()) == sql::uuid(deviceFilter));
         }
         if (!status.empty()) {
-            predicate.and_where(ruvia::db_expr::table_column(recordAlias, service::alert::entities::OpenAlertRecordEntity::column_name<"status">()) == status);
+            predicate.and_where(ruvia::db_expr::table_column(recordAlias, service::alert::entities::AlertRecordEntity::column_name<"status">()) == status);
         }
         if (!severity.empty()) {
-            predicate.and_where(ruvia::db_expr::table_column(recordAlias, service::alert::entities::OpenAlertRecordEntity::column_name<"severity">()) == severity);
+            predicate.and_where(ruvia::db_expr::table_column(recordAlias, service::alert::entities::AlertRecordEntity::column_name<"severity">()) == severity);
         }
         query.where(predicate);
     };
     ruvia::db_query counted;
     counted.select(ruvia::db_expr::count().as("total"))
-        .from(service::alert::entities::OpenAlertRecordEntity::table_name(), "record")
+        .from(service::alert::entities::AlertRecordEntity::table_name(), "record")
         .join_using(ruvia::db_join_type::inner, entities::OpenAccessKeyDeviceEntity::table_name(), "binding", { entities::OpenAccessKeyDeviceEntity::column_name<"device_id">() });
     applyFilters(counted, "record", "binding");
     ruvia::db_query pageRows;
     pageRows.select(ruvia::db_selection::star("record"))
-        .from(service::alert::entities::OpenAlertRecordEntity::table_name(), "record")
+        .from(service::alert::entities::AlertRecordEntity::table_name(), "record")
         .join_using(ruvia::db_join_type::inner, entities::OpenAccessKeyDeviceEntity::table_name(), "binding", { entities::OpenAccessKeyDeviceEntity::column_name<"device_id">() });
     applyFilters(pageRows, "record", "binding");
-    pageRows.order_by(service::alert::entities::OpenAlertRecordEntity::column<"triggered_at">("record").to_expr(), ruvia::order_direction::desc)
-        .add_order_by(service::alert::entities::OpenAlertRecordEntity::column<"id">("record").to_expr(), ruvia::order_direction::desc)
+    pageRows.order_by(service::alert::entities::AlertRecordEntity::column<"triggered_at">("record").to_expr(), ruvia::order_direction::desc)
+        .add_order_by(service::alert::entities::AlertRecordEntity::column<"id">("record").to_expr(), ruvia::order_direction::desc)
         .limit(static_cast<std::uint64_t>(pagination.pageSize))
         .offset(static_cast<std::uint64_t>(pagination.offset));
     ruvia::db_query page;
     page.select({ ruvia::db_selection::star("page_rows"), service::device::entities::DeviceEntity::column<"name">("device").as("device_name"), ruvia::pg_expr::json_get_text(service::device::entities::DeviceEntity::column<"protocol_params">("device").to_expr(), "device_code").as("device_code") })
         .from("page_rows")
-        .join(ruvia::db_join_type::inner, service::device::entities::DeviceEntity::table_name(), "device", service::device::entities::DeviceEntity::column<"id">("device") == service::alert::entities::OpenAlertRecordEntity::column<"device_id">("page_rows"));
-    auto queryBuilder = ruvia::db(c).repository<service::alert::entities::OpenAlertRecordEntity>().query_builder("counted");
+        .join(ruvia::db_join_type::inner, service::device::entities::DeviceEntity::table_name(), "device", service::device::entities::DeviceEntity::column<"id">("device") == service::alert::entities::AlertRecordEntity::column<"device_id">("page_rows"));
+    auto queryBuilder = ruvia::db(c).repository<service::alert::entities::AlertRecordEntity>().query_builder("counted");
     queryBuilder.with("counted", counted).with("page_rows", pageRows).with("page", page);
-    const auto item = ruvia::pg_expr::jsonb_build_object({ sql::text("id"), sql::text(service::alert::entities::OpenAlertRecordEntity::column<"id">("page").to_expr()), sql::text("device"), ruvia::pg_expr::jsonb_build_object({ sql::text("id"), sql::text(service::alert::entities::OpenAlertRecordEntity::column<"device_id">("page").to_expr()), sql::text("code"), ruvia::db_expr::table_column("page", "device_code"), sql::text("name"), ruvia::db_expr::table_column("page", "device_name") }), sql::text("ruleId"), sql::text(service::alert::entities::OpenAlertRecordEntity::column<"rule_id">("page").to_expr()), sql::text("severity"), service::alert::entities::OpenAlertRecordEntity::column<"severity">("page").to_expr(), sql::text("status"), service::alert::entities::OpenAlertRecordEntity::column<"status">("page").to_expr(), sql::text("message"), service::alert::entities::OpenAlertRecordEntity::column<"message">("page").to_expr(), sql::text("time"), ruvia::db_expr::call("iot_utc_timestamp", { service::alert::entities::OpenAlertRecordEntity::column<"triggered_at">("page").to_expr() }) });
-    const std::array<ruvia::db_order_term, 2> alertOrder{ { service::alert::entities::OpenAlertRecordEntity::column<"triggered_at">("page").desc(),
-                                                            service::alert::entities::OpenAlertRecordEntity::column<"id">("page").desc() } };
+    const auto item = ruvia::pg_expr::jsonb_build_object({ sql::text("id"), sql::text(service::alert::entities::AlertRecordEntity::column<"id">("page").to_expr()), sql::text("device"), ruvia::pg_expr::jsonb_build_object({ sql::text("id"), sql::text(service::alert::entities::AlertRecordEntity::column<"device_id">("page").to_expr()), sql::text("code"), ruvia::db_expr::table_column("page", "device_code"), sql::text("name"), ruvia::db_expr::table_column("page", "device_name") }), sql::text("ruleId"), sql::text(service::alert::entities::AlertRecordEntity::column<"rule_id">("page").to_expr()), sql::text("severity"), service::alert::entities::AlertRecordEntity::column<"severity">("page").to_expr(), sql::text("status"), service::alert::entities::AlertRecordEntity::column<"status">("page").to_expr(), sql::text("message"), service::alert::entities::AlertRecordEntity::column<"message">("page").to_expr(), sql::text("time"), ruvia::db_expr::call("iot_utc_timestamp", { service::alert::entities::AlertRecordEntity::column<"triggered_at">("page").to_expr() }) });
+    const std::array<ruvia::db_order_term, 2> alertOrder{ { service::alert::entities::AlertRecordEntity::column<"triggered_at">("page").desc(),
+                                                            service::alert::entities::AlertRecordEntity::column<"id">("page").desc() } };
     const auto list = ruvia::db_expr::coalesce({ ruvia::pg_expr::jsonb_agg(item, alertOrder), emptyJsonArray() });
     queryBuilder.select({ pageJson(list, pagination) }).from_cte("counted");
     co_return (co_await queryBuilder.get_scalar<std::string>()).value_or("[]");

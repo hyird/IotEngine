@@ -10,7 +10,7 @@ namespace service::message::lock {
 inline constexpr std::int64_t kVpnDefaultNetwork{ 5282804697543808073 };
 inline constexpr std::int64_t kVpnAddressAllocation{ 5282804697543808068 };
 inline constexpr std::int64_t kVpnReconciliation{ 5282804697543808071 };
-// device_data chunk interval and compression policy reconciliation at startup.
+// History chunk interval and compression policy reconciliation at startup.
 inline constexpr std::int64_t kDeviceDataStoragePolicy{ 5282804697543808078 };
 inline constexpr std::int64_t kOutboxReceiptCleanup{ 734624 };
 // Two-key form pg_advisory_xact_lock(int4, int4) guarding firmware storage.

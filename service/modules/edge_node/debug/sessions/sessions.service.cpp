@@ -297,9 +297,13 @@ ruvia::task<debug::EventResult> DebugSessionService::openSerial(debug::EventCont
         if (!path.starts_with("/dev/") || path.find_first_of("\r\n") != std::string::npos) {
             service::common::fail(17021, "串口路径无效", 400);
         }
-        auto portBuilder = db(c).repository<entities::EdgeNodeSerialEntity>().query_builder();
-        portBuilder.select({ entities::EdgeNodeSerialEntity::column<"available">().select() }).where(ruvia::db_expr::column(entities::EdgeNodeSerialEntity::column_name<"node_id">()) == ruvia::db_expr::value(session->node).cast(Type::uuid)).and_where(ruvia::db_expr::column(entities::EdgeNodeSerialEntity::column_name<"path">()) == path);
-        if (!(co_await portBuilder.get_scalar<bool>()).value_or(false)) {
+        using Resource = entities::EdgeNodeResourceEntity;
+        auto portBuilder = db(c).repository<Resource>().query_builder();
+        portBuilder.where(Resource::column<"node_id">() == session->node)
+            .and_where(Resource::column<"kind">() == "serial")
+            .and_where(Resource::column<"resource_key">() == path)
+            .and_where(Resource::column<"available">().is_true());
+        if (!co_await portBuilder.get_exists()) {
             service::common::fail(17008, "节点串口不存在或不可用", 409);
         }
         const auto result = co_await serialOperation(c, session->node, session->id, session->connection, "serial-open", [&path](service::message::serial_debug::Request& request) {

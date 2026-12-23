@@ -30,11 +30,11 @@ RUVIA_DB_ENTITY(
 );
 
 RUVIA_DB_ENTITY(
-    DeviceDataAcquisitionEntity,
-    "device_data_acquisition",
-    RUVIA_DB_COLUMN(id, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::uuid, .primary_key_ = true }),
+    TelemetryFrameEntity,
+    "telemetry_frame",
+    RUVIA_DB_COLUMN(device_id, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::uuid, .primary_key_ = true }),
     RUVIA_DB_COLUMN(report_time, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::timestamp_tz, .primary_key_ = true }),
-    RUVIA_DB_COLUMN(device_id, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::uuid }),
+    RUVIA_DB_COLUMN(id, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::uuid, .primary_key_ = true }),
     RUVIA_DB_COLUMN(link_id, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::uuid }),
     RUVIA_DB_COLUMN(connection_id, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::uuid }),
     RUVIA_DB_COLUMN(protocol, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::text }),
@@ -43,34 +43,29 @@ RUVIA_DB_ENTITY(
     RUVIA_DB_COLUMN(function_code, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::text, .nullable_ = true }),
     RUVIA_DB_COLUMN(raw_payload_hex, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::jsonb, .default_expression_ = ruvia::fixed_string{ "'[]'::jsonb" } }),
     RUVIA_DB_COLUMN(model_id, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::uuid, .nullable_ = true }),
-    RUVIA_DB_COLUMN(configuration_digest, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::varchar, .nullable_ = true, .length_ = 64 }),
-    RUVIA_DB_COLUMN(created_at, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::timestamp_tz, .default_expression_ = ruvia::fixed_string{ "now()" } })
+    RUVIA_DB_COLUMN(configuration_digest, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::text, .nullable_ = true }),
+    RUVIA_DB_COLUMN(created_at, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::timestamp_tz, .default_expression_ = ruvia::fixed_string{ "now()" } }),
+    RUVIA_DB_COLUMN(points, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::jsonb, .default_expression_ = ruvia::fixed_string{ "'{}'::jsonb" } })
 );
 
 RUVIA_DB_ENTITY(
-    DeviceDataEntity,
-    "device_data",
-    RUVIA_DB_COLUMN(report_time, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::timestamp_tz, .primary_key_ = true }),
-    RUVIA_DB_COLUMN(acquisition_id, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::uuid, .primary_key_ = true }),
+    TelemetryStateEntity,
+    "telemetry_state",
     RUVIA_DB_COLUMN(device_id, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::uuid, .primary_key_ = true }),
-    RUVIA_DB_COLUMN(point_id, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::text, .primary_key_ = true }),
-    RUVIA_DB_COLUMN(link_id, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::uuid }),
-    RUVIA_DB_COLUMN(connection_id, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::uuid }),
-    RUVIA_DB_COLUMN(protocol, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::text }),
-    RUVIA_DB_COLUMN(source, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::text }),
-    RUVIA_DB_COLUMN(occurred_at, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::timestamp_tz }),
-    RUVIA_DB_COLUMN(model_id, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::uuid, .nullable_ = true }),
-    RUVIA_DB_COLUMN(configuration_digest, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::varchar, .nullable_ = true, .length_ = 64 }),
-    RUVIA_DB_COLUMN(function_code, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::text, .nullable_ = true }),
-    RUVIA_DB_COLUMN(point_name, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::text, .default_expression_ = ruvia::fixed_string{ "''::text" } }),
-    RUVIA_DB_COLUMN(unit, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::text, .default_expression_ = ruvia::fixed_string{ "''::text" } }),
-    RUVIA_DB_COLUMN(value_type, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::text }),
-    RUVIA_DB_COLUMN(quality, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::text, .default_expression_ = ruvia::fixed_string{ "'good'::text" } }),
-    RUVIA_DB_COLUMN(value_int, std::int64_t, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::big_int, .nullable_ = true }),
-    RUVIA_DB_COLUMN(value_double, double, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::double_, .nullable_ = true }),
-    RUVIA_DB_COLUMN(value_bool, bool, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::boolean, .nullable_ = true }),
-    RUVIA_DB_COLUMN(value_text, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::text, .nullable_ = true }),
-    RUVIA_DB_COLUMN(created_at, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::timestamp_tz, .default_expression_ = ruvia::fixed_string{ "now()" } })
+    RUVIA_DB_COLUMN(points, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::jsonb, .default_expression_ = ruvia::fixed_string{ "'{}'::jsonb" } }),
+    RUVIA_DB_COLUMN(anchors, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::jsonb, .default_expression_ = ruvia::fixed_string{ "'{}'::jsonb" } }),
+    RUVIA_DB_COLUMN(last_sequence, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::text, .default_expression_ = ruvia::fixed_string{ "''" } }),
+    RUVIA_DB_COLUMN(last_report_at_ms, std::int64_t, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::big_int, .default_expression_ = ruvia::fixed_string{ "0" } }),
+    RUVIA_DB_COLUMN(online_until_ms, std::int64_t, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::big_int, .default_expression_ = ruvia::fixed_string{ "0" } }),
+    RUVIA_DB_COLUMN(derived, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::jsonb, .default_expression_ = ruvia::fixed_string{ "'{}'::jsonb" } }),
+    RUVIA_DB_COLUMN(derived_base, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::jsonb, .default_expression_ = ruvia::fixed_string{ "'{}'::jsonb" } }),
+    RUVIA_DB_COLUMN(derived_due_ms, std::int64_t, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::big_int, .nullable_ = true }),
+    RUVIA_DB_COLUMN(alert_sequence, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::text, .default_expression_ = ruvia::fixed_string{ "''" } }),
+    RUVIA_DB_COLUMN(alert_observed_at_ms, std::int64_t, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::big_int, .default_expression_ = ruvia::fixed_string{ "0" } }),
+    RUVIA_DB_COLUMN(alert_message_id, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::uuid, .nullable_ = true }),
+    RUVIA_DB_COLUMN(alert_data, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::jsonb, .default_expression_ = ruvia::fixed_string{ "'{}'::jsonb" } }),
+    RUVIA_DB_COLUMN(alert_previous_data, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::jsonb, .default_expression_ = ruvia::fixed_string{ "'{}'::jsonb" } }),
+    RUVIA_DB_COLUMN(alert_activity_at_ms, std::int64_t, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::big_int, .default_expression_ = ruvia::fixed_string{ "0" } })
 );
 
 // device_model 是 device JOIN protocol_config 的只读视图（见 service/config/schema.cpp）；视图列由 PostgreSQL 报告为可空。

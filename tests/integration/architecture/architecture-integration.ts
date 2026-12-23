@@ -12,6 +12,7 @@ import {
     until,
 } from '../../fixtures/integration/integration-helpers-fixture';
 import { sharedChannel } from '../../fixtures/redis/redis_channel.fixture';
+import { appendTelemetry, journalDrained } from '../../fixtures/redis/telemetry.fixture';
 
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
@@ -97,14 +98,27 @@ try {
     console.log('PASS same address across links; duplicate on same link rejected');
 
     // A crashed process leaves both leases and the last online sample behind.
-    await redis.send('HSET', [`iot:v2:runtime:device:${device}`, 'state', 'online']);
-    await redis.send('HSET', [
-        `iot:v2:device:${device}:latest`,
-        '_device_id',
-        device,
-        '_element_ids',
-        JSON.stringify({ [point]: true }),
+    const sample = id();
+    const at = String(Date.now());
+    await appendTelemetry(redis, [
+        Object.entries({
+            acquisition_id: sample,
+            causation_id: sample,
+            link_id: link,
+            device_id: device,
+            device_code: '0000000001',
+            protocol: 'Modbus',
+            connection_id: id(),
+            occurred_at_ms: at,
+            observed_at_ms: at,
+            model_id: protocol,
+            storage_policy: 'report',
+            source: 'collector',
+            values_json: JSON.stringify({ values: { [point]: { value: true } } }),
+            raw_payload_hex: '[]',
+        }).flat(),
     ]);
+    await until(() => journalDrained(redis), 'the last online sample was not acknowledged');
     await redis.send('SET', [`iot:v2:owner:link:${link}`, instance, 'PX', '120000']);
     await redis.send('HSET', [
         `iot:v3:device:connection:${device}`,
@@ -132,9 +146,22 @@ try {
         assert.equal(row.id, device);
         return row;
     };
+    const detail = await api(`/v1/devices/${device}`);
+    assert.equal(detail.status, 200, JSON.stringify(detail));
+    assert.equal(detail.body.data.connected, false);
+    assert.equal(detail.body.data.connectionState, 'disconnected');
+    assert.equal(
+        detail.body.data.runtimeState,
+        'online',
+        'fresh telemetry is independent of routing'
+    );
     const stale = await gatewayRow();
     assert.equal(stale.connected, false);
     assert.equal(stale.runtimeState, 'offline');
+    assert.equal(stale.runtimeReason, 'no_connection');
+    assert.deepEqual(stale.elements, detail.body.data.elements);
+    assert.equal(stale.elements[0].id, point);
+    assert.equal(stale.elements[0].value, '1');
     const rejected = await api(`/v1/devices/${device}/commands`, request);
     assert.equal(rejected.status, 409, JSON.stringify(rejected));
     assert.equal(rejected.body.code, 24003);
@@ -143,6 +170,8 @@ try {
     const recovered = await gatewayRow();
     assert.equal(recovered.connected, true);
     assert.equal(recovered.runtimeState, 'online');
+    assert.equal(recovered.connectionState, 'connected');
+    assert.deepEqual(recovered.elements, stale.elements);
     console.log('PASS stale Collector leases rejected; live remote instance routable');
     const responses = await Promise.all(
         Array.from({ length: 8 }, () => api(`/v1/devices/${device}/commands`, request))
@@ -200,17 +229,35 @@ try {
     const fields = tasks[0][1];
     const createdAt = Number(fields[fields.indexOf('created_at_ms') + 1]);
     assert(Number.isSafeInteger(createdAt) && createdAt > 0);
-    const [attempt] =
-        await db`SELECT extract(epoch FROM deadline) * 1000 = ${createdAt + 60_000}::bigint AS aligned
-        FROM command_attempt WHERE operation_id=${commandId}`;
+    const [delivery] =
+        await db`SELECT extract(epoch FROM deadline) * 1000 = ${createdAt + 60_000}::bigint AS aligned,
+            claimed_at IS NOT NULL AND dispatched_at IS NOT NULL AND sent_at IS NULL AS published
+        FROM command_operation WHERE id=${commandId}`;
+    assert.equal(delivery.published, true);
+    const snapshot = await api(`/v1/modbus-server/commands/events?commandIds=${commandId}`);
+    const [visible] = snapshot.body.data.statuses;
+    assert.equal(visible.command_id, commandId);
+    assert.equal(visible.status, 'AWAITING_RESULT');
+    for (const field of [
+        'payload',
+        'queue_key',
+        'queue_kind',
+        'node_id',
+        'max_length',
+        'deadline',
+        'claimed_at',
+        'dispatched_at',
+        'sent_at',
+    ])
+        assert(!Object.hasOwn(visible, field), `command status leaked ${field}`);
     assert.equal(
-        attempt.aligned,
+        delivery.aligned,
         true,
         'database and Collector must expire at the same millisecond'
     );
     // Arm a future deadline once, then perform only reads. Expiry must wake the
     // result worker without another database mutation or result notification.
-    await db`UPDATE command_attempt SET deadline=clock_timestamp()+INTERVAL '2 seconds' WHERE operation_id=${commandId}`;
+    await db`UPDATE command_operation SET deadline=clock_timestamp()+INTERVAL '2 seconds' WHERE id=${commandId}`;
     await publishFixtureEvent(
         redis,
         'iot:v3:command-result',
@@ -266,20 +313,23 @@ try {
         unsent = id();
     await db`INSERT INTO command_request(id,actor,idempotency_key,device_id,payload)
         VALUES(${expiryRequest},${admin},${id()},${device},'[]'::jsonb)`;
-    await db`INSERT INTO command_operation(id,request_id,ordinal,device_id,device_code,protocol,status)
-        VALUES(${locked},${expiryRequest},0,${device},'0000000001','Modbus','DISPATCHING'),
-              (${unsent},${expiryRequest},1,${device},'0000000001','Modbus','ACCEPTED')`;
+    await db`INSERT INTO command_operation(id,request_id,ordinal,device_id,device_code,protocol,status,
+            queue_key,queue_kind,payload,max_length,claimed_at,deadline)
+        VALUES(${locked},${expiryRequest},0,${device},'0000000001','Modbus','DISPATCHING',
+            ${queue},'stream','["field","locked"]'::jsonb,100,now(),now())`;
     const expiredAs = async (operation: string, status: string, reason: string) =>
         (
             await db`SELECT 1 FROM command_operation WHERE id=${operation} AND status=${status}
             AND reason=${reason} AND completed_at IS NOT NULL`
         ).length === 1;
     await db.begin(async (tx) => {
-        // Hold one operation while a separate connection makes both attempts visible.
-        await tx`SELECT id FROM command_operation WHERE id=${locked} FOR NO KEY UPDATE`;
-        await db`INSERT INTO command_attempt(operation_id,queue_key,queue_kind,payload,submitted_by,max_length,claimed_at,deadline)
-            VALUES(${locked},${queue},'stream','["field","locked"]'::jsonb,${admin},100,now(),now()),
-                  (${unsent},${queue},'stream','["field","unsent"]'::jsonb,${admin},100,NULL,now())`;
+        const [held] =
+            await tx`SELECT status FROM command_operation WHERE id=${locked} FOR NO KEY UPDATE`;
+        assert.equal(held.status, 'DISPATCHING');
+        await db`INSERT INTO command_operation(id,request_id,ordinal,device_id,device_code,protocol,status,
+                queue_key,queue_kind,payload,max_length,deadline)
+            VALUES(${unsent},${expiryRequest},1,${device},'0000000001','Modbus','ACCEPTED',
+                ${queue},'stream','["field","unsent"]'::jsonb,100,now())`;
         await redis.send('PUBLISH', [sharedChannel(redisUrl, 'wake:command-dispatch'), '1']);
         await until(
             () => expiredAs(unsent, 'REJECTED', 'dispatch_deadline_expired'),
@@ -400,13 +450,25 @@ try {
     // A skipped, still-dispatchable command must be retried before its deadline
     // even when releasing its row lock does not publish a second notification.
     const marker = id();
-    await db`INSERT INTO command_operation(id,request_id,ordinal,device_id,device_code,protocol,status)
-        VALUES(${marker},${expiryRequest},7,${device},'0000000001','Modbus','ACCEPTED')`;
+    await assert.rejects(
+        async () => {
+            await db`UPDATE command_operation SET deadline=now() WHERE id=${accepted}`;
+        },
+        { errno: '23514' },
+        'incomplete delivery data must not make an operation dispatchable'
+    );
+    const [pending] = await db`UPDATE command_operation SET queue_key=${queue},queue_kind='stream',
+        payload='["field","pending"]'::jsonb,max_length=100,deadline=now()+interval '1 minute'
+        WHERE id=${accepted} RETURNING status`;
+    assert.equal(pending.status, 'ACCEPTED', 'a status-only operation must not be dispatched');
     await db.begin(async (tx) => {
-        await tx`SELECT id FROM command_operation WHERE id=${accepted} AND status='ACCEPTED' FOR NO KEY UPDATE`;
-        await db`INSERT INTO command_attempt(operation_id,queue_key,queue_kind,payload,submitted_by,max_length,deadline)
-            VALUES(${accepted},${queue},'stream','["field","pending"]'::jsonb,${admin},100,now()+interval '1 minute'),
-                  (${marker},${queue},'stream','["field","expired"]'::jsonb,${admin},100,now())`;
+        const [held] =
+            await tx`SELECT status FROM command_operation WHERE id=${accepted} FOR NO KEY UPDATE`;
+        assert.equal(held.status, 'ACCEPTED');
+        await db`INSERT INTO command_operation(id,request_id,ordinal,device_id,device_code,protocol,status,
+                queue_key,queue_kind,payload,max_length,deadline)
+            VALUES(${marker},${expiryRequest},7,${device},'0000000001','Modbus','ACCEPTED',
+                ${queue},'stream','["field","expired"]'::jsonb,100,now())`;
         await redis.send('PUBLISH', [sharedChannel(redisUrl, 'wake:command-dispatch'), '1']);
         await until(
             () => expiredAs(marker, 'REJECTED', 'dispatch_deadline_expired'),
@@ -562,22 +624,18 @@ try {
            OR (aggregate_type='command' AND aggregate_id IN (${device}, ${secondDevice}))`.catch(
         () => {}
     );
-    await db`DELETE FROM command_attempt WHERE operation_id IN (SELECT id FROM command_operation WHERE device_id IN (${device}, ${secondDevice}))`.catch(
-        () => {}
-    );
     await db`DELETE FROM command_operation WHERE device_id IN (${device}, ${secondDevice})`.catch(
         () => {}
     );
     await db`DELETE FROM command_request WHERE device_id IN (${device}, ${secondDevice})`.catch(
         () => {}
     );
+    await db`DELETE FROM telemetry_frame WHERE device_id=${device}`.catch(() => {});
     await db`DELETE FROM device WHERE id IN (${device}, ${secondDevice})`.catch(() => {});
     await db`DELETE FROM link WHERE id IN (${link}, ${secondLink})`.catch(() => {});
     await db`DELETE FROM protocol_config WHERE id=${protocol}`.catch(() => {});
     await redis
         .send('DEL', [
-            `iot:v2:device:${device}:latest`,
-            `iot:v2:runtime:device:${device}`,
             `iot:v2:owner:link:${link}`,
             `iot:v3:device:connection:${device}`,
             `iot:channel:command:worker:${instance}:0:high`,

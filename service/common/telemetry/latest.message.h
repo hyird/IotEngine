@@ -1,11 +1,11 @@
 #pragma once
 
-#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
-#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -18,73 +18,97 @@
 namespace service::message::telemetry {
 
 // 规范化遥测中的点位按 ID 编址；各协议额外的历史字段不参与实时投影或图片投递。
-RUVIA_MODEL(ReportedPoint, RUVIA_OPTIONAL_FIELD(value, ruvia::json_value, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(type, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(name, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(unit, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(dataType, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(visible, bool, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(quality, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(derived, bool), RUVIA_OPTIONAL_FIELD(value_text, ruvia::model_string, RUVIA_NULLABLE));
-RUVIA_MODEL(ReportedValues, RUVIA_REQUIRED_FIELD(values, ruvia::model_map<ReportedPoint>));
+RUVIA_MODEL(ReportedPoint, RUVIA_OPTIONAL_FIELD(value, ruvia::json_value, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(type, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(name, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(unit, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(dataType, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(visible, bool, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(quality, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(derived, bool), RUVIA_OPTIONAL_FIELD(value_text, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(value_type, ruvia::model_string, RUVIA_NULLABLE));
+RUVIA_MODEL(ReportedValues, RUVIA_REQUIRED_FIELD(values, ruvia::model_map<ReportedPoint>), RUVIA_OPTIONAL_FIELD(function_code, ruvia::json_value, RUVIA_NULLABLE));
 
-// Redis 最新点：投影和首报可能只提供部分字段。只有测量值的 JSON 类型由点位决定。
-RUVIA_MODEL(LatestPoint, RUVIA_OPTIONAL_FIELD(id, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(name, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(value, ruvia::json_value, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(unit, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(dataType, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(access, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(visible, bool, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(quality, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(group, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(encode, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(scale, double, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(decimals, std::int64_t, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(sort, std::int64_t, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(protocol, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(observedAt, std::int64_t, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(sequence, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(updatedAt, std::int64_t, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(source, ruvia::model_string, RUVIA_NULLABLE));
+// 目录决定可见点、控制能力与输出类型。读者持有不可变快照；增量只替换受影响的采样。
+struct LiveReading final {
+    std::int64_t at{};
+    std::string sequence;
+    std::string recordId;
+    ruvia::json_value value;
+    std::string exactText;
+    std::string quality;
+    std::string source;
+    std::string name;
+    std::string dataType;
+    std::string unit;
+    bool visible{ true };
+};
+
+struct LatestPoint final {
+    std::string id;
+    std::string configuredName;
+    std::string configuredUnit;
+    std::string configuredType;
+    std::string group;
+    std::string encode;
+    std::int64_t decimals{ -1 };
+    bool writable{};
+    bool derived{};
+    bool conditionalUnit{};
+    bool configuredVisible{ true };
+    std::shared_ptr<const LiveReading> reading;
+
+    [[nodiscard]] const std::string& name() const& {
+        if (!configuredName.empty()) {
+            return configuredName;
+        }
+        return reading && !reading->name.empty() ? reading->name : id;
+    }
+
+    [[nodiscard]] const std::string& unit() const& {
+        return reading && (conditionalUnit || configuredUnit.empty()) ? reading->unit : configuredUnit;
+    }
+
+    [[nodiscard]] const std::string& dataType() const& {
+        return reading && configuredType.empty() ? reading->dataType : configuredType;
+    }
+
+    [[nodiscard]] bool visible() const {
+        return configuredVisible && (!reading || reading->visible);
+    }
+};
 
 inline ruvia::model_string latestPointText(const LatestPoint& point) {
-    const auto& value = point.get<"value">();
-    if (!value || value->is_null()) {
+    if (!point.reading || point.reading->value.is_null()) {
         return ruvia::model_string("-");
     }
-    const auto& type = point.get<"dataType">();
-    if (value->is_string()) {
-        auto text = value->get<ruvia::model_string>().value();
-        if (type && type->view() == "BOOL") {
+    const auto& value = point.reading->value;
+    if (value.is_string()) {
+        auto text = value.get<ruvia::model_string>().value();
+        if (point.dataType() == "BOOL") {
             return ruvia::model_string(canonicalPointText(text.view(), "BOOL"));
         }
         return text;
     }
-    return ruvia::model_string(canonicalPointText(value->view(), type ? type->view() : std::string_view{}));
+    if (value.is_number() && !point.reading->exactText.empty()) {
+        return ruvia::model_string(point.reading->exactText);
+    }
+    return ruvia::model_string(canonicalPointText(value.view(), point.dataType()));
 }
 
-inline ruvia::json_value takeLatestPointValue(LatestPoint&& point) {
-    const auto& type = point.get<"dataType">();
-    auto value = std::move(point).take<"value">();
-    return value ? canonicalPointValue(std::move(*value), type ? type->view() : std::string_view{}) : ruvia::json_value{};
+inline ruvia::json_value latestPointValue(const LatestPoint& point) {
+    return point.reading ? canonicalPointValue(point.reading->value.clone(), point.dataType()) : ruvia::json_value{};
 }
 
-// _element_ids 缺失时尚未下发目录；已下发的空目录不能回退到缓存中的历史点。
-struct LatestPoints final {
-    using Points = std::map<std::string, LatestPoint, std::less<>>;
-    std::optional<ruvia::model_map<bool>> configured;
-    Points points;
+struct LiveDevice final {
+    std::int64_t lastReportAtMs{};
+    std::int64_t onlineUntilMs{};
+    std::vector<LatestPoint> points;
+    std::map<std::string, std::size_t, std::less<>> positions;
 
-    bool add(std::string_view field, std::string_view raw) {
-        if (field == "_element_ids") {
-            auto ids = ruvia::parse_json<ruvia::model_map<bool>>(raw);
-            if (!ids) {
-                throw std::invalid_argument("invalid latest values configuration");
-            }
-            configured.emplace(std::move(*ids));
-        } else if (!field.empty() && field.front() != '_') {
-            auto point = ruvia::parse_json<LatestPoint>(raw);
-            if (!point) {
-                return false;
-            }
-            auto id = std::move(*point).take<"id">();
-            points.insert_or_assign(id ? std::move(*id).take_string() : std::string(field), std::move(*point));
-        }
-        return true;
+    [[nodiscard]] const LatestPoint* find(std::string_view id) const& {
+        const auto it = positions.find(id);
+        return it == positions.end() ? nullptr : &points[it->second];
     }
 
-    std::vector<Points::value_type*> ordered() & {
-        std::vector<Points::value_type*> result;
-        result.reserve(points.size());
-        for (auto& entry : points) {
-            if (!configured || (!entry.first.empty() && configured->contains(entry.first))) {
-                result.push_back(&entry);
-            }
-        }
-        std::ranges::sort(result, [](const auto* left, const auto* right) {
-            const auto lhs = left->second.template get<"sort">().value_or(0);
-            const auto rhs = right->second.template get<"sort">().value_or(0);
-            return lhs != rhs ? lhs < rhs : left->first < right->first;
-        });
-        return result;
+    [[nodiscard]] bool online(std::int64_t nowMs) const {
+        return lastReportAtMs > 0 && nowMs < onlineUntilMs;
     }
 };
+
+// 与输入设备一一对应，重复 ID 共享快照，已删除的设备没有快照。
+using LiveBatch = std::vector<std::shared_ptr<const LiveDevice>>;
 
 } // namespace service::message::telemetry

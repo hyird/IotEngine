@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
-import { apiBase } from '../integration/architecture-fixture';
 import { consumeServerSentEvents } from '../../../web/lib/sse';
 import type { ServerSentEvent } from '../../../web/utils/sse';
+import { apiBase } from '../integration/architecture-fixture';
 
 export interface SnapshotSubscription {
     readonly commentCount: number;
@@ -14,10 +14,10 @@ export interface SnapshotSubscription {
 export async function openSnapshotSubscription(
     path: string,
     bearer: string,
-    options?: { includeUser?: boolean }
+    options?: { includeUser?: boolean; baseUrl?: string }
 ): Promise<SnapshotSubscription> {
     const controller = new AbortController();
-    const response = await fetch(apiBase + path, {
+    const response = await fetch((options?.baseUrl ?? apiBase) + path, {
         headers: {
             Accept: 'text/event-stream',
             Authorization: `Bearer ${bearer}`,

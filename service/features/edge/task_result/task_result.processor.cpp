@@ -462,14 +462,14 @@ ruvia::task<void> TaskResultProjection::saveCommandResult(ruvia::web_worker_cont
         co_return;
     }
     using Operation = service::command::entities::CommandOperationEntity;
-    using Attempt = service::command::entities::CommandAttemptEntity;
     auto operationBuilder = ruvia::db(context).template repository<Operation>().query_builder("o");
     using Model = service::protocol::entities::ProtocolConfigEntity;
     const auto modelConfig = Model::column<"config">("m").to_expr();
     operationBuilder.select({ Operation::column<"protocol">("o").select(), { "elements", (Operation::column<"elements">("o").to_expr()).cast(ruvia::db_data_type::text) }, { "model_id", (Model::column<"id">("m").to_expr()).cast(ruvia::db_data_type::text) }, { "storage_policy", config::detail::textDefault(ruvia::pg_expr::json_get_text(modelConfig, "storagePolicy"), "report") } })
         .template join<Model>(ruvia::db_join_type::left, "m", Model::column<"id">("m") == Operation::column<"model_id">("o"))
-        .template join<Attempt>(ruvia::db_join_type::inner, "a", Attempt::column<"operation_id">("a") == Operation::column<"id">("o"))
-        .where(((Operation::column<"id">("o").to_expr() == ruvia::db_expr::value(commandId).cast(ruvia::db_data_type::uuid)) && (Operation::column<"device_id">("o").to_expr() == ruvia::db_expr::value(deviceId).cast(ruvia::db_data_type::uuid))) && (Attempt::column<"node_id">("a").to_expr() == ruvia::db_expr::value(nodeId)));
+        .where(Operation::column<"id">("o").to_expr() == ruvia::db_expr::value(commandId).cast(ruvia::db_data_type::uuid))
+        .and_where(Operation::column<"device_id">("o").to_expr() == ruvia::db_expr::value(deviceId).cast(ruvia::db_data_type::uuid))
+        .and_where(Operation::column<"node_id">("o").to_expr() == ruvia::db_expr::value(nodeId).cast(ruvia::db_data_type::uuid));
     operationBuilder.add_select({ { "storage_interval", config::detail::textDefault(ruvia::pg_expr::json_get_text(modelConfig, "storageIntervalSeconds"), "0") } });
     const auto operation = co_await operationBuilder.get_first<persistence::CommandReadback>();
     if (!operation) {

@@ -2,12 +2,18 @@
 #include <cstdint>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <optional>
+#include <span>
 #include <stdexcept>
+#include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 #include "service/common/telemetry/parsed.message.h"
 #include "service/features/derived/derived.processor.h"
+#include "service/features/ingest/telemetry.protocol.h"
 
 using namespace service::derived;
 
@@ -17,9 +23,121 @@ void require(bool value, const char* reason) {
     }
 }
 
+namespace {
+using Input = service::message::ParsedDeviceMessage;
+
+Input sample(std::string id, std::int64_t at, std::string values, std::string plan) {
+    Input input;
+    input.messageId = input.acquisitionId = input.causationId = id;
+    input.deviceId = "device";
+    input.linkId = "link";
+    input.deviceCode = "code";
+    input.protocol = "Modbus";
+    input.connectionId = "gateway";
+    input.rawPacketIds = { "packet" };
+    input.rawPayloads = { { 1, 2 } };
+    input.sequence = std::move(id);
+    input.observedAtMs = at;
+    input.occurredAtMs = at + 100;
+    input.valuesJson = std::move(values);
+    input.derivedJson = std::move(plan);
+    service::telemetry::contract::normalize(input);
+    return service::message::parsedFrom({ .fields = service::message::parsedFields(input) });
+}
+
+ruvia::json_value output(const Input& input, std::string_view id) {
+    const auto root = ruvia::json_value::parse(input.valuesJson).value();
+    const auto points = root.get<ruvia::json_value>("values").take_value().value();
+    return points.get<ruvia::json_value>(id).take_value().value().clone();
+}
+
+void testWorkerCheckpoint() {
+    constexpr auto config = R"({"connection":{"password":"secret"},"registers":[{"id":"a","address":123}],"derivedPoints":[{"id":"avg","kind":"average","sourceAlias":"x","windowSeconds":2,"maxAgeSeconds":3,"custom":"secret","inputs":[{"alias":"x","pointId":"a","vendor":"secret"}]},{"id":"two","kind":"expression","expression":"v*2","inputs":[{"alias":"v","pointId":"avg"}],"maxAgeSeconds":3}]})";
+    const auto plan = DerivedPointProcessor::project("device", config);
+    require(!plan.empty() && plan.find("secret") == std::string::npos && plan.find("registers") == std::string::npos, "the plan leaked device or vendor configuration");
+    require(DerivedPointProcessor::project("device", R"({"derivedPoints":[],"password":"secret"})").empty(), "empty definitions generated a plan");
+    auto first = sample("a", 1000, R"({"function_code":"read","values":{"a":{"value":12},"counter":{"value":18446744073709551615}}})", plan);
+    Checkpoint checkpoint;
+    require(first.derivedJson == plan && !checkpoint.advance(first), "single-source output was not kept in its acquisition");
+    const auto doubled = output(first, "two");
+    require(doubled.get<double>("value").take_value() == 24 && doubled.get<std::int64_t>("received_time_ms").take_value() == 1100 && doubled.get<std::int64_t>("sample_time_ms").take_value() == 1000, "same-frame expression lost event time or history metadata");
+    require(first.valuesJson.find("18446744073709551615") != std::string::npos && first.valuesJson.find("\"function_code\":\"read\"") != std::string::npos && first.rawPacketIds.front() == "packet", "same-frame projection changed the raw observation");
+    require(checkpoint.deadline() == 3000, "first window deadline did not follow event time");
+    auto stale = Checkpoint::expiry(*checkpoint.trigger(), 3000);
+    auto next = sample("b", 2000, R"({"values":{"a":{"value":16}}})", plan);
+    require(!checkpoint.advance(next), "a single-source frame was split after the first update");
+    const auto mean = output(next, "avg");
+    require(mean.get<double>("value").take_value() == 14, "incremental average discarded the previous frame");
+    const auto persisted = checkpoint.encode();
+    auto heartbeat = sample("c", 3200, R"({"values":{}})", plan);
+    heartbeat.protocol = "SL651";
+    require(!checkpoint.advance(heartbeat) && persisted == checkpoint.encode() && service::telemetry::contract::Observation(heartbeat).activityOnly(), "SL651 activity advanced a window or created a history point");
+    Checkpoint restored;
+    restored.restore(persisted);
+    require(restored.deadline() == 3000 && restored.active(), "restart lost the earliest window deadline");
+    require(!restored.advance(stale) && stale.eventKind == "skip" && restored.encode() == persisted, "replaced trigger with the same due time advanced the current generation");
+    auto timer = Checkpoint::expiry(*restored.trigger(), *restored.deadline());
+    service::telemetry::contract::normalize(timer);
+    auto expiry = service::message::parsedFrom({ .fields = service::message::parsedFields(timer) });
+    require(expiry.eventKind == "derived_expiry" && expiry.derivedJson.empty() && expiry.messageId != stale.messageId, "trigger lost its progress identity in the journal");
+    require(!restored.advance(expiry) && expiry.eventKind == "sample" && expiry.source == "derived" && expiry.rawPayloads.empty(), "window expiry was not consumed locally");
+    const auto refreshed = output(expiry, "two");
+    require(refreshed.get<double>("value").take_value() == 32 && restored.deadline() == 4000, "restart lost samples or failed to propagate window expiration");
+    require(!restored.advance(timer) && timer.eventKind == "skip" && restored.deadline() == 4000, "duplicate expiry was not idempotent");
+    auto revoked = Checkpoint::expiry(*restored.trigger(), 4000);
+    revoked.derivedRevoked = true;
+    require(!restored.advance(revoked) && revoked.eventKind == "skip" && !restored.active() && !restored.deadline(), "configuration revocation left a live timer");
+    auto cleared = sample("c", 2400, R"({"values":{"a":{"value":19}}})", {});
+    require(!checkpoint.advance(cleared) && checkpoint.encode() == "{}" && !checkpoint.deadline(), "removing the last definition failed to retire a window");
+}
+
+void testWorkerMultiSource(std::string_view config, std::span<const std::string_view> sources) {
+    std::shared_ptr<const DeviceCalculation> historyProgram;
+    const auto plan = DerivedPointProcessor::project("device", config, sources, "snapshot", &historyProgram);
+    require(historyProgram && !plan.empty(), "snapshot projection lost its historical program");
+    const auto observation = [&plan](std::string id, std::int64_t at, std::string values) {
+        auto input = sample(std::move(id), at, std::move(values), plan);
+        input.configurationDigest = "snapshot";
+        input.configurationEpoch = 2;
+        input.source = "edge";
+        return input;
+    };
+    auto raw = observation("a", 1000, R"({"values":{"register":{"value":12}}})");
+    const auto wire = raw.valuesJson;
+    Checkpoint checkpoint;
+    const auto converted = checkpoint.advance(raw);
+    require(converted && converted->source == "derived" && raw.valuesJson == wire && converted->rawPacketIds.empty() && converted->rawPayloads.empty() && converted->derivedJson.empty(), "multi-source results contaminated the raw frame or copied packet data");
+    Checkpoint resumed;
+    resumed.restore(checkpoint.encode());
+    auto readback = sample("a1", 1500, R"({"function_code":"READBACK","values":{"switch":{"value":true}}})", {});
+    readback.source = "edge";
+    readback.causationId = "command";
+    require(!resumed.advance(readback) && resumed.deadline() == checkpoint.deadline(), "command readback retired a pending acquisition deadline");
+    auto io = observation("b", 2000, R"({"values":{"input":{"value":1}}})");
+    auto retry = io;
+    const auto combined = checkpoint.advance(io);
+    const auto retried = resumed.advance(retry);
+    require(combined && retried && combined->messageId == retried->messageId && combined->valuesJson == retried->valuesJson && combined->sequence == "b:1", "retry changed the independent output identity, value or ordering");
+    const auto point = output(*combined, "combined");
+    require(point.get<double>("value").take_value() == 26 && checkpoint.deadline() == 6000, "cross-source input did not use the restored dependency");
+    auto prior = observation("c", 3000, R"({"values":{"register":{"value":99}}})");
+    prior.configurationEpoch = 1;
+    const auto before = checkpoint.encode();
+    require(!checkpoint.advance(prior) && checkpoint.encode() == before, "an earlier snapshot changed live state");
+    auto due = Checkpoint::expiry(*checkpoint.trigger(), 6000);
+    require(!checkpoint.advance(due) && due.eventKind == "sample" && due.valuesJson.find("\"quality\":\"stale\"") != std::string::npos, "stale cross-source value remained live");
+    auto noChange = Checkpoint::expiry(*checkpoint.trigger(), 7000);
+    require(!checkpoint.advance(noChange) && noChange.eventKind == "skip" && checkpoint.deadline() == 301000, "a no-output deadline was dispatched or did not advance");
+    auto later = observation("d", 8000, R"({"values":{"register":{"value":14}}})");
+    const auto replay = DerivedPointProcessor::replayHistory(*historyProgram, { raw, io, later });
+    require(replay.size() >= 3 && replay[1].messageId == combined->messageId && replay[2].messageId == due.messageId, "historical replay duplicated live outputs or timer identities");
+}
+} // namespace
+
 int main() {
     try {
         using service::utils::Expression;
+        testWorkerCheckpoint();
         const auto configuration = ruvia::json_value::parse(R"json({"registers":[{"id":"00000000-0000-4000-8000-000000000001"}],"derivedPoints":[{"id":"00000000-0000-4000-8000-000000000002","name":"pressure","kind":"expression","valueType":"number","expression":"if(p > 100, p / 1000, p)","inputs":[{"alias":"p","pointId":"00000000-0000-4000-8000-000000000001"}],"unit":"kPa","unitMode":"conditional","unitRules":[{"condition":"p > 100","unit":"MPa"}],"maxAgeSeconds":10,"visible":true}],"pointVisibility":{"00000000-0000-4000-8000-000000000001":false}})json").value();
         require(orderDerivedPoints(configuration).size() == 1, "configuration must decode and validate");
         const auto structuralError = [](std::string_view json) -> std::optional<service::common::DerivedPointError> {
@@ -61,6 +179,7 @@ int main() {
         const auto combined = orderDerivedPoints(deviceDerived, sources);
         require(combined.size() == 2 && combined[0].id == "converted" && combined[1].id == "combined", "cross-source dependencies must be ordered before device calculations");
         const std::array<std::string_view, 2> sourceTexts{ sources[0].view(), sources[1].view() };
+        testWorkerMultiSource(deviceDerived.view(), sourceTexts);
         const auto prepared = DerivedPointProcessor::prepare("device", deviceDerived.view(), sourceTexts);
         require(prepared && prepared->calculation.definitions().size() == 2 && prepared->inputIds.contains("input"), "device calculation must prepare all source definitions");
         const std::array<std::string_view, 2> changedSources{ sources[0].view(), R"json({"points":[{"id":"input","name":"new"}]})json" };
@@ -87,7 +206,7 @@ int main() {
         require(replayed.back().messageId == stableId && replayed.back().valuesJson.find("\"value\":30") != std::string::npos, "late input must repair later chained cross-source results with stable identities");
         require(replayed.back().historyOnly, "historical recomputation cannot update current values or alerts");
         const auto repeatedHistory = DerivedPointProcessor::replayHistory(*prepared, historical);
-        require(repeatedHistory.size() == replayed.size() && repeatedHistory.back().valuesJson == replayed.back().valuesJson, "history recomputation is independent of prior Redis state and process lifetime");
+        require(repeatedHistory.size() == replayed.size() && repeatedHistory.back().valuesJson == replayed.back().valuesJson, "history recomputation is independent of live state and process lifetime");
         State checkpointState;
         const std::vector<service::message::ParsedDeviceMessage> firstPage{ historical.front() };
         const auto firstHistory = DerivedPointProcessor::replayHistory(*prepared, firstPage, &checkpointState);
@@ -189,6 +308,13 @@ int main() {
         const auto& legacyWindow = legacyState.windows.at("derived");
         require(legacyWindow.overflowUntil == 50 && legacyWindow.samples.size() == 2 && legacyWindow.samples.front().first == 10 && legacyWindow.samples.back().first == 20 && legacyWindow.samples.back().second == 1, "legacy window samples must skip null values without losing time or overflow state");
         require(average.nextDeadline(window, 12000) == 22000, "next expiry must be event based");
+        auto recovering = restored;
+        recovering.windows.at("derived").overflowUntil = 13000;
+        recovering.latest.at("derived").quality = "capacity_exceeded";
+        recovering.latest.at("derived").value.reset();
+        require(average.nextDeadline(recovering, 12000) == 13000, "window capacity recovery was deferred until the next retained sample expired");
+        const auto recovered = average.advance(recovering, {}, 13000);
+        require(recovered.at("derived").quality == "good" && recovered.at("derived").value == 2, "a full window failed to recover without another observation");
         for (const auto kind : { "minimum", "maximum" }) {
             point.kind = kind;
             Calculation extrema({ point });
@@ -246,7 +372,7 @@ int main() {
             const auto json = Calculation::pointJson(typed, outputs.at("typed"));
             require(json.find("\"value\":18446744073709549568") != std::string::npos, "UINT64 JSON must be exact integer text");
             const auto restoredExact = StateCodec::decode(StateCodec::encode(exact));
-            require(std::get<std::uint64_t>(*restoredExact.latest.at("typed").scalar) == 18446744073709549568ULL, "Redis state must preserve uint64 beyond INT64_MAX");
+            require(std::get<std::uint64_t>(*restoredExact.latest.at("typed").scalar) == 18446744073709549568ULL, "checkpoint must preserve uint64 beyond INT64_MAX");
             State boundary;
             constexpr auto maximum = (std::numeric_limits<std::uint64_t>::max)();
             boundary.latest["max"] = { static_cast<double>(maximum), "", 2, "good", maximum };

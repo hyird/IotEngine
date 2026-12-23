@@ -6,6 +6,7 @@
 #include <string>
 #include <string_view>
 
+#include <ruvia/http_uri.h>
 #include <ruvia/model_json.h>
 
 #include "service/common/access/access.message.h"
@@ -52,8 +53,7 @@ inline bool isWebhookUrl(const ruvia::model_string& value) {
     if (url.empty() || url.size() > 2048 || (!url.starts_with("http://") && !url.starts_with("https://")) || url.find_first_of("\r\n@#") != std::string::npos) {
         return false;
     }
-    const auto authority = url.find("://") + 3;
-    return authority < url.size() && url[authority] != '/' && url[authority] != '?' && url[authority] != '#';
+    return ruvia::parse_http_url(url, { .authority_policy_ = ruvia::http_authority_policy::endpoint, .request_target_policy_ = ruvia::http_request_target_policy::proxy_preserve_utf8 }).has_value();
 }
 
 using AccessDeviceIdRule = RUVIA_EACH(RUVIA_UUID("请选择有效设备"));

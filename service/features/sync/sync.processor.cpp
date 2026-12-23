@@ -13,11 +13,15 @@
 #include <vector>
 
 #include <ruvia/db_installer.h>
+#include <ruvia/db_pg_repository.h>
 #include <ruvia/http_error.h>
+#include <ruvia/redis_executor.h>
 
 #include "service/common/http/http.h"
 #include "service/common/messaging/stream.h"
 #include "service/common/telemetry/parsed.message.h"
+#include "service/common/telemetry/telemetry.message.h"
+#include "service/common/types/uuid.h"
 #include "service/features/collector/collector.types.h"
 #include "service/features/command/command.types.h"
 #include "service/features/command/submission/command_submitter.h"
@@ -25,6 +29,7 @@
 #include "service/features/ingest/telemetry.protocol.h"
 #include "service/features/live/live.processor.h"
 #include "service/features/sync/sync.types.h"
+#include "service/infra/worker/uuid_v7.h"
 #include "service/modules/device/device.tables.entity.h"
 #include "service/modules/sync/sync.tables.entity.h"
 
@@ -41,14 +46,22 @@ struct LockedRule {
     bool active{};
 };
 
-ruvia::task<std::map<std::string, std::vector<Rule>, std::less<>>> enabledRules(ruvia::web_worker_context& context, const std::set<std::string, std::less<>>& sourceIds) {
+ruvia::task<void> refresh(ruvia::context& context) {
+    const auto revision = infra::nextUuidV7(context.worker_state<common::UuidV7State>());
+    (void)co_await ruvia::redis(context).set(message::telemetry::kSyncRevision, revision);
+}
+
+} // namespace
+
+ruvia::task<void> SynchronizationProcessor::load(ruvia::web_worker_context& context, std::string_view revision) {
+    if (revision_ && *revision_ == revision) {
+        co_return;
+    }
     using Device = service::device::entities::DeviceEntity;
-    const std::vector<std::string_view> ids(sourceIds.begin(), sourceIds.end());
     auto builder = db(context).template repository<RuleEntity>().query_builder("r");
     builder.select({ { "id", (RuleEntity::column<"id">("r").to_expr()).cast(Type::text) }, { "source_device_id", (RuleEntity::column<"source_device_id">("r").to_expr()).cast(Type::text) }, RuleEntity::column<"source_point_id">("r").select(), { "target_device_id", (RuleEntity::column<"target_device_id">("r").to_expr()).cast(Type::text) }, RuleEntity::column<"target_point_id">("r").select() })
         .template join<Device>(ruvia::db_join_type::inner, "s", Device::column<"id">("s") == RuleEntity::column<"source_device_id">("r"))
         .template join<Device>(ruvia::db_join_type::inner, "t", Device::column<"id">("t") == RuleEntity::column<"target_device_id">("r"))
-        .and_where(RuleEntity::column<"source_device_id">("r").in(ids))
         .and_where(RuleEntity::column<"deleted_at">("r").is_null())
         .and_where((RuleEntity::column<"status">("r").to_expr()).cast(Type::text) == ruvia::db_expr::value("enabled"))
         .and_where(Device::column<"deleted_at">("s").is_null())
@@ -60,16 +73,23 @@ ruvia::task<std::map<std::string, std::vector<Rule>, std::less<>>> enabledRules(
         Rule rule{ .id = std::move(row).template take<"id">(), .sourceDeviceId = std::move(row).template take<"source_device_id">(), .sourcePointId = std::move(row).template take<"source_point_id">(), .targetDeviceId = std::move(row).template take<"target_device_id">(), .targetPointId = std::move(row).template take<"target_point_id">() };
         result[rule.sourceDeviceId].push_back(std::move(rule));
     }
-    co_return result;
+    rules_ = std::move(result);
+    revision_ = revision;
 }
 
-// 规则行共享锁使规则修改与本次处理串行；规则已停用或删除时不写入。
-ruvia::task<LockedRule> lockRule(ruvia::db_transaction& transaction, std::string_view ruleId) {
+namespace {
+
+// 旧路由不允许向新目标写入，配置变动与本次控制在规则行锁内串行。
+ruvia::task<LockedRule> lockRule(ruvia::db_transaction& transaction, const Rule& rule) {
     const auto active = RuleEntity::column<"deleted_at">().is_null() && ((RuleEntity::column<"status">().to_expr()).cast(Type::text) == "enabled");
     const auto revision = ((ruvia::pg_expr::extract(ruvia::pg_date_part::epoch, (RuleEntity::column<"updated_at">().to_expr())) * 1000000).cast(Type::big_int)).cast(Type::text);
     auto builder = transaction.template repository<RuleEntity>().query_builder();
     builder.select({ RuleEntity::column<"expression">().select(), RuleEntity::column<"deadband">().select(), { "revision", revision }, { "active", active }, RuleEntity::column<"lower_limit">().select(), RuleEntity::column<"upper_limit">().select() })
-        .where(RuleEntity::column<"id">().to_expr() == (ruvia::db_expr::value(ruleId)).cast(Type::uuid))
+        .where(RuleEntity::column<"id">() == rule.id)
+        .and_where(RuleEntity::column<"source_device_id">() == rule.sourceDeviceId)
+        .and_where(RuleEntity::column<"source_point_id">() == rule.sourcePointId)
+        .and_where(RuleEntity::column<"target_device_id">() == rule.targetDeviceId)
+        .and_where(RuleEntity::column<"target_point_id">() == rule.targetPointId)
         .lock({ .mode_ = ruvia::db_row_lock::share });
     // 非有限或无法转换的历史数值按字段忽略，严格实体映射会拒绝整行。
     const auto rows = co_await builder.get_raw_many();
@@ -270,7 +290,7 @@ ruvia::task<void> applyRule(
     const service::command::CommandSubmitter submitter(context, stop);
     const auto prefetched = co_await submitter.prefetchTarget(rule.targetDeviceId);
     const bool submitted = co_await ruvia::db(context).in_transaction([&submitter, &rule, &message, &value, &prefetched, &stop, preloadedModels](ruvia::db_transaction& transaction) -> ruvia::task<bool> {
-        const auto locked = co_await lockRule(transaction, rule.id);
+        const auto locked = co_await lockRule(transaction, rule);
         if (!locked.active) {
             co_return false;
         }
@@ -293,36 +313,7 @@ ruvia::task<void> applyRule(
 
 } // namespace
 
-ruvia::task<void> SynchronizationProcessor::synchronize(ruvia::web_worker_context& context, const std::vector<service::message::StreamMessage>& entries, ruvia::stop_token stop) {
-    if (entries.empty()) {
-        co_return;
-    }
-    std::set<std::string_view, std::less<>> deviceIds;
-    for (const auto& entry : entries) {
-        deviceIds.insert(entry.get("device_id"));
-    }
-    const auto active = co_await projection::activeSources(context, deviceIds);
-    if (active.empty()) {
-        co_return;
-    }
-    std::vector<service::message::ParsedDeviceMessage> messages;
-    messages.reserve(entries.size());
-    for (const auto& entry : entries) {
-        if (active.contains(entry.get("device_id"))) {
-            messages.push_back(service::message::parsedFrom(entry));
-        }
-    }
-    // 只用采集配置栅栏判定样本是否属于当前配置，随后立即释放共享锁：
-    // 写指令提交会锁定目标设备行，持有栅栏会与配置写入方互相等待。
-    co_await service::configuration::fenceAcquisition(context, messages);
-    namespace contract = service::telemetry::contract;
-    std::erase_if(messages, [](const auto& sample) {
-        return sample.historyOnly;
-    });
-    if (messages.empty()) {
-        co_return;
-    }
-    const auto rules = co_await enabledRules(context, active);
+ruvia::task<void> SynchronizationProcessor::synchronize(ruvia::web_worker_context& context, std::span<const telemetry::contract::Observation* const> messages, ruvia::stop_token stop) const {
     std::vector<std::string_view> targetDeviceIds;
     std::set<std::string_view, std::less<>> seenTargets;
 
@@ -334,20 +325,14 @@ ruvia::task<void> SynchronizationProcessor::synchronize(ruvia::web_worker_contex
     };
 
     std::vector<Sample> samples;
-    for (const auto& input : messages) {
-        const auto matched = rules.find(input.deviceId);
-        if (matched == rules.end()) {
-            continue;
-        }
-        auto report = contract::pointReport(input.valuesJson);
-        if (input.protocol == "SL651" && contract::emptyReport(report)) {
-            continue;
-        }
-        auto& sample = samples.emplace_back(Sample{ input, matched->second, {} });
-        for (const auto& rule : matched->second) {
+    for (const auto* observation : messages) {
+        const auto& input = observation->input;
+        const auto& rules = rules_.at(input.deviceId);
+        auto& sample = samples.emplace_back(Sample{ input, rules, {} });
+        for (const auto& rule : rules) {
             auto [entry, inserted] = sample.values.try_emplace(rule.sourcePointId);
             if (inserted) {
-                entry->second = sourceValue(report, rule.sourcePointId);
+                entry->second = sourceValue(observation->report, rule.sourcePointId);
             }
             if (entry->second && seenTargets.insert(rule.targetDeviceId).second) {
                 targetDeviceIds.push_back(rule.targetDeviceId);
@@ -376,7 +361,7 @@ ruvia::task<void> SynchronizationProcessor::synchronize(ruvia::web_worker_contex
 
 common::SyncControlPort controlPort() {
     return common::SyncControlPort{
-        .refresh = &projection::refresh<ruvia::context>,
+        .refresh = &refresh,
     };
 }
 

@@ -10,6 +10,7 @@ import {
     type SnapshotSubscription,
 } from '../../fixtures/live/sse-fixture';
 import { sharedChannel } from '../../fixtures/redis/redis_channel.fixture';
+import { appendTelemetry } from '../../fixtures/redis/telemetry.fixture';
 
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
@@ -19,6 +20,7 @@ const user = crypto.randomUUID(),
     role = crypto.randomUUID();
 const tag = `device_http_${crypto.randomUUID()}`;
 const commandRequest = crypto.randomUUID();
+const modbusPointId = crypto.randomUUID();
 const acquisition = crypto.randomUUID(),
     packet = crypto.randomUUID();
 let link = '',
@@ -59,7 +61,13 @@ async function snapshot(stream: Awaited<ReturnType<typeof subscribe>>, eventName
     assert.equal(JSON.parse(event.data).code, 0);
     return JSON.parse(event.data).data;
 }
-type Row = { id: string; name?: string; deviceCount?: number; reportTime?: string };
+type Row = {
+    id: string;
+    name?: string;
+    deviceCount?: number;
+    reportTime?: string;
+    elements?: { id: string; value: string; quality: string }[];
+};
 type ChannelData = { list: Row[] } | Row[];
 type ChannelPayload = {
     code: number;
@@ -120,6 +128,30 @@ async function nextPayload(
 function change(topic: string, ...ids: string[]) {
     return redis.send('PUBLISH', [sharedChannel(redisUrl, `live:topic:${topic}`), ids.join(',')]);
 }
+async function report(value: number) {
+    const id = crypto.randomUUID();
+    const at = Date.now();
+    await appendTelemetry(redis, [
+        Object.entries({
+            acquisition_id: id,
+            causation_id: id,
+            link_id: link,
+            device_id: device,
+            device_code: `MB-${tag}`,
+            protocol: 'Modbus',
+            connection_id: crypto.randomUUID(),
+            occurred_at_ms: String(at),
+            observed_at_ms: String(at),
+            online_window_ms: '120000',
+            model_id: model,
+            storage_policy: 'report',
+            source: 'collector',
+            values_json: JSON.stringify({ values: { [modbusPointId]: { value } } }),
+            raw_payload_hex: '[]',
+        }).flat(),
+    ]);
+    return at;
+}
 try {
     await ensureAuthSession(db, admin);
     await request('GET', '/v1/devices', undefined, 11004, null);
@@ -130,7 +162,18 @@ try {
             storagePolicy: 'report',
             readInterval: 10,
             byteOrder: 'BIG_ENDIAN',
-            registers: [],
+            registers: [
+                {
+                    id: modbusPointId,
+                    name: 'Modbus setpoint',
+                    registerType: 'HOLDING_REGISTER',
+                    dataType: 'UINT16',
+                    address: 0,
+                    quantity: 1,
+                    writable: true,
+                    unit: 'V',
+                },
+            ],
             parameters: [
                 { name: 'address', dataType: 'STRING' },
                 { name: 'channel', dataType: 'DOUBLE' },
@@ -212,15 +255,7 @@ try {
     await settle(list, view);
     await list.expectQuiet();
     assert(list.commentCount > 0, 'idle connection must use comment-only keepalive');
-    const reported = Date.now();
-    await redis.send('EVAL', [
-        "redis.call('HSET',KEYS[1],'last_report_at_ms',ARGV[1]); return redis.call('PUBLISH',KEYS[2],ARGV[2])",
-        '2',
-        `iot:v2:runtime:device:${device}`,
-        sharedChannel(redisUrl, 'live:topic:device.realtime'),
-        String(reported),
-        device,
-    ]);
+    const reported = await report(21);
     const telemetryEvent = await list.next();
     assert.equal(telemetryEvent.event, 'realtime', 'telemetry must not rebuild metadata or groups');
     const telemetry: ChannelPayload = JSON.parse(telemetryEvent.data);
@@ -236,6 +271,11 @@ try {
         Date.parse(telemetry.delta.upsert[0].reportTime ?? ''),
         Math.floor(reported / 1000) * 1000
     );
+    const reading = telemetry.delta.upsert[0].elements?.[0];
+    assert.equal(reading?.id, modbusPointId);
+    assert.equal(reading?.value, '21');
+    assert.equal(reading?.quality, 'good');
+    assert.deepEqual((await detail()).elements, telemetry.delta.upsert[0].elements);
     // Exactly one event: a mistaken metadata or group query would emit here.
     await list.expectQuiet();
     const commentsBeforeDuplicate = list.commentCount;
@@ -295,38 +335,34 @@ try {
     );
     console.log('device integration: history range and pagination');
     const historyAt = (minute: number) => new Date(Date.UTC(2026, 1, 1, 0, minute)).toISOString();
+    type HistoryPoint = {
+        name: string;
+        unit: string;
+        value_type: 'number' | 'boolean' | 'null' | 'string' | 'json' | 'media';
+        quality: string;
+        value: unknown;
+    };
+    const historyPoint = (
+        name: string,
+        value_type: HistoryPoint['value_type'],
+        value: unknown,
+        unit = ''
+    ): HistoryPoint => ({ name, unit, value_type, quality: 'good', value });
     const insertHistory = async (
         reportTime: string,
-        values: Record<string, { value: number | boolean; value_type: string }>,
+        points: Record<string, HistoryPoint>,
         acqId = crypto.randomUUID()
     ) => {
-        const connId = crypto.randomUUID();
-        await db`INSERT INTO device_data_acquisition(id,device_id,link_id,protocol,report_time,connection_id,source,occurred_at)
-            VALUES(${acqId},${device},${link},'Modbus',${reportTime},${connId},'collector',${reportTime})`;
-        for (const [pointId, entry] of Object.entries(values)) {
-            const valueInt =
-                entry.value_type === 'number' && typeof entry.value === 'number'
-                    ? Math.trunc(entry.value)
-                    : null;
-            const valueDouble =
-                entry.value_type === 'number' && typeof entry.value === 'number'
-                    ? entry.value
-                    : null;
-            const valueBool =
-                entry.value_type === 'boolean' && typeof entry.value === 'boolean'
-                    ? entry.value
-                    : null;
-            await db`INSERT INTO device_data(report_time,acquisition_id,device_id,point_id,link_id,connection_id,protocol,source,occurred_at,point_name,value_type,quality,value_int,value_double,value_bool)
-                VALUES(${reportTime},${acqId},${device},${pointId},${link},${connId},'Modbus','collector',${reportTime},${pointId},${entry.value_type},'good',${valueInt},${valueDouble},${valueBool})`;
-        }
+        await db`INSERT INTO telemetry_frame(id,device_id,link_id,protocol,report_time,connection_id,source,occurred_at,points)
+            VALUES(${acqId},${device},${link},'Modbus',${reportTime},${crypto.randomUUID()},'collector',${reportTime},${JSON.stringify(points)}::text::jsonb)`;
     };
     // Inserted out of order; one sample lies outside the range.
     for (const minute of [2, 0, 1])
         await insertHistory(historyAt(minute), {
-            level: { value: minute, value_type: 'number' },
-            pump: { value: minute % 2 === 0, value_type: 'boolean' },
+            level: historyPoint('Tank level', 'number', minute, 'm'),
+            pump: historyPoint('Pump', 'boolean', minute % 2 === 0 ? 1 : 0),
         });
-    await insertHistory(historyAt(30), { level: { value: 30, value_type: 'number' } });
+    await insertHistory(historyAt(30), { level: historyPoint('Tank level', 'number', 30, 'm') });
     const historyRange = `startTime=${encodeURIComponent(historyAt(0))}&endTime=${encodeURIComponent(historyAt(10))}`;
     const historyPath = `/v1/devices/${device}/history?${historyRange}`;
     const unpaged = await request('GET', historyPath);
@@ -354,6 +390,10 @@ try {
         [firstPage.total, firstPage.page, firstPage.pageSize, firstPage.totalPages],
         [3, 1, 2, 2]
     );
+    assert.deepEqual(firstPage.list[0].values, {
+        level: { name: 'Tank level', value: 2, value_type: 'number', unit: 'm', quality: 'good' },
+        pump: { name: 'Pump', value: 1, value_type: 'boolean', unit: '', quality: 'good' },
+    });
     const secondPage = await request('GET', `${historyPath}&page=2&pageSize=2`);
     assert.deepEqual(
         secondPage.list.map((row: { reportTime: string }) => Date.parse(row.reportTime)),
@@ -370,7 +410,7 @@ try {
     type HistoryRow = {
         id: string;
         reportTime: string;
-        values: Record<string, { value: number }>;
+        values: Record<string, HistoryPoint>;
         rawPayloadHex: string[];
         functionCode: string | null;
     };
@@ -398,10 +438,19 @@ try {
     }
     // Equal times order by UUID, and an acquisition UUID may recur at a different time.
     const [olderId, newerId] = [crypto.randomUUID(), crypto.randomUUID()].sort();
-    await insertHistory(historyAt(11), { level: { value: 11, value_type: 'number' } }, olderId);
+    await insertHistory(historyAt(11), { level: historyPoint('level', 'number', 11) }, olderId);
     await insertHistory(historyAt(11), {}, newerId);
-    await insertHistory(historyAt(12), { level: { value: 12, value_type: 'number' } }, olderId);
-    await db`UPDATE device_data_acquisition SET raw_payload_hex='["0C"]',function_code='03'
+    await insertHistory(
+        historyAt(12),
+        {
+            level: historyPoint('level', 'number', 12),
+            photo: historyPoint('Camera', 'media', 'photo.jpg'),
+            missing: historyPoint('Missing', 'null', null),
+            status: historyPoint('Status', 'json', { alarms: [true, null] }),
+        },
+        olderId
+    );
+    await db`UPDATE telemetry_frame SET raw_payload_hex='["0C"]',function_code='03'
         WHERE device_id=${device} AND id=${olderId} AND report_time=${historyAt(12)}`;
     const tiedPath = `/v1/devices/${device}/history?startTime=${encodeURIComponent(historyAt(11))}&endTime=${encodeURIComponent(historyAt(12))}`;
     const tiedPage = await request('GET', `${tiedPath}&page=1&pageSize=2`);
@@ -418,6 +467,10 @@ try {
             [newerId, undefined, [], null],
         ]
     );
+    assert.equal(tiedPage.list[0].values.photo.value_type, 'media');
+    assert.equal(tiedPage.list[0].values.photo.value, 'photo.jpg');
+    assert.equal(tiedPage.list[0].values.missing.value, null);
+    assert.deepEqual(tiedPage.list[0].values.status.value, { alarms: [true, null] });
     assert.deepEqual(tiedPage.list[1].values, {});
     const lastPage = await request('GET', `${tiedPath}&page=2&pageSize=2`);
     assert.deepEqual(
@@ -440,8 +493,8 @@ try {
     const left = '2026-02-01T00:13:00.123001Z';
     const right = '2026-02-01T00:13:00.123002Z';
     const microId = crypto.randomUUID();
-    await insertHistory(left, { level: { value: 1, value_type: 'number' } }, microId);
-    await insertHistory(right, { level: { value: 2, value_type: 'number' } }, microId);
+    await insertHistory(left, { level: historyPoint('level', 'number', 1) }, microId);
+    await insertHistory(right, { level: historyPoint('level', 'number', 2) }, microId);
     const microPath = `/v1/devices/${device}/history?startTime=${encodeURIComponent(left)}&endTime=${encodeURIComponent(historyAt(14))}&pageSize=1`;
     const microFirst = await request('GET', `${microPath}&page=1`);
     assert.equal(microFirst.total, 2);
@@ -459,14 +512,22 @@ try {
         microSecond.list.map((row: HistoryRow) => [row.id, row.reportTime, row.values.level.value]),
         [[microId, left, 1]]
     );
-    await db`DELETE FROM device_data WHERE device_id=${device} AND acquisition_id=${microId} AND report_time=${right}`;
-    await db`DELETE FROM device_data_acquisition WHERE device_id=${device} AND id=${microId} AND report_time=${right}`;
+    await db`DELETE FROM telemetry_frame WHERE device_id=${device} AND id=${microId} AND report_time=${right}`;
     await request('GET', microNext, undefined, 18002);
 
-    // A bad stored point is a server-side projection error, not a bad time range.
-    await db`UPDATE device_data SET value_type='json', value_text='not-json', value_int=NULL, value_double=NULL
-        WHERE device_id=${device} AND acquisition_id=${olderId} AND report_time=${historyAt(11)}`;
-    await request('GET', tiedPath, undefined, 10004);
+    await assert.rejects(
+        async () => {
+            await db`UPDATE telemetry_frame SET points='not-json'
+                WHERE device_id=${device} AND id=${olderId} AND report_time=${historyAt(11)}`;
+        },
+        { errno: '22P02' },
+        'malformed JSON must be rejected on write, not break history reads'
+    );
+    assert.deepEqual((await request('GET', tiedPath)).list, [
+        lastPage.list[0],
+        tiedPage.list[1],
+        tiedPage.list[0],
+    ]);
     assert.deepEqual(await request('GET', `${tiedPath}&page=1&pageSize=2`), tiedPage);
     for (const partial of ['page=1', 'pageSize=20', 'page=0&pageSize=20', 'page=1&pageSize=101'])
         await request('GET', `${historyPath}&${partial}`, undefined, 10001);
@@ -485,15 +546,14 @@ try {
     );
     // One record over the limit rejects the unpaged range instead of truncating it; paging the same range still works.
     const bulkStart = new Date(Date.UTC(2026, 2, 1));
-    await db`INSERT INTO device_data_acquisition(id,device_id,link_id,protocol,report_time,connection_id,source,occurred_at)
+    await db`INSERT INTO telemetry_frame(id,device_id,link_id,protocol,report_time,connection_id,source,occurred_at)
         SELECT gen_random_uuid(), ${device}::uuid, ${link}::uuid, 'Modbus',
                ${bulkStart}::timestamptz + n * interval '1 second', gen_random_uuid(), 'collector', ${bulkStart}::timestamptz + n * interval '1 second'
         FROM generate_series(1, 50001) AS n`;
     const bulkRange = `startTime=${encodeURIComponent(bulkStart.toISOString())}&endTime=${encodeURIComponent(new Date(bulkStart.getTime() + 86400000).toISOString())}`;
-    // This point cannot be projected. The range guard must run before point aggregation.
-    await db`INSERT INTO device_data(report_time,acquisition_id,device_id,point_id,link_id,connection_id,protocol,source,occurred_at,value_type,quality,value_text)
-        SELECT report_time,id,device_id,'invalid',link_id,connection_id,protocol,source,occurred_at,'json','good','not-json'
-        FROM device_data_acquisition WHERE device_id=${device} AND report_time=${bulkStart}::timestamptz + interval '1 hour'`;
+    const widePoints = { message: historyPoint('Message', 'string', 'x'.repeat(64 * 1024)) };
+    await db`UPDATE telemetry_frame SET points=${JSON.stringify(widePoints)}::text::jsonb
+        WHERE device_id=${device} AND report_time=${bulkStart}::timestamptz + interval '1 second'`;
     const overLimit = await fetch(`${apiBase}/v1/devices/${device}/history?${bulkRange}`, {
         headers: { Accept: 'application/json', Authorization: `Bearer ${token(admin)}` },
         signal: AbortSignal.timeout(15000),
@@ -531,16 +591,16 @@ try {
         ),
         bulkLast
     );
-    await db`DELETE FROM device_data WHERE device_id=${device} AND report_time >= ${bulkStart}`;
-    await db`DELETE FROM device_data_acquisition WHERE device_id=${device} AND id=${bulkPage.list[0].id} AND report_time=${bulkPage.list[0].reportTime}`;
+    assert.deepEqual(bulkLast.list[0].values, widePoints);
+    await db`DELETE FROM telemetry_frame WHERE device_id=${device} AND id=${bulkPage.list[0].id} AND report_time=${bulkPage.list[0].reportTime}`;
     const atLimit = await request('GET', `/v1/devices/${device}/history?${bulkRange}`);
     assert.deepEqual(
         [atLimit.total, atLimit.list.length, atLimit.pageSize],
         [50000, 50000, 50000],
         'exactly the limit is returned in full'
     );
-    await db`DELETE FROM device_data WHERE device_id=${device} AND report_time >= ${bulkStart}`;
-    await db`DELETE FROM device_data_acquisition WHERE device_id=${device} AND report_time >= ${bulkStart}`;
+    assert.deepEqual(atLimit.list[0], bulkLast.list[0]);
+    await db`DELETE FROM telemetry_frame WHERE device_id=${device} AND report_time >= ${bulkStart}`;
     await request('PUT', `/v1/devices/${device}/debug`, { enabled: true });
     assert.equal((await detail()).debug_enabled, true);
     const debug = await subscribe(`/v1/devices/events?debugDeviceId=${device}`);
@@ -598,8 +658,12 @@ try {
     const commandRows =
         await db`INSERT INTO command_operation(id,request_id,ordinal,device_id,device_code,protocol,status)
         SELECT gen_random_uuid(),${commandRequest}::uuid,n,${device}::uuid,${tag},'Modbus','ACCEPTED' FROM generate_series(1,256) n RETURNING id`;
-    await notifyOutbox();
     const commandIds = commandRows.map((row: { id: string }) => row.id);
+    const awaitingId = commandIds[1];
+    await db`UPDATE command_operation SET status='AWAITING_RESULT',queue_key=${tag},queue_kind='list',
+        payload='["AA"]'::jsonb,node_id=gen_random_uuid(),max_length=1024,
+        claimed_at=now(),dispatched_at=now(),deadline=now()+interval '5 minutes' WHERE id=${awaitingId}`;
+    await notifyOutbox();
     const commandScope = commandIds.join(',');
     const commands = await subscribe(
         `/v1/devices/events?debugDeviceId=${device}&commandIds=${encodeURIComponent(commandScope)}`
@@ -615,12 +679,15 @@ try {
     assert.equal(initialCommandPage.get('commands').data.statuses[0].status, 'ACCEPTED');
     assert.equal(initialCommandPage.get('commands').data.statuses[0].actual_values, undefined);
     await commands.expectQuiet();
+    // The gateway's one-time send claim does not change the public command snapshot.
+    await db`UPDATE command_operation SET sent_at=now() WHERE id=${awaitingId}`;
+    await notifyOutbox();
+    await commands.expectQuiet();
     // No telemetry event: a command-only change must not query the metrics channel.
-    await redis.send('HSET', [
-        `iot:v2:runtime:device:${device}`,
-        'last_report_at_ms',
-        String(reported + 30000),
-    ]);
+    const [checkpoint] = await db`UPDATE telemetry_state
+        SET last_report_at_ms=${reported + 30000} WHERE device_id=${device}
+        RETURNING points -> ${modbusPointId}::text AS point`;
+    assert.equal(checkpoint.point.value, 21);
     const readings = Array.from({ length: 9 }, (_, index) => ({
         elementId: `reading-${index}`,
         name: `读数 "${index}"`,
@@ -668,7 +735,6 @@ try {
     const modbusCommand = `${modbusApi}/devices/${device}/commands`;
     const modbusEvents = `${modbusApi}/events?deviceIds=${device}`;
     const modbusCommandEvents = `${modbusApi}/commands/events?commandIds=${commandIds[0]}`;
-    const modbusPointId = crypto.randomUUID();
     const write = {
         idempotency_key: crypto.randomUUID(),
         elements: [{ elementId: modbusPointId, value: '21' }],
@@ -705,20 +771,6 @@ try {
         'a view share grants unpaged history'
     );
     assert.deepEqual(await request('GET', continuation, undefined, 0, user), secondPage);
-    await redis.send('HSET', [
-        `iot:v2:device:${device}:latest`,
-        '_element_ids',
-        JSON.stringify({ [modbusPointId]: true }),
-        modbusPointId,
-        JSON.stringify({
-            id: modbusPointId,
-            name: 'Modbus setpoint',
-            unit: 'V',
-            visible: true,
-            quality: 'missing',
-            dataType: 'UINT16',
-        }),
-    ]);
     assert(
         (await request('GET', `${modbusApi}/devices`, undefined, 0, user)).some(
             (row: Row) => row.id === device
@@ -742,6 +794,7 @@ try {
     assert.equal(metrics.can_edit, false);
     assert.equal(metrics.can_command, false);
     assert.equal(metrics.elements[0].id, modbusPointId);
+    assert.equal(metrics.elements[0].value, '21');
     for (const field of [
         'device_code',
         'elements',
@@ -770,6 +823,20 @@ try {
         rowsOf(modbusView, 'realtime').map((row) => row.id),
         [device]
     );
+    await report(22);
+    await until(modbus, modbusView, () =>
+        rowsOf(modbusView, 'realtime').some(
+            (row) => row.id === device && row.elements?.[0]?.value === '22'
+        )
+    );
+    const sharedUpdate = await nextPayload(shared, 'realtime');
+    assert.deepEqual(
+        sharedUpdate.delta?.upsert.map((row) => [row.id, row.elements?.[0]?.value]),
+        [[device, '22']]
+    );
+    const sharedDetail = await request('GET', `/v1/devices/${device}`, undefined, 0, user);
+    assert.deepEqual(sharedDetail.elements, sharedUpdate.delta?.upsert[0].elements);
+    assert.equal(sharedDetail.can_command, false);
     await request('POST', modbusCommand, write, 18005, user);
     await request('PUT', `/v1/devices/${device}`, { name: 'forbidden' }, 18005, user);
     await request(
@@ -934,8 +1001,7 @@ try {
     } finally {
         await db`DELETE FROM device WHERE link_id=${link} AND name LIKE ${bulkTag + '%'}`;
     }
-    await db`DELETE FROM device_data WHERE device_id=${device}`;
-    await db`DELETE FROM device_data_acquisition WHERE device_id=${device}`;
+    await db`DELETE FROM telemetry_frame WHERE device_id=${device}`;
     await request('DELETE', `/v1/devices/${device}`);
     await request('DELETE', `/v1/devices/groups/${group}`);
     await request('GET', `/v1/devices/${device}`, undefined, 18001);
@@ -954,14 +1020,8 @@ try {
     ]);
     for (const stream of streams) await stream.close();
 
-    if (device)
-        await redis.send('DEL', [
-            `iot:v2:runtime:device:${device}`,
-            `iot:v2:device:${device}:latest`,
-        ]);
     if (device) {
-        await db`DELETE FROM device_data WHERE device_id=${device}`;
-        await db`DELETE FROM device_data_acquisition WHERE device_id=${device}`;
+        await db`DELETE FROM telemetry_frame WHERE device_id=${device}`;
         await db`DELETE FROM sys_resource_grant WHERE resource_type='device' AND resource_id=${device}`;
         await db`DELETE FROM device WHERE id=${device}`;
     }

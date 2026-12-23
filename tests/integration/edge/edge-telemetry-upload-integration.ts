@@ -445,7 +445,7 @@ try {
         assert.equal(
             Number(
                 (
-                    await db`SELECT count(*)::int AS n FROM device_data_acquisition WHERE device_id=${device}`
+                    await db`SELECT count(*)::int AS n FROM telemetry_frame WHERE device_id=${device}`
                 )[0].n
             ),
             0,
@@ -485,7 +485,7 @@ try {
                 'parts were not staged'
             );
             assert.equal(
-                (await db`SELECT 1 FROM device_data_acquisition WHERE device_id=${device}`).length,
+                (await db`SELECT 1 FROM telemetry_frame WHERE device_id=${device}`).length,
                 0,
                 'partial upload became history'
             );
@@ -493,8 +493,8 @@ try {
             send(parts[1]);
             await until(
                 async () =>
-                    (await db`SELECT 1 FROM device_data_acquisition WHERE device_id=${device}`)
-                        .length === 1,
+                    (await db`SELECT 1 FROM telemetry_frame WHERE device_id=${device}`).length ===
+                    1,
                 'assembled history missing'
             );
             for (const part of parts) send(part);
@@ -520,13 +520,13 @@ try {
         await until(
             async () =>
                 (
-                    await db`SELECT 1 FROM device_data_acquisition WHERE device_id=${device}
+                    await db`SELECT 1 FROM telemetry_frame WHERE device_id=${device}
             AND report_time=to_timestamp(${observed + 1}/1000.0)`
                 ).length === 1,
             'history replay barrier missing'
         );
-        const acquisitions =
-            await db`SELECT id,raw_payload_hex,protocol,source,model_id FROM device_data_acquisition
+        const acquisitions = await db`SELECT raw_payload_hex,protocol,source,model_id,
+            points -> ${point}::text AS sample FROM telemetry_frame
             WHERE device_id=${device} AND report_time=to_timestamp(${observed}/1000.0)`;
         assert.equal(acquisitions.length, 1);
         assert.deepEqual(
@@ -536,11 +536,8 @@ try {
         assert.equal(acquisitions[0].model_id, model);
         assert.equal(acquisitions[0].protocol, protocol);
         assert.equal(acquisitions[0].source, 'edge');
-        const pointRows = await db`SELECT value_int,value_double,value_type FROM device_data
-            WHERE device_id=${device} AND report_time=to_timestamp(${observed}/1000.0) AND acquisition_id=${acquisitions[0].id} AND point_id=${point}`;
-        assert.equal(pointRows.length, 1);
-        assert.equal(Number(pointRows[0].value_int ?? pointRows[0].value_double), 42);
-        assert.equal(pointRows[0].value_type, 'number');
+        assert.equal(acquisitions[0].sample.value, 42);
+        assert.equal(acquisitions[0].sample.value_type, 'number');
         for (const packetId of packetIds) {
             const key = `iot:debug:v4:packet:${node}:${packetId}`;
             assert.equal(await redis.send('HGET', [key, 'storage_status']), null);

@@ -1,4 +1,4 @@
-// Device data storage policy against a fresh TimescaleDB baseline: schema,
+// Telemetry storage policy against a fresh TimescaleDB baseline: isolation,
 // repeat, checksum drift rejection, on/off/on and rollback of a failed policy
 // change. Runs `iot-engine --migrate-only` from the managed storage-policy
 // fixture (IOT_TEST_ENGINE, IOT_TEST_FIXTURE_DIRECTORY).
@@ -21,9 +21,9 @@ const scalar = async (query: Promise<Array<{ value: unknown }>>) =>
 const policyState = () =>
     scalar(db`SELECT concat_ws(':',
     (SELECT string_agg(hypertable_name || ':' || job_id::text, ',' ORDER BY hypertable_name) FROM timescaledb_information.jobs
-        WHERE hypertable_name IN ('device_data', 'device_data_acquisition') AND proc_name='policy_compression'),
+        WHERE hypertable_schema='public' AND hypertable_name='telemetry_frame' AND proc_name='policy_compression'),
     (SELECT string_agg(hypertable_name || ':' || time_interval::text, ',' ORDER BY hypertable_name) FROM timescaledb_information.dimensions
-        WHERE hypertable_name IN ('device_data', 'device_data_acquisition') AND column_name='report_time')) AS value`);
+        WHERE hypertable_schema='public' AND hypertable_name='telemetry_frame' AND column_name='report_time')) AS value`);
 const schemaChecksumQuery = `SELECT string_agg(migration_id || ':' || checksum, ',' ORDER BY migration_id) AS value
     FROM sys_schema_migrations WHERE migration_id ~ '^[0-9]{4}_'`;
 
@@ -76,69 +76,59 @@ async function assertPolicy(enabled: boolean, chunkHours: number) {
     const history = await db`SELECT migration_id FROM sys_schema_migrations ORDER BY migration_id`;
     assert.deepEqual(
         history.map((row) => row.migration_id),
-        ['0001_initial', '0002_database_paths'],
+        ['0001_initial'],
         'migration history must hold only schema migrations'
     );
-    for (const table of ['device_data', 'device_data_acquisition']) {
-        const jobs =
-            await db`SELECT (config->>'compress_after')::interval = interval '168 hours' AS age
-            FROM timescaledb_information.jobs WHERE hypertable_name=${table} AND proc_name='policy_compression'`;
-        assert.equal(
-            jobs.length,
-            enabled ? 1 : 0,
-            `unexpected compression policy jobs for ${table}`
-        );
-        if (enabled) assert.equal(jobs[0].age, true, `unexpected compression age for ${table}`);
-        const [dimension] =
-            await db`SELECT time_interval = make_interval(hours => ${chunkHours}) AS matches
-            FROM timescaledb_information.dimensions WHERE hypertable_name=${table} AND column_name='report_time'`;
-        assert.equal(dimension?.matches, true, `unexpected chunk interval for ${table}`);
-    }
+    const table = 'telemetry_frame';
+    const tables = await db`SELECT hypertable_name, compression_enabled
+        FROM timescaledb_information.hypertables
+        WHERE hypertable_schema='public' AND hypertable_name='telemetry_frame'`;
+    assert.deepEqual(
+        tables.map((row) => [row.hypertable_name, row.compression_enabled]),
+        [[table, true]],
+        'only the acquisition hypertable should remain compressible'
+    );
+    const jobs = await db`SELECT hypertable_name,
+        (config->>'compress_after')::interval = interval '168 hours' AS age
+        FROM timescaledb_information.jobs WHERE hypertable_schema='public'
+        AND hypertable_name='telemetry_frame' AND proc_name='policy_compression'`;
+    assert.deepEqual(
+        jobs.map((row) => [row.hypertable_name, row.age]),
+        enabled ? [[table, true]] : [],
+        'unexpected compression job or age'
+    );
+    const dimensions = await db`SELECT hypertable_name, column_name,
+        time_interval = make_interval(hours => ${chunkHours}) AS matches
+        FROM timescaledb_information.dimensions
+        WHERE hypertable_schema='public' AND hypertable_name='telemetry_frame'`;
+    assert.deepEqual(
+        dimensions.map((row) => [row.hypertable_name, row.column_name, row.matches]),
+        [[table, 'report_time', true]],
+        'unexpected history time dimension or chunk interval'
+    );
 }
 
 try {
-    // Fail late, after hypertable creation. Installation must roll back its own
-    // DDL without replacing a pre-existing table or recording the migration.
-    await db`CREATE TABLE public.vpn_network (sentinel integer PRIMARY KEY)`;
-    await db`INSERT INTO public.vpn_network VALUES (17)`;
-    await migrate(true, 168, false);
-    assert.equal((await db`SELECT sentinel FROM public.vpn_network`)[0].sentinel, 17);
-    assert.equal(
-        (await db`SELECT to_regclass('public.device_data') AS table_name`)[0].table_name,
-        null
-    );
+    await db`CREATE TABLE public.previous_installation (sentinel integer PRIMARY KEY)`;
+    await db`INSERT INTO public.previous_installation VALUES (17)`;
+    assert.match(await migrate(true, 168, false), /empty database/);
+    assert.equal((await db`SELECT sentinel FROM public.previous_installation`)[0].sentinel, 17);
+    assert.equal((await db`SELECT to_regclass('public.telemetry_frame') AS name`)[0].name, null);
     assert.equal((await db`SELECT migration_id FROM sys_schema_migrations`).length, 0);
-    await db`DROP TABLE public.vpn_network`;
-
-    // A failure in the next version must leave the baseline usable. Resume
-    // from that exact schema with an existing row, not another empty install.
-    await db`CREATE TABLE public.edge_acquisition_segment (sentinel integer)`;
-    await migrate(true, 168, false);
-    const baseline = await db`SELECT migration_id,checksum FROM sys_schema_migrations`;
-    assert.equal(baseline.length, 1);
-    assert.equal(baseline[0].migration_id, '0001_initial');
-    const receipt = crypto.randomUUID();
-    await db`INSERT INTO alert_evaluation_receipt(message_id,device_id) VALUES (${receipt},gen_random_uuid())`;
-    await db`DROP TABLE public.edge_acquisition_segment`;
+    await db`DROP TABLE public.previous_installation`;
     await migrate(true, 168);
-    assert.equal(
-        (await db`SELECT checksum FROM sys_schema_migrations WHERE migration_id='0001_initial'`)[0]
-            .checksum,
-        baseline[0].checksum
-    );
-    assert.equal(
-        (await db`SELECT 1 FROM alert_evaluation_receipt WHERE message_id=${receipt}`).length,
-        1,
-        'upgrade lost the existing deduplication receipt'
-    );
     await assertPolicy(true, 168);
     let before = await policyState();
     await migrate(true, 168);
     assert.equal(await policyState(), before, 'repeated migration was not skipped');
     console.log('PASS fresh schema and repeated migration');
 
-    // The baseline includes edge_node.sort_order and edge_node_network.dhcp_server
-    // and omits the retired tables.
+    const tables = await db`SELECT c.relname FROM pg_class c
+        WHERE c.relnamespace='public'::regnamespace AND c.relkind IN ('r','p')
+          AND c.relname <> 'sys_schema_migrations'
+          AND NOT EXISTS (SELECT FROM pg_depend d WHERE d.classid='pg_class'::regclass
+                          AND d.objid=c.oid AND d.deptype='e')`;
+    assert.equal(tables.length, 48, JSON.stringify(tables));
     const [sortOrderColumn] = await db`SELECT data_type, is_nullable FROM information_schema.columns
         WHERE table_schema = 'public' AND table_name = 'edge_node' AND column_name = 'sort_order'`;
     assert.deepEqual(sortOrderColumn && [sortOrderColumn.data_type, sortOrderColumn.is_nullable], [
@@ -146,13 +136,16 @@ try {
         'NO',
     ]);
     const [dhcpColumn] = await db`SELECT data_type, is_nullable FROM information_schema.columns
-        WHERE table_schema = 'public' AND table_name = 'edge_node_network' AND column_name = 'dhcp_server'`;
+        WHERE table_schema = 'public' AND table_name = 'edge_node_resource' AND column_name = 'dhcp_server'`;
     assert.deepEqual(dhcpColumn && [dhcpColumn.data_type, dhcpColumn.is_nullable], [
         'boolean',
         'YES',
     ]);
     const removedTables = await db`SELECT table_name FROM information_schema.tables
-        WHERE table_schema = 'public' AND table_name IN ('gb28181_record', 'outbox_replay_counter', 'vpn_access_rule', 'vpn_enrollment')`;
+        WHERE table_schema = 'public' AND table_name IN ('device_data', 'device_latest_value', 'device_data_storage_state',
+            'device_data_ingest_state', 'command_attempt', 'alert_input_state', 'alert_event_outbox', 'alert_evaluation_receipt',
+            'edge_acquisition_snapshot', 'edge_acquisition_calculation', 'edge_acquisition_segment', 'edge_node_network',
+            'edge_node_interface', 'edge_node_serial', 'open_mqtt', 'open_webhook')`;
     assert.equal(removedTables.length, 0, 'retired tables must not exist in the baseline');
     assert.equal(
         await policyState(),

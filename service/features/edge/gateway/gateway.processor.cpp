@@ -160,13 +160,16 @@ ruvia::task<std::optional<std::int64_t>> claimCommand(
     std::string_view operationId,
     std::string_view nodeId
 ) {
-    using Attempt = service::command::entities::CommandAttemptEntity;
     using Operation = service::command::entities::CommandOperationEntity;
-    const auto deadlineMs = epochMilliseconds(Attempt::column<"deadline">("a").to_expr());
-    auto claimBuilder = db(context).repository<Attempt>().update_builder("a");
-    ruvia::pg_write_query_builder(claimBuilder.set(Attempt::column<"sent_at">().set_now())).update_from<Operation>("o").builder().and_where(Attempt::column<"operation_id">("a").to_expr() == ruvia::db_expr::value(operationId).cast(ruvia::db_data_type::uuid)).and_where(Operation::column<"id">("o") == Attempt::column<"operation_id">("a")).and_where(Attempt::column<"node_id">("a").to_expr() == ruvia::db_expr::value(nodeId)).and_where(Attempt::column<"sent_at">("a").is_null()).and_where(Attempt::column<"deadline">("a").to_expr() > ruvia::db_expr::now()).and_where(Operation::column<"status">("o").in({ "DISPATCHING", "AWAITING_RESULT" })).returning({ { "deadline_ms", deadlineMs } });
-    // get_scalars rejects a NULL deadline after sent_at commits. Only a
-    // missing row means no claim; the sweep resolves a bad claim to UNKNOWN.
+    const auto deadline = Operation::column<"deadline">().to_expr();
+    auto claimBuilder = db(context).repository<Operation>().update_builder();
+    claimBuilder.set(Operation::column<"sent_at">().set_now())
+        .where(Operation::column<"id">().to_expr() == ruvia::db_expr::value(operationId).cast(ruvia::db_data_type::uuid))
+        .and_where(Operation::column<"node_id">().to_expr() == ruvia::db_expr::value(nodeId).cast(ruvia::db_data_type::uuid))
+        .and_where(Operation::column<"sent_at">().is_null())
+        .and_where(deadline > ruvia::db_expr::now())
+        .and_where(Operation::column<"status">().in({ "DISPATCHING", "AWAITING_RESULT" }))
+        .returning({ { "deadline_ms", epochMilliseconds(deadline) } });
     const auto claimed = co_await claimBuilder.get_scalars<std::int64_t>();
     if (claimed.empty()) {
         co_return std::nullopt;

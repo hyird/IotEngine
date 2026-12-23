@@ -651,8 +651,9 @@ try {
                OR lower(key) IN (SELECT jsonb_array_elements_text(${JSON.stringify(reservedHeaders)}::text::jsonb))
         ) AND NOT EXISTS (SELECT 1 FROM fields GROUP BY lower(key) HAVING count(*) > 1) AS valid`;
         const expectedValid = oracle[0].valid;
-        const before = (await db`SELECT headers FROM open_webhook WHERE id=${webhookOne.id}`)[0]
-            .headers;
+        const before = (
+            await db`SELECT headers FROM open_delivery_target WHERE kind='webhook' AND id=${webhookOne.id}`
+        )[0].headers;
         const response = await fetch(`${apiBase}/v1/open-access/webhooks/${webhookOne.id}`, {
             method: 'PUT',
             headers: adminHeaders,
@@ -662,8 +663,9 @@ try {
         const result = await response.json();
         assert.equal(response.status, expectedValid ? 200 : 400, headersJson);
         assert.equal(result.code, expectedValid ? 0 : 19002, headersJson);
-        const stored = (await db`SELECT headers FROM open_webhook WHERE id=${webhookOne.id}`)[0]
-            .headers;
+        const stored = (
+            await db`SELECT headers FROM open_delivery_target WHERE kind='webhook' AND id=${webhookOne.id}`
+        )[0].headers;
         assert.deepEqual(stored, expectedValid ? JSON.parse(headersJson) : before, headersJson);
     }
     await jsonRequest('PUT', `/v1/open-access/webhooks/${webhookOne.id}`, {
@@ -753,23 +755,83 @@ try {
         publicHeaders
     );
     console.log('PASS open-access device scope filtering and denied history scope');
-    const sampleTime = new Date();
-    const acqId = crypto.randomUUID();
-    const connId = crypto.randomUUID();
-    await db`INSERT INTO device_data_acquisition(id,device_id,link_id,protocol,report_time,connection_id,source,occurred_at)
-        VALUES(${acqId},${deviceTwo},${link},'Modbus',${sampleTime},${connId},'collector',${sampleTime})`;
-    await db`INSERT INTO device_data(report_time,acquisition_id,device_id,point_id,link_id,connection_id,protocol,source,occurred_at,point_name,value_type,quality,value_bool)
-        VALUES(${sampleTime},${acqId},${deviceTwo},${pointId},${link},${connId},'Modbus','collector',${sampleTime},'boolean-point','boolean','good',true)`;
-    const historyStart = new Date(sampleTime.getTime() - 1000).toISOString();
-    const historyEnd = new Date(sampleTime.getTime() + 1000).toISOString();
-    const publicHistory = await publicSnapshot(
-        `/open-api/device/history?deviceId=${deviceTwo}&startTime=${historyStart}&endTime=${historyEnd}`,
-        { 'X-Access-Key': keyTwo.accessKey }
+    const historyEnd = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+    const historyStart = new Date(Date.parse(historyEnd) - 1000)
+        .toISOString()
+        .replace('.000Z', 'Z');
+    const [lowerId, higherId] = [crypto.randomUUID(), crypto.randomUUID()].sort();
+    const media = {
+        name: 'Camera',
+        unit: '',
+        value_type: 'media',
+        quality: 'good',
+        value: 'photo.jpg',
+    };
+    const pump = { name: 'Pump', unit: '', value_type: 'boolean', quality: 'good', value: 1 };
+    const mixed = {
+        [pointId]: pump,
+        camera: media,
+        z: { name: '', unit: 'm', value_type: 'null', quality: 'bad', value: null },
+        status: { name: 'Status', unit: '', value_type: 'json', quality: 'good', value: [true, 3] },
+    };
+    // Each pair ties on time. The same acquisition IDs may recur at a different time.
+    for (const [time, id, points] of [
+        [historyStart, lowerId, { [pointId]: { ...pump, value: 0 } }],
+        [historyStart, higherId, {}],
+        [historyEnd, lowerId, { camera: media }],
+        [historyEnd, higherId, mixed],
+    ] as const) {
+        await db`INSERT INTO telemetry_frame(id,device_id,link_id,protocol,report_time,connection_id,source,occurred_at,points)
+            VALUES(${id},${deviceTwo},${link},'Modbus',${time},${crypto.randomUUID()},'collector',${time},${JSON.stringify(points)}::text::jsonb)`;
+    }
+    const historyHeaders = { 'X-Access-Key': keyTwo.accessKey };
+    const historyRange = `startTime=${historyStart}&endTime=${historyEnd}`;
+    await statusRequest(
+        'GET',
+        `/open-api/device/history?deviceId=${deviceOne}&${historyRange}`,
+        403,
+        historyHeaders
     );
-    assert.equal(publicHistory.total, 1);
-    assert.equal(publicHistory.list[0].points[0].id, pointId);
-    assert.equal(publicHistory.list[0].points[0].value, 1);
-    console.log('PASS public history preserves point IDs and converts BOOL to numeric 0/1');
+    const historyUrl = `/open-api/device/history?deviceId=${deviceTwo}&${historyRange}&pageSize=2`;
+    const publicDevice = { id: deviceTwo, name: deviceTwoName, code: deviceTwoCode };
+    const firstPoint = { id: pointId, name: 'Pump', unit: '', value: 1, time: historyEnd };
+    assert.deepEqual(await publicSnapshot(`${historyUrl}&page=1`, historyHeaders), {
+        total: 4,
+        page: 1,
+        pageSize: 2,
+        totalPages: 2,
+        list: [
+            {
+                device: publicDevice,
+                points: [
+                    firstPoint,
+                    { id: 'status', name: 'Status', unit: '', value: [true, 3], time: historyEnd },
+                    { id: 'z', name: 'z', unit: 'm', value: null, time: historyEnd },
+                ],
+            },
+            { device: publicDevice, points: [] },
+        ],
+    });
+    assert.deepEqual(await publicSnapshot(`${historyUrl}&page=2`, historyHeaders), {
+        total: 4,
+        page: 2,
+        pageSize: 2,
+        totalPages: 2,
+        list: [
+            { device: publicDevice, points: [] },
+            { device: publicDevice, points: [{ ...firstPoint, value: 0, time: historyStart }] },
+        ],
+    });
+    assert.deepEqual(await publicSnapshot(`${historyUrl}&page=3`, historyHeaders), {
+        total: 4,
+        page: 3,
+        pageSize: 2,
+        totalPages: 2,
+        list: [],
+    });
+    console.log(
+        'PASS public history pages whole frames, preserving empty frames and filtering media'
+    );
 
     const groups: string[] = [];
     for (const suffix of ['a', 'b', 'c']) {
@@ -806,6 +868,7 @@ try {
 } finally {
     await closeSseDeletes('/v1/open-access/webhooks', webhooks);
     await closeSseDeletes('/v1/open-access/keys', keys);
+    for (const id of devices) await db`DELETE FROM telemetry_frame WHERE device_id=${id}`;
     await closeSseDeletes('/v1/devices', devices);
     if (alternateLink) await closeSseDeletes('/v1/links', [alternateLink]);
     if (link) await closeSseDeletes('/v1/links', [link]);
@@ -816,8 +879,8 @@ try {
     // API delete was interrupted.
     await db`DELETE FROM open_access_key_device
         WHERE access_key_id IN (SELECT id FROM open_access_key WHERE name LIKE ${`${tag}%`})`;
-    await db`UPDATE open_webhook SET deleted_at=COALESCE(deleted_at,NOW()), updated_at=NOW()
-        WHERE name LIKE ${`${tag}%`}`;
+    await db`UPDATE open_delivery_target SET deleted_at=COALESCE(deleted_at,NOW()), updated_at=NOW()
+        WHERE kind='webhook' AND name LIKE ${`${tag}%`}`;
     await db`UPDATE open_access_key SET deleted_at=COALESCE(deleted_at,NOW()), updated_at=NOW()
         WHERE name LIKE ${`${tag}%`}`;
     await db`UPDATE device SET deleted_at=COALESCE(deleted_at,NOW()), updated_at=NOW()

@@ -61,6 +61,7 @@ class OutboxRuntime final : private OutboxProcessor {
         Wake refresh;
         Wake vpn;
         Wake metrics;
+        Wake offline;
         bool coordinator{};
 
         void notify() noexcept {

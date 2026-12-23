@@ -8,7 +8,7 @@
 #include <ruvia/model_scalars.h>
 
 #include "service/common/messaging/stream.h"
-#include "service/features/messaging/messaging.entity.h"
+#include "service/modules/system/outbox/outbox.tables.entity.h"
 
 namespace service::messaging::idempotency {
 
@@ -31,7 +31,7 @@ pending(ruvia::web_worker_context& context, std::string_view consumer, const std
         co_return result;
     }
 
-    using Receipt = persistence::OutboxConsumerReceiptEntity;
+    using Receipt = system::entities::OutboxConsumerReceiptEntity;
     auto receipts = ruvia::db(context).repository<Receipt>().query_builder();
     receipts.select({ { "event_id", Receipt::column<"event_id">().to_expr().cast(ruvia::db_data_type::text) } })
         .where(Receipt::column<"consumer_name">() == consumer)
@@ -54,9 +54,8 @@ markProcessed(ruvia::web_worker_context& context, std::string_view consumer, con
         co_return;
     }
     const std::array<std::string_view, 2> receiptsColumns{ "consumer_name", "event_id" };
-    auto receiptsBuilder = ruvia::db(context).template repository<service::messaging::persistence::OutboxConsumerReceiptEntity>().insert_builder();
+    auto receiptsBuilder = ruvia::db(context).template repository<system::entities::OutboxConsumerReceiptEntity>().insert_builder();
     ruvia::db_values_builder receiptsValues(receiptsColumns);
-    ;
     for (const auto& id : eventIds) {
         receiptsValues.row({ ruvia::db_expr::value(consumer), (ruvia::db_expr::value(id)).cast(ruvia::db_data_type::uuid) });
     }

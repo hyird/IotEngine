@@ -11,6 +11,7 @@ import {
     openSnapshotSubscription,
     type SnapshotSubscription,
 } from '../../fixtures/live/sse-fixture';
+import { appendTelemetry, journalDrained } from '../../fixtures/redis/telemetry.fixture';
 
 // Run through the disposable CTest fixture, just like industrial-edge-integration.
 // Local TCP peers and a captured edge WebSocket exercise the real HTTP model
@@ -146,6 +147,7 @@ const endpoint = net.createServer((socket) => socket.destroy());
 let endpointListening = false;
 let socket: WebSocket | undefined;
 let stream: SnapshotSubscription | undefined;
+let publicKey: { id: string; accessKey: string } | undefined;
 let socketFailure: Error | undefined;
 let epoch = 0n,
     sequence = 1n;
@@ -176,7 +178,7 @@ function configuration(protocol: Protocol, explicit: boolean) {
         .reverse();
     const points = ids.slice(0, 2).map((id, index) => ({
         id,
-        name: `${protocol} ${index} \"quote\", ] \\ slash`,
+        name: `${protocol} ${index} "quote", ] \\ slash`,
         unit: 'V',
     }));
     const common = explicit
@@ -669,18 +671,29 @@ async function assertCollector(version: string, present: (fixture: Fixture) => b
                 continue;
             expectedPoints.set(element.point.id, element.point);
         }
-        const configuredPoints = (
-            await list(`${prefix(version)}:realtime-device:${fixture.collector}:points`)
-        ).map((value) => value.split('\0'));
+        // Only the public view exposes the uplink catalog: the device editor
+        // also includes DOWN and response definitions of the same external IDs.
+        assert(publicKey);
+        const response = await fetch(
+            `${apiBase}/open-api/device/realtime?deviceId=${fixture.collector}`,
+            {
+                headers: { 'X-Access-Key': publicKey.accessKey, Accept: 'application/json' },
+                signal: AbortSignal.timeout(15000),
+            }
+        );
+        const body = await response.json();
+        assert.equal(response.status, 200, JSON.stringify(body));
+        assert.equal(body.code, 0, JSON.stringify(body));
+        assert.equal(body.data.device.id, fixture.collector);
+        const configuredPoints = body.data.points.map((point: Json) => [
+            point.id,
+            point.name,
+            point.unit,
+        ]);
         assert.deepEqual(
             configuredPoints,
             [...expectedPoints.values()].map((point) => [point.id, point.name, point.unit]),
             `${fixture.protocol}: realtime points must keep first ID position, last metadata and original external IDs`
-        );
-        assert.equal(
-            new Set(configuredPoints.map((point) => point[0])).size,
-            configuredPoints.length,
-            'configured realtime point IDs are not unique'
         );
         if (fixture.protocol === 'Modbus') {
             assert.equal(row.modbus_merge_gap, String(fixture.config.packet?.mergeGap ?? 100));
@@ -1102,11 +1115,14 @@ async function assertRepeatedSl651(fixture: Fixture, snapshot: Snapshot) {
         fixture.config.funcs.find((fn: Json) => fn.funcCode === '35').elements[0].id,
         shared.id
     );
-    const latestKey = `iot:v2:device:${fixture.collector}:latest`;
-    await until(async () => {
-        const raw = await redis.send('HGET', [latestKey, shared.id]);
-        return !!raw && JSON.parse(String(raw)).id === shared.id;
-    }, 'shared point metadata was not projected under its original ID');
+    const devicePath = `/v1/devices/${fixture.collector}`;
+    const configured = (await http('GET', devicePath)).elements;
+    assert.equal(configured.filter((point: Json) => point.id === shared.id).length, 1);
+    assert.deepEqual(
+        new Set(configured.map((point: Json) => point.id)),
+        new Set(elements(fixture).map((element) => element.point.id)),
+        'device view introduced synthetic function-qualified external IDs'
+    );
     let peer: net.Socket | undefined;
     let received = Buffer.alloc(0);
     let failure: Error | undefined;
@@ -1159,60 +1175,39 @@ async function assertRepeatedSl651(fixture: Fixture, snapshot: Snapshot) {
             await until(
                 async () => {
                     const rows =
-                        await db`SELECT a.id,COALESCE(d.function_code,a.function_code) AS function_code,d.value_int,d.value_double,d.value_text,extract(epoch FROM a.report_time)*1000 AS sample_time
-                    FROM device_data_acquisition a
-                    LEFT JOIN device_data d ON d.device_id=a.device_id AND d.report_time=a.report_time AND d.acquisition_id=a.id AND d.point_id=${shared.id}
-                    WHERE a.device_id=${fixture.collector}`;
+                        await db`SELECT id,points -> ${shared.id}::text ->> 'value' AS value
+                        FROM telemetry_frame WHERE device_id=${fixture.collector}
+                        AND function_code=${sample.code.toString(16).toUpperCase()}
+                        AND report_time=to_timestamp(${sample.time}/1000.0)`;
                     const row = rows.find(
-                        (row: Json) =>
-                            row.function_code === sample.code.toString(16).toUpperCase() &&
-                            Number(row.sample_time) === sample.time &&
-                            Number(row.value_double ?? row.value_int ?? row.value_text) ===
-                                Number(sample.value)
+                        (row: Json) => Number(row.value) === Number(sample.value)
                     );
                     acquisition = row?.id ?? '';
                     return !!acquisition;
                 },
                 `SL651 ${sample.code.toString(16)} ${sample.value} was not ingested under the shared external point ID`
             );
-            // Wait for the latest group to pass this acquisition, including older frames.
             await until(
-                async () =>
-                    Number(
-                        await redis.send('EVAL', [
-                            `local width=redis.call('HGET', KEYS[1], 'partitions')
-                     local version=redis.call('HGET', KEYS[1], 'version')
-                     for p=0,width-1 do
-                       local key=KEYS[1]..':p:'..version..':'..p
-                       local ack=redis.call('HGET',key..':meta','ack:latest')
-                       for _,entry in ipairs(redis.call('XRANGE', key, ack and '('..ack or '-', '+')) do
-                         if string.find(entry[2][2],ARGV[1],1,true) then return 0 end
-                       end
-                     end
-                     return 1`,
-                            '1',
-                            'iot:v4:telemetry',
-                            acquisition,
-                        ])
-                    ) === 1,
-                `latest consumer did not finish SL651 acquisition ${acquisition}`
+                () => journalDrained(redis),
+                `SL651 acquisition ${acquisition} was not acknowledged`
             );
-            const latest = JSON.parse(String(await redis.send('HGET', [latestKey, shared.id])));
-            assert.equal(latest.id, shared.id, 'latest projection rewrote the external point ID');
+            const [state] = await db`SELECT points FROM telemetry_state
+                WHERE device_id=${fixture.collector}`;
+            assert.deepEqual(Object.keys(state.points), [shared.id]);
+            const latest = state.points[shared.id];
             assert.equal(
                 Number(latest.value),
                 Number(sample.latest),
                 'newer timestamp wins; equal timestamp uses later arrival; older report cannot overwrite'
             );
-            assert.equal(latest.observedAt, sample.latestTime);
-            assert.equal(latest.name, shared.name);
+            assert.equal(latest.at, sample.latestTime);
+            const row = await http('GET', devicePath);
+            const live = row.elements.filter((point: Json) => point.id === shared.id);
+            assert.equal(live.length, 1);
+            assert.equal(live[0].name, shared.name);
+            assert.equal(Number(live[0].value), Number(sample.latest));
+            assert.equal(Date.parse(row.reportTime), sample.latestTime);
         }
-        const latest = await hash(latestKey);
-        assert.deepEqual(
-            new Set(Object.keys(latest).filter((key) => !key.startsWith('_'))),
-            new Set(elements(fixture).map((element) => element.point.id)),
-            'latest Hash introduced synthetic function-qualified external IDs'
-        );
         const down = fixture.config.funcs.find((fn: Json) => fn.dir === 'DOWN');
         const requested = [...down.elements].reverse().map((point: Json, index: number) => ({
             elementId: point.id,
@@ -1238,12 +1233,12 @@ async function assertRepeatedSl651(fixture: Fixture, snapshot: Snapshot) {
             1,
             'a complete DOWN function must prepare one command'
         );
-        const [attempt] =
-            await db`SELECT queue_kind,payload FROM command_attempt WHERE operation_id=${prepared.command_ids[0]}`;
-        assert.equal(attempt.queue_kind, 'stream');
+        const [operation] =
+            await db`SELECT queue_kind,payload FROM command_operation WHERE id=${prepared.command_ids[0]}`;
+        assert.equal(operation.queue_kind, 'stream');
         const queued: [string, string][] = [];
-        for (let index = 0; index < attempt.payload.length; index += 2)
-            queued.push([attempt.payload[index], attempt.payload[index + 1]]);
+        for (let index = 0; index < operation.payload.length; index += 2)
+            queued.push([operation.payload[index], operation.payload[index + 1]]);
         assert.deepEqual(
             queued.filter(([name]) => name.startsWith('element:')),
             requested.map((point: Json) => [`element:${point.elementId}`, point.value]),
@@ -1357,10 +1352,10 @@ async function assertRepeatedSl651(fixture: Fixture, snapshot: Snapshot) {
             elements: requested,
         });
         assert.equal(edgePrepared.command_ids.length, 1);
-        const [edgeAttempt] =
-            await db`SELECT queue_kind,payload,floor(extract(epoch FROM deadline)*1000)::bigint::text AS deadline_ms FROM command_attempt WHERE operation_id=${edgePrepared.command_ids[0]}`;
-        assert.equal(edgeAttempt.queue_kind, 'list');
-        const queuedEnvelope = decode(Buffer.from(edgeAttempt.payload[0], 'hex'));
+        const [edgeOperation] =
+            await db`SELECT queue_kind,payload,floor(extract(epoch FROM deadline)*1000)::bigint::text AS deadline_ms FROM command_operation WHERE id=${edgePrepared.command_ids[0]}`;
+        assert.equal(edgeOperation.queue_kind, 'list');
+        const queuedEnvelope = decode(Buffer.from(edgeOperation.payload[0], 'hex'));
         const queuedCommand = queuedEnvelope.get(50) as Buffer;
         assert(queuedCommand, 'edge queue did not contain CommandRequest');
         const command = decode(queuedCommand);
@@ -1388,7 +1383,7 @@ async function assertRepeatedSl651(fixture: Fixture, snapshot: Snapshot) {
         );
         assert.deepEqual(
             edgeCommands.get(bytes(edgePrepared.command_ids[0]).toString('hex')),
-            Buffer.concat([queuedCommand, field(8, BigInt(edgeAttempt.deadline_ms))])
+            Buffer.concat([queuedCommand, field(8, BigInt(edgeOperation.deadline_ms))])
         );
     } finally {
         peer?.destroy();
@@ -1526,6 +1521,11 @@ try {
     // same outbox/wake and edge sync routes as a user's subsequent edit.
     for (const fixture of fixtures)
         await http('PUT', `/v1/protocols/${fixture.model}`, { remark: 'projection ready' });
+    publicKey = await http('POST', '/v1/open-access/keys', {
+        name: tag,
+        scopes: ['device:realtime'],
+        deviceIds: fixtures.map((fixture) => fixture.collector),
+    });
     const initialVersion = await waitForCollector(() => true);
     await assertCollector(initialVersion, () => true);
     await assertHttp();
@@ -1546,27 +1546,46 @@ try {
     // The rejecting Collector endpoint legitimately reports disconnects during
     // reconfiguration. Use the idle Edge device to isolate metadata preservation
     // from transport state changes while keeping the same projection assertions.
-    assert(preservedFixture.edge);
+    assert(preservedFixture.edge && preservedFixture.edgeLink);
     const preservedDevice = preservedFixture.edge;
+    const preservedLink = preservedFixture.edgeLink;
     const preservedPoint = preservedFixture.validConfig.registers.at(-1)!;
-    const latestKey = `iot:v2:device:${preservedDevice}:latest`;
-    const runtimeKey = `iot:v2:runtime:device:${preservedDevice}`;
-    const onlineDeadline = String(Date.now() + 600000);
-    const observation = Date.now();
-    await redis.send('HSET', [
-        latestKey,
-        preservedPoint.id,
-        JSON.stringify({
-            id: preservedPoint.id,
-            name: 'old metadata',
-            value: '27.5',
-            observedAt: observation,
-            source: 'edge',
-        }),
-    ]);
-    await redis.send('HSET', [runtimeKey, 'online_until_ms', onlineDeadline, 'state', 'online']);
+    const report = async (value: number, windowMs: number) => {
+        const id = crypto.randomUUID();
+        const at = Date.now();
+        await appendTelemetry(redis, [
+            Object.entries({
+                acquisition_id: id,
+                causation_id: id,
+                link_id: preservedLink,
+                device_id: preservedDevice,
+                device_code: 'edge-Modbus-0',
+                protocol: 'Modbus',
+                connection_id: node,
+                occurred_at_ms: String(at),
+                observed_at_ms: String(at),
+                online_window_ms: String(windowMs),
+                model_id: preservedFixture.model,
+                storage_policy: 'report',
+                source: 'edge',
+                values_json: JSON.stringify({
+                    values: { [preservedPoint.id]: { name: preservedPoint.name, value } },
+                }),
+                raw_payload_hex: '[]',
+            }).flat(),
+        ]);
+        return at;
+    };
     stream = await openSnapshotSubscription('/v1/devices/events', token);
     await receiveRealtime(() => fixtures.every((fixture) => realtime.has(fixture.collector)));
+    const livePoint = () =>
+        realtime
+            .get(preservedDevice)
+            ?.elements.find((point: Json) => point.id === preservedPoint.id);
+    const observation = await report(27.5, 300000);
+    await receiveRealtime(() => livePoint()?.value === '27.5');
+    assert.equal(livePoint().name, preservedPoint.name);
+    assert.equal(realtime.get(preservedDevice)?.runtimeState, 'online');
     for (const fixture of fixtures.filter((fixture) => !fixture.explicit)) {
         const changed = structuredClone(fixture.validConfig);
         changed.readInterval = 19;
@@ -1601,36 +1620,36 @@ try {
                     )
             )
     );
-    await until(async () => {
-        const value = await redis.send('HGET', [latestKey, preservedPoint.id]);
-        return value !== null && JSON.parse(String(value)).name === 'Modbus changed first';
-    }, 'model edit did not refresh preserved live point metadata');
-    const preserved = JSON.parse(String(await redis.send('HGET', [latestKey, preservedPoint.id])));
-    assert.equal(preserved.value, '27.5');
-    assert.equal(preserved.observedAt, observation);
-    assert.equal(preserved.source, 'edge');
-    assert.equal((await hash(runtimeKey)).state, 'online');
-    assert.equal((await hash(runtimeKey)).online_until_ms, onlineDeadline);
-    assert.equal(
-        Number(
-            await redis.send('ZSCORE', ['iot:v2:schedule:device:online-deadlines', preservedDevice])
-        ),
-        Number(onlineDeadline)
+    await receiveRealtime(() => livePoint()?.name === 'Modbus changed first');
+    assert.equal(livePoint().value, '27.5');
+    assert.equal(realtime.get(preservedDevice)?.runtimeState, 'online');
+    const [preserved] = await db`SELECT points -> ${preservedPoint.id}::text AS point,
+        last_report_at_ms, online_until_ms FROM telemetry_state WHERE device_id=${preservedDevice}`;
+    assert.equal(preserved.point.value, 27.5);
+    assert.equal(preserved.point.at, observation);
+    assert.equal(preserved.point.source, 'edge');
+    assert.equal(Number(preserved.last_report_at_ms), observation);
+    assert.equal(Number(preserved.online_until_ms), observation + 300000);
+    // A malformed deadline cannot be persisted. A real shorter window must
+    // replace the old deadline and invalidate the open stream without a poll.
+    await assert.rejects(
+        async () => {
+            await db`UPDATE telemetry_state SET online_until_ms='not-a-number'
+                WHERE device_id=${preservedDevice}`;
+        },
+        { errno: '22P02' }
     );
+    const next = await report(28, 3000);
+    await receiveRealtime(() => livePoint()?.value === '28');
+    assert.equal(realtime.get(preservedDevice)?.runtimeState, 'online');
+    await receiveRealtime(() => realtime.get(preservedDevice)?.runtimeState === 'offline');
+    assert.equal(livePoint().value, '28');
     await stream.close();
     stream = undefined;
-    await redis.send('HSET', [runtimeKey, 'online_until_ms', 'not-a-number']);
-    await http('PUT', `/v1/protocols/${preservedFixture.model}`, {
-        remark: 'repair corrupted online deadline',
-    });
-    await until(async () => {
-        const runtime = await hash(runtimeKey);
-        return !runtime.online_until_ms && runtime.state === 'offline';
-    }, 'model projection retained an invalid online deadline');
-    assert.equal(
-        await redis.send('ZSCORE', ['iot:v2:schedule:device:online-deadlines', preservedDevice]),
-        null
-    );
+    const expired = await http('GET', `/v1/devices/${preservedDevice}`);
+    assert.equal(expired.runtimeState, 'offline');
+    assert.equal(Date.parse(expired.reportTime), Math.floor(next / 1000) * 1000);
+    assert.deepEqual(expired.elements, realtime.get(preservedDevice)?.elements);
     const changedVersion = await waitForCollector(() => true);
     assert.notEqual(changedVersion, initialVersion);
     await assertCollector(changedVersion, () => true);
@@ -1730,6 +1749,7 @@ try {
 } finally {
     try {
         await stream?.close();
+        if (publicKey) await http('DELETE', `/v1/open-access/keys/${publicKey.id}`);
     } finally {
         try {
             await disconnect();

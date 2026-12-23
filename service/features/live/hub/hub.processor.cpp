@@ -81,8 +81,12 @@ struct LiveHub::Subscriber final : Subscription {
     bool overflowed{};
     bool scopeChanged{};
     bool isRevoked{};
+    std::shared_ptr<std::atomic_size_t> readers;
 
     ~Subscriber() override {
+        if (readers) {
+            --*readers;
+        }
         if (const auto owner = hub.lock()) {
             removeExpired(owner->subscribers_);
         }
@@ -193,8 +197,20 @@ std::shared_ptr<common::LivePort::Subscription> LiveHub::subscribe(
     subscriber->userId = std::move(userId);
     subscriber->sessionId = std::move(sessionId);
     subscriber->wake = std::move(wake);
+    if (readers_ && std::ranges::any_of(trackedChannels_, [&subscriber](const auto& channel) {
+            return std::ranges::find(subscriber->channels, channel) != subscriber->channels.end();
+        })) {
+        subscriber->readers = readers_;
+        ++*readers_;
+    }
     subscribers_.push_back(subscriber);
     return subscriber;
+}
+
+std::shared_ptr<const std::atomic_size_t> LiveHub::trackSubscribers(std::vector<std::string> channels) {
+    trackedChannels_ = std::move(channels);
+    readers_ = std::make_shared<std::atomic_size_t>(0);
+    return readers_;
 }
 
 void LiveHub::configureChannels(std::string authRevoke, const std::vector<std::string>& staticChannels) {
@@ -366,10 +382,14 @@ void LiveHub::dispatch(std::string_view channel, std::string_view payload) {
         });
     }
     if (!revocation) {
-        visit(subscribers_, subscriberSnapshot_, [channel, payload](Subscriber& subscriber) {
-            subscriber.acceptMessage(channel, payload);
-        });
+        notifySubscribers(channel, payload);
     }
+}
+
+void LiveHub::notifySubscribers(std::string_view channel, std::string_view payload) {
+    visit(subscribers_, subscriberSnapshot_, [channel, payload](Subscriber& subscriber) {
+        subscriber.acceptMessage(channel, payload);
+    });
 }
 
 } // namespace service::live

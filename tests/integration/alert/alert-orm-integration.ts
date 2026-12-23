@@ -7,7 +7,7 @@ import {
     until,
 } from '../../fixtures/integration/integration-helpers-fixture';
 import { openSnapshotSubscription } from '../../fixtures/live/sse-fixture';
-import { appendTelemetry, fixturePartition } from '../../fixtures/redis/telemetry.fixture';
+import { appendTelemetry, fixturePartition, journal } from '../../fixtures/redis/telemetry.fixture';
 
 const db = new Bun.SQL(databaseUrl);
 const streams: Awaited<ReturnType<typeof openSnapshotSubscription>>[] = [];
@@ -62,7 +62,13 @@ async function rule(suffix: string, condition: object, deviceId = device) {
     return rows[0].id as string;
 }
 
-function sampleFields(value: number, observedAt: number, messageId: string, deviceId = device) {
+function sampleFields(
+    value: number | null,
+    observedAt: number,
+    messageId: string,
+    deviceId = device,
+    protocol = 'Modbus'
+) {
     return [
         'acquisition_id',
         messageId,
@@ -79,7 +85,7 @@ function sampleFields(value: number, observedAt: number, messageId: string, devi
         'device_code',
         deviceId === device ? '1' : '2',
         'protocol',
-        'Modbus',
+        protocol,
         'connection_id',
         deviceId,
         'occurred_at_ms',
@@ -95,20 +101,27 @@ function sampleFields(value: number, observedAt: number, messageId: string, devi
         'online_window_ms',
         '60000',
         'values_json',
-        JSON.stringify({ values: { [point]: { name: 'temperature', value } } }),
+        JSON.stringify({
+            values: value === null ? {} : { [point]: { name: 'temperature', value } },
+        }),
         'raw_payload_hex',
         '[]',
     ];
 }
 
-async function publish(value: number, observedAt: number, messageId = crypto.randomUUID()) {
-    const fields = sampleFields(value, observedAt, messageId);
-    await appendTelemetry(redis, [fields]);
-    await until(
-        async () =>
-            (await db`SELECT 1 FROM alert_evaluation_receipt WHERE message_id=${messageId}`)
-                .length === 1,
-        `alert evaluation did not acknowledge ${messageId}`
+async function publish(
+    value: number,
+    observedAt: number,
+    messageId = crypto.randomUUID(),
+    protocol = 'Modbus'
+) {
+    const fields = sampleFields(value, observedAt, messageId, device, protocol);
+    const ids = await appendTelemetry(redis, [fields]);
+    await until(() => acknowledged(ids), `alert evaluation did not acknowledge ${messageId}`);
+    assert.equal(
+        (await db`SELECT alert_message_id FROM telemetry_state WHERE device_id=${device}`)[0]
+            .alert_message_id,
+        messageId
     );
     return { messageId, fields };
 }
@@ -117,6 +130,18 @@ const alertStream = await fixturePartition(redis);
 
 function sendAlertBatch(...samples: string[][]) {
     return appendTelemetry(redis, samples);
+}
+
+// A new TCP delivery can outlive the ingest deduplication key. It gets a new
+// stream sequence but must not evaluate the same SL651 report a second time.
+async function retransmit(samples: string[][]) {
+    await redis.send(
+        'DEL',
+        samples.map((fields) => `${journal}:receipt:${fields[fields.indexOf('message_id') + 1]}`)
+    );
+    const ids = await sendAlertBatch(...samples);
+    assert.equal(ids.length, samples.length);
+    await until(() => acknowledged(ids), 'retransmitted samples were not acknowledged');
 }
 
 async function acknowledged(ids: string[]) {
@@ -128,98 +153,223 @@ async function acknowledged(ids: string[]) {
 
 async function checkBatchedAlertInputs() {
     const at = Date.now();
-    const [low, late, high, next] = Array.from({ length: 4 }, () => crypto.randomUUID()).sort();
     const send = async (...samples: string[][]) => {
         const ids = await sendAlertBatch(...samples);
         await until(() => acknowledged(ids), 'alert input batch was not acknowledged');
     };
-    const checkInput = async (id: string, message: string, current: number, previous: number) => {
-        const [row] =
-            await db`SELECT message_id, data, previous_data FROM alert_input_state WHERE device_id=${id}`;
+    const cursor = async (id: string) =>
+        (
+            await db`SELECT alert_message_id AS message_id, alert_data AS data,
+                alert_previous_data AS previous_data, alert_sequence
+                FROM telemetry_state WHERE device_id=${id} AND alert_message_id IS NOT NULL`
+        )[0];
+    const checkInput = async (message: string, current: number, previous?: number) => {
+        const row = await cursor(peerDevice);
         assert.equal(row.message_id, message);
         assert.equal(row.data.values[point].value, current);
-        assert.equal(row.previous_data.values[point].value, previous);
+        if (previous === undefined) assert.deepEqual(row.previous_data, {});
+        else assert.equal(row.previous_data.values[point].value, previous);
     };
-    const burst = [
-        sampleFields(8, at - 1, crypto.randomUUID(), peerDevice),
-        sampleFields(20, at, low, peerDevice),
-        sampleFields(40, at, high, peerDevice),
-        sampleFields(90, at, late, peerDevice),
-        sampleFields(40, at, high, peerDevice),
-        sampleFields(30, at - 2, crypto.randomUUID(), peerDevice),
-    ];
-    // Observe committed row changes, not just the final cursor: no intermediate
-    // value should escape, and a full replay must not rewrite the row.
-    const audit = `alert_writes_${peerDevice.replaceAll('-', '')}`;
-    await db.unsafe(`CREATE TABLE ${audit}(message_id uuid NOT NULL)`);
-    try {
-        await db.unsafe(`CREATE FUNCTION ${audit}() RETURNS trigger LANGUAGE plpgsql AS $$
-            BEGIN INSERT INTO ${audit} VALUES (NEW.message_id); RETURN NEW; END $$`);
-        await db.unsafe(`CREATE TRIGGER ${audit} AFTER INSERT OR UPDATE ON alert_input_state
-            FOR EACH ROW WHEN (NEW.device_id = '${peerDevice}'::uuid) EXECUTE FUNCTION ${audit}()`);
-        await send(...burst);
-        await send(...burst);
-        await checkInput(peerDevice, high, 40, 20);
-        const writes = await db.unsafe(`SELECT message_id FROM ${audit}`);
-        assert.deepEqual(
-            writes.map((row) => row.message_id),
-            [high]
-        );
-    } finally {
-        await db.unsafe(`DROP TRIGGER IF EXISTS ${audit} ON alert_input_state`);
-        await db.unsafe(`DROP FUNCTION IF EXISTS ${audit}()`);
-        await db.unsafe(`DROP TABLE ${audit}`);
-    }
-
-    // The first candidate lost to the stored cursor, so only the second
-    // advanced it. The stored 40, not the late 90, is the real predecessor.
-    const latest = sampleFields(80, at, next, peerDevice);
-    await send(sampleFields(90, at, late, peerDevice), latest);
-    await checkInput(peerDevice, next, 80, 40);
+    const inactive = crypto.randomUUID();
+    const noRule = sampleFields(10, at, inactive, peerDevice);
+    await send(noRule);
+    await send(noRule);
+    const [latest] = await db`SELECT points -> ${point}::text ->> 'id' AS record_id
+        FROM telemetry_state WHERE device_id=${peerDevice}`;
+    assert.equal(latest.record_id, inactive);
+    assert.equal(await cursor(peerDevice), undefined);
     assert.equal(
-        (await db`SELECT 1 FROM alert_evaluation_receipt WHERE device_id=${peerDevice}`).length,
+        (
+            await db`SELECT 1 FROM outbox_consumer_receipt WHERE consumer_name='alert' AND event_id=${inactive}`
+        ).length,
         0
     );
 
-    const rate = await rule(
-        'batch-rate',
-        {
-            type: 'rate_of_change',
-            elementKey: point,
-            changeRate: 50,
-            changeDirection: 'rise',
-        },
+    const condition = {
+        type: 'rate_of_change',
+        elementKey: point,
+        changeRate: 50,
+        changeDirection: 'rise',
+    };
+    const rate = await rule('batch-rate', condition, peerDevice);
+    const statuses = async () =>
+        (await db`SELECT status FROM alert_record WHERE rule_id=${rate}`)
+            .map((row) => row.status)
+            .sort();
+    const baseline = crypto.randomUUID();
+    await send(sampleFields(40, at + 1, baseline, peerDevice));
+    await checkInput(baseline, 40);
+    assert((await cursor(peerDevice)).alert_sequence);
+    assert.equal(
+        (
+            await db`SELECT 1 FROM outbox_consumer_receipt WHERE consumer_name='alert' AND event_id=${baseline}`
+        ).length,
+        0,
+        'ordinary collection created an alert receipt'
+    );
+    assert.deepEqual(await statuses(), [], 'the inactive sample must not trigger a rate alert');
+
+    const extra = await rule(
+        'batch-extra',
+        { type: 'threshold', elementKey: point, operator: '>', value: 1000 },
         peerDevice
     );
-    const recovery = crypto.randomUUID();
+    const firstRise = crypto.randomUUID();
+    const [late, recovery] = [crypto.randomUUID(), crypto.randomUUID()].sort();
     const rise = crypto.randomUUID();
     const idle = crypto.randomUUID();
-    // On activation replay 40 -> 80, recover at 85 and trigger again at 140.
-    // The other device still advances just once, with fresh in-batch history.
-    await send(
-        sampleFields(30, at - 2, crypto.randomUUID()),
-        latest,
-        sampleFields(60, at, crypto.randomUUID()),
-        sampleFields(85, at + 1, recovery, peerDevice),
-        sampleFields(50, at - 1, crypto.randomUUID()),
-        sampleFields(140, at + 2, rise, peerDevice),
-        sampleFields(80, at + 1, idle)
-    );
-    await checkInput(device, idle, 80, 60);
-    await checkInput(peerDevice, rise, 140, 85);
-    const receipts = await db`SELECT message_id FROM alert_evaluation_receipt
-        WHERE message_id IN (${next},${recovery},${rise},${idle})`;
+    const idleCursor = await cursor(device);
+    // Adding another rule must not discard 40. Trigger at 80, recover at 85,
+    // ignore the lower UUID at the same timestamp and trigger again at 140.
+    const burst = [
+        sampleFields(80, at + 2, firstRise, peerDevice, 'SL651'),
+        sampleFields(60, at + 2, idle, device, 'SL651'),
+        sampleFields(85, at + 3, recovery, peerDevice, 'SL651'),
+        sampleFields(120, at + 3, late, peerDevice, 'SL651'),
+        sampleFields(140, at + 4, rise, peerDevice, 'SL651'),
+    ];
+    await send(...burst);
+    await retransmit(burst);
+    await checkInput(rise, 140, 85);
     assert.deepEqual(
-        new Set(receipts.map((row) => row.message_id)),
-        new Set([next, recovery, rise])
+        await cursor(device),
+        idleCursor,
+        'unmatched device advanced in a mixed batch'
     );
-    const records = await db`SELECT status FROM open_alert_record WHERE rule_id=${rate}`;
-    assert.deepEqual(records.map((row) => row.status).sort(), ['active', 'resolved']);
+    const receipts = await db`SELECT event_id FROM outbox_consumer_receipt
+        WHERE consumer_name='alert' AND event_id IN (${firstRise},${recovery},${late},${rise},${idle})`;
+    assert.deepEqual(
+        new Set(receipts.map((row) => row.event_id)),
+        new Set([firstRise, recovery, late, rise])
+    );
+    assert.deepEqual(await statuses(), ['active', 'resolved']);
+    await send(sampleFields(145, at + 5, crypto.randomUUID(), peerDevice));
+    assert.deepEqual(await statuses(), ['resolved', 'resolved']);
+    await request('DELETE', `/v1/alerts/rules/${extra}`);
+
+    const settings = {
+        name: `${prefix}-batch-rate`,
+        device_id: peerDevice,
+        severity: 'warning',
+        conditions: [condition],
+        silence_duration: 0,
+        recovery_condition: 'reverse',
+        recovery_wait_seconds: 0,
+    };
+    await request('PUT', `/v1/alerts/rules/${rate}`, { ...settings, status: 'disabled' });
+    const gap = crypto.randomUUID();
+    const disabledCursor = await cursor(peerDevice);
+    await send(sampleFields(10, at + 6, gap, peerDevice));
+    assert.deepEqual(await cursor(peerDevice), disabledCursor);
+    assert.equal(
+        (
+            await db`SELECT 1 FROM outbox_consumer_receipt WHERE consumer_name='alert' AND event_id=${gap}`
+        ).length,
+        0
+    );
+    await request('PUT', `/v1/alerts/rules/${rate}`, { ...settings, status: 'enabled' });
+    const restarted = crypto.randomUUID();
+    // Replayed receipts from before the gap must not repopulate the reset cursor.
+    await retransmit(burst);
+    assert.equal(await cursor(peerDevice), undefined);
+    await send(sampleFields(300, at + 7, restarted, peerDevice));
+    await checkInput(restarted, 300);
+    assert.deepEqual(await statuses(), ['resolved', 'resolved']);
+    await send(sampleFields(500, at + 8, crypto.randomUUID(), peerDevice));
+    assert.deepEqual(await statuses(), ['active', 'resolved', 'resolved']);
+
+    // A device restart also breaks continuity even if its rules stay enabled.
+    await db.begin(async (sql) => {
+        await sql`UPDATE device SET status='disabled' WHERE id=${peerDevice}`;
+        await sql`UPDATE device SET status='enabled' WHERE id=${peerDevice}`;
+    });
+    const online = crypto.randomUUID();
+    await send(sampleFields(900, at + 9, online, peerDevice));
+    await checkInput(online, 900);
+    assert.deepEqual(await statuses(), ['resolved', 'resolved', 'resolved']);
     await request('DELETE', `/v1/alerts/rules/${rate}`);
 }
 
+async function checkWaitAndLateDetail() {
+    const condition = { type: 'threshold', elementKey: point, operator: '>', value: 50 };
+    const id = await rule('wait', condition);
+    await request('PUT', `/v1/alerts/rules/${id}`, {
+        name: `${prefix}-wait`,
+        device_id: device,
+        severity: 'warning',
+        conditions: [condition],
+        silence_duration: 0,
+        recovery_condition: 'reverse',
+        recovery_wait_seconds: 60,
+    });
+    const at = Date.now();
+    const baseline = await publish(10, at);
+    const late = sampleFields(99, at - 1, crypto.randomUUID());
+    const ids = await sendAlertBatch(late);
+    await until(() => acknowledged(ids), 'late threshold sample was not processed');
+    assert.equal(
+        (await db`SELECT alert_message_id FROM telemetry_state WHERE device_id=${device}`)[0]
+            .alert_message_id,
+        baseline.messageId
+    );
+    const record = async () =>
+        (await db`SELECT status, detail FROM alert_record WHERE rule_id=${id}`)[0];
+    assert.equal((await record()).detail.values[point].value, 99);
+    await publish(20, at + 1);
+    assert.equal((await record()).status, 'active');
+    const ageRecovery = () =>
+        db`UPDATE alert_state SET recovery_started_at=now()-interval '61 seconds' WHERE rule_id=${id}`;
+    await ageRecovery();
+    await publish(70, at + 2);
+    await publish(20, at + 3);
+    assert.equal(
+        (await record()).status,
+        'active',
+        'rematching must cancel the earlier recovery window'
+    );
+    await ageRecovery();
+    await publish(15, at + 4);
+    assert.equal((await record()).status, 'resolved');
+    await request('DELETE', `/v1/alerts/rules/${id}`);
+}
+
+async function checkActivity(offline: string, originalMessage: string) {
+    const activity = async (observedAt: number) => {
+        const ids = await sendAlertBatch(
+            sampleFields(null, observedAt, crypto.randomUUID(), device, 'SL651')
+        );
+        await until(() => acknowledged(ids), 'empty SL651 report was not processed');
+        const [state] =
+            await db`SELECT alert_message_id,alert_activity_at_ms,alert_data,alert_previous_data
+            FROM telemetry_state WHERE device_id=${device}`;
+        assert.equal(state.alert_message_id, originalMessage);
+        assert.equal(Number(state.alert_activity_at_ms), observedAt);
+        assert.equal(state.alert_data.values[point].value, 20);
+        assert.equal(state.alert_previous_data.values[point].value, 20);
+    };
+    const at = Date.now();
+    await activity(at);
+    await activity(at + 500);
+    assert.equal(
+        (await db`SELECT status FROM alert_record WHERE rule_id=${offline}`)[0].status,
+        'resolved'
+    );
+    await until(async () => {
+        const [event] = await db`SELECT extract(epoch FROM triggered_at)*1000 AS at
+            FROM alert_record WHERE rule_id=${offline} AND status='active'`;
+        if (!event) return false;
+        assert(Number(event.at) >= at + 1500, 'an old deadline fired after new activity');
+        assert.equal(
+            (await db`SELECT next_offline_at_ms FROM alert_state WHERE rule_id=${offline}`)[0]
+                .next_offline_at_ms,
+            null
+        );
+        return true;
+    }, 'activity did not arm a new offline deadline');
+}
+
 async function checkAtomicAlertWave() {
-    const group = 'alerts';
+    const group = 'ingest';
     const peerMessage = crypto.randomUUID();
     const message = crypto.randomUUID();
     const at = Date.now();
@@ -239,13 +389,16 @@ async function checkAtomicAlertWave() {
     ) SELECT (array_agg(id ORDER BY id))[1] AS first, (array_agg(id ORDER BY id))[257] AS last FROM inserted`;
     // The API refreshes the shared rule projection for both devices.
     const peerRule = await rule('peer', condition, peerDevice);
-    const wave = [sampleFields(61, at, peerMessage, peerDevice), sampleFields(61, at, message)];
+    const wave = [
+        sampleFields(61, at, peerMessage, peerDevice, 'SL651'),
+        sampleFields(61, at, message, device, 'SL651'),
+    ];
     const fault = `reject_alert_${message.replaceAll('-', '')}`;
     await db.unsafe(`CREATE FUNCTION ${fault}() RETURNS trigger LANGUAGE plpgsql AS $$
         BEGIN RAISE EXCEPTION 'injected final alert rule failure'; END $$`);
     let ids: string[];
     try {
-        await db.unsafe(`CREATE TRIGGER ${fault} BEFORE INSERT ON alert_rule_state
+        await db.unsafe(`CREATE TRIGGER ${fault} BEFORE INSERT ON alert_state
             FOR EACH ROW WHEN (NEW.rule_id = '${edges.last}'::uuid) EXECUTE FUNCTION ${fault}()`);
         ids = await sendAlertBatch(...wave);
         await until(async () => {
@@ -256,53 +409,59 @@ async function checkAtomicAlertWave() {
                 ids[1],
                 '1',
             ])) as unknown[][];
-            return Number(pending[0]?.[3]) >= 2 || (await acknowledged(ids));
+            return Number(pending[0]?.[3]) >= 2;
         }, 'alert wave was not retried after a failure in the last rule');
         assert.equal(
-            (await db`SELECT 1 FROM alert_evaluation_receipt WHERE message_id=${message}`).length,
+            (
+                await db`SELECT 1 FROM outbox_consumer_receipt WHERE consumer_name='alert' AND event_id IN (${message},${peerMessage})`
+            ).length,
             0,
             'a partial rule batch committed the message receipt'
         );
         assert.equal(
             (
-                await db`SELECT 1 FROM alert_input_state WHERE device_id=${device} AND message_id=${message}`
+                await db`SELECT 1 FROM telemetry_state WHERE alert_message_id IN (${message},${peerMessage})`
             ).length,
             0,
             'a failed evaluation advanced the previous-value cursor'
         );
         assert.equal(
             (
-                await db`SELECT 1 FROM alert_rule_state s JOIN alert_rule r ON r.id=s.rule_id
-            WHERE r.device_id=${device} AND r.deleted_at IS NULL`
+                await db`SELECT 1 FROM alert_state s JOIN alert_rule r ON r.id=s.rule_id
+            WHERE r.device_id IN (${device},${peerDevice}) AND r.deleted_at IS NULL`
             ).length,
             0
         );
         assert.equal(
-            (await db`SELECT 1 FROM open_alert_record WHERE rule_id=${edges.first}`).length,
+            (await db`SELECT 1 FROM alert_record WHERE rule_id IN (${edges.first},${peerRule})`)
+                .length,
             0
         );
         assert.equal(
-            (await db`SELECT 1 FROM alert_event_outbox WHERE rule_id=${edges.first}`).length,
+            (
+                await db`SELECT 1 FROM outbox_event WHERE aggregate_type='alert'
+                    AND payload #>> '{data,alert,ruleId}' IN (${edges.first},${peerRule})`
+            ).length,
             0
         );
     } finally {
-        await db.unsafe(`DROP TRIGGER IF EXISTS ${fault} ON alert_rule_state`);
+        await db.unsafe(`DROP TRIGGER IF EXISTS ${fault} ON alert_state`);
         await db.unsafe(`DROP FUNCTION ${fault}()`);
     }
     await until(() => acknowledged(ids), 'alert wave was not recovered after repairing its tail');
     assert.equal(
         (
-            await db`SELECT 1 FROM alert_evaluation_receipt WHERE message_id IN (${message},${peerMessage})`
+            await db`SELECT 1 FROM outbox_consumer_receipt WHERE consumer_name='alert' AND event_id IN (${message},${peerMessage})`
         ).length,
         2
     );
     const [states] =
         await db`SELECT count(*)::int AS total, count(*) FILTER (WHERE s.matched)::int AS matched
-        FROM alert_rule_state s JOIN alert_rule r ON r.id=s.rule_id
+        FROM alert_state s JOIN alert_rule r ON r.id=s.rule_id
         WHERE r.device_id=${device} AND r.deleted_at IS NULL`;
     assert.equal(states.total, 257);
     assert.equal(states.matched, 2);
-    const records = await db`SELECT rule_id FROM open_alert_record
+    const records = await db`SELECT rule_id FROM alert_record
         WHERE rule_id IN (${edges.first},${edges.last},${peerRule}) AND status='active'`;
     assert.deepEqual(
         new Set(records.map((row) => row.rule_id)),
@@ -311,19 +470,56 @@ async function checkAtomicAlertWave() {
 
     // Replaying an already committed wave after resolution must not reopen it.
     const recovery = crypto.randomUUID();
-    await sendAlertBatch(sampleFields(10, at + 1, recovery));
-    await until(
-        async () =>
-            (await db`SELECT 1 FROM alert_evaluation_receipt WHERE message_id=${recovery}`)
-                .length === 1,
-        'cross-batch recovery did not commit'
-    );
-    const replay = await sendAlertBatch(...wave);
-    await until(() => acknowledged(replay), 'cross-batch replay was not acknowledged');
+    await publish(10, at + 1, recovery);
+    await retransmit(wave);
     const resolved =
-        await db`SELECT status FROM open_alert_record WHERE rule_id IN (${edges.first},${edges.last})`;
+        await db`SELECT status FROM alert_record WHERE rule_id IN (${edges.first},${edges.last})`;
     assert.equal(resolved.length, 2);
     assert(resolved.every((row) => row.status === 'resolved'));
+
+    // Three ordinary samples share one PEL delivery. The first two waves
+    // commit trigger/recovery before the third fails; replaying those stream
+    // IDs must not produce extra transitions, even after the alert recovered.
+    const ordinary = [crypto.randomUUID(), crypto.randomUUID(), crypto.randomUUID()];
+    await db.unsafe(`CREATE FUNCTION ${fault}() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN RAISE EXCEPTION 'injected late wave failure'; END $$`);
+    let retryIds: string[];
+    try {
+        await db.unsafe(`CREATE TRIGGER ${fault} BEFORE INSERT ON alert_record
+            FOR EACH ROW WHEN (NEW.rule_id = '${edges.last}'::uuid AND
+              NEW.detail #>> '{values,${point},value}' = '77') EXECUTE FUNCTION ${fault}()`);
+        retryIds = await sendAlertBatch(
+            sampleFields(65, at + 2, ordinary[0]),
+            sampleFields(5, at + 3, ordinary[1]),
+            sampleFields(77, at + 4, ordinary[2])
+        );
+        await until(async () => {
+            const attempts = (await redis.send('XPENDING', [
+                alertStream,
+                group,
+                retryIds[2],
+                retryIds[2],
+                '1',
+            ])) as unknown[][];
+            return Number(attempts[0]?.[3]) >= 2;
+        }, 'ordinary alert inputs were not retried');
+        const [cursor] = await db`SELECT alert_message_id, alert_previous_data
+            FROM telemetry_state WHERE device_id=${device}`;
+        assert.equal(cursor.alert_message_id, ordinary[1]);
+        assert.equal(cursor.alert_previous_data.values[point].value, 65);
+    } finally {
+        await db.unsafe(`DROP TRIGGER IF EXISTS ${fault} ON alert_record`);
+        await db.unsafe(`DROP FUNCTION ${fault}()`);
+    }
+    await until(() => acknowledged(retryIds), 'ordinary alert waves did not recover');
+    const outcomes = await db`SELECT status FROM alert_record WHERE rule_id=${edges.last}`;
+    assert.deepEqual(outcomes.map((row) => row.status).sort(), ['active', 'resolved', 'resolved']);
+    assert.equal(
+        (
+            await db`SELECT 1 FROM outbox_consumer_receipt WHERE consumer_name='alert' AND event_id IN ${db(ordinary)}`
+        ).length,
+        0
+    );
     await db`UPDATE alert_rule SET deleted_at=NOW() WHERE device_id=${device} AND deleted_at IS NULL`;
     await request('DELETE', `/v1/alerts/rules/${peerRule}`);
 }
@@ -414,12 +610,12 @@ try {
     });
     const timestamp = Date.now();
     await publish(10, timestamp);
-    assert.equal((await db`SELECT id FROM open_alert_record WHERE device_id=${device}`).length, 0);
+    assert.equal((await db`SELECT id FROM alert_record WHERE device_id=${device}`).length, 0);
     const recordStream = await subscribe(`/v1/alerts/events?deviceId=${device}&status=active`);
     assert.equal((await snapshot(recordStream)).total, 0);
     const statsStream = recordStream;
     assert.equal((await snapshot(statsStream, 'stats')).total, 0);
-    const triggered = await publish(61, timestamp + 10);
+    const triggered = await publish(61, timestamp + 10, crypto.randomUUID(), 'SL651');
     let pushed = await snapshot(recordStream);
     while (pushed.total < 3) pushed = await snapshot(recordStream);
     assert.equal(pushed.total, 3);
@@ -431,9 +627,9 @@ try {
     const pageStream = await subscribe(`/v1/alerts/events?${pageQuery}`);
     const secondPage = await snapshot(pageStream);
     const activeIds = new Set(
-        (
-            await db`SELECT id FROM open_alert_record WHERE device_id=${device} AND status='active'`
-        ).map((row) => row.id as string)
+        (await db`SELECT id FROM alert_record WHERE device_id=${device} AND status='active'`).map(
+            (row) => row.id as string
+        )
     );
     assert.equal(secondPage.total, 3);
     assert.equal(secondPage.list.length, 1);
@@ -444,38 +640,53 @@ try {
         'global statistics must not inherit record pagination'
     );
     await pageStream.close();
-    const records =
-        await db`SELECT rule_id,status FROM open_alert_record WHERE device_id=${device}`;
+    const records = await db`SELECT rule_id,status FROM alert_record WHERE device_id=${device}`;
     assert.deepEqual(new Set(records.map((row) => row.rule_id)), new Set([threshold, rate, bit]));
     assert(records.every((row) => row.status === 'active'));
-    const replayIds = await sendAlertBatch(triggered.fields);
-    await until(() => acknowledged(replayIds), 'duplicate alert input was not acknowledged');
-    assert.equal((await db`SELECT id FROM open_alert_record WHERE device_id=${device}`).length, 3);
+    await retransmit([triggered.fields]);
+    assert.equal((await db`SELECT id FROM alert_record WHERE device_id=${device}`).length, 3);
     await publish(20, timestamp + 20);
     assert(
-        (await db`SELECT status FROM open_alert_record WHERE device_id=${device}`).every(
+        (await db`SELECT status FROM alert_record WHERE device_id=${device}`).every(
             (row) => row.status === 'resolved'
         )
     );
+    await until(async () => {
+        const events = await db`SELECT id, event_type, payload #>> '{data,alert,id}' AS record_id,
+                   payload #>> '{data,alert,status}' AS status, published_at
+            FROM outbox_event WHERE aggregate_type='alert' AND aggregate_id=${device}
+              AND event_type IN ('device.alert.triggered','device.alert.resolved')`;
+        if (events.length !== 6 || events.some((event) => !event.published_at)) return false;
+        assert.equal(new Set(events.map((event) => event.id)).size, 6);
+        for (const id of activeIds) {
+            const pair = events.filter((event) => event.record_id === id);
+            assert(pair.every((event) => event.id !== id));
+            assert.deepEqual(pair.map((event) => `${event.event_type}:${event.status}`).sort(), [
+                'device.alert.resolved:resolved',
+                'device.alert.triggered:active',
+            ]);
+        }
+        return true;
+    }, 'trigger and recovery did not publish distinct events linked to each alert');
     const unchanged = await publish(20, timestamp + 30);
     await until(
         async () =>
             (
-                await db`SELECT record_id FROM device_latest_value WHERE device_id=${device} AND element_id=${point}`
+                await db`SELECT points -> ${point}::text ->> 'id' AS record_id
+                    FROM telemetry_state WHERE device_id=${device}`
             )[0]?.record_id === unchanged.messageId,
         'unchanged history input must still advance the latest read model'
     );
     assert.equal(
         Number(
-            (
-                await db`SELECT count(*) AS count FROM device_data_acquisition WHERE device_id=${device}`
-            )[0].count
+            (await db`SELECT count(*) AS count FROM telemetry_frame WHERE device_id=${device}`)[0]
+                .count
         ),
         3,
         'change storage must persist changed samples once and skip unchanged samples'
     );
     const latest =
-        await db`SELECT value FROM device_latest_value WHERE device_id=${device} AND element_id=${point}`;
+        await db`SELECT points -> ${point}::text AS value FROM telemetry_state WHERE device_id=${device}`;
     assert.equal(latest[0].value.value, 20);
     const listing = await request('GET', `/v1/alerts/rules?keyword=${prefix}`);
     assert.equal(listing.total, 3);
@@ -489,9 +700,8 @@ try {
     const offline = await rule('offline', { type: 'offline', duration: '1' });
     await until(
         async () =>
-            (
-                await db`SELECT id FROM open_alert_record WHERE rule_id=${offline} AND status='active'`
-            ).length === 1,
+            (await db`SELECT id FROM alert_record WHERE rule_id=${offline} AND status='active'`)
+                .length === 1,
         'offline rule did not fire after its deadline'
     );
     const templateName = `${prefix}-template`;
@@ -506,8 +716,7 @@ try {
         applicable_protocols: ['Modbus'],
         conditions: templateConditions.map((condition) => ({ ...condition, extra: 'ignored' })),
     });
-    const template = (await db`SELECT id FROM alert_rule_template WHERE name=${templateName}`)[0]
-        .id;
+    const template = (await db`SELECT id FROM alert_template WHERE name=${templateName}`)[0].id;
     const applied = await request('POST', '/v1/alerts/rules/apply-template', {
         template_id: template,
         device_ids: [device],
@@ -534,7 +743,7 @@ try {
         templateConditions
     );
     const offlineRecord = (
-        await db`SELECT id FROM open_alert_record WHERE rule_id=${offline} AND status='active'`
+        await db`SELECT id FROM alert_record WHERE rule_id=${offline} AND status='active'`
     )[0] as { id: string } | undefined;
     assert(offlineRecord);
     const ackStream = await subscribe(`/v1/alerts/events?deviceId=${device}&status=active`);
@@ -551,7 +760,7 @@ try {
     );
     await ackStream.close();
     assert.equal(
-        (await db`SELECT acknowledged_by FROM open_alert_record WHERE id=${offlineRecord.id}`)[0]
+        (await db`SELECT acknowledged_by FROM alert_record WHERE id=${offlineRecord.id}`)[0]
             .acknowledged_by,
         admin
     );
@@ -561,12 +770,12 @@ try {
     await until(
         async () =>
             (
-                await db`SELECT id FROM open_alert_record WHERE rule_id=${batchOffline} AND status='active'`
+                await db`SELECT id FROM alert_record WHERE rule_id=${batchOffline} AND status='active'`
             ).length === 1,
         'batch acknowledgement fixture did not trigger'
     );
     const batchRecord = (
-        await db`SELECT id FROM open_alert_record WHERE rule_id=${batchOffline} AND status='active'`
+        await db`SELECT id FROM alert_record WHERE rule_id=${batchOffline} AND status='active'`
     )[0];
     const batchStream = await subscribe(`/v1/alerts/events?deviceId=${device}&status=active`);
     assert(
@@ -585,6 +794,7 @@ try {
     const afterBatch = await snapshot(batchStatsStream, 'stats');
     assert.equal(afterBatch.acknowledged, beforeBatch.acknowledged + 1);
     await batchStream.close();
+    await checkActivity(offline, unchanged.messageId);
     await request('POST', '/v1/alerts/records/batch-ack', { ids: [] }, 20001);
     for (const query of ['page=0', 'pageSize=101'])
         await request('GET', `/v1/alerts/rules?${query}`, undefined, 10001);
@@ -623,14 +833,15 @@ try {
     await db`INSERT INTO device(id,name,link_id,protocol_config_id,protocol_params,created_by)
         VALUES(${peerDevice},${`${prefix}-peer`},${link},${model},'{"device_code":"2","slave_id":2,"modbus_mode":"TCP"}'::jsonb,${admin})`;
     await checkBatchedAlertInputs();
+    await checkWaitAndLateDetail();
     await checkAtomicAlertWave();
     console.log(
-        'PASS alert HTTP/SSE: rules/templates CRUD, trigger and acknowledgement pushes, shared records/stats SSE, pagination, thresholds, recovery, batched input history, atomic multi-device replay and change storage'
+        'PASS alert HTTP/SSE: rules/templates CRUD, trigger and acknowledgement pushes, shared records/stats SSE, pagination, thresholds, recovery, rule activation baselines, atomic multi-device replay and change storage'
     );
 } finally {
     for (const stream of streams) await stream.close();
     await db`UPDATE alert_rule SET deleted_at=NOW() WHERE device_id IN (${device},${peerDevice}) AND deleted_at IS NULL`;
-    await db`UPDATE alert_rule_template SET deleted_at=NOW() WHERE protocol_config_id=${model}`;
+    await db`UPDATE alert_template SET deleted_at=NOW() WHERE protocol_config_id=${model}`;
     await db`UPDATE device SET deleted_at=NOW() WHERE id IN (${device},${peerDevice})`;
     await db`UPDATE link SET deleted_at=NOW() WHERE id=${link}`;
     await db`UPDATE protocol_config SET deleted_at=NOW() WHERE id=${model}`;

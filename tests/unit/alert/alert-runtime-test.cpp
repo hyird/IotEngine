@@ -10,8 +10,6 @@
 #include "service/middleware/live/live.collection.h"
 #include "service/modules/alert/alert.types.h"
 
-#include "tests/fixtures/database/database.fixture.h"
-
 void require(bool condition, const char* message) {
     if (!condition) {
         throw std::runtime_error(message);
@@ -61,20 +59,38 @@ void requireRecordPage() {
     require(data.get<std::int64_t>("total").take_value() == 1 && !data.get<std::int64_t>("page").take_value(), "unpaged list acquired pagination metadata");
 }
 
+void requireLocalConditions() {
+    using service::alert::Conditions;
+    using service::alert::PointValues;
+    const Conditions precise(R"([{"type":"threshold","elementKey":"counter","operator":">","value":9007199254740992}])", true);
+    require(precise.evaluate({ { "counter", "9007199254740993" } }, {}, 0, 0).matched, "integer threshold rounded to binary64");
+    require(!precise.evaluate({ { "counter", "not numeric" } }, {}, 0, 0).matched, "bad input became numeric");
+    const Conditions bit(R"([{"type":"threshold","elementKey":"mask","operator":"==","value":"1","bitIndex":62}])", true);
+    require(bit.evaluate({ { "mask", "4611686018427387904" } }, {}, 0, 0).matched, "high bit lost");
+    require(!bit.evaluate({ { "mask", "9223372036854775808" } }, {}, 0, 0).matched, "out-of-range integer accepted");
+    const Conditions rise(R"([{"type":"rate_of_change","elementKey":"temperature","changeDirection":"rise","changeRate":"50"}])", true);
+    const PointValues current{ { "temperature", "-5" } };
+    require(rise.evaluate(current, { { "temperature", "-10" } }, 0, 0).matched, "negative baseline lost rate direction");
+    require(!rise.evaluate(current, { { "temperature", "0" } }, 0, 0).matched, "zero rate denominator matched");
+    require(!rise.evaluate(current, {}, 0, 0).matched, "missing rate baseline matched");
+    require(rise.evaluate({ { "temperature", "0.3" } }, { { "temperature", "0.2" } }, 0, 0).matched, "decimal rate boundary rounded down");
+    require(!rise.evaluate({ { "temperature", "0.29999999999999999999" } }, { { "temperature", "0.2" } }, 0, 0).matched, "decimal rate below boundary rounded up");
+    const Conditions both(R"([{"type":"offline","duration":1},{"type":"offline","duration":"4"}])", true);
+    const auto first = both.evaluate({}, {}, 100, 1100);
+    require(!first.matched && first.offlineReached && first.nextOfflineAtMs == 4100, "later offline condition was not armed");
+    const auto delayed = both.evaluate({}, {}, 4000, 4100);
+    require(!delayed.offlineReached && delayed.nextOfflineAtMs == 5000, "new activity did not defer an old wake");
+    const auto final = both.evaluate({}, {}, 4000, 8000);
+    require(final.matched && final.nextOfflineAtMs == 0, "expired conditions retained a periodic wake");
+    const Conditions either(R"([{"type":"threshold","elementKey":"alarm","operator":"==","value":true},{"type":"offline"}])", false);
+    const auto matched = either.evaluate({ { "alarm", "true" } }, {}, 100, 200);
+    require(matched.matched && matched.nextOfflineAtMs == 300100, "short-circuit dropped an offline boundary");
+}
+
 int main() {
     try {
         requireRecordPage();
-        const auto sql = service::alert::AlertEvaluator::evaluationTailForTest();
-        require(sql.find("^[0-9]{1,10}$") != std::string::npos, "offline duration must be guarded before casting");
-        require(sql.find("^-?[0-9]+([.][0-9]+)?$") != std::string::npos, "numeric conditions must be guarded before casting");
-        require(sql.find("^([0-9]|[1-5][0-9]|6[0-2])$") != std::string::npos, "bit index must be bounded before shifting");
-        require(sql.find("int8shr") != std::string::npos, "bit conditions must use the parsed index");
-        require(sql.find("CASE WHEN") != std::string::npos, "numeric casts must retain guarded CASE expressions");
-        const auto refreshSql = test::compileDatabaseStatement([](auto& database) {
-            return service::alert::metadata::detail::refreshQuery(database);
-        },
-                                                               ruvia::db_parameter_mode::literal);
-        require(refreshSql.sql.find("^[0-9]{1,10}$") != std::string::npos, "metadata refresh must guard offline duration");
+        requireLocalConditions();
         const auto rule = ruvia::parse_json<service::alert::RuleInput>(R"({"name":"alarm","device_id":"00000000-0000-7000-8000-000000000001","conditions":[{"type":"offline"}],"remark":"note","silence_duration":19})").value();
         require(rule.get<"remark">().view() == "note", "alert remark was not preserved");
         require(rule.get<"silenceDuration">() == 19, "alert silence duration was not preserved");
@@ -126,7 +142,7 @@ int main() {
         expectInvalidConditions(R"([{"type":"threshold","operator":">","value":"1"}])", "alert rule accepted a condition without elementKey");
         expectInvalidConditions(R"([{"type":"offline","type":"threshold"}])", "duplicate discriminator was accepted");
         expectInvalidConditions(R"([{"type":"offline " }])", "noncanonical condition type was accepted");
-        expectInvalidConditions(R"([{"type":"offline","duration":"00000000001"}])", "duration outside the SQL guard was accepted");
+        expectInvalidConditions(R"([{"type":"offline","duration":"00000000001"}])", "overlong duration was accepted");
         expectInvalidConditions(R"([{"type":"offline","duration":86401}])", "excessive offline duration was accepted");
         expectInvalidConditions(R"([{"type":"offline","duration":0}])", "zero offline duration was accepted");
         expectInvalidConditions(R"([{"type":"threshold","elementKey":" a","operator":"==","value":1}])", "padded key was accepted");

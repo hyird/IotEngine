@@ -74,8 +74,8 @@ ruvia::task<std::int64_t> acquisitionEpoch(Database& database, std::string_view 
     co_return (co_await query.template get_scalar<std::int64_t>()).value_or(-1);
 }
 
-// Each consumer reclassifies the immutable message at admission. Never run a
-// consumer under the epoch lock: it may await Redis or a separate database.
+// Classify the whole batch at admission, then release the epoch lock before
+// dispatch: downstream work can await Redis or a separate database transaction.
 template <typename Context>
 ruvia::task<void> fenceAcquisition(Context& context, std::vector<service::message::ParsedDeviceMessage>& messages) {
     std::map<ruvia::uuid, std::int64_t> epochs;

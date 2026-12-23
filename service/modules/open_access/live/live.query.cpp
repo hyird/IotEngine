@@ -102,6 +102,10 @@ ruvia::task<service::common::DataResponse<ruvia::json_value>> AccessLiveQuery::s
     }
     if (!audited_ && spec.byDevice) {
         deviceId_ = service::utils::trim(ExternalQueryService::parameter(context.request(), "deviceId"));
+        if (subscription_ && session_.allowsDevice(deviceId_)) {
+            const std::string_view ids[]{ deviceId_ };
+            subscription_->updateVisible(ids);
+        }
     }
     auto data = co_await read(context);
     if (!audited_) {
@@ -123,6 +127,9 @@ ruvia::task<void> AccessLiveQuery::serve(ruvia::context& context, View view) {
         const ruvia::http_header_view headers[]{ { "Cache-Control", "no-store" }, { "Vary", "Accept" }, { "X-Snapshot-Topic", topic::kAccess }, { "X-Snapshot-Coalesce-Ms", "0" } };
         context.respond(context.json(body, { .headers_ = headers }));
         co_return;
+    }
+    if (view == View::Realtime) {
+        query.subscription_ = common::requirePort<common::TelemetryPort>(context, "Telemetry port is not registered").subscribe(context);
     }
     const auto names = describe(view).topics;
     std::vector<std::string> topics(names.begin(), names.end());

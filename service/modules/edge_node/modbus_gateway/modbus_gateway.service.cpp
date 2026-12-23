@@ -52,9 +52,11 @@ ruvia::task<module_pb::ModbusGatewayResult> requestGateway(service::middleware::
         if (!configSupported) {
             service::common::fail(17004, "Modbus 网关逻辑接口与从站 ID 配置（请升级节点固件）不可用", 409);
         }
-        auto network = db(c).repository<entities::EdgeNodeNetworkEntity>().query_builder();
-        network.where(ruvia::db_expr::column(entities::EdgeNodeNetworkEntity::column_name<"node_id">()) == ruvia::db_expr::value(nodeId).cast(Type::uuid))
-            .and_where(ruvia::db_expr::column(entities::EdgeNodeNetworkEntity::column_name<"name">()) == ruvia::db_expr::value(std::string_view(request.settings().interface_name())).cast(Type::text));
+        using Resource = entities::EdgeNodeResourceEntity;
+        auto network = db(c).repository<Resource>().query_builder();
+        network.where(Resource::column<"node_id">() == nodeId)
+            .and_where(Resource::column<"kind">() == "network")
+            .and_where(Resource::column<"resource_key">() == request.settings().interface_name());
         if (!co_await network.get_exists()) {
             service::common::fail(17003, "监听接口必须是节点已存在的 OpenWrt 逻辑接口", 400);
         }

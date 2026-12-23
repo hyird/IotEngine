@@ -38,6 +38,7 @@
 #include "service/features/live/session/session.processor.h"
 #include "service/features/open_access/access_control.h"
 #include "service/features/sync/sync.processor.h"
+#include "service/features/telemetry/latest/latest.processor.h"
 #include "service/features/telemetry/telemetry.processor.h"
 #include "service/features/vpn/vpn.processor.h"
 #include "service/modules/edge_node/edge_node.types.h"
@@ -54,6 +55,8 @@ void installWorkerState(ruvia::application& app, const config::ProcessConfig& pr
         .use_worker_state<std::shared_ptr<service::vpn::VpnHubProcessor>>()
         .use_worker_state<service::common::DerivedPointPort>(&service::derived::pointPort)
         .use_worker_state<service::common::MqttReportPort>(&service::collector::mqtt::reportPort)
+        .use_worker_state<service::telemetry::latest::LiveView>()
+        .use_worker_state<service::alert::metadata::RuleCache>()
         .use_worker_state<service::common::TelemetryPort>(&service::telemetry::projectionPort)
         .use_worker_state<service::common::AlertControlPort>(&service::alert::controlPort)
         .use_worker_state<service::common::SyncControlPort>(&service::sync::controlPort)

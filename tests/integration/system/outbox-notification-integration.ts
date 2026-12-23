@@ -262,7 +262,7 @@ try {
     const lease = 'iot:coordinator:outbox:lease';
     const temporaryHolder = crypto.randomUUID();
     let recovering: string;
-    const receiptDevice = crypto.randomUUID();
+    const receiptConsumer = `alert-test:${crypto.randomUUID()}`;
     await redis.send('SET', [lease, temporaryHolder, 'PX', '15000']);
     try {
         await until(
@@ -271,16 +271,16 @@ try {
             10000
         );
         recovering = await insert();
-        await db`INSERT INTO alert_evaluation_receipt(message_id,device_id,created_at)
-            SELECT gen_random_uuid(),${receiptDevice},
-                   CASE WHEN n=0 THEN now() ELSE now()-interval '8 days' END
+        await db`INSERT INTO outbox_consumer_receipt(event_id,consumer_name,processed_at)
+            SELECT gen_random_uuid(),${receiptConsumer},
+                   CASE WHEN n=0 THEN now() ELSE now()-interval '40 days' END
             FROM generate_series(0,2001) n`;
-        const [cleanup] = await db`SELECT prune_alert_receipts() AS delay`;
+        const [cleanup] = await db`SELECT prune_outbox(30) AS delay`;
         assert.equal(Number(cleanup.delay), 100, 'overdue receipt backlog must be resumed');
         assert.equal(
             Number(
                 (
-                    await db`SELECT count(*) AS remaining FROM alert_evaluation_receipt WHERE device_id=${receiptDevice}`
+                    await db`SELECT count(*) AS remaining FROM outbox_consumer_receipt WHERE consumer_name=${receiptConsumer}`
                 )[0].remaining
             ),
             1002,
@@ -302,11 +302,11 @@ try {
     await until(() => coordinatorActive(), 'coordinator lease did not recover', 10000);
     assert.equal((await listenerPids()).length, 1, 'lease handover leaked a LISTEN session');
     await until(async () => {
-        const remaining = await db`SELECT created_at > now()-interval '7 days' AS fresh
-            FROM alert_evaluation_receipt WHERE device_id=${receiptDevice}`;
+        const remaining = await db`SELECT processed_at > now()-interval '30 days' AS fresh
+            FROM outbox_consumer_receipt WHERE consumer_name=${receiptConsumer}`;
         return remaining.length === 1 && remaining[0].fresh;
-    }, 'coordinator must resume expired receipts without another alert evaluation');
-    await db`DELETE FROM alert_evaluation_receipt WHERE device_id=${receiptDevice}`;
+    }, 'coordinator must resume expired receipts without another delivery');
+    await db`DELETE FROM outbox_consumer_receipt WHERE consumer_name=${receiptConsumer}`;
     console.log('PASS coordinator failover/reacquire catches up committed events');
 
     // This fixture owns Redis. Temporarily make the destination reject XADD to

@@ -9,7 +9,7 @@ import {
 } from '../../fixtures/integration/integration-helpers-fixture';
 import { journalDrained } from '../../fixtures/redis/telemetry.fixture';
 
-// 真实链路：HTTP 建规则 → 源设备经 EdgeNode 上报遥测 → 同步消费者经指令提交写入目标设备 → EdgeNode 收到命令并回执。
+// 真实链路：HTTP 建规则 → 源设备经 EdgeNode 上报遥测 → 服务端同步规则提交指令 → EdgeNode 收到命令并回执。
 const db = new Bun.SQL(databaseUrl),
     redis = new Bun.RedisClient(redisUrl);
 const platform = '00000000-0000-7000-8000-000000000001',
@@ -181,14 +181,13 @@ const state = async (rule: string) =>
         await db`SELECT observed_at_ms::text AS observed, message_id::text AS message, source_value, target_value,
     command_id::text AS command, status, error, clamped, synced_at FROM data_sync_state WHERE rule_id=${rule}`
     )[0];
-// 同步消费者 ACK 后删除条目；历史行出现说明扩出已完成，再等同步流排空即为处理完成的屏障。
+// 历史行确认样本已经到达，再等同一采集日志确认，避免把尚未入队误判为同步完成。
 async function processed(recordId: string) {
     await until(
-        async () =>
-            (await db`SELECT 1 FROM device_data_acquisition WHERE id=${recordId}`).length > 0,
+        async () => (await db`SELECT 1 FROM telemetry_frame WHERE id=${recordId}`).length > 0,
         `telemetry ${recordId} was not persisted`
     );
-    await until(() => journalDrained(redis), 'data sync stream was not drained');
+    await until(() => journalDrained(redis), 'telemetry journal was not drained');
 }
 // 样本时间取过去的固定时钟偏移，确保设备时间不被接收时间截断，重放时观测时间不变。
 const clock = Date.now() - 120000;
@@ -319,14 +318,18 @@ try {
     ] as const) {
         await db`INSERT INTO device(id,name,link_id,protocol_config_id,protocol_params,created_by) VALUES(${device},${`${tag}-${code}`},${deviceLink},${model},${{ device_code: code, ...params }}::jsonb,${admin})`;
     }
-    // SQL 夹具绕过设备接口；保存协议是点位目录投影与边缘配置下发的真实触发。
+    // SQL 夹具绕过设备接口；保存协议触发边缘配置下发。首报之前也应能直接读取完整点位目录。
     await ok('PUT', `/v1/protocols/${model}`, { config });
     for (const device of [source, target, manual, offline]) {
-        await until(
-            async () =>
-                (await redis.send('HGET', [`iot:v2:device:${device}:latest`, '_element_ids'])) !==
-                null,
-            `point catalog of ${device} was not projected`
+        const detail = await ok('GET', `/v1/devices/${device}`);
+        assert.deepEqual(
+            detail.elements.map((point: Json) => [point.id, point.name, point.quality]),
+            [
+                [pointA, 'A', 'missing'],
+                [pointB, 'B', 'missing'],
+                [derived, 'B double', 'missing'],
+            ],
+            `incomplete point catalog for ${device}`
         );
     }
     const acknowledged = new Set<bigint>();
@@ -530,12 +533,11 @@ try {
     assert.equal(submitted.target_value, '41');
     assert.equal(submitted.command, commandId);
     const [operation] =
-        await db`SELECT o.device_id::text AS device, o.elements, r.actor, r.idempotency_key::text AS key, a.submitted_by
-        FROM command_operation o JOIN command_request r ON r.id=o.request_id JOIN command_attempt a ON a.operation_id=o.id WHERE o.id=${commandId}`;
+        await db`SELECT o.device_id::text AS device, o.elements, r.actor, r.idempotency_key::text AS key
+        FROM command_operation o JOIN command_request r ON r.id=o.request_id WHERE o.id=${commandId}`;
     assert.equal(operation.device, target);
     assert.deepEqual(operation.elements, [{ elementId: pointB, value: '41' }]);
     assert.equal(operation.actor, `data-sync:${rule.id}`);
-    assert.equal(operation.submitted_by, `data-sync:${rule.id}`);
     const [revision] =
         await db`SELECT floor(extract(epoch FROM updated_at)*1000000)::bigint::text AS value FROM data_sync_rule WHERE id=${rule.id}`;
     const hash = createHash('sha256')

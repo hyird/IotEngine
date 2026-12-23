@@ -128,8 +128,12 @@ ruvia::task<void> ConfigSnapshotPublisher::requeueIfStale(ruvia::upgraded_contex
         co_return;
     }
     Recovery recovery;
-    co_await service::configuration::lockAcquisition(c, [&c, nodeId, &desired, &recovery](ruvia::db_transaction& fence) {
-        return stageRecovery(c, fence, nodeId, *desired, recovery);
+    co_await service::configuration::lockAcquisition(c, [&c, nodeId, reportedRevision, &desired, &recovery](ruvia::db_transaction& fence) -> ruvia::task<void> {
+        // A configuration writer may have advanced the epoch since the fast read.
+        const auto current = co_await config::detail::requeueDesiredQuery(fence, nodeId, reportedRevision).get_first<persistence::DesiredConfiguration>();
+        if (current && current->get<"desired_revision">() == desired->get<"desired_revision">() && needsRecovery(*current, reportedRevision)) {
+            co_await stageRecovery(c, fence, nodeId, *current, recovery);
+        }
     });
     co_await finishRecovery(c, recovery, false);
 }
@@ -155,7 +159,6 @@ ruvia::task<void> ConfigSnapshotPublisher::stageRecovery(Context& c, ruvia::db_t
             co_return;
         }
         delivery.revision = revision;
-        delivery.snapshot = co_await loadSnapshotByRevision(fence, nodeId, revision);
         // Never upsert content on replay: only receipt state and the
         // delivery generation belong to this attempt.
         using Revision = persistence::EdgeConfigRevisionEntity;
@@ -166,8 +169,13 @@ ruvia::task<void> ConfigSnapshotPublisher::stageRecovery(Context& c, ruvia::db_t
             .set(Revision::column<"delivery_generation">().increment(1))
             .where(Revision::column<"node_id">() == nodeId)
             .and_where(Revision::column<"revision">() == static_cast<std::int64_t>(revision))
-            .returning({ Revision::column<"delivery_generation">().select() });
-        delivery.generation = (co_await pending.get_scalar<std::int64_t>()).value();
+            .returning({ Revision::column<"delivery_generation">().select(), Revision::column<"sha256">().select(), Revision::column<"payload">().select() });
+        const auto row = co_await pending.get_first();
+        if (!row) {
+            throw std::runtime_error("missing persisted edge snapshot");
+        }
+        delivery.generation = row->template get<"delivery_generation">();
+        delivery.snapshot = ConfigSnapshotCodec::decodeSnapshot(nodeId, revision, row->template get<"sha256">(), row->template get<"payload">());
     } else {
         // Never rebuild a missing or stale snapshot under an existing revision.
         const auto next = co_await config::detail::queueSnapshotQuery(fence, nodeId, revision).get_scalar<std::uint64_t>();
@@ -230,24 +238,15 @@ ruvia::task<void> ConfigSnapshotPublisher::buildAndStore(Context& c, ruvia::db_t
         co_return;
     }
     const auto& snapshot = *delivery.snapshot;
-    // Empty configurations share a digest across versions and therefore
-    // live on the revision, not in the digest-keyed acquisition history.
-    auto document = ConfigSnapshotCodec::snapshotDocument(snapshot);
-    if (!snapshot.items.empty()) {
-        using Entity = persistence::EdgeAcquisitionSnapshotEntity;
-        Entity row;
-        row.set<"node_id">(delivery.nodeId).set<"revision">(static_cast<std::int64_t>(delivery.revision)).set<"digest">(snapshot.digest);
-        row.set<"payload">(std::move(document));
-        (void)co_await fence.repository<Entity>().insert(row);
-    }
     using Revision = persistence::EdgeConfigRevisionEntity;
     Revision row;
-    row.set<"node_id">(delivery.nodeId).set<"revision">(static_cast<std::int64_t>(delivery.revision)).set<"sha256">(snapshot.digest).set<"item_count">(static_cast<std::int32_t>(snapshot.itemCount));
+    row.set<"node_id">(delivery.nodeId)
+        .set<"revision">(static_cast<std::int64_t>(delivery.revision))
+        .set<"sha256">(snapshot.digest)
+        .set<"item_count">(static_cast<std::int32_t>(snapshot.itemCount))
+        .set<"payload">(ConfigSnapshotCodec::snapshotDocument(snapshot));
     if (actorId) {
         row.set<"created_by">(*actorId);
-    }
-    if (snapshot.items.empty()) {
-        row.set<"empty_snapshot">(std::move(document));
     }
     (void)co_await fence.repository<Revision>().insert(row);
 }
@@ -345,19 +344,15 @@ ruvia::task<void> ConfigSnapshotPublisher::deliver(Context& c, std::string_view 
 
 ruvia::task<ConfigSnapshotPublisher::Snapshot> ConfigSnapshotPublisher::loadSnapshotByRevision(ruvia::db_transaction& fence, std::string_view nodeId, std::uint64_t revision) {
     using Revision = persistence::EdgeConfigRevisionEntity;
-    using Entity = persistence::EdgeAcquisitionSnapshotEntity;
-    using ruvia::db_expr;
-    const auto payload = db_expr::coalesce({ Revision::column<"empty_snapshot">("revision").to_expr(), Entity::column<"payload">("snapshot").to_expr() });
-    auto query = fence.repository<Revision>().query_builder("revision");
-    query.select({ Revision::column<"sha256">("revision").as("digest"), { "payload", payload } })
-        .join<Entity>(ruvia::db_join_type::left, "snapshot", (Entity::column<"node_id">("snapshot") == Revision::column<"node_id">("revision")) && (Entity::column<"revision">("snapshot") == Revision::column<"revision">("revision")))
-        .where(Revision::column<"node_id">("revision") == nodeId)
-        .and_where(Revision::column<"revision">("revision") == static_cast<std::int64_t>(revision));
-    const auto row = co_await query.get_first<Entity>();
+    auto query = fence.repository<Revision>().query_builder();
+    query.select({ Revision::column<"sha256">().select(), Revision::column<"payload">().select() })
+        .where(Revision::column<"node_id">() == nodeId)
+        .and_where(Revision::column<"revision">() == static_cast<std::int64_t>(revision));
+    const auto row = co_await query.get_first();
     if (!row) {
         throw std::runtime_error("missing persisted edge snapshot");
     }
-    co_return ConfigSnapshotCodec::decodeSnapshot(nodeId, revision, row->get<"digest">(), row->get<"payload">());
+    co_return ConfigSnapshotCodec::decodeSnapshot(nodeId, revision, row->get<"sha256">(), row->get<"payload">());
 }
 
 template <typename Context>
@@ -495,18 +490,17 @@ ruvia::task<void> ConfigSnapshotPublisher::replaceQueue(Context& c, std::string_
 
 template <typename Database>
 ruvia::task<std::optional<AcquisitionSnapshot>> ConfigSnapshotPublisher::loadSnapshotByDigest(Database& database, std::string_view nodeId, std::string_view digest) {
-    using Entity = persistence::EdgeAcquisitionSnapshotEntity;
-    ruvia::db_find_options options;
-    options.where_ = (Entity::column<"node_id">() == nodeId) && (Entity::column<"digest">() == digest);
-    const auto row = co_await database.template repository<Entity>().find_first(options);
+    using Revision = persistence::EdgeConfigRevisionEntity;
+    auto query = database.template repository<Revision>().query_builder();
+    query.select({ Revision::column<"revision">().select(), Revision::column<"payload">().select() })
+        .where(Revision::column<"node_id">() == nodeId)
+        .and_where(Revision::column<"sha256">() == digest)
+        .and_where(Revision::column<"item_count">() > 0);
+    const auto row = co_await query.get_first();
     if (!row) {
         co_return std::nullopt;
     }
-    const auto revision = row->template get<"revision">();
-    if (revision <= 0) {
-        throw std::runtime_error("invalid edge acquisition snapshot revision");
-    }
-    co_return ConfigSnapshotCodec::decodeSnapshot(nodeId, static_cast<std::uint64_t>(revision), digest, row->template get<"payload">());
+    co_return ConfigSnapshotCodec::decodeSnapshot(nodeId, static_cast<std::uint64_t>(row->template get<"revision">()), digest, row->template get<"payload">());
 }
 
 template <typename Database>

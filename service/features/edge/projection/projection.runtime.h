@@ -20,7 +20,6 @@
 #include <ruvia/stop_token.h>
 #include <ruvia/task_group.h>
 #include <ruvia/web_worker.h>
-#include <ruvia/worker_timer.h>
 
 #include "service/common/edge/edge.message.h"
 #include "service/common/telemetry/parsed.message.h"
@@ -69,12 +68,6 @@ class ProjectionRuntime final {
         drop(std::map<std::string, ProjectorStreamOwner, std::less<>>::iterator entry);
     };
 
-    struct DerivedExpiry final {
-        std::string nodeId;
-        std::uint64_t generation = 0;
-        ruvia::worker_timer_registration timer;
-    };
-
     bool canProject() const noexcept;
 
     ruvia::task<void> pause(ruvia::web_worker_context& context);
@@ -117,19 +110,7 @@ class ProjectionRuntime final {
 
     ruvia::task<void> maintainLeases(ruvia::web_worker_context& context, ProjectorStreamOwner current, ruvia::stop_token scopeStop);
 
-    void cancelDerivedExpiries(std::string_view nodeId);
-
-    bool currentExpiry(const DerivedDeadline& expiry, std::uint64_t generation) const noexcept;
-
-    void scheduleDerivedExpiry(ruvia::web_worker_context& context, DerivedDeadline&& expiry);
-
-    void scheduleDerivedExpiryAfter(ruvia::web_worker_context& context, DerivedDeadline&& expiry, std::chrono::milliseconds delay);
-
-    ruvia::task<void> expireDerived(ruvia::web_worker_context& context, DerivedDeadline expiry, std::uint64_t generation);
-
     ProjectionState state_;
-    std::map<std::string, DerivedExpiry> derivedExpiry_;
-    std::uint64_t derivedGeneration_ = 0;
     std::string instance_;
     infra::WorkerTaskGroup<> tasks_;
     ruvia::stop_token stop_;

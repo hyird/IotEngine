@@ -214,16 +214,15 @@ try {
     );
     await until(
         async () =>
-            (await db`SELECT id FROM device_data_acquisition WHERE id=${parsed.acquisition_id}`)
-                .length === 1,
+            (await db`SELECT id FROM telemetry_frame WHERE id=${parsed.acquisition_id}`).length ===
+            1,
         'history missing'
     );
-    const history =
-        await db`SELECT raw_payload_hex FROM device_data_acquisition WHERE id=${parsed.acquisition_id}`;
-    const historyPoints =
-        await db`SELECT point_id FROM device_data WHERE acquisition_id=${parsed.acquisition_id}`;
-    assert.equal(history[0].raw_payload_hex.length, 2);
-    assert.equal(historyPoints.length, 2);
+    const [history] = await db`SELECT raw_payload_hex,
+        (SELECT count(*)::int FROM jsonb_each(points)) AS point_count
+        FROM telemetry_frame WHERE id=${parsed.acquisition_id}`;
+    assert.equal(history.raw_payload_hex.length, 2);
+    assert.equal(history.point_count, 2);
     const responses = parsedEvents.filter(
         (row) => row.direction === 'RX' && row.acquisition_id === parsed.acquisition_id
     );
@@ -352,7 +351,7 @@ try {
         'packets continued after both switches closed'
     );
     assert(
-        (await db`SELECT 1 FROM device_data_acquisition WHERE device_id=${device1} LIMIT 1`).length,
+        (await db`SELECT 1 FROM telemetry_frame WHERE device_id=${device1} LIMIT 1`).length,
         'debug switch broke history persistence'
     );
     const denied = await fetch(`${apiBase}/v1/devices/events?debugDeviceId=${device1}`, {
