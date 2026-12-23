@@ -13,7 +13,6 @@
 #include "service/modules/system/auth/auth.service.h"
 #include "service/modules/system/dept/dept.service.h"
 #include "service/modules/system/identity/identity.service.h"
-#include "service/modules/system/outbox/outbox.service.h"
 #include "service/modules/system/role/role.service.h"
 #include "service/modules/system/user/user.error.h"
 
@@ -129,7 +128,6 @@ ruvia::task<void> UserService::create(ruvia::context& c, const CreateUserBody& b
         co_await identity::createAccount(tx, id, account);
         co_await identity::replaceRoles(tx, id, body.get<"roleIds">(), c.worker_state<service::common::UuidV7State>());
     });
-    co_await service::system::OutboxService::notifyCommitted(c);
 }
 
 ruvia::task<void> UserService::update(ruvia::context& c, std::string_view id, const UpdateUserBody& body, std::string_view operatorId) {
@@ -178,9 +176,6 @@ ruvia::task<void> UserService::update(ruvia::context& c, std::string_view id, co
     if (!revoked.empty()) {
         auth::AuthService::invalidateLocal(c, revoked);
     }
-    if (changed || body.get<"roleIds">()) {
-        co_await service::system::OutboxService::notifyCommitted(c);
-    }
 }
 
 ruvia::task<void> UserService::remove(ruvia::context& c, std::string_view id, std::string_view operatorId) {
@@ -198,7 +193,6 @@ ruvia::task<void> UserService::remove(ruvia::context& c, std::string_view id, st
         co_return co_await auth::AuthService::revokeUserSessions(tx, c.worker_state<service::common::UuidV7State>(), target.id);
     });
     auth::AuthService::invalidateLocal(c, revoked);
-    co_await service::system::OutboxService::notifyCommitted(c);
 }
 
 } // namespace service::user

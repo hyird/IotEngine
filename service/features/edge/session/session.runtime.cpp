@@ -1,5 +1,6 @@
 #include "service/features/edge/session/session.runtime.h"
 
+#include "service/common/live/live.message.h"
 #include "service/common/live/live.port.h"
 #include "service/features/edge/control/control.processor.h"
 #include "service/features/edge/session/session.processor.h"
@@ -48,7 +49,7 @@ ruvia::task<void> SessionDispatchRuntime::run(ruvia::web_worker_context& context
     };
     const auto consumer = "service-edge-dispatcher-" + std::to_string(identity.index);
     co_await infra::redis::ensureGroup(redis, streams.front(), service::edge::dispatch::kGroup);
-    dispatcher.activate(identity.index);
+    dispatcher.activate();
 
     struct SessionCleanup final {
         SessionDispatcher& dispatcher;
@@ -58,6 +59,23 @@ ruvia::task<void> SessionDispatchRuntime::run(ruvia::web_worker_context& context
 
     bool checkExpiry = true;
     const auto& hub = context.worker_state<std::shared_ptr<service::common::LivePort>>();
+    // 会话缓存节点当前配置，订阅中断期间可能漏掉通知，恢复后全部重读。
+    // 外部 IO 与透传主题随状态上报频繁触发，不监听：其配置变化总会产生新版本，会话在下发时重读。
+    const auto configuration = hub->watch(
+        {
+            message::live::channel(identity.channels, message::live::topic::kDevice),
+            message::live::channel(identity.channels, message::live::topic::kLink),
+            message::live::channel(identity.channels, message::live::topic::kProtocol),
+        },
+        [&dispatcher](std::string_view, std::string_view ids) {
+            dispatcher.notifyChanged(message::live::splitIds(ids));
+        },
+        [&dispatcher](bool ready) {
+            if (ready) {
+                dispatcher.notifyChanged({});
+            }
+        }
+    );
     co_await service::infra::withConsumerNotifications(
         redis,
         identity.channels,

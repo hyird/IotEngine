@@ -179,10 +179,8 @@ ruvia::task<void> LiveChangeRuntime::pumpPubSub(ruvia::web_worker_context& conte
     const auto& scope = identity.channels;
     auto staticChannels = service::message::live::allTopicChannels(scope);
     staticChannels.push_back(service::message::collector::presenceChannel(scope, identity.instanceId));
-    const auto outboxChannel = service::message::live::outboxNotifyChannel(scope);
     const auto revokeChannel = service::message::live::authRevokeChannel(scope);
     const auto sessionPattern = service::message::live::sessionChannelPattern(scope);
-    staticChannels.push_back(outboxChannel);
     staticChannels.push_back(revokeChannel);
     hub_->configureChannels(revokeChannel, staticChannels);
 

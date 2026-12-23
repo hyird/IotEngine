@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { apiBase, databaseUrl, redisUrl } from '../../fixtures/integration/architecture-fixture';
+import { historyFrames } from '../../fixtures/database/telemetry_frame.fixture';
+import { apiBase, databaseUrl } from '../../fixtures/integration/architecture-fixture';
 import {
     ADMIN_USER_ID,
     issueAccessToken,
@@ -7,7 +8,6 @@ import {
 } from '../../fixtures/integration/integration-helpers-fixture';
 
 const db = new Bun.SQL(databaseUrl);
-const redis = new Bun.RedisClient(redisUrl);
 const admin = ADMIN_USER_ID;
 const platform = '00000000-0000-7000-8000-000000000001';
 const bytes = (id: string) => Buffer.from(id.replaceAll('-', ''), 'hex');
@@ -128,7 +128,6 @@ const capability = (standalone: boolean) =>
     ]);
 try {
     await db`INSERT INTO edge_node(id,imei,name,platform_id,enrollment_status) VALUES(${node},${identity},${node},${platform},'approved')`;
-    await redis.send('SET', [`iot:edge:auth:${identity}`, `${node}|approved`]);
     socket = new WebSocket(apiBase.replace('http:', 'ws:') + '/edge/v1/connect');
     socket.binaryType = 'arraybuffer';
     await new Promise<void>((resolve, reject) => {
@@ -404,19 +403,15 @@ try {
     );
     await until(
         async () =>
-            (
-                await db`SELECT 1 FROM telemetry_frame WHERE device_id=${device}
-                    AND source='derived' AND points -> ${derived}::text @> '{"value_type":"number","value":10}' LIMIT 1`
-            ).length > 0,
+            (await historyFrames(db, device)).some(
+                (frame) => frame.source === 'derived' && frame.values[derived] === 10
+            ),
         'standalone derived history missing'
     );
-    await until(
-        async () =>
-            (
-                await db`SELECT points->${derived}::text->>'value' AS value FROM telemetry_state WHERE device_id=${device}`
-            )[0]?.value === '10',
-        'standalone derived latest missing'
-    );
+    await until(async () => {
+        const { data } = await request(`/v1/devices/${device}`, undefined, 'GET');
+        return data.elements.find((item: { id: string }) => item.id === derived)?.value === '10';
+    }, 'standalone derived latest missing');
     const accepted = await request(`/v1/devices/${device}/commands`, {
         idempotency_key: crypto.randomUUID(),
         elements: [{ elementId: output, value: '1' }],
@@ -538,7 +533,5 @@ try {
     if (device) await db`UPDATE device SET deleted_at=NOW() WHERE id=${device}`;
     if (link) await db`UPDATE link SET status='disabled',deleted_at=NOW() WHERE id=${link}`;
     if (model) await db`UPDATE protocol_config SET deleted_at=NOW() WHERE id=${model}`;
-    await redis.send('DEL', [`iot:edge:auth:${identity}`]);
-    redis.close();
     await db.close();
 }

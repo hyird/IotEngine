@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { historyFrames } from '../../fixtures/database/telemetry_frame.fixture';
 import { apiBase, databaseUrl, redisUrl } from '../../fixtures/integration/architecture-fixture';
 import {
     ADMIN_USER_ID,
@@ -218,11 +219,11 @@ try {
             1,
         'history missing'
     );
-    const [history] = await db`SELECT raw_payload_hex,
-        (SELECT count(*)::int FROM jsonb_each(points)) AS point_count
-        FROM telemetry_frame WHERE id=${parsed.acquisition_id}`;
-    assert.equal(history.raw_payload_hex.length, 2);
-    assert.equal(history.point_count, 2);
+    const history = (await historyFrames(db, device1)).find(
+        (frame) => frame.id === parsed.acquisition_id
+    );
+    assert.deepEqual(history?.values, { [point]: 10, [secondPoint]: 10 });
+    assert.equal(history?.rawPayloads?.length, 2);
     const responses = parsedEvents.filter(
         (row) => row.direction === 'RX' && row.acquisition_id === parsed.acquisition_id
     );

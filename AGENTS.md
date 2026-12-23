@@ -1,73 +1,62 @@
 # AGENTS.md
 
-- 默认中文，路径、命令和标识符保留原文。能推导就执行，仅实质性歧义提问。
-- 改前查 `git status`，保留他人改动。先读公开声明、真实调用方和相关测试。
-- **正确性与并发安全 > 可维护性 > 实测性能**。本文件只写长期约束，同主题合并，不记流水账。
+- 默认中文，路径、命令和标识符保留原文。能推导就执行，只在实质性歧义时提问。
+- 改前看 `git status`，保留他人改动；先读接口、真实调用方和相关测试。
+- **正确 > 简单 > 快。** 先删代码、合并重复，再考虑新增；性能结论要有实测。
+- 不为旧实现保留兼容层：改接口就一次改完调用方、测试和文档。本文件只写长期约束，过时即改。
 
-## 设计与分层
+## 分层
 
-- **高内聚、低耦合**：按业务边界组织模块，将紧密相关的数据和行为放在一起。模块间只依赖必要的公开契约，不暴露内部实现。
-- **单一职责原则（SRP）**：模块、文件、类和函数各自只承担一个职责。因同一原因变化的逻辑聚合，因不同原因变化的逻辑分离，不按 URL 或行数机械拆分。
-- 同类能力只留一条主链；优先值语义与直接调用，至少两处真实复用才抽象，禁透传壳、假设性扩展点和伪异步/伪事务。
-- **先消除重复工作，再复用资源。** 同一阶段只查、解析、编码、建索引一次，不跨一致性或生命期边界缓存。新增池、订阅或定时任务先核算 Worker、会话和目标数带来的总成本。
-- 固定约束编译期检查，启动配置整体验证后接流量，热更新校验完整候选再原子替换，非法值报错并保留旧值。外部输入在信任边界校验一次；权限、归属或消息边界不明则拒绝。
-- 重构保留 API、协议、权限、DTO、表名、迁移及安装身份。外部变更须验证迁移方案；内部一次迁完调用、装配、构建、测试和文档，删除旧实现、别名与兼容旁路。
+- `service/server.cpp` 是唯一入口。`service/assembly/` 创建 Worker、绑定端口、启停组件，按依赖顺序启动、逆序停止。
+- `modules/`：管理 API。Controller 只管路由、参数和响应，`.service` 负责业务、授权和事务，`.query` 聚合实时查询。
+- `features/`：设备接入与后台任务。`.runtime` 管启停，`.processor` 管业务，`.transport` 管网络，`.protocol` 管编解码。
+- `common/` 放跨域契约（消息、端口、基础类型），`infra/` 放运行设施，`utils/` 放纯函数，三者不依赖业务。
+- 依赖单向：`features/` 可用 `modules/` 的 `.entity.h` 和 `.service.h`；`modules/` 只经 `common/` 的端口使用后台能力；`features/` 不引 `middleware/`。由[架构检查](tests/unit/architecture/architecture-test.cpp)保证。
+- 同一能力只留一条主链。至少两处真实复用才抽象，不写透传壳和假设性扩展点。
 
-`service/server.cpp` 是唯一启动和生命周期入口，`service/assembly/` 私有实现负责 Worker 创建、端口绑定和组件生命周期。组件只能在启动前注册并显式声明依赖，运行时由所属 Worker 持有，按依赖顺序启动、逆序停止；常驻任务就绪后异常退出必须使组件失去就绪状态，业务代码禁反向依赖装配。文件用小写 `snake_case`、业务名加职责后缀；复杂领域按子业务分目录，简单领域保持扁平。子目录归顶层业务所有，`modules/system/` 下按模块独立归属。遵守[架构依赖检查](tests/unit/architecture/architecture-test.cpp)，依赖无环，不另建平行业务层。
+## Worker 与并发
 
-- `modules/`：管理 API。Controller 只接路由、参数、中间件与响应，调用本模块管理服务（`.service.h/.cpp`），不引实体或其他模块实现。子业务直接调用所属服务，不设总转发类。组合查询（`.query.h/.cpp`）负责聚合服务结果，实时查询按连接持有可见集合、授权与增量计算；SSE 传输和恢复统一归 `middleware/live/`。
-- `features/`：后台任务与设备接入。按职责命名（如 `owner_lease.cpp`、`command_dispatcher.cpp`），与 `.processor.h/.cpp` 适用相同业务边界，不用管理层的 `Service` 后缀。Runtime 管本功能调度和启停，Transport 管网络与 SDK，不反向依赖业务。禁直接引 `middleware/`。
-- 管理服务和后台处理器各自负责业务、授权和事务，同层只用公开接口。非模板实现放 `.cpp`，域内私有声明用 `.internal.h`。`entity`、`types`、`config`、`protocol` 无 I/O，不引实现。中间件只管请求横切逻辑。`infra/` 按能力组织 Worker 任务、Redis、日志与安全等运行设施，不依赖业务或中间件；`utils/` 仅放无状态计算，和 `common/` 一样不依赖 `infra/`。
-- **单向依赖 `features/` → `modules/`**：仅可直接引用模块的 `.entity.h` 和 `.service.h`，同 Worker 可调用模块公开 Service。`modules/` 禁直接或间接依赖 `features/`，调用后台能力仅经 `use_worker_state` 绑定的 `*Port` 或 DB/Redis。端口只在本 Worker 调用，跨 Worker 由端口实现按消息契约通信。
-- `common/` 根目录只放业务域或基础能力目录。公共头至少由两个独立生产域直接引用；同域子目录、测试和其他公共头不算独立使用方。共享消息与端口归 `common/<领域>/*.message.h` 和 `*.port.h`，共享信封、版本、键、频道、Stream 和锁 ID 只定义一次。私有契约归所属域；`common/` 不放实体、运行对象、查询或业务实现。
+- Service、Collector 两类 Worker，同类对等。可变状态只归一个 Worker：同 Worker 直接调用；同进程跨 Worker 只传不可变数据或转移所有权；跨进程经 PostgreSQL 或 Redis。
+- 队列有界，满了就拒绝，或明确丢弃并计数。停机先停来源，再排空，最后释放依赖。
+- 模块不建线程，阻塞或重计算放 `ruvia::blocking_pool`。锁不跨挂起点。
+- 协程参数和逃逸 lambda 拥有自己的数据；异常不穿过 C SDK 边界，不静默吞掉。
+- 协议解析先验界再运算，分片和积压都有上限，超时用 `steady_clock`。
 
-## Worker 与 C++20
+## 遥测主链
 
-- **Share-Nothing**：Service、Collector 两类 Worker，同类对等，无特殊编号。连接终身归接入 Worker，独占客户端、会话、缓存、订阅、UUID 和任务状态。禁跨 Worker 访问对方业务对象、共享可变业务状态、传递业务回调、转交连接或改派同类工作。无全局 SIP；ZLMediaKit 结果归发起 Worker。
-- **按归属和可靠性选择通信路径**：同 Worker 直接调用；同进程跨 Worker 可经有界信箱（Mailbox）批量传递拥有自身数据的消息或不可变快照，由目标 Worker 在自己的事件循环处理；跨进程仅经 DB/Redis。需要故障恢复的交接仍须持久化，内存入队不等于可靠确认。
-- 信箱满或关闭时显式背压或拒绝，禁静默丢弃。Live View 等可重建视图允许合并增量，出现缺口或归属变化时先使副本失效，再从新归属方恢复快照。
-- 同 Worker 按语义复用池和订阅，隔离普通命令、阻塞读取与 Pub/Sub。无连接任务按最近截止时间唤醒，认领者完成，幂等覆盖重启和过期回收；禁周期扫描、重复执行和无关唤醒。
-- 模块禁自建线程或执行器。阻塞或重计算经 `ruvia::blocking_pool`，只传独立数据或不可变快照，池满返 `503`。队列先占槽再移动负载。
-- 启动失败逆序回滚。**停准入 → 排空或取消 → 等待在途任务 → 释放依赖**。独立 Collector 在所属循环等 `shutdown()` 再关线程，禁析构阻塞 Worker。
-- 仅真挂起用 `ruvia::task<T>`，无保活或语义差异直接返回内层任务。冷任务须拥有数据，`this`、引用、闭包和视图不保活。逃逸 lambda 禁默认捕获；借用由 `task_group` / `capability_scope` 跟踪至结束。
-- 明确回调归属、执行上下文和解绑语义；一次性回调先摘槽再调用，重入销毁后禁访宿主。Worker 局部不用锁或原子；跨线程明确同步关系，锁不跨挂起点，可能重入的操作放锁外。
-- 头文件自包含，私有实现留 `.cpp`。RAII 独占用值或 `unique_ptr`，`shared_ptr` 仅用于跨异步状态或不可变快照。观察用引用或指针。在途 I/O 宿主地址稳定，成员视图仅从左值借用，缓冲区变更后重取。
-- 协议按字段宽度、字节序和编码处理。先验界再运算或窄化，整字段解析检查终点。增量解析保留偏移，按到达量扩容，限制分片和队列总量。超时用 `steady_clock`，分块不延长总截止时间。
-- 区分正常进度、畸形输入与系统失败。不可恢复状态置毒至重置或断连。禁吞异常、静默回退、把取消或存储失败当成功或缺席。异常不穿过 C SDK 边界，错误限流上报，日志脱敏。
+- 协议会话或 Edge 会话 → `telemetry::Router` → 归属 Worker 的信箱 → 一个 PostgreSQL 事务 → 回执 → 实时视图、事件与同步。归属由设备 ID 固定决定，归属 Worker 是该设备状态的唯一写入者。
+- 轮询投递后不等待，积压超限或进程崩溃时可以丢，下一轮会重读。MQTT、SL651 和 Edge 在事务提交后才向设备确认，重投按采集标识去重。
+- 不变量：`telemetry_state` 快照加其后的 `telemetry_frame` 等于已提交的内存状态。历史推不出的变化（未入历史、乱序、派生窗口）须与样本同事务保存快照；提交失败就丢弃内存状态，从库恢复。
+- `telemetry_layout` 以内容为标识，写入后不改；历史帧只存取值，读取时再展开。
+- 遥测不经 Redis。Redis 只承担会话、租约、命令、事件投递和跨实例通知。
 
-## 数据与通信
+## 数据与接口
 
-- PostgreSQL/TimescaleDB 和 Redis 映射归所属业务。跨域复用的表描述符放在 `modules/<所属模块>/*.tables.entity.h`，只声明映射，不依赖业务代码。其他模块只能复用公开表描述符，私有表、投影、原生 SQL、Lua Hash 和缓存留在所属模块/功能的 `.entity.h`。每张表只定义一份 `RUVIA_DB_ENTITY`。使用 Ruvia 公开 ORM/Query/Schema，SQL 参数化，无法表达时在实体处说明缺口。
-- **事务内只等待本事务的数据库操作**，不读外部缓存，不持锁等设备、Redis 或 HTTP。可靠外部动作先持久化标识和待办，提交后按同一标识执行与恢复。落库后再确认或通知。缓存隔离租户、资源、权限和查询条件，撤权立即失效。
-- `service/config/migrations/` 从 `0001_initial` 起每个版本一份迁移，按序在 `service/config/schema.cpp` 只追加注册，不改历史、不漏已应用 ID、不清生产数据。运行策略启动时持锁按实际状态调整，不写迁移历史。枚举按文本，元数据匹配物理列。按设备时区入库，数据库和 API 统一 UTC，时间列用 `TIMESTAMPTZ`。
-- Redis Lua 首写前验证输入、键类型和配额，保留 TTL、重试与确认。Pub/Sub 显式区分逻辑库；回执、终端和串口用专属频道。先确认订阅再请求或查快照，断线按持久结果、序号与确认恢复。
-- 固定结构用 Model，按协议和校验差异分型，仅动态内容用动态 JSON。可选不等于可空，默认值只补缺失；PATCH 用 `is_present` / `is_null` 区分不改和清空。
-- 管理 API：认证 → `PermissionMiddleware<"权限码">` → 模型校验 → Service 复核资源、租户、共享授权和状态。不放宽组合权限或专用授权。中间件最多调用一次 `next`；Controller 在模型存活时 `c.json(model)`，流提交后不再响应第二次。
-- 严验 UTF-8、路径和 URL，拒绝逃逸、NUL 和二次编码。仅受信代理下从右向左取首个不可信来源。凭据常量时间比对，跨源重定向不转发令牌或 Cookie。
-- 查询和操作结果走 HTTP，实时变化走 SSE，串口、终端和固件分块用专用 WebSocket。长连接建连鉴权，期间复核并处理撤权。
-- **每页最多一条活跃 SSE，前后端禁业务轮询。** 仅实时视图订阅，切换先退旧，关闭即释放。首订一次快照；按真实事件和实体 ID 增量查询、更新对应缓存，同批合并，连续数据保序背压。注释心跳不查业务。
-- 仅断线或失败后有界退避重连，显示状态、允许手动重试，保留操作身份。恢复时补遗漏或发一次恢复快照，不定时重订阅或刷新缓存。
+- 表结构直接维护在 `service/config/migrations/0001_initial/`，改表即改基线并重建数据库。出现必须保留数据的正式部署后，再改为追加迁移。
+- 每张表一份 `RUVIA_DB_ENTITY`，归所属模块，跨模块复用的放 `*.tables.entity.h`。优先用 Ruvia 查询构造，参数化，表达不了才写原生 SQL。
+- 事务内只等数据库。对外动作先落库（命令、Outbox），提交后执行，并且重复执行结果不变。
+- 页面刷新和 Outbox 唤醒由触发器 `NOTIFY`，业务代码不另发通知。高频事务用 `infra/database/commit.h` 延后落盘，避免刷盘时占住全库通知锁；对外确认必须在落盘之后。
+- 时间列用 `TIMESTAMPTZ`，API 统一 UTC。
+- 管理 API：认证 → `PermissionMiddleware<"权限码">` → 模型校验 → Service 复核资源归属。外部输入在边界校验一次。凭据不进日志、文档和制品。
+- 查询走 HTTP，实时变化走 SSE：每页最多一条，不做业务轮询，断线退避重连后补一次快照。
 
 ## 前端与设备
 
-- `web/pages/<模块>/` 以 `index.tsx` 为入口，复杂页面按子业务聚合私有组件、Hook、计算与查询操作；简单页面可用 `components/`、`schemas/`、`hooks/`、`logic/`。API 管 HTTP/SSE，Service 管操作与 TanStack Query，跨模块只用页面根目录的公开 service/types。Zustand 管客户端状态，Zod 校验。认证刷新由 Service 注入请求层。生成代码只读。
-- 布局、主题、`FormModal` 和 `useTableScrollY` 遵循 [DESIGN](DESIGN.md)，禁全局覆盖组件样式。表单仅打开时重置并初始化一次，编辑中不因异步数据重填，`afterClose` 清理。提交绑定 `confirmLoading`，写入等待关联缓存刷新，受控操作失败回滚。
-- [Windows 客户端](clients/windows/README.md) 含 `modbus_server`：WinUI 仅经控制器和 IPC 调用服务。会话、加密存储、隧道适配分离。构建、测试和安装统一用 CMake。[VPN](docs/vpn.md) 断开或撤销回收地址，复用前移除旧 Peer，释放失败保留重试身份，迟到请求不得影响新连接。
-- 保持第三方与 EdgeNode `0.3.70` 协议、API、配置、任务和升级路径。移除兼容须迁移测试通过、有兼容窗口且用户明确批准。固件升级用有界分块并支持断点续传。
+- `web/pages/<模块>/` 以 `index.tsx` 为入口。TanStack Query 管服务端数据，Zustand 管客户端状态，Zod 校验，样式遵循 [DESIGN](DESIGN.md)。生成代码只读。
+- [Windows 客户端](clients/windows/README.md)和 [VPN](docs/vpn.md) 的专项约束见各自文档。
+- EdgeNode 协议与固件升级是对外契约，变更须与固件配套发布；其余接口可以直接修改。
 
 ## 验证与交付
 
-- 测试按 `tests/{unit,web,integration,fixtures}/<领域>/` 组织。通过公开接口在最低可观察层验证行为。缺陷先复现再回归，覆盖失败与资源回收，隔离数据和端点。禁测实现、接线、mock 回声或仅不抛；源码检查仅限架构边界。存储与消息用真实后端。
+- 测试放 `tests/{unit,integration,web,fixtures}/<领域>/`，通过公开接口验证行为；缺陷先复现再修，存储和消息用真实后端。
+- 按改动跑最小的相关检查，通过再提交：
 
-| 改动 | 验收 |
+|改动|检查|
 |---|---|
-| 纯文档 | `git diff --check`，核对链接、路径与命令。 |
-| 服务端 | LF、clang-format 21 `--dry-run --Werror`、Release 零警告构建、`ctest --test-dir build --output-on-failure` 单测和相关集成。内存与并发按风险选 ASan/UBSan 或 TSan。 |
-| 前端与契约 | `bun run typecheck`、`bun run lint`、`bun run format:check`、`bun test`、`bun run build`，修改文件过 Biome。 |
-| 页面与权限 | 真实浏览器验证窄屏、滚动、表单不回弹；网络和服务端记录验证单 SSE、空闲、增量和恢复。逐路由测未登录、无权、授权、撤权和越权。 |
-| Windows 与 CI | 服务、WinUI、Modbus 构建自检与安装升级留存；核对缓存键和制品路径。 |
+|文档|`git diff --check`，核对链接和命令|
+|服务端|clang-format 21、Release 零警告构建、相关单测和集成测试|
+|前端|`bun run typecheck`、`bun run lint`、`bun run format:check`、相关 `bun test`；界面改动在浏览器里看一次|
+|发布|Linux 与 Windows 构建、全部测试|
 
-- 按[构建指南](docs/build.md)和 [CI](.github/workflows/build.yml) 执行。本地产物与临时文件只放根 `build/`，CI 用 `build/ci/`。Bun 冻结锁文件，vcpkg 固定基线，FetchContent 固定提交或归档 SHA256。Ruvia 固定正式版和归档 SHA256，只用公开 API。
-- [README](README.md) 只写当前使用与部署入口，区分 POSIX 与 PowerShell/MSVC；专项细节归 [docs/](docs/)。凭据不入库、日志、文档或制品。
-- 如实报告验证和未覆盖项，性能注明输入、构建与基线。发布须双平台服务端构建测试、Windows 客户端构建通过，可执行文件和同级 `web/` 来自同一提交。
-- 验证后用仓库账户、简短英文仅提交推送本任务改动。禁强推或擅动 Tag/Release；未核对流水线注明“CI 未核对”。
+- 命令见[构建指南](docs/build.md)。本地产物只放 `build/`。依赖固定版本与哈希，Ruvia 只用公开 API。
+- 用仓库账户、简短英文提交并推送本任务改动；不强推，不动 Tag 和 Release。如实说明验证了什么、没覆盖什么。

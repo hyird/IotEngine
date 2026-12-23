@@ -2,7 +2,6 @@
 #include <cstdint>
 #include <iostream>
 #include <limits>
-#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -13,7 +12,7 @@
 
 #include "service/common/telemetry/parsed.message.h"
 #include "service/features/derived/derived.processor.h"
-#include "service/features/ingest/telemetry.protocol.h"
+#include "service/features/derived/timer.processor.h"
 
 using namespace service::derived;
 
@@ -28,21 +27,22 @@ using Input = service::message::ParsedDeviceMessage;
 
 Input sample(std::string id, std::int64_t at, std::string values, std::string plan) {
     Input input;
-    input.messageId = input.acquisitionId = input.causationId = id;
+    input.messageId = input.acquisitionId = std::move(id);
     input.deviceId = "device";
     input.linkId = "link";
+    input.modelId = "model";
     input.deviceCode = "code";
     input.protocol = "Modbus";
     input.connectionId = "gateway";
-    input.rawPacketIds = { "packet" };
+    input.sessionEpoch = 7;
+    input.storagePolicy = "change";
+    input.storageIntervalSeconds = 60;
     input.rawPayloads = { { 1, 2 } };
-    input.sequence = std::move(id);
     input.observedAtMs = at;
     input.occurredAtMs = at + 100;
     input.valuesJson = std::move(values);
     input.derivedJson = std::move(plan);
-    service::telemetry::contract::normalize(input);
-    return service::message::parsedFrom({ .fields = service::message::parsedFields(input) });
+    return input;
 }
 
 ruvia::json_value output(const Input& input, std::string_view id) {
@@ -51,54 +51,73 @@ ruvia::json_value output(const Input& input, std::string_view id) {
     return points.get<ruvia::json_value>(id).take_value().value().clone();
 }
 
+std::optional<double> number(const Input& input, std::string_view id) {
+    const auto point = output(input, id);
+    return point.get<double>("value").take_value();
+}
+
+std::string quality(const Input& input, std::string_view id) {
+    const auto point = output(input, id);
+    return point.get<ruvia::model_string>("quality").take_value().value().take_string();
+}
+
 void testWorkerCheckpoint() {
     constexpr auto config = R"({"connection":{"password":"secret"},"registers":[{"id":"a","address":123}],"derivedPoints":[{"id":"avg","kind":"average","sourceAlias":"x","windowSeconds":2,"maxAgeSeconds":3,"custom":"secret","inputs":[{"alias":"x","pointId":"a","vendor":"secret"}]},{"id":"two","kind":"expression","expression":"v*2","inputs":[{"alias":"v","pointId":"avg"}],"maxAgeSeconds":3}]})";
     const auto plan = DerivedPointProcessor::project("device", config);
     require(!plan.empty() && plan.find("secret") == std::string::npos && plan.find("registers") == std::string::npos, "the plan leaked device or vendor configuration");
     require(DerivedPointProcessor::project("device", R"({"derivedPoints":[],"password":"secret"})").empty(), "empty definitions generated a plan");
-    auto first = sample("a", 1000, R"({"function_code":"read","values":{"a":{"value":12},"counter":{"value":18446744073709551615}}})", plan);
     Checkpoint checkpoint;
-    require(first.derivedJson == plan && !checkpoint.advance(first), "single-source output was not kept in its acquisition");
+    require(!checkpoint.active() && checkpoint.encode() == "{}", "an unused checkpoint is not empty");
+    auto first = sample("a", 1000, R"({"function_code":"read","values":{"a":{"value":12},"counter":{"value":18446744073709551615}}})", plan);
+    require(!checkpoint.advance(first) && first.source == "push", "single-source output was not kept in its acquisition");
     const auto doubled = output(first, "two");
-    require(doubled.get<double>("value").take_value() == 24 && doubled.get<std::int64_t>("received_time_ms").take_value() == 1100 && doubled.get<std::int64_t>("sample_time_ms").take_value() == 1000, "same-frame expression lost event time or history metadata");
-    require(first.valuesJson.find("18446744073709551615") != std::string::npos && first.valuesJson.find("\"function_code\":\"read\"") != std::string::npos && first.rawPacketIds.front() == "packet", "same-frame projection changed the raw observation");
-    require(checkpoint.deadline() == 3000, "first window deadline did not follow event time");
-    auto stale = Checkpoint::expiry(*checkpoint.trigger(), 3000);
+    require(doubled.get<double>("value").take_value() == 24 && doubled.get<std::int64_t>("sample_time_ms").take_value() == 1000, "same-frame expression lost its value or event time");
+    require(first.valuesJson.find("18446744073709551615") != std::string::npos && first.valuesJson.find("\"function_code\":\"read\"") != std::string::npos && first.rawPayloads.size() == 1, "same-frame projection changed the raw observation");
+    require(checkpoint.active() && checkpoint.deadline() == 3000, "first window deadline did not follow event time");
     auto next = sample("b", 2000, R"({"values":{"a":{"value":16}}})", plan);
-    require(!checkpoint.advance(next), "a single-source frame was split after the first update");
-    const auto mean = output(next, "avg");
-    require(mean.get<double>("value").take_value() == 14, "incremental average discarded the previous frame");
+    require(!checkpoint.advance(next) && number(next, "avg") == 14, "incremental average discarded the previous frame");
     const auto persisted = checkpoint.encode();
     auto heartbeat = sample("c", 3200, R"({"values":{}})", plan);
     heartbeat.protocol = "SL651";
-    require(!checkpoint.advance(heartbeat) && persisted == checkpoint.encode() && service::telemetry::contract::Observation(heartbeat).activityOnly(), "SL651 activity advanced a window or created a history point");
-    Checkpoint restored;
-    restored.restore(persisted);
-    require(restored.deadline() == 3000 && restored.active(), "restart lost the earliest window deadline");
-    require(!restored.advance(stale) && stale.eventKind == "skip" && restored.encode() == persisted, "replaced trigger with the same due time advanced the current generation");
-    auto timer = Checkpoint::expiry(*restored.trigger(), *restored.deadline());
-    service::telemetry::contract::normalize(timer);
-    auto expiry = service::message::parsedFrom({ .fields = service::message::parsedFields(timer) });
-    require(expiry.eventKind == "derived_expiry" && expiry.derivedJson.empty() && expiry.messageId != stale.messageId, "trigger lost its progress identity in the journal");
-    require(!restored.advance(expiry) && expiry.eventKind == "sample" && expiry.source == "derived" && expiry.rawPayloads.empty(), "window expiry was not consumed locally");
-    const auto refreshed = output(expiry, "two");
-    require(refreshed.get<double>("value").take_value() == 32 && restored.deadline() == 4000, "restart lost samples or failed to propagate window expiration");
-    require(!restored.advance(timer) && timer.eventKind == "skip" && restored.deadline() == 4000, "duplicate expiry was not idempotent");
-    auto revoked = Checkpoint::expiry(*restored.trigger(), 4000);
-    revoked.derivedRevoked = true;
-    require(!restored.advance(revoked) && revoked.eventKind == "skip" && !restored.active() && !restored.deadline(), "configuration revocation left a live timer");
+    require(!checkpoint.advance(heartbeat) && persisted == checkpoint.encode(), "SL651 activity advanced a window");
+
+    // 停报期间依次推进：窗口滑动、窗口为空、只移动截止时间，直到不再需要唤醒。
+    const auto restore = [&persisted] {
+        Checkpoint result;
+        result.restore(persisted);
+        return result;
+    };
+    auto restored = restore();
+    require(restored.active() && restored.deadline() == 3000 && restored.encode() == persisted, "a restored checkpoint differs from the stored one");
+    const auto slid = restored.expire();
+    require(slid && number(*slid, "avg") == 16 && number(*slid, "two") == 32 && restored.deadline() == 4000, "restart lost samples or failed to propagate window expiration");
+    require(slid->source == "derived" && slid->rawPayloads.empty() && slid->derivedJson.empty() && slid->observedAtMs == 3000 && slid->occurredAtMs == 3000, "a calculated sample carries raw data or the wrong time");
+    require(slid->deviceId == "device" && slid->linkId == "link" && slid->modelId == "model" && slid->connectionId == "gateway" && slid->sessionEpoch == 7 && slid->storagePolicy == "change" && slid->storageIntervalSeconds == 60, "a calculated sample lost the routing or retention of its trigger");
+    require(restore().expire()->acquisitionId == slid->acquisitionId, "retrying an expiry after a failed commit changed its identity");
+    const auto empty = restored.expire();
+    require(empty && !number(*empty, "avg") && quality(*empty, "avg") == "missing" && quality(*empty, "two") == "missing" && empty->acquisitionId != slid->acquisitionId, "an empty window kept its last value or reused an identity");
+    int steps = 0;
+    for (auto due = restored.deadline(); due && steps < 10; ++steps) {
+        require(!restored.expire(), "a step without changes produced a sample");
+        require(!restored.deadline() || *restored.deadline() > *due, "an expired deadline was not consumed");
+        due = restored.deadline();
+    }
+    require(steps < 10, "a silent device keeps waking its window");
+    auto resumed = sample("e", 9000, R"({"values":{"a":{"value":5}}})", plan);
+    require(!restored.advance(resumed) && number(resumed, "two") == 10, "a window did not resume after the device was silent");
+
+    auto changed = sample("d", 2300, R"({"values":{"a":{"value":40}}})", DerivedPointProcessor::project("device", std::string(config).replace(std::string_view(config).find("v*2"), 3, "v*3")));
+    require(!checkpoint.advance(changed) && number(changed, "two") == 120, "a configuration change kept the previous window");
     auto cleared = sample("c", 2400, R"({"values":{"a":{"value":19}}})", {});
     require(!checkpoint.advance(cleared) && checkpoint.encode() == "{}" && !checkpoint.deadline(), "removing the last definition failed to retire a window");
 }
 
 void testWorkerMultiSource(std::string_view config, std::span<const std::string_view> sources) {
-    std::shared_ptr<const DeviceCalculation> historyProgram;
-    const auto plan = DerivedPointProcessor::project("device", config, sources, "snapshot", &historyProgram);
-    require(historyProgram && !plan.empty(), "snapshot projection lost its historical program");
+    const auto plan = DerivedPointProcessor::project("device", config, sources, "snapshot");
+    require(!plan.empty(), "snapshot projection is empty");
     const auto observation = [&plan](std::string id, std::int64_t at, std::string values) {
         auto input = sample(std::move(id), at, std::move(values), plan);
         input.configurationDigest = "snapshot";
-        input.configurationEpoch = 2;
         input.source = "edge";
         return input;
     };
@@ -106,31 +125,50 @@ void testWorkerMultiSource(std::string_view config, std::span<const std::string_
     const auto wire = raw.valuesJson;
     Checkpoint checkpoint;
     const auto converted = checkpoint.advance(raw);
-    require(converted && converted->source == "derived" && raw.valuesJson == wire && converted->rawPacketIds.empty() && converted->rawPayloads.empty() && converted->derivedJson.empty(), "multi-source results contaminated the raw frame or copied packet data");
+    require(converted && converted->source == "derived" && converted->modelId.empty() && raw.valuesJson == wire && converted->rawPayloads.empty() && converted->derivedJson.empty(), "multi-source results contaminated the raw frame or copied packet data");
     Checkpoint resumed;
     resumed.restore(checkpoint.encode());
     auto readback = sample("a1", 1500, R"({"function_code":"READBACK","values":{"switch":{"value":true}}})", {});
     readback.source = "edge";
-    readback.causationId = "command";
     require(!resumed.advance(readback) && resumed.deadline() == checkpoint.deadline(), "command readback retired a pending acquisition deadline");
     auto io = observation("b", 2000, R"({"values":{"input":{"value":1}}})");
     auto retry = io;
     const auto combined = checkpoint.advance(io);
     const auto retried = resumed.advance(retry);
-    require(combined && retried && combined->messageId == retried->messageId && combined->valuesJson == retried->valuesJson && combined->sequence == "b:1", "retry changed the independent output identity, value or ordering");
-    const auto point = output(*combined, "combined");
-    require(point.get<double>("value").take_value() == 26 && checkpoint.deadline() == 6000, "cross-source input did not use the restored dependency");
-    auto prior = observation("c", 3000, R"({"values":{"register":{"value":99}}})");
-    prior.configurationEpoch = 1;
-    const auto before = checkpoint.encode();
-    require(!checkpoint.advance(prior) && checkpoint.encode() == before, "an earlier snapshot changed live state");
-    auto due = Checkpoint::expiry(*checkpoint.trigger(), 6000);
-    require(!checkpoint.advance(due) && due.eventKind == "sample" && due.valuesJson.find("\"quality\":\"stale\"") != std::string::npos, "stale cross-source value remained live");
-    auto noChange = Checkpoint::expiry(*checkpoint.trigger(), 7000);
-    require(!checkpoint.advance(noChange) && noChange.eventKind == "skip" && checkpoint.deadline() == 301000, "a no-output deadline was dispatched or did not advance");
-    auto later = observation("d", 8000, R"({"values":{"register":{"value":14}}})");
-    const auto replay = DerivedPointProcessor::replayHistory(*historyProgram, { raw, io, later });
-    require(replay.size() >= 3 && replay[1].messageId == combined->messageId && replay[2].messageId == due.messageId, "historical replay duplicated live outputs or timer identities");
+    require(combined && retried && combined->acquisitionId == retried->acquisitionId && combined->acquisitionId != converted->acquisitionId && combined->valuesJson == retried->valuesJson, "retry changed the independent output identity or value");
+    require(number(*combined, "combined") == 26 && checkpoint.deadline() == 6000, "cross-source input did not use the restored dependency");
+    const auto due = checkpoint.expire();
+    require(due && due->modelId.empty() && quality(*due, "combined") == "stale" && !number(*due, "combined"), "stale cross-source value remained live");
+    require(checkpoint.deadline() == 7000 && !checkpoint.expire() && checkpoint.deadline() == 301000, "a no-output deadline was dispatched or did not advance");
+
+    // 补传历史用独立窗口计算，结果同样只补历史。
+    Checkpoint backfill;
+    auto late = observation("h", 500, R"({"values":{"register":{"value":14}}})");
+    late.historyOnly = true;
+    const auto historical = backfill.advance(late);
+    require(historical && historical->historyOnly && historical->observedAtMs == 500 && number(*historical, "converted") == 15, "a calculated backfill sample would update current values");
+}
+
+void testDeadlines() {
+    using Ids = std::vector<std::string>;
+    Deadlines deadlines;
+    require(!deadlines.next() && deadlines.take(1000, 10).empty(), "an empty schedule is due");
+    deadlines.schedule("a", 100);
+    deadlines.schedule("b", 50);
+    deadlines.schedule("c", 100);
+    require(deadlines.next() == 50, "the earliest deadline is not next");
+    deadlines.schedule("b", 200);
+    deadlines.schedule("b", 200);
+    require(deadlines.next() == 100 && deadlines.take(99, 10).empty(), "rescheduling kept the old deadline or a timer fired early");
+    deadlines.schedule("a", std::nullopt);
+    deadlines.schedule("unknown", std::nullopt);
+    require(deadlines.take(100, 10) == Ids{ "c" }, "a cancelled device expired or a due one did not");
+    deadlines.schedule("c", 150);
+    deadlines.schedule("d", 120);
+    require(deadlines.take(1000, 2) == Ids{ "d", "c" } && deadlines.next() == 200, "expiry exceeded its limit or left due order");
+    require(deadlines.take(1000, 2) == Ids{ "b" } && !deadlines.next(), "a device expired twice or was lost");
+    deadlines.schedule("b", 300);
+    require(deadlines.next() == 300, "a taken device cannot be scheduled again");
 }
 } // namespace
 
@@ -180,40 +218,11 @@ int main() {
         require(combined.size() == 2 && combined[0].id == "converted" && combined[1].id == "combined", "cross-source dependencies must be ordered before device calculations");
         const std::array<std::string_view, 2> sourceTexts{ sources[0].view(), sources[1].view() };
         testWorkerMultiSource(deviceDerived.view(), sourceTexts);
-        const auto prepared = DerivedPointProcessor::prepare("device", deviceDerived.view(), sourceTexts);
-        require(prepared && prepared->calculation.definitions().size() == 2 && prepared->inputIds.contains("input"), "device calculation must prepare all source definitions");
+        testDeadlines();
         const std::array<std::string_view, 2> changedSources{ sources[0].view(), R"json({"points":[{"id":"input","name":"new"}]})json" };
-        const auto changed = DerivedPointProcessor::prepare("device", deviceDerived.view(), changedSources);
-        require(changed && changed->stateKey != prepared->stateKey, "changing a source must isolate prior calculation state");
-        const auto historicalInput = [](std::string id, std::string values, std::int64_t at) {
-            service::message::ParsedDeviceMessage value;
-            value.messageId = value.acquisitionId = std::move(id);
-            value.observedAtMs = at;
-            value.occurredAtMs = 900000; // transport time must not expire historical inputs
-            value.valuesJson = std::move(values);
-            value.configurationDigest = "snapshot";
-            return value;
-        };
-        std::vector<service::message::ParsedDeviceMessage> historical{
-            historicalInput("a", R"({"values":{"register":{"value":12}}})", 1000),
-            historicalInput("c", R"({"values":{"input":{"value":1}}})", 3000),
-        };
-        auto replayed = DerivedPointProcessor::replayHistory(*prepared, historical);
-        require(replayed.back().observedAtMs == 3000 && replayed.back().valuesJson.find("\"value\":26") != std::string::npos, "historical calculation uses event time, not reception time");
-        const auto stableId = replayed.back().messageId;
-        historical.insert(historical.begin() + 1, historicalInput("b", R"({"values":{"register":{"value":14}}})", 2000));
-        replayed = DerivedPointProcessor::replayHistory(*prepared, historical);
-        require(replayed.back().messageId == stableId && replayed.back().valuesJson.find("\"value\":30") != std::string::npos, "late input must repair later chained cross-source results with stable identities");
-        require(replayed.back().historyOnly, "historical recomputation cannot update current values or alerts");
-        const auto repeatedHistory = DerivedPointProcessor::replayHistory(*prepared, historical);
-        require(repeatedHistory.size() == replayed.size() && repeatedHistory.back().valuesJson == replayed.back().valuesJson, "history recomputation is independent of live state and process lifetime");
-        State checkpointState;
-        const std::vector<service::message::ParsedDeviceMessage> firstPage{ historical.front() };
-        const auto firstHistory = DerivedPointProcessor::replayHistory(*prepared, firstPage, &checkpointState);
-        auto persistedState = StateCodec::decode(StateCodec::encode(checkpointState));
-        const std::vector<service::message::ParsedDeviceMessage> nextPage(historical.begin() + 1, historical.end());
-        const auto incrementalHistory = DerivedPointProcessor::replayHistory(*prepared, nextPage, &persistedState, &firstPage.back());
-        require(firstHistory.size() + incrementalHistory.size() == repeatedHistory.size() && incrementalHistory.back().valuesJson == repeatedHistory.back().valuesJson && incrementalHistory.back().messageId == repeatedHistory.back().messageId, "durable incremental calculation must match an ordered journal replay after restart");
+        const auto original = DerivedPointProcessor::identity("device", deviceDerived.view(), sourceTexts, "snapshot");
+        require(original == DerivedPointProcessor::identity("device", deviceDerived.view(), sourceTexts, "snapshot"), "calculation identity is not deterministic");
+        require(original != DerivedPointProcessor::identity("device", deviceDerived.view(), changedSources, "snapshot") && original != DerivedPointProcessor::identity("device", deviceDerived.view(), sourceTexts, "other") && original != DerivedPointProcessor::identity("other", deviceDerived.view(), sourceTexts, "snapshot"), "changing the device, a source or its snapshot must isolate prior calculation state");
         Calculation crossSource(combined);
         State crossState;
         auto crossValues = crossSource.advance(crossState, { { "register", { 12, "", 1000, "good" } } }, 1000);

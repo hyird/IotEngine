@@ -51,7 +51,6 @@ test('编辑或切换启用状态时保留零限值、清空缺省限值且不�
         updated_at: '2026-01-01T00:00:00Z',
         last_source_value: '-1',
         last_target_value: '0',
-        last_observed_at: null,
         last_synced_at: null,
         sync_status: 'SUBMITTED',
         sync_error: '',

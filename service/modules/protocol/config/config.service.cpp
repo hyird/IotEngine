@@ -90,7 +90,6 @@ ruvia::task<void> ProtocolConfigService::create(service::middleware::RequestCont
         (void)co_await transaction.repository<entities::ProtocolConfigEntity>().insert(configuration);
         co_await service::system::OutboxService::enqueueConfigEvent(transaction, "protocol", "created", id, service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>()));
     });
-    co_await service::system::OutboxService::notifyCommitted(c);
 }
 
 ruvia::task<void> ProtocolConfigService::update(service::middleware::RequestContext& c, std::string_view id, const UpdateProtocolBody& body) {
@@ -159,7 +158,6 @@ ruvia::task<void> ProtocolConfigService::remove(service::middleware::RequestCont
         );
         co_await service::system::OutboxService::enqueueConfigEvent(transaction, "protocol", "deleted", id, service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>()));
     });
-    co_await service::system::OutboxService::notifyCommitted(c);
 }
 
 } // namespace service::protocol

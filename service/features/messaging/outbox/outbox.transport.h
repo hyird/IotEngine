@@ -14,7 +14,7 @@ namespace service::messaging::outbox {
 // Borrow the worker and config until the coordinator joins its task group.
 // Both cancellation and wake run on that Worker; wake follows each successful
 // LISTEN (nullopt, including reconnects), then carries each committed payload.
-ruvia::task<void> listenForOutboxChanges(
+ruvia::task<void> listenForChanges(
     const ruvia::worker_ref& worker,
     const ruvia::db_config& database,
     ruvia::stop_token stop,

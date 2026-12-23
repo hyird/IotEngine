@@ -2,40 +2,29 @@
 
 #include <algorithm>
 #include <array>
-#include <cstddef>
 #include <limits>
 #include <stdexcept>
 #include <utility>
 
 #include <ruvia/db_installer.h>
 #include <ruvia/db_pg_repository.h>
-#include <ruvia/db_repository.h>
 #include <ruvia/decimal_text.h>
-#include <ruvia/model_json.h>
-#include <ruvia/redis_executor.h>
 
 #include "service/common/database/expression.h"
 #include "service/common/messaging/envelope.h"
-#include "service/common/telemetry/telemetry.message.h"
-#include "service/common/types/uuid.h"
 #include "service/features/alert/alert.entity.h"
-#include "service/infra/redis/commands.h"
 #include "service/infra/worker/uuid_v7.h"
 #include "service/modules/alert/alert.tables.entity.h"
 #include "service/modules/alert/rule/rule.service.h"
 #include "service/modules/device/device.tables.entity.h"
-#include "service/modules/system/outbox/outbox.tables.entity.h"
 
 namespace service::alert {
 namespace {
 
-using Sample = message::ParsedDeviceMessage;
 using RuleRow = entities::AlertRuleEntity;
 using Record = entities::AlertRecordEntity;
 using Device = device::entities::DeviceEntity;
-using Cursor = device::entities::TelemetryStateEntity;
-using State = persistence::AlertStateEntity;
-using Receipt = system::entities::OutboxConsumerReceiptEntity;
+using Deadline = persistence::AlertDeadlineEntity;
 using Outbox = system::entities::OutboxEventEntity;
 using Type = ruvia::db_data_type;
 using Expr = ruvia::db_expr;
@@ -47,22 +36,6 @@ std::string scalarText(const ruvia::json_value& value) {
         return value.get<ruvia::model_string>().value().take_string();
     }
     return std::string(value.view());
-}
-
-PointValues pointValues(std::string_view report) {
-    PointValues result;
-    const auto root = ruvia::json_value::parse(report).value();
-    const auto values = root.get<ruvia::json_value>("values").take_value();
-    if (values) {
-        (void)values->for_each_field([&](std::string_view key, const ruvia::json_value& point) {
-            const auto value = point.get<ruvia::json_value>("value").take_value();
-            if (value && (value->is_string() || value->is_number() || value->is_boolean())) {
-                result.emplace(key, scalarText(*value));
-            }
-            return true;
-        });
-    }
-    return result;
 }
 
 // Preserve integer and decimal precision for ordered thresholds without a
@@ -190,6 +163,15 @@ Conditions::Conditions(std::string_view json, bool all) : all_(all) {
     }
 }
 
+std::vector<std::string_view> Conditions::keys() const {
+    std::vector<std::string_view> result;
+    result.reserve(comparisons_.size());
+    for (const auto& comparison : comparisons_) {
+        result.emplace_back(comparison.key);
+    }
+    return result;
+}
+
 bool Conditions::Comparison::matches(const PointValues& sample, const PointValues& previous) const {
     const auto current = sample.find(key);
     if (current == sample.end()) {
@@ -265,443 +247,370 @@ Conditions::Result Conditions::evaluate(const PointValues& sample, const PointVa
 
 namespace {
 
-void activeRules(auto& query) {
-    query.and_where(RuleRow::column<"deleted_at">("r").is_null())
+RUVIA_MODEL(Detail, RUVIA_REQUIRED_FIELD(values, ruvia::model_map<message::telemetry::FramePoint>));
+RUVIA_MODEL(AlertSummary, RUVIA_REQUIRED_FIELD(id, ruvia::uuid), RUVIA_REQUIRED_FIELD(ruleId, ruvia::uuid), RUVIA_REQUIRED_FIELD(ruleName, ruvia::model_string), RUVIA_REQUIRED_FIELD(severity, ruvia::model_string), RUVIA_REQUIRED_FIELD(status, ruvia::model_string));
+RUVIA_MODEL(EventData, RUVIA_REQUIRED_FIELD(alert, AlertSummary), RUVIA_REQUIRED_FIELD(values, ruvia::json_value));
+RUVIA_MODEL(EventPayload, RUVIA_REQUIRED_FIELD(device_code, ruvia::model_string), RUVIA_REQUIRED_FIELD(data, EventData));
+
+ruvia::json_value detailOf(std::span<const telemetry::FramePtr> frames) {
+    Detail detail;
+    auto& values = detail.ensure<"values">();
+    for (const auto& frame : frames) {
+        for (std::uint32_t ordinal = 0; ordinal < frame->size(); ++ordinal) {
+            const telemetry::Reading reading{ frame, ordinal };
+            values.insert_or_assign(reading.point().get<"id">().view(), message::telemetry::framePoint(reading));
+        }
+    }
+    return ruvia::json_value(detail);
+}
+
+void selectDefinitions(auto& query) {
+    query.select({ { "id", RuleRow::column<"id">("r").to_expr().cast(Type::text) }, { "device_id", RuleRow::column<"device_id">("r").to_expr().cast(Type::text) }, { "device_code", Expr::coalesce({ ruvia::pg_expr::json_get_text(Device::column<"protocol_params">("d").to_expr(), "device_code"), sql::text("") }) }, { "version", RuleRow::column<"updated_at">("r").to_expr().cast(Type::text) }, RuleRow::column<"name">("r").select(), RuleRow::column<"severity">("r").select(), { "conditions", RuleRow::column<"conditions">("r").to_expr().cast(Type::text) }, RuleRow::column<"logic">("r").select(), RuleRow::column<"silence_duration">("r").select(), RuleRow::column<"recovery_condition">("r").select(), RuleRow::column<"recovery_wait_seconds">("r").select() })
+        .template join<Device>(ruvia::db_join_type::inner, "d", Device::column<"id">("d") == RuleRow::column<"device_id">("r"))
+        .and_where(RuleRow::column<"deleted_at">("r").is_null())
         .and_where(RuleRow::column<"status">("r") == "enabled")
         .and_where(Device::column<"deleted_at">("d").is_null())
         .and_where(Device::column<"status">("d") == "enabled");
 }
 
-void selectDefinitions(auto& query) {
-    query.select({ { "id", RuleRow::column<"id">("r").to_expr().cast(Type::text) }, { "device_id", RuleRow::column<"device_id">("r").to_expr().cast(Type::text) }, { "version", RuleRow::column<"updated_at">("r").to_expr().cast(Type::text) }, { "conditions", RuleRow::column<"conditions">("r").to_expr().cast(Type::text) }, RuleRow::column<"logic">("r").select() })
-        .template join<Device>(ruvia::db_join_type::inner, "d", Device::column<"id">("d") == RuleRow::column<"device_id">("r"));
-    activeRules(query);
-}
-
-metadata::Rule compile(const persistence::RuleDefinition& row) {
-    return { row.get<"id">(), row.get<"version">(), Conditions(row.get<"conditions">(), row.get<"logic">() == "and") };
-}
-
-template <typename Context>
-ruvia::task<void> refreshMetadata(Context& context) {
-    const auto redis = ruvia::redis(context);
-    const std::string_view keys[]{ metadata::kRuleDevicesKey, metadata::kOfflineRulesKey, message::telemetry::kAlertRevision };
-    static const ruvia::redis_script script(persistence::kRefreshScript);
-    for (int attempt = 0; attempt < 4; ++attempt) {
-        const auto expected = (co_await redis.get(message::telemetry::kAlertRevision)).value_or("");
-        auto query = ruvia::db(context).template repository<RuleRow>().query_builder("r");
-        const auto deviceId = RuleRow::column<"device_id">("r").to_expr();
-        const auto offline = Expr::call("jsonb_contains", { RuleRow::column<"conditions">("r").to_expr(), Expr::value(R"([{"type":"offline"}])").cast(Type::jsonb) });
-        query.select({ { "device_id", deviceId.cast(Type::text) }, { "offline", ruvia::pg_expr::bool_or(offline) } })
-            .template join<Device>(ruvia::db_join_type::inner, "d", Device::column<"id">("d").to_expr() == deviceId)
-            .add_group_by({ deviceId });
-        activeRules(query);
-        const auto devices = co_await query.template get_many<persistence::RuleDevice>();
-        const auto revision = infra::nextUuidV7(context.template worker_state<common::UuidV7State>());
-        std::vector<std::string_view> arguments{ expected, revision, "0" };
-        arguments.reserve(devices.size() + 3);
-        for (const auto& row : devices) {
-            if (row.template get<"offline">()) {
-                arguments[2] = "1";
-            }
-            arguments.emplace_back(row.template get<"device_id">());
-        }
-        const auto reply = co_await redis.eval_script(script, keys, arguments);
-        if (!reply.is_integer()) {
-            infra::redis::throwReplyError("refresh alert metadata", reply);
-        }
-        if (reply.integer()) {
-            co_return;
+Rule compile(const persistence::RuleDefinition& row) {
+    Rule rule{ .id = row.get<"id">(), .version = row.get<"version">(), .name = row.get<"name">(), .severity = row.get<"severity">(), .silenceMs = std::int64_t{ row.get<"silence_duration">() } * 1000, .reverseWaitMs = {}, .automaticMs = {}, .conditions = Conditions(row.get<"conditions">(), row.get<"logic">() == "and") };
+    constexpr std::string_view automatic = "auto_";
+    const std::string_view recovery = row.get<"recovery_condition">();
+    if (recovery == "reverse") {
+        rule.reverseWaitMs = std::int64_t{ row.get<"recovery_wait_seconds">() } * 1000;
+    } else if (recovery == automatic) {
+        rule.automaticMs = 0;
+    } else if (recovery.starts_with(automatic)) {
+        if (const auto seconds = ruvia::parse_integer<std::int64_t>(recovery.substr(automatic.size()))) {
+            rule.automaticMs = *seconds * 1000;
         }
     }
-    throw std::runtime_error("alert metadata changed repeatedly during publication");
+    return rule;
 }
 
-RUVIA_MODEL(Input, RUVIA_REQUIRED_FIELD(device_id, ruvia::uuid), RUVIA_REQUIRED_FIELD(message_id, ruvia::uuid), RUVIA_REQUIRED_FIELD(sequence, ruvia::model_string), RUVIA_REQUIRED_FIELD(observed_at_ms, std::int64_t), RUVIA_REQUIRED_FIELD(activity, bool), RUVIA_REQUIRED_FIELD(retransmittable, bool), RUVIA_REQUIRED_FIELD(data, ruvia::json_object));
+// 未恢复的记录必然是该规则最近一条，按规则聚合即可得到触发进度。
+ruvia::task<void> loadProgress(ruvia::db_executor database, const std::vector<std::string_view>& ruleIds, std::unordered_map<std::string, Progress>& progress) {
+    for (const auto id : ruleIds) {
+        progress.try_emplace(std::string(id));
+    }
+    auto query = database.repository<Record>().query_builder();
+    const auto triggered = ruvia::pg_expr::extract(ruvia::pg_date_part::epoch, Expr::max(Record::column<"triggered_at">().to_expr())) * 1000;
+    query.select({ { "rule_id", Record::column<"rule_id">().to_expr().cast(Type::text) }, { "triggered", triggered.cast(Type::big_int) }, { "open", ruvia::pg_expr::bool_or(Record::column<"status">().in({ "active", "acknowledged" })) } })
+        .where(Record::column<"rule_id">().in(ruleIds))
+        .add_group_by({ Record::column<"rule_id">().to_expr() });
+    for (const auto& row : co_await query.get_many<persistence::RuleProgress>()) {
+        progress.at(row.get<"rule_id">()) = { .open = row.get<"open">(), .triggeredAt = row.get<"triggered">(), .clearedAt = {} };
+    }
+}
 
-RUVIA_MODEL(Decision, RUVIA_REQUIRED_FIELD(rule_id, ruvia::uuid), RUVIA_REQUIRED_FIELD(device_id, ruvia::uuid), RUVIA_REQUIRED_FIELD(version, ruvia::model_string), RUVIA_REQUIRED_FIELD(matched, bool), RUVIA_REQUIRED_FIELD(occurred_at_ms, std::int64_t), RUVIA_REQUIRED_FIELD(next_offline_at_ms, std::int64_t), RUVIA_OPTIONAL_FIELD(late_detail, ruvia::json_object));
-
-template <typename Row>
-Query recordset(const ruvia::model_array<Row>& rows, std::span<const ruvia::pg_source_column> columns) {
+Query incoming(const ruvia::model_array<persistence::TransitionRow>& rows) {
+    const ruvia::pg_source_column columns[]{ { "id", { Type::uuid } }, { "event_id", { Type::uuid } }, { "rule_id", { Type::uuid } }, { "device_id", { Type::uuid } }, { "version", { Type::text } }, { "severity", { Type::text } }, { "message", { Type::text } }, { "detail", { Type::jsonb } }, { "payload", { Type::jsonb } }, { "at", { Type::big_int } }, { "occurred", { Type::big_int } } };
     ruvia::pg_query query;
-    query.select(Expr::star("batch"))
-        .from_function(Expr::call("jsonb_to_recordset", { Expr::value(ruvia::to_json(rows)).cast(Type::jsonb) }), "batch", { .columns_ = columns });
+    query.select(Expr::star("batch")).from_function(telemetry::persistence::records(rows), "batch", { .columns_ = columns });
     return std::move(query).take_query();
 }
 
-Expr lastActivity(std::string_view table) {
-    return Expr::greatest({ Cursor::column<"alert_activity_at_ms">(table).to_expr(), Cursor::column<"last_report_at_ms">(table).to_expr() });
-}
-
-// One row per device in a wave. Lock active inputs before advancing the cursor;
-// a concurrent rule/device restart cannot restore an obsolete baseline.
-auto advanceInputs(ruvia::db_transaction& tx, std::span<const Sample* const> wave, bool withPrevious, bool withActivity) {
-    const ruvia::pg_source_column columns[]{ { "device_id", { Type::uuid } }, { "message_id", { Type::uuid } }, { "sequence", { Type::text } }, { "observed_at_ms", { Type::big_int } }, { "activity", { Type::boolean } }, { "retransmittable", { Type::boolean } }, { "data", { Type::jsonb } } };
-    bool receipts = false;
-    ruvia::model_array<Input> rows;
-    rows.resize(wave.size());
-    for (std::size_t index = 0; index < wave.size(); ++index) {
-        const auto& sample = *wave[index];
-        const bool special = sample.protocol == "SL651" || !sample.configurationDigest.empty();
-        const bool activity = sample.eventKind == "activity";
-        receipts |= special;
-        rows[index].set<"device_id">(ruvia::uuid{ sample.deviceId }).set<"message_id">(ruvia::uuid{ sample.messageId }).set<"sequence">(sample.sequence).set<"observed_at_ms">(sample.observedAtMs).set<"activity">(activity).set<"retransmittable">(special).set<"data">(ruvia::json_object::parse(activity ? std::string_view("{}") : std::string_view(sample.valuesJson)).value());
-    }
-    Query active;
-    active.select(RuleRow::column<"id">("r").to_expr()).from(RuleRow::table_name(), "r").join(ruvia::db_join_type::inner, Device::table_name(), "d", Device::column<"id">("d") == RuleRow::column<"device_id">("r")).and_where(RuleRow::column<"device_id">("r").to_expr() == Expr::table_column("input", "device_id")).lock({ .mode_ = ruvia::db_row_lock::share });
-    activeRules(active);
-    Query admitted;
-    admitted.select(Expr::star("input")).from("input").where(ruvia::db_predicate::exists(active));
-    auto result = tx.repository<Cursor>().query_builder("advanced");
-    result.with("input", recordset(rows, columns)).with("admitted", admitted);
-    const auto field = [](std::string_view name) {
-        return Expr::table_column("a", name);
-    };
-    Query candidates;
-    const auto empty = Expr::value(std::int64_t{ 0 }).cast(Type::big_int);
-    candidates.select({ field("device_id"), field("sequence"), field("observed_at_ms"), Expr::case_when({ { field("activity"), empty } }, field("observed_at_ms")), Expr::case_when({ { field("activity"), Expr::null() } }, field("message_id")), field("data") })
-        .from("admitted", "a")
-        .add_order_by(field("device_id"));
-    if (receipts) {
-        Query requested;
-        requested.select({ sql::text("alert"), field("message_id") }).from("admitted", "a").where(field("retransmittable").is_true()).add_order_by(field("message_id"));
-        auto receipt = tx.repository<Receipt>().insert_builder();
-        receipt.insert_from({ "consumer_name", "event_id" }, requested).on_conflict({ .do_nothing_ = true }).returning({ Receipt::column<"event_id">().select() });
-        result.with("receipted", receipt);
-        candidates.join(ruvia::db_join_type::left, "receipted", "ack", Expr::table_column("ack", "event_id") == field("message_id"))
-            .where(field("retransmittable").is_false() || Expr::table_column("ack", "event_id").is_not_null());
-    }
-    constexpr auto table = Cursor::table_name();
-    const auto incomingId = Cursor::column<"alert_message_id">().excluded();
-    const auto storedId = Cursor::column<"alert_message_id">(table).to_expr();
-    const auto incomingTime = Cursor::column<"alert_observed_at_ms">().excluded();
-    const auto storedTime = Cursor::column<"alert_observed_at_ms">(table).to_expr();
-    const auto advance = incomingId.is_not_null() && (storedId.is_null() || (ruvia::db_tuple({ incomingTime, incomingId }) > ruvia::db_tuple({ storedTime, storedId })));
-    const auto data = Cursor::column<"alert_data">(table).to_expr();
-    const auto previous = Cursor::column<"alert_previous_data">(table).to_expr();
-    const std::array<ruvia::db_assignment, 6> changes{
-        Cursor::column<"alert_sequence">().set_excluded(),
-        Cursor::column<"alert_activity_at_ms">().set(Expr::greatest({ Cursor::column<"alert_activity_at_ms">(table).to_expr(), Cursor::column<"alert_activity_at_ms">().excluded() })),
-        Cursor::column<"alert_observed_at_ms">().set(Expr::case_when({ { advance, incomingTime } }, storedTime)),
-        Cursor::column<"alert_message_id">().set(Expr::case_when({ { advance, incomingId } }, storedId)),
-        Cursor::column<"alert_previous_data">().set(Expr::case_when({ { advance, data } }, previous)),
-        Cursor::column<"alert_data">().set(Expr::case_when({ { advance, Cursor::column<"alert_data">().excluded() } }, data))
-    };
-    const std::array<ruvia::borrowed_text, 1> target{ "device_id" };
-    const auto fresh = Cursor::column<"alert_sequence">().excluded() > Cursor::column<"alert_sequence">(table).to_expr();
-    auto advanced = tx.repository<Cursor>().insert_builder();
-    advanced.insert_from({ "device_id", "alert_sequence", "alert_activity_at_ms", "alert_observed_at_ms", "alert_message_id", "alert_data" }, candidates)
-        .on_conflict({ .conflict_target_ = target, .update_set_ = changes, .update_where_ = fresh })
-        .returning({ { "device_id", Cursor::column<"device_id">().to_expr().cast(Type::text) }, { "alert_message_id", storedId.cast(Type::text) }, { "activity", lastActivity(table) }, { "alert_data", (withActivity ? data : Expr::null()).cast(Type::text) }, { "alert_previous_data", (withPrevious ? previous : Expr::null()).cast(Type::text) } });
-    result.with("advanced", advanced).from_cte("advanced").select({ ruvia::db_selection::star("advanced") });
-    return result;
-}
-
-void decide(ruvia::model_array<Decision>& decisions, const metadata::Rule& rule, std::string_view deviceId, const Conditions::Result& result, std::int64_t occurredAtMs, std::string_view lateDetail = {}) {
-    auto& row = decisions.emplace_back();
-    row.set<"rule_id">(ruvia::uuid{ rule.id }).set<"device_id">(ruvia::uuid{ deviceId }).set<"version">(rule.version).set<"matched">(result.matched).set<"occurred_at_ms">(occurredAtMs).set<"next_offline_at_ms">(result.nextOfflineAtMs);
-    if (!lateDetail.empty()) {
-        row.set<"late_detail">(ruvia::json_object::parse(lateDetail).value());
-    }
-}
-
-// Lock the version actually evaluated by this Worker. A concurrent edit may
-// invalidate a decision, but never attach it to a different device or rule.
-Query currentRules(const ruvia::model_array<Decision>& decisions) {
-    const ruvia::pg_source_column columns[]{ { "rule_id", { Type::uuid } }, { "device_id", { Type::uuid } }, { "version", { Type::text } }, { "matched", { Type::boolean } }, { "occurred_at_ms", { Type::big_int } }, { "next_offline_at_ms", { Type::big_int } }, { "late_detail", { Type::jsonb } } };
-    Query selected;
-    selected.select({ Expr::star("a"), RuleRow::column<"name">("r").to_expr(), RuleRow::column<"severity">("r").to_expr(), RuleRow::column<"silence_duration">("r").to_expr(), RuleRow::column<"recovery_condition">("r").to_expr(), RuleRow::column<"recovery_wait_seconds">("r").to_expr(), Expr::coalesce({ ruvia::pg_expr::json_get_text(Device::column<"protocol_params">("d").to_expr(), "device_code"), sql::text("") }).as("device_code") })
-        .from(recordset(decisions, columns), "a")
-        .join(ruvia::db_join_type::inner, RuleRow::table_name(), "r", RuleRow::column<"id">("r").to_expr() == Expr::table_column("a", "rule_id"))
-        .join(ruvia::db_join_type::inner, Device::table_name(), "d", Device::column<"id">("d") == RuleRow::column<"device_id">("r"))
-        .where(RuleRow::column<"device_id">("r").to_expr() == Expr::table_column("a", "device_id"))
-        .and_where(RuleRow::column<"updated_at">("r").to_expr().cast(Type::text) == Expr::table_column("a", "version"))
-        .add_order_by(Expr::table_column("a", "device_id"))
-        .add_order_by(Expr::table_column("a", "rule_id"))
-        .lock({ .mode_ = ruvia::db_row_lock::share });
-    activeRules(selected);
-    return selected;
-}
-
-Expr input(std::string_view key) {
-    return Expr::table_column("i", key);
-}
-
-Query unresolved(Expr ruleId) {
-    Query query;
-    query.select(Expr::value(1)).from(Record::table_name(), "record").where(Record::column<"rule_id">("record").to_expr() == ruleId).and_where(Record::column<"status">("record").in({ "active", "acknowledged" }));
-    return query;
-}
-
-auto persistStates(ruvia::db_transaction& tx, bool due) {
-    Query rows;
-    rows.select({ input("rule_id"), input("matched"), Expr::case_when({ { input("matched"), Expr::null() } }, Expr::now()), Expr::null_if(input("next_offline_at_ms"), Expr::value(0).cast(Type::big_int)) })
-        .from("incoming", "i")
-        .add_order_by(input("device_id"))
-        .add_order_by(input("rule_id"));
-    const auto matched = State::column<"matched">().excluded();
-    const auto oldMatch = State::column<"matched">(State::table_name()).to_expr();
-    const auto recovery = Expr::case_when({ { matched, Expr::null() }, { oldMatch, Expr::now() } }, Expr::coalesce({ State::column<"recovery_started_at">(State::table_name()).to_expr(), Expr::now() }));
-    const auto prior = State::column<"next_offline_at_ms">(State::table_name()).to_expr();
-    const auto next = State::column<"next_offline_at_ms">().excluded();
-    // A report can arm or bring forward a check, never postpone an existing
-    // check. Only its owner can retire it or move it to a later boundary.
-    const auto arm = next.is_not_null() && (prior.is_null() || (next < prior));
-    const auto deadline = due ? next : Expr::case_when({ { arm, next } }, prior);
-    const auto changed = due ? Expr::value(true).is_true() : (oldMatch != matched) || arm || (matched.is_false() && ruvia::db_predicate::exists(unresolved(State::column<"rule_id">(State::table_name()).to_expr())));
-    const std::array<ruvia::borrowed_text, 1> target{ "rule_id" };
-    const std::array<ruvia::db_assignment, 4> updates{ State::column<"matched">().set_excluded(),
-                                                       State::column<"recovery_started_at">().set(recovery),
-                                                       State::column<"next_offline_at_ms">().set(deadline),
-                                                       State::column<"updated_at">().set_now() };
-    auto states = tx.repository<State>().insert_builder();
-    states.insert_from({ "rule_id", "matched", "recovery_started_at", "next_offline_at_ms" }, rows)
-        .on_conflict({ .conflict_target_ = target, .update_set_ = updates, .update_where_ = changed })
-        .returning({ State::column<"rule_id">().select(), State::column<"recovery_started_at">().select() });
-    return states;
-}
-
-Expr detail() {
-    return Expr::coalesce({ input("late_detail"), Cursor::column<"alert_data">("t").to_expr(), Expr::value("{}").cast(Type::jsonb) });
-}
-
-auto createRecords(ruvia::db_transaction& tx) {
-    Query recent;
-    recent.select(Expr::value(1)).from(Record::table_name(), "record").where(Record::column<"rule_id">("record").to_expr() == input("rule_id")).and_where(Record::column<"triggered_at">("record").to_expr() > (Expr::now() - input("silence_duration") * ruvia::pg_expr::interval("1 second")));
-    Query rows;
-    rows.select({ Expr::call("gen_random_uuid"), input("rule_id"), input("device_id"), input("severity"), sql::text("active"), Expr::call("concat", { input("name"), sql::text(" 触发告警") }), detail(), Expr::now() })
-        .from("incoming", "i")
-        .join(ruvia::db_join_type::left, Cursor::table_name(), "t", Cursor::column<"device_id">("t").to_expr() == input("device_id"))
-        .where(input("matched").is_true())
-        .and_where(ruvia::db_predicate::not_exists(unresolved(input("rule_id"))))
-        .and_where(ruvia::db_predicate::not_exists(recent));
-    auto created = tx.repository<Record>().insert_builder();
-    created.insert_from({ "id", "rule_id", "device_id", "severity", "status", "message", "detail", "triggered_at" }, rows)
-        .on_conflict({ .do_nothing_ = true })
-        .returning({ Record::column<"id">().select(), Record::column<"rule_id">().select() });
-    return created;
-}
-
-auto resolveRecords(ruvia::db_transaction& tx) {
-    const auto recovery = input("recovery_condition");
-    const auto started = Expr::table_column("states", "recovery_started_at");
-    const auto second = ruvia::pg_expr::interval("1 second");
-    const auto reverse = (recovery == "reverse") && (started <= (Expr::now() - input("recovery_wait_seconds") * second));
-    const auto suffix = Expr::call("substring", { recovery, sql::integer(6) });
-    const auto automaticSeconds = Expr::case_when({ { ruvia::pg_expr::regex(recovery, "^auto_[0-9]{1,9}$"), suffix.cast(Type::integer) }, { recovery == "auto_", sql::integer(0) } });
-    const auto automatic = Record::column<"triggered_at">("record").to_expr() <= (Expr::now() - automaticSeconds * second);
-    auto resolved = tx.repository<Record>().update_builder("record");
-    resolved.set(Record::column<"status">().set("resolved")).set(Record::column<"resolved_at">().set_now()).set(Record::column<"updated_at">().set_now());
-    ruvia::pg_write_query_builder(resolved).update_from_cte("incoming", "i").builder().join_cte(ruvia::db_join_type::inner, "states", "states", Expr::table_column("states", "rule_id") == input("rule_id")).and_where(input("matched").is_false()).and_where(Record::column<"rule_id">("record").to_expr() == input("rule_id")).and_where(Record::column<"status">("record").in({ "active", "acknowledged" })).and_where(reverse || automatic).returning({ Record::column<"id">("record").select(), { "rule_id", input("rule_id") } });
-    return resolved;
-}
-
-auto applyDecisions(ruvia::db_transaction& tx, const ruvia::model_array<Decision>& decisions, bool due) {
-    Query changes;
-    changes.select({ sql::text("device.alert.triggered").as("event_type"), sql::text("active").as("status"), Expr::column("id"), Expr::column("rule_id") }).from("created");
-    Query recovered;
-    recovered.select({ sql::text("device.alert.resolved"), sql::text("resolved"), Expr::column("id"), Expr::column("rule_id") }).from("resolved");
-    changes.combine(ruvia::db_set_operation::union_all, recovered);
-    const auto status = Expr::table_column("changes", "status");
-    const auto alert = ruvia::pg_expr::jsonb_build_object({ sql::text("id"), Expr::table_column("changes", "id"), sql::text("ruleId"), input("rule_id"), sql::text("ruleName"), input("name"), sql::text("severity"), input("severity"), sql::text("status"), status });
-    const auto data = ruvia::pg_expr::jsonb_build_object({ sql::text("alert"), alert, sql::text("values"), detail() });
-    const auto payload = ruvia::pg_expr::jsonb_build_object({ sql::text("device_code"), input("device_code"), sql::text("data"), data });
-    Query events;
-    events.select({ Expr::call("gen_random_uuid"), Expr::table_column("changes", "event_type"), sql::text("alert"), input("device_id").cast(Type::text), status, sql::integer(1), payload, Expr::call("to_timestamp", { input("occurred_at_ms").cast(Type::double_) / 1000.0 }) })
-        .from("changes")
-        .join(ruvia::db_join_type::inner, "incoming", "i", Expr::table_column("changes", "rule_id") == input("rule_id"))
-        .join(ruvia::db_join_type::left, Cursor::table_name(), "t", Cursor::column<"device_id">("t").to_expr() == input("device_id"));
-    auto outbox = tx.repository<Outbox>().insert_builder();
-    outbox.with("incoming", currentRules(decisions)).with("states", persistStates(tx, due)).with("created", createRecords(tx)).with("resolved", resolveRecords(tx)).with("changes", changes).insert_from({ "id", "event_type", "aggregate_type", "aggregate_id", "action", "schema_version", "payload", "occurred_at" }, events);
-    return outbox;
-}
-
-struct WaveEntry final {
-    const metadata::DeviceRules* rules;
-    std::vector<const Sample*> samples;
-};
-
-using Wave = std::map<std::string_view, WaveEntry, std::less<>>;
-
-ruvia::task<void> evaluateWave(ruvia::db_transaction& tx, const Wave& devices, std::size_t index, std::span<const Sample* const> wave, bool withPrevious, bool withActivity) {
-    const auto query = advanceInputs(tx, wave, withPrevious, withActivity);
-    const auto cursors = co_await query.get_many<persistence::Cursor>();
-    const auto now = message::utcNowMilliseconds();
-    ruvia::model_array<Decision> decisions;
-    constexpr std::size_t batchSize = 256;
-    for (const auto& row : cursors) {
-        const auto& device = devices.at(row.get<"device_id">());
-        const auto& sample = *device.samples[index];
-        const bool activity = sample.eventKind == "activity";
-        const bool late = !activity && row.get<"alert_message_id">() != sample.messageId;
-        const auto current = device.rules->values ? pointValues(activity ? row.get<"alert_data">() : sample.valuesJson) : PointValues{};
-        const auto previous = !late && device.rules->previous ? pointValues(row.get<"alert_previous_data">()) : PointValues{};
-        for (const auto& rule : device.rules->entries) {
-            if (activity && !rule.conditions.usesOffline()) {
-                continue;
-            }
-            const auto result = rule.conditions.evaluate(current, previous, row.get<"activity">(), now);
-            decide(decisions, rule, sample.deviceId, result, sample.observedAtMs, late ? std::string_view(sample.valuesJson) : std::string_view{});
-            if (decisions.size() == batchSize) {
-                (void)co_await applyDecisions(tx, decisions, false).execute();
-                decisions.clear();
-            }
-        }
-    }
-    if (!decisions.empty()) {
-        (void)co_await applyDecisions(tx, decisions, false).execute();
-    }
-}
-
-ruvia::task<void> evaluateDue(ruvia::db_transaction& tx) {
-    const auto now = message::utcNowMilliseconds();
-    const auto next = State::column<"next_offline_at_ms">("s");
-    // Bound the candidate set using the deadline index, then take locks in
-    // the same device/rule order as telemetry, not in wall-clock order.
-    Query due;
-    const auto deadline = State::column<"next_offline_at_ms">();
-    due.select(State::column<"rule_id">().to_expr()).from(State::table_name()).where(deadline.is_not_null()).and_where(deadline.to_expr() <= now).add_order_by(deadline.to_expr()).add_order_by(State::column<"rule_id">().to_expr()).limit(256);
-    auto query = tx.repository<RuleRow>().query_builder("r");
-    selectDefinitions(query);
-    query.join<State>(ruvia::db_join_type::inner, "s", State::column<"rule_id">("s") == RuleRow::column<"id">("r"))
-        .and_where(State::column<"rule_id">("s").in(due))
-        .and_where(next.to_expr() <= now)
-        .order_by(RuleRow::column<"device_id">("r").asc())
-        .add_order_by(RuleRow::column<"id">("r").asc())
-        .lock({ .mode_ = ruvia::db_row_lock::update });
-    const auto rules = co_await query.get_many<persistence::RuleDefinition>();
-    if (rules.empty()) {
-        co_return;
-    }
-
-    // Read after acquiring the locks: a report which committed while this
-    // transaction waited must be visible to the deadline recheck.
-    std::vector<std::string_view> ids;
-    ids.reserve(rules.size());
-    for (const auto& rule : rules) {
-        ids.push_back(rule.get<"device_id">());
-    }
-    auto cursors = tx.repository<Cursor>().query_builder("t");
-    cursors.select({ { "device_id", Cursor::column<"device_id">("t").to_expr().cast(Type::text) }, { "alert_message_id", Cursor::column<"alert_message_id">("t").to_expr().cast(Type::text) }, { "activity", lastActivity("t") }, { "alert_data", Cursor::column<"alert_data">("t").to_expr().cast(Type::text) }, { "alert_previous_data", Cursor::column<"alert_previous_data">("t").to_expr().cast(Type::text) } })
-        .where(Cursor::column<"device_id">("t").in(ids));
-    const auto rows = co_await cursors.get_many<persistence::Cursor>();
-    std::map<std::string_view, const persistence::Cursor*, std::less<>> states;
-    for (const auto& row : rows) {
-        states.emplace(row.get<"device_id">(), &row);
-    }
-    ruvia::model_array<Decision> decisions;
-    const std::array<std::string_view, 2> columns{ "rule_id", "deadline" };
-    ruvia::db_values_builder postponed(columns);
-    bool rescheduled = false;
-    for (const auto& definition : rules) {
-        const auto rule = compile(definition);
-        const auto& id = definition.get<"device_id">();
-        const auto found = states.find(id);
-        const auto* state = found == states.end() ? nullptr : found->second;
-        const auto activity = state ? state->get<"activity">() : 0;
-        const auto result = rule.conditions.evaluate(state && rule.conditions.usesValues() ? pointValues(state->get<"alert_data">()) : PointValues{}, state && rule.conditions.needsPrevious() ? pointValues(state->get<"alert_previous_data">()) : PointValues{}, activity, now);
-        if (result.offlineReached) {
-            decide(decisions, rule, id, result, now);
-        } else {
-            postponed.row({ sql::uuid(rule.id), Expr::value(result.nextOfflineAtMs).cast(Type::big_int) });
-            rescheduled = true;
-        }
-    }
-    if (rescheduled) {
-        auto update = tx.repository<State>().update_builder("s");
-        update.with("postponed", postponed).set(State::column<"next_offline_at_ms">().set(Expr::table_column("p", "deadline")));
-        ruvia::pg_write_query_builder(update).update_from_cte("postponed", "p").builder().where(State::column<"rule_id">("s").to_expr() == Expr::table_column("p", "rule_id"));
-        (void)co_await update.execute();
-    }
-    if (!decisions.empty()) {
-        (void)co_await applyDecisions(tx, decisions, true).execute();
-    }
+Expr field(std::string_view name) {
+    return Expr::table_column("i", name);
 }
 
 } // namespace
 
-ruvia::task<void> metadata::loadRules(ruvia::web_worker_context& context, std::string_view revision) {
-    auto& cache = context.worker_state<RuleCache>();
-    if (cache.rules && cache.revision == revision) {
-        co_return;
-    }
-    auto query = ruvia::db(context).repository<RuleRow>().query_builder("r");
-    selectDefinitions(query);
-    query.order_by(RuleRow::column<"device_id">("r").asc()).add_order_by(RuleRow::column<"id">("r").asc());
-    const auto rows = co_await query.get_many<persistence::RuleDefinition>();
-    auto rules = std::make_shared<RuleCache::Index>();
-    for (const auto& row : rows) {
-        auto& device = (*rules)[row.get<"device_id">()];
-        const auto& rule = device.entries.emplace_back(compile(row));
-        device.offline |= rule.conditions.usesOffline();
-        device.values |= rule.conditions.usesValues();
-        device.previous |= rule.conditions.needsPrevious();
-    }
-    cache.revision = revision;
-    cache.rules = std::move(rules);
-}
-
-ruvia::task<void> metadata::refresh(ruvia::web_worker_context& context) {
-    return refreshMetadata(context);
-}
-
-common::AlertControlPort controlPort() {
-    return common::AlertControlPort{ .refresh = &refreshMetadata<ruvia::context> };
-}
-
-ruvia::task<void> AlertEvaluator::evaluateTelemetry(ruvia::web_worker_context& context, std::span<const Sample* const> messages, bool offlineRules) {
-    if (messages.empty()) {
-        co_return;
-    }
-    // Hold this immutable Worker snapshot until all its transactions complete.
-    const auto rules = context.worker_state<metadata::RuleCache>().rules;
-    if (!rules) {
-        throw std::logic_error("alert rule index not loaded");
-    }
-    Wave devices;
-    bool withPrevious = false;
-    for (const auto* sample : messages) {
-        const auto found = rules->find(sample->deviceId);
-        if (found == rules->end()) {
+PointValues pointValues(const DeviceRules& rules, const std::map<std::string, telemetry::Reading, std::less<>>& points) {
+    PointValues result;
+    for (const auto& key : rules.keys) {
+        const auto found = points.find(key);
+        if (found == points.end()) {
             continue;
         }
-        const auto& deviceRules = found->second;
-        if (sample->eventKind == "activity" && (!offlineRules || !deviceRules.offline)) {
+        const auto token = found->second.value();
+        if (token.front() == '"') {
+            result.emplace(key, scalarText(ruvia::json_value::parse(token).value()));
+        } else if (token.front() != 'n' && token.front() != '{' && token.front() != '[') {
+            result.emplace(key, token);
+        }
+    }
+    return result;
+}
+
+Transition Rule::advance(Progress& progress, bool matched, std::int64_t nowMs) const {
+    if (matched) {
+        progress.clearedAt.reset();
+        if (progress.open || (progress.triggeredAt && nowMs - progress.triggeredAt < silenceMs)) {
+            return Transition::none;
+        }
+        progress.open = true;
+        progress.triggeredAt = nowMs;
+        return Transition::trigger;
+    }
+    if (!progress.clearedAt) {
+        progress.clearedAt = nowMs;
+    }
+    const bool recovered = (reverseWaitMs && nowMs - *progress.clearedAt >= *reverseWaitMs) || (automaticMs && nowMs - progress.triggeredAt >= *automaticMs);
+    if (!progress.open || !recovered) {
+        return Transition::none;
+    }
+    progress.open = false;
+    return Transition::resolve;
+}
+
+void AlertBatch::add(Transition transition, const Rule& rule, std::string_view deviceId, std::string_view deviceCode, const ruvia::json_value& detail, std::int64_t nowMs, std::int64_t occurredAtMs) {
+    const bool triggered = transition == Transition::trigger;
+    const ruvia::uuid id{ infra::nextUuidV7(uuids_) };
+    const std::string_view status = triggered ? "active" : "resolved";
+    EventPayload payload;
+    payload.set<"device_code">(deviceCode);
+    auto& data = payload.ensure<"data">();
+    data.ensure<"alert">().set<"id">(id).set<"ruleId">(ruvia::uuid{ rule.id }).set<"ruleName">(rule.name).set<"severity">(rule.severity).set<"status">(status);
+    data.set<"values">(detail.clone());
+    const auto position = transitions_[rule.id]++;
+    if (position == waves_.size()) {
+        waves_.emplace_back();
+    }
+    auto& wave = waves_[position];
+    auto& row = (triggered ? wave.triggered : wave.resolved).emplace_back();
+    row.set<"id">(id).set<"event_id">(ruvia::uuid{ infra::nextUuidV7(uuids_) }).set<"rule_id">(ruvia::uuid{ rule.id }).set<"device_id">(ruvia::uuid{ deviceId }).set<"version">(rule.version).set<"severity">(rule.severity).set<"message">(rule.name + " 触发告警").set<"detail">(detail.clone()).set<"payload">(ruvia::json_value(payload)).set<"at">(nowMs).set<"occurred">(occurredAtMs);
+}
+
+// 锁住实际求值的规则版本：并发删除会等到本事务提交后再恢复记录，不会留下无人恢复的告警。
+void AlertBatch::trigger(Events& events, Records& records, const Rows& rows) {
+    Query current;
+    current.select(Expr::star("i"))
+        .from(incoming(rows), "i")
+        .join(ruvia::db_join_type::inner, RuleRow::table_name(), "r", RuleRow::column<"id">("r").to_expr() == field("rule_id"))
+        .join(ruvia::db_join_type::inner, Device::table_name(), "d", Device::column<"id">("d") == RuleRow::column<"device_id">("r"))
+        .and_where(RuleRow::column<"updated_at">("r").to_expr().cast(Type::text) == field("version"))
+        .and_where(RuleRow::column<"deleted_at">("r").is_null())
+        .and_where(RuleRow::column<"status">("r") == "enabled")
+        .and_where(Device::column<"deleted_at">("d").is_null())
+        .and_where(Device::column<"status">("d") == "enabled")
+        .add_order_by(field("rule_id"))
+        .lock({ .mode_ = ruvia::db_row_lock::share });
+    Query created;
+    created.select({ field("id"), field("rule_id"), field("device_id"), field("severity"), sql::text("active"), field("message"), field("detail"), telemetry::persistence::timestamp(field("at")) }).from("incoming", "i");
+    records.insert_from({ "id", "rule_id", "device_id", "severity", "status", "message", "detail", "triggered_at" }, created).on_conflict({ .do_nothing_ = true }).returning({ Record::column<"id">().select() });
+    Query outbox;
+    outbox.select({ field("event_id"), sql::text("device.alert.triggered"), sql::text("alert"), field("device_id").cast(Type::text), sql::text("active"), sql::integer(1), field("payload"), telemetry::persistence::timestamp(field("occurred")) })
+        .from("created")
+        .join(ruvia::db_join_type::inner, "incoming", "i", field("id") == Expr::table_column("created", "id"));
+    events.with("incoming", current).with("created", records).insert_from({ "id", "event_type", "aggregate_type", "aggregate_id", "action", "schema_version", "payload", "occurred_at" }, outbox);
+}
+
+// 按规则恢复而不是按记录 ID：未恢复的记录可能由离线复核在别处创建。
+void AlertBatch::resolve(Events& events, Records& records, const Rows& rows) {
+    records.set(Record::column<"status">().set("resolved")).set(Record::column<"resolved_at">().set_now()).set(Record::column<"updated_at">().set_now());
+    ruvia::pg_write_query_builder(records).update_from_cte("incoming", "i").builder().where(Record::column<"rule_id">("record").to_expr() == field("rule_id")).and_where(Record::column<"status">("record").in({ "active", "acknowledged" })).returning({ Record::column<"id">("record").select(), { "event_id", field("event_id") } });
+    Query outbox;
+    const auto id = Expr::call("to_jsonb", { Expr::table_column("resolved", "id") });
+    outbox.select({ field("event_id"), sql::text("device.alert.resolved"), sql::text("alert"), field("device_id").cast(Type::text), sql::text("resolved"), sql::integer(1), ruvia::pg_expr::jsonb_set(field("payload"), { "data", "alert", "id" }, id), telemetry::persistence::timestamp(field("occurred")) })
+        .from("resolved")
+        .join(ruvia::db_join_type::inner, "incoming", "i", field("event_id") == Expr::table_column("resolved", "event_id"));
+    events.with("incoming", incoming(rows)).with("resolved", records).insert_from({ "id", "event_type", "aggregate_type", "aggregate_id", "action", "schema_version", "payload", "occurred_at" }, outbox);
+}
+
+ruvia::task<void> AlertEngine::load(ruvia::db_executor database) {
+    if (!stale_) {
+        co_return;
+    }
+    // 先清标记再查询，查询期间到达的变更留给下一批。
+    stale_ = false;
+    RuleIndex rules;
+    try {
+        auto query = database.repository<RuleRow>().query_builder("r");
+        selectDefinitions(query);
+        for (const auto& row : co_await query.get_many<persistence::RuleDefinition>()) {
+            auto& device = rules[row.get<"device_id">()];
+            const auto& rule = device.entries.emplace_back(compile(row));
+            device.deviceCode = row.get<"device_code">();
+            for (const auto key : rule.conditions.keys()) {
+                if (std::ranges::find(device.keys, key) == device.keys.end()) {
+                    device.keys.emplace_back(key);
+                }
+            }
+            device.previous |= rule.conditions.needsPrevious();
+            for (const auto duration : rule.conditions.durations()) {
+                device.shortestOfflineMs = device.offline ? (std::min)(device.shortestOfflineMs, duration) : duration;
+                device.offline = true;
+            }
+        }
+    } catch (...) {
+        stale_ = true;
+        throw;
+    }
+    // 只有内容未变的规则保留触发进度。
+    std::unordered_map<std::string, Progress> kept;
+    for (const auto& [id, device] : rules) {
+        const auto previous = rules_.find(id);
+        if (previous == rules_.end()) {
             continue;
         }
-        withPrevious |= deviceRules.previous;
-        devices.try_emplace(found->first, WaveEntry{ &deviceRules, {} }).first->second.samples.push_back(sample);
-    }
-    auto database = ruvia::db(context);
-    std::vector<const Sample*> wave;
-    wave.reserve(devices.size());
-    for (std::size_t index = 0; !devices.empty(); ++index) {
-        wave.clear();
-        bool withActivity = false;
-        for (const auto& [id, device] : devices) {
-            const auto* sample = device.samples[index];
-            wave.push_back(sample);
-            withActivity |= sample->eventKind == "activity";
+        for (const auto& rule : device.entries) {
+            const auto same = std::ranges::find(previous->second.entries, rule.id, &Rule::id);
+            if (same != previous->second.entries.end() && same->version == rule.version) {
+                if (auto progress = progress_.extract(rule.id)) {
+                    kept.insert(std::move(progress));
+                }
+            }
         }
-        // Chunking rule decisions never creates a second commit boundary.
-        co_await database.in_transaction([&](ruvia::db_transaction& tx) {
-            return evaluateWave(tx, devices, index, wave, withPrevious, withActivity);
-        });
-        std::erase_if(devices, [index](const auto& entry) {
-            return entry.second.samples.size() == index + 1;
-        });
+    }
+    progress_ = std::move(kept);
+    rules_ = std::move(rules);
+}
+
+const DeviceRules* AlertEngine::find(std::string_view deviceId) const {
+    const auto found = rules_.find(deviceId);
+    return found == rules_.end() ? nullptr : &found->second;
+}
+
+void AlertEngine::forget(std::string_view deviceId) {
+    if (const auto* rules = find(deviceId)) {
+        for (const auto& rule : rules->entries) {
+            progress_.erase(rule.id);
+        }
     }
 }
 
-ruvia::task<std::optional<std::int64_t>> AlertEvaluator::nextOfflineDeadline(ruvia::web_worker_context& context) {
-    auto query = ruvia::db(context).repository<State>().query_builder();
-    const auto deadline = State::column<"next_offline_at_ms">();
-    query.select({ deadline.select() }).where(deadline.is_not_null()).order_by(deadline.asc()).limit(1);
+ruvia::task<void> AlertEngine::prepare(ruvia::db_executor database, std::span<const std::string_view> deviceIds) {
+    std::vector<std::string_view> missing;
+    for (const auto id : deviceIds) {
+        if (const auto* rules = find(id)) {
+            for (const auto& rule : rules->entries) {
+                if (!progress_.contains(rule.id)) {
+                    missing.push_back(rule.id);
+                }
+            }
+        }
+    }
+    if (!missing.empty()) {
+        co_await loadProgress(database, missing, progress_);
+    }
+}
+
+void AlertEngine::evaluate(const DeviceRules& rules, std::string_view deviceId, const PointValues& previous, const PointValues& current, std::int64_t activityAtMs, std::int64_t occurredAtMs, std::span<const telemetry::FramePtr> frames, AlertBatch& batch) {
+    const auto now = message::utcNowMilliseconds();
+    std::optional<ruvia::json_value> detail;
+    for (const auto& rule : rules.entries) {
+        if (frames.empty() && !rule.conditions.usesOffline()) {
+            continue;
+        }
+        const auto result = rule.conditions.evaluate(current, previous, activityAtMs, now);
+        const auto transition = rule.advance(progress_.at(rule.id), result.matched, now);
+        if (transition == Transition::none) {
+            continue;
+        }
+        if (!detail) {
+            detail = detailOf(frames);
+        }
+        batch.add(transition, rule, deviceId, rules.deviceCode, *detail, now, occurredAtMs);
+    }
+}
+
+ruvia::task<std::optional<std::int64_t>> OfflineMonitor::nextDeadline(ruvia::web_worker_context& context) {
+    auto query = ruvia::db(context).repository<Deadline>().query_builder();
+    query.select({ Deadline::column<"due_at_ms">().select() }).order_by(Deadline::column<"due_at_ms">().asc()).limit(1);
     co_return co_await query.get_scalar<std::int64_t>();
 }
 
-ruvia::task<void> AlertEvaluator::evaluateOfflineDue(ruvia::web_worker_context& context) {
-    return ruvia::db(context).in_transaction(evaluateDue);
+namespace {
+
+// 复核期间规则可能被改动并重新置为立即复核，只推进读到的那次截止时间。
+void postpone(ruvia::db_write_query_builder<Deadline>& update, const ruvia::db_values_builder& next) {
+    update.with("next", next).set(Deadline::column<"due_at_ms">().set(Expr::table_column("n", "due")));
+    ruvia::pg_write_query_builder(update).update_from_cte("next", "n").builder().where(Deadline::column<"rule_id">("s").to_expr() == Expr::table_column("n", "rule_id")).and_where(Deadline::column<"due_at_ms">("s").to_expr() == Expr::table_column("n", "expected"));
+}
+
+} // namespace
+
+ruvia::task<void> OfflineMonitor::evaluateDue(ruvia::web_worker_context& context) {
+    const auto database = ruvia::db(context);
+    const auto now = message::utcNowMilliseconds();
+    const auto due = Deadline::column<"due_at_ms">();
+    auto pending = database.repository<Deadline>().query_builder();
+    pending.where(due.to_expr() <= now).order_by(due.asc()).limit(256);
+    const auto deadlines = co_await pending.get_many();
+    if (deadlines.empty()) {
+        co_return;
+    }
+    std::vector<std::string_view> ruleIds;
+    ruleIds.reserve(deadlines.size());
+    std::map<std::string_view, std::int64_t> expected;
+    for (const auto& row : deadlines) {
+        ruleIds.push_back(row.get<"rule_id">());
+        expected.emplace(ruleIds.back(), row.get<"due_at_ms">());
+    }
+    auto query = database.repository<RuleRow>().query_builder("r");
+    selectDefinitions(query);
+    query.and_where(RuleRow::column<"id">("r").in(ruleIds));
+    const auto definitions = co_await query.get_many<persistence::RuleDefinition>();
+    std::vector<std::string_view> deviceIds;
+    for (const auto& row : definitions) {
+        if (std::ranges::find(deviceIds, std::string_view(row.get<"device_id">())) == deviceIds.end()) {
+            deviceIds.push_back(row.get<"device_id">());
+        }
+    }
+    telemetry::DeviceStates states;
+    std::unordered_map<std::string, Progress> progress;
+    if (!definitions.empty()) {
+        // 库中状态随每次提交可完整恢复，活动时间不会落后于已提交的上报。
+        states = co_await telemetry::loadStates(database, context.worker_state<telemetry::LayoutCache>(), deviceIds, telemetry::Restore::View);
+        co_await loadProgress(database, ruleIds, progress);
+    }
+    const std::array<std::string_view, 3> columns{ "rule_id", "expected", "due" };
+    ruvia::db_values_builder next(columns);
+    AlertBatch batch(context.worker_state<common::UuidV7State>());
+    for (const auto& row : definitions) {
+        const auto rule = compile(row);
+        const auto& deviceId = row.get<"device_id">();
+        const auto found = states.find(deviceId);
+        const telemetry::DeviceState empty;
+        const auto& state = found == states.end() ? empty : found->second;
+        DeviceRules references;
+        for (const auto key : rule.conditions.keys()) {
+            references.keys.emplace_back(key);
+        }
+        const auto result = rule.conditions.evaluate(pointValues(references, state.points), {}, state.reported, now);
+        // 设备恢复上报时由归属 Worker 恢复告警；这里只兜底两边交错时遗留的记录。
+        auto& current = progress.at(rule.id);
+        current.clearedAt = current.triggeredAt;
+        if (const auto transition = rule.advance(current, result.matched, now); transition != Transition::none) {
+            std::vector<telemetry::FramePtr> frames;
+            for (const auto& [id, reading] : state.points) {
+                if (std::ranges::find(frames, reading.frame) == frames.end()) {
+                    frames.push_back(reading.frame);
+                }
+            }
+            batch.add(transition, rule, deviceId, row.get<"device_code">(), detailOf(frames), now, now);
+        }
+        // 已离线时按规则时长继续复核：期间恢复上报再离线，也能在下一次复核时按新的活动时间改期。
+        const auto& durations = rule.conditions.durations();
+        const auto later = durations.empty() ? now : now + *std::ranges::max_element(durations);
+        next.row({ sql::uuid(rule.id), Expr::value(expected.at(rule.id)).cast(Type::big_int), Expr::value(result.nextOfflineAtMs ? result.nextOfflineAtMs : later).cast(Type::big_int) });
+    }
+    co_await database.in_transaction([&](ruvia::db_transaction& transaction) -> ruvia::task<void> {
+        auto pipeline = transaction.pipeline();
+        batch.append(transaction, pipeline);
+        if (!definitions.empty()) {
+            auto update = transaction.repository<Deadline>().update_builder("s");
+            postpone(update, next);
+            pipeline.execute(update.query());
+        }
+        // 规则或设备已停用，不再复核；重新启用时触发器会重建。
+        std::vector<std::string_view> inactive;
+        for (const auto id : ruleIds) {
+            if (std::ranges::none_of(definitions, [id](const auto& row) {
+                    return row.template get<"id">() == id;
+                })) {
+                inactive.push_back(id);
+            }
+        }
+        if (!inactive.empty()) {
+            auto remove = transaction.repository<Deadline>().delete_builder();
+            remove.where(Deadline::column<"rule_id">().in(inactive));
+            pipeline.execute(remove.query());
+        }
+        (void)co_await pipeline.flush();
+    });
 }
 
 } // namespace service::alert

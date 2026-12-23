@@ -8,7 +8,6 @@
 
 #include "service/assembly/workers.h"
 #include "service/common/access/access.port.h"
-#include "service/common/alert/alert.port.h"
 #include "service/common/command/command.port.h"
 #include "service/common/edge/operations.port.h"
 #include "service/common/edge/snapshot.port.h"
@@ -17,12 +16,10 @@
 #include "service/common/live/live.port.h"
 #include "service/common/live/session.port.h"
 #include "service/common/security/secret_key.h"
-#include "service/common/sync/sync.port.h"
 #include "service/common/telemetry/telemetry.port.h"
 #include "service/common/types/uuid.h"
 #include "service/common/vpn/vpn.port.h"
 #include "service/common/worker/identity.h"
-#include "service/features/alert/alert.processor.h"
 #include "service/features/collector/mqtt/mqtt.protocol.h"
 #include "service/features/command/submission/command_submitter.h"
 #include "service/features/derived/derived.protocol.h"
@@ -35,11 +32,11 @@
 #include "service/features/edge/session/session.processor.h"
 #include "service/features/edge/terminal/terminal.processor.h"
 #include "service/features/gb28181/control/control_port.h"
+#include "service/features/ingest/ingest.processor.h"
 #include "service/features/live/session/session.processor.h"
 #include "service/features/open_access/access_control.h"
-#include "service/features/sync/sync.processor.h"
+#include "service/features/telemetry/frame/frame.processor.h"
 #include "service/features/telemetry/latest/latest.processor.h"
-#include "service/features/telemetry/telemetry.processor.h"
 #include "service/features/vpn/vpn.processor.h"
 #include "service/modules/edge_node/edge_node.types.h"
 #include "service/modules/link/public_ip/public_ip.service.h"
@@ -55,11 +52,10 @@ void installWorkerState(ruvia::application& app, const config::ProcessConfig& pr
         .use_worker_state<std::shared_ptr<service::vpn::VpnHubProcessor>>()
         .use_worker_state<service::common::DerivedPointPort>(&service::derived::pointPort)
         .use_worker_state<service::common::MqttReportPort>(&service::collector::mqtt::reportPort)
+        .use_worker_state<std::shared_ptr<const service::telemetry::Router>>()
+        .use_worker_state<service::telemetry::LayoutCache>()
         .use_worker_state<service::telemetry::latest::LiveView>()
-        .use_worker_state<service::alert::metadata::RuleCache>()
-        .use_worker_state<service::common::TelemetryPort>(&service::telemetry::projectionPort)
-        .use_worker_state<service::common::AlertControlPort>(&service::alert::controlPort)
-        .use_worker_state<service::common::SyncControlPort>(&service::sync::controlPort)
+        .use_worker_state<service::common::TelemetryPort>(&service::telemetry::latest::projectionPort)
         .use_worker_state<service::common::AccessControlPort>(&service::access::controlPort)
         .use_worker_state<service::common::CommandDispatchPort>(&service::command::dispatchPort)
         .use_worker_state<service::common::EdgeSnapshotPort>(&service::edge::snapshotPort)

@@ -1,74 +1,40 @@
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <map>
-#include <memory>
-#include <optional>
-#include <span>
 #include <string>
 #include <string_view>
 
-#include <ruvia/redis_executor.h>
-#include <ruvia/task.h>
-#include <ruvia/task_group.h>
 #include <ruvia/worker_ref.h>
-#include <ruvia/worker_wait.h>
 
 #include "service/common/telemetry/parsed.message.h"
-#include "service/common/worker/identity.h"
 #include "service/features/collector/collector.types.h"
+#include "service/features/ingest/ingest.processor.h"
 
 namespace service::collector {
 
-// 只投影配置和发布原始样本；派生计算与过期统一由设备分区的消费者推进。
+// 附上派生计划，把样本交给设备的归属 Worker。派生计算、去重和保留策略都在归属方执行。
 class CollectorSampleProcessor final {
   public:
-    using PollFailure = std::function<void(const message::ParsedDeviceMessage&, std::uint64_t, std::string_view)>;
-
-    CollectorSampleProcessor(ruvia::redis_executor redis, const common::WorkerIdentity& identity, ruvia::worker_ref worker, ruvia::task_group& scope, PollFailure pollFailure);
-
-    CollectorSampleProcessor(const CollectorSampleProcessor&) = delete;
-    CollectorSampleProcessor& operator=(const CollectorSampleProcessor&) = delete;
+    CollectorSampleProcessor(const telemetry::Router& router, ruvia::worker_ref worker);
 
     void reload(const RuntimeSnapshot& snapshot);
 
-    // 只接管无确认依赖的完整轮询。未取得窗口时不移动样本，由原连接等待 append。
-    [[nodiscard]] bool trySubmitPoll(ProtocolAction& action, std::uint64_t sessionEpoch);
-    ruvia::task<void> flushPolls(std::optional<std::string_view> connectionId = std::nullopt);
-
-    // 同一次协议解析的发布段，首项是 PublishParsed。非发布动作仍由会话按原顺序执行。
-    ruvia::task<void> append(std::span<ProtocolAction> actions);
+    // 下一轮会重新读取的样本：投递后不等待，归属方积压超限时丢弃。
+    void offer(message::ParsedDeviceMessage& sample, std::uint64_t sessionEpoch);
+    // 要向设备确认的样本：回执在事务提交后完成。
+    [[nodiscard]] telemetry::Receipt submit(message::ParsedDeviceMessage& sample, std::uint64_t sessionEpoch);
 
   private:
-    void attachPlan(message::ParsedDeviceMessage& parsed) const;
-    struct Batch;
-    struct Admission;
+    void complete(message::ParsedDeviceMessage& sample, std::uint64_t sessionEpoch) const;
 
-    bool canAdmit(std::size_t bytes, std::size_t count);
-    void wakeNext();
-    void account(Batch& batch, std::size_t bytes);
-    ruvia::task<void> publish(std::shared_ptr<Batch> batch);
-
-    ruvia::redis_executor redis_;
-    const common::WorkerIdentity& identity_;
+    const telemetry::Router& router_;
     ruvia::worker_ref worker_;
-    ruvia::task_group& scope_;
-    PollFailure pollFailure_;
-    std::shared_ptr<Batch> collecting_;
-
-    struct Window {
-        std::shared_ptr<Batch> batch;
-        std::uint64_t epoch;
-        std::size_t count = 0;
-    };
-
-    std::map<std::string, Window, std::less<>> pendingPolls_;
-    ruvia::intrusive_waiter_fifo<Admission> blocked_;
-    std::size_t activeBatches_ = 0;
-    std::size_t activeBytes_ = 0;
     std::map<std::string, std::string, std::less<>> plans_;
+    std::size_t dropped_{};
+    std::chrono::steady_clock::time_point nextReport_{};
 };
 
 } // namespace service::collector

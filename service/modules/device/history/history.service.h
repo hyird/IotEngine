@@ -1,18 +1,29 @@
 #pragma once
 
+#include <cstdint>
+#include <optional>
+#include <span>
 #include <string_view>
+#include <vector>
 
-#include <ruvia/json_value.h>
+#include <ruvia/db_executor.h>
 #include <ruvia/task.h>
 
+#include "service/common/telemetry/frame.message.h"
 #include "service/middleware/request_context.h"
 #include "service/modules/device/device.types.h"
+#include "service/modules/device/history/history.types.h"
 
 namespace service::device {
 
 class DeviceHistoryService final {
   public:
-    static ruvia::task<ruvia::json_value> list(service::middleware::RequestContext& c, std::string_view id, const DeviceHistoryQuery& body);
+    static ruvia::task<HistoryPageDto> list(service::middleware::RequestContext& c, std::string_view id, const DeviceHistoryQuery& body);
+
+    // limit 非空时最多数到该值。
+    static ruvia::task<std::int64_t> count(ruvia::db_executor database, HistoryRange range, std::optional<std::int64_t> limit = std::nullopt);
+    static ruvia::task<std::vector<HistoryRecord>> records(ruvia::db_executor database, HistoryRange range, HistoryWindow window);
+    static ruvia::task<std::vector<message::telemetry::FrameLayout>> layouts(ruvia::db_executor database, std::span<const std::string_view> ids);
 };
 
 } // namespace service::device

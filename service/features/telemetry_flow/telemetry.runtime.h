@@ -3,23 +3,25 @@
 #include <memory>
 #include <utility>
 
-#include "service/features/telemetry_flow/dispatch.processor.h"
+#include "service/features/telemetry_flow/fanout.processor.h"
+#include "service/features/telemetry_flow/owner.processor.h"
 #include "service/infra/worker/task_group.h"
 
 namespace service::telemetry {
 
-class TelemetryIngestRuntime final {
+class TelemetryRuntime final {
   public:
-    explicit TelemetryIngestRuntime(const access::delivery::BindingIndex& bindings) : dispatcher_(bindings) {}
+    TelemetryRuntime(std::shared_ptr<Inbox> inbox, observability::RuntimeDiagnostics& diagnostics) : owner_(std::move(inbox), fanout_, diagnostics) {}
 
-    void bind(std::shared_ptr<const LiveEndpoints> endpoints) { dispatcher_.bind(std::move(endpoints)); }
+    void bind(std::shared_ptr<const LiveEndpoints> endpoints) { fanout_.bind(std::move(endpoints)); }
 
     void start(const infra::WorkerLaunch& launch);
 
     void stop() noexcept { tasks_.stop(); }
 
   private:
-    Dispatcher dispatcher_;
+    Fanout fanout_;
+    Owner owner_;
     infra::WorkerTaskGroup<3> tasks_;
 };
 

@@ -1,7 +1,6 @@
 #pragma once
 
 #include <cstdint>
-#include <optional>
 #include <string>
 #include <string_view>
 
@@ -30,20 +29,5 @@ inline constexpr std::string_view kSaveNodeResultScript = R"lua(
 redis.call('SET', KEYS[1], ARGV[1], 'EX', 60)
 return redis.call('PUBLISH', KEYS[1], '')
 )lua";
-
-// 认证投影使用 Redis String 存储 nodeId|status；固定 Hash ORM 无法读取此标量格式。
-struct EnrollmentRecord final {
-    std::string nodeId;
-    std::string status;
-
-    static std::optional<EnrollmentRecord> decode(std::string_view value) {
-        const auto separator = value.find('|');
-        if (separator == std::string_view::npos) {
-            return std::nullopt;
-        }
-        return EnrollmentRecord{ std::string(value.substr(0, separator)),
-                                 std::string(value.substr(separator + 1)) };
-    }
-};
 
 } // namespace service::edge::gateway

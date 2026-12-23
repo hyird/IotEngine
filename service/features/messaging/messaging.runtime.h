@@ -18,7 +18,6 @@
 #include <ruvia/worker_timer.h>
 
 #include "service/common/live/live.message.h"
-#include "service/common/live/live.port.h"
 #include "service/common/worker/identity.h"
 #include "service/features/messaging/outbox/outbox.processor.h"
 #include "service/features/messaging/outbox/outbox.transport.h"
@@ -30,17 +29,17 @@ namespace service::messaging::outbox {
 
 // Runs per Service Worker:
 // - Every Worker maintains its own WorkerSnapshotEntity health lease in Redis.
-// - The coordinator wakes independent delivery lanes on notification, recovery
-//   or a durable deadline. PostgreSQL fences claims across lease handovers.
+// - The coordinator holds the only LISTEN session: committed changes wake event
+//   delivery and offline checks, and are relayed to every Worker as live topics.
+//   PostgreSQL fences claims across lease handovers.
 class OutboxRuntime final : private OutboxProcessor {
   public:
     OutboxRuntime(
         observability::RuntimeDiagnostics& observability,
         std::size_t collectorWorkerCount,
-        std::size_t serviceWorkerCount,
         ruvia::db_config database,
         Policy policy = {}
-    ) : OutboxProcessor(observability, collectorWorkerCount, serviceWorkerCount, policy),
+    ) : OutboxProcessor(observability, collectorWorkerCount, policy),
         database_(std::move(database)) {}
 
     OutboxRuntime(const OutboxRuntime&) = delete;
@@ -58,21 +57,27 @@ class OutboxRuntime final : private OutboxProcessor {
     // Owned by run() on this Worker; join all readers before releasing the latches.
     struct Schedule final {
         Wake business;
-        Wake refresh;
         Wake vpn;
-        Wake metrics;
+        Wake refresh;
         Wake offline;
+        Wake metrics;
+        message::live::ChangeSet changes{};
         bool coordinator{};
 
-        void notify() noexcept {
+        void deliver() noexcept {
             business.notify();
-            refresh.notify();
             vpn.notify();
             metrics.notify();
         }
     };
 
+    static void receive(Schedule& schedule, std::optional<std::string_view> payload);
+
     ruvia::task<void> deliver(ruvia::web_worker_context& context, Schedule& schedule, Lane lane, Wake& wake, ruvia::stop_token stop);
+
+    static ruvia::task<void> relay(ruvia::web_worker_context& context, Schedule& schedule, ruvia::stop_token stop);
+
+    static ruvia::task<void> watchOffline(ruvia::web_worker_context& context, Schedule& schedule, ruvia::stop_token stop);
 
     ruvia::task<void> maintain(ruvia::web_worker_context& context, Schedule& schedule, ruvia::stop_token stop);
 

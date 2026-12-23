@@ -22,7 +22,6 @@
 #include "service/modules/edge_node/access/access.service.h"
 #include "service/modules/edge_node/edge_node.tables.entity.h"
 #include "service/modules/edge_node/operations/operations.service.h"
-#include "service/modules/system/outbox/outbox.service.h"
 
 namespace service::edge_node {
 
@@ -145,9 +144,7 @@ ruvia::task<void> LogService::setLogLevel(service::middleware::RequestContext& c
     const auto withLevel = ruvia::pg_expr::jsonb_set(withLog, { "log", "level" }, ruvia::db_expr::call("to_jsonb", { ruvia::db_expr::value(currentLevel).cast(ruvia::db_data_type::text) }));
     auto updateBuilder = db(c).repository<entities::EdgeNodeEntity>().update_builder();
     updateBuilder.set(entities::EdgeNodeEntity::column<"status">().set(withLevel)).set(entities::EdgeNodeEntity::column<"updated_at">().set_now()).where(ruvia::db_expr::column(entities::EdgeNodeEntity::column_name<"id">()) == ruvia::db_expr::value(nodeId).cast(ruvia::db_data_type::uuid));
-    if ((co_await updateBuilder.execute()).affected_rows() > 0) {
-        co_await service::system::OutboxService::notifyCommitted(c);
-    }
+    (void)co_await updateBuilder.execute();
 }
 
 } // namespace service::edge_node

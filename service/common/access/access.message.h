@@ -36,7 +36,6 @@ namespace service::message::access::session {
 
 inline constexpr std::string_view kActiveVersionKey{ "iot:open-access:session:active" };
 inline constexpr std::string_view kVersionPrefix{ "iot:open-access:session:version:" };
-inline constexpr std::string_view kCatalogRevisionKey{ "iot:open-access:catalog:revision" };
 
 inline std::string encode(std::string_view id, std::string_view name, std::string_view status, std::string_view expiresAtMs, std::string_view scopes, std::string_view deviceIds) {
     std::string result;
@@ -120,9 +119,6 @@ inline constexpr std::string_view kAuditBase{ "iot:channel:open-access:audit" };
 inline constexpr std::string_view kDeliveryResultBase{
     "iot:channel:open-access:delivery-result"
 };
-inline constexpr std::string_view kCatalogChangesBase{
-    "iot:channel:open-access:config-change"
-};
 inline constexpr std::string_view kSessionChangesBase{
     "iot:channel:open-access:session-change"
 };
@@ -137,10 +133,6 @@ inline std::string audit() {
 
 inline std::string deliveryResult() {
     return std::string(kDeliveryResultBase);
-}
-
-inline std::string catalogChanges(std::size_t workerIndex) {
-    return std::string(kCatalogChangesBase) + ":" + std::to_string(workerIndex);
 }
 
 inline std::string sessionChanges() {

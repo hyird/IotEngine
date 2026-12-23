@@ -29,7 +29,9 @@ inline constexpr std::size_t kMaximumIds = 1000;
 // link → link ids; protocol → protocol config ids; edge, edge-dtu, edge-logs →
 // edge node ids; edge-group → edge node group ids; alert → alert record ids;
 // alert-rule → alert rule ids; command → command operation ids; packet-debug →
-// device and link ids; gb28181 → GB28181 device ids; vpn → VPN network ids.
+// device and link ids; gb28181 → GB28181 device ids; vpn → VPN network ids;
+// sync → sync rule ids; delivery-target → whole scope, telemetry owners reload
+// which devices are subscribed.
 namespace topic {
 inline constexpr std::string_view kDevice{ "device" };
 inline constexpr std::string_view kDeviceGroup{ "device-group" };
@@ -52,6 +54,8 @@ inline constexpr std::string_view kCommand{ "command" };
 inline constexpr std::string_view kPacketDebug{ "packet-debug" };
 inline constexpr std::string_view kAuth{ "auth" };
 inline constexpr std::string_view kRuntimeConfig{ "runtime-config" };
+inline constexpr std::string_view kSync{ "sync" };
+inline constexpr std::string_view kDeliveryTarget{ "delivery-target" };
 } // namespace topic
 
 inline std::string joinIds(std::span<const std::string> ids) {
@@ -136,16 +140,12 @@ inline std::string sessionChannelPattern(const RedisChannelScope& scope) {
     return scope.name({ "live:session:*" });
 }
 
-inline std::string outboxNotifyChannel(const RedisChannelScope& scope) {
-    return scope.name({ "outbox:notify" });
-}
-
 inline std::string authRevokeChannel(const RedisChannelScope& scope) {
     return scope.name({ "auth:revoke" });
 }
 
 inline std::vector<std::string> allTopicChannels(const RedisChannelScope& scope) {
-    static constexpr std::array<std::string_view, 21> kTopics{
+    static constexpr std::array<std::string_view, 23> kTopics{
         topic::kDevice,
         topic::kDeviceGroup,
         topic::kDeviceState,
@@ -167,6 +167,8 @@ inline std::vector<std::string> allTopicChannels(const RedisChannelScope& scope)
         topic::kPacketDebug,
         topic::kAuth,
         topic::kRuntimeConfig,
+        topic::kSync,
+        topic::kDeliveryTarget,
     };
     std::vector<std::string> channels;
     channels.reserve(kTopics.size());

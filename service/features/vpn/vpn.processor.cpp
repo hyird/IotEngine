@@ -65,7 +65,8 @@ ruvia::task<std::optional<std::chrono::milliseconds>> VpnHubProcessor::nextDeadl
     if (snapshot.deadlineMs == 0) {
         co_return std::nullopt;
     }
-    co_return std::chrono::milliseconds(std::max(std::int64_t{ 0 }, snapshot.deadlineMs - snapshot.redisNowMs));
+    // 等待时长必须为正，已到期的期限立即重新认领。
+    co_return std::chrono::milliseconds(std::max(std::int64_t{ 1 }, snapshot.deadlineMs - snapshot.redisNowMs));
 }
 
 ruvia::task<void> VpnHubProcessor::executeDue(ruvia::web_worker_context& context, ruvia::stop_token stop) {

@@ -2,16 +2,16 @@
 
 namespace service::telemetry {
 
-void TelemetryIngestRuntime::start(const infra::WorkerLaunch& launch) {
-    // Recover deadlines and establish invalidation subscriptions before accepting claims.
+void TelemetryRuntime::start(const infra::WorkerLaunch& launch) {
+    // 扇出和对外动作先就绪，再打开信箱。
     tasks_.start(launch, [this](ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop, std::size_t index) {
         if (index == 0) {
-            return dispatcher_.timers.run(context, ready, stop);
+            return fanout_.maintain(context, ready, stop);
         }
         if (index == 1) {
-            return dispatcher_.maintain(context, ready, stop);
+            return owner_.react(context, ready, stop);
         }
-        return dispatcher_.consume(context, ready, stop);
+        return owner_.consume(context, ready, stop);
     });
 }
 

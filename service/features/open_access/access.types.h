@@ -59,13 +59,8 @@ struct DeviceCatalog final {
 
 using Catalog = std::map<std::string, DeviceCatalog, std::less<>>;
 
-// Worker 仅缓存有绑定的设备，用于跳过无订阅设备。不能用缓存决定授权或保存目标凭据。
+// 有启用的上报投递目标的设备，用于跳过无订阅设备；授权和目标凭据总是在投递时读库。
 using BoundDevices = std::set<std::string, std::less<>>;
-
-struct BindingIndex {
-    BoundDevices devices;
-    std::string revision;
-};
 
 } // namespace service::access::delivery
 

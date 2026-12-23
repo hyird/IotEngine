@@ -12,11 +12,11 @@
 namespace service::packet_log {
 
 struct Config final {
-    Level level = Level::Debug;
+    Level level = Level::Info;
     std::filesystem::path directory;
 };
 
-inline Level parseLevel(std::string_view value, Level fallback = Level::Debug) noexcept {
+inline Level parseLevel(std::string_view value, Level fallback = Level::Info) noexcept {
     std::string normalized(value);
     std::ranges::transform(normalized, normalized.begin(), [](unsigned char character) {
         return static_cast<char>(std::tolower(character));
@@ -46,7 +46,7 @@ inline Config fromEnv(const ruvia::env& env, const std::filesystem::path& runtim
     Config config;
     const auto directory = env.get("PACKET_LOG_DIRECTORY");
     config.directory = directory ? std::filesystem::path(*directory) : runtime / "logs";
-    config.level = parseLevel(env.get("PACKET_LOG_LEVEL").value_or("DEBUG"));
+    config.level = parseLevel(env.get("PACKET_LOG_LEVEL").value_or("INFO"));
     return config;
 }
 

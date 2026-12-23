@@ -19,7 +19,6 @@
 #include "service/infra/worker/uuid_v7.h"
 #include "service/modules/edge_node/edge_node.tables.entity.h"
 #include "service/modules/system/audit/audit.service.h"
-#include "service/modules/system/outbox/outbox.service.h"
 #include "service/modules/vpn/control.internal.h"
 #include "service/modules/vpn/desktop/config.service.h"
 #include "service/modules/vpn/network/network.internal.h"
@@ -129,7 +128,6 @@ ruvia::task<VpnDesktopConfig> VpnDesktopService::enroll(service::middleware::Req
         co_await insertSelectedEdges(tx, id, ids);
         co_return Enrollment{ std::move(id), true };
     });
-    co_await service::system::OutboxService::notifyCommitted(c);
     if (created) {
         co_await service::audit::recordSuccess(db(c), c.worker_state<service::common::UuidV7State>(), c.userId, "vpn.desktop.enroll", "vpn_peer", id);
     }
@@ -171,7 +169,6 @@ ruvia::task<VpnDesktopConfig> VpnDesktopService::updateSelection(service::middle
         touchBuilder.set(entities::VpnPeerEntity::column<"updated_at">().set_now()).where(ruvia::db_expr::column(entities::VpnPeerEntity::column_name<"id">()) == ruvia::db_expr::value(id).cast(ruvia::db_data_type::uuid));
         (void)co_await touchBuilder.execute();
     });
-    co_await service::system::OutboxService::notifyCommitted(c);
     co_await service::audit::recordSuccess(db(c), c.worker_state<service::common::UuidV7State>(), c.userId, "vpn.desktop.select", "vpn_peer", id);
     co_await reconcileHub(c);
     auto config = co_await VpnDesktopConfigService::config(c, id);
@@ -210,7 +207,6 @@ ruvia::task<void> VpnDesktopService::revoke(service::middleware::RequestContext&
         co_return Release::Started;
     });
     if (release == Release::Started) {
-        co_await service::system::OutboxService::notifyCommitted(c);
         co_await service::audit::recordSuccess(db(c), c.worker_state<service::common::UuidV7State>(), c.userId, "vpn.desktop.revoke", "vpn_peer", id);
     }
     (void)co_await redis(c).del(service::message::vpn::desktopSessionKey(id));

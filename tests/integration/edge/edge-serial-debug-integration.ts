@@ -109,7 +109,6 @@ try {
         'workers not ready'
     );
     await db`INSERT INTO edge_node(id,platform_id,imei,enrollment_status) VALUES(${node},${platform},${identity},'approved')`;
-    await redis.send('SET', [`iot:edge:auth:${identity}`, `${node}|approved`]);
     let sequence = 1n,
         epoch = 0n,
         eventSequence = 0;
@@ -445,7 +444,6 @@ try {
     release?.();
     channel.reset();
     socket?.close();
-    await redis.send('DEL', [`iot:edge:auth:${identity}`]);
     redis.close();
     await db.close();
 }

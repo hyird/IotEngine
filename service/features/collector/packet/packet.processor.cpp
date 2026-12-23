@@ -100,11 +100,18 @@ void CollectorPacketProcessor::ingressFailed(const IngressPacket& packet, std::s
 }
 
 void CollectorPacketProcessor::sending(const EgressLogContext& egress) const {
+    if (!captureBytes()) {
+        return;
+    }
     packet_log::write(packet_log::Level::Debug, "TX_BYTES", egressLogContext(egress), egress.debugPayload);
 }
 
 void CollectorPacketProcessor::sent(const EgressLogContext& egress, bool success) const {
-    packet_log::write(success ? packet_log::Level::Debug : packet_log::Level::Error, success ? "TX_SUCCESS" : "TX_FAILED", egressLogContext(egress), {}, success ? std::string_view{} : std::string_view("socket_write_failed"));
+    const auto level = success ? packet_log::Level::Debug : packet_log::Level::Error;
+    if (!packet_log::enabled(level)) {
+        return;
+    }
+    packet_log::write(level, success ? "TX_SUCCESS" : "TX_FAILED", egressLogContext(egress), {}, success ? std::string_view{} : std::string_view("socket_write_failed"));
 }
 
 void CollectorPacketProcessor::protocolClosed(const ProtocolAction& action) const {
@@ -132,6 +139,9 @@ void CollectorPacketProcessor::commandCompleted(const ProtocolAction& action, co
 }
 
 void CollectorPacketProcessor::deadlineFired(std::string_view connectionId, std::uint64_t token) const {
+    if (!captureBytes()) {
+        return;
+    }
     ProtocolAction diagnostic;
     diagnostic.connectionId = connectionId;
     const auto reason = std::to_string(token);

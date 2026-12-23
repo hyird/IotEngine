@@ -18,7 +18,6 @@
 #include "service/common/types/uuid.h"
 #include "service/common/worker/identity.h"
 #include "service/features/live/live.processor.h"
-#include "service/features/messaging/messaging.processor.h"
 #include "service/features/open_access/access.entity.h"
 #include "service/features/open_access/access_audit.h"
 #include "service/infra/redis/commands.h"
@@ -95,18 +94,14 @@ ruvia::task<void> ensure(ruvia::web_worker_context& context) {
     co_await refresh(context, true);
 }
 
-ruvia::task<void> applyChanges(ruvia::web_worker_context& context, std::string_view receiptConsumer, const std::vector<message::StreamMessage>& messages) {
-    const auto eventIds = service::messaging::idempotency::eventIds(messages);
-    const auto pendingIds = co_await service::messaging::idempotency::pending(context, receiptConsumer, eventIds);
-    const bool changed = std::ranges::any_of(messages, [&pendingIds](const message::StreamMessage& message) {
+ruvia::task<void> applyChanges(ruvia::web_worker_context& context, const std::vector<message::StreamMessage>& messages) {
+    const bool changed = std::ranges::any_of(messages, [](const message::StreamMessage& message) {
         const auto aggregate = message.get("aggregate");
-        return service::messaging::idempotency::shouldProcess(message, pendingIds) &&
-            (aggregate == "access_key" || aggregate == "device");
+        return aggregate == "access_key" || aggregate == "device";
     });
     if (changed) {
         co_await refresh(context);
     }
-    co_await service::messaging::idempotency::markProcessed(context, receiptConsumer, eventIds);
 }
 } // namespace session
 

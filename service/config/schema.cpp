@@ -4,7 +4,6 @@
 #include <utility>
 
 #include "service/config/migrations/0001_initial/acquisition.h"
-#include "service/config/migrations/0001_initial/acquisition_epoch.h"
 #include "service/config/migrations/0001_initial/alerts.h"
 #include "service/config/migrations/0001_initial/bindings.h"
 #include "service/config/migrations/0001_initial/command.h"
@@ -48,9 +47,8 @@ ruvia::db_migration initialMigration() {
     sql.append(kVpn);
     sql.append(kBindings);
     appendExternalIo(sql);
-    appendAcquisitionEpoch(sql);
     sql.append(kDebugExpiry);
-    appendLive(sql);
+    sql.append(kLive);
     sql.append("END;\n$initial$;");
     return ruvia::db_migration({ .id_ = "0001_initial", .sql_ = std::move(sql) });
 }

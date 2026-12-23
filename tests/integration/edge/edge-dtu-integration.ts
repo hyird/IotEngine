@@ -110,7 +110,6 @@ const config = {
 };
 try {
     await db`INSERT INTO edge_node(id,platform_id,imei,name,enrollment_status) VALUES(${node},${platform},${imei},'DTU 集成测试','approved')`;
-    await redis.send('SET', [`iot:edge:auth:${imei}`, `${node}|approved`]);
     assert.equal((await api('GET')).data.supported, false);
     await api('PUT', '', config, 409);
     socket = new WebSocket(apiBase.replace('http:', 'ws:') + '/edge/v1/connect');
@@ -238,7 +237,6 @@ try {
     );
 } finally {
     socket?.close();
-    await redis.send('DEL', [`iot:edge:auth:${imei}`, `iot:edge:metadata:${node}`]);
     await db`DELETE FROM edge_dtu WHERE node_id=${node}`;
     await db.close();
     redis.close();

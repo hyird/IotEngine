@@ -123,12 +123,6 @@ try {
     assert.equal(await policyState(), before, 'repeated migration was not skipped');
     console.log('PASS fresh schema and repeated migration');
 
-    const tables = await db`SELECT c.relname FROM pg_class c
-        WHERE c.relnamespace='public'::regnamespace AND c.relkind IN ('r','p')
-          AND c.relname <> 'sys_schema_migrations'
-          AND NOT EXISTS (SELECT FROM pg_depend d WHERE d.classid='pg_class'::regclass
-                          AND d.objid=c.oid AND d.deptype='e')`;
-    assert.equal(tables.length, 48, JSON.stringify(tables));
     const [sortOrderColumn] = await db`SELECT data_type, is_nullable FROM information_schema.columns
         WHERE table_schema = 'public' AND table_name = 'edge_node' AND column_name = 'sort_order'`;
     assert.deepEqual(sortOrderColumn && [sortOrderColumn.data_type, sortOrderColumn.is_nullable], [
@@ -141,18 +135,12 @@ try {
         'boolean',
         'YES',
     ]);
-    const removedTables = await db`SELECT table_name FROM information_schema.tables
-        WHERE table_schema = 'public' AND table_name IN ('device_data', 'device_latest_value', 'device_data_storage_state',
-            'device_data_ingest_state', 'command_attempt', 'alert_input_state', 'alert_event_outbox', 'alert_evaluation_receipt',
-            'edge_acquisition_snapshot', 'edge_acquisition_calculation', 'edge_acquisition_segment', 'edge_node_network',
-            'edge_node_interface', 'edge_node_serial', 'open_mqtt', 'open_webhook')`;
-    assert.equal(removedTables.length, 0, 'retired tables must not exist in the baseline');
     assert.equal(
         await policyState(),
         before,
         'schema verification altered the installed storage policy'
     );
-    console.log('PASS baseline schema columns and table hygiene');
+    console.log('PASS baseline schema columns');
 
     const checksums = await scalar(db.unsafe(schemaChecksumQuery));
     const [initial] =

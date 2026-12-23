@@ -22,7 +22,6 @@
 
 #include "service/common/database/advisory_lock.h"
 #include "service/common/http/http.h"
-#include "service/common/sync/sync.port.h"
 #include "service/common/telemetry/derived_point.h"
 #include "service/common/telemetry/latest.message.h"
 #include "service/common/telemetry/telemetry.port.h"
@@ -47,7 +46,6 @@ namespace {
 
 using Type = ruvia::db_data_type;
 using Rule = entities::DataSyncRuleEntity;
-using State = entities::DataSyncStateEntity;
 using Device = service::device::entities::DeviceEntity;
 
 struct NormalizedRule {
@@ -148,7 +146,7 @@ ruvia::task<std::vector<std::string>> pointNames(service::middleware::RequestCon
     for (std::size_t index = 0; index < points.size(); ++index) {
         const auto& id = points[index].second;
         const auto* point = snapshots[index] ? snapshots[index]->find(id) : nullptr;
-        names.push_back(point ? point->name() : id);
+        names.emplace_back(point ? point->name() : id);
     }
     co_return names;
 }
@@ -214,12 +212,6 @@ ruvia::task<std::pair<std::string, std::string>> requireRule(service::middleware
         service::common::fail(kSyncRuleMissing, "同步规则不存在", 404);
     }
     co_return std::pair{ std::move(*rule).take<"source_device_id">(), std::move(*rule).take<"target_device_id">() };
-}
-
-ruvia::task<void> clearState(ruvia::db_transaction& transaction, std::string_view id) {
-    auto removal = transaction.repository<State>().delete_builder();
-    removal.where(State::column<"rule_id">().to_expr() == ruvia::db_expr::value(id).cast(Type::uuid));
-    (void)co_await removal.execute();
 }
 
 ruvia::task<void> ensureConsistent(ruvia::db_transaction& transaction, const NormalizedRule& rule, std::optional<std::string_view> excluded) {
@@ -294,9 +286,8 @@ auto rulePageQuery(service::middleware::RequestContext& c, const service::device
     const auto timestamp = [](const ruvia::db_expr& value) {
         return ruvia::db_expr::call("iot_utc_timestamp", { value });
     };
-    builder.select({ { "id", Rule::column<"id">("r").to_expr().cast(Type::text) }, Rule::column<"name">("r").select(), { "source_device_id", Rule::column<"source_device_id">("r").to_expr().cast(Type::text) }, Device::column<"name">("sd").as("source_device_name"), Rule::column<"source_point_id">("r").select(), { "target_device_id", Rule::column<"target_device_id">("r").to_expr().cast(Type::text) }, Device::column<"name">("td").as("target_device_name"), Rule::column<"target_point_id">("r").select(), Rule::column<"expression">("r").select(), Rule::column<"deadband">("r").select(), { "status", Rule::column<"status">("r").to_expr().cast(Type::text) }, { "created_at", timestamp(Rule::column<"created_at">("r").to_expr()) }, { "updated_at", timestamp(Rule::column<"updated_at">("r").to_expr()) }, State::column<"source_value">("st").select(), State::column<"target_value">("st").select(), State::column<"observed_at_ms">("st").select(), { "synced_at", timestamp(State::column<"synced_at">("st").to_expr()) }, State::column<"status">("st").as("sync_status"), State::column<"error">("st").as("sync_error"), { "command_id", State::column<"command_id">("st").to_expr().cast(Type::text) }, Operation::column<"status">("co").as("command_status"), Operation::column<"reason">("co").as("command_reason"), { "total", ruvia::db_expr::count().over(ruvia::db_window_options{}) }, Rule::column<"lower_limit">("r").select(), Rule::column<"upper_limit">("r").select(), State::column<"clamped">("st").select() })
-        .join<State>(ruvia::db_join_type::left, "st", State::column<"rule_id">("st") == Rule::column<"id">("r"))
-        .join<Operation>(ruvia::db_join_type::left, "co", Operation::column<"id">("co") == State::column<"command_id">("st"));
+    builder.select({ { "id", Rule::column<"id">("r").to_expr().cast(Type::text) }, Rule::column<"name">("r").select(), { "source_device_id", Rule::column<"source_device_id">("r").to_expr().cast(Type::text) }, Device::column<"name">("sd").as("source_device_name"), Rule::column<"source_point_id">("r").select(), { "target_device_id", Rule::column<"target_device_id">("r").to_expr().cast(Type::text) }, Device::column<"name">("td").as("target_device_name"), Rule::column<"target_point_id">("r").select(), Rule::column<"expression">("r").select(), Rule::column<"deadband">("r").select(), { "status", Rule::column<"status">("r").to_expr().cast(Type::text) }, { "created_at", timestamp(Rule::column<"created_at">("r").to_expr()) }, { "updated_at", timestamp(Rule::column<"updated_at">("r").to_expr()) }, Rule::column<"synced_source">("r").select(), Rule::column<"synced_target">("r").select(), { "synced_at", timestamp(Rule::column<"synced_at">("r").to_expr()) }, Rule::column<"synced_status">("r").select(), Rule::column<"synced_error">("r").select(), { "command_id", Rule::column<"synced_command_id">("r").to_expr().cast(Type::text) }, Operation::column<"status">("co").as("command_status"), Operation::column<"reason">("co").as("command_reason"), { "total", ruvia::db_expr::count().over(ruvia::db_window_options{}) }, Rule::column<"lower_limit">("r").select(), Rule::column<"upper_limit">("r").select(), Rule::column<"synced_clamped">("r").select() })
+        .join<Operation>(ruvia::db_join_type::left, "co", Operation::column<"id">("co") == Rule::column<"synced_command_id">("r"));
     visibleRules(builder, actor, aclActor, parameters);
     builder.order_by(Rule::column<"created_at">("r").desc())
         .add_order_by(Rule::column<"id">("r").desc())
@@ -353,23 +344,20 @@ ruvia::task<SyncRulePageDto> SyncRuleService::list(service::middleware::RequestC
             .set<"status">(row.get<"status">())
             .set<"createdAt">(row.get<"created_at">())
             .set<"updatedAt">(row.get<"updated_at">())
-            .set<"syncStatus">(row.has_value<"sync_status">() ? std::string_view(row.get<"sync_status">()) : "IDLE")
-            .set<"syncError">(row.has_value<"sync_error">() ? std::string_view(row.get<"sync_error">()) : "")
-            .set<"clamped">(row.has_value<"clamped">() && row.get<"clamped">());
+            .set<"syncStatus">(row.get<"synced_status">())
+            .set<"syncError">(row.get<"synced_error">())
+            .set<"clamped">(row.get<"synced_clamped">());
         if (row.has_value<"lower_limit">()) {
             item.set<"lowerLimit">(row.get<"lower_limit">());
         }
         if (row.has_value<"upper_limit">()) {
             item.set<"upperLimit">(row.get<"upper_limit">());
         }
-        if (row.has_value<"source_value">()) {
-            item.set<"lastSourceValue">(row.get<"source_value">());
+        if (row.has_value<"synced_source">()) {
+            item.set<"lastSourceValue">(row.get<"synced_source">());
         }
-        if (row.has_value<"target_value">()) {
-            item.set<"lastTargetValue">(row.get<"target_value">());
-        }
-        if (row.has_value<"observed_at_ms">() && row.get<"observed_at_ms">() > 0) {
-            item.set<"lastObservedAt">(service::common::utcTimestampFromMilliseconds(row.get<"observed_at_ms">()));
+        if (row.has_value<"synced_target">()) {
+            item.set<"lastTargetValue">(row.get<"synced_target">());
         }
         if (row.has_value<"synced_at">()) {
             item.set<"lastSyncedAt">(row.get<"synced_at">());
@@ -437,8 +425,6 @@ ruvia::task<void> SyncRuleService::create(service::middleware::RequestContext& c
             id
         );
     });
-    co_await service::common::requirePort<service::common::SyncControlPort>(c, "Sync control port is not registered")
-        .refresh(service::common::connectionContext(c));
 }
 
 ruvia::task<void> SyncRuleService::update(service::middleware::RequestContext& c, std::string_view id, const SyncRuleInput& input) {
@@ -461,16 +447,21 @@ ruvia::task<void> SyncRuleService::update(service::middleware::RequestContext& c
             .set(Rule::column<"lower_limit">().set(limitValue(rule.lowerLimit)))
             .set(Rule::column<"upper_limit">().set(limitValue(rule.upperLimit)))
             .set(Rule::column<"status">().set(ruvia::db_expr::value(rule.status).cast({ .custom_name_ = "status_enum" })))
+            // 规则变更后重新比较，首个有效样本即下发。
+            .set(Rule::column<"synced_source">().set(ruvia::db_expr::null().cast(Type::text)))
+            .set(Rule::column<"synced_target">().set(ruvia::db_expr::null().cast(Type::text)))
+            .set(Rule::column<"synced_status">().set("IDLE"))
+            .set(Rule::column<"synced_error">().set(""))
+            .set(Rule::column<"synced_clamped">().set(false))
+            .set(Rule::column<"synced_command_id">().set(ruvia::db_expr::null().cast(Type::uuid)))
+            .set(Rule::column<"synced_at">().set(ruvia::db_expr::null().cast(Type::timestamp_tz)))
             .set(Rule::column<"updated_at">().set_now())
             .and_where(Rule::column<"id">().to_expr() == ruvia::db_expr::value(id).cast(Type::uuid))
             .and_where(Rule::column<"deleted_at">().is_null());
         if ((co_await updateBuilder.execute()).affected_rows() == 0) {
             service::common::fail(kSyncRuleMissing, "同步规则不存在", 404);
         }
-        co_await clearState(transaction, id);
     });
-    co_await service::common::requirePort<service::common::SyncControlPort>(c, "Sync control port is not registered")
-        .refresh(service::common::connectionContext(c));
 }
 
 ruvia::task<void> SyncRuleService::remove(service::middleware::RequestContext& c, std::string_view id) {
@@ -488,10 +479,7 @@ ruvia::task<void> SyncRuleService::remove(service::middleware::RequestContext& c
         if ((co_await removal.execute()).affected_rows() == 0) {
             service::common::fail(kSyncRuleMissing, "同步规则不存在", 404);
         }
-        co_await clearState(transaction, id);
     });
-    co_await service::common::requirePort<service::common::SyncControlPort>(c, "Sync control port is not registered")
-        .refresh(service::common::connectionContext(c));
 }
 
 } // namespace service::sync

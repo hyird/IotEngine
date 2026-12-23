@@ -20,7 +20,7 @@
 #include "service/features/command/command.entity.h"
 #include "service/features/command/command_events.h"
 #include "service/features/edge/session/session.processor.h"
-#include "service/features/live/live.processor.h"
+#include "service/infra/database/commit.h"
 #include "service/infra/redis/commands.h"
 #include "service/modules/command/command.tables.entity.h"
 #include "service/utils/hex.h"
@@ -199,24 +199,20 @@ ruvia::task<void> persistDispatchOutcomes(ruvia::web_worker_context& context, co
             unpublishedOpIds.push_back(outcome.id);
         }
     }
-    if (unpublishedOpIds.empty()) {
-        auto outcomeBuilder = outcomeOperationsUpdate(db(context).repository<Operation>(), outcomes);
-        (void)co_await outcomeBuilder.execute();
-    } else {
-        co_await db(context).in_transaction([&](ruvia::db_transaction& update) -> ruvia::task<void> {
-            auto outcomeBuilder = outcomeOperationsUpdate(update.repository<Operation>(), outcomes);
-            // 只为本次确实改变了状态的命令写终态事件。
-            outcomeBuilder.returning({ { "id", Operation::column<"id">("o").to_expr().cast(Type::text) } });
-            const auto changed = co_await outcomeBuilder.get_scalars<std::string>();
-            std::erase_if(unpublishedOpIds, [&changed](std::string_view id) {
-                return std::ranges::find(changed, id) == changed.end();
-            });
-            if (!unpublishedOpIds.empty()) {
-                co_await appendUpdatedEvents(update, context.worker_state<common::UuidV7State>(), unpublishedOpIds);
-            }
+    co_await db(context).in_transaction([&](ruvia::db_transaction& update) -> ruvia::task<void> {
+        (void)co_await update.query(infra::database::kDeferFlush);
+        auto outcomeBuilder = outcomeOperationsUpdate(update.repository<Operation>(), outcomes);
+        // 只为本次确实改变了状态的命令写终态事件。
+        outcomeBuilder.returning({ { "id", Operation::column<"id">("o").to_expr().cast(Type::text) } });
+        const auto changed = co_await outcomeBuilder.get_scalars<std::string>();
+        std::erase_if(unpublishedOpIds, [&changed](std::string_view id) {
+            return std::ranges::find(changed, id) == changed.end();
         });
-    }
-    co_await service::live::notifyOutboxIfWorker(context);
+        if (!unpublishedOpIds.empty()) {
+            co_await appendUpdatedEvents(update, context.worker_state<common::UuidV7State>(), unpublishedOpIds);
+        }
+    });
+    co_await infra::database::flushCommitted(db(context));
     for (const auto& outcomeItem : outcomes) {
         if (outcomeItem.published && !outcomeItem.nodeId.empty()) {
             co_await edge::dispatch::notifyNode(redis(context), context.worker_state<std::optional<common::WorkerIdentity>>().value().channels, outcomeItem.nodeId);
@@ -225,19 +221,15 @@ ruvia::task<void> persistDispatchOutcomes(ruvia::web_worker_context& context, co
 }
 
 ruvia::task<void> expireOverdue(ruvia::web_worker_context& context) {
-    const bool changed = co_await db(context).in_transaction([&context](ruvia::db_transaction& expiry) -> ruvia::task<bool> {
+    co_await db(context).in_transaction([&context](ruvia::db_transaction& expiry) -> ruvia::task<void> {
         auto overdueBuilder = overdueOperationsUpdate(expiry);
         auto expired = co_await overdueBuilder.get_scalars<std::string>();
         if (expired.empty()) {
-            co_return false;
+            co_return;
         }
         const std::vector<std::string_view> expiredIds(expired.begin(), expired.end());
         co_await appendUpdatedEvents(expiry, context.worker_state<common::UuidV7State>(), expiredIds);
-        co_return true;
     });
-    if (changed) {
-        co_await service::live::notifyOutboxIfWorker(context);
-    }
 }
 
 auto dispatchDelayQuery(ruvia::web_worker_context& context) {
@@ -310,10 +302,13 @@ ruvia::task<bool> CommandDispatcher::enqueue(const ruvia::redis_executor& redis,
 // Claim is committed BEFORE touching the physical delivery path. A crashed or ambiguous
 // attempt is never replayed automatically: old EdgeNode cannot promise durable deduplication.
 ruvia::task<std::optional<std::chrono::milliseconds>> CommandDispatcher::dispatch(ruvia::web_worker_context& context) {
-    auto claim = claimCommandsQuery(db(context).repository<Operation>());
-    const auto claimed = co_await claim.get_many<persistence::ClaimedCommand>();
+    const auto claimed = co_await db(context).in_transaction([](ruvia::db_transaction& transaction) -> ruvia::task<ClaimedCommands> {
+        (void)co_await transaction.query(infra::database::kDeferFlush);
+        auto claim = claimCommandsQuery(transaction.repository<Operation>());
+        co_return co_await claim.get_many<persistence::ClaimedCommand>();
+    });
     if (!claimed.empty()) {
-        co_await service::live::notifyOutboxIfWorker(context);
+        co_await infra::database::flushCommitted(db(context));
         const auto outcomes = co_await deliverClaimedCommands(context, claimed);
         co_await persistDispatchOutcomes(context, outcomes);
     }

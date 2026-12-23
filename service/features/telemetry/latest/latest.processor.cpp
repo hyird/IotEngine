@@ -1,9 +1,7 @@
 #include "service/features/telemetry/latest/latest.processor.h"
 
 #include <algorithm>
-#include <limits>
 #include <stdexcept>
-#include <tuple>
 
 #include <ruvia/db_installer.h>
 #include <ruvia/db_pg_query.h>
@@ -21,7 +19,6 @@ namespace {
 using message::telemetry::LatestPoint;
 using message::telemetry::LiveBatch;
 using message::telemetry::LiveDevice;
-using message::telemetry::LiveReading;
 using Device = service::device::entities::DeviceEntity;
 using Source = service::device::entities::ExternalIoSourceEntity;
 using Type = ruvia::db_data_type;
@@ -185,19 +182,7 @@ void appendDirectory(LiveDevice& device, std::string_view protocol, std::string_
     }
 }
 
-template <typename Sample>
-void readAttributes(LiveReading& reading, const Sample& sample) {
-    reading.exactText = text(sample.template get<"value_text">());
-    reading.name = text(sample.template get<"name">());
-    reading.unit = text(sample.template get<"unit">());
-    reading.dataType = text(sample.template get<"dataType">());
-    reading.visible = sample.template get<"visible">().value_or(true);
-    const auto& quality = sample.template get<"quality">();
-    reading.quality = quality ? quality->view() : reading.value.is_null() ? "missing"
-                                                                          : "good";
-}
-
-std::shared_ptr<LiveDevice> decode(const persistence::LiveCheckpoint& row) {
+std::shared_ptr<LiveDevice> decode(const persistence::LiveDirectory& row, const DeviceState* state) {
     auto device = std::make_shared<LiveDevice>();
     if (row.get<"protocol">() != "ExternalIO") {
         appendDirectory(*device, row.get<"protocol">(), row.get<"config">());
@@ -209,44 +194,33 @@ std::shared_ptr<LiveDevice> decode(const persistence::LiveCheckpoint& row) {
     if (row.has_value<"derived_config">()) {
         appendDirectory(*device, {}, row.get<"derived_config">());
     }
-    if (!row.has_value<"points">()) {
+    if (!state) {
         return device;
     }
-    device->lastReportAtMs = row.get<"last_report_at_ms">();
-    device->onlineUntilMs = row.get<"online_until_ms">();
-    auto points = ruvia::parse_json<ruvia::model_map<persistence::CheckpointPoint>>(row.get<"points">()).value();
+    device->lastReportAtMs = state->reported;
+    device->onlineUntilMs = state->until;
     for (auto& point : device->points) {
-        auto* stored = points.find(point.id);
-        if (!stored) {
-            continue;
+        if (const auto found = state->points.find(point.id); found != state->points.end()) {
+            point.reading = found->second;
         }
-        auto reading = std::make_shared<LiveReading>();
-        reading->at = stored->get<"at">();
-        reading->recordId = std::move(*stored).take<"id">().take_string();
-        reading->sequence = std::move(*stored).take<"seq">().take_string();
-        reading->source = text(stored->get<"source">());
-        if (auto value = std::move(*stored).take<"value">()) {
-            reading->value = std::move(*value).take_owned();
-        }
-        readAttributes(*reading, *stored);
-        point.reading = std::move(reading);
     }
     return device;
 }
 
-bool newer(const LiveReading& incoming, const std::shared_ptr<const LiveReading>& current) {
-    return !current || std::tie(incoming.at, incoming.sequence, incoming.recordId) > std::tie(current->at, current->sequence, current->recordId);
+void advance(Reading& current, const Reading& incoming) {
+    if (!current || newer(*incoming.frame, *current.frame)) {
+        current = incoming;
+    }
 }
 
-void selectCheckpoints(ruvia::db_query_builder<Device>& query, const std::vector<ruvia::uuid>& ids) {
+void selectDirectories(ruvia::db_query_builder<Device>& query, const std::vector<ruvia::uuid>& ids) {
     using Model = service::protocol::entities::ProtocolConfigEntity;
-    using State = service::device::entities::TelemetryStateEntity;
     using Binding = service::device::entities::ExternalIoBindingEntity;
     ruvia::db_query bindings;
     bindings.select(ruvia::db_expr::call("jsonb_object_agg", { Binding::column<"point_id">("b").to_expr(), Binding::column<"kind">("b").to_expr() }))
         .from(Binding::table_name(), "b")
         .where(Binding::column<"device_id">("b") == Source::column<"device_id">("s"));
-    query.select({ { "id", Device::column<"id">("d").to_expr().cast(Type::text) }, Model::column<"protocol">("p").select(), { "config", Model::column<"config">("p").to_expr().cast(Type::text) }, { "io_config", Model::column<"config">("io").to_expr().cast(Type::text) }, { "derived_config", Source::column<"derived_config">("s").to_expr().cast(Type::text) }, { "bindings", ruvia::db_expr::subquery(bindings).cast(Type::text) }, { "points", State::column<"points">("t").to_expr().cast(Type::text) }, State::column<"last_report_at_ms">("t").select(), State::column<"online_until_ms">("t").select() }).join<Model>(ruvia::db_join_type::inner, "p", Model::column<"id">("p") == Device::column<"protocol_config_id">("d")).join<Source>(ruvia::db_join_type::left, "s", Source::column<"device_id">("s") == Device::column<"id">("d")).join<Model>(ruvia::db_join_type::left, "io", Model::column<"id">("io") == Source::column<"protocol_config_id">("s")).join<State>(ruvia::db_join_type::left, "t", State::column<"device_id">("t") == Device::column<"id">("d")).where(Device::column<"deleted_at">("d").is_null() && Device::column<"id">("d").in(ids));
+    query.select({ { "id", Device::column<"id">("d").to_expr().cast(Type::text) }, Model::column<"protocol">("p").select(), { "config", Model::column<"config">("p").to_expr().cast(Type::text) }, { "io_config", Model::column<"config">("io").to_expr().cast(Type::text) }, { "derived_config", Source::column<"derived_config">("s").to_expr().cast(Type::text) }, { "bindings", ruvia::db_expr::subquery(bindings).cast(Type::text) } }).join<Model>(ruvia::db_join_type::inner, "p", Model::column<"id">("p") == Device::column<"protocol_config_id">("d")).join<Source>(ruvia::db_join_type::left, "s", Source::column<"device_id">("s") == Device::column<"id">("d")).join<Model>(ruvia::db_join_type::left, "io", Model::column<"id">("io") == Source::column<"protocol_config_id">("s")).where(Device::column<"deleted_at">("d").is_null() && Device::column<"id">("d").in(ids));
 }
 } // namespace
 
@@ -370,45 +344,20 @@ void LiveView::invalidate(std::span<const std::string> ids) {
     }
 }
 
-LiveDelta makeDelta(const contract::Observation& observation) {
-    const auto& input = observation.input;
-    LiveDelta result;
-    result.deviceId = input.deviceId;
-    if (input.source != "derived") {
-        const auto max = (std::numeric_limits<std::int64_t>::max)();
-        result.lastReportAtMs = input.observedAtMs;
-        result.onlineUntilMs = input.observedAtMs > max - input.onlineWindowMs ? max : input.observedAtMs + input.onlineWindowMs;
-    }
-    const auto& points = observation.report.get<"values">();
-    result.points.reserve(points.size());
-    for (const auto& entry : points) {
-        auto reading = std::make_shared<LiveReading>();
-        reading->at = input.observedAtMs;
-        reading->sequence = input.sequence;
-        reading->recordId = input.acquisitionId;
-        reading->source = input.source;
-        if (const auto& value = entry.value_.get<"value">()) {
-            reading->value = value->clone();
-        }
-        readAttributes(*reading, entry.value_);
-        result.points.emplace_back(entry.key_.view(), std::move(reading));
-    }
-    return result;
-}
-
 void LiveView::update(std::span<const LiveDelta> deltas) {
     if (slots_.empty()) {
         return;
     }
     for (const auto& delta : deltas) {
-        const auto it = slots_.find(delta.deviceId);
+        const auto& layout = delta.frame->layout->points;
+        const auto it = slots_.find(delta.frame->deviceId);
         if (it == slots_.end()) {
             continue;
         }
         auto& current = it->second.current;
         if (!current) {
             // 先注册再查库，查询期间不能丢掉增量。每个点只保留一个获胜版本，
-            // 在检查点返回时按当前授权目录合并；不因连续上报反复废弃首个快照。
+            // 在快照返回时按当前授权目录合并；不因连续上报反复废弃首个快照。
             auto& pending = it->second.pending;
             if (!pending) {
                 pending = std::make_unique<Pending>();
@@ -417,11 +366,8 @@ void LiveView::update(std::span<const LiveDelta> deltas) {
                 pending->lastReportAtMs = delta.lastReportAtMs;
                 pending->onlineUntilMs = delta.onlineUntilMs;
             }
-            for (const auto& [id, reading] : delta.points) {
-                auto& prior = pending->points[id];
-                if (newer(*reading, prior)) {
-                    prior = reading;
-                }
+            for (std::uint32_t ordinal = 0; ordinal < layout.size(); ++ordinal) {
+                advance(pending->points[std::string(layout[ordinal].get<"id">().view())], { delta.frame, ordinal });
             }
             continue;
         }
@@ -438,15 +384,15 @@ void LiveView::update(std::span<const LiveDelta> deltas) {
             device.onlineUntilMs = delta.onlineUntilMs;
             schedule(it, delta.onlineUntilMs);
         }
-        for (const auto& [id, reading] : delta.points) {
-            const auto found = current->positions.find(id);
+        for (std::uint32_t ordinal = 0; ordinal < layout.size(); ++ordinal) {
+            const auto found = current->positions.find(layout[ordinal].get<"id">().view());
             if (found == current->positions.end()) {
                 continue;
             }
             const auto index = found->second;
-            const auto& old = current->points[index].reading;
-            if (newer(*reading, old)) {
-                write().points[index].reading = reading;
+            const auto& prior = current->points[index].reading;
+            if (!prior || newer(*delta.frame, *prior.frame)) {
+                write().points[index].reading = Reading{ delta.frame, ordinal };
             }
         }
     }
@@ -457,31 +403,27 @@ LiveView::Snapshot LiveView::cached(std::string_view id) const {
     return it == slots_.end() ? nullptr : it->second.current;
 }
 
-LiveView::Snapshot LiveView::restore(const persistence::LiveCheckpoint& row, std::uint64_t started, std::int64_t nowMs) {
+LiveView::Snapshot LiveView::restore(const persistence::LiveDirectory& row, const DeviceState* state, std::uint64_t started, std::int64_t nowMs) {
     const auto it = slots_.find(row.get<"id">());
     if (it == slots_.end()) {
-        return decode(row);
+        return decode(row, state);
     }
     auto& current = it->second.current;
     if (current) {
         return current;
     }
     if (started < it->second.invalidated) {
-        return decode(row);
+        return decode(row, state);
     }
-    current = decode(row);
+    current = decode(row, state);
     if (auto pending = std::move(it->second.pending)) {
         if (pending->lastReportAtMs > 0 && pending->lastReportAtMs >= current->lastReportAtMs) {
             current->lastReportAtMs = pending->lastReportAtMs;
             current->onlineUntilMs = pending->onlineUntilMs;
         }
-        for (auto& [id, reading] : pending->points) {
-            const auto found = current->positions.find(id);
-            if (found != current->positions.end()) {
-                auto& prior = current->points[found->second].reading;
-                if (newer(*reading, prior)) {
-                    prior = std::move(reading);
-                }
+        for (const auto& [id, reading] : pending->points) {
+            if (const auto found = current->positions.find(id); found != current->positions.end()) {
+                advance(current->points[found->second].reading, reading);
             }
         }
     }
@@ -491,7 +433,7 @@ LiveView::Snapshot LiveView::restore(const persistence::LiveCheckpoint& row, std
     return current;
 }
 
-ruvia::task<LiveBatch> LiveView::read(ruvia::db_executor database, std::span<const std::string_view> ids) {
+ruvia::task<LiveBatch> LiveView::read(ruvia::db_executor database, LayoutCache& layouts, std::span<const std::string_view> ids) {
     LiveBatch result;
     result.reserve(ids.size());
     // PG 返回规范小写 UUID；调用方传入的同一 ID 可能有不同大小写。
@@ -515,12 +457,23 @@ ruvia::task<LiveBatch> LiveView::read(ruvia::db_executor database, std::span<con
             batch.push_back(cursor++->first);
         } while (cursor != missing.end() && batch.size() < batchSize);
         auto query = database.repository<Device>().query_builder("d");
-        selectCheckpoints(query, batch);
+        selectDirectories(query, batch);
         const auto started = generation_;
-        const auto rows = co_await query.get_many<persistence::LiveCheckpoint>();
+        const auto rows = co_await query.get_many<persistence::LiveDirectory>();
+        std::vector<std::string_view> found;
+        found.reserve(rows.size());
+        for (const auto& row : rows) {
+            found.push_back(row.get<"id">());
+        }
+        if (found.empty()) {
+            continue;
+        }
+        // 库中状态随每次提交可完整恢复；查询期间的新提交已作为增量记入 pending。
+        const auto states = co_await loadStates(database, layouts, found, Restore::View);
         const auto now = message::utcNowMilliseconds();
         for (const auto& row : rows) {
-            missing.at(ruvia::uuid{ row.get<"id">() }) = restore(row, started, now);
+            const auto state = states.find(row.get<"id">());
+            missing.at(ruvia::uuid{ row.get<"id">() }) = restore(row, state == states.end() ? nullptr : &state->second, started, now);
         }
     }
     for (std::size_t i = 0; i < ids.size(); ++i) {
@@ -531,16 +484,19 @@ ruvia::task<LiveBatch> LiveView::read(ruvia::db_executor database, std::span<con
     co_return result;
 }
 
+namespace {
+
+template <typename Context>
+ruvia::task<LiveBatch> readView(Context& context, std::span<const std::string_view> ids) {
+    return context.template worker_state<LiveView>().read(ruvia::db(context), context.template worker_state<LayoutCache>(), ids);
+}
+
+ruvia::task<LiveBatch> readRequest(ruvia::context& context, std::span<const std::string_view> ids) {
+    return readView(context, ids);
+}
+
 std::unique_ptr<common::LiveSubscription> subscribe(ruvia::context& context) {
     return context.worker_state<LiveView>().subscribe();
-}
-
-ruvia::task<LiveBatch> readLive(ruvia::context& context, std::span<const std::string_view> ids) {
-    return context.worker_state<LiveView>().read(ruvia::db(context), ids);
-}
-
-ruvia::task<LiveBatch> readLive(ruvia::web_worker_context& context, std::span<const std::string_view> ids) {
-    return context.worker_state<LiveView>().read(ruvia::db(context), ids);
 }
 
 ruvia::task<void> projectDevice(ruvia::context& context, std::string_view id) {
@@ -561,6 +517,22 @@ ruvia::task<void> projectProtocol(ruvia::context& context, std::string_view id) 
         context.worker_state<LiveView>().invalidate(ids);
         co_await publishRealtimeChange(ruvia::redis(context), context.worker_state<std::optional<common::WorkerIdentity>>().value().channels, ids);
     }
+}
+
+ruvia::task<void> eraseLive(ruvia::context& context, std::string_view id) {
+    const std::string ids[]{ std::string(id) };
+    context.worker_state<LiveView>().invalidate(ids);
+    co_await eraseDevice(ruvia::redis(context), context.worker_state<std::optional<common::WorkerIdentity>>().value().channels, id);
+}
+
+} // namespace
+
+ruvia::task<LiveBatch> readLive(ruvia::web_worker_context& context, std::span<const std::string_view> ids) {
+    return readView(context, ids);
+}
+
+common::TelemetryPort projectionPort() {
+    return common::TelemetryPort{ .projectDevice = &projectDevice, .projectProtocol = &projectProtocol, .eraseDevice = &eraseLive, .readLive = &readRequest, .subscribe = &subscribe };
 }
 
 std::optional<std::chrono::milliseconds> deadlineWait(std::int64_t now, std::optional<std::int64_t> deadline) {

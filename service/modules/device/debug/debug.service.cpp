@@ -73,7 +73,6 @@ ruvia::task<void> DeviceDebugService::setEnabled(service::middleware::RequestCon
         }
         co_return co_await common::stageEdgeSnapshot(c, transaction, node, c.userId);
     });
-    co_await service::system::OutboxService::notifyCommitted(c);
     co_await service::debug::setLease(redis(c), message::packet_log::leaseKey("device", id), enabled);
     if (!snapshot.empty()) {
         (void)co_await common::queueEdgeSnapshot(c, snapshot);

@@ -17,6 +17,8 @@
 #include <ruvia/websocket.h>
 #include <ruvia/worker_timer.h>
 
+#include "service/features/edge/acquisition/acquisition.processor.h"
+#include "service/features/edge/gateway/commit_window.h"
 #include "service/features/edge/gateway/gateway.protocol.h"
 #include "service/features/edge/gateway/gateway.types.h"
 #include "service/infra/worker/task_group.h"
@@ -34,13 +36,20 @@ class GatewayRuntime final {
     };
 
     struct LiveSession {
+        LiveSession(ruvia::upgraded_context& connection, ruvia::websocket& peer, GatewayProtocol::Session& state, const ConnectionIdentity& owner, ruvia::task_group& tasks);
+
         ruvia::upgraded_context& context;
         ruvia::websocket& socket;
         GatewayProtocol::Session& session;
+        const ConnectionIdentity& identity;
         ruvia::task_group& scope;
         const ruvia::stop_token connectionStop{ context.stop_token() };
         const ruvia::stop_token workerStop{ context.worker_stop_token() };
+        acquisition::NodeAcquisition acquisition;
+        CommitWindow commits;
         bool flushPending{};
+        // Redis 队列可能有新内容。只有确认要发时不必读队列。
+        bool queuesPending{};
         bool flushing{};
         std::uint64_t commandProbeNonce{};
         bool commandProbeReady{};
@@ -75,6 +84,8 @@ class GatewayRuntime final {
     // worker's ordinary pool; no callback or socket crosses worker boundaries.
     static void requestFlush(const std::shared_ptr<LiveSession>& live);
 
+    static void requestDrain(const std::shared_ptr<LiveSession>& live);
+
     static void armTimer(
         const std::shared_ptr<LiveSession>& live,
         ruvia::worker_timer_registration& timer,
@@ -94,9 +105,14 @@ class GatewayRuntime final {
 
     static ruvia::task<int> drainQueue(const std::shared_ptr<LiveSession>& live, std::string_view key, int limit, InFlight* slot = nullptr);
 
-    static gateway::ConnectionIdentity connectionIdentity(const GatewayProtocol::Session& session);
+    static ruvia::task<void> handle(const std::shared_ptr<LiveSession>& live, const pb::Envelope& input);
 
-    static ruvia::task<void> handle(ruvia::upgraded_context& c, GatewayProtocol::Session& session, const pb::Envelope& input);
+    static void acknowledge(LiveSession& live, const pb::Envelope& input);
+
+    static void respond(LiveSession& live, pb::Envelope& reply);
+
+    // 样本已提交：回收分片上传，登记回执并确认。
+    static ruvia::task<void> confirm(std::shared_ptr<LiveSession> live, std::string completedUpload, pb::Envelope reply);
 
     static ruvia::task<void> sendFirmwareChunk(
         ruvia::upgraded_context& c,

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <chrono>
+#include <deque>
 #include <map>
 #include <set>
 #include <utility>
@@ -185,12 +186,27 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
     struct Inbound {
         std::uint8_t qos;
         bool released = false;
-        std::size_t remaining = 0;
         std::size_t sequence = 0;
         Bytes frame;
         std::string topic, payload, messageId;
         std::int64_t time;
     };
+
+    struct CommandResult {
+        std::uint16_t id;
+        bool success;
+        std::string reason;
+    };
+
+    struct PublicationBatch {
+        std::uint16_t id;
+        std::vector<CommandResult> results;
+        std::size_t remaining = 0;
+    };
+
+    enum class ReplyState { Waiting,
+                            Committing,
+                            Completed };
 
     struct Outbound {
         std::string commandId, deviceId;
@@ -198,7 +214,8 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
         bool released;
         std::optional<Response> response;
         std::vector<std::pair<std::string, service::utils::PayloadScalar>> matches;
-        bool brokerAcknowledged = false, completed = false;
+        bool brokerAcknowledged = false;
+        ReplyState reply = ReplyState::Waiting;
     };
 
     static constexpr std::uint64_t kHandshake = 1, kKeepAlive = 2, kPing = 3, kCommandBase = 65536;
@@ -227,7 +244,8 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
 
     void publish(Inbound& message, std::uint16_t id, std::vector<ProtocolAction>& actions);
 
-    void publishRecord(const Report& item, const service::common::MqttReportRecord& record, Inbound& message, std::uint16_t id, std::vector<ProtocolAction>& actions);
+    void publishRecord(const Report& item, const service::common::MqttReportRecord& record, Inbound& message, PublicationBatch* batch, std::vector<ProtocolAction>& actions);
+    void completeBatches(std::vector<ProtocolAction>& actions, std::uint64_t token);
 
     std::string linkId_, connectionId_, brokerIdentity_, binding_;
     SessionFields restored_;
@@ -251,8 +269,10 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
     Bytes buffer_;
     std::map<std::uint16_t, Inbound> inbound_;
     std::map<std::uint16_t, Outbound> outbound_;
-    std::map<std::uint64_t, std::uint16_t> publications_;
-    std::map<std::uint64_t, std::vector<ProtocolAction>> publishedAcks_;
+    // 每条需确认的消息占一个批次。只从队首弹出已收齐回执的批次，其他批次地址保持不变。
+    std::deque<PublicationBatch> batches_;
+    std::map<std::uint64_t, PublicationBatch*> publications_;
+    std::map<std::uint64_t, std::vector<Bytes>> publishedAcks_;
     std::uint16_t packetId_ = 0, subscribeId_ = 0, unsubscribeId_ = 0;
     std::uint64_t publicationId_ = 0;
     std::uint64_t acquisitionSequence_ = 0;

@@ -197,8 +197,8 @@ void testDataTimeSelection() {
         fixture.start();
         const auto actions = fixture.receive(publication("devices/0", R"({"temperature":8,"clock":1767225600})", 0));
         require(actions.size() == 2 && actions.front().kind == ProtocolActionKind::PublishParsed, "timed report was not published");
-        require(actions.front().parsed.occurredAtMs == (payloadTime ? 1767225600000LL : 1000LL), "data time selection did not control telemetry timestamp");
-        require(actions.front().parsed.observedAtMs == 1000, "data time changed reception timestamp");
+        require(actions.front().parsed.observedAtMs == (payloadTime ? 1767225600000LL : 1000LL), "data time selection did not control telemetry timestamp");
+        require(actions.front().parsed.occurredAtMs == 1000, "data time changed reception timestamp");
     }
 }
 
@@ -222,7 +222,7 @@ void testIsoReportTime() {
     ])",
                                                    0));
     require(batch.size() == 10, "invalid or out-of-range ISO times were published");
-    require(batch[0].parsed.occurredAtMs == 1767225600123LL && batch[2].parsed.occurredAtMs == 1767225600400LL && batch[4].parsed.occurredAtMs == 1767225600050LL && batch[6].parsed.occurredAtMs == 1767225600999LL && batch[8].parsed.occurredAtMs == 253402300799999LL, "ISO report lost precision, ignored a zone or overflowed the host clock");
+    require(batch[0].parsed.observedAtMs == 1767225600123LL && batch[2].parsed.observedAtMs == 1767225600400LL && batch[4].parsed.observedAtMs == 1767225600050LL && batch[6].parsed.observedAtMs == 1767225600999LL && batch[8].parsed.observedAtMs == 253402300799999LL, "ISO report lost precision, ignored a zone or overflowed the host clock");
     for (const auto bad : { "2026-02-29T08:00:00Z", "2026-01-01T08:00:00.", "2026-01-01T08:00:00+08:", "2026-01-01T08:00:00+0x", "2026-01-01T08:00:00+080x", "2026-01-01T08:00:00+08:0x", "2026-01-01T08:00:00+08:60", "2026-01-01T08:00:00Zjunk", "2026-01-01T-1:00:00Z" }) {
         require(!service::utils::payloadTimestamp(std::string(bad), "iso8601", "+08:00"), "partial ISO field accepted");
     }
@@ -268,6 +268,12 @@ void testBatchPathsAndRetries() {
     const auto ack = fixture.session->parsedPublished(actions[2].publicationToken);
     require(ack.front().bytes == mqtt::Bytes({ 0x40, 2, 0, 7 }), "batch did not acknowledge after publication");
     require(fixture.session->parsedPublished(actions[2].publicationToken).front().bytes == ack.front().bytes, "ack publication retry lost acknowledgement");
+    const auto next = fixture.receive(publication("devices", R"({"payload":{"devices":[{"meta":{"code":"1"},"metrics":{"temperature":20}},{"meta":{"code":"1"},"metrics":{"temperature":21}}]}})", 1, 8));
+    require(next.size() == 4 && next[0].parsed.acquisitionId != next[2].parsed.acquisitionId && ruvia::uuid::try_parse(next[2].parsed.acquisitionId).has_value(), "same-device batch lost an acquisition UUID");
+    require(fixture.receive(publication("devices", R"({"payload":{"devices":[]}})", 1, 9)).empty(), "empty MQTT report overtook an earlier uncommitted PUBACK");
+    require(fixture.session->parsedPublished(next[2].publicationToken).empty() && fixture.session->parsedPublished(next[2].publicationToken).empty(), "duplicate commit counted twice");
+    const auto ordered = fixture.session->parsedPublished(next[0].publicationToken);
+    require(ordered.size() == 2 && ordered.front().bytes == mqtt::acknowledgement(0x40, 8) && ordered.back().bytes == mqtt::acknowledgement(0x40, 9), "deferred MQTT confirmations not in PUBLISH order");
     const auto request = dynamic_cast<CommandCapabilitySession*>(fixture.session.get())->execute({ .id = "nested-command", .deviceId = "1", .elements = { { "temperature", "12" } } });
     const std::string encoded(request.front().bytes.begin(), request.front().bytes.end());
     require(encoded.find(R"({"meta":{"code":"1"},"metrics":{"temperature":12}})") != std::string::npos, "command did not encode nested paths");
@@ -585,6 +591,63 @@ void testConfiguredCommandResponses() {
     require(missing.size() == 1 && missing.front().kind == ProtocolActionKind::FailCommand && missing.front().reason.find("$param:") != std::string::npos, "missing parameter published an incomplete command");
 }
 
+void testCommandReportCommit() {
+    for (const unsigned qos : { 0U, 1U, 2U }) {
+        Fixture fixture;
+        auto& device = fixture.snapshot->devices.front();
+        device.calculationConfig = R"({
+            "topic":"devices/0","recordsPath":"/samples","qos":2,
+            "points":[{"id":"temperature","name":"温度","field":"value","dataType":"DOUBLE","writable":true}],
+            "commands":[{"id":"set","name":"设置","topic":"commands/0","template":"{\"id\":\"$point:温度\"}","requiredPointIds":["temperature"],
+                "response":{"topic":"devices/0","matchFields":["/id"],"codeField":"/code","successCode":0}}]
+        })";
+        fixture.session = userSession(fixture.snapshot);
+        fixture.start();
+        const auto command = fixture.execute({ .id = "set-temperature", .deviceId = "0", .elements = { { "temperature", "15" } }, .mqttMessageId = "set" });
+        require(command.front().kind == ProtocolActionKind::Send, "combined command/report setup failed");
+        const auto deadline = command.back().deadlineToken;
+        const auto brokerAck = [&] {
+            require(fixture.receive({ 0x50, 2, 0, 2 }).front().bytes == mqtt::acknowledgement(0x62, 2), "outbound control not released");
+            require(fixture.receive({ 0x70, 2, 0, 2 }).empty(), "broker acknowledgement completed the device command");
+        };
+        if (qos == 1) {
+            brokerAck();
+        }
+        auto reports = fixture.receive(publication("devices/0", R"({"id":15,"code":0,"samples":[{"value":15},{"value":16}]})", qos));
+        if (qos == 2) {
+            require(reports.size() == 1 && reports.front().bytes == mqtt::acknowledgement(0x50, 7), "QoS2 command result did not wait for PUBREL");
+            reports = fixture.receive({ 0x62, 2, 0, 7 });
+        }
+        std::vector<std::uint64_t> tokens;
+        bool cancelled = false;
+        for (const auto& action : reports) {
+            if (action.kind == ProtocolActionKind::PublishParsed) {
+                tokens.push_back(action.publicationToken);
+            } else if (action.kind == ProtocolActionKind::CancelDeadline) {
+                cancelled = action.deadlineToken == deadline;
+            } else {
+                require(action.kind == ProtocolActionKind::BindDevice, "MQTT confirmed a command or report before its commit");
+            }
+        }
+        require(tokens.size() == 2 && tokens[0] && tokens[1] && cancelled && fixture.session->deadlineCapability()->deadline(deadline).empty(), "MQTT command timeout remained active while committing a batch");
+        if (qos != 1) {
+            brokerAck();
+        }
+        require(fixture.session->parsedPublished(tokens[1]).empty(), "partial batch completed a command");
+        if (!qos) {
+            const auto rejected = fixture.session->disconnected("publication_rejected");
+            require(std::ranges::count(rejected, ProtocolActionKind::FailCommand, &ProtocolAction::kind) == 1 && fixture.session->parsedPublished(tokens[0]).empty(), "MQTT lost a command on rejection or completed a stale publication");
+            continue;
+        }
+        const auto committed = fixture.session->parsedPublished(tokens[0]);
+        require(committed.size() == 2 && committed.front().kind == ProtocolActionKind::CompleteCommand && committed.front().commandId == "set-temperature" && committed.back().bytes == mqtt::acknowledgement(qos == 1 ? 0x40 : 0x70, 7), "MQTT did not finish the command and ACK the committed batch");
+        const auto retry = fixture.session->parsedPublished(tokens[0]);
+        require(retry.size() == 1 && retry.front().bytes == committed.back().bytes, "MQTT repeated the command result on ACK retry");
+        (void)fixture.session->disconnected("closed");
+        require(fixture.session->parsedPublished(tokens[0]).empty(), "MQTT replayed a cached ACK after disconnect");
+    }
+}
+
 void testMultipleReports() {
     Fixture fixture;
     auto& device = fixture.snapshot->devices.front();
@@ -650,6 +713,7 @@ int main() {
         testUserDefinedIdentity();
         testMultipleReports();
         testConfiguredCommandResponses();
+        testCommandReportCommit();
         testFramingAndRouting();
         testQos2AndCommand();
         testPersistentSession();

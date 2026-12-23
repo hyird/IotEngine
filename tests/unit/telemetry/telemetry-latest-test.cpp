@@ -14,11 +14,12 @@
 
 #include "service/common/telemetry/latest.message.h"
 #include "service/common/telemetry/parsed.message.h"
-#include "service/features/ingest/telemetry.protocol.h"
 #include "service/features/telemetry/latest/latest.processor.h"
+#include "service/features/telemetry/state/state.processor.h"
 #include "service/infra/redis/commands.h"
 
 #include "tests/fixtures/redis/redis_server.fixture.h"
+#include "tests/fixtures/telemetry/frame.fixture.h"
 
 namespace {
 namespace latest = service::telemetry::latest;
@@ -30,20 +31,20 @@ void require(bool condition, const char* message) {
     }
 }
 
-latest::LiveDelta report(std::string deviceId, std::int64_t at, std::string_view values, std::string_view sequence = "01", bool derived = false) {
-    service::message::ParsedDeviceMessage message;
-    message.deviceId = std::move(deviceId);
-    message.observedAtMs = at;
-    message.onlineWindowMs = 200;
-    message.sequence = sequence;
-    message.acquisitionId = "00000000-0000-7000-8000-000000000001";
-    message.source = derived ? "derived" : "push";
-    message.valuesJson = values;
-    return latest::makeDelta(service::telemetry::contract::Observation(message));
+service::telemetry::FramePtr frame(test::Decoder& decode, std::string deviceId, std::int64_t at, std::string_view values, std::int64_t received, bool derived) {
+    auto input = test::sample("00000000-0000-7000-8000-000000000001", at, std::string(values));
+    input.deviceId = std::move(deviceId);
+    input.occurredAtMs = received;
+    input.source = derived ? "derived" : "edge";
+    return decode(input);
 }
 
-latest::persistence::LiveCheckpoint checkpoint(std::string_view id, std::string_view protocol, std::string_view config) {
-    latest::persistence::LiveCheckpoint row;
+latest::LiveDelta report(test::Decoder& decode, std::string deviceId, std::int64_t at, std::string_view values, std::int64_t received = 0, bool derived = false) {
+    return { frame(decode, std::move(deviceId), at, values, received, derived), derived ? 0 : at, derived ? 0 : at + 200 };
+}
+
+latest::persistence::LiveDirectory directory(std::string_view id, std::string_view protocol, std::string_view config) {
+    latest::persistence::LiveDirectory row;
     row.set<"id">(id).set<"protocol">(protocol).set<"config">(config);
     return row;
 }
@@ -93,24 +94,27 @@ ruvia::task<void> verifyMixedScriptCache(const ruvia::redis_executor& redis) {
 
 void verifyLiveView() {
     latest::LiveView view;
-    auto row = checkpoint("a", "Modbus", R"({
+    test::Decoder decode;
+    const auto row = directory("a", "Modbus", R"({
         "registers":[{"id":"wide","name":"New name","dataType":"UINT64","unit":"m","group":"flow","decimals":"3"},
                      {"id":"flag","dataType":"BOOL","writable":true},{"id":"empty"}],
         "derivedPoints":[{"id":"sum","dataType":"UINT64","writable":true}],
         "pointOrder":["flag","sum","wide"],"pointVisibility":{"flag":false}})");
-    row.set<"last_report_at_ms">(100).set<"online_until_ms">(300).set<"points">(R"({
-        "wide":{"at":100,"seq":"01","id":"a","value":18446744073709551615,"quality":"good","name":"old","unit":"cm","source":"edge"},
-        "removed":{"at":300,"seq":"01","id":"b","value":9},
-        "flag":{"at":100,"seq":"01","id":"c","value":false,"visible":true},
-        "sum":{"at":150,"seq":"04","id":"d","value":null,"derived":true,"quality":"missing","dataType":"UNSIGNED"}})");
-    const auto http = view.restore(row, view.generation(), 120);
+    service::telemetry::DeviceState state;
+    (void)state.observe(frame(decode, "a", 100, R"({"values":{
+        "wide":{"value":18446744073709551615,"name":"old","unit":"cm"},"removed":{"value":9},"flag":{"value":false,"visible":true}}})",
+                              100,
+                              false),
+                        { .onlineWindowMs = 200 });
+    (void)state.observe(frame(decode, "a", 150, R"({"values":{"sum":{"value":null,"derived":true,"quality":"missing","dataType":"UNSIGNED"}}})", 150, true), { .onlineWindowMs = 200 });
+    const auto http = view.restore(row, &state, view.generation(), 120);
     require(!view.cached("a") && !view.nextDeadline(), "one-time read retained an unsubscribed device");
     require(http->points.size() == 4 && http->points[0].id == "flag" && http->points[1].id == "sum" && http->points[2].id == "wide" && http->points[3].id == "empty" && !http->find("removed"), "directory order or removal changed");
     const auto& wide = http->points[2];
-    require(wide.name() == "New name" && wide.unit() == "m" && wide.group == "flow" && wide.decimals == 3 && wide.reading->source == "edge", "stale checkpoint overwrote configuration or lost provenance");
+    require(wide.name() == "New name" && wide.unit() == "m" && wide.group == "flow" && wide.decimals == 3 && wide.reading.frame->layout->source == "edge", "stale checkpoint overwrote configuration or lost provenance");
     require(display(*http, "wide") == "18446744073709551615" && display(*http, "flag") == "0", "checkpoint rounded a UINT64 or changed BOOL display");
     require(!http->points[0].visible() && http->points[0].writable && !http->points[1].writable && http->points[1].dataType() == "UINT64", "sample widened permissions or changed a derived type");
-    require(http->points[1].reading && !http->points[3].reading && display(*http, "empty") == "-" && display(*http, "sum") == "-", "explicit null was not distinguished from an absent reading");
+    require(static_cast<bool>(http->points[1].reading) && !http->points[3].reading && display(*http, "empty") == "-" && display(*http, "sum") == "-", "explicit null was not distinguished from an absent reading");
 
     int wakes = 0;
     view.setWake([&] {
@@ -123,14 +127,14 @@ void verifyLiveView() {
     page->updateVisible(all);
     detail->updateVisible(one);
     require(view.subscribed("a") && view.subscribed("b"), "first snapshot missed a requested device");
-    const auto first = view.restore(row, view.generation(), 120);
+    const auto first = view.restore(row, &state, view.generation(), 120);
     require(view.nextDeadline() == 300 && wakes == 1, "initial online deadline not scheduled");
     const latest::LiveDelta batch[]{
-        report("a", 140, R"({"values":{"wide":{"value":123},"removed":{"value":1}}})"),
-        report("a", 110, R"({"values":{"wide":{"value":1},"flag":{"value":true,"visible":true}}})"),
-        report("a", 150, R"({"values":{"sum":{"value":18446744073709549568,"value_text":"18446744073709549568","dataType":"UNSIGNED","derived":true}}})", "05", true),
-        report("a", 150, R"({"values":{"sum":{"value":null,"quality":"missing","derived":true}}})", "04", true),
-        report("unknown", 500, R"({"values":{}})")
+        report(decode, "a", 140, R"({"values":{"wide":{"value":123},"removed":{"value":1}}})"),
+        report(decode, "a", 110, R"({"values":{"wide":{"value":1},"flag":{"value":true,"visible":true}}})"),
+        report(decode, "a", 150, R"({"values":{"sum":{"value":18446744073709549568,"dataType":"UNSIGNED","derived":true}}})", 161, true),
+        report(decode, "a", 150, R"({"values":{"sum":{"value":null,"quality":"missing","derived":true}}})", 160, true),
+        report(decode, "unknown", 500, R"({"values":{}})")
     };
     view.update(batch);
     const auto current = view.cached("a");
@@ -139,27 +143,27 @@ void verifyLiveView() {
     require(display(*current, "flag") == "1" && !current->find("flag")->visible() && current->lastReportAtMs == 140 && !view.cached("unknown"), "partial report lost a point or derived calculation advanced freshness");
     require(view.expire(300).empty() && view.nextDeadline() == 340, "previous deadline expired a renewed subscription");
     require(view.expire(340) == std::vector<std::string>{ "a" } && view.expire(341).empty() && !view.cached("a")->online(340) && display(*view.cached("a"), "wide") == "123", "expiry was duplicated or cleared the last reading");
-    const latest::LiveDelta activity[]{ report("a", 400, R"({"values":{}})") };
+    const latest::LiveDelta activity[]{ report(decode, "a", 400, R"({"values":{}})") };
     view.update(activity);
     require(view.nextDeadline() == 600 && view.cached("a")->online(450), "empty activity failed to rearm online status");
     const auto started = view.generation();
     const std::vector<std::string> changed{ "a" };
     view.invalidate(changed);
     require(!view.cached("a") && !view.nextDeadline(), "invalidation left a stale deadline or snapshot");
-    (void)view.restore(row, started, 150);
+    (void)view.restore(row, &state, started, 150);
     require(!view.cached("a"), "an in-flight checkpoint repopulated an invalidated entry");
     const auto recovering = view.generation();
     const latest::LiveDelta pending[]{
-        report("a", 510, R"({"values":{"wide":{"value":0.10000000149011612},"removed":{"value":8}}})", "03"),
-        report("a", 509, R"({"values":{"wide":{"value":8},"sum":{"value":999}}})", "04")
+        report(decode, "a", 510, R"({"values":{"wide":{"value":0.10000000149011612},"removed":{"value":8}}})", 510),
+        report(decode, "a", 509, R"({"values":{"wide":{"value":8},"sum":{"value":999}}})", 511)
     };
     view.update(pending);
-    const auto rebuilt = view.restore(row, recovering, 550);
+    const auto rebuilt = view.restore(row, &state, recovering, 550);
     require(display(*rebuilt, "wide") == "0.10000000149011612" && display(*rebuilt, "sum") == "999" && !rebuilt->find("removed") && view.nextDeadline() == 710, "racing partial deltas were lost or restored points outside the checkpoint directory");
     view.invalidate();
     require(!view.cached("a") && !view.nextDeadline() && view.subscribed("a"), "reconnect kept stale data or discarded active readers");
-    auto replacement = checkpoint("a", "MQTT", R"({"points":[]})");
-    const auto recovered = view.restore(replacement, view.generation(), 450);
+    const auto replacement = directory("a", "MQTT", R"({"points":[]})");
+    const auto recovered = view.restore(replacement, nullptr, view.generation(), 450);
     require(recovered->points.empty() && !recovered->online(450), "empty replacement catalog recovered removed values");
     page->updateVisible({}, &changed);
     require(view.subscribed("a") && view.subscribed("b"), "one viewer's revocation interrupted another reader");
@@ -171,13 +175,13 @@ void verifyLiveView() {
 
 void verifyProtocols() {
     latest::LiveView view;
-    auto row = checkpoint("sl", "SL651", R"({"pointOrder":["write","read"],"funcs":[
+    auto row = directory("sl", "SL651", R"({"pointOrder":["write","read"],"funcs":[
         {"id":"read","dir":"UP","elements":[{"id":"shared","name":"old"},{"id":"read"}]},
         {"id":"write","dir":"DOWN","elements":[{"id":"shared","name":"new","encode":"BCD","digits":2},{"id":"photo","encode":"JPEG"}],"responseElements":[{"id":"response"}]}]})");
     row.set<"io_config">(R"({"points":[{"id":"unbound"},{"id":"analog","unit":"mA"},{"id":"switch"}],"derivedPoints":[{"id":"local","valueType":"boolean"}]})")
         .set<"bindings">(R"({"switch":"DO","analog":"AI"})")
         .set<"derived_config">(R"({"derivedPoints":[{"id":"cross"}]})");
-    const auto device = view.restore(row, view.generation(), 0);
+    const auto device = view.restore(row, nullptr, view.generation(), 0);
     require(device->points.size() == 8 && device->points.front().name() == "new" && device->points.front().decimals == 2 && device->points.front().writable && device->points[3].id == "read", "SL651 reused ID or function order changed");
     require(!device->find("photo")->writable && !device->find("response")->writable && !device->find("unbound"), "media, response or unbound IO exposed control access");
     require(device->find("analog")->dataType() == "DOUBLE" && device->find("switch")->writable && device->find("local")->dataType() == "BOOL" && device->points.back().id == "cross", "bound IO, local or cross-source derived metadata lost");

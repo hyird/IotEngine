@@ -40,7 +40,7 @@ inline void logShutdownFailure(std::string_view step) noexcept {
 
 class CollectorWorker final {
   public:
-    CollectorWorker(ruvia::event_loop_ref loop, std::unique_ptr<ruvia::redis_client> redisClient, common::WorkerIdentity identity, std::shared_ptr<service::common::LivePort> hub);
+    CollectorWorker(ruvia::event_loop_ref loop, std::unique_ptr<ruvia::redis_client> redisClient, common::WorkerIdentity identity, std::shared_ptr<service::common::LivePort> hub, std::shared_ptr<const telemetry::Router> router);
     ~CollectorWorker();
 
     CollectorWorker(const CollectorWorker&) = delete;

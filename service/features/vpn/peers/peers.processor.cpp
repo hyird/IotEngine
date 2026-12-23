@@ -22,7 +22,6 @@
 #include "service/common/http/http.h"
 #include "service/common/vpn/vpn.message.h"
 #include "service/common/vpn/wireguard.h"
-#include "service/features/live/live.processor.h"
 #include "service/features/vpn/firewall/firewall.transport.h"
 #include "service/features/vpn/identity/identity.processor.h"
 #include "service/features/vpn/peers/peers.entity.h"
@@ -185,7 +184,7 @@ ruvia::task<DesktopDemand> reclaimUnusedPeers(Context& context) {
     // A concurrent open touches updated_at after obtaining its Redis lease.
     // An expired connection cannot renew itself. Rechecking both SQL clocks
     // closes the window between Redis inspection and this conditional write.
-    const auto changed = co_await db(context).in_transaction([&expiredPeerIds, &updatedIdleMs, &handshakeIdleMs, snapshotEnd](ruvia::db_transaction& transaction) -> ruvia::task<bool> {
+    co_await db(context).in_transaction([&expiredPeerIds, &updatedIdleMs, &handshakeIdleMs, snapshotEnd](ruvia::db_transaction& transaction) -> ruvia::task<void> {
         if (!expiredPeerIds.empty() && std::chrono::steady_clock::now() >= snapshotEnd) {
             service::common::fail(21005, "VPN desktop lease snapshot expired", 503);
         }
@@ -197,9 +196,9 @@ ruvia::task<DesktopDemand> reclaimUnusedPeers(Context& context) {
             .and_where(Peer::column<"status">() == "revoked")
             .and_where(Peer::column<"release_id">().is_null())
             .and_where(updatedIdleMs >= ruvia::db_expr::value(service::message::vpn::kDesktopSessionLeaseMs));
-        const bool removed = (co_await stale.execute()).affected_rows() > 0;
+        (void)co_await stale.execute();
         if (expiredPeerIds.empty()) {
-            co_return removed;
+            co_return;
         }
         auto revoke = transaction.repository<Peer>().update_builder();
         revoke.set(Peer::column<"status">().set("revoked"))
@@ -209,11 +208,8 @@ ruvia::task<DesktopDemand> reclaimUnusedPeers(Context& context) {
             .and_where(Peer::column<"status">() != "revoked")
             .and_where(updatedIdleMs >= ruvia::db_expr::value(service::message::vpn::kDesktopSessionLeaseMs))
             .and_where(Peer::column<"last_handshake_at">().is_null() || handshakeIdleMs >= ruvia::db_expr::value(service::message::vpn::kDesktopHandshakeGraceMs));
-        co_return (co_await revoke.execute()).affected_rows() > 0 || removed;
+        (void)co_await revoke.execute();
     });
-    if (changed) {
-        co_await service::live::notifyOutboxIfWorker(context);
-    }
     if (!activePeerIds.empty()) {
         using Access = service::vpn::entities::VpnEffectiveEdgeAccessEntity;
         auto selected = db(context).template repository<Access>().query_builder();
@@ -259,9 +255,7 @@ ruvia::task<void> updatePeerHandshakes(
         .where(publicKeyCol.in(publicKeys))
         .and_where(ruvia::db_expr::column(PeerRow::column<"status">().name()) == ruvia::db_expr::value("active"))
         .and_where(handshakeCol.is_null() || handshakeCol < targetTimestamp);
-    if ((co_await handshakeBuilder.execute()).affected_rows() > 0) {
-        co_await service::live::notifyOutboxIfWorker(context);
-    }
+    (void)co_await handshakeBuilder.execute();
 }
 
 template <typename Context>
@@ -445,9 +439,7 @@ ruvia::task<wireguard::RuntimeStatus> applyHub(Context& context, const std::opti
     confirm.set(Peer::column<"release_id">().set_null())
         .where(Peer::column<"release_id">().in(identities))
         .and_where(Peer::column<"status">() == "revoked");
-    if ((co_await confirm.execute()).affected_rows() > 0) {
-        co_await service::live::notifyOutboxIfWorker(context);
-    }
+    (void)co_await confirm.execute();
     co_return result;
 }
 

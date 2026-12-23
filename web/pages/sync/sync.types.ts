@@ -33,7 +33,6 @@ export namespace Sync {
         last_source_value: string | null;
         last_target_value: string | null;
         /** UTC ISO 时间 */
-        last_observed_at: string | null;
         /** UTC ISO 时间 */
         last_synced_at: string | null;
         sync_status: SyncStatus;

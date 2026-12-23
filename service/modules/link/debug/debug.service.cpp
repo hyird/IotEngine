@@ -68,7 +68,7 @@ ruvia::task<void> LinkDebugService::setEnabled(service::middleware::RequestConte
         co_await requireEdgeDebugNode(c, edgeNodeId);
     }
     std::string snapshot;
-    const auto changed = co_await db(c).in_transaction([&c, id, enabled, edgeNodeId, &snapshot](ruvia::db_transaction& transaction) -> ruvia::task<bool> {
+    co_await db(c).in_transaction([&c, id, enabled, edgeNodeId, &snapshot](ruvia::db_transaction& transaction) -> ruvia::task<void> {
         co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kAcquisitionConfiguration);
         auto currentBuilder = transaction.repository<entities::LinkEntity>().query_builder();
         currentBuilder.select({ entities::LinkEntity::column<"debug_enabled">().select() }).where(entities::LinkEntity::column<"id">() == id && entities::LinkEntity::column<"deleted_at">().is_null()).lock({ .mode_ = ruvia::db_row_lock::update });
@@ -91,11 +91,7 @@ ruvia::task<void> LinkDebugService::setEnabled(service::middleware::RequestConte
             }
             co_await service::system::OutboxService::enqueueConfigEvent(transaction, "link", "updated", id, service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>()));
         }
-        co_return changed;
     });
-    if (changed) {
-        co_await service::system::OutboxService::notifyCommitted(c);
-    }
     co_await service::debug::setLease(redis(c), message::packet_log::leaseKey("link", id), enabled);
     if (!snapshot.empty()) {
         try {

@@ -104,7 +104,9 @@ auto Session::disconnected(std::string_view reason) -> std::vector<ProtocolActio
     for (const auto& [deviceCode, pending] : pendingCommands_) {
         (void)deviceCode;
         actions.push_back({ .kind = ProtocolActionKind::FailCommand, .connectionId = connectionId_, .commandId = pending.id, .reason = std::string(reason) });
-        actions.push_back({ .kind = ProtocolActionKind::CancelDeadline, .connectionId = connectionId_, .deadlineToken = pending.deadlineToken });
+        if (pending.deadlineToken) {
+            actions.push_back({ .kind = ProtocolActionKind::CancelDeadline, .connectionId = connectionId_, .deadlineToken = pending.deadlineToken });
+        }
     }
     for (const auto& [key, packet] : multiPackets_) {
         (void)key;
@@ -119,9 +121,6 @@ auto Session::disconnected(std::string_view reason) -> std::vector<ProtocolActio
     stationHeaders_.clear();
     ambiguousDevices_.clear();
     recentResponses_.clear();
-    reportAcquisitions_.clear();
-    completedResponses_.clear();
-    confirmedResponses_.clear();
     unpublishedReports_.clear();
     receiveBuffer_.clear();
     return actions;
@@ -208,6 +207,9 @@ auto Session::execute(ProtocolCommand command) -> std::vector<ProtocolAction> {
 }
 
 auto Session::deadline(std::uint64_t token) -> std::vector<ProtocolAction> {
+    if (!token) {
+        return {};
+    }
     for (auto current = pendingCommands_.begin(); current != pendingCommands_.end(); ++current) {
         if (current->second.deadlineToken != token) {
             continue;
@@ -254,62 +256,33 @@ auto Session::deadline(std::uint64_t token) -> std::vector<ProtocolAction> {
 }
 
 auto Session::parsedPublished(std::uint64_t publicationToken) -> std::vector<ProtocolAction> {
-    for (auto current = unpublishedReports_.begin(); current != unpublishedReports_.end(); ++current) {
-        if (current->first != publicationToken) {
-            continue;
-        }
-        auto report = std::move(current->second);
-        unpublishedReports_.erase(current);
-        const auto& frame = report.header;
-        std::vector<ProtocolAction> actions;
-        const auto pending = pendingCommands_.find(frame.deviceCode);
-        const bool matchesCommand = pending != pendingCommands_.end() &&
-            !report.commandId.empty() && pending->second.id == report.commandId;
-        if (matchesCommand) {
-            auto& confirmed = confirmedResponses_[frame.deviceCode];
-            confirmed.insert(report.identity);
-            if (confirmed.size() > 64) {
-                confirmed.erase(confirmed.begin());
-            }
-        }
-        if (report.confirm || !report.commandId.empty()) {
-            const auto ending = frame.totalPackets > 0 || frame.ending == 0x03 ? 0x04 : 0x06;
-            auto response = confirmation(frame, static_cast<std::uint8_t>(ending));
-            actions.push_back({ .kind = ProtocolActionKind::Send, .connectionId = connectionId_, .bytes = response, .acquisitionId = frame.acquisitionId });
-            if (matchesCommand && ending == 0x06) {
-                pending->second.retryFrame = std::move(response);
-            }
-        }
-        auto& recent = recentResponses_[frame.deviceCode];
-        if (std::find(recent.begin(), recent.end(), report.identity) == recent.end()) {
-            recent.push_back(report.identity);
-            if (recent.size() > 64) {
-                recent.erase(recent.begin());
-            }
-        }
-        if (!matchesCommand) {
-            if (!report.commandId.empty()) {
-                actions.insert(actions.begin(), { .kind = ProtocolActionKind::CompleteCommand, .connectionId = connectionId_, .commandId = report.commandId });
-            }
-            return actions;
-        }
-        actions.push_back({ .kind = ProtocolActionKind::CancelDeadline, .connectionId = connectionId_, .deadlineToken = pending->second.deadlineToken });
-        if (frame.totalPackets > 0 || frame.ending == 0x03) {
-            auto& completed = completedResponses_[frame.deviceCode];
-            completed.insert_or_assign(report.identity, pending->second.id);
-            if (completed.size() > 64) {
-                completed.erase(completed.begin());
-            }
-            actions.insert(actions.begin(), { .kind = ProtocolActionKind::CompleteCommand, .connectionId = connectionId_, .commandId = pending->second.id });
-            pendingCommands_.erase(pending);
-        } else {
-            pending->second.retries = 0;
-            pending->second.deadlineToken = nextDeadlineToken_++;
-            actions.push_back({ .kind = ProtocolActionKind::ScheduleDeadline, .connectionId = connectionId_, .commandId = pending->second.id, .deadlineToken = pending->second.deadlineToken, .deadlineAfter = pending->second.timeout });
-        }
+    auto entry = unpublishedReports_.extract(publicationToken);
+    if (!entry || !entry.mapped().confirm) {
+        return {};
+    }
+    const auto& report = entry.mapped();
+    const auto& frame = report.header;
+    std::vector<ProtocolAction> actions;
+    const bool final = frame.ending == 0x03;
+    if (final && !report.commandId.empty()) {
+        actions.push_back({ .kind = ProtocolActionKind::CompleteCommand, .connectionId = connectionId_, .commandId = report.commandId });
+    }
+    actions.push_back({ .kind = ProtocolActionKind::Send, .connectionId = connectionId_, .bytes = confirmation(frame, final ? 0x04 : 0x06), .acquisitionId = frame.acquisitionId });
+    const auto pending = pendingCommands_.find(frame.deviceCode);
+    // 旧回复重发或后续回复已到达时，只确认本帧，不能重启当前查询的计时器。
+    if (pending == pendingCommands_.end() || pending->second.latestPublication != publicationToken) {
         return actions;
     }
-    return {};
+    if (final) {
+        pendingCommands_.erase(pending);
+    } else {
+        auto& command = pending->second;
+        command.retries = 0;
+        command.retryFrame = actions.back().bytes;
+        command.deadlineToken = nextDeadlineToken_++;
+        actions.push_back({ .kind = ProtocolActionKind::ScheduleDeadline, .connectionId = connectionId_, .commandId = command.id, .deadlineToken = command.deadlineToken, .deadlineAfter = command.timeout });
+    }
+    return actions;
 }
 
 auto Session::confirmation(const ParsedFrame& frame, std::uint8_t ending, std::uint16_t sequence) const -> std::vector<std::uint8_t> {
@@ -347,25 +320,38 @@ auto Session::appendReportActions(std::vector<ProtocolAction>& actions, const Pr
         !detail::reportTimeMilliseconds(frame.body, device.timezone)) {
         return;
     }
-    auto action = parsedAction(input, device, frame);
-    action.publicationToken = nextPublicationToken_++;
-    const auto identity = detail::hexByte(frame.functionCode) + ':' +
-        ruvia::encode_upper_hex(std::as_bytes(std::span(frame.body).first(8)));
-    const auto& recent = recentResponses_[frame.deviceCode];
-    const auto pending = pendingCommands_.find(frame.deviceCode);
-    const bool matchesCommand = pending != pendingCommands_.end() &&
-        pending->second.functionCode == frame.functionCode &&
-        std::find(recent.begin(), recent.end(), identity) == recent.end();
-    const auto& completed = completedResponses_[frame.deviceCode];
-    const auto replay = completed.find(identity);
-    auto header = frame;
-    header.body.resize(8);
-    header.rawFrames.clear();
-    if (unpublishedReports_.size() >= 1024 && !unpublishedReports_.contains(action.publicationToken)) {
+    if (unpublishedReports_.size() >= 1024) {
         actions.push_back({ .kind = ProtocolActionKind::Close, .connectionId = connectionId_, .reason = "sl651_publication_backlog" });
         return;
     }
-    unpublishedReports_.insert_or_assign(action.publicationToken, UnpublishedReport{ .commandId = replay != completed.end() ? replay->second : (matchesCommand ? pending->second.id : std::string{}), .identity = identity, .header = std::move(header), .confirm = frame.functionCode != 0x2F && (device.sl651ResponseMode == "M2" || frame.totalPackets > 0 || confirmedResponses_[frame.deviceCode].contains(identity)) });
+    auto action = parsedAction(input, device, frame);
+    action.publicationToken = nextPublicationToken_++;
+    auto& recent = recentResponses_[frame.deviceCode];
+    const auto replay = std::ranges::find(recent, action.parsed.acquisitionId, &RecentResponse::acquisitionId);
+    bool confirm = frame.functionCode != 0x2F && (device.sl651ResponseMode == "M2" || frame.totalPackets > 0);
+    if (replay != recent.end()) {
+        action.commandId = replay->completedCommand;
+        confirm = replay->confirm;
+    } else {
+        const auto pending = pendingCommands_.find(frame.deviceCode);
+        if (pending != pendingCommands_.end() && pending->second.functionCode == frame.functionCode && !pending->second.finalReceived) {
+            auto& command = pending->second;
+            // 期限只约束设备回复，不包括落库。ETB 提交并发出 ACK 后再等待下一帧。
+            if (command.deadlineToken) {
+                actions.push_back({ .kind = ProtocolActionKind::CancelDeadline, .connectionId = connectionId_, .deadlineToken = std::exchange(command.deadlineToken, 0) });
+            }
+            command.latestPublication = action.publicationToken;
+            command.finalReceived = frame.ending == 0x03;
+            action.commandId = command.id;
+            confirm = true;
+        }
+        recent.push_back({ action.parsed.acquisitionId, frame.ending == 0x03 ? action.commandId : std::string{}, confirm });
+        if (recent.size() > 64) {
+            recent.pop_front();
+        }
+    }
+    ParsedFrame header{ .acquisitionId = frame.acquisitionId, .deviceCode = frame.deviceCode, .centerCode = frame.centerCode, .password = frame.password, .functionCode = frame.functionCode, .ending = frame.ending, .totalPackets = frame.totalPackets, .body = { frame.body[0], frame.body[1] } };
+    unpublishedReports_.emplace(action.publicationToken, UnpublishedReport{ .commandId = action.commandId, .header = std::move(header), .confirm = confirm });
     actions.push_back(std::move(action));
 }
 
@@ -393,7 +379,7 @@ auto Session::requestMissingPacket(MultiPacket& packet) -> std::vector<ProtocolA
 auto Session::failAssemblyCommand(std::vector<ProtocolAction>& actions, const ParsedFrame& frame) -> void {
     actions.push_back({ .kind = ProtocolActionKind::FinishAcquisition, .reason = "partial", .acquisitionId = frame.acquisitionId });
     const auto pending = pendingCommands_.find(frame.deviceCode);
-    if (pending == pendingCommands_.end() || pending->second.functionCode != frame.functionCode) {
+    if (pending == pendingCommands_.end() || pending->second.functionCode != frame.functionCode || pending->second.finalReceived) {
         return;
     }
     actions.push_back({ .kind = ProtocolActionKind::CancelDeadline, .connectionId = connectionId_, .deadlineToken = pending->second.deadlineToken });
@@ -530,44 +516,13 @@ auto Session::consumeFrame(const ProtocolInput& input, std::vector<std::uint8_t>
         actions.push_back({ .kind = ProtocolActionKind::BindDevice, .connectionId = connectionId_, .deviceId = device->second->id, .deviceCode = device->second->code });
     }
 
-    parsed->acquisitionId = acquisitionIdentity(input.messageId, nextPacketSequence_);
-    const auto query = pendingCommands_.find(parsed->deviceCode);
-    if (query != pendingCommands_.end() && query->second.functionCode == parsed->functionCode) {
-        parsed->acquisitionId = query->second.id;
-    }
     parsed->rawPacketIds = { std::string(input.messageId) + ":frame:" + std::to_string(nextPacketSequence_++) };
     if (parsed->multiPacket) {
         auto more = consumeMulti(input, *device->second, std::move(*parsed));
         actions.insert(actions.end(), std::make_move_iterator(more.begin()), std::make_move_iterator(more.end()));
         return actions;
     }
-    auto reportIdentity = detail::hexByte(parsed->functionCode) + ':' +
-        ruvia::encode_upper_hex(std::as_bytes(std::span(parsed->body).first(8)));
-    // 补发保留流水号和观测正文，但可更新发报时间。身份独立于连接与接收时间，
-    // 同一设备重连后也必须落入同一条历史记录；正文变化则保留为不同记录。
-    if ((query == pendingCommands_.end() || query->second.functionCode != parsed->functionCode) && detail::observationTimeMilliseconds(parsed->body, parsed->functionCode, device->second->timezone)) {
-        auto canonical = parsed->body;
-        std::fill(canonical.begin() + 2, canonical.begin() + 8, 0);
-        reportIdentity = "sl651:observation:v1:" + link_.id + ':' + device->second->id + ':' +
-            detail::hexByte(parsed->functionCode) + ':' + ruvia::encode_upper_hex(std::as_bytes(std::span(canonical)));
-        parsed->acquisitionId = acquisitionIdentity(reportIdentity, 0);
-    }
-    auto& acquisitions = reportAcquisitions_[parsed->deviceCode];
-    const auto existing = std::find_if(acquisitions.begin(), acquisitions.end(), [&](const auto& entry) {
-        return entry.first == reportIdentity;
-    });
-    if (existing != acquisitions.end()) {
-        parsed->acquisitionId = existing->second;
-    } else {
-        const auto command = pendingCommands_.find(parsed->deviceCode);
-        if (command != pendingCommands_.end() && command->second.functionCode == parsed->functionCode) {
-            parsed->acquisitionId = command->second.id;
-        }
-        acquisitions.emplace_back(reportIdentity, parsed->acquisitionId);
-        if (acquisitions.size() > 64) {
-            acquisitions.erase(acquisitions.begin());
-        }
-    }
+    parsed->acquisitionId = reportAcquisition(*device->second, *parsed);
     ProtocolAction received{ .kind = ProtocolActionKind::ObserveParsed,
                              .connectionId = connectionId_,
                              .deviceId = device->second->id,
@@ -590,6 +545,18 @@ auto Session::consumeFrame(const ProtocolInput& input, std::vector<std::uint8_t>
     }
     appendReportActions(actions, input, *device->second, *parsed);
     return actions;
+}
+
+auto Session::reportAcquisition(const DeviceDefinition& device, const ParsedFrame& frame) const -> std::string {
+    // 查询可返回多条独立观测，命令 ID 只关联结果；重连、补发均按测站及正文认同一条。
+    if (detail::observationTimeMilliseconds(frame.body, frame.functionCode, device.timezone)) {
+        // 定时报、加报补发时可以更新发报时间，沿用原有观测身份。
+        auto canonical = ruvia::encode_upper_hex(std::as_bytes(std::span(frame.body)));
+        std::fill(canonical.begin() + 4, canonical.begin() + 16, '0');
+        return acquisitionIdentity("sl651:observation:v1:" + link_.id + ':' + device.id + ':' + detail::hexByte(frame.functionCode) + ':' + canonical, 0);
+    }
+    const std::string_view body(reinterpret_cast<const char*>(frame.body.data()), frame.body.size());
+    return acquisitionIdentity("sl651:report:v1:" + link_.id + ':' + device.id + ':' + detail::hexByte(frame.functionCode) + ':' + utils::sha256Hex(body), frame.ending);
 }
 
 auto Session::parseFrame(std::vector<std::uint8_t> frame) const -> std::optional<ParsedFrame> {
@@ -673,6 +640,7 @@ auto Session::consumeMulti(const ProtocolInput& input, const DeviceDefinition& d
     }
     if (current == multiPackets_.end()) {
         auto header = frame;
+        header.acquisitionId = acquisitionIdentity(input.messageId, nextPacketSequence_);
         header.body.clear();
         header.rawFrames.clear();
         current = multiPackets_.emplace(key, MultiPacket{ .total = frame.totalPackets, .totalDeadline = std::chrono::steady_clock::now() + kMultiPacketTotalTimeout, .header = std::move(header) }).first;
@@ -761,7 +729,8 @@ auto Session::consumeMulti(const ProtocolInput& input, const DeviceDefinition& d
 
 auto Session::parsedAction(const ProtocolInput& input, const DeviceDefinition& device, const ParsedFrame& frame) const -> ProtocolAction {
     message::ParsedDeviceMessage message;
-    message.acquisitionId = frame.acquisitionId;
+    // 分片调试轮次从首个到达的分片开始，历史身份则取完整正文，与分片顺序无关。
+    message.acquisitionId = frame.totalPackets ? reportAcquisition(device, frame) : frame.acquisitionId;
     message.causationId = input.messageId;
     message.linkId = link_.id;
     message.deviceId = device.id;
@@ -783,7 +752,8 @@ auto Session::parsedAction(const ProtocolInput& input, const DeviceDefinition& d
              .connectionId = connectionId_,
              .deviceId = device.id,
              .deviceCode = device.code,
-             .parsed = std::move(message) };
+             .parsed = std::move(message),
+             .acquisitionId = frame.totalPackets ? frame.acquisitionId : std::string{} };
 }
 
 auto Session::valuesJson(const DeviceDefinition& device, const ParsedFrame& frame) const -> std::string {

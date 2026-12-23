@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { historyFrames } from '../../fixtures/database/telemetry_frame.fixture';
 import { apiBase, databaseUrl, redisUrl } from '../../fixtures/integration/architecture-fixture';
 import {
     ADMIN_USER_ID,
@@ -9,7 +10,6 @@ import {
     openSnapshotSubscription,
     type SnapshotSubscription,
 } from '../../fixtures/live/sse-fixture';
-import { journalDrained } from '../../fixtures/redis/telemetry.fixture';
 
 const db = new Bun.SQL(databaseUrl),
     redis = new Bun.RedisClient(redisUrl);
@@ -126,7 +126,6 @@ try {
         'fixture workers are not ready'
     );
     await db`INSERT INTO edge_node(id,platform_id,imei,enrollment_status) VALUES(${node},${platform},${identity},'approved')`;
-    await redis.send('SET', [`iot:edge:auth:${identity}`, `${node}|approved`]);
     const helloDatabaseClockBefore = await databaseClockMilliseconds();
     let helloDatabaseTimeMs: bigint | undefined;
     let sequence = 1n,
@@ -280,6 +279,8 @@ try {
         // for the device whose realtime SSE is asserted below.
         if (protocol === 'MC') await request(`/v1/protocols/${model.id}`, { config }, 'PUT');
         await request(`/v1/devices/${device}/debug`, { enabled: true }, 'PUT');
+        const [{ desired }] =
+            await db`SELECT status->'config'->>'desiredVersion' AS desired FROM edge_node WHERE id=${node}`;
         let deviceConfig: Map<number, bigint | Buffer> | undefined,
             pointConfig: Map<number, bigint | Buffer> | undefined;
         let deviceRevision: bigint | undefined,
@@ -306,7 +307,7 @@ try {
             if (
                 !deviceConfig ||
                 !pointConfig ||
-                typeof deviceRevision !== 'bigint' ||
+                deviceRevision !== BigInt(desired) ||
                 deviceRevision !== pointRevision
             )
                 return false;
@@ -372,9 +373,16 @@ try {
                 (await db`SELECT 1 FROM telemetry_frame WHERE device_id=${device}`).length > 0,
             `${protocol} edge telemetry not persisted`
         );
-        const [persisted] = await db`SELECT points -> ${point}::text ->> 'value' AS value
-            FROM telemetry_frame WHERE device_id=${device} AND id=${report}`;
-        assert.equal(persisted.value, protocol === 'DLT645' ? '12345678901234.56' : '42');
+        const persisted = (await historyFrames(db, device)).find((frame) => frame.id === report);
+        assert.equal(persisted?.values[point], protocol === 'DLT645' ? 12345678901234.56 : 42);
+        const latestValue = async () => {
+            const { data } = await request(`/v1/devices/${device}`, undefined, 'GET');
+            return data.elements.find((item: { id: string }) => item.id === point)?.value;
+        };
+        const readbackStored = async (value: number, id?: string) =>
+            (await historyFrames(db, device)).some(
+                (frame) => frame.values[point] === value && (!id || frame.id === id)
+            );
         const accepted = await request(`/v1/devices/${device}/commands`, {
             idempotency_key: crypto.randomUUID(),
             elements: [{ elementId: point, value: protocol === 'DLT645' ? '13.25' : '13' }],
@@ -466,11 +474,7 @@ try {
             );
             await nextRealtime('13');
             await until(
-                async () =>
-                    (
-                        await db`SELECT 1 FROM telemetry_frame WHERE device_id=${device}
-                            AND points -> ${point}::text @> '{"value_type":"number","value":13}' LIMIT 1`
-                    ).length > 0,
+                () => readbackStored(13),
                 'successful actual readback was not persisted as telemetry'
             );
             socket.send(envelope(52, commandResult(5, true, 'late ambiguous disconnect')));
@@ -481,9 +485,7 @@ try {
                 'late ambiguous result overwrote verified success'
             );
             assert.equal(
-                (
-                    await db`SELECT points->${point}::text->>'value' AS value FROM telemetry_state WHERE device_id=${device}`
-                )[0].value,
+                await latestValue(),
                 '13',
                 'a result without an actual reading erased the last readback'
             );
@@ -517,11 +519,7 @@ try {
                     `${expectedStatus} was not persisted`
                 );
                 await until(
-                    async () =>
-                        (
-                            await db`SELECT 1 FROM telemetry_frame WHERE device_id=${device}
-                                AND points -> ${point}::text -> 'value' = to_jsonb(${actual}::int) LIMIT 1`
-                        ).length > 0,
+                    () => readbackStored(actual),
                     `${expectedStatus} actual readback did not reach history`
                 );
             }
@@ -536,24 +534,10 @@ try {
             const oldId = crypto.randomUUID();
             socket.send(envelope(52, oldResult, oldId));
             await until(
-                async () =>
-                    (
-                        await db`SELECT 1 FROM telemetry_frame WHERE device_id=${device} AND id=${oldId}
-                            AND points -> ${point}::text @> '{"value_type":"number","value":5}'`
-                    ).length > 0,
+                () => readbackStored(5, oldId),
                 'late actual readback was not retained in history'
             );
-            await until(
-                () => journalDrained(redis),
-                'late readback latest consumer did not finish'
-            );
-            assert.equal(
-                (
-                    await db`SELECT points->${point}::text->>'value' AS value FROM telemetry_state WHERE device_id=${device}`
-                )[0].value,
-                '9',
-                'late readback overwrote a newer actual value'
-            );
+            assert.equal(await latestValue(), '9', 'late readback overwrote a newer actual value');
             socket.send(envelope(52, oldResult, oldId));
             await Bun.sleep(100);
             assert.equal(
@@ -583,25 +567,18 @@ try {
             );
             await nextRealtime('11');
             await until(
-                async () =>
-                    (
-                        await db`SELECT 1 FROM telemetry_frame WHERE id=${filteredId}
-                            AND points -> ${point}::text @> '{"value_type":"number","value":11}'`
-                    ).length > 0,
+                () => readbackStored(11, filteredId),
                 'filtered readback did not reach history'
             );
             assert.equal(
-                (
-                    await db`SELECT points ? ${unrelated}::text AS polluted FROM telemetry_frame WHERE id=${filteredId}`
-                )[0].polluted,
+                (await historyFrames(db, device)).some((frame) => unrelated in frame.values),
                 false,
                 'unrelated actual point polluted command readback history'
             );
+            const latest = await request(`/v1/devices/${device}`, undefined, 'GET');
             assert.equal(
-                (
-                    await db`SELECT points->${unrelated}::text AS value FROM telemetry_state WHERE device_id=${device}`
-                )[0].value,
-                null,
+                latest.data.elements.some((item: { id: string }) => item.id === unrelated),
+                false,
                 'unrelated actual point polluted latest'
             );
             await stream.close();
@@ -870,7 +847,6 @@ try {
 } finally {
     for (const stream of subscriptions) await stream.close();
     socket?.close();
-    await redis.send('DEL', [`iot:edge:auth:${identity}`]);
     redis.close();
     await db.close();
 }

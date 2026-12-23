@@ -22,7 +22,6 @@
 #include "service/modules/edge_node/edge_node.tables.entity.h"
 #include "service/modules/system/audit/audit.service.h"
 #include "service/modules/system/auth/auth.service.h"
-#include "service/modules/system/outbox/outbox.service.h"
 #include "service/modules/vpn/control.internal.h"
 #include "service/modules/vpn/network/network.internal.h"
 #include "service/modules/vpn/query.internal.h"
@@ -82,7 +81,6 @@ ruvia::task<void> discardEdgePeer(service::middleware::RequestContext& c, std::s
             .and_where(entities::VpnPeerEntity::column<"config_revision">() == revision);
         (void)co_await removalBuilder.execute();
     });
-    co_await service::system::OutboxService::notifyCommitted(c);
 }
 } // namespace
 
@@ -228,7 +226,6 @@ ruvia::task<std::string> VpnPeerService::create(service::middleware::RequestCont
         const auto generation = co_await insertBuilder.get_scalar<std::int64_t>();
         co_return Allocation{ std::move(id), false, *generation };
     });
-    co_await service::system::OutboxService::notifyCommitted(c);
     if (edge) {
         std::exception_ptr failure;
         try {
@@ -253,7 +250,6 @@ ruvia::task<std::string> VpnPeerService::create(service::middleware::RequestCont
                 service::common::fail(kAddressConflictErrorCode, "该 Edge 节点已经加入 VPN 网络", 409);
             }
         });
-        co_await service::system::OutboxService::notifyCommitted(c);
     }
     co_await service::audit::recordSuccess(db(c), c.worker_state<service::common::UuidV7State>(), c.userId, reused ? "vpn.peer.reactivate" : "vpn.peer.create", "vpn_peer", id);
     if (edge) {
@@ -292,7 +288,6 @@ ruvia::task<void> VpnPeerService::revoke(service::middleware::RequestContext& c,
     if (!peer) {
         service::common::fail(kStateConflictErrorCode, "VPN Peer 已变更，请刷新后重试", 409);
     }
-    co_await service::system::OutboxService::notifyCommitted(c);
     co_await service::audit::recordSuccess(db(c), c.worker_state<service::common::UuidV7State>(), c.userId, "vpn.peer.revoke", "vpn_peer", id);
     if (!peer->is_null<"edge_node_id">()) {
         co_await queueEdgeConfig(c, id);

@@ -24,7 +24,6 @@
 #include "service/modules/edge_node/access/access.service.h"
 #include "service/modules/edge_node/edge_node.entity.h"
 #include "service/modules/edge_node/operations/operations.service.h"
-#include "service/modules/system/outbox/outbox.service.h"
 
 namespace service::edge_node {
 
@@ -210,7 +209,6 @@ ruvia::task<TaskDto> IoService::controlIo(service::middleware::RequestContext& c
     if (!deadline) {
         co_return answer;
     }
-    co_await service::system::OutboxService::notifyCommitted(c);
     module_pb::CommandRequest command;
     std::uint8_t bytes[16]{};
     (void)service::common::uuidBytes(id, bytes);

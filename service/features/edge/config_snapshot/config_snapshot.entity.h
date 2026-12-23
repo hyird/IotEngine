@@ -47,6 +47,7 @@ RUVIA_DB_ENTITY(
     RUVIA_DB_COLUMN(node_id, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::uuid, .primary_key_ = true }),
     RUVIA_DB_COLUMN(revision, std::int64_t, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::big_int, .primary_key_ = true }),
     RUVIA_DB_COLUMN(sha256, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::varchar, .length_ = 64 }),
+    RUVIA_DB_COLUMN(content_sha256, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::varchar, .length_ = 64 }),
     RUVIA_DB_COLUMN(item_count, std::int32_t, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::integer }),
     RUVIA_DB_COLUMN(status, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::varchar, .length_ = 20, .default_expression_ = ruvia::fixed_string{ "'pending'::character varying" } }),
     RUVIA_DB_COLUMN(message, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::varchar, .length_ = 256, .default_expression_ = ruvia::fixed_string{ "''::character varying" } }),
@@ -57,15 +58,14 @@ RUVIA_DB_ENTITY(
     RUVIA_DB_COLUMN(delivery_generation, std::int64_t, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::big_int, .default_expression_ = ruvia::fixed_string{ "0" } })
 );
 
+// content_sha256 为空表示目标版本没有快照：构建曾被拒绝，或版本来自旧平台。
 RUVIA_DB_PROJECTION(
     DesiredConfiguration,
     RUVIA_DB_COLUMN(desired_revision, std::uint64_t),
+    RUVIA_DB_COLUMN(active_revision, std::uint64_t),
     RUVIA_DB_COLUMN(state, std::string),
-    RUVIA_DB_COLUMN(message, std::string),
-    RUVIA_DB_COLUMN(stale_snapshot, bool),
-    RUVIA_DB_COLUMN(has_snapshot, bool),
-    RUVIA_DB_COLUMN(delivery_generation, std::int64_t, ruvia::db_column_options{ .nullable_ = true }),
-    RUVIA_DB_COLUMN(active_revision, std::uint64_t)
+    RUVIA_DB_COLUMN(content_sha256, std::string, ruvia::db_column_options{ .nullable_ = true }),
+    RUVIA_DB_COLUMN(delivery_generation, std::int64_t, ruvia::db_column_options{ .nullable_ = true })
 );
 
 } // namespace service::edge::persistence

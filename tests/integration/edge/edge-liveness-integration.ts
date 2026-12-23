@@ -7,8 +7,7 @@ import { databaseUrl, redisUrl } from '../../fixtures/integration/architecture-f
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
 const deadlinesKey = 'iot:edge:session-deadlines';
-const authKeys: string[] = [];
-const seed = () => seedNode(db, redis, authKeys);
+const seed = () => seedNode(db);
 type Probe = ReturnType<typeof connectProbe>;
 const probes: Probe[] = [];
 
@@ -142,7 +141,6 @@ try {
         if (probe.socket.readyState !== WebSocket.CLOSED) probe.socket.terminate();
     }
     await Promise.all(probes.map((probe) => probe.closed));
-    if (authKeys.length) await redis.send('DEL', authKeys);
     await db.close();
     redis.close();
 }

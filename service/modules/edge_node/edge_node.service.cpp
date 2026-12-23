@@ -31,7 +31,6 @@
 #include "service/modules/edge_node/enrollment.internal.h"
 #include "service/modules/edge_node/firmware/firmware.service.h"
 #include "service/modules/system/auth/auth.service.h"
-#include "service/modules/system/outbox/outbox.service.h"
 
 namespace service::edge_node {
 
@@ -87,7 +86,7 @@ ruvia::task<ruvia::db_query> normalizedSlots(ruvia::db_transaction& transaction,
     co_return slots;
 }
 
-ruvia::task<bool> reorderSlots(ruvia::db_transaction& transaction, const std::vector<std::string>& ids) {
+ruvia::task<void> reorderSlots(ruvia::db_transaction& transaction, const std::vector<std::string>& ids) {
     co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kEdgeNodeOrder);
     auto nodes = transaction.repository<Node>();
     ruvia::db_query peer;
@@ -113,7 +112,7 @@ ruvia::task<bool> reorderSlots(ruvia::db_transaction& transaction, const std::ve
         }
     }
     if (!changed) {
-        co_return false;
+        co_return;
     }
 
     ruvia::db_query incoming;
@@ -153,7 +152,6 @@ ruvia::task<bool> reorderSlots(ruvia::db_transaction& transaction, const std::ve
     if ((co_await update.execute()).affected_rows() == 0) {
         service::common::fail(17001, "排序节点不存在", 404);
     }
-    co_return true;
 }
 
 } // namespace
@@ -161,7 +159,6 @@ ruvia::task<bool> reorderSlots(ruvia::db_transaction& transaction, const std::ve
 ruvia::task<void> EdgeNodeService::syncNode(service::middleware::RequestContext& c, std::string_view nodeId) {
     co_await EdgeAccessService::requireNodeAccess(c, nodeId, "control");
     const auto eventId = co_await service::common::stageEdgeSnapshot(c, db(c), nodeId, c.userId, true);
-    co_await service::system::OutboxService::notifyCommitted(c);
     (void)co_await service::common::queueEdgeSnapshot(c, eventId);
 }
 
@@ -180,12 +177,9 @@ ruvia::task<void> EdgeNodeService::reorderNodes(service::middleware::RequestCont
             service::common::fail(17003, "节点排序列表包含无效或重复的节点 ID", 400);
         }
     }
-    const bool reordered = co_await db(c).in_transaction([&ids](ruvia::db_transaction& transaction) {
+    co_await db(c).in_transaction([&ids](ruvia::db_transaction& transaction) {
         return reorderSlots(transaction, ids);
     });
-    if (reordered) {
-        co_await service::system::OutboxService::notifyCommitted(c);
-    }
 }
 
 ruvia::task<void> EdgeNodeService::setEnrollment(service::middleware::RequestContext& c, std::string_view id, const EnrollmentBody& body) {
@@ -198,13 +192,11 @@ ruvia::task<void> EdgeNodeService::setEnrollment(service::middleware::RequestCon
         service::common::fail(17003, "注册状态无效", 400);
     }
     const std::string name = body.get<"name">() ? std::string(body.get<"name">()->view()) : std::string{};
-    std::string_view stage = "database";
     try {
-        const auto [key, eventId] = co_await db(c).in_transaction([&c, id, &status, &name](ruvia::db_transaction& transaction) -> ruvia::task<std::pair<std::string, std::string>> {
+        const auto eventId = co_await db(c).in_transaction([&c, id, &status, &name](ruvia::db_transaction& transaction) -> ruvia::task<std::string> {
             auto updateBuilder = transaction.repository<entities::EdgeNodeEntity>().update_builder();
-            updateBuilder.set(entities::EdgeNodeEntity::column<"enrollment_status">().set(status)).set(entities::EdgeNodeEntity::column<"name">().set_null_if_empty(name)).set(entities::EdgeNodeEntity::column<"approved_by">().set(c.userId)).set(entities::EdgeNodeEntity::column<"approved_at">().set_now()).set(entities::EdgeNodeEntity::column<"updated_at">().set_now()).where(entities::EdgeNodeEntity::column<"id">() == id).returning({ entities::EdgeNodeEntity::column<"imei">().select() });
-            const auto imei = co_await updateBuilder.get_scalar<std::string>();
-            if (!imei) {
+            updateBuilder.set(entities::EdgeNodeEntity::column<"enrollment_status">().set(status)).set(entities::EdgeNodeEntity::column<"name">().set_null_if_empty(name)).set(entities::EdgeNodeEntity::column<"approved_by">().set(c.userId)).set(entities::EdgeNodeEntity::column<"approved_at">().set_now()).set(entities::EdgeNodeEntity::column<"updated_at">().set_now()).where(entities::EdgeNodeEntity::column<"id">() == id);
+            if ((co_await updateBuilder.execute()).affected_rows() == 0) {
                 service::common::fail(17001, "边缘节点不存在", 404);
             }
             co_await service::auth::ResourceAcl::grantCreatorManage(
@@ -214,13 +206,8 @@ ruvia::task<void> EdgeNodeService::setEnrollment(service::middleware::RequestCon
                 "edge_node",
                 id
             );
-            auto eventId = co_await service::common::stageEdgeSnapshot(c, transaction, id, c.userId);
-            co_return std::pair{ service::message::edge::authKey(*imei), std::move(eventId) };
+            co_return co_await service::common::stageEdgeSnapshot(c, transaction, id, c.userId);
         });
-        co_await service::system::OutboxService::notifyCommitted(c);
-        const auto value = std::string(id) + "|" + status;
-        stage = "redis";
-        (void)co_await redis(c).set(key, value);
         try {
             // Approval must be useful without a second manual click. Queue the
             // current device snapshot immediately; the gateway will deliver it
@@ -238,7 +225,7 @@ ruvia::task<void> EdgeNodeService::setEnrollment(service::middleware::RequestCon
                      << " error=unknown exception";
         }
     } catch (const std::exception& error) {
-        LOG_WARN << "edge enrollment update failed: stage=" << stage << " node_id=" << id
+        LOG_WARN << "edge enrollment update failed: node_id=" << id
                  << " status=" << status << " error=" << error.what();
         throw;
     }
@@ -251,23 +238,22 @@ ruvia::db_write_query_builder<entities::EdgeNodeEntity> pendingEnrollmentRemoval
     std::string_view id
 ) {
     auto removal = nodes.delete_builder();
-    removal.where(entities::EdgeNodeEntity::column<"id">() == id && entities::EdgeNodeEntity::column<"enrollment_status">() == "pending")
-        .returning({ entities::EdgeNodeEntity::column<"imei">().select() });
+    removal.where(entities::EdgeNodeEntity::column<"id">() == id && entities::EdgeNodeEntity::column<"enrollment_status">() == "pending");
     return removal;
 }
 
 ruvia::task<void> EdgeNodeService::removeEnrollment(service::middleware::RequestContext& c, std::string_view id) {
     auto nodes = db(c).repository<Node>();
-    std::optional<std::string> imei;
+    bool removed = false;
     try {
-        imei = co_await pendingEnrollmentRemoval(nodes, id).get_scalar<std::string>();
+        removed = (co_await pendingEnrollmentRemoval(nodes, id).execute()).affected_rows() != 0;
     } catch (const ruvia::db_error& error) {
         if (error.kind() != ruvia::db_error_kind::foreign_key_violation) {
             throw;
         }
         service::common::fail(17008, "注册申请仍被采集链路引用，无法删除", 409);
     }
-    if (!imei) {
+    if (!removed) {
         auto existing = nodes.query_builder();
         existing.where(Node::column<"id">() == id);
         if (!co_await existing.get_exists()) {
@@ -275,11 +261,8 @@ ruvia::task<void> EdgeNodeService::removeEnrollment(service::middleware::Request
         }
         service::common::fail(17008, "只能删除待处理的注册申请", 409);
     }
-    co_await service::system::OutboxService::notifyCommitted(c);
     (void)co_await redis(c).del(
-        service::message::edge::authKey(*imei),
         service::message::edge::sessionKey(id),
-        service::message::edge::metadataKey(id),
         service::message::edge::egressKey(id),
         service::message::edge::configKey(id),
         service::message::edge::configRevisionKey(id),
@@ -301,7 +284,6 @@ ruvia::task<void> EdgeNodeService::renameNode(service::middleware::RequestContex
         .set(Node::column<"updated_at">().set_now())
         .where(Node::column<"id">() == id && Node::column<"name">().to_expr().is_distinct_from(nameValue.view()));
     if ((co_await update.execute()).affected_rows() != 0) {
-        co_await service::system::OutboxService::notifyCommitted(c);
         co_return;
     }
     auto existing = nodes.query_builder();

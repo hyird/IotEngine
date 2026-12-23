@@ -128,7 +128,6 @@ ruvia::task<void> MqttService::save(service::middleware::RequestContext& c, std:
         }
         co_await service::system::OutboxService::enqueueConfigEvent(transaction, "mqtt", id ? "updated" : "created", targetId, service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>()));
     });
-    co_await notifyCatalogCommitted(c);
 }
 
 ruvia::task<void> MqttService::remove(service::middleware::RequestContext& c, std::string_view id) {

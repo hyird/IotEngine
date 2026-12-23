@@ -3,9 +3,6 @@
 #include <array>
 #include <string_view>
 
-#include <ruvia/task.h>
-
-#include "service/middleware/request_context.h"
 #include "service/modules/alert/alert.tables.entity.h"
 
 namespace service::alert::rule {
@@ -24,7 +21,5 @@ inline constexpr std::array<std::string_view, 12> kInsertColumns{
     entities::AlertRuleEntity::column_name<"remark">(),
     entities::AlertRuleEntity::column_name<"created_by">(),
 };
-
-ruvia::task<void> notifyCommitted(service::middleware::RequestContext& c);
 
 } // namespace service::alert::rule

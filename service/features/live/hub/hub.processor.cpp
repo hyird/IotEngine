@@ -202,6 +202,9 @@ std::shared_ptr<common::LivePort::Subscription> LiveHub::subscribe(
         })) {
         subscriber->readers = readers_;
         ++*readers_;
+        if (onReader_) {
+            onReader_();
+        }
     }
     subscribers_.push_back(subscriber);
     return subscriber;

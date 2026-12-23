@@ -74,6 +74,7 @@ ruvia::task<void> runCollector(
     ruvia::redis_config redisConfig,
     service::gb28181::Config gbConfig,
     service::common::WorkerIdentity identity,
+    std::shared_ptr<const service::telemetry::Router> router,
     std::promise<void> ready,
     ruvia::stop_token stopped
 ) {
@@ -110,7 +111,8 @@ ruvia::task<void> runCollector(
             loop,
             std::move(redis),
             identity,
-            owner.pubSubHub
+            owner.pubSubHub,
+            std::move(router)
         );
         if (gbConfig.enabled) {
             owner.gb28181 = std::make_unique<service::gb28181::CollectorRuntime>(
@@ -149,7 +151,7 @@ ruvia::task<void> runCollector(
 
 } // namespace
 
-void CollectorWorkers::start(ruvia::redis_config redis, std::size_t count, const gb28181::Config& gbConfig, const std::string& instance) {
+void CollectorWorkers::start(ruvia::redis_config redis, std::size_t count, const gb28181::Config& gbConfig, const std::string& instance, std::shared_ptr<const telemetry::Router> router) {
     if (pool_) {
         return;
     }
@@ -176,6 +178,7 @@ void CollectorWorkers::start(ruvia::redis_config redis, std::size_t count, const
                 redis,
                 gbConfig,
                 service::common::WorkerIdentity{ instance, index, count, service::message::RedisChannelScope{ redis.database_ } },
+                router,
                 std::move(ready),
                 stop->token()
             ));

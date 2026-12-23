@@ -162,10 +162,12 @@ BEGIN
         ) THEN
             RETURN NEW;
         END IF;
-        -- Binding writes already hold this lock via the acquisition statement trigger.
-        PERFORM pg_advisory_xact_lock()sql");
+    END IF;
+    -- Bindings and node controls exclude each other; both sides check under the same lock.
+    PERFORM pg_advisory_xact_lock()sql");
     sql.append(std::to_string(message::lock::kAcquisitionConfiguration));
     sql.append(R"sql();
+    IF TG_TABLE_NAME = 'edge_task' THEN
         IF EXISTS (
             SELECT FROM public.device_external_io_binding
             WHERE node_id = NEW.node_id AND kind = 'DO' AND channel = NEW.request->>'channel'

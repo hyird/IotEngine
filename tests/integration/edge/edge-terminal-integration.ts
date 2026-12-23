@@ -113,7 +113,6 @@ try {
         let socket: WebSocket | undefined, release: (() => void) | undefined;
         try {
             await db`INSERT INTO edge_node(id,platform_id,imei,enrollment_status) VALUES(${node},${platform},${identity},'approved')`;
-            await redis.send('SET', [`iot:edge:auth:${identity}`, `${node}|approved`]);
             let sequence = 1n,
                 epoch = 0n;
             const commands: { tag: number; fields: Map<number, bigint | Buffer> }[] = [];
@@ -491,7 +490,6 @@ try {
             release?.();
             channel.reset();
             socket?.close();
-            await redis.send('DEL', [`iot:edge:auth:${identity}`]);
         }
     }
     assert.equal(

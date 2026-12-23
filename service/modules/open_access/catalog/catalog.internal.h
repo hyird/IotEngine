@@ -31,6 +31,5 @@ ruvia::model_array<ruvia::model_string> accessStrings(const Range& values) {
 ruvia::db_predicate activeTarget(std::string_view kind, std::string_view id);
 ruvia::task<void> ensureTargetNameAvailable(service::middleware::RequestContext& c, std::string_view kind, std::string_view accessKeyId, std::string_view name, std::optional<std::string_view> except);
 ruvia::task<void> removeTarget(service::middleware::RequestContext& c, std::string_view kind, std::string_view id, std::string_view accessKeyId);
-ruvia::task<void> notifyCatalogCommitted(service::middleware::RequestContext& c);
 
 } // namespace service::open_access

@@ -36,7 +36,6 @@
 #include "service/modules/edge_node/edge_node.tables.entity.h"
 #include "service/modules/edge_node/firmware/firmware.upload.h"
 #include "service/modules/edge_node/operations/operations.service.h"
-#include "service/modules/system/outbox/outbox.service.h"
 
 namespace service::edge_node {
 
@@ -239,7 +238,6 @@ ruvia::task<void> finishFirmwareUpload(
                 co_return co_await createFirmwareTask(c, transaction, nodeId, newStorageId, body.get<"keepSettings">());
             });
         }
-        co_await service::system::OutboxService::notifyCommitted(c);
         stored = true;
         co_await EdgeOperationService::queueControl(c, nodeId, service::message::edge::NodeOperation::QueueFirmware, *request);
     } catch (...) {
@@ -282,7 +280,6 @@ ruvia::task<bool> FirmwareService::reuseFirmware(service::middleware::RequestCon
     if (!request) {
         co_return false;
     }
-    co_await service::system::OutboxService::notifyCommitted(c);
     co_await EdgeOperationService::queueControl(c, nodeId, service::message::edge::NodeOperation::QueueFirmware, *request);
     co_return true;
 }

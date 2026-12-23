@@ -134,7 +134,6 @@ ruvia::task<CreatedWebhook> WebhookService::create(service::middleware::RequestC
         );
         co_await service::system::OutboxService::enqueueConfigEvent(transaction, "webhook", "created", id, service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>()));
     });
-    co_await notifyCatalogCommitted(c);
     CreatedWebhook result;
     result.set<"id">(id).set<"accessKeyId">(accessKeyId).set<"name">(name).set<"url">(url).set<"status">(status).set<"timeoutSeconds">(timeout).set<"skipTlsVerify">(skipTlsVerify).set<"headers">(std::move(headerValues)).set<"eventTypes">(std::move(eventValues)).set<"hasSecret">(secret.has_value());
     co_return result;
@@ -184,7 +183,6 @@ ruvia::task<void> WebhookService::update(service::middleware::RequestContext& c,
         }
         co_await service::system::OutboxService::enqueueConfigEvent(transaction, "webhook", "updated", id, service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>()));
     });
-    co_await notifyCatalogCommitted(c);
 }
 
 ruvia::task<void> WebhookService::remove(service::middleware::RequestContext& c, std::string_view id) {

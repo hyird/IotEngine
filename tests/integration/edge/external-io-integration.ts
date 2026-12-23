@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { type HistoryFrame, historyFrames } from '../../fixtures/database/telemetry_frame.fixture';
 import { apiBase, databaseUrl, redisUrl } from '../../fixtures/integration/architecture-fixture';
 import {
     ADMIN_USER_ID,
@@ -9,8 +10,6 @@ import {
     openSnapshotSubscription,
     type SnapshotSubscription,
 } from '../../fixtures/live/sse-fixture';
-import { sharedChannel } from '../../fixtures/redis/redis_channel.fixture';
-import { appendTelemetry, journalDrained } from '../../fixtures/redis/telemetry.fixture';
 
 const db = new Bun.SQL(databaseUrl),
     redis = new Bun.RedisClient(redisUrl);
@@ -124,7 +123,6 @@ try {
         'fixture not ready'
     );
     await db`INSERT INTO edge_node(id,platform_id,imei,enrollment_status) VALUES(${node},${platform},${identity},'approved')`;
-    await redis.send('SET', [`iot:edge:auth:${identity}`, `${node}|approved`]);
     const primaryConfig = {
         storagePolicy: 'change',
         readInterval: 1,
@@ -470,6 +468,10 @@ try {
         'configuration was not applied'
     );
     const sendRecord = (record: Buffer) => socket!.send(envelope(40, field(1, record)));
+    const stored = async (check: (frame: HistoryFrame) => boolean) =>
+        (await historyFrames(db, device)).filter(check);
+    const untilStored = (check: (frame: HistoryFrame) => boolean, message: string) =>
+        until(async () => (await stored(check)).length > 0, message);
     // Keep the entire replay timeline before reception, even on a fast worker.
     const t = Date.now() - 2000;
     const common = (
@@ -499,31 +501,19 @@ try {
         field(4, Buffer.concat([field(1, 4), doubleField(5, 0.002)])),
     ]);
     sendRecord(Buffer.concat([...common(crypto.randomUUID(), 7, io, t + 1), field(9, aiValue)]));
-    await until(
-        async () =>
-            (
-                await db`SELECT 1 FROM telemetry_frame WHERE device_id=${device}
-                    AND source='derived' AND points -> ${derived}::text @> '{"value_type":"number","value":12}' LIMIT 1`
-            ).length > 0,
+    await untilStored(
+        (frame) => frame.source === 'derived' && frame.values[derived] === 12,
         'cross-source derived value not persisted'
     );
-    await until(
-        async () =>
-            (
-                await db`SELECT 1 FROM telemetry_frame WHERE device_id=${device}
-                    AND points -> ${combined}::text @> '{"value_type":"number","value":14}' LIMIT 1`
-            ).length > 0,
+    await untilStored(
+        (frame) => frame.values[combined] === 14,
         'chained cross-source value not persisted'
     );
-    // Derived history commits with the acquisition journal before raw telemetry
-    // reaches its history consumer; wait for both durable results independently.
-    await until(
-        async () =>
-            (
-                await db`SELECT 1 FROM telemetry_frame WHERE device_id=${device}
-                    AND protocol='ExternalIO' AND source='edge'
-                    AND points -> ${analog}::text @> '{"value_type":"number","value":2}' LIMIT 1`
-            ).length > 0,
+    await untilStored(
+        (frame) =>
+            frame.protocol === 'ExternalIO' &&
+            frame.source === 'edge' &&
+            frame.values[analog] === 2,
         'raw IO value not persisted'
     );
     const accepted = await request(`/v1/devices/${device}/commands`, {
@@ -566,13 +556,11 @@ try {
     const [saved] = await db`SELECT protocol,model_id FROM command_operation WHERE id=${operation}`;
     assert.equal(saved.protocol, 'ExternalIO');
     assert.equal(saved.model_id, io);
-    await until(
-        async () =>
-            (
-                await db`SELECT 1 FROM telemetry_frame WHERE device_id=${device}
-                    AND model_id=${io} AND protocol='ExternalIO'
-                    AND points -> ${output}::text @> '{"value_type":"boolean","value":1}' LIMIT 1`
-            ).length > 0,
+    await untilStored(
+        (frame) =>
+            frame.modelId === io &&
+            frame.protocol === 'ExternalIO' &&
+            frame.values[output] === true,
         'ExternalIO DO command readback did not reach history with its own model'
     );
     await until(async () => {
@@ -598,13 +586,14 @@ try {
     sendRecord(Buffer.concat([...common(crypto.randomUUID(), 7, io, t + 2), field(9, aiValue)]));
     await until(
         async () =>
-            Number(
-                (
-                    await db`SELECT count(*) AS count FROM telemetry_frame WHERE device_id=${device}
-                        AND protocol='ExternalIO' AND source='edge'
-                        AND points -> ${analog}::text @> '{"value_type":"number","value":2}'`
-                )[0].count
-            ) >= 2,
+            (
+                await stored(
+                    (frame) =>
+                        frame.protocol === 'ExternalIO' &&
+                        frame.source === 'edge' &&
+                        frame.values[analog] === 2
+                )
+            ).length >= 2,
         'IO report policy inherited the acquisition protocol change policy'
     );
     // An older sample must be retained in history without moving the combined
@@ -615,12 +604,8 @@ try {
         field(4, Buffer.concat([field(1, 4), doubleField(5, 0.001)])),
     ]);
     sendRecord(Buffer.concat([...common(late, 7, io, t - 1000), field(9, oldAi)]));
-    await until(
-        async () =>
-            (
-                await db`SELECT 1 FROM telemetry_frame WHERE device_id=${device} AND id=${late}
-                    AND points -> ${analog}::text @> '{"value_type":"number","value":1}'`
-            ).length > 0,
+    await untilStored(
+        (frame) => frame.id === late && frame.values[analog] === 1,
         'late IO sample missing from history'
     );
     await until(async () => {
@@ -635,62 +620,6 @@ try {
         (await livePoints()).get(derived)?.value,
         '12',
         'late IO sample regressed the live derived value'
-    );
-
-    const rawReading = (id: string, time: number, value: number) =>
-        Buffer.concat([
-            ...common(id, 2, primary, time),
-            field(14, Buffer.from([0, 7, 0, 0, 0, 5, 1, 3, 2, 0, value])),
-            field(20, Buffer.from([0, 7, 0, 0, 0, 6, 1, 3, 0, 100, 0, 1])),
-        ]);
-    // Exercise durable incremental state and a late replay spanning multiple pages.
-    for (let index = 0; index < 300; index++)
-        sendRecord(rawReading(crypto.randomUUID(), t + 3 + index * 2, 10));
-    await until(
-        async () =>
-            Number(
-                (
-                    await db`SELECT count(*) AS count FROM edge_acquisition_sample WHERE node_id=${node} AND revision=${desired.revision} AND device_id=${device}`
-                )[0].count
-            ) >= 304,
-        'incremental acquisition journal did not commit all inputs'
-    );
-    const digestHex = previousDigest.toString('hex');
-    const checkpoints =
-        () => db`SELECT record_id,observed_at_ms,segment_samples FROM edge_replay_checkpoint
-        WHERE node_id=${node} AND revision=${desired.revision} AND device_id=${device} ORDER BY segment_no`;
-    assert.deepEqual(
-        (await checkpoints()).map((row) => row.segment_samples),
-        [256, 48]
-    );
-    const historicalLate = crypto.randomUUID();
-    sendRecord(rawReading(historicalLate, t + 104, 6));
-    await until(
-        async () =>
-            (
-                await db`SELECT 1 FROM telemetry_frame WHERE device_id=${device}
-                    AND source='derived' AND configuration_digest=${digestHex}
-                    AND report_time=to_timestamp(${t + 104}/1000.0)
-                    AND points -> ${derived}::text @> '{"value_type":"number","value":8}'`
-            ).length > 0,
-        'late input did not repair historical values across replay page boundaries'
-    );
-    const repaired = await checkpoints();
-    assert.deepEqual(
-        repaired.map((row) => row.segment_samples),
-        [256, 49]
-    );
-    assert.equal(
-        Number(repaired[1].observed_at_ms),
-        t + 601,
-        'late replay regressed the durable calculation cursor'
-    );
-    await until(
-        async () =>
-            (
-                await db`SELECT 1 FROM telemetry_state WHERE device_id=${device} AND points -> ${derived}::text ->> 'value'='12'`
-            ).length > 0,
-        'current derived values were not persisted for restart recovery'
     );
 
     // Disconnect the node with its previous snapshot and change both sources.
@@ -842,145 +771,6 @@ try {
         return (await livePoints()).get(derived)?.value === '16';
     }, 'new configuration did not calculate its own values');
 
-    // Feed a single projector read atomically: the gateway intentionally drops
-    // duplicate record IDs before they reach the durable replay path.
-    const streams = (await redis.send('SMEMBERS', ['iot:v3:edge:projector:streams'])) as string[];
-    const stream = streams.find((name) => /^iot:v3:edge:projector:[\da-f-]{36}:\d+$/.test(name));
-    assert(stream);
-    const project = async (records: Buffer[], conflict?: { wire: Buffer; newId: string }) => {
-        if (conflict) records.push(conflict.wire);
-        const ids = (await redis.send('EVAL', [
-            `local ids = {}
-            for i=2,#ARGV do
-                local wire=ARGV[i]:gsub('..',function(pair) return string.char(tonumber(pair,16)) end)
-                ids[#ids+1]=redis.call('XADD',KEYS[1],'*','kind','ingress','wire',wire,'received_at_ms',ARGV[1])
-            end
-            redis.call('PUBLISH',KEYS[2],ids[#ids])
-            return ids`,
-            '2',
-            stream,
-            sharedChannel(redisUrl, `consumer:input:${stream}`),
-            String(Date.now()),
-            ...records.map((record) => envelope(40, field(1, record)).toString('hex')),
-        ])) as string[];
-        if (conflict) {
-            const bad = ids.pop();
-            assert(bad);
-            try {
-                await until(async () => {
-                    const pending = (await redis.send('XPENDING', [
-                        stream,
-                        'iot-engine:edge-projector',
-                        bad,
-                        bad,
-                        '1',
-                    ])) as unknown[][];
-                    return Number(pending[0]?.[3]) >= 2;
-                }, 'conflicting replay was not rejected and retried');
-                assert.equal(
-                    (
-                        await db`SELECT 1 FROM edge_acquisition_sample WHERE node_id=${node} AND revision=${desired.revision} AND device_id=${device} AND record_id=${conflict.newId}`
-                    ).length,
-                    0,
-                    'failed journal batch committed a partial insert'
-                );
-            } finally {
-                // Only discard the invalid fixture entry. Its pending siblings must
-                // recover normally and commit a complete replay on the next attempt.
-                await redis.send('XDEL', [stream, bad]);
-            }
-        }
-        const last = ids.at(-1);
-        assert(last);
-        await until(
-            async () =>
-                Number(
-                    await redis.send('EVAL', [
-                        "return #redis.call('XRANGE',KEYS[1],ARGV[1],ARGV[1])",
-                        '1',
-                        stream,
-                        last,
-                    ])
-                ) === 0,
-            'journal batch did not recover and commit'
-        );
-    };
-    const sumsAt = async (time: number) => {
-        const values = await db`SELECT points -> ${derived}::text -> 'value' AS value
-            FROM telemetry_frame WHERE device_id=${device} AND source='derived'
-            AND configuration_digest=${digestHex} AND report_time=to_timestamp(${time}/1000.0)
-            AND points ? ${derived}::text ORDER BY value`;
-        return values.map((row: { value: number }) => row.value);
-    };
-    const prefix = async () => {
-        const rows = await db`SELECT xmin::text AS version FROM telemetry_frame
-            WHERE device_id=${device} AND connection_id=${node} AND source='derived' AND configuration_digest=${digestHex}
-            AND report_time=to_timestamp(${t + 104}/1000.0)`;
-        assert.equal(rows.length, 1, 'derived acquisition prefix missing or duplicated');
-        return rows[0].version;
-    };
-    const beforeReplay = await prefix();
-
-    // 305 journaled inputs plus 207 seal the second segment. The next ID
-    // at its exact timestamp supplies the other source, on the following page.
-    const boundary = `5${crypto.randomUUID().slice(1)}`;
-    const boundaryIo = `7${crypto.randomUUID().slice(1)}`;
-    const boundaryRaw = rawReading(boundary, t + 808, 7);
-    await project([
-        ...Array.from({ length: 206 }, (_, index) =>
-            rawReading(crypto.randomUUID(), t + 602 + index, 10)
-        ),
-        boundaryRaw,
-        boundaryRaw,
-    ]);
-    const sealed = await checkpoints();
-    assert.deepEqual(
-        sealed.map((row) => row.segment_samples),
-        [256, 256]
-    );
-    assert.equal(sealed[1].record_id, boundary);
-    await project([
-        boundaryRaw,
-        Buffer.concat([...common(boundaryIo, 7, io, t + 808), field(9, oldAi)]),
-        rawReading(crypto.randomUUID(), t + 810, 10),
-    ]);
-    assert.deepEqual(await sumsAt(t + 808), [8, 9]);
-
-    const middle = crypto.randomUUID();
-    await project([rawReading(middle, t + 809, 6)], {
-        wire: rawReading(middle, t + 809, 4),
-        newId: middle,
-    });
-    assert.deepEqual(
-        await sumsAt(t + 808),
-        [8, 9],
-        'checkpoint millisecond lost its remaining output'
-    );
-    assert.deepEqual(
-        await sumsAt(t + 809),
-        [7],
-        'replay did not advance through the checkpoint millisecond'
-    );
-
-    // An earlier ID in that same millisecond invalidates the segment itself.
-    // A conflict against a persisted ID must roll back the new insert too.
-    const first = `3${crypto.randomUUID().slice(1)}`;
-    await project([rawReading(first, t + 808, 5)], {
-        wire: rawReading(boundary, t + 808, 9),
-        newId: first,
-    });
-    assert.deepEqual(
-        await sumsAt(t + 808),
-        [6, 7],
-        'same-time late input did not replace stale outputs'
-    );
-    assert.equal(
-        await prefix(),
-        beforeReplay,
-        'suffix repair rewrote the unaffected history prefix'
-    );
-    await project([rawReading(crypto.randomUUID(), t + 811, 9)]);
-    assert.deepEqual(await sumsAt(t + 811), [10], 'append did not resume the repaired head');
     const oldRaw = crypto.randomUUID(),
         oldIo = crypto.randomUUID(),
         lateTime = Date.now();
@@ -998,31 +788,21 @@ try {
     sendRecord(
         Buffer.concat([...common(oldIo, 7, io, lateTime, previousDigest), field(9, oldIoValue)])
     );
-    await until(
-        async () =>
-            (
-                await db`SELECT 1 FROM telemetry_frame WHERE id=${oldRaw}
-                    AND points -> ${point}::text @> '{"value_type":"number","value":99}'`
-            ).length > 0 &&
-            (
-                await db`SELECT 1 FROM telemetry_frame WHERE id=${oldIo}
-                    AND points -> ${analog}::text @> '{"value_type":"number","value":99}'`
-            ).length > 0,
-        'old snapshot samples did not replay into history'
+    await untilStored(
+        (frame) => frame.id === oldRaw && frame.backfill && frame.values[point] === 99,
+        'old snapshot acquisition did not reach history'
     );
-    await until(
-        async () =>
-            (
-                await db`SELECT 1 FROM telemetry_frame WHERE device_id=${device}
-                    AND source='derived' AND configuration_digest=${digestHex}
-                    AND points -> ${derived}::text @> '{"value_type":"number","value":198}' LIMIT 1`
-            ).length > 0,
-        'old snapshot cross-source derived history was not recomputed'
+    await untilStored(
+        (frame) => frame.id === oldIo && frame.backfill && frame.values[analog] === 99,
+        'old snapshot IO sample did not reach history'
+    );
+    // 旧配置样本按自带的派生计划补算，结果同样只写历史。
+    await untilStored(
+        (frame) => frame.source === 'derived' && frame.backfill && frame.values[derived] === 198,
+        'old snapshot cross-source derived history was not computed'
     );
     assert.equal(
-        Number(
-            (await db`SELECT count(*) AS count FROM telemetry_frame WHERE id=${oldRaw}`)[0].count
-        ),
+        (await stored((frame) => frame.id === oldRaw)).length,
         1,
         'replaying a sample twice must not duplicate history'
     );
@@ -1034,8 +814,8 @@ try {
             field(20, Buffer.from([0, 10, 0, 0, 0, 6, 1, 3, 0, 100, 0, 1])),
         ])
     );
-    await until(
-        async () => (await db`SELECT 1 FROM telemetry_frame WHERE id=${oldEqual}`).length > 0,
+    await untilStored(
+        (frame) => frame.id === oldEqual && frame.backfill,
         'old snapshot sample equal to the current value was incorrectly discarded'
     );
     const latest = await livePoints();
@@ -1043,71 +823,42 @@ try {
     assert.equal(latest.get(analog)?.value, '5');
     assert.equal(latest.get(derived)?.value, '16');
 
-    // Queue a sample after projection while an exclusive config transaction
-    // holds the common admission fence. Commit a changed scheme before
-    // dispatch so no realtime handler can use the old epoch.
-    const raced = crypto.randomUUID(),
-        raceTime = Date.now();
-    const [activeEpoch] = await db`SELECT epoch FROM edge_acquisition_epoch WHERE node_id=${node}`;
-    const fields = {
-        acquisition_id: raced,
-        raw_packet_ids: '[]',
-        event_type: 'device.data.parsed',
-        schema_version: '2',
-        aggregate_id: device,
-        model_id: primary,
-        event_kind: 'sample',
-        history_only: '0',
-        configuration_digest: nextDigest.toString('hex'),
-        configuration_epoch: String(activeEpoch.epoch),
-        message_id: raced,
-        causation_id: raced,
-        link_id: link,
-        device_id: device,
-        device_code: '1',
-        protocol: 'Modbus',
-        connection_id: node,
-        occurred_at_ms: String(raceTime),
-        observed_at_ms: String(raceTime),
-        storage_policy: 'report',
-        online_window_ms: '300000',
-        source: 'edge',
-        values_json: JSON.stringify({
-            values: { [point]: { value: 777, quality: 'good', sample_time_ms: raceTime } },
-        }),
-        raw_payload_hex: '[]',
-    };
-    const flat = Object.entries(fields).flat();
-    await db.begin(async (tx) => {
-        await tx`SELECT pg_advisory_xact_lock(5282804697543808077::bigint)`;
-        await appendTelemetry(redis, [flat]);
-        await until(
-            async () =>
-                Number(
-                    (
-                        await tx`SELECT count(*) AS count FROM pg_locks WHERE locktype='advisory' AND NOT granted`
-                    )[0].count
-                ) > 0,
-            'final consumers did not wait at the configuration fence'
-        );
-        await tx`UPDATE protocol_config SET name=name||' raced' WHERE id=${io}`;
-    });
-    await until(
-        async () => (await db`SELECT 1 FROM telemetry_frame WHERE id=${raced}`).length > 0,
-        'sample queued across configuration switch was not retained as history'
+    // The scheme changes while the node stays connected. Samples still carrying
+    // the replaced snapshot must stop affecting live values without a reconnect.
+    received.clear();
+    await request(
+        `/v1/protocols/${io}`,
+        {
+            config: {
+                points: changedPoints.map((entry) => ({
+                    ...entry,
+                    channel: entry.id === analog ? 'AI1' : entry.channel,
+                    name: `${entry.name} raced`,
+                })),
+            },
+        },
+        'PUT'
     );
-    await until(() => journalDrained(redis), 'stale journal records were not drained');
+    await until(
+        async () => (received.get(32)?.length ?? 0) > 0,
+        'changed scheme was not delivered to the connected node'
+    );
+    const raced = crypto.randomUUID();
+    sendRecord(
+        Buffer.concat([
+            ...common(raced, 2, primary, Date.now(), nextDigest),
+            field(14, Buffer.from([0, 11, 0, 0, 0, 5, 1, 3, 2, 3, 9])),
+            field(20, Buffer.from([0, 11, 0, 0, 0, 6, 1, 3, 0, 101, 0, 1])),
+        ])
+    );
+    await untilStored(
+        (frame) => frame.id === raced && frame.backfill && frame.values[point] === 777,
+        'sample of a replaced configuration was not retained as history'
+    );
     assert.equal(
         (await livePoints()).get(point)?.value,
         '11',
-        'queued old version overwrote realtime values'
-    );
-    assert.notEqual(
-        (
-            await db`SELECT alert_data->'values'->${point}->>'value' AS value FROM telemetry_state WHERE device_id=${device}`
-        )[0]?.value,
-        '777',
-        'queued old version entered current alert evaluation'
+        'sample of a replaced configuration overwrote live values'
     );
 
     // Firmware without mA IO can still support derived points for other protocols.
@@ -1205,9 +956,7 @@ try {
 } catch (error) {
     console.error(
         'IO integration diagnostics',
-        JSON.stringify(
-            await db`SELECT protocol,source,points FROM telemetry_frame WHERE device_id=${device} ORDER BY report_time DESC LIMIT 16`
-        )
+        JSON.stringify((await historyFrames(db, device)).slice(-16))
     );
     throw error;
 } finally {
@@ -1219,7 +968,6 @@ try {
     await db`UPDATE device SET deleted_at=NOW() WHERE id=${device}`;
     await db`UPDATE link SET status='disabled',deleted_at=NOW() WHERE id=${link}`;
     await db`UPDATE protocol_config SET deleted_at=NOW() WHERE id IN (${primary},${io})`;
-    await redis.send('DEL', [`iot:edge:auth:${identity}`]);
     redis.close();
     await db.close();
 }

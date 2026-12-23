@@ -1,435 +1,35 @@
 #include "service/features/edge/acquisition/acquisition.processor.h"
 
 #include <algorithm>
-#include <array>
 #include <cmath>
+#include <iterator>
 #include <limits>
 #include <set>
-#include <span>
-#include <stdexcept>
-#include <tuple>
-#include <unordered_map>
 #include <utility>
 
 #include <ruvia/binary_text_encoding.h>
 #include <ruvia/db_installer.h>
-#include <ruvia/db_pg_query.h>
-#include <ruvia/db_query.h>
-#include <ruvia/db_repository.h>
 #include <ruvia/model_json.h>
 
-#include "service/common/database/advisory_lock.h"
-#include "service/common/database/expression.h"
-#include "service/common/live/live.message.h"
-#include "service/common/messaging/envelope.h"
-#include "service/common/messaging/stream.h"
-#include "service/common/telemetry/parsed.message.h"
 #include "service/common/types/uuid.h"
-#include "service/common/worker/identity.h"
-#include "service/features/configuration/configuration.processor.h"
 #include "service/features/configuration/configuration.protocol.h"
 #include "service/features/derived/derived.processor.h"
-#include "service/features/derived/derived.protocol.h"
 #include "service/features/edge/acquisition/acquisition.entity.h"
 #include "service/features/edge/acquisition/acquisition.protocol.h"
-#include "service/features/edge/acquisition/acquisition.types.h"
 #include "service/features/edge/config_snapshot/config_snapshot.processor.h"
 #include "service/features/edge/config_snapshot/config_snapshot.protocol.h"
-#include "service/features/edge/metadata/metadata.processor.h"
-#include "service/features/edge/metadata/metadata.protocol.h"
-#include "service/features/edge/node_snapshot/node_snapshot.processor.h"
-#include "service/features/ingest/journal.processor.h"
-#include "service/features/live/live.processor.h"
-#include "service/features/telemetry/telemetry.processor.h"
 #include "service/infra/redis/commands.h"
 
-namespace service::edge::projection {
+namespace service::edge::acquisition {
 namespace {
 
 RUVIA_MODEL(ExternalIoKind, RUVIA_REQUIRED_FIELD(kind, ruvia::model_string));
 
-void attachCalculation(ProjectionBatch& batch, CalculationPlans& plans, const std::map<std::string, service::configuration::DerivedConfiguration>& calculations, std::int64_t revision = 0) {
-    auto& parsed = batch.telemetry.back();
-    auto found = plans.find(parsed.deviceId);
-    if (found == plans.end()) {
-        const auto calculation = calculations.find(parsed.deviceId);
-        if (calculation == calculations.end()) {
-            return;
-        }
-        const auto& config = calculation->second;
-        CalculationPlan plan;
-        plan.json = service::derived::DerivedPointProcessor::project(parsed.deviceId, config.config, config.sourceViews(), parsed.configurationDigest, revision != 0 ? &plan.history : nullptr);
-        found = plans.emplace(parsed.deviceId, std::move(plan)).first;
-    }
-    const auto& plan = found->second;
-    if (!parsed.historyOnly) {
-        parsed.derivedJson = plan.json;
-    }
-    if (plan.history) {
-        batch.rawCalculations.push_back({ batch.telemetry.size() - 1, revision, plan.history });
-    }
-}
-
-// Resolve a configuration by the digest carried on the record, never by arrival order.
-// The immutable catalog shares the same bounded lifetime as the decoded snapshot.
-class AcquisitionSnapshots final {
-  public:
-    static ruvia::task<void> project(ruvia::db_executor& database, pb::DeviceStatusReport& report, ProjectionState& state, const AcquisitionConfiguration& configured, const std::string& nodeId, std::int64_t receivedAtMs, const pb::TelemetryRecord& record, std::int64_t epoch, ProjectionBatch& batch) {
-        const auto digest = ruvia::encode_lower_hex(record.configuration_sha256());
-        auto key = nodeId + ':' + digest;
-        auto& snapshots = state.acquisitionSnapshots;
-        auto found = snapshots.find(key);
-        if (found == snapshots.end()) {
-            auto loaded = co_await ConfigSnapshotPublisher::loadSnapshotByDigest(database, nodeId, digest);
-            if (!loaded) {
-                throw std::runtime_error("edge acquisition snapshot is unavailable");
-            }
-            auto devices = ConfigSnapshotCodec::snapshotCatalog(*loaded);
-            if (snapshots.size() >= 16) {
-                snapshots.erase(snapshots.begin());
-            }
-            found = snapshots.emplace(std::move(key), RecordedSnapshot{ std::move(*loaded), std::move(devices), {} }).first;
-        }
-        auto& recorded = found->second;
-        const auto& snapshot = recorded.configuration;
-        const bool current = snapshot.epoch >= 0 && snapshot.epoch == epoch && ConfigSnapshotCodec::snapshotMatches(snapshot, configured.items, configured.calculations);
-        if (current && record.has_device_status() && record.device_status().device_id() == record.device_id()) {
-            *report.add_devices() = record.device_status();
-        }
-        const auto before = batch.telemetry.size();
-        TelemetryProjection::collectTelemetry(recorded.devices, nodeId, receivedAtMs, record, batch.telemetry, snapshot.items, snapshot.calculations);
-        if (batch.telemetry.size() != before + 1) {
-            throw std::runtime_error("snapshot does not own the reported device");
-        }
-        auto& parsed = batch.telemetry.back();
-        parsed.historyOnly = !current;
-        parsed.configurationDigest = snapshot.digest;
-        parsed.configurationEpoch = snapshot.epoch;
-        if (record.raw_requests_size() || record.protocol() == pb::PROTOCOL_EXTERNAL_IO) {
-            attachCalculation(batch, recorded.plans, snapshot.calculations, static_cast<std::int64_t>(snapshot.revision));
-        }
-    }
-};
-
-using Journal = persistence::AcquisitionSampleEntity;
-using Checkpoint = persistence::ReplayCheckpointEntity;
-using Input = message::ParsedDeviceMessage;
-using Derived = service::derived::DerivedPointProcessor;
-
-constexpr std::size_t kSegmentSize = 256;
-
-struct ReplayStream {
-    const Input& prototype;
-    std::int64_t revision;
-
-    template <typename Entity>
-    ruvia::db_predicate scope() const {
-        return Entity::template column<"node_id">() == std::string_view(prototype.connectionId) &&
-            Entity::template column<"revision">() == revision &&
-            Entity::template column<"device_id">() == std::string_view(prototype.deviceId);
-    }
-
-    template <typename Entity>
-    Entity row(const Input& sample) const {
-        Entity result;
-        result.template set<"node_id">(prototype.connectionId);
-        result.template set<"revision">(revision);
-        result.template set<"device_id">(prototype.deviceId);
-        result.template set<"record_id">(sample.messageId);
-        result.template set<"observed_at_ms">(sample.observedAtMs);
-        return result;
-    }
-};
-
-// Replay needs neither packet bytes nor the original upload's live state.
-Input replayInput(const Input& sample) {
-    return {
-        .acquisitionId = sample.messageId,
-        .configurationDigest = sample.configurationDigest,
-        .configurationEpoch = sample.configurationEpoch,
-        .messageId = sample.messageId,
-        .linkId = sample.linkId,
-        .deviceId = sample.deviceId,
-        .modelId = sample.modelId,
-        .protocol = sample.protocol,
-        .connectionId = sample.connectionId,
-        .occurredAtMs = sample.occurredAtMs,
-        .observedAtMs = sample.observedAtMs,
-        .storagePolicy = sample.storagePolicy,
-        .valuesJson = sample.valuesJson
-    };
-}
-
-Input decodeAcquisitionSample(const Journal& row, const Input& prototype) {
-    const auto document = ruvia::parse_json<AcquisitionSampleDocument>(row.get<"payload">());
-    if (!document) {
-        throw std::runtime_error("invalid acquisition sample document");
-    }
-    Input input;
-    input.messageId = input.acquisitionId = row.get<"record_id">();
-    input.configurationDigest = prototype.configurationDigest;
-    input.configurationEpoch = prototype.configurationEpoch;
-    input.deviceId = prototype.deviceId;
-    input.connectionId = prototype.connectionId;
-    input.linkId = document->get<"linkId">().view();
-    input.modelId = document->get<"modelId">().view();
-    input.protocol = document->get<"protocol">().view();
-    input.occurredAtMs = document->get<"occurredAtMs">();
-    input.observedAtMs = row.get<"observed_at_ms">();
-    input.valuesJson = document->get<"valuesJson">().view();
-    input.storagePolicy = document->get<"storagePolicy">().view();
-    return input;
-}
-
-void validateReplay(const Input& sample, const Input& previous) {
-    // Delivery time can change on retry; the first journaled time remains authoritative.
-    const auto protectedFields = [](const Input& input) {
-        return std::tie(input.observedAtMs, input.linkId, input.modelId, input.protocol, input.valuesJson, input.storagePolicy);
-    };
-    if (protectedFields(sample) != protectedFields(previous)) {
-        throw std::runtime_error("replayed acquisition sample changed its protected payload");
-    }
-}
-
-struct JournalBatch {
-    ReplayStream stream;
-    std::unordered_map<std::string_view, const Input*> byId;
-    std::vector<Journal> rows;
-
-    JournalBatch(const std::vector<const Input*>& samples, std::int64_t revision) : stream{ *samples.front(), revision } {
-        byId.reserve(samples.size());
-        rows.reserve(samples.size());
-        for (const auto* sample : samples) {
-            const auto [found, unique] = byId.emplace(sample->messageId, sample);
-            if (!unique) {
-                validateReplay(*sample, *found->second);
-                continue;
-            }
-            AcquisitionSampleDocument document;
-            document.set<"linkId">(sample->linkId).set<"modelId">(sample->modelId).set<"protocol">(sample->protocol).set<"occurredAtMs">(sample->occurredAtMs).set<"valuesJson">(sample->valuesJson).set<"storagePolicy">(sample->storagePolicy);
-            const auto payload = ruvia::to_json(document);
-            rows.push_back(stream.row<Journal>(*sample));
-            rows.back().set<"payload">(std::string_view(payload.data(), payload.size()));
-        }
-    }
-
-    ruvia::task<std::vector<const Input*>> insert(ruvia::db_transaction& transaction) const {
-        const auto journal = transaction.repository<Journal>();
-        auto write = journal.insert_builder(rows);
-        write.on_conflict({ .do_nothing_ = true }).returning({ Journal::column<"record_id">().select() });
-        auto ids = co_await write.get_scalars<std::string>();
-        std::vector<const Input*> inserted;
-        inserted.reserve(ids.size());
-        for (const auto& id : ids) {
-            inserted.push_back(byId.at(id));
-        }
-        if (ids.size() != rows.size()) {
-            std::ranges::sort(ids);
-            std::vector<std::string_view> conflicts;
-            conflicts.reserve(rows.size() - ids.size());
-            for (const auto& [id, sample] : byId) {
-                if (!std::ranges::binary_search(ids, id)) {
-                    conflicts.push_back(id);
-                }
-            }
-            const auto previous = co_await journal.find({ .where_ = stream.scope<Journal>() && Journal::column<"record_id">().in(conflicts) });
-            if (previous.size() != conflicts.size()) {
-                throw std::runtime_error("acquisition sample was not persisted");
-            }
-            for (const auto& row : previous) {
-                const auto& sample = *byId.at(row.get<"record_id">());
-                validateReplay(sample, decodeAcquisitionSample(row, sample));
-            }
-        }
-        std::ranges::sort(inserted, {}, [](const Input* input) {
-            return std::tie(input->observedAtMs, input->messageId);
-        });
-        co_return inserted;
-    }
-};
-
-struct ReplayPage {
-    std::vector<Input> inputs;
-    bool final{};
-};
-
-ruvia::task<ReplayPage> loadHistoricalPage(ruvia::db_transaction& transaction, const ReplayStream& stream, const std::optional<Input>& previous) {
-    auto query = transaction.repository<Journal>().query_builder();
-    query.where(stream.scope<Journal>());
-    if (previous) {
-        const ruvia::db_tuple timeline{ Journal::column<"observed_at_ms">().to_expr(), Journal::column<"record_id">().to_expr() };
-        const ruvia::db_tuple cursor{ ruvia::db_expr::value(previous->observedAtMs), common::database::uuid(previous->messageId) };
-        query.and_where(timeline > cursor);
-    }
-    query.order_by(Journal::column<"observed_at_ms">().asc()).add_order_by(Journal::column<"record_id">().asc()).limit(kSegmentSize + 1);
-    const auto rows = co_await query.get_many();
-    ReplayPage page;
-    page.final = rows.size() <= kSegmentSize;
-    page.inputs.reserve((std::min)(rows.size(), kSegmentSize));
-    for (const auto& row : rows) {
-        if (page.inputs.size() == kSegmentSize) {
-            break;
-        }
-        page.inputs.push_back(decodeAcquisitionSample(row, stream.prototype));
-    }
-    co_return page;
-}
-
-struct ReplayCursor {
-    const ReplayStream& stream;
-    service::derived::State state;
-    std::optional<Input> previous;
-    std::int64_t segmentNo{};
-    std::size_t segmentSamples{};
-    std::optional<std::int64_t> lowerBoundMs;
-
-    explicit ReplayCursor(const ReplayStream& source) : stream(source) {}
-
-    ruvia::task<void> restore(ruvia::db_transaction& transaction, const Checkpoint& checkpoint) {
-        const auto row = co_await transaction.repository<Journal>().find_first({ .where_ = stream.scope<Journal>() && Journal::column<"record_id">() == std::string_view(checkpoint.get<"record_id">()) });
-        if (!row || row->get<"observed_at_ms">() != checkpoint.get<"observed_at_ms">()) {
-            throw std::runtime_error("historical calculation checkpoint lost its input");
-        }
-        previous = decodeAcquisitionSample(*row, stream.prototype);
-        state = service::derived::StateCodec::decode(checkpoint.get<"state">());
-        segmentNo = checkpoint.get<"segment_no">();
-        segmentSamples = static_cast<std::size_t>(checkpoint.get<"segment_samples">());
-    }
-
-    ruvia::task<bool> resume(ruvia::db_transaction& transaction, const Input& earliest) {
-        auto checkpoints = transaction.repository<Checkpoint>();
-        auto latest = checkpoints.query_builder();
-        latest.where(stream.scope<Checkpoint>()).order_by(Checkpoint::column<"segment_no">().desc());
-        const auto head = co_await latest.get_first();
-        if (!head) {
-            co_return false;
-        }
-        if (std::tie(earliest.observedAtMs, earliest.messageId) > std::tie(head->get<"observed_at_ms">(), head->get<"record_id">())) {
-            co_await restore(transaction, *head);
-            co_return true;
-        }
-
-        // Future observations can report at reception, before their sort position.
-        // Missing observations sort first, so no timestamp cut can isolate them.
-        const auto observed = Journal::column<"observed_at_ms">();
-        const auto received = ruvia::pg_expr::json_get_text(Journal::column<"payload">().to_expr(), "occurredAtMs").cast(ruvia::db_data_type::big_int);
-        auto bound = transaction.repository<Journal>().query_builder();
-        bound.select({ { "first_report", ruvia::db_expr::min(ruvia::db_expr::least({ observed.to_expr(), received })) } })
-            .where(stream.scope<Journal>() && ((observed >= earliest.observedAtMs) || (observed <= std::int64_t{ 0 })));
-        const auto firstReport = (co_await bound.get_scalar<std::int64_t>()).value();
-        auto invalid = stream.scope<Checkpoint>();
-        if (firstReport > 0) {
-            auto prior = checkpoints.query_builder();
-            prior.where(invalid)
-                .and_where(Checkpoint::column<"segment_samples">() == static_cast<std::int32_t>(kSegmentSize))
-                .and_where(Checkpoint::column<"observed_at_ms">() < firstReport)
-                .order_by(Checkpoint::column<"observed_at_ms">().desc())
-                .add_order_by(Checkpoint::column<"record_id">().desc());
-            if (const auto segment = co_await prior.get_first()) {
-                co_await restore(transaction, *segment);
-                lowerBoundMs = firstReport;
-                invalid = invalid && (Checkpoint::column<"segment_no">() > segmentNo);
-            }
-        }
-        (void)co_await checkpoints.delete_by(invalid);
-        co_return false;
-    }
-
-    ruvia::task<void> save(ruvia::db_transaction& transaction) const {
-        auto next = stream.row<Checkpoint>(*previous);
-        next.set<"segment_no">(segmentNo)
-            .set<"segment_samples">(static_cast<std::int32_t>(segmentSamples))
-            .set<"state">(service::derived::StateCodec::encode(state));
-        const std::array<ruvia::borrowed_text, 4> key{ Checkpoint::column<"node_id">().name(), Checkpoint::column<"revision">().name(), Checkpoint::column<"device_id">().name(), Checkpoint::column<"segment_no">().name() };
-        (void)co_await transaction.repository<Checkpoint>().upsert(next, { .conflict_target_ = key });
-    }
-};
-
-ruvia::task<bool> replayJournal(ruvia::web_worker_context& context, ruvia::db_transaction& transaction, const ReplayStream& stream, std::span<const Input* const> inserted, const service::derived::DeviceCalculation& prepared) {
-    const auto& sample = *inserted.front();
-    ReplayCursor cursor(stream);
-    const bool append = co_await cursor.resume(transaction, sample);
-    bool replace = !append;
-    bool changed = false;
-    for (;;) {
-        // A full tail is already the restart point for the next segment.
-        if (cursor.segmentSamples == kSegmentSize) {
-            ++cursor.segmentNo;
-            cursor.segmentSamples = 0;
-        }
-        ReplayPage page;
-        if (append) {
-            const auto chunk = inserted.first((std::min)(kSegmentSize - cursor.segmentSamples, inserted.size()));
-            page.inputs.reserve(chunk.size());
-            for (const auto* input : chunk) {
-                page.inputs.push_back(replayInput(*input));
-            }
-            inserted = inserted.subspan(chunk.size());
-            page.final = inserted.empty();
-        } else {
-            page = co_await loadHistoricalPage(transaction, stream, cursor.previous);
-        }
-        auto outputs = Derived::replayHistory(prepared, page.inputs, &cursor.state, cursor.previous ? &*cursor.previous : nullptr);
-        // A checkpoint can split a millisecond. Advance through the remaining
-        // IDs and deadlines but keep the untouched prefix of the frame history.
-        if (cursor.lowerBoundMs) {
-            std::erase_if(outputs, [&](const Input& output) {
-                return output.observedAtMs < *cursor.lowerBoundMs;
-            });
-        }
-        if (replace || !outputs.empty()) {
-            co_await service::telemetry::TelemetryProcessor::persistSnapshotDerived(context, transaction, sample.connectionId, sample.configurationDigest, sample.deviceId, outputs, replace, cursor.lowerBoundMs);
-            changed = true;
-            replace = false;
-        }
-        cursor.previous = std::move(page.inputs.back());
-        cursor.segmentSamples += page.inputs.size();
-        co_await cursor.save(transaction);
-        if (page.final) {
-            co_return changed;
-        }
-    }
-}
-
-// Journal inputs, checkpoints and derived history commit together.
-ruvia::task<void> recomputeHistoricalDerived(ruvia::web_worker_context& context, const ProjectionBatch& batch) {
-    using Key = std::tuple<std::string_view, std::int64_t, std::string_view>;
-
-    struct Group {
-        const service::derived::DeviceCalculation& program;
-        std::vector<const Input*> samples;
-    };
-
-    std::map<Key, Group> groups;
-    for (const auto& record : batch.rawCalculations) {
-        const auto& sample = batch.telemetry[record.index];
-        const Key key{ sample.connectionId, record.revision, sample.deviceId };
-        auto& group = groups.try_emplace(key, Group{ *record.program, {} }).first->second;
-        group.samples.push_back(&sample);
-    }
-    for (const auto& [key, group] : groups) {
-        const auto& sample = *group.samples.front();
-        const auto& prepared = group.program;
-        const JournalBatch journal(group.samples, std::get<1>(key));
-        const bool changed = co_await ruvia::db(context).in_transaction([&context, &sample, &journal, &prepared](ruvia::db_transaction& transaction) -> ruvia::task<bool> {
-            co_await ruvia::pg_transaction(transaction).advisory_lock(sample.deviceId, service::message::lock::kTelemetryDeviceSeed);
-            const auto inserted = co_await journal.insert(transaction);
-            if (inserted.empty()) {
-                co_return false;
-            }
-            co_return co_await replayJournal(context, transaction, journal.stream, inserted, prepared);
-        });
-        if (changed) {
-            co_await service::live::publish(ruvia::redis(context), context.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, service::message::live::topic::kDeviceHistory, std::vector<std::string>{ sample.deviceId });
-        }
-    }
-}
-
 } // namespace
 
-pb::TelemetryRecord TelemetryUploads::assembleTelemetryParts(const std::vector<pb::TelemetryRecord>& parts) {
+pb::TelemetryRecord TelemetryUploads::assemble(const std::vector<pb::TelemetryRecord>& parts) {
     if (parts.empty() || parts.size() > 256) {
-        throw std::runtime_error("invalid telemetry upload part count");
+        throw InvalidTelemetry("invalid telemetry upload part count");
     }
     auto result = parts.front();
     result.set_record_id(result.report_id());
@@ -448,11 +48,11 @@ pb::TelemetryRecord TelemetryUploads::assembleTelemetryParts(const std::vector<p
             part.function_code() != result.function_code() || part.function_name() != result.function_name() ||
             part.direction() != result.direction() || part.model_id() != result.model_id() ||
             part.configuration_sha256() != result.configuration_sha256()) {
-            throw std::runtime_error("inconsistent telemetry upload parts");
+            throw InvalidTelemetry("inconsistent telemetry upload parts");
         }
         for (const auto& value : part.values()) {
             if (!elements.insert(value.element_id()).second) {
-                throw std::runtime_error("duplicate element in telemetry upload");
+                throw InvalidTelemetry("duplicate element in telemetry upload");
             }
             *result.add_values() = value;
         }
@@ -460,34 +60,34 @@ pb::TelemetryRecord TelemetryUploads::assembleTelemetryParts(const std::vector<p
             rawBytes += raw.size();
             if (raw.empty() || raw.size() > 4112 || rawBytes > 147456 ||
                 result.raw_payloads_size() >= 4095) {
-                throw std::runtime_error("invalid telemetry original frame array");
+                throw InvalidTelemetry("invalid telemetry original frame array");
             }
             result.add_raw_payloads(raw);
         }
         if ((parts.front().raw_requests_size() != 0) != (part.raw_requests_size() != 0) ||
             (part.raw_requests_size() != 0 &&
              (part.raw_requests_size() != part.raw_payloads_size() || part.values_size() != 0))) {
-            throw std::runtime_error("inconsistent telemetry business exchange parts");
+            throw InvalidTelemetry("inconsistent telemetry business exchange parts");
         }
         for (const auto& request : part.raw_requests()) {
             rawBytes += request.size();
             if (request.size() > 4096 || rawBytes > 147456) {
-                throw std::runtime_error("invalid telemetry business request");
+                throw InvalidTelemetry("invalid telemetry business request");
             }
             result.add_raw_requests(request);
         }
         if (part.raw_packet_ids_size() != 0 && part.raw_packet_ids_size() != part.raw_payloads_size()) {
-            throw std::runtime_error("original packet ID count mismatch");
+            throw InvalidTelemetry("original packet ID count mismatch");
         }
         for (const auto& id : part.raw_packet_ids()) {
             if (id.size() != 16) {
-                throw std::runtime_error("invalid original packet ID");
+                throw InvalidTelemetry("invalid original packet ID");
             }
             result.add_raw_packet_ids(id);
         }
     }
     if (result.raw_payloads().empty()) {
-        throw std::runtime_error("telemetry upload has no original frames");
+        throw InvalidTelemetry("telemetry upload has no original frames");
     }
     result.clear_report_id();
     result.clear_part_count();
@@ -495,22 +95,7 @@ pb::TelemetryRecord TelemetryUploads::assembleTelemetryParts(const std::vector<p
     return result;
 }
 
-ruvia::task<std::optional<pb::TelemetryRecord>> TelemetryUploads::storeTelemetryPart(
-    const ruvia::redis_executor& redis,
-    std::string_view nodeId,
-    const pb::TelemetryRecord& record,
-    std::vector<std::string>& completedUploads
-) {
-    if (record.report_id().size() != 16 || record.record_id().size() != 16 ||
-        record.device_id().size() != 16 || record.part_count() == 0 ||
-        record.part_count() > 256 || record.part_index() >= record.part_count() ||
-        (record.protocol() != pb::PROTOCOL_SL651 && record.protocol() != pb::PROTOCOL_MODBUS &&
-         record.protocol() != pb::PROTOCOL_S7 && record.protocol() != pb::PROTOCOL_MC &&
-         record.protocol() != pb::PROTOCOL_FINS && record.protocol() != pb::PROTOCOL_DLT645 && record.protocol() != pb::PROTOCOL_EXTERNAL_IO) ||
-        record.ByteSizeLong() > 14000) {
-        throw std::runtime_error("invalid telemetry upload part");
-    }
-    auto key = persistence::telemetryUploadKey(nodeId, service::common::uuidText(record.device_id()), service::common::uuidText(record.report_id()));
+ruvia::task<std::vector<pb::TelemetryRecord>> TelemetryUploads::store(const ruvia::redis_executor& redis, std::string_view key, const pb::TelemetryRecord& record) {
     auto metadata = record;
     metadata.clear_record_id();
     metadata.clear_values();
@@ -526,173 +111,208 @@ ruvia::task<std::optional<pb::TelemetryRecord>> TelemetryUploads::storeTelemetry
     const std::string_view args[]{ signature, index, count, wire };
     static const ruvia::redis_script script{ persistence::kStoreTelemetryPartScript };
     const auto reply = co_await redis.eval_script(script, keys, args);
-    if (reply.kind() == ruvia::redis_value::kind_type::integer && reply.integer() == 0) {
-        co_return std::nullopt;
+    if (reply.is_integer()) {
+        if (reply.integer() != 0) {
+            throw InvalidTelemetry("telemetry part contradicts its stored upload");
+        }
+        co_return std::vector<pb::TelemetryRecord>{};
     }
-    if (reply.kind() != ruvia::redis_value::kind_type::array) {
+    if (!reply.is_array()) {
         service::infra::redis::throwReplyError("store telemetry upload", reply);
     }
     std::vector<pb::TelemetryRecord> parts;
     parts.reserve(reply.array().size());
     for (const auto& item : reply.array()) {
-        if (!item.is_string() || item.string().size() > 14000) {
-            throw std::runtime_error("invalid stored telemetry part");
-        }
         auto& part = parts.emplace_back();
-        if (!part.ParseFromArray(item.string().data(), static_cast<int>(item.string().size()))) {
+        if (!item.is_string() || !part.ParseFromString(item.string()) || part.record_id().size() != 16 ||
+            part.report_id() != record.report_id() || part.device_id() != record.device_id() ||
+            part.part_count() != record.part_count() || part.part_index() != parts.size() - 1) {
             throw std::runtime_error("corrupt stored telemetry part");
         }
     }
-    auto complete = assembleTelemetryParts(parts);
-    completedUploads.push_back(std::move(key));
-    co_return complete;
+    co_return parts;
 }
 
-ruvia::task<void> TelemetryUploads::finishTelemetryUploads(
-    const ruvia::redis_executor& redis,
-    const std::vector<std::string>& uploads
-) {
-    for (const auto& key : uploads) {
-        const std::string_view keys[]{ key };
-        static const ruvia::redis_script script{ persistence::kFinishTelemetryUploadScript };
-        const auto reply = co_await redis.eval_script(script, keys);
-        if (reply.kind() != ruvia::redis_value::kind_type::integer || reply.integer() != 1) {
-            service::infra::redis::throwReplyError("finish telemetry upload", reply);
-        }
+std::string TelemetryUploads::key(std::string_view nodeId, const pb::TelemetryRecord& record) {
+    if (record.report_id().size() != 16 || record.record_id().size() != 16 ||
+        record.device_id().size() != 16 || record.part_count() == 0 ||
+        record.part_count() > 256 || record.part_index() >= record.part_count() ||
+        protocol::TelemetryValues::protocolName(record.protocol()).empty() ||
+        record.ByteSizeLong() > 14000) {
+        throw InvalidTelemetry("invalid telemetry upload part");
+    }
+    return persistence::telemetryUploadKey(nodeId, service::common::uuidText(record.device_id()), service::common::uuidText(record.report_id()));
+}
+
+ruvia::task<void> TelemetryUploads::finish(const ruvia::redis_executor& redis, std::string_view key, Outcome outcome) {
+    const std::string_view keys[]{ key };
+    const std::string_view args[]{ outcome == Outcome::Committed ? "done" : "discarded" };
+    static const ruvia::redis_script script{ persistence::kFinishTelemetryUploadScript };
+    const auto reply = co_await redis.eval_script(script, keys, args);
+    if (!reply.is_integer() || reply.integer() != 1) {
+        service::infra::redis::throwReplyError("finish telemetry upload", reply);
     }
 }
 
-void TelemetryProjection::collectTelemetry(const metadata::NodeSnapshot& devices, std::string_view nodeId, std::int64_t receivedAtMs, const pb::TelemetryRecord& record, std::vector<service::message::ParsedDeviceMessage>& messages, const std::vector<pb::ConfigItem>& parsingItems, const std::map<std::string, service::configuration::DerivedConfiguration>& calculations) {
-    if (record.record_id().size() != 16 || record.device_id().size() != 16) {
-        return;
+SampleDecoder::SampleDecoder(NodeConfiguration configuration, std::string digest)
+    : configuration_(std::move(configuration)), digest_(std::move(digest)) {}
+
+SampleDecoder::ExternalIo SampleDecoder::compileExternalIo(const std::string& deviceId, const DeviceProfile& profile) const {
+    const auto calculation = configuration_.calculations.find(deviceId);
+    const std::size_t expectedSources = profile.protocol == "ExternalIO" ? 1 : 2;
+    if (calculation == configuration_.calculations.end() || calculation->second.sources.size() != expectedSources) {
+        throw std::runtime_error("external IO configuration is unavailable");
     }
-    const auto deviceId = service::common::uuidText(record.device_id());
-    const auto device = devices.find(deviceId);
-    if (device == devices.end()) {
-        return;
+    const auto config = ruvia::json_value::parse(calculation->second.sources.back());
+    const auto policy = config ? config->get<service::configuration::StoragePolicyConfig>() : std::nullopt;
+    if (!policy) {
+        throw std::runtime_error("invalid external IO storage policy");
     }
-    message::ParsedDeviceMessage parsed;
-    if (record.model_id().size() == 16) {
-        parsed.modelId = service::common::uuidText(record.model_id());
-    } else if (!record.model_id().empty()) {
-        throw std::runtime_error("invalid edge telemetry model reference");
+    ExternalIo result;
+    result.storagePolicy = policy->get<"storagePolicy">().view();
+    result.storageIntervalSeconds = ConfigSnapshotCodec::storageIntervalSeconds(*config);
+    for (const auto& item : configuration_.items) {
+        if (item.has_external_io() && service::common::uuidText(item.external_io().device_id()) == deviceId) {
+            const auto& point = item.external_io();
+            result.points.emplace(point.point_id(), ExternalIoPoint{ point, point.unit() });
+        }
     }
-    parsed.messageId = service::common::uuidText(record.record_id());
-    parsed.acquisitionId = parsed.messageId;
-    parsed.causationId = parsed.messageId;
-    parsed.linkId = device->second.linkId;
-    parsed.deviceId = deviceId;
-    parsed.deviceCode = device->second.deviceCode;
-    parsed.protocol = protocol::TelemetryValues::protocolName(record.protocol());
-    if (parsed.protocol.empty()) {
-        parsed.protocol = device->second.protocol;
+    // AI 在线上固定以 mA 传输，入库沿用方案配置的单位。
+    (void)service::configuration::visitExternalIoPoints(*config, [&](std::string_view id, const ruvia::json_value& point) {
+        const auto kind = point.get<ExternalIoKind>();
+        const auto bound = result.points.find(id);
+        if (bound != result.points.end() && kind && kind->get<"kind">().view() == "AI") {
+            bound->second.unit = service::configuration::externalIoUnit(point, true);
+        }
+    });
+    return result;
+}
+
+std::string SampleDecoder::externalIoValues(const ExternalIo& io, const pb::TelemetryRecord& record) {
+    if (record.values_size() > 15 || record.raw_requests_size() || record.raw_payloads_size() || record.derived_update() || record.model_id().size() != 16 || record.observed_at_ms() <= 0) {
+        throw std::runtime_error("invalid external IO telemetry");
     }
-    parsed.connectionId = std::string(nodeId);
-    parsed.occurredAtMs = receivedAtMs;
-    parsed.observedAtMs = record.observed_at_ms();
-    parsed.storagePolicy = device->second.storagePolicy;
-    parsed.storageIntervalSeconds = device->second.storageIntervalSeconds;
-    parsed.onlineWindowMs = device->second.onlineWindowMs;
-    parsed.source = record.derived_update() ? "derived" : "edge";
-    if (record.protocol() == pb::PROTOCOL_EXTERNAL_IO) {
-        if (record.values_size() > 15 || record.raw_requests_size() || record.raw_payloads_size() || record.derived_update() || record.model_id().size() != 16 || record.observed_at_ms() <= 0) {
-            throw std::runtime_error("invalid external IO telemetry");
+    auto verified = record;
+    std::set<std::string_view> seen;
+    for (auto& point : *verified.mutable_values()) {
+        const auto bound = io.points.find(point.element_id());
+        if (bound == io.points.end() || bound->second.config.model_id() != record.model_id() || !seen.insert(point.element_id()).second || point.derived()) {
+            throw std::runtime_error("external IO point is not bound to this device and node");
         }
-        const auto calculation = calculations.find(deviceId);
-        const std::size_t expectedSources = device->second.protocol == "ExternalIO" ? 1 : 2;
-        if (calculation == calculations.end() || calculation->second.sources.size() != expectedSources) {
-            throw std::runtime_error("external IO configuration is unavailable");
-        }
-        const auto parsedIoConfig = ruvia::json_value::parse(calculation->second.sources.back());
-        if (!parsedIoConfig.has_value()) {
-            throw std::runtime_error("invalid external IO configuration");
-        }
-        const auto& ioConfig = parsedIoConfig.value();
-        const auto policy = ioConfig.get<service::configuration::StoragePolicyConfig>();
-        if (!policy) {
-            throw std::runtime_error("invalid external IO storage policy");
-        }
-        parsed.storagePolicy = policy->get<"storagePolicy">().view();
-        parsed.storageIntervalSeconds = metadata::storageIntervalSeconds(ioConfig);
-        std::map<std::string, std::string, std::less<>> units;
-        const bool hasPoints = service::configuration::visitExternalIoPoints(ioConfig, [&](std::string_view id, const ruvia::json_value& point) {
-            const auto kind = point.get<ExternalIoKind>();
-            if (kind && kind->get<"kind">().view() == "AI") {
-                units.emplace(id, service::configuration::externalIoUnit(point, true));
+        const auto& [config, unit] = bound->second;
+        if (config.kind() == pb::EXTERNAL_IO_AI) {
+            if ((unit != "uA" && unit != "mA") || config.unit() != "mA") {
+                throw std::runtime_error("external IO current unit mismatch");
             }
-        });
-        if (!hasPoints) {
-            throw std::runtime_error("external IO points are unavailable");
-        }
-        auto verified = record;
-        std::set<std::string> seen;
-        for (auto& point : *verified.mutable_values()) {
-            const auto binding = std::find_if(parsingItems.begin(), parsingItems.end(), [&](const pb::ConfigItem& item) {
-                return item.has_external_io() && item.external_io().device_id() == record.device_id() && item.external_io().model_id() == record.model_id() && item.external_io().point_id() == point.element_id();
-            });
-            if (binding == parsingItems.end() || !seen.insert(point.element_id()).second || point.derived()) {
-                throw std::runtime_error("external IO point is not bound to this device and node");
-            }
-            const auto& config = binding->external_io();
-            if (config.kind() == pb::EXTERNAL_IO_AI) {
-                const auto desired = units.find(point.element_id());
-                if (desired == units.end() || (desired->second != "uA" && desired->second != "mA") || config.unit() != "mA") {
-                    throw std::runtime_error("external IO current unit mismatch");
-                }
-                if (point.has_value()) {
-                    if (point.value().kind() != pb::VALUE_DOUBLE || point.value().value_case() != pb::ScalarValue::kDoubleValue || !std::isfinite(point.value().double_value())) {
-                        throw std::runtime_error("external IO scalar type mismatch");
-                    }
-                    if (desired->second == "uA") {
-                        const double scaled = point.value().double_value() * 1000.0;
-                        const double rounded = std::round(scaled);
-                        if (!std::isfinite(scaled) || std::abs(scaled - rounded) > 0.000001 ||
-                            rounded <= static_cast<double>(std::numeric_limits<std::int64_t>::min()) ||
-                            rounded >= static_cast<double>(std::numeric_limits<std::int64_t>::max())) {
-                            throw std::runtime_error("external IO current cannot be represented in the configured unit");
-                        }
-                        auto* value = point.mutable_value();
-                        value->set_kind(pb::VALUE_SIGNED);
-                        value->set_signed_value(static_cast<std::int64_t>(rounded));
-                    }
-                }
-                point.set_unit(desired->second);
-            } else {
-                if (point.has_value() && (point.value().kind() != pb::VALUE_BOOL || point.value().value_case() != pb::ScalarValue::kBoolValue)) {
+            if (point.has_value()) {
+                if (point.value().kind() != pb::VALUE_DOUBLE || point.value().value_case() != pb::ScalarValue::kDoubleValue || !std::isfinite(point.value().double_value())) {
                     throw std::runtime_error("external IO scalar type mismatch");
                 }
-                point.set_unit(config.unit());
+                if (unit == "uA") {
+                    const double scaled = point.value().double_value() * 1000.0;
+                    const double rounded = std::round(scaled);
+                    if (!std::isfinite(scaled) || std::abs(scaled - rounded) > 0.000001 ||
+                        rounded <= static_cast<double>(std::numeric_limits<std::int64_t>::min()) ||
+                        rounded >= static_cast<double>(std::numeric_limits<std::int64_t>::max())) {
+                        throw std::runtime_error("external IO current cannot be represented in the configured unit");
+                    }
+                    auto* value = point.mutable_value();
+                    value->set_kind(pb::VALUE_SIGNED);
+                    value->set_signed_value(static_cast<std::int64_t>(rounded));
+                }
             }
-            point.set_name(config.name());
-            point.set_hidden(config.hidden());
+        } else if (point.has_value() && (point.value().kind() != pb::VALUE_BOOL || point.value().value_case() != pb::ScalarValue::kBoolValue)) {
+            throw std::runtime_error("external IO scalar type mismatch");
         }
-        parsed.valuesJson = protocol::TelemetryValues::telemetryJson(verified);
-    } else if (record.raw_requests_size() != 0) {
-        const auto configured = acquisition::RawAcquisition::device(parsingItems, record.device_id());
-        if (configured.linkId != device->second.linkId ||
-            (record.endpoint_id().size() == 16 && service::common::uuidText(record.endpoint_id()) != configured.linkId)) {
-            throw std::runtime_error("edge acquisition endpoint mismatch");
-        }
-        auto decoded = acquisition::RawAcquisition::decode(record, configured);
-        parsed.valuesJson = std::move(decoded.valuesJson);
-        parsed.observedAtMs = decoded.observedAtMs;
-    } else {
-        parsed.valuesJson = protocol::TelemetryValues::telemetryJson(record);
+        point.set_unit(unit);
+        point.set_name(config.name());
+        point.set_hidden(config.hidden());
     }
-    if (record.raw_packet_ids_size() != 0 &&
-        record.raw_packet_ids_size() != record.raw_payloads_size()) {
-        throw std::runtime_error("original packet ID count mismatch");
+    return protocol::TelemetryValues::telemetryJson(verified);
+}
+
+std::optional<message::ParsedDeviceMessage> SampleDecoder::decode(std::string_view nodeId, std::int64_t receivedAtMs, const pb::TelemetryRecord& record) {
+    auto deviceId = service::common::uuidText(record.device_id());
+    const auto found = configuration_.devices.find(deviceId);
+    if (found == configuration_.devices.end()) {
+        return std::nullopt;
+    }
+    if (!record.model_id().empty() && record.model_id().size() != 16) {
+        throw InvalidTelemetry("invalid edge telemetry model reference");
+    }
+    const auto& profile = found->second;
+    auto& compiled = devices_[deviceId];
+    message::ParsedDeviceMessage parsed;
+    parsed.acquisitionId = parsed.messageId = parsed.causationId = service::common::uuidText(record.record_id());
+    parsed.deduplicate = true;
+    parsed.configurationDigest = digest_;
+    if (!record.model_id().empty()) {
+        parsed.modelId = service::common::uuidText(record.model_id());
+    }
+    parsed.linkId = profile.linkId;
+    parsed.deviceCode = profile.deviceCode;
+    parsed.protocol = protocol::TelemetryValues::protocolName(record.protocol());
+    if (parsed.protocol.empty()) {
+        parsed.protocol = profile.protocol;
+    }
+    parsed.connectionId = nodeId;
+    parsed.occurredAtMs = receivedAtMs;
+    parsed.observedAtMs = record.observed_at_ms();
+    parsed.storagePolicy = profile.storagePolicy;
+    parsed.storageIntervalSeconds = profile.storageIntervalSeconds;
+    parsed.onlineWindowMs = profile.onlineWindowMs;
+    parsed.source = record.derived_update() ? "derived" : "edge";
+    const bool externalIo = record.protocol() == pb::PROTOCOL_EXTERNAL_IO;
+    // 配置读取和编译失败不能归为报文错误，否则会永久丢弃本可重传的记录。
+    if (externalIo && !compiled.externalIo) {
+        compiled.externalIo = compileExternalIo(deviceId, profile);
+    } else if (!externalIo && record.raw_requests_size() != 0 && !compiled.definition) {
+        compiled.definition = RawAcquisition::device(configuration_.items, record.device_id());
+    }
+    try {
+        if (externalIo) {
+            parsed.valuesJson = externalIoValues(*compiled.externalIo, record);
+            parsed.storagePolicy = compiled.externalIo->storagePolicy;
+            parsed.storageIntervalSeconds = compiled.externalIo->storageIntervalSeconds;
+        } else if (record.raw_requests_size() != 0) {
+            if (compiled.definition->linkId != profile.linkId ||
+                (record.endpoint_id().size() == 16 && service::common::uuidText(record.endpoint_id()) != profile.linkId)) {
+                throw std::runtime_error("edge acquisition endpoint mismatch");
+            }
+            auto decoded = RawAcquisition::decode(record, *compiled.definition);
+            parsed.valuesJson = std::move(decoded.valuesJson);
+            parsed.observedAtMs = decoded.observedAtMs;
+        } else {
+            parsed.valuesJson = protocol::TelemetryValues::telemetryJson(record);
+        }
+    } catch (const std::invalid_argument& error) {
+        throw InvalidTelemetry(error.what());
+    } catch (const std::runtime_error& error) {
+        throw InvalidTelemetry(error.what());
+    }
+    // 原始采集的派生值由平台计算；旧固件已在节点上算好。
+    if (externalIo || record.raw_requests_size() != 0) {
+        if (!compiled.derivedJson) {
+            const auto calculation = configuration_.calculations.find(deviceId);
+            compiled.derivedJson = calculation == configuration_.calculations.end()
+                ? std::string{}
+                : service::derived::DerivedPointProcessor::project(deviceId, calculation->second.config, calculation->second.sourceViews(), digest_);
+        }
+        parsed.derivedJson = *compiled.derivedJson;
+    }
+    if (record.raw_packet_ids_size() != 0 && record.raw_packet_ids_size() != record.raw_payloads_size()) {
+        throw InvalidTelemetry("original packet ID count mismatch");
     }
     for (int index = 0; index < record.raw_payloads_size(); ++index) {
-        std::string packetId;
+        std::string packetId(nodeId);
         if (record.raw_packet_ids_size()) {
             const auto& id = record.raw_packet_ids(index);
             if (id.size() != 16) {
-                throw std::runtime_error("invalid original packet ID");
+                throw InvalidTelemetry("invalid original packet ID");
             }
-            packetId = std::string(nodeId) + ':' + service::common::uuidText(id);
+            packetId += ':' + service::common::uuidText(id);
         } else {
-            packetId = std::string(nodeId) + ":legacy-history:" + parsed.messageId + ':' + std::to_string(index);
+            packetId += ":legacy-history:" + parsed.messageId + ':' + std::to_string(index);
         }
         if (record.raw_requests_size() && !record.raw_requests(index).empty()) {
             const auto& request = record.raw_requests(index);
@@ -703,84 +323,85 @@ void TelemetryProjection::collectTelemetry(const metadata::NodeSnapshot& devices
         parsed.rawPayloads.emplace_back(response.begin(), response.end());
         parsed.rawPacketIds.push_back(std::move(packetId));
     }
-    messages.push_back(std::move(parsed));
+    parsed.deviceId = std::move(deviceId);
+    return parsed;
 }
 
-ruvia::task<void> TelemetryProjection::project(ruvia::web_worker_context& context, ProjectionState& state, const std::string& nodeId, std::int64_t receivedAtMs, pb::TelemetryBatch& records, ProjectionBatch& batch) {
-    bool versioned = false;
-    bool needsConfiguration = false;
-    for (auto& record : *records.mutable_records()) {
-        if (record.part_count() != 0 || record.part_index() != 0 || !record.report_id().empty()) {
-            auto complete = co_await TelemetryUploads::storeTelemetryPart(ruvia::redis(context), nodeId, record, batch.completedUploads);
-            if (!complete) {
-                continue;
-            }
-            record = std::move(*complete);
-        }
-        versioned |= !record.configuration_sha256().empty();
-        needsConfiguration |= record.raw_requests_size() != 0 || record.protocol() == pb::PROTOCOL_EXTERNAL_IO;
-    }
-    std::int64_t epoch = -1;
-    auto database = ruvia::db(context);
-    auto configuration = state.acquisitionConfigurations.find(nodeId);
-    if (versioned || (needsConfiguration && configuration == state.acquisitionConfigurations.end())) {
-        AcquisitionConfiguration current;
-        if (versioned) {
-            // Notifications can lag the commit. Capture the epoch and its current
-            // configuration together, then release the lock before decoding records.
-            co_await service::configuration::lockAcquisition(context, [&](ruvia::db_transaction& transaction) -> ruvia::task<void> {
-                epoch = co_await service::configuration::acquisitionEpoch(transaction, nodeId);
-                current.items = co_await ConfigSnapshotPublisher::loadItems(transaction, nodeId, &current.calculations);
-            });
-        } else {
-            current.items = co_await ConfigSnapshotPublisher::loadItems(database, nodeId, &current.calculations);
-        }
-        configuration = state.acquisitionConfigurations.insert_or_assign(nodeId, std::move(current)).first;
-    }
-
-    pb::DeviceStatusReport report;
-    AcquisitionConfiguration empty;
-    auto& configured = configuration == state.acquisitionConfigurations.end() ? empty : configuration->second;
-    const auto node = state.catalog.find(nodeId);
-    for (const auto& record : records.records()) {
-        // Only incomplete parts retain their nonzero part count.
-        if (record.part_count() != 0) {
-            continue;
-        }
-        if (record.configuration_sha256().empty()) {
-            if (node != state.catalog.end()) {
-                const auto before = batch.telemetry.size();
-                collectTelemetry(node->second, nodeId, receivedAtMs, record, batch.telemetry, configured.items, configured.calculations);
-                if (batch.telemetry.size() != before && (record.raw_requests_size() || record.protocol() == pb::PROTOCOL_EXTERNAL_IO)) {
-                    attachCalculation(batch, configured.plans, configured.calculations);
-                }
-            }
-            continue;
-        }
-        if (record.configuration_sha256().size() != 32 || record.device_id().size() != 16 || record.record_id().size() != 16) {
-            throw std::runtime_error("invalid edge acquisition snapshot identity");
-        }
-        co_await AcquisitionSnapshots::project(database, report, state, configured, nodeId, receivedAtMs, record, epoch, batch);
-    }
-    if (report.devices_size() != 0 && epoch == co_await service::configuration::acquisitionEpoch(database, nodeId)) {
-        co_await NodeSnapshotProjection::saveDeviceStatus(context, nodeId, report);
+void NodeAcquisition::invalidate(std::span<const std::string_view> ids) {
+    if (!current_ || ids.empty() || std::ranges::any_of(ids, [this](std::string_view id) {
+            return current_->configuration().references.contains(id);
+        })) {
+        invalidate();
     }
 }
 
-ruvia::task<void> TelemetryProjection::publishTelemetry(ruvia::web_worker_context& context, ProjectionBatch& projected) {
-    co_await recomputeHistoricalDerived(context, projected);
-    co_await service::configuration::fenceAcquisition(context, projected.telemetry);
-    std::vector<service::telemetry::JournalEntry> messages;
-    messages.reserve(projected.telemetry.size());
-    for (auto& parsed : projected.telemetry) {
-        if (parsed.historyOnly) {
-            // The admission fence may have invalidated a previously current plan.
-            parsed.derivedJson.clear();
-        }
-        messages.push_back({ &parsed, true });
-    }
-    co_await service::telemetry::publishJournal(ruvia::redis(context), context.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, messages);
-    co_await TelemetryUploads::finishTelemetryUploads(ruvia::redis(context), projected.completedUploads);
+void NodeAcquisition::adopt(NodeConfiguration configuration, std::uint64_t changes) {
+    current_.emplace(std::move(configuration), std::string{});
+    loaded_ = changes;
 }
 
-} // namespace service::edge::projection
+void NodeAcquisition::adopt(AcquisitionSnapshot snapshot) {
+    // 节点积压按时间补传，只会用到最近几个版本。
+    if (snapshots_.size() == kSnapshots) {
+        snapshots_.pop_front();
+    }
+    snapshots_.emplace_back(std::move(snapshot.configuration), std::move(snapshot.digest));
+}
+
+SampleDecoder* NodeAcquisition::snapshot(std::string_view digest) {
+    const auto found = std::ranges::find(snapshots_, digest, &SampleDecoder::digest);
+    return found == snapshots_.end() ? nullptr : &*found;
+}
+
+std::optional<message::ParsedDeviceMessage> NodeAcquisition::decode(std::int64_t receivedAtMs, const pb::TelemetryRecord& record) {
+    const auto digest = ruvia::encode_lower_hex(record.configuration_sha256());
+    auto* decoder = digest.empty() ? &current_.value() : snapshot(digest);
+    if (!decoder) {
+        throw std::runtime_error("edge acquisition snapshot is unavailable");
+    }
+    auto sample = decoder->decode(nodeId_, receivedAtMs, record);
+    if (!digest.empty() && !sample) {
+        throw InvalidTelemetry("snapshot does not own the reported device");
+    }
+    if (sample) {
+        sample->sessionEpoch = sessionEpoch_;
+        sample->historyOnly = !digest.empty() && decoder->configuration().content != current_->configuration().content;
+    }
+    return sample;
+}
+
+ruvia::task<void> AcquisitionProcessor::refresh(ruvia::upgraded_context& context, NodeAcquisition& node) {
+    if (!node.stale()) {
+        co_return;
+    }
+    // 读取期间到达的通知仍会使结果过期。
+    const auto changes = node.changes();
+    node.adopt(co_await ConfigSnapshotPublisher::currentConfiguration(context, node.nodeId()), changes);
+}
+
+ruvia::task<const DeviceProfile*> AcquisitionProcessor::device(ruvia::upgraded_context& context, NodeAcquisition& node, std::string_view deviceId) {
+    co_await refresh(context, node);
+    const auto& devices = node.configuration().devices;
+    const auto found = devices.find(deviceId);
+    co_return found == devices.end() ? nullptr : &found->second;
+}
+
+ruvia::task<message::ParsedDeviceMessage> AcquisitionProcessor::decode(ruvia::upgraded_context& context, NodeAcquisition& node, std::int64_t receivedAtMs, const pb::TelemetryRecord& record) {
+    if (record.record_id().size() != 16 || record.device_id().size() != 16 ||
+        (!record.configuration_sha256().empty() && record.configuration_sha256().size() != 32)) {
+        throw InvalidTelemetry("invalid edge telemetry identity");
+    }
+    if (const auto digest = ruvia::encode_lower_hex(record.configuration_sha256()); !digest.empty() && !node.snapshot(digest)) {
+        if (auto snapshot = co_await ConfigSnapshotPublisher::loadSnapshotByDigest(ruvia::db(context), node.nodeId(), digest)) {
+            node.adopt(std::move(*snapshot));
+        }
+    }
+    co_await refresh(context, node);
+    auto sample = node.decode(receivedAtMs, record);
+    if (!sample) {
+        throw std::runtime_error("edge telemetry device configuration is unavailable");
+    }
+    co_return std::move(*sample);
+}
+
+} // namespace service::edge::acquisition

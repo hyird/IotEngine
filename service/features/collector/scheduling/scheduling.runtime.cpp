@@ -127,21 +127,32 @@ void DeadlineScheduler::runExpired() {
 SessionDeadlines::SessionDeadlines(DeadlineScheduler& scheduler, IngressQueue& ingress, ProtocolDue protocolDue)
     : scheduler_(scheduler), ingress_(ingress), protocolDue_(std::move(protocolDue)) {}
 
-void SessionDeadlines::schedule(const std::string& connectionId, std::uint64_t token, DeadlineScheduler::Deadline deadline) {
+void SessionDeadlines::schedule(const std::string& connectionId, std::uint64_t token, DeadlineScheduler::Deadline deadline, std::function<bool()> deferPoll) {
     if (stopped_) {
         return;
     }
     const auto entry = protocol_.try_emplace({ connectionId, token }).first;
-    scheduler_.cancel(entry->second);
-    entry->second = scheduler_.schedule(deadline, [this, entry] {
-        ingress_.post(entry->first.first, deliverProtocol(entry->first, entry->second));
+    scheduler_.cancel(entry->second.registration);
+    entry->second.deferPoll = std::move(deferPoll);
+    arm(entry, deadline);
+}
+
+void SessionDeadlines::arm(Deadlines::iterator entry, DeadlineScheduler::Deadline deadline) {
+    entry->second.registration = scheduler_.schedule(deadline, [this, entry] {
+        const auto& pending = entry->second;
+        if (pending.deferPoll && pending.deferPoll()) {
+            // 保持连接和令牌；恢复时由协议跳过错过的周期，不补发积压请求。
+            arm(entry, ruvia::deadline_after(std::chrono::seconds(1)));
+            return;
+        }
+        ingress_.post(entry->first.first, deliverProtocol(entry->first, pending.registration));
     });
 }
 
 ruvia::task<void> SessionDeadlines::deliverProtocol(ProtocolKey key, DeadlineScheduler::Token registration) {
     // 到期只入队。先到的响应仍可取消它；刷新后即使协议重用相同 token 也不能误触发。
     const auto current = protocol_.find(key);
-    if (current != protocol_.end() && current->second == registration) {
+    if (current != protocol_.end() && current->second.registration == registration) {
         protocol_.erase(current);
         co_await protocolDue_(std::move(key.first), key.second);
     }
@@ -150,22 +161,22 @@ ruvia::task<void> SessionDeadlines::deliverProtocol(ProtocolKey key, DeadlineSch
 void SessionDeadlines::cancel(const std::string& connectionId, std::uint64_t token) {
     auto removed = protocol_.extract({ connectionId, token });
     if (removed) {
-        scheduler_.cancel(removed.mapped());
+        scheduler_.cancel(removed.mapped().registration);
     }
 }
 
 void SessionDeadlines::disconnect(std::string_view connectionId) {
     auto current = protocol_.lower_bound({ std::string(connectionId), 0 });
     while (current != protocol_.end() && current->first.first == connectionId) {
-        scheduler_.cancel(current->second);
+        scheduler_.cancel(current->second.registration);
         current = protocol_.erase(current);
     }
 }
 
 void SessionDeadlines::stop() noexcept {
     stopped_ = true;
-    for (const auto& [key, token] : protocol_) {
-        scheduler_.cancel(token);
+    for (const auto& [key, pending] : protocol_) {
+        scheduler_.cancel(pending.registration);
     }
     protocol_.clear();
 }

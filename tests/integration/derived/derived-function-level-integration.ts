@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { apiBase, databaseUrl, redisUrl } from '../../fixtures/integration/architecture-fixture';
+import { apiBase, databaseUrl } from '../../fixtures/integration/architecture-fixture';
 import {
     ADMIN_USER_ID,
     issueAccessToken,
@@ -8,8 +8,7 @@ import {
 
 // 边缘派生点的公式函数级别门控：旧固件（不上报级别）只能计算基础函数，保存使用扩展函数的
 // 边缘派生点被拒绝；上报级别 2 的节点可保存且配置下发包含该派生点；固件降级时拒绝下发。
-const db = new Bun.SQL(databaseUrl),
-    redis = new Bun.RedisClient(redisUrl);
+const db = new Bun.SQL(databaseUrl);
 const platform = '00000000-0000-7000-8000-000000000001',
     admin = ADMIN_USER_ID;
 const bytes = (id: string) => Buffer.from(id.replaceAll('-', ''), 'hex');
@@ -130,7 +129,6 @@ function reportCapability(node: Node, level?: number) {
 
 async function connect(node: Node, level?: number) {
     await db`INSERT INTO edge_node(id,platform_id,imei,name,enrollment_status) VALUES(${node.id},${platform},${node.imei},${node.name},'approved')`;
-    await redis.send('SET', [`iot:edge:auth:${node.imei}`, `${node.id}|approved`]);
     const socket = new WebSocket(apiBase.replace('http:', 'ws:') + '/edge/v1/connect');
     socket.binaryType = 'arraybuffer';
     node.socket = socket;
@@ -491,7 +489,5 @@ try {
     await db`UPDATE device SET deleted_at=NOW() WHERE name LIKE ${`${tag}%`} AND deleted_at IS NULL`;
     await db`UPDATE link SET status='disabled',deleted_at=NOW() WHERE edge_node_id IN (${legacy.id}, ${current.id}) AND deleted_at IS NULL`;
     await db`UPDATE protocol_config SET deleted_at=NOW() WHERE name LIKE ${`${tag}%`} AND deleted_at IS NULL`;
-    for (const node of [legacy, current]) await redis.send('DEL', [`iot:edge:auth:${node.imei}`]);
     await db.close();
-    redis.close();
 }

@@ -18,19 +18,8 @@
 
 int main() {
     try {
-        const auto approved = service::edge::gateway::EnrollmentRecord::decode("node-1|approved");
-        if (!approved || approved->nodeId != "node-1" || approved->status != "approved") {
-            throw std::runtime_error("gateway enrollment record lost node or approval status");
-        }
-        if (service::edge::gateway::EnrollmentRecord::decode("node-1").has_value()) {
-            throw std::runtime_error("gateway accepted an incomplete enrollment record");
-        }
-        const auto pending = service::edge::gateway::EnrollmentRecord::decode("node-1|pending");
-        if (!pending || pending->status != "pending") {
-            throw std::runtime_error("gateway enrollment record changed pending status");
-        }
         {
-            const service::edge::gateway::ConnectionIdentity session{ "node-1", 42, 3 };
+            const service::edge::gateway::ConnectionIdentity session{ "node-1", 42, 3, {} };
             service::edge::pb::Envelope envelope;
             envelope.mutable_serial_debug_request();
             envelope.set_session_epoch(session.epoch);
@@ -60,7 +49,6 @@ int main() {
             auto session = service::edge::gateway::GatewayProtocol::makeSession(
                 "00000000-0000-7000-8000-000000000002",
                 std::string(16, '\x01'),
-                3,
                 42
             );
             service::edge::pb::Envelope input;
@@ -84,14 +72,63 @@ int main() {
                 throw std::runtime_error("gateway accepted an uncorrelated pending heartbeat");
             }
             input.Clear();
+            using service::edge::gateway::GatewayProtocol;
+            using Admission = GatewayProtocol::Admission;
+            auto sender = session;
+            GatewayProtocol::stampEnvelope(sender, input, "00000000-0000-7000-8000-000000000003", 1000);
             auto* record = input.mutable_telemetry_batch()->add_records();
+            if (GatewayProtocol::validInbound(input, session)) {
+                throw std::runtime_error("gateway accepted telemetry without a record ID");
+            }
             record->set_record_id(std::string(16, '\x04'));
-            const auto fresh = service::edge::gateway::GatewayProtocol::telemetryDecision(session, input, 1000);
-            const auto duplicate = service::edge::gateway::GatewayProtocol::telemetryDecision(session, input, 1999);
-            const auto retry = service::edge::gateway::GatewayProtocol::telemetryDecision(session, input, 2000);
-            if (!fresh.publish || !fresh.acknowledge || duplicate.publish || duplicate.acknowledge ||
-                retry.publish || !retry.acknowledge) {
-                throw std::runtime_error("gateway telemetry duplicate/retry acknowledgement semantics changed");
+            record->set_report_id(std::string(16, '\x05'));
+            record->set_part_count(3);
+            record->set_part_index(1);
+            if (!GatewayProtocol::validInbound(input, session)) {
+                throw std::runtime_error("gateway rejected a single telemetry part");
+            }
+            auto multiple = input;
+            multiple.mutable_telemetry_batch()->add_records()->set_record_id(std::string(16, '\x06'));
+            if (GatewayProtocol::validInbound(multiple, session)) {
+                throw std::runtime_error("gateway accepted a batch it could only partially acknowledge");
+            }
+            if (GatewayProtocol::admit(session, input, 1000) != Admission::Process) {
+                throw std::runtime_error("gateway did not process a fresh telemetry record");
+            }
+            if (GatewayProtocol::admit(session, input, 60000) != Admission::Ignore) {
+                throw std::runtime_error("gateway acknowledged or resubmitted a record that is still being committed");
+            }
+            GatewayProtocol::commitTelemetry(session, record->record_id(), 61000);
+            if (GatewayProtocol::admit(session, input, 61999) != Admission::Ignore ||
+                GatewayProtocol::admit(session, input, 62000) != Admission::Acknowledge ||
+                GatewayProtocol::admit(session, input, 62999) != Admission::Ignore) {
+                throw std::runtime_error("gateway telemetry retry acknowledgement semantics changed");
+            }
+            {
+                // 在途记录不受确认回执数量限制，淘汰只发生在已提交的记录上。
+                auto crowded = session;
+                service::edge::pb::Envelope next;
+                auto* identity = next.mutable_telemetry_batch()->add_records();
+                const auto admit = [&](std::size_t index) {
+                    std::string id(16, '\x05');
+                    id[0] = static_cast<char>(index >> 8U);
+                    id[1] = static_cast<char>(index);
+                    identity->set_record_id(id);
+                    return GatewayProtocol::admit(crowded, next, 100000);
+                };
+                for (std::size_t index = 0; index < 256; ++index) {
+                    if (admit(index) != Admission::Process) {
+                        throw std::runtime_error("gateway confused distinct telemetry records");
+                    }
+                }
+                for (std::size_t index = 0; index < 255; ++index) {
+                    (void)admit(index);
+                    GatewayProtocol::commitTelemetry(crowded, std::string(identity->record_id()), 100000);
+                }
+                if (crowded.telemetryReceipts.size() != GatewayProtocol::kTelemetryReceipts + 1 || admit(255) != Admission::Ignore ||
+                    admit(254) != Admission::Ignore || admit(0) != Admission::Process) {
+                    throw std::runtime_error("gateway evicted an uncommitted telemetry record");
+                }
             }
             service::edge::pb::Envelope reply;
             if (!service::edge::gateway::GatewayProtocol::acknowledgePayload(session, input, reply, 3000) ||
@@ -200,9 +237,6 @@ int main() {
                 statement.parameterCount != 2 ||
                 sql.find(" AND ", where) == std::string::npos) {
                 throw std::runtime_error("pending enrollment removal does not restrict deletion to the pending node");
-            }
-            if (sql.find("RETURNING") == std::string::npos) {
-                throw std::runtime_error("pending enrollment removal cannot detect a concurrent status change");
             }
         }
         {

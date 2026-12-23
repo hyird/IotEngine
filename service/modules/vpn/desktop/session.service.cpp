@@ -20,7 +20,6 @@
 #include "service/infra/redis/commands.h"
 #include "service/infra/worker/completion.h"
 #include "service/infra/worker/uuid_v7.h"
-#include "service/modules/system/outbox/outbox.service.h"
 #include "service/modules/vpn/control.internal.h"
 #include "service/modules/vpn/desktop/config.service.h"
 #include "service/modules/vpn/vpn.entity.h"
@@ -41,9 +40,7 @@ ruvia::task<void> closeDesktopSessionOnWorker(ruvia::web_worker_context& c, std:
         .set(Peer::column<"updated_at">().set_now())
         .where(ruvia::db_expr::column(Peer::column_name<"id">()) == ruvia::db_expr::value(peerId).cast(ruvia::db_data_type::uuid))
         .and_where(ruvia::db_expr::column(Peer::column_name<"status">()) == "active");
-    if ((co_await touchBuilder.execute()).affected_rows() > 0) {
-        co_await service::system::OutboxService::notifyCommitted(c);
-    }
+    (void)co_await touchBuilder.execute();
     const auto& port = service::common::requirePort<service::common::VpnControlPort>(c, "VPN control port is not registered");
     (void)co_await port.reconcileFromWorker(c);
 }
@@ -84,7 +81,6 @@ ruvia::task<void> VpnDesktopSessionService::open() & {
         if (!(co_await touch.execute()).affected_rows()) {
             service::common::fail(kNotFoundErrorCode, "Windows VPN 配置不存在或不属于当前用户", 404);
         }
-        co_await service::system::OutboxService::notifyCommitted(c);
         co_await reconcileHub(c);
         renewals_.spawn(renewUntilStopped());
     } catch (...) {

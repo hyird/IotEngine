@@ -152,7 +152,7 @@ ruvia::task<ruvia::json_value> ExternalQueryService::realtime(ruvia::context& c,
             item.set_null<"value">().set_null<"time">();
             continue;
         }
-        item.set<"time">(common::utcTimestampFromMilliseconds(current->reading->at));
+        item.set<"time">(common::utcTimestampFromMilliseconds(current->reading.frame->at));
         item.set<"value">(message::telemetry::latestPointValue(*current));
     }
     co_return ruvia::json_value(data);

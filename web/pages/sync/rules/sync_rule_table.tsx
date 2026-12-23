@@ -128,22 +128,14 @@ export function SyncRuleTable({ list, canEdit, canDelete, onEdit }: RuleTablePro
             key: 'last_synced',
             width: 220,
             render: (_, rule) => (
-                <Tooltip
-                    title={
-                        rule.last_observed_at
-                            ? `最近源值变化：${formatDateTime(rule.last_observed_at)}`
-                            : undefined
-                    }
-                >
-                    <div className="flex flex-col">
-                        <span>
-                            {rule.last_source_value ?? '--'} → {rule.last_target_value ?? '--'}
-                        </span>
-                        <span className="text-xs text-slate-500">
-                            {formatDateTime(rule.last_synced_at)}
-                        </span>
-                    </div>
-                </Tooltip>
+                <div className="flex flex-col">
+                    <span>
+                        {rule.last_source_value ?? '--'} → {rule.last_target_value ?? '--'}
+                    </span>
+                    <span className="text-xs text-slate-500">
+                        {formatDateTime(rule.last_synced_at)}
+                    </span>
+                </div>
             ),
         },
         {

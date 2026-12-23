@@ -227,8 +227,9 @@ class Session final : public ProtocolSession,
     std::vector<const DeviceDefinition*> devices_;
     std::map<std::string, const DeviceDefinition*, std::less<>> devicesById_;
     std::map<std::string, const DeviceDefinition*, std::less<>> devicesByCode_;
-    std::map<std::string, DeviceQueues, std::less<>> queues_;
-    std::map<std::string, AcquisitionCycle, std::less<>> pollCycles_;
+    // 键指向 snapshot_ 内的设备，会话期间地址不变。
+    std::map<const DeviceDefinition*, DeviceQueues> queues_;
+    std::map<const DeviceDefinition*, AcquisitionCycle> pollCycles_;
     mutable std::uint64_t nextPacketSequence_ = 0;
     std::vector<const DeviceDefinition*> boundDevices_;
     std::vector<std::uint8_t> receiveBuffer_;

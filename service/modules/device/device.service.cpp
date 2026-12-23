@@ -516,7 +516,6 @@ ruvia::task<void> DeviceService::create(service::middleware::RequestContext& c, 
         co_await service::system::OutboxService::enqueueConfigEvent(transaction, "device", "created", id, service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>()));
         co_return co_await service::common::stageEdgeSnapshot(c, transaction, edgeNodeId, c.userId);
     });
-    co_await service::system::OutboxService::notifyCommitted(c);
     if (!snapshotEvent.empty()) {
         (void)co_await service::common::queueEdgeSnapshot(c, snapshotEvent);
     }
@@ -588,18 +587,13 @@ ruvia::task<void> DeviceService::reorder(service::middleware::RequestContext& c,
     }
     update.and_where(changed).returning({ Device::column<"id">("target").select() });
     result.with("updated", update.query()).from_nothing();
-    ruvia::db_query written;
-    written.select(Expr::count()).from("updated");
-    result.select({ { "complete", complete }, { "valid_group", validGroup }, { "updated", Expr::subquery(written) } });
+    result.select({ { "complete", complete }, { "valid_group", validGroup } });
     const auto outcome = (co_await result.get_first<entities::DeviceOrderResult>()).value();
     if (!outcome.get<"complete">()) {
         service::common::fail(18001, "设备不存在", 404);
     }
     if (!outcome.get<"valid_group">()) {
         service::common::fail(18003, "设备分组不存在", 400);
-    }
-    if (outcome.get<"updated">() != 0) {
-        co_await service::system::OutboxService::notifyCommitted(c);
     }
 }
 
@@ -710,7 +704,6 @@ ruvia::task<void> DeviceService::update(service::middleware::RequestContext& c, 
         }
         co_return snapshots;
     });
-    co_await service::system::OutboxService::notifyCommitted(c);
     try {
         co_await service::common::requirePort<service::common::TelemetryPort>(c, "Telemetry port is not registered")
             .projectDevice(service::common::connectionContext(c), id);
@@ -740,7 +733,6 @@ ruvia::task<void> DeviceService::remove(service::middleware::RequestContext& c, 
         }
         co_return co_await service::common::stageEdgeSnapshot(c, transaction, edgeNodeId, c.userId);
     });
-    co_await service::system::OutboxService::notifyCommitted(c);
     try {
         co_await service::common::requirePort<service::common::TelemetryPort>(c, "Telemetry port is not registered")
             .eraseDevice(service::common::connectionContext(c), id);

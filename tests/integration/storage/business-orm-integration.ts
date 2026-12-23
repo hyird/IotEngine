@@ -156,6 +156,7 @@ let alternateLink: string | undefined;
 const devices: string[] = [];
 const keys: string[] = [];
 const webhooks: string[] = [];
+const layouts: string[] = [];
 
 try {
     assert.equal(await redis.send('PING', []), 'PONG');
@@ -760,29 +761,33 @@ try {
         .toISOString()
         .replace('.000Z', 'Z');
     const [lowerId, higherId] = [crypto.randomUUID(), crypto.randomUUID()].sort();
-    const media = {
-        name: 'Camera',
-        unit: '',
-        value_type: 'media',
-        quality: 'good',
-        value: 'photo.jpg',
-    };
-    const pump = { name: 'Pump', unit: '', value_type: 'boolean', quality: 'good', value: 1 };
-    const mixed = {
-        [pointId]: pump,
-        camera: media,
-        z: { name: '', unit: 'm', value_type: 'null', quality: 'bad', value: null },
-        status: { name: 'Status', unit: '', value_type: 'json', quality: 'good', value: [true, 3] },
-    };
+    const camera = { id: 'camera', name: 'Camera', unit: '', type: 'JPEG' };
+    const pump = { id: pointId, name: 'Pump', unit: '' };
     // Each pair ties on time. The same acquisition IDs may recur at a different time.
-    for (const [time, id, points] of [
-        [historyStart, lowerId, { [pointId]: { ...pump, value: 0 } }],
-        [historyStart, higherId, {}],
-        [historyEnd, lowerId, { camera: media }],
-        [historyEnd, higherId, mixed],
+    for (const [time, id, points, readings, quality] of [
+        [historyStart, lowerId, [pump], [false], null],
+        [historyStart, higherId, [], [], null],
+        [historyEnd, lowerId, [camera], ['photo.jpg'], null],
+        [
+            historyEnd,
+            higherId,
+            [
+                pump,
+                camera,
+                { id: 'z', name: '', unit: 'm' },
+                { id: 'status', name: 'Status', unit: '' },
+            ],
+            [true, 'photo.jpg', null, [true, 3]],
+            { 2: 'bad' },
+        ],
     ] as const) {
-        await db`INSERT INTO telemetry_frame(id,device_id,link_id,protocol,report_time,connection_id,source,occurred_at,points)
-            VALUES(${id},${deviceTwo},${link},'Modbus',${time},${crypto.randomUUID()},'collector',${time},${JSON.stringify(points)}::text::jsonb)`;
+        const layout = crypto.randomUUID();
+        layouts.push(layout);
+        await db`INSERT INTO telemetry_layout(id,protocol,source,points)
+            VALUES(${layout},'Modbus','collector',${JSON.stringify(points)}::text::jsonb)`;
+        await db`INSERT INTO telemetry_frame(device_id,report_time,id,layout_id,received_at,readings,quality)
+            VALUES(${deviceTwo},${time},${id},${layout},${time},${JSON.stringify(readings)}::text::jsonb,
+                ${quality && JSON.stringify(quality)}::text::jsonb)`;
     }
     const historyHeaders = { 'X-Access-Key': keyTwo.accessKey };
     const historyRange = `startTime=${historyStart}&endTime=${historyEnd}`;
@@ -869,6 +874,7 @@ try {
     await closeSseDeletes('/v1/open-access/webhooks', webhooks);
     await closeSseDeletes('/v1/open-access/keys', keys);
     for (const id of devices) await db`DELETE FROM telemetry_frame WHERE device_id=${id}`;
+    for (const id of layouts) await db`DELETE FROM telemetry_layout WHERE id=${id}`;
     await closeSseDeletes('/v1/devices', devices);
     if (alternateLink) await closeSseDeletes('/v1/links', [alternateLink]);
     if (link) await closeSseDeletes('/v1/links', [link]);

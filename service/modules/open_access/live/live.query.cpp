@@ -85,7 +85,7 @@ ruvia::task<ruvia::json_value> AccessLiveQuery::read(ruvia::context& context) co
         case View::Realtime:
             co_return co_await ExternalQueryService::realtime(context, session_, deviceId_);
         case View::History:
-            co_return ruvia::json_value::parse(co_await ExternalHistoryService::history(context, session_, deviceId_)).value();
+            co_return co_await ExternalHistoryService::history(context, session_, deviceId_);
         case View::Alerts:
             co_return ruvia::json_value::parse(co_await ExternalQueryService::alerts(context, session_)).value();
     }

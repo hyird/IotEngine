@@ -1,5 +1,6 @@
 // Run against the disposable architecture fixture, never a deployed database.
 import assert from 'node:assert/strict';
+import { openTelemetrySource } from '../../fixtures/edge/telemetry.fixture';
 import {
     apiBase,
     databaseUrl,
@@ -12,7 +13,6 @@ import {
     until,
 } from '../../fixtures/integration/integration-helpers-fixture';
 import { sharedChannel } from '../../fixtures/redis/redis_channel.fixture';
-import { appendTelemetry, journalDrained } from '../../fixtures/redis/telemetry.fixture';
 
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
@@ -98,27 +98,13 @@ try {
     console.log('PASS same address across links; duplicate on same link rejected');
 
     // A crashed process leaves both leases and the last online sample behind.
-    const sample = id();
-    const at = String(Date.now());
-    await appendTelemetry(redis, [
-        Object.entries({
-            acquisition_id: sample,
-            causation_id: sample,
-            link_id: link,
-            device_id: device,
-            device_code: '0000000001',
-            protocol: 'Modbus',
-            connection_id: id(),
-            occurred_at_ms: at,
-            observed_at_ms: at,
-            model_id: protocol,
-            storage_policy: 'report',
-            source: 'collector',
-            values_json: JSON.stringify({ values: { [point]: { value: true } } }),
-            raw_payload_hex: '[]',
-        }).flat(),
-    ]);
-    await until(() => journalDrained(redis), 'the last online sample was not acknowledged');
+    const telemetry = await openTelemetrySource(db);
+    try {
+        await telemetry.attach(device);
+        await telemetry.report([{ device, values: { [point]: true } }]);
+    } finally {
+        await telemetry.close();
+    }
     await redis.send('SET', [`iot:v2:owner:link:${link}`, instance, 'PX', '120000']);
     await redis.send('HSET', [
         `iot:v3:device:connection:${device}`,

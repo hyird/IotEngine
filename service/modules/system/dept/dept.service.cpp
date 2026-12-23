@@ -21,7 +21,6 @@
 #include "service/modules/system/dept/dept.entity.h"
 #include "service/modules/system/dept/dept.error.h"
 #include "service/modules/system/identity/identity.service.h"
-#include "service/modules/system/outbox/outbox.service.h"
 
 namespace service::dept {
 
@@ -208,11 +207,10 @@ ruvia::task<void> DeptService::create(ruvia::context& c, const CreateDeptBody& b
         }
         (void)co_await tx.repository<entities::DeptEntity>().insert(department);
     });
-    co_await service::system::OutboxService::notifyCommitted(c);
 }
 
 ruvia::task<void> DeptService::update(ruvia::context& c, std::string_view id, const UpdateDeptBody& body) {
-    const bool updated = co_await ruvia::db(c).in_transaction([id, &body](ruvia::db_transaction& tx) -> ruvia::task<bool> {
+    co_await ruvia::db(c).in_transaction([id, &body](ruvia::db_transaction& tx) -> ruvia::task<void> {
         co_await ruvia::pg_transaction(tx).advisory_lock(service::message::lock::kDepartmentHierarchy);
         using entities::DeptEntity;
         auto query = tx.repository<DeptEntity>().query_builder();
@@ -266,7 +264,7 @@ ruvia::task<void> DeptService::update(ruvia::context& c, std::string_view id, co
             changes.push_back(DeptEntity::column<"status">().set(body.get<"status">()->view()));
         }
         if (changes.empty()) {
-            co_return false;
+            co_return;
         }
         changes.push_back(entities::DeptEntity::column<"updated_at">().set_now());
         (void)co_await tx.repository<entities::DeptEntity>().update(entities::DeptEntity::column<"id">() == id, changes);
@@ -284,11 +282,7 @@ ruvia::task<void> DeptService::update(ruvia::context& c, std::string_view id, co
                 .and_where(ruvia::db_expr::column(entities::DeptEntity::column_name<"id">()) != ruvia::db_expr::value(id).cast(ruvia::db_data_type::uuid));
             (void)co_await subtreeUpdate.execute();
         }
-        co_return true;
     });
-    if (updated) {
-        co_await service::system::OutboxService::notifyCommitted(c);
-    }
 }
 
 ruvia::task<void> DeptService::remove(ruvia::context& c, std::string_view id) {
@@ -314,7 +308,6 @@ ruvia::task<void> DeptService::remove(ruvia::context& c, std::string_view id) {
             deletionChanges
         );
     });
-    co_await service::system::OutboxService::notifyCommitted(c);
 }
 
 } // namespace service::dept

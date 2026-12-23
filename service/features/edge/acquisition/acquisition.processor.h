@@ -1,42 +1,131 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <optional>
+#include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
+#include <ruvia/context.h>
 #include <ruvia/redis_executor.h>
 #include <ruvia/task.h>
-#include <ruvia/web_worker.h>
 
 #include "service/common/telemetry/parsed.message.h"
-#include "service/features/edge/projection/projection.types.h"
+#include "service/features/collector/collector.types.h"
+#include "service/features/edge/config_snapshot/config_snapshot.types.h"
+#include "service/features/edge/edge.protocol.h"
 
-namespace service::edge::projection {
+namespace service::edge::acquisition {
 
-// Durable multipart uploads are finalized only after the records have been published.
+// 记录内容本身无效，重传也不会成功。数据库和 Redis 故障不使用该类型。
+class InvalidTelemetry final : public std::runtime_error {
+  public:
+    using std::runtime_error::runtime_error;
+};
+
+// 分片上传暂存在 Redis，全部到齐才合并成一条记录，记录提交后才回收。
 class TelemetryUploads final {
   public:
-    static pb::TelemetryRecord assembleTelemetryParts(const std::vector<pb::TelemetryRecord>& parts);
-    static ruvia::task<std::optional<pb::TelemetryRecord>> storeTelemetryPart(
-        const ruvia::redis_executor& redis,
-        std::string_view nodeId,
-        const pb::TelemetryRecord& record,
-        std::vector<std::string>& completedUploads
-    );
-    static ruvia::task<void> finishTelemetryUploads(
-        const ruvia::redis_executor& redis,
-        const std::vector<std::string>& uploads
-    );
+    static std::string key(std::string_view nodeId, const pb::TelemetryRecord& record);
+    // 分片未齐或已有终态回执时返回空。
+    static ruvia::task<std::vector<pb::TelemetryRecord>> store(const ruvia::redis_executor& redis, std::string_view key, const pb::TelemetryRecord& record);
+    static pb::TelemetryRecord assemble(const std::vector<pb::TelemetryRecord>& parts);
+
+    enum class Outcome { Committed,
+                         Discarded };
+    static ruvia::task<void> finish(const ruvia::redis_executor& redis, std::string_view key, Outcome outcome);
 };
 
-class TelemetryProjection final {
+// 按一份不可变配置解码样本。设备的解码定义、外部 IO 绑定和派生计划首次用到时编译，之后复用。
+class SampleDecoder final {
   public:
-    static ruvia::task<void> project(ruvia::web_worker_context& context, ProjectionState& state, const std::string& nodeId, std::int64_t receivedAtMs, pb::TelemetryBatch& records, ProjectionBatch& batch);
-    static void collectTelemetry(const metadata::NodeSnapshot& devices, std::string_view nodeId, std::int64_t receivedAtMs, const pb::TelemetryRecord& record, std::vector<service::message::ParsedDeviceMessage>& messages, const std::vector<pb::ConfigItem>& parsingItems = {}, const std::map<std::string, service::configuration::DerivedConfiguration>& calculations = {});
-    static ruvia::task<void> publishTelemetry(ruvia::web_worker_context& context, ProjectionBatch& projected);
+    SampleDecoder(NodeConfiguration configuration, std::string digest);
+
+    [[nodiscard]] const NodeConfiguration& configuration() const noexcept { return configuration_; }
+
+    [[nodiscard]] const std::string& digest() const noexcept { return digest_; }
+
+    // 配置不含该设备时返回空，记录与配置不符时抛出。
+    [[nodiscard]] std::optional<message::ParsedDeviceMessage> decode(std::string_view nodeId, std::int64_t receivedAtMs, const pb::TelemetryRecord& record);
+
+  private:
+    struct ExternalIoPoint final {
+        const pb::ExternalIoPointConfig& config;
+        std::string unit;
+    };
+
+    struct ExternalIo final {
+        std::string storagePolicy;
+        std::int64_t storageIntervalSeconds{};
+        std::map<std::string, ExternalIoPoint, std::less<>> points;
+    };
+
+    struct Compiled final {
+        std::optional<collector::DeviceDefinition> definition;
+        std::optional<ExternalIo> externalIo;
+        std::optional<std::string> derivedJson;
+    };
+
+    [[nodiscard]] ExternalIo compileExternalIo(const std::string& deviceId, const DeviceProfile& profile) const;
+    [[nodiscard]] static std::string externalIoValues(const ExternalIo& io, const pb::TelemetryRecord& record);
+
+    NodeConfiguration configuration_;
+    std::string digest_;
+    std::map<std::string, Compiled, std::less<>> devices_;
 };
 
-} // namespace service::edge::projection
+// 一个节点会话的解码状态，只在接入 Worker 上随会话存在。样本按自带摘要的配置解码；
+// 该配置与当前配置内容不同时只补历史。
+class NodeAcquisition final {
+  public:
+    NodeAcquisition(std::string nodeId, std::uint64_t sessionEpoch) : nodeId_(std::move(nodeId)), sessionEpoch_(sessionEpoch) {}
+
+    [[nodiscard]] const std::string& nodeId() const noexcept { return nodeId_; }
+
+    [[nodiscard]] const NodeConfiguration& configuration() const { return current_.value().configuration(); }
+
+    // 下次使用前重新读取当前配置。
+    void invalidate() noexcept { ++changes_; }
+
+    // ids 是发生变化的对象，为空表示范围未知。新增设备不在已知引用中，由随后的配置下发触发重读。
+    void invalidate(std::span<const std::string_view> ids);
+
+    [[nodiscard]] bool stale() const noexcept { return !current_ || loaded_ != changes_; }
+
+    [[nodiscard]] std::uint64_t changes() const noexcept { return changes_; }
+
+    // changes 是开始读取前的 changes()。
+    void adopt(NodeConfiguration configuration, std::uint64_t changes);
+    void adopt(AcquisitionSnapshot snapshot);
+
+    [[nodiscard]] SampleDecoder* snapshot(std::string_view digest);
+
+    [[nodiscard]] std::optional<message::ParsedDeviceMessage> decode(std::int64_t receivedAtMs, const pb::TelemetryRecord& record);
+
+  private:
+    static constexpr std::size_t kSnapshots = 4;
+
+    std::string nodeId_;
+    std::uint64_t sessionEpoch_;
+    std::optional<SampleDecoder> current_;
+    std::deque<SampleDecoder> snapshots_;
+    std::uint64_t changes_{};
+    std::uint64_t loaded_{};
+};
+
+// 按需读取 NodeAcquisition 缺少的配置。
+class AcquisitionProcessor final {
+  public:
+    static ruvia::task<void> refresh(ruvia::upgraded_context& context, NodeAcquisition& node);
+    // 当前配置中的设备；不存在时返回空指针。指针在下次读取配置前有效。
+    static ruvia::task<const DeviceProfile*> device(ruvia::upgraded_context& context, NodeAcquisition& node, std::string_view deviceId);
+    static ruvia::task<message::ParsedDeviceMessage> decode(ruvia::upgraded_context& context, NodeAcquisition& node, std::int64_t receivedAtMs, const pb::TelemetryRecord& record);
+};
+
+} // namespace service::edge::acquisition

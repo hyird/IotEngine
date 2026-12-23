@@ -11,7 +11,6 @@ import { sharedChannel } from '../../fixtures/redis/redis_channel.fixture';
 
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
-const notifyOutbox = () => redis.send('PUBLISH', [sharedChannel(redisUrl, 'outbox:notify'), '1']);
 const streams: Awaited<ReturnType<typeof openSnapshotSubscription>>[] = [];
 const admin = ADMIN_USER_ID;
 const platform = process.env.TEST_EDGE_PLATFORM_ID ?? '00000000-0000-7000-8000-000000000001';
@@ -125,7 +124,6 @@ try {
     await ensureAuthSession(db, admin);
     await request('GET', '/v1/edge-nodes/groups', undefined, 11004, '');
     await db`INSERT INTO edge_node(id,platform_id,imei,name,enrollment_status,capability) VALUES(${node},${platform},${identity},${tag},'approved','{"logs":true}'::jsonb),(${pending},${platform},${pendingIdentity},${tag + '_pending'},'pending','{}'::jsonb)`;
-    await redis.send('SET', [`iot:edge:auth:${identity}`, `${node}|approved`]);
 
     assert(Array.isArray(await request('GET', '/v1/edge-nodes/groups')));
     for (const suffix of ['a', 'b', 'c']) {
@@ -204,7 +202,6 @@ try {
     await db`INSERT INTO edge_node(id,platform_id,imei,name,enrollment_status,capability)
         SELECT x.id,${platform}::uuid,x.imei,${tag + '_inventory'},'approved','{}'::jsonb
         FROM jsonb_to_recordset(${JSON.stringify(inventoryNodes)}::text::jsonb) AS x(id uuid,imei text)`;
-    await notifyOutbox();
     await until(
         async () =>
             (
@@ -259,7 +256,6 @@ try {
         'delta rows keep the snapshot row shape'
     );
     await db`DELETE FROM edge_node WHERE id=${removedNode.id}`;
-    await notifyOutbox();
     assert.deepEqual(await nextNodes(), {
         code: 0,
         message: 'ok',
@@ -267,7 +263,6 @@ try {
     });
     const addedNode = { id: crypto.randomUUID(), imei: imei() };
     await db`INSERT INTO edge_node(id,platform_id,imei,name,enrollment_status,capability) VALUES(${addedNode.id},${platform},${addedNode.imei},${tag + '_inventory'},'approved','{}'::jsonb)`;
-    await notifyOutbox();
     const added = await nextNodes();
     assert(
         added.data.some((item: { id: string }) => item.id === addedNode.id),
@@ -305,7 +300,6 @@ try {
     await db`INSERT INTO sys_user_role(id,user_id,role_id) VALUES(${crypto.randomUUID()},${user},${role})`;
     await db`INSERT INTO sys_resource_grant(id,subject_type,subject_id,resource_type,resource_id,actions,created_by)
         VALUES(${crypto.randomUUID()},'user',${user},'edge_node',${node},'["read"]'::jsonb,${admin})`;
-    await notifyOutbox();
     await request('GET', '/v1/edge-nodes', undefined, 0, user);
     await request('PUT', '/v1/edge-nodes/order', { nodeIds: [node] }, 11007, user, 403);
     await request('PUT', '/v1/edge-nodes/order', { nodeIds: [node] }, 11004, '', 401);
@@ -357,7 +351,6 @@ try {
     }[];
     const sortingView = new Map(snapshot.map((row) => [row.id, row]));
     await db`UPDATE sys_role SET permissions='["iot:edge:query","iot:edge:edit"]'::jsonb WHERE id=${role}`;
-    await notifyOutbox();
     const selectedOrder = [orderedNodes[3].id, orderedNodes[0].id, foreignNode.id];
     await request('PUT', '/v1/edge-nodes/order', { nodeIds: selectedOrder }, 0, user);
     const afterSort =
@@ -472,7 +465,6 @@ try {
         }
     }
     await db`UPDATE sys_role SET permissions='["iot:edge:query"]'::jsonb WHERE id=${role}`;
-    await notifyOutbox();
     await db`DELETE FROM edge_node WHERE name IN (${tag + '_sort'},${tag + '_foreign_sort'})`;
     await db`INSERT INTO edge_node(id,platform_id,imei,name,enrollment_status) VALUES(${reconnectPeer},${platform},${imei()},${tag + '_reconnect_peer'},'approved')`;
     await request('PUT', '/v1/edge-nodes/order', { nodeIds: [node, reconnectPeer] });
@@ -1074,7 +1066,6 @@ try {
         (await db`SELECT approved_by FROM edge_node WHERE id=${node}`)[0].approved_by,
         admin
     );
-    assert.equal(await redis.send('GET', [`iot:edge:auth:${identity}`]), `${node}|approved`);
     await request('POST', `/v1/edge-nodes/${node}/sync`, undefined);
     console.log(
         'PASS Edge typed network command reaches its device; approval and snapshot RPC retain actor'
@@ -1348,7 +1339,6 @@ try {
     streams.push(restricted);
     assert.equal((await restricted.next()).event, 'nodes');
     await db`UPDATE sys_role SET permissions='[]'::jsonb WHERE id=${role}`;
-    await notifyOutbox();
     let revoked: Awaited<ReturnType<typeof restricted.next>>;
     do {
         revoked = await restricted.next();
@@ -1412,11 +1402,7 @@ try {
     await db`DELETE FROM edge_node WHERE name IN (${tag + '_sort'},${tag + '_foreign_sort'})`;
     await db`DELETE FROM edge_node WHERE id IN (${node},${pending},${reconnectPeer})`;
     for (const id of groups.reverse()) await db`DELETE FROM edge_node_group WHERE id=${id}`;
-    await redis.send('DEL', [
-        `iot:edge:auth:${identity}`,
-        `iot:edge:auth:${pendingIdentity}`,
-        `iot:edge:logs:snapshot:${node}`,
-    ]);
+    await redis.send('DEL', [`iot:edge:logs:snapshot:${node}`]);
     await db.close();
     redis.close();
 }

@@ -29,12 +29,10 @@
 #include "service/common/vpn/vpn.message.h"
 #include "service/common/worker/identity.h"
 #include "service/features/edge/config_snapshot/config_snapshot.entity.h"
+#include "service/features/edge/config_snapshot/config_snapshot.protocol.h"
 #include "service/features/edge/config_snapshot/status.internal.h"
 #include "service/features/edge/gateway/gateway.types.h"
-#include "service/features/edge/metadata/metadata.processor.h"
-#include "service/features/edge/metadata/metadata.protocol.h"
 #include "service/features/edge/task_result/task_result.entity.h"
-#include "service/features/live/live.processor.h"
 #include "service/infra/redis/streams.h"
 #include "service/infra/worker/uuid_v7.h"
 #include "service/modules/command/command.tables.entity.h"
@@ -65,7 +63,7 @@ RUVIA_MODEL(
 // A firmware task reached a terminal state: its image may expire in an hour.
 // The wakeup is recorded in this Worker's memory, so it cannot fail after the
 // commit; a restart recomputes every deadline anyway.
-void scheduleFirmwareCleanup(ruvia::web_worker_context& context) {
+void scheduleFirmwareCleanup(ruvia::upgraded_context& context) {
     context.worker_state<gateway::FirmwareCleanupSignal>().request();
 }
 
@@ -103,7 +101,7 @@ ruvia::task<bool> VpnTaskEvents::vpnNeedsRetry(ruvia::db_transaction& transactio
     co_return !co_await pending.get_exists();
 }
 
-ruvia::task<void> VpnTaskEvents::enqueueVpn(ruvia::web_worker_context& context, ruvia::db_transaction& transaction, std::string_view nodeId, std::string_view operation, std::string payload) {
+ruvia::task<void> VpnTaskEvents::enqueueVpn(ruvia::upgraded_context& context, ruvia::db_transaction& transaction, std::string_view nodeId, std::string_view operation, std::string payload) {
     using Event = service::system::entities::OutboxEventEntity;
     using service::common::database::text;
     const auto id = service::infra::nextUuidV7(context.worker_state<service::common::UuidV7State>());
@@ -115,7 +113,7 @@ ruvia::task<void> VpnTaskEvents::enqueueVpn(ruvia::web_worker_context& context, 
     (void)co_await insert.execute();
 }
 
-ruvia::task<void> TaskResultProjection::confirmFirmwareReboot(ruvia::web_worker_context& context, std::string_view nodeId, std::string_view softwareVersion) {
+ruvia::task<void> TaskResultProjection::confirmFirmwareReboot(ruvia::upgraded_context& context, std::string_view nodeId, std::string_view softwareVersion) {
     using service::common::database::text;
     ruvia::db_query target;
     target
@@ -155,7 +153,7 @@ namespace {
 // Legacy platform and modem requests can still arrive from the durable queue.
 // Their results only advance the issuing node's existing task.
 ruvia::task<void> updateControlTask(
-    ruvia::web_worker_context& context,
+    ruvia::upgraded_context& context,
     std::string_view nodeId,
     std::string_view requestId,
     ruvia::db_predicate taskType,
@@ -178,15 +176,13 @@ ruvia::task<void> updateControlTask(
         .and_where(Task::column<"node_id">().to_expr() == uuid(nodeId))
         .and_where(taskType)
         .and_where(Task::column<"status">().not_in({ "succeeded", "failed" }));
-    if ((co_await update.execute()).affected_rows() > 0) {
-        co_await service::live::notifyOutboxIfWorker(context);
-    }
+    (void)co_await update.execute();
 }
 
 } // namespace
 
 ruvia::task<void> TaskResultProjection::saveNetworkResult(
-    ruvia::web_worker_context& context,
+    ruvia::upgraded_context& context,
     std::string_view nodeId,
     const pb::NetworkConfigResult& result
 ) {
@@ -203,7 +199,7 @@ ruvia::task<void> TaskResultProjection::saveNetworkResult(
 }
 
 ruvia::task<void> TaskResultProjection::saveModemResult(
-    ruvia::web_worker_context& context,
+    ruvia::upgraded_context& context,
     std::string_view nodeId,
     const pb::ModemControlResult& result
 ) {
@@ -233,7 +229,7 @@ ruvia::task<void> TaskResultProjection::saveModemResult(
 }
 
 ruvia::task<void> TaskResultProjection::savePlatformResult(
-    ruvia::web_worker_context& context,
+    ruvia::upgraded_context& context,
     std::string_view nodeId,
     const pb::PlatformConfigResult& result
 ) {
@@ -250,7 +246,7 @@ ruvia::task<void> TaskResultProjection::savePlatformResult(
 
 // Completes the VPN edge_task; the VPN feature projects the result onto vpn_route.
 ruvia::task<void> TaskResultProjection::saveVpnResult(
-    ruvia::web_worker_context& context,
+    ruvia::upgraded_context& context,
     std::string_view nodeId,
     const pb::VpnConfigResult& result
 ) {
@@ -300,11 +296,10 @@ ruvia::task<void> TaskResultProjection::saveVpnResult(
             co_await VpnTaskEvents::enqueueVpn(context, transaction, nodeId, service::message::vpn::kEdgeConfigResultOperation, ruvia::to_json(event));
         }
     });
-    co_await service::live::notifyOutboxIfWorker(context);
 }
 
 ruvia::task<void> TaskResultProjection::saveFirmwareResult(
-    ruvia::web_worker_context& context,
+    ruvia::upgraded_context& context,
     std::string_view nodeId,
     const pb::FirmwareUpdateResult& result
 ) {
@@ -343,14 +338,13 @@ ruvia::task<void> TaskResultProjection::saveFirmwareResult(
     queryBuilder.set(service::edge_node::entities::EdgeTaskEntity::column<"status">().set(std::string_view(status))).set(service::edge_node::entities::EdgeTaskEntity::column<"result">().set((ruvia::db_expr::value(std::string_view(json))).cast(ruvia::db_data_type::jsonb))).set(service::edge_node::entities::EdgeTaskEntity::column<"updated_at">().set_now()).set(service::edge_node::entities::EdgeTaskEntity::column<"completed_at">().set(ruvia::db_expr::case_when({ { (ruvia::db_expr::value(completed)).cast(ruvia::db_data_type::boolean), ruvia::db_expr::now() } }, ruvia::db_expr::null()))).where(ruvia::db_expr::column(service::edge_node::entities::EdgeTaskEntity::column<"id">().name()) == ruvia::db_expr::value(id).cast(ruvia::db_data_type::uuid)).and_where(ruvia::db_expr::column(service::edge_node::entities::EdgeTaskEntity::column<"node_id">().name()) == ruvia::db_expr::value(nodeId).cast(ruvia::db_data_type::uuid)).and_where(ruvia::db_expr::column(service::edge_node::entities::EdgeTaskEntity::column<"task_type">().name()) == ruvia::db_expr::value(std::string_view{ "firmware" })).and_where(service::edge_node::entities::EdgeTaskEntity::column<"status">().not_in({ "succeeded", "failed" }));
     const auto updated = co_await queryBuilder.execute();
     if (updated.affected_rows() != 0) {
-        co_await service::live::notifyOutboxIfWorker(context);
         if (completed) {
             scheduleFirmwareCleanup(context);
         }
     }
 }
 
-ruvia::task<void> TaskResultProjection::saveConfigApplied(ruvia::web_worker_context& context, std::string_view nodeId, const pb::ConfigApplied& result) {
+ruvia::task<void> TaskResultProjection::saveConfigApplied(ruvia::upgraded_context& context, std::string_view nodeId, const pb::ConfigApplied& result) {
     if (result.revision() == 0 || result.revision() > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ||
         result.sha256().size() != ruvia::sha256_digest_size) {
         co_return;
@@ -388,10 +382,9 @@ ruvia::task<void> TaskResultProjection::saveConfigApplied(ruvia::web_worker_cont
         .where(Node::column<"id">().to_expr() == db_expr::table_column("applied", "node_id"))
         .and_where(config::detail::configVersion(status, "activeVersion") <= revisionValue);
     (void)co_await nodeBuilder.execute();
-    co_await service::live::notifyOutboxIfWorker(context);
 }
 
-ruvia::task<void> TaskResultProjection::saveConfigRejected(ruvia::web_worker_context& context, std::string_view nodeId, const pb::ConfigRejected& result) {
+ruvia::task<void> TaskResultProjection::saveConfigRejected(ruvia::upgraded_context& context, std::string_view nodeId, const pb::ConfigRejected& result) {
     if (result.revision() == 0) {
         co_return;
     }
@@ -415,10 +408,9 @@ ruvia::task<void> TaskResultProjection::saveConfigRejected(ruvia::web_worker_con
     auto nodeBuilder = ruvia::db(context).template repository<service::edge_node::entities::EdgeNodeEntity>().update_builder();
     nodeBuilder.set(service::edge_node::entities::EdgeNodeEntity::column<"status">().set(ruvia::pg_expr::jsonb_set(statusWithState, { "config", "message" }, ruvia::db_expr::call("to_jsonb", { messageValue })))).set(service::edge_node::entities::EdgeNodeEntity::column<"updated_at">().set_now()).where(ruvia::db_expr::column(service::edge_node::entities::EdgeNodeEntity::column<"id">().name()) == ruvia::db_expr::value(nodeId).cast(ruvia::db_data_type::uuid));
     (void)co_await nodeBuilder.execute();
-    co_await service::live::notifyOutboxIfWorker(context);
 }
 
-ruvia::task<void> TaskResultProjection::saveIoResult(ruvia::web_worker_context& context, std::string_view nodeId, const pb::CommandResult& result) {
+ruvia::task<void> TaskResultProjection::saveIoResult(ruvia::upgraded_context& context, std::string_view nodeId, const pb::CommandResult& result) {
     if (result.command_id().size() != 16 || !result.device_id().empty() || !protocol::persistableCommandResult(result.state(), result.write_ack_missing())) {
         throw std::runtime_error("invalid node IO result");
     }
@@ -438,29 +430,16 @@ ruvia::task<void> TaskResultProjection::saveIoResult(ruvia::web_worker_context& 
         .where((Task::column<"id">() == id && Task::column<"node_id">() == nodeId && Task::column<"task_type">() == service::message::edge::kIoTaskType && Task::column<"status">() != std::string_view("succeeded") && Task::column<"status">() != std::string_view("failed")))
         .and_where(ruvia::pg_column<Task, "request">().json_text_equals("channel", result.node_io_channel()))
         .and_where(Task::column<"result">().to_expr() != ruvia::db_expr::value(json).cast(ruvia::db_data_type::jsonb));
-    const auto changed = co_await update.execute();
-    if (changed.affected_rows() > 0) {
-        co_await service::live::notifyOutboxIfWorker(context);
-    }
+    (void)co_await update.execute();
 }
 
-ruvia::task<void> TaskResultProjection::saveCommandResult(ruvia::web_worker_context& context, const metadata::Catalog& catalog, std::string_view nodeId, std::int64_t receivedAtMs, const pb::CommandResult& result, std::string_view readbackIdBytes, std::vector<message::ParsedDeviceMessage>& telemetry) {
-    if (result.command_id().size() != 16 || result.device_id().size() != 16) {
-        co_return;
+ruvia::task<std::optional<message::ParsedDeviceMessage>> TaskResultProjection::saveCommandResult(ruvia::upgraded_context& context, const gateway::ConnectionIdentity& identity, const DeviceProfile& device, std::int64_t receivedAtMs, const pb::CommandResult& result, std::string_view readbackIdBytes) {
+    if (result.command_id().size() != 16 || !protocol::persistableCommandResult(result.state(), result.write_ack_missing())) {
+        co_return std::nullopt;
     }
-    if (!protocol::persistableCommandResult(result.state(), result.write_ack_missing())) {
-        co_return;
-    }
+    const std::string_view nodeId = identity.nodeId;
     const auto commandId = service::common::uuidText(result.command_id());
     const auto deviceId = service::common::uuidText(result.device_id());
-    const auto node = catalog.find(std::string(nodeId));
-    if (node == catalog.end()) {
-        co_return;
-    }
-    const auto device = node->second.find(deviceId);
-    if (device == node->second.end()) {
-        co_return;
-    }
     using Operation = service::command::entities::CommandOperationEntity;
     auto operationBuilder = ruvia::db(context).template repository<Operation>().query_builder("o");
     using Model = service::protocol::entities::ProtocolConfigEntity;
@@ -473,7 +452,7 @@ ruvia::task<void> TaskResultProjection::saveCommandResult(ruvia::web_worker_cont
     operationBuilder.add_select({ { "storage_interval", config::detail::textDefault(ruvia::pg_expr::json_get_text(modelConfig, "storageIntervalSeconds"), "0") } });
     const auto operation = co_await operationBuilder.get_first<persistence::CommandReadback>();
     if (!operation) {
-        co_return;
+        co_return std::nullopt;
     }
     const auto& commandProtocol = operation->get<"protocol">();
     const auto domainState = protocol::commandResultDomainState(
@@ -524,32 +503,34 @@ ruvia::task<void> TaskResultProjection::saveCommandResult(ruvia::web_worker_cont
     if (commandProtocol == "ExternalIO" && (modelId.empty() || (modelPolicy != "report" && modelPolicy != "change"))) {
         readback.clear();
     }
+    std::optional<message::ParsedDeviceMessage> sample;
     if (!readback.empty()) {
-        message::ParsedDeviceMessage parsed;
+        auto& parsed = sample.emplace();
         parsed.messageId = service::common::uuidText(readbackIdBytes);
         parsed.acquisitionId = parsed.messageId;
+        parsed.deduplicate = true;
+        parsed.sessionEpoch = identity.epoch;
         parsed.causationId = commandId;
-        parsed.linkId = device->second.linkId;
+        parsed.linkId = device.linkId;
         parsed.modelId = modelId;
         parsed.deviceId = deviceId;
-        parsed.deviceCode = device->second.deviceCode;
+        parsed.deviceCode = device.deviceCode;
         parsed.protocol = commandProtocol;
         parsed.connectionId = nodeId;
         parsed.occurredAtMs = receivedAtMs;
         parsed.observedAtMs = completedAtMs;
-        parsed.storagePolicy = commandProtocol == "ExternalIO" ? modelPolicy : std::string_view(device->second.storagePolicy);
-        parsed.storageIntervalSeconds = commandProtocol == "ExternalIO" ? metadata::storageIntervalSeconds(operation->get<"storage_interval">()) : device->second.storageIntervalSeconds;
-        parsed.onlineWindowMs = device->second.onlineWindowMs;
+        parsed.storagePolicy = commandProtocol == "ExternalIO" ? modelPolicy : std::string_view(device.storagePolicy);
+        parsed.storageIntervalSeconds = commandProtocol == "ExternalIO" ? ConfigSnapshotCodec::storageIntervalSeconds(operation->get<"storage_interval">()) : device.storageIntervalSeconds;
+        parsed.onlineWindowMs = device.onlineWindowMs;
         parsed.source = "edge";
         parsed.valuesJson = std::move(readback);
-        telemetry.push_back(std::move(parsed));
     }
     std::vector<message::StreamField> fields{
         { "message_id", service::infra::nextUuidV7(context.template worker_state<service::common::UuidV7State>()) },
         { "causation_id", commandId },
         { "command_id", commandId },
         { "device_id", deviceId },
-        { "device_code", device->second.deviceCode },
+        { "device_code", device.deviceCode },
         { "protocol", commandProtocol },
         { "attempt", "1" },
         { "success", success ? "1" : "0" },
@@ -576,6 +557,7 @@ ruvia::task<void> TaskResultProjection::saveCommandResult(ruvia::web_worker_cont
         fields,
         10000
     );
+    co_return sample;
 }
 
 } // namespace service::edge::projection

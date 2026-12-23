@@ -43,7 +43,7 @@ Session::Session(LinkDefinition link, std::string connectionId, std::string targ
     for (const auto* device : devices_) {
         devicesById_.emplace(device->id, device);
         devicesByCode_.emplace(device->code, device);
-        queues_.try_emplace(device->id);
+        queues_.try_emplace(device);
     }
     if (link_.mode == "TCP Client") {
         bindClientTarget();
@@ -156,7 +156,7 @@ auto Session::consume(const ProtocolInput& input) -> std::vector<ProtocolAction>
 
 auto Session::disconnected(std::string_view reason) -> std::vector<ProtocolAction> {
     std::vector<ProtocolAction> actions;
-    for (auto& [id, cycle] : pollCycles_) {
+    for (auto& [device, cycle] : pollCycles_) {
         cycle.fail();
         cycle.finish(actions);
     }
@@ -170,8 +170,7 @@ auto Session::disconnected(std::string_view reason) -> std::vector<ProtocolActio
         actions.push_back({ .kind = ProtocolActionKind::FailCommand, .connectionId = connectionId_, .commandId = discovery_->commandId, .reason = std::string(reason) });
         discovery_.reset();
     }
-    for (auto& [deviceId, queue] : queues_) {
-        (void)deviceId;
+    for (auto& [device, queue] : queues_) {
         appendQueueFailures(queue.highWrites, reason, actions);
         appendQueueFailures(queue.highReads, reason, actions);
         appendQueueFailures(queue.normalWrites, reason, actions);
@@ -267,7 +266,7 @@ auto Session::execute(ProtocolCommand command) -> std::vector<ProtocolAction> {
                    .commandId = std::move(command.id),
                    .reason = "modbus_write_readback_required" } };
     }
-    auto& queue = queues_.at(device->id);
+    auto& queue = queues_.at(device);
     if (queue.size() >= kMaximumDeviceQueue) {
         return { { .kind = ProtocolActionKind::FailCommand,
                    .connectionId = connectionId_,
@@ -299,7 +298,7 @@ auto Session::deadline(std::uint64_t token) -> std::vector<ProtocolAction> {
     if (poll != pollDeadlines_.end()) {
         const auto* device = poll->second;
         pollDeadlines_.erase(poll);
-        auto& queue = queues_.at(device->id);
+        auto& queue = queues_.at(device);
         queue.pollDeadline = 0;
         std::vector<ProtocolAction> actions;
         if (queue.schedule.missed() || (inflight_ && inflight_->device == device) || queue.size() >= kMaximumDeviceQueue) {
@@ -410,7 +409,7 @@ auto Session::compileElementCommand(const DeviceDefinition& device, ProtocolComm
 }
 
 auto Session::schedulePoll(const DeviceDefinition& device, std::vector<ProtocolAction>& actions) -> void {
-    auto& queue = queues_.at(device.id);
+    auto& queue = queues_.at(&device);
     if (device.elements.empty() || queue.pollDeadline != 0) {
         return;
     }
@@ -420,7 +419,7 @@ auto Session::schedulePoll(const DeviceDefinition& device, std::vector<ProtocolA
 }
 
 auto Session::openFastRead(const DeviceDefinition& device, std::vector<ProtocolAction>& actions) -> void {
-    auto& queue = queues_.at(device.id);
+    auto& queue = queues_.at(&device);
     if (!queue.schedule.openFastRead(device.commandFastReadDuration) || queue.pollDeadline == 0) {
         return;
     }
@@ -434,7 +433,7 @@ auto Session::enqueuePollNow(const DeviceDefinition& device) -> void {
     if (device.elements.empty()) {
         return;
     }
-    auto& queue = queues_.at(device.id);
+    auto& queue = queues_.at(&device);
     const auto alreadyQueued = std::any_of(queue.normalReads.begin(), queue.normalReads.end(), [](const auto& command) {
         return command.kind == "poll";
     });
@@ -749,7 +748,7 @@ auto Session::consumeResponse(const ProtocolInput& input, const DeviceDefinition
         openFastRead(device, actions);
     }
     if (inflight_->command.kind == "poll") {
-        pollCycles_[device.id].observe(std::move(parsed), actions);
+        pollCycles_[&device].observe(std::move(parsed), actions);
     } else {
         actions.push_back(std::move(parsed));
     }
@@ -813,7 +812,7 @@ auto Session::startReadback() -> std::vector<ProtocolAction> {
                .deviceCode = inflight_->device->code,
                .commandId = inflight_->command.id,
                .bytes = inflight_->command.readbackPayload,
-               .acquisitionId = inflight_->command.kind == "poll" ? pollCycles_[inflight_->device->id].id(connectionId_ + inflight_->device->id) : inflight_->command.id },
+               .acquisitionId = inflight_->command.kind == "poll" ? pollCycles_[inflight_->device].id(connectionId_ + inflight_->device->id) : inflight_->command.id },
              { .kind = ProtocolActionKind::ScheduleDeadline,
                .connectionId = connectionId_,
                .commandId = inflight_->command.id,
@@ -829,7 +828,7 @@ auto Session::dispatchNext() -> std::vector<ProtocolAction> {
         for (std::size_t attempt = 0; attempt < boundDevices_.size(); ++attempt) {
             const auto index = (roundRobinIndex_ + attempt) % boundDevices_.size();
             const auto* device = boundDevices_[index];
-            auto& queue = queues_.at(device->id);
+            auto& queue = queues_.at(device);
             auto& writes = high ? queue.highWrites : queue.normalWrites;
             auto& reads = high ? queue.highReads : queue.normalReads;
             ProtocolCommand command;
@@ -862,7 +861,7 @@ auto Session::dispatchNext() -> std::vector<ProtocolAction> {
                        .deviceCode = device->code,
                        .commandId = inflight_->command.id,
                        .bytes = inflight_->command.payload,
-                       .acquisitionId = inflight_->command.kind == "poll" ? pollCycles_[inflight_->device->id].id(connectionId_ + inflight_->device->id) : inflight_->command.id },
+                       .acquisitionId = inflight_->command.kind == "poll" ? pollCycles_[inflight_->device].id(connectionId_ + inflight_->device->id) : inflight_->command.id },
                      { .kind = ProtocolActionKind::ScheduleDeadline,
                        .connectionId = connectionId_,
                        .commandId = inflight_->command.id,
@@ -875,7 +874,7 @@ auto Session::dispatchNext() -> std::vector<ProtocolAction> {
 
 auto Session::finishCompletedOperation(const ProtocolCommand& completed, const DeviceDefinition& device, std::vector<ProtocolAction>& actions) -> void {
     if (completed.kind == "poll") {
-        const auto& queue = queues_.at(device.id);
+        const auto& queue = queues_.at(&device);
         const auto pollRemaining = std::any_of(queue.normalReads.begin(), queue.normalReads.end(), [](const auto& command) {
             return command.kind == "poll";
         });
@@ -883,11 +882,11 @@ auto Session::finishCompletedOperation(const ProtocolCommand& completed, const D
             return action.kind == ProtocolActionKind::FailCommand && action.commandId == completed.id;
         });
         if (failed) {
-            pollCycles_[device.id].fail();
+            pollCycles_[&device].fail();
         }
         if (!pollRemaining) {
             schedulePoll(device, actions);
-            pollCycles_[device.id].finish(actions);
+            pollCycles_[&device].finish(actions);
         }
     }
     appendNext(actions);
@@ -934,17 +933,12 @@ auto Session::valuesJson(const DeviceDefinition& device, const ResponseFrame& fr
     auto& values = report.ensure<"values">();
     const auto data = frame.data.empty() ? std::span<const std::uint8_t>{}
                                          : std::span<const std::uint8_t>(frame.data).subspan(1);
+    constexpr std::array<std::string_view, 5> kRegisterTypes{ "", "COIL", "DISCRETE_INPUT", "HOLDING_REGISTER", "INPUT_REGISTER" };
+    const auto registerType = frame.functionCode < kRegisterTypes.size() ? kRegisterTypes[frame.functionCode] : std::string_view{};
     for (const auto& element : device.elements) {
-        const bool sameType =
-            (frame.functionCode == 1 && element.registerType == "COIL") ||
-            (frame.functionCode == 2 && element.registerType == "DISCRETE_INPUT") ||
-            (frame.functionCode == 3 && element.registerType == "HOLDING_REGISTER") ||
-            (frame.functionCode == 4 && element.registerType == "INPUT_REGISTER");
-        if (!sameType) {
-            continue;
-        }
         if (element.address < request.startAddress ||
-            element.address >= static_cast<std::int64_t>(request.startAddress) + request.quantity) {
+            element.address >= static_cast<std::int64_t>(request.startAddress) + request.quantity ||
+            registerType.empty() || element.registerType != registerType) {
             continue;
         }
         std::optional<std::string> numeric;

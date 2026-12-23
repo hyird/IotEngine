@@ -1,17 +1,15 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { apiBase, databaseUrl, redisUrl } from '../../fixtures/integration/architecture-fixture';
+import { historyFrames } from '../../fixtures/database/telemetry_frame.fixture';
+import { apiBase, databaseUrl } from '../../fixtures/integration/architecture-fixture';
 import {
     ADMIN_USER_ID,
     issueAccessToken,
     until,
 } from '../../fixtures/integration/integration-helpers-fixture';
-
 import { openSnapshotSubscription } from '../../fixtures/live/sse-fixture';
-import { sharedChannel } from '../../fixtures/redis/redis_channel.fixture';
 
 const db = new Bun.SQL(databaseUrl);
-const redis = new Bun.RedisClient(redisUrl);
 const admin = ADMIN_USER_ID;
 const token = await issueAccessToken(db, admin);
 
@@ -224,10 +222,9 @@ async function verify(protocol: 'MC' | 'FINS' | 'DLT645', version: string) {
         await http('PUT', `/v1/devices/${device}/debug`, { enabled: true });
         await until(
             async () =>
-                (
-                    await db`SELECT 1 FROM telemetry_frame WHERE device_id=${device}
-                        AND points -> ${point.id}::text ->> 'value' IN ('42','42.00') LIMIT 1`
-                ).length > 0,
+                (await historyFrames(db, device)).some(
+                    (frame) => Number(frame.values[point.id]) === 42
+                ),
             `${protocol} ${version} did not collect a persisted value`
         );
         const result = await http('POST', `/v1/devices/${device}/commands`, {
@@ -263,7 +260,6 @@ async function verify(protocol: 'MC' | 'FINS' | 'DLT645', version: string) {
                 await tx`INSERT INTO outbox_event(id,event_type,aggregate_type,aggregate_id,action,schema_version,payload)
                     VALUES(${crypto.randomUUID()},'config.changed','access_key',${keyId},'created',1,'{}'::jsonb)`;
             });
-            await redis.send('PUBLISH', [sharedChannel(redisUrl, 'outbox:notify'), '1']);
             const headers = {
                 'X-Access-Key': accessKey,
                 Accept: 'application/json',
@@ -336,6 +332,5 @@ try {
     ] as const)
         await verify(protocol, version);
 } finally {
-    redis.close();
     await db.close();
 }

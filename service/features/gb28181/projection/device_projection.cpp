@@ -20,7 +20,6 @@
 #include "service/common/types/uuid.h"
 #include "service/features/gb28181/gb28181.entity.h"
 #include "service/features/gb28181/gb28181.protocol.h"
-#include "service/features/live/live.processor.h"
 #include "service/infra/worker/uuid_v7.h"
 
 namespace service::gb28181 {
@@ -258,9 +257,6 @@ ruvia::task<bool> DeviceProjector::applyDevice(
         (void)co_await cursorUpdateBuilder.execute();
         co_return ProjectionResult::Applied;
     });
-    if (result == ProjectionResult::Applied) {
-        co_await service::live::notifyOutboxIfWorker(context);
-    }
     co_return result != ProjectionResult::OwnerChanged;
 }
 
@@ -306,33 +302,26 @@ ruvia::task<bool> DeviceProjector::applyStream(
         (void)co_await cursorUpdateBuilder.execute();
         co_return ProjectionResult::Applied;
     });
-    if (result == ProjectionResult::Applied) {
-        co_await service::live::notifyOutboxIfWorker(context);
-    }
     co_return result != ProjectionResult::OwnerChanged;
 }
 
 ruvia::task<void> DeviceProjector::releaseUnownedDevice(ruvia::web_worker_context& context, std::string_view id) {
     const auto observed = co_await observeOwner(context, id);
-    const bool released = co_await ruvia::db(context).in_transaction([id, &observed](ruvia::db_transaction& transaction) -> ruvia::task<bool> {
+    co_await ruvia::db(context).in_transaction([id, &observed](ruvia::db_transaction& transaction) -> ruvia::task<void> {
         if (!co_await consumeObservation(transaction, id, observed)) {
-            co_return false;
+            co_return;
         }
 
         auto currentQueryBuilder = transaction.repository<Device>().query_builder();
         currentQueryBuilder.select({ Device::column<"online">().select() }).where((ruvia::db_expr::column(Device::column_name<"id">()) == ruvia::db_expr::value(id))).lock({ .mode_ = ruvia::db_row_lock::update });
         if (!(co_await currentQueryBuilder.get_scalar<bool>()).value_or(false)) {
-            co_return false;
+            co_return;
         }
 
         auto updateQueryBuilder = transaction.repository<Device>().update_builder();
         updateQueryBuilder.set(Device::column<"online">().set(false)).set(Device::column<"updated_at">().set_now()).where((ruvia::db_expr::column(Device::column_name<"id">()) == ruvia::db_expr::value(id))).and_where((ruvia::db_expr::column(Device::column_name<"online">()) == ruvia::db_expr::value(true)));
         (void)co_await updateQueryBuilder.execute();
-        co_return true;
     });
-    if (released) {
-        co_await service::live::notifyOutboxIfWorker(context);
-    }
 }
 
 ruvia::task<void> DeviceProjector::releaseUnownedStream(ruvia::web_worker_context& context, const media::StreamStatus& target) {
@@ -341,25 +330,21 @@ ruvia::task<void> DeviceProjector::releaseUnownedStream(ruvia::web_worker_contex
     const auto& schema = target.schema;
     const auto identity = media::StreamStatus::identity(app, stream, schema);
     const auto observed = co_await observeOwner(context, identity);
-    const bool released = co_await ruvia::db(context).in_transaction([&identity, &app, &stream, &schema, &observed](ruvia::db_transaction& transaction) -> ruvia::task<bool> {
+    co_await ruvia::db(context).in_transaction([&identity, &app, &stream, &schema, &observed](ruvia::db_transaction& transaction) -> ruvia::task<void> {
         if (!co_await consumeObservation(transaction, identity, observed)) {
-            co_return false;
+            co_return;
         }
 
         auto currentQueryBuilder = transaction.repository<Stream>().query_builder();
         currentQueryBuilder.select({ Stream::column<"online">().select() }).where((ruvia::db_expr::column(Stream::column_name<"app">()) == ruvia::db_expr::value(app))).and_where((ruvia::db_expr::column(Stream::column_name<"stream">()) == ruvia::db_expr::value(stream))).and_where((ruvia::db_expr::column(Stream::column_name<"schema">()) == ruvia::db_expr::value(schema))).lock({ .mode_ = ruvia::db_row_lock::update });
         if (!(co_await currentQueryBuilder.get_scalar<bool>()).value_or(false)) {
-            co_return false;
+            co_return;
         }
 
         auto updateQueryBuilder = transaction.repository<Stream>().update_builder();
         updateQueryBuilder.set(Stream::column<"online">().set(false)).set(Stream::column<"reader_count">().set(0)).set(Stream::column<"updated_at">().set_now()).where((ruvia::db_expr::column(Stream::column_name<"app">()) == ruvia::db_expr::value(app))).and_where((ruvia::db_expr::column(Stream::column_name<"stream">()) == ruvia::db_expr::value(stream))).and_where((ruvia::db_expr::column(Stream::column_name<"schema">()) == ruvia::db_expr::value(schema))).and_where((ruvia::db_expr::column(Stream::column_name<"online">()) == ruvia::db_expr::value(true)));
         (void)co_await updateQueryBuilder.execute();
-        co_return true;
     });
-    if (released) {
-        co_await service::live::notifyOutboxIfWorker(context);
-    }
 }
 
 } // namespace service::gb28181

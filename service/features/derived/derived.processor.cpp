@@ -8,7 +8,6 @@
 
 #include <ruvia/model_json.h>
 
-#include "service/features/ingest/telemetry.protocol.h"
 #include "service/utils/crypto.h"
 
 namespace service::derived {
@@ -24,16 +23,6 @@ RUVIA_MODEL(DerivedReport, RUVIA_REQUIRED_FIELD(values, Fields));
 std::string derivedMessageId(std::string_view input, std::string_view stateKey) {
     const auto hash = utils::sha256Hex(std::string(input) + ':' + std::string(stateKey));
     return hash.substr(0, 8) + '-' + hash.substr(8, 4) + "-5" + hash.substr(13, 3) + "-8" + hash.substr(17, 3) + '-' + hash.substr(20, 12);
-}
-
-std::string progress(const Trigger& trigger) {
-    auto position = std::to_string(trigger.get<"epoch">()) + ':' + std::to_string(trigger.get<"at">()) + ':';
-    position += trigger.get<"sequence">().view();
-    return derivedMessageId(trigger.get<"record">().view(), position);
-}
-
-std::string expiryId(std::string_view position, std::int64_t at, std::string_view identity) {
-    return derivedMessageId(position, std::to_string(at) + ':' + std::string(identity));
 }
 
 std::vector<ruvia::json_value> sourceValues(std::span<const std::string_view> sources) {
@@ -112,7 +101,6 @@ void setOutputs(Input& output, const DeviceCalculation& device, const Samples& v
     DerivedReport report;
     addPoints(report.ensure<"values">(), device, values);
     output.valuesJson = ruvia::to_json(report);
-    telemetry::contract::normalize(output);
 }
 
 Input derivedMessage(const DeviceCalculation& device, const Input& input, const Samples& outputs, std::int64_t at) {
@@ -121,26 +109,26 @@ Input derivedMessage(const DeviceCalculation& device, const Input& input, const 
     result.acquisitionId = result.messageId;
     result.causationId = input.messageId;
     result.configurationDigest = input.configurationDigest;
-    result.configurationEpoch = input.configurationEpoch;
     result.linkId = input.linkId;
     result.deviceId = input.deviceId;
     result.deviceCode = input.deviceCode;
     result.protocol = input.protocol;
     result.connectionId = input.connectionId;
+    result.sessionEpoch = input.sessionEpoch;
+    result.historyOnly = input.historyOnly;
     result.storagePolicy = input.storagePolicy;
     result.storageIntervalSeconds = input.storageIntervalSeconds;
     result.onlineWindowMs = input.onlineWindowMs;
     result.source = "derived";
-    result.sequence = input.sequence + ":1";
     result.observedAtMs = at;
     result.occurredAtMs = (std::max)(input.occurredAtMs, at);
     setOutputs(result, device, outputs);
     return result;
 }
 
-std::shared_ptr<const Trigger> triggerFor(const Input& input, std::string_view key, std::int64_t at) {
-    auto trigger = std::make_shared<Trigger>();
-    trigger->set<"device">(input.deviceId).set<"link">(input.linkId).set<"model">(input.modelId).set<"code">(input.deviceCode).set<"protocol">(input.protocol).set<"connection">(input.connectionId).set<"policy">(input.storagePolicy).set<"interval">(input.storageIntervalSeconds).set<"onlineWindow">(input.onlineWindowMs).set<"digest">(input.configurationDigest).set<"epoch">(input.configurationEpoch).set<"key">(key).set<"record">(input.messageId).set<"sequence">(input.sequence).set<"at">(at);
+Trigger triggerFor(const Input& input, std::string_view key, std::int64_t at) {
+    Trigger trigger;
+    trigger.set<"device">(input.deviceId).set<"link">(input.linkId).set<"model">(input.modelId).set<"code">(input.deviceCode).set<"protocol">(input.protocol).set<"connection">(input.connectionId).set<"session">(input.sessionEpoch).set<"policy">(input.storagePolicy).set<"interval">(input.storageIntervalSeconds).set<"onlineWindow">(input.onlineWindowMs).set<"digest">(input.configurationDigest).set<"key">(key).set<"record">(input.messageId).set<"at">(at);
     return trigger;
 }
 } // namespace
@@ -159,26 +147,7 @@ std::string DerivedPointProcessor::identity(std::string_view deviceId, std::stri
     return utils::sha256Hex(key);
 }
 
-bool DerivedPointProcessor::matches(const Input& input, std::string_view key) {
-    return input.messageId == expiryId(input.causationId, input.observedAtMs, key);
-}
-
-std::optional<DeviceCalculation> DerivedPointProcessor::prepare(std::string_view deviceId, std::string_view configuration, std::span<const std::string_view> sources, std::string_view snapshotDigest) {
-    const auto parsed = ruvia::json_value::parse(configuration);
-    if (!parsed) {
-        return std::nullopt;
-    }
-    auto definitions = orderDerivedPoints(*parsed, sourceValues(sources));
-    if (definitions.empty()) {
-        return std::nullopt;
-    }
-    return compile(configuration, identity(deviceId, configuration, sources, snapshotDigest), !sources.empty() || !snapshotDigest.empty(), std::move(definitions));
-}
-
-std::string DerivedPointProcessor::project(std::string_view deviceId, std::string_view configuration, std::span<const std::string_view> sources, std::string_view snapshotDigest, std::shared_ptr<const DeviceCalculation>* prepared) {
-    if (prepared) {
-        prepared->reset();
-    }
+std::string DerivedPointProcessor::project(std::string_view deviceId, std::string_view configuration, std::span<const std::string_view> sources, std::string_view snapshotDigest) {
     const auto parsed = ruvia::json_value::parse(configuration);
     if (!parsed || !parsed->is_object()) {
         return {};
@@ -206,34 +175,24 @@ std::string DerivedPointProcessor::project(std::string_view deviceId, std::strin
     }
     // Parsing as DerivedPointConfig strips vendor fields even inside inputs and rules.
     Plan plan;
-    auto key = identity(deviceId, configuration, sources, snapshotDigest);
-    const bool separate = !sources.empty() || !snapshotDigest.empty();
-    plan.set<"key">(key).set<"separate">(separate);
+    plan.set<"key">(identity(deviceId, configuration, sources, snapshotDigest)).set<"separate">(!sources.empty() || !snapshotDigest.empty());
     auto& ordered = plan.ensure<"derivedPoints">();
     ordered.reserve(byId.size());
-    auto definitions = orderDerivedPoints(*parsed, documents);
-    for (const auto& point : definitions) {
+    for (const auto& point : orderDerivedPoints(*parsed, documents)) {
         ordered.push_back(std::move(byId.at(point.id)));
     }
-    auto wire = ruvia::to_json(plan);
-    if (prepared) {
-        *prepared = std::make_shared<const DeviceCalculation>(compile(wire, std::move(key), separate, std::move(definitions)));
-    }
-    return wire;
+    return ruvia::to_json(plan);
 }
 
 void Checkpoint::restore(std::string_view json) {
+    *this = {};
     if (json.empty() || json == "{}") {
-        *this = {};
         return;
     }
     auto stored = ruvia::parse_json<persistence::StoredCalculation>(json).value();
-    const auto plan = stored.get<"plan">().view();
-    if (!program_ || program_->configuration != plan) {
-        program_ = loadPlan(plan);
-    }
+    program_ = loadPlan(stored.get<"plan">().view());
     state_ = StateCodec::decode(stored.get<"state">().view());
-    trigger_ = std::make_shared<const Trigger>(std::move(stored).take<"trigger">());
+    trigger_ = std::move(stored).take<"trigger">();
     due_ = program_->calculation.nextDeadline(state_, trigger_->get<"at">());
 }
 
@@ -242,67 +201,46 @@ std::string Checkpoint::encode() const {
         return "{}";
     }
     persistence::StoredCalculation stored;
-    stored.set<"plan">(program_->configuration).set<"trigger">(*trigger_).set<"state">(ruvia::json_value::parse(StateCodec::encode(state_)).value());
+    stored.set<"plan">(program_->configuration).set<"trigger">(trigger_->clone()).set<"state">(ruvia::json_value::parse(StateCodec::encode(state_)).value());
     return ruvia::to_json(stored);
 }
 
-Input Checkpoint::expiry(const Trigger& trigger, std::int64_t due) {
-    Input input;
-    input.eventKind = "derived_expiry";
-    input.source = "derived";
-    input.causationId = progress(trigger);
-    input.acquisitionId = input.messageId = expiryId(input.causationId, due, trigger.get<"key">().view());
-    input.deviceId = trigger.get<"device">().view();
-    input.linkId = trigger.get<"link">().view();
-    input.modelId = trigger.get<"model">().view();
-    input.deviceCode = trigger.get<"code">().view();
-    input.protocol = trigger.get<"protocol">().view();
-    input.connectionId = trigger.get<"connection">().view();
-    input.storagePolicy = trigger.get<"policy">().view();
-    input.storageIntervalSeconds = trigger.get<"interval">();
-    input.onlineWindowMs = trigger.get<"onlineWindow">();
-    input.configurationDigest = trigger.get<"digest">().view();
-    input.configurationEpoch = trigger.get<"epoch">();
-    input.observedAtMs = input.occurredAtMs = due;
-    input.valuesJson = R"({"values":{}})";
-    return input;
+std::optional<Input> Checkpoint::expire() {
+    const auto at = due_.value();
+    const auto outputs = program_->calculation.advance(state_, {}, at);
+    due_ = program_->calculation.nextDeadline(state_, at);
+    auto& trigger = *trigger_;
+    trigger.set<"at">(at);
+    if (outputs.empty()) {
+        return std::nullopt;
+    }
+    Input output;
+    output.source = "derived";
+    output.causationId = derivedMessageId(trigger.get<"record">().view(), std::to_string(at));
+    output.acquisitionId = output.messageId = derivedMessageId(output.causationId, program_->stateKey);
+    output.deviceId = trigger.get<"device">().view();
+    output.linkId = trigger.get<"link">().view();
+    if (!program_->multipleSources) {
+        output.modelId = trigger.get<"model">().view();
+    }
+    output.deviceCode = trigger.get<"code">().view();
+    output.protocol = trigger.get<"protocol">().view();
+    output.connectionId = trigger.get<"connection">().view();
+    output.sessionEpoch = trigger.get<"session">();
+    output.storagePolicy = trigger.get<"policy">().view();
+    output.storageIntervalSeconds = trigger.get<"interval">();
+    output.onlineWindowMs = trigger.get<"onlineWindow">();
+    output.configurationDigest = trigger.get<"digest">().view();
+    output.observedAtMs = output.occurredAtMs = at;
+    setOutputs(output, *program_, outputs);
+    return output;
 }
 
 std::optional<Input> Checkpoint::advance(Input& input) {
-    if (input.eventKind == "derived_expiry") {
-        input.eventKind = "skip";
-        if (!due_ || *due_ != input.observedAtMs || input.deviceId != trigger_->get<"device">().view() ||
-            input.configurationEpoch != trigger_->get<"epoch">() || input.configurationDigest != trigger_->get<"digest">().view() ||
-            input.causationId != progress(*trigger_) || !DerivedPointProcessor::matches(input, program_->stateKey)) {
-            return std::nullopt;
-        }
-        if (input.derivedRevoked || input.historyOnly) {
-            *this = {};
-            return std::nullopt;
-        }
-        const auto at = *due_;
-        const auto outputs = program_->calculation.advance(state_, {}, at);
-        due_ = program_->calculation.nextDeadline(state_, at);
-        auto advanced = std::make_shared<Trigger>(trigger_->clone());
-        advanced->set<"at">(at);
-        trigger_ = std::move(advanced);
-        if (!outputs.empty()) {
-            input.eventKind = "sample";
-            input.causationId = derivedMessageId(trigger_->get<"record">().view(), std::to_string(at));
-            input.acquisitionId = input.messageId = derivedMessageId(input.causationId, program_->stateKey);
-            if (program_->multipleSources) {
-                input.modelId.clear();
-            }
-            setOutputs(input, *program_, outputs);
-        }
+    if (input.source == "derived" || (!program_ && input.derivedJson.empty())) {
         return std::nullopt;
     }
-    if (input.historyOnly || input.source == "derived" || (!program_ && input.derivedJson.empty())) {
-        return std::nullopt;
-    }
-    if (trigger_ && ((!input.sequence.empty() && input.sequence <= trigger_->get<"sequence">().view()) || (input.configurationEpoch >= 0 && input.connectionId == trigger_->get<"connection">().view() && input.configurationEpoch < trigger_->get<"epoch">()))) {
-        return std::nullopt;
-    }
+    // 没有要素的 SL651 报文只表示设备活动，不移动窗口。
     if (input.protocol == "SL651") {
         const auto report = ruvia::parse_json<DerivedReport>(input.valuesJson).value();
         if (report.get<"values">().empty()) {
@@ -310,20 +248,16 @@ std::optional<Input> Checkpoint::advance(Input& input) {
         }
     }
     if (input.derivedJson.empty()) {
-        // An unversioned Edge readback reports scalars, not a replacement
-        // acquisition plan. Only a configuration-bearing input can retire it.
-        if (input.source != "edge" || input.configurationEpoch >= 0) {
+        // Edge 命令回读只带标量，不代表采集计划已撤销；携带配置的样本才能停用派生。
+        if (input.source != "edge" || !input.configurationDigest.empty()) {
             *this = {};
         }
         return std::nullopt;
     }
-    const bool newProgram = !program_ || program_->configuration != input.derivedJson;
-    if (newProgram) {
+    // 计划文本包含配置标识，任何配置变化都会重新开窗。
+    if (!program_ || program_->configuration != input.derivedJson) {
+        *this = {};
         program_ = loadPlan(input.derivedJson);
-    }
-    if (newProgram || (trigger_ && (input.configurationEpoch != trigger_->get<"epoch">() || input.configurationDigest != trigger_->get<"digest">().view()))) {
-        trigger_.reset();
-        state_ = {};
     }
     const auto& device = *program_;
     Fields envelope;
@@ -340,46 +274,12 @@ std::optional<Input> Checkpoint::advance(Input& input) {
         if (!outputs.empty()) {
             return derivedMessage(device, input, outputs, at);
         }
-    } else {
-        addPoints(points, device, state_.latest);
-        envelope.insert_or_assign("values", ruvia::json_value::parse(ruvia::to_json(points)).value());
-        input.valuesJson = ruvia::to_json(envelope);
-        telemetry::contract::normalize(input);
+        return std::nullopt;
     }
+    addPoints(points, device, state_.latest);
+    envelope.insert_or_assign("values", ruvia::json_value::parse(ruvia::to_json(points)).value());
+    input.valuesJson = ruvia::to_json(envelope);
     return std::nullopt;
-}
-
-std::vector<Input> DerivedPointProcessor::replayHistory(const DeviceCalculation& device, const std::vector<Input>& inputs, State* persisted, const Input* preceding) {
-    State fresh;
-    auto& state = persisted ? *persisted : fresh;
-    std::vector<Input> result;
-    const auto precedingTime = preceding ? message::effectiveObservedAt(preceding->observedAtMs, preceding->occurredAtMs) : 0;
-    std::optional<std::int64_t> deadline = preceding ? device.calculation.nextDeadline(state, precedingTime) : std::nullopt;
-    const Input* previous = preceding;
-    for (const auto& input : inputs) {
-        const auto at = message::effectiveObservedAt(input.observedAtMs, input.occurredAtMs);
-        while (previous && deadline && *deadline < at) {
-            const auto expiredAt = *deadline;
-            const auto outputs = device.calculation.advance(state, {}, expiredAt);
-            if (!outputs.empty()) {
-                auto output = derivedMessage(device, *previous, outputs, expiredAt);
-                output.causationId = derivedMessageId(previous->messageId, std::to_string(expiredAt));
-                output.acquisitionId = output.messageId = derivedMessageId(output.causationId, device.stateKey);
-                output.historyOnly = true;
-                result.push_back(std::move(output));
-            }
-            deadline = device.calculation.nextDeadline(state, expiredAt);
-        }
-        const auto outputs = device.calculation.advance(state, inputSamples(device, input), at);
-        if (!outputs.empty()) {
-            auto output = derivedMessage(device, input, outputs, at);
-            output.historyOnly = true;
-            result.push_back(std::move(output));
-        }
-        deadline = device.calculation.nextDeadline(state, at);
-        previous = &input;
-    }
-    return result;
 }
 
 } // namespace service::derived

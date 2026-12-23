@@ -24,7 +24,9 @@ namespace service::messaging::stream {
 // ARGV：1=事件流长度上限，2=幂等键 TTL 秒，3.. 为事件字段名/值。已发布时返回 false。
 inline constexpr std::string_view kPublishEventScript = R"lua(
 if redis.call('EXISTS', KEYS[2]) ~= 0 then return false end
-local arguments = {'MAXLEN', '~', ARGV[1], '*'}
+-- 消费者确认后会 XDEL。满时保留 Outbox 待办，不能裁掉尚未投递的事件。
+if redis.call('XLEN', KEYS[1]) >= tonumber(ARGV[1]) then return 0 end
+local arguments = {'*'}
 for index = 3, #ARGV do arguments[#arguments + 1] = ARGV[index] end
 local id = redis.call('XADD', KEYS[1], unpack(arguments))
 redis.call('SET', KEYS[2], '1', 'EX', ARGV[2])

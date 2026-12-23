@@ -6,7 +6,6 @@ import {
     apiBase,
     databaseUrl,
     fixtureDirectory,
-    redisUrl,
 } from '../../fixtures/integration/architecture-fixture';
 import {
     ADMIN_USER_ID,
@@ -14,8 +13,7 @@ import {
     until,
 } from '../../fixtures/integration/integration-helpers-fixture';
 
-const db = new Bun.SQL(databaseUrl),
-    redis = new Bun.RedisClient(redisUrl);
+const db = new Bun.SQL(databaseUrl);
 const platform = '00000000-0000-7000-8000-000000000001';
 const admin = ADMIN_USER_ID;
 const token = await issueAccessToken(db, admin);
@@ -136,7 +134,6 @@ try {
         'Workers not ready'
     );
     await db`INSERT INTO edge_node(id,platform_id,imei,enrollment_status) VALUES(${node},${platform},${identity},'approved')`;
-    await redis.send('SET', [`iot:edge:auth:${identity}`, `${node}|approved`]);
     socket = new WebSocket(apiBase.replace('http:', 'ws:') + '/edge/v1/connect');
     socket.binaryType = 'arraybuffer';
     await new Promise<void>((resolve, reject) => {
@@ -311,7 +308,5 @@ try {
         await unlink(file).catch((error) => {
             if (error.code !== 'ENOENT') throw error;
         });
-    await redis.send('DEL', [`iot:edge:auth:${identity}`]);
-    redis.close();
     await db.close();
 }

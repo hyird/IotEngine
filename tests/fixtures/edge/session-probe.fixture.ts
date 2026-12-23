@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import WebSocket from 'ws';
 import { apiBase } from '../integration/architecture-fixture';
 
-const platform = '00000000-0000-7000-8000-000000000001';
-const bytes = (id: string) => Buffer.from(id.replaceAll('-', ''), 'hex');
+export const platform = '00000000-0000-7000-8000-000000000001';
+export const bytes = (id: string) => Buffer.from(id.replaceAll('-', ''), 'hex');
 function integer(n: bigint | number) {
     let value = BigInt(n);
     const out: number[] = [];
@@ -15,13 +15,13 @@ function integer(n: bigint | number) {
     } while (value);
     return Buffer.from(out);
 }
-const field = (tag: number, value: bigint | number | Buffer | string) => {
+export const field = (tag: number, value: bigint | number | Buffer | string) => {
     if (typeof value === 'bigint' || typeof value === 'number')
         return Buffer.concat([integer(tag * 8), integer(value)]);
     const data = typeof value === 'string' ? Buffer.from(value) : value;
     return Buffer.concat([integer(tag * 8 + 2), integer(data.length), data]);
 };
-function decode(data: Buffer) {
+export function decode(data: Buffer) {
     const result = new Map<number, bigint | Buffer>();
     let position = 0;
     const read = () => {
@@ -47,7 +47,7 @@ function decode(data: Buffer) {
     }
     return result;
 }
-function imei() {
+export function imei() {
     const base = `99${String(Math.floor(Math.random() * 1e12)).padStart(12, '0')}`;
     let sum = 0;
     for (let i = 0; i < 14; i++) {
@@ -71,17 +71,10 @@ export async function within<T>(promise: Promise<T>, ms: number, message: string
     }
 }
 
-export async function seedNode(
-    db: Bun.SQL,
-    redis: Bun.RedisClient,
-    authKeys: string[]
-): Promise<NodeIdentity> {
+export async function seedNode(db: Bun.SQL): Promise<NodeIdentity> {
     const node = crypto.randomUUID(),
         identity = imei();
     await db`INSERT INTO edge_node(id,platform_id,imei,enrollment_status) VALUES(${node},${platform},${identity},'approved')`;
-    const authKey = `iot:edge:auth:${identity}`;
-    authKeys.push(authKey);
-    await redis.send('SET', [authKey, `${node}|approved`]);
     return { node, identity };
 }
 

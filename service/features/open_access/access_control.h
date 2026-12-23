@@ -15,8 +15,8 @@ namespace service::access {
 
 namespace session {
 ruvia::task<void> ensure(ruvia::web_worker_context& context);
-// 消费访问会话变更：存在未处理且影响会话的事件（access_key、device）时重建会话投影，随后持久化消费回执。
-ruvia::task<void> applyChanges(ruvia::web_worker_context& context, std::string_view receiptConsumer, const std::vector<message::StreamMessage>& messages);
+// 访问密钥或设备变更时从库重建会话投影，重复消费结果不变。
+ruvia::task<void> applyChanges(ruvia::web_worker_context& context, const std::vector<message::StreamMessage>& messages);
 } // namespace session
 
 } // namespace service::access

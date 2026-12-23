@@ -25,7 +25,7 @@ return route[1]
 
 RUVIA_DB_PROJECTION(DebugState, RUVIA_DB_COLUMN(debug_enabled, bool), RUVIA_DB_COLUMN(edge_node_id, std::string));
 
-RUVIA_DB_PROJECTION(DeviceOrderResult, RUVIA_DB_COLUMN(complete, bool), RUVIA_DB_COLUMN(valid_group, bool), RUVIA_DB_COLUMN(updated, std::int64_t));
+RUVIA_DB_PROJECTION(DeviceOrderResult, RUVIA_DB_COLUMN(complete, bool), RUVIA_DB_COLUMN(valid_group, bool));
 
 RUVIA_DB_PROJECTION(DeviceShare, RUVIA_DB_COLUMN(id, std::string), RUVIA_DB_COLUMN(subject_type, std::string), RUVIA_DB_COLUMN(subject_id, std::string), RUVIA_DB_COLUMN(subject_name, std::string), RUVIA_DB_COLUMN(access_level, std::string), RUVIA_DB_COLUMN(source_type, std::string), RUVIA_DB_COLUMN(source_group_id, std::string), RUVIA_DB_COLUMN(source_group_name, std::string), RUVIA_DB_COLUMN(inherited, bool), RUVIA_DB_COLUMN(created_at, std::string), RUVIA_DB_COLUMN(updated_at, std::string));
 
@@ -45,6 +45,6 @@ RUVIA_DB_PROJECTION(ExternalIoNode, RUVIA_DB_COLUMN(node, std::string), RUVIA_DB
 
 RUVIA_DB_PROJECTION(DeviceRuntimeIdentity, RUVIA_DB_COLUMN(name, std::string), RUVIA_DB_COLUMN(link_id, std::string), RUVIA_DB_COLUMN(mode, std::string, ruvia::db_column_options{ .nullable_ = true }), RUVIA_DB_COLUMN(protocol, std::string), RUVIA_DB_COLUMN(target, std::string), RUVIA_DB_COLUMN(slave, std::int64_t), RUVIA_DB_COLUMN(registration_mode, std::string), RUVIA_DB_COLUMN(registration_key, std::string), RUVIA_DB_COLUMN(heartbeat_mode, std::string));
 
-RUVIA_DB_PROJECTION(DeviceHistoryPage, RUVIA_DB_COLUMN(payload, std::string), RUVIA_DB_COLUMN(total, std::int64_t));
+RUVIA_DB_PROJECTION(HistoryFrameRow, RUVIA_DB_COLUMN(id, std::string), RUVIA_DB_COLUMN(at, std::int64_t), RUVIA_DB_COLUMN(received, std::int64_t), RUVIA_DB_COLUMN(report_time, std::string), RUVIA_DB_COLUMN(layout_id, std::string), RUVIA_DB_COLUMN(readings, std::string), RUVIA_DB_COLUMN(quality, std::string, ruvia::db_column_options{ .nullable_ = true }), RUVIA_DB_COLUMN(raw_payloads, std::string));
 
 } // namespace service::device::entities

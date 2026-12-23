@@ -7,7 +7,7 @@ import {
     signAccessToken,
     until,
 } from '../../fixtures/integration/integration-helpers-fixture';
-import { journalDrained } from '../../fixtures/redis/telemetry.fixture';
+import { watchTopic } from '../../fixtures/live/topic.fixture';
 
 // 真实链路：HTTP 建规则 → 源设备经 EdgeNode 上报遥测 → 服务端同步规则提交指令 → EdgeNode 收到命令并回执。
 const db = new Bun.SQL(databaseUrl),
@@ -176,18 +176,49 @@ const commandValue = (command: Map<number, bigint | Buffer>) => {
         value: (decode(value.get(2) as Buffer).get(6) as Buffer).toString(),
     };
 };
+// 网关每个会话只允许一条在途命令。模拟节点逐条返回实际写入值，不能等超时让路。
+function readback(command: Map<number, bigint | Buffer>) {
+    const { element, value } = commandValue(command);
+    return envelope(
+        52,
+        Buffer.concat([
+            field(1, command.get(1) as Buffer),
+            field(2, 3),
+            field(3, 'readback verified'),
+            field(
+                4,
+                Buffer.concat([
+                    field(1, element),
+                    field(2, 'B'),
+                    field(3, ''),
+                    field(4, Buffer.concat([field(1, 3), field(4, Number(value))])),
+                ])
+            ),
+            field(5, 0),
+            field(6, Date.now()),
+            field(7, command.get(2) as Buffer),
+        ])
+    );
+}
 const state = async (rule: string) =>
     (
-        await db`SELECT observed_at_ms::text AS observed, message_id::text AS message, source_value, target_value,
-    command_id::text AS command, status, error, clamped, synced_at FROM data_sync_state WHERE rule_id=${rule}`
+        await db`SELECT synced_source AS source_value, synced_target AS target_value, synced_command_id::text AS command,
+    synced_status AS status, synced_error AS error, synced_clamped AS clamped, synced_at FROM data_sync_rule WHERE id=${rule}`
     )[0];
-// 历史行确认样本已经到达，再等同一采集日志确认，避免把尚未入队误判为同步完成。
-async function processed(recordId: string) {
+async function sampleAcknowledged(recordId: string) {
+    const key = bytes(recordId).toString('hex');
     await until(
-        async () => (await db`SELECT 1 FROM telemetry_frame WHERE id=${recordId}`).length > 0,
-        `telemetry ${recordId} was not persisted`
+        () =>
+            (received.get(41) ?? []).some(
+                (ack) => (decode(ack).get(1) as Buffer).toString('hex') === key
+            ),
+        `telemetry ${recordId} was not acknowledged`
     );
-    await until(() => journalDrained(redis), 'telemetry journal was not drained');
+}
+// 确认表示样本已提交；同步在提交后异步执行，留出判定时间再断言没有写入。
+async function processed(recordId: string) {
+    await sampleAcknowledged(recordId);
+    await Bun.sleep(300);
 }
 // 样本时间取过去的固定时钟偏移，确保设备时间不被接收时间截断，重放时观测时间不变。
 const clock = Date.now() - 120000;
@@ -196,6 +227,9 @@ async function send(value: number, offsetMs: number, recordId = id()) {
     socket!.send(sample.wire);
     return sample;
 }
+// 规则变更经通知异步生效。
+const ruleChanges = await watchTopic(redisUrl, 'sync');
+const rulesApplied = () => ruleChanges.changed();
 const rulePayload = (overrides: Json = {}) => ({
     name: `${tag}-a`,
     source_device_id: source,
@@ -216,7 +250,6 @@ try {
     );
     await db`INSERT INTO edge_node(id,platform_id,imei,enrollment_status) VALUES(${node},${platform},${identity},'approved')`;
     await db`INSERT INTO edge_node(id,platform_id,imei,enrollment_status,capability) VALUES(${offlineNode},${platform},${imei()},'approved','{"derivedPoints":true}'::jsonb)`;
-    await redis.send('SET', [`iot:edge:auth:${identity}`, `${node}|approved`]);
     socket = new WebSocket(apiBase.replace('http:', 'ws:') + '/edge/v1/connect');
     socket.binaryType = 'arraybuffer';
     await new Promise<void>((resolve, reject) => {
@@ -243,11 +276,12 @@ try {
                 resolve();
             }
             if (message.has(80)) socket!.send(envelope(81, message.get(80) as Buffer));
-            for (const number of [31, 32, 50])
+            for (const number of [31, 32, 41, 50])
                 if (message.has(number)) {
                     const queue = received.get(number) ?? [];
                     queue.push(message.get(number) as Buffer);
                     received.set(number, queue);
+                    if (number === 50) socket!.send(readback(decode(message.get(50) as Buffer)));
                 }
         };
     });
@@ -508,6 +542,7 @@ try {
     );
 
     // 源值变化 → 目标设备收到公式结果的写指令，状态与命令记录一致。
+    await rulesApplied();
     const first = await send(20, 0);
     await until(
         async () => commands().length === 1,
@@ -528,7 +563,6 @@ try {
         'sync state was not recorded'
     );
     const submitted = await state(rule.id);
-    assert.equal(submitted.message, first.recordId);
     assert.equal(submitted.source_value, '20');
     assert.equal(submitted.target_value, '41');
     assert.equal(submitted.command, commandId);
@@ -548,24 +582,6 @@ try {
         `${hash.slice(0, 8)}-${hash.slice(8, 12)}-5${hash.slice(13, 16)}-8${hash.slice(17, 20)}-${hash.slice(20, 32)}`,
         'idempotency key is not derived from rule and source message'
     );
-    const result = Buffer.concat([
-        field(1, command.get(1) as Buffer),
-        field(2, 3),
-        field(3, 'readback verified'),
-        field(
-            4,
-            Buffer.concat([
-                field(1, pointB),
-                field(2, 'B'),
-                field(3, ''),
-                field(4, Buffer.concat([field(1, 3), field(4, 41)])),
-            ])
-        ),
-        field(5, 0),
-        field(6, Date.now()),
-        field(7, bytes(target)),
-    ]);
-    socket.send(envelope(52, result));
     await until(
         async () =>
             (await db`SELECT status FROM command_operation WHERE id=${commandId}`)[0]?.status ===
@@ -591,11 +607,6 @@ try {
     await processed(inside.recordId);
     assert.equal(commands().length, 1, 'change inside deadband was written');
     assert.equal(
-        (await state(rule.id)).message,
-        inside.recordId,
-        'deadband sample was not recorded as processed'
-    );
-    assert.equal(
         (await state(rule.id)).source_value,
         '20',
         'deadband sample moved the synced baseline'
@@ -603,16 +614,11 @@ try {
     const late = await send(500, -60000);
     await processed(late.recordId);
     assert.equal(commands().length, 1, 'late sample was written');
-    assert.equal(
-        (await state(rule.id)).message,
-        inside.recordId,
-        'late sample replaced newer state'
-    );
-    const beyond = await send(30, 2000);
+    await send(30, 2000);
     await until(async () => commands().length === 2, 'change beyond deadband was not written');
     assert.deepEqual(commandValue(commands()[1]), { element: pointB, value: '61' });
     await until(
-        async () => (await state(rule.id))?.message === beyond.recordId,
+        async () => (await state(rule.id)).source_value === '30',
         'beyond-deadband sample state missing'
     );
     console.log(
@@ -621,13 +627,15 @@ try {
 
     // 禁用不写；重新启用后下一样本重新建立基线并写入。
     await ok('PUT', `/v1/sync/rules/${rule.id}`, rulePayload({ status: 'disabled' }));
-    assert.equal(await state(rule.id), undefined, 'rule update did not clear sync state');
+    assert.equal((await state(rule.id)).status, 'IDLE', 'rule update did not clear sync state');
+    await rulesApplied();
     const whileDisabled = await send(80, 3000);
     await processed(whileDisabled.recordId);
     assert.equal(commands().length, 2, 'disabled rule wrote a command');
-    assert.equal(await state(rule.id), undefined, 'disabled rule recorded state');
+    assert.equal((await state(rule.id)).status, 'IDLE', 'disabled rule recorded state');
     // 重新启用并设置上下限：公式结果 161 在写入前截断为上限 100，状态与列表标记已限幅。
     await ok('PUT', `/v1/sync/rules/${rule.id}`, rulePayload({ lower_limit: 0, upper_limit: 100 }));
+    await rulesApplied();
     await send(80, 4000);
     await until(async () => commands().length === 3, 're-enabled rule did not write');
     assert.deepEqual(commandValue(commands()[2]), { element: pointB, value: '100' });
@@ -655,7 +663,7 @@ try {
         [null, null],
         'null did not clear the write limits'
     );
-    assert.equal(await state(rule.id), undefined, 'limit update did not clear sync state');
+    assert.equal((await state(rule.id)).status, 'IDLE', 'limit update did not clear sync state');
     const unlimitedRule = (await ok('GET', `/v1/sync/rules?keyword=${tag}`)).list.find(
         (item: Json) => item.id === rule.id
     );
@@ -682,7 +690,8 @@ try {
     );
     const [offlineRule] =
         await db`SELECT id::text AS id FROM data_sync_rule WHERE name=${`${tag}-offline`} AND deleted_at IS NULL`;
-    const failedSample = await send(90, 5000);
+    await rulesApplied();
+    await send(90, 5000);
     await until(async () => commands().length === 4, 'source rule did not write the 90 sample');
     assert.deepEqual(commandValue(commands()[3]), { element: pointB, value: '181' });
     await until(
@@ -699,11 +708,9 @@ try {
         failure.error.length > 0 && failure.command === null,
         `offline failure lacks an error: ${JSON.stringify(failure)}`
     );
-    assert.equal(failure.message, failedSample.recordId);
     const repeated = await send(90, 6000);
     await processed(repeated.recordId);
     const afterRepeat = await state(offlineRule.id);
-    assert.equal(afterRepeat.message, repeated.recordId);
     assert.equal(
         String(afterRepeat.synced_at),
         String(failure.synced_at),
@@ -725,26 +732,81 @@ try {
             deadband: 0,
         })
     );
-    const extendedSample = await send(90, 6500);
+    await rulesApplied();
+    await send(90, 6500);
     await until(async () => commands().length === 5, 'extended-function rule did not write');
     assert.deepEqual(commandValue(commands()[4]), { element: pointB, value: '47' });
     await until(
-        async () => (await state(rule.id))?.message === extendedSample.recordId,
+        async () => (await state(rule.id)).target_value === '47',
         'extended-function sync state missing'
     );
     console.log('PASS sync formulas evaluate the extended function library');
+
+    // 在规则行锁前回落：只处理最新值；在目标设备行锁前回落：旧命令已在提交，须补写。
+    for (const [phase, offset, expected] of [
+        ['rule', 6600, 6],
+        ['target', 6800, 8],
+        ['revision', 6950, 9],
+    ] as const) {
+        const previous = (await state(rule.id)).command;
+        await db.begin(async (tx) => {
+            if (phase === 'rule') {
+                // 另一写入者改变了库中基线，回到内存基线 90 也要在锁内与 110 比较。
+                await tx`UPDATE data_sync_rule SET synced_source='110' WHERE id=${rule.id}`;
+            } else if (phase === 'target') {
+                await tx`SELECT id FROM device WHERE id=${target} FOR UPDATE`;
+            } else {
+                // 规则仍启用、源和目标不变，但旧版本的 120 不能套用新公式。
+                await tx`UPDATE data_sync_rule SET expression='x', updated_at=clock_timestamp(),
+                    synced_source=NULL, synced_target=NULL, synced_status='IDLE',
+                    synced_command_id=NULL, synced_at=NULL WHERE id=${rule.id}`;
+            }
+            await send(120, offset);
+            await until(
+                async () =>
+                    (
+                        await tx`SELECT EXISTS (
+                            SELECT 1 FROM pg_locks WHERE relation='data_sync_rule'::regclass
+                            AND mode='RowShareLock' AND pg_backend_pid()=ANY(pg_blocking_pids(pid))
+                        ) AS waiting`
+                    )[0].waiting,
+                `sync submission did not reach the ${phase} lock`,
+                5000
+            );
+            if (phase !== 'revision') {
+                const recovery = await send(90, offset + 50);
+                await sampleAcknowledged(recovery.recordId);
+            }
+        });
+        if (phase === 'revision') {
+            await rulesApplied();
+            await send(90, offset + 25);
+        }
+        await until(async () => {
+            const latest = await state(rule.id);
+            return latest.source_value === '90' && latest.command && latest.command !== previous;
+        }, `return to the previous value during the ${phase} lock was lost`);
+        const [row] =
+            await db`SELECT count(*)::int AS count FROM command_request WHERE actor=${`data-sync:${rule.id}`}`;
+        assert.equal(row.count, expected, `unexpected writes at the ${phase} lock`);
+    }
+    assert.equal((await state(rule.id)).target_value, '90', 'new rule used the old formula');
+    await until(() => commands().length === 9, 'recovery commands were not delivered');
+    console.log('PASS pending and in-flight writes converge on the latest committed source value');
 
     // 删除后不再写入。
     await ok('DELETE', `/v1/sync/rules/${rule.id}`);
     await ok('DELETE', `/v1/sync/rules/${offlineRule.id}`);
     await rejected('DELETE', `/v1/sync/rules/${rule.id}`, undefined, 404, 22002);
+    await rulesApplied();
     const afterDelete = await send(200, 7000);
     await processed(afterDelete.recordId);
-    assert.equal(commands().length, 5, 'deleted rule wrote a command');
+    assert.equal(commands().length, 9, 'deleted rule wrote a command');
     assert.equal((await ok('GET', `/v1/sync/rules?keyword=${tag}`)).total, 0);
     console.log('PASS deleted rules stop synchronizing');
 } finally {
     socket?.close();
+    await ruleChanges.close();
     await db`UPDATE data_sync_rule SET deleted_at=NOW() WHERE name LIKE ${`${tag}%`} AND deleted_at IS NULL`;
     await db`DELETE FROM sys_resource_grant WHERE subject_type='user' AND subject_id=${limited}`;
     await db`UPDATE device SET deleted_at=NOW() WHERE id IN ${db([source, target, manual, offline])}`;

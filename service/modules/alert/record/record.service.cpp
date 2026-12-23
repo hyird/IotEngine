@@ -21,7 +21,6 @@
 #include "service/modules/device/device.tables.entity.h"
 #include "service/modules/device_access/device_access.service.h"
 #include "service/modules/device_access/device_scope_query.service.h"
-#include "service/modules/system/outbox/outbox.service.h"
 
 namespace service::alert {
 
@@ -97,7 +96,6 @@ ruvia::task<bool> acknowledgeActive(service::middleware::RequestContext& c, cons
     if ((co_await update.execute()).affected_rows() == 0) {
         co_return false;
     }
-    co_await service::system::OutboxService::notifyCommitted(c);
     co_return true;
 }
 

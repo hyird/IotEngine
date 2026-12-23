@@ -7,6 +7,7 @@
 #include <functional>
 #include <map>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -28,39 +29,39 @@
 
 namespace service::edge {
 
+// 会话在所属 Worker 上同步收到的通知。
+struct SessionCallbacks final {
+    // 下行队列有新内容。
+    std::function<void()> wake;
+    // 配置对象发生变化；为空表示范围未知。
+    std::function<void(std::span<const std::string_view>)> changed;
+    // 同一节点在本 Worker 上建立了新会话。
+    std::function<void()> replaced;
+};
+
 // Worker-local socket targets. Redis consumption is driven by the runtime.
 class SessionDispatcher final {
   public:
-    using SessionWake = std::function<void()>;
-    using SessionFailure = std::function<void(std::string_view)>;
-
-    void activate(std::size_t index);
+    void activate();
 
     void clear() noexcept;
 
-    [[nodiscard]] std::size_t workerIndex() const;
-
-    void registerSession(std::string nodeId, std::uint64_t epoch, SessionWake wake, SessionFailure failure = {});
+    void registerSession(const std::string& nodeId, std::uint64_t epoch, SessionCallbacks callbacks);
 
     void unregisterSession(std::string_view nodeId, std::uint64_t epoch) noexcept;
 
-    [[nodiscard]] bool failed() const noexcept;
-
-    void failSessions(std::string_view reason) noexcept;
-
     bool deliver(std::string_view nodeId);
 
+    void notifyChanged(std::span<const std::string_view> ids) const;
+
   private:
-    struct SessionTarget final {
+    struct Target final {
         std::uint64_t epoch;
-        SessionWake wake;
-        SessionFailure failure;
+        SessionCallbacks callbacks;
     };
 
-    std::map<std::string, SessionTarget, std::less<>> sessions_;
-    std::optional<std::size_t> workerIndex_;
+    std::map<std::string, Target, std::less<>> sessions_;
     bool running_ = false;
-    bool failed_ = false;
 };
 
 } // namespace service::edge
@@ -113,12 +114,11 @@ ruvia::task<std::chrono::milliseconds> expireDueSessions(const Redis& redis, con
 }
 
 template <typename Redis>
-ruvia::task<bool> mutate(const Redis& redis, const service::message::RedisChannelScope& scope, const ruvia::redis_script& script, std::string_view nodeId, std::uint64_t epoch, std::size_t workerIndex, std::string_view instance) {
+ruvia::task<bool> mutate(const Redis& redis, const service::message::RedisChannelScope& scope, const ruvia::redis_script& script, std::string_view nodeId, std::string_view lease) {
     const auto sessionKey = service::message::edge::sessionKey(nodeId);
-    const auto expected = value(epoch, workerIndex, instance);
     const auto channel = service::message::live::channel(scope, service::message::live::topic::kEdge);
     const std::string_view keys[]{ sessionKey, kDeadlines, channel };
-    const std::string_view args[]{ expected, nodeId };
+    const std::string_view args[]{ lease, nodeId };
     const auto reply = co_await redis.eval_script(script, keys, args);
     if (reply.kind() != ruvia::redis_value::kind_type::integer) {
         service::infra::redis::throwReplyError("edge session transition", reply);
@@ -126,22 +126,23 @@ ruvia::task<bool> mutate(const Redis& redis, const service::message::RedisChanne
     co_return reply.integer() == 1;
 }
 
+// 后建立的会话直接取代旧会话，旧会话在续约时发现。
 template <typename Redis>
-ruvia::task<bool> claim(const Redis& redis, const service::message::RedisChannelScope& scope, std::string_view nodeId, std::uint64_t epoch, std::size_t workerIndex, std::string_view instance) {
+ruvia::task<void> claim(const Redis& redis, const service::message::RedisChannelScope& scope, std::string_view nodeId, std::string_view lease) {
     static const ruvia::redis_script script{ kClaimScript };
-    return mutate(redis, scope, script, nodeId, epoch, workerIndex, instance);
+    (void)co_await mutate(redis, scope, script, nodeId, lease);
 }
 
 template <typename Redis>
-ruvia::task<bool> refresh(const Redis& redis, const service::message::RedisChannelScope& scope, std::string_view nodeId, std::uint64_t epoch, std::size_t workerIndex, std::string_view instance) {
+ruvia::task<bool> refresh(const Redis& redis, const service::message::RedisChannelScope& scope, std::string_view nodeId, std::string_view lease) {
     static const ruvia::redis_script script{ kRefreshScript };
-    return mutate(redis, scope, script, nodeId, epoch, workerIndex, instance);
+    return mutate(redis, scope, script, nodeId, lease);
 }
 
 template <typename Redis>
-ruvia::task<bool> release(const Redis& redis, const service::message::RedisChannelScope& scope, std::string_view nodeId, std::uint64_t epoch, std::size_t workerIndex, std::string_view instance) {
+ruvia::task<void> release(const Redis& redis, const service::message::RedisChannelScope& scope, std::string_view nodeId, std::string_view lease) {
     static const ruvia::redis_script script{ kReleaseScript };
-    return mutate(redis, scope, script, nodeId, epoch, workerIndex, instance);
+    (void)co_await mutate(redis, scope, script, nodeId, lease);
 }
 } // namespace service::edge::session_state
 

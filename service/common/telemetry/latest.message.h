@@ -5,37 +5,18 @@
 #include <functional>
 #include <map>
 #include <memory>
-#include <optional>
 #include <string>
 #include <string_view>
-#include <utility>
 #include <vector>
 
 #include <ruvia/model_json.h>
 
+#include "service/common/telemetry/frame.message.h"
 #include "service/common/telemetry/telemetry.message.h"
 
 namespace service::message::telemetry {
 
-// 规范化遥测中的点位按 ID 编址；各协议额外的历史字段不参与实时投影或图片投递。
-RUVIA_MODEL(ReportedPoint, RUVIA_OPTIONAL_FIELD(value, ruvia::json_value, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(type, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(name, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(unit, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(dataType, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(visible, bool, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(quality, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(derived, bool), RUVIA_OPTIONAL_FIELD(value_text, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(value_type, ruvia::model_string, RUVIA_NULLABLE));
-RUVIA_MODEL(ReportedValues, RUVIA_REQUIRED_FIELD(values, ruvia::model_map<ReportedPoint>), RUVIA_OPTIONAL_FIELD(function_code, ruvia::json_value, RUVIA_NULLABLE));
-
-// 目录决定可见点、控制能力与输出类型。读者持有不可变快照；增量只替换受影响的采样。
-struct LiveReading final {
-    std::int64_t at{};
-    std::string sequence;
-    std::string recordId;
-    ruvia::json_value value;
-    std::string exactText;
-    std::string quality;
-    std::string source;
-    std::string name;
-    std::string dataType;
-    std::string unit;
-    bool visible{ true };
-};
-
+// 目录决定可见点、控制能力与输出类型；取值引用来源帧。读者持有不可变快照，增量只替换受影响的点。
 struct LatestPoint final {
     std::string id;
     std::string configuredName;
@@ -48,48 +29,46 @@ struct LatestPoint final {
     bool derived{};
     bool conditionalUnit{};
     bool configuredVisible{ true };
-    std::shared_ptr<const LiveReading> reading;
+    Reading reading;
 
-    [[nodiscard]] const std::string& name() const& {
+    [[nodiscard]] std::string_view name() const {
         if (!configuredName.empty()) {
             return configuredName;
         }
-        return reading && !reading->name.empty() ? reading->name : id;
+        return reading && !reading.point().get<"name">().empty() ? reading.point().get<"name">().view() : std::string_view(id);
     }
 
-    [[nodiscard]] const std::string& unit() const& {
-        return reading && (conditionalUnit || configuredUnit.empty()) ? reading->unit : configuredUnit;
+    [[nodiscard]] std::string_view unit() const {
+        return reading && (conditionalUnit || configuredUnit.empty()) ? reading.point().get<"unit">().view() : std::string_view(configuredUnit);
     }
 
-    [[nodiscard]] const std::string& dataType() const& {
-        return reading && configuredType.empty() ? reading->dataType : configuredType;
+    [[nodiscard]] std::string_view dataType() const {
+        return reading && configuredType.empty() ? reading.dataType() : std::string_view(configuredType);
     }
 
     [[nodiscard]] bool visible() const {
-        return configuredVisible && (!reading || reading->visible);
+        return configuredVisible && (!reading || reading.visible());
     }
 };
 
 inline ruvia::model_string latestPointText(const LatestPoint& point) {
-    if (!point.reading || point.reading->value.is_null()) {
+    if (!point.reading || point.reading.missing()) {
         return ruvia::model_string("-");
     }
-    const auto& value = point.reading->value;
-    if (value.is_string()) {
-        auto text = value.get<ruvia::model_string>().value();
-        if (point.dataType() == "BOOL") {
-            return ruvia::model_string(canonicalPointText(text.view(), "BOOL"));
-        }
-        return text;
+    const auto token = point.reading.value();
+    if (token.front() != '"') {
+        return ruvia::model_string(canonicalPointText(token, point.dataType()));
     }
-    if (value.is_number() && !point.reading->exactText.empty()) {
-        return ruvia::model_string(point.reading->exactText);
+    const auto value = ruvia::json_value::parse(token).value();
+    auto text = value.get<ruvia::model_string>().value();
+    if (point.dataType() == "BOOL") {
+        return ruvia::model_string(canonicalPointText(text.view(), "BOOL"));
     }
-    return ruvia::model_string(canonicalPointText(value.view(), point.dataType()));
+    return text;
 }
 
 inline ruvia::json_value latestPointValue(const LatestPoint& point) {
-    return point.reading ? canonicalPointValue(point.reading->value.clone(), point.dataType()) : ruvia::json_value{};
+    return point.reading ? canonicalPointValue(ruvia::json_value::parse(point.reading.value()).value(), point.dataType()) : ruvia::json_value{};
 }
 
 struct LiveDevice final {

@@ -18,20 +18,6 @@ namespace service::system {
 
 class OutboxService final {
   public:
-    template <typename Context>
-    static ruvia::task<void> notifyCommitted(Context& context) {
-        try {
-            const auto& identity = context.template worker_state<std::optional<service::common::WorkerIdentity>>();
-            if (!identity) {
-                co_return;
-            }
-            const auto channel = service::message::live::outboxNotifyChannel(identity->channels);
-            (void)co_await redis(context).publish(channel, "1");
-        } catch (const std::exception& error) {
-            LOG_WARN << "outbox notify publish failed: " << error.what();
-        }
-    }
-
     template <typename Database>
     static ruvia::task<void> enqueueConfigEvent(Database& database, std::string_view aggregate, std::string_view action, std::string_view aggregateId, std::string_view eventId) {
         if (aggregate != "link" && aggregate != "device" && aggregate != "protocol" &&

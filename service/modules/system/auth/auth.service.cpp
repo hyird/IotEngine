@@ -29,7 +29,6 @@
 #include "service/modules/system/auth/auth.entity.h"
 #include "service/modules/system/dept/dept.service.h"
 #include "service/modules/system/identity/identity.service.h"
-#include "service/modules/system/outbox/outbox.service.h"
 #include "service/modules/system/outbox/outbox.tables.entity.h"
 #include "service/modules/system/role/role.service.h"
 #include "service/utils/crypto.h"
@@ -96,7 +95,6 @@ Revocation sessionRevocation(service::common::UuidV7State& state, std::string_vi
     event.set<"aggregate_id">(id);
     event.set<"action">("revoke");
     event.set<"schema_version">(1);
-    event.set<"lane">(0);
     return event;
 }
 
@@ -515,7 +513,6 @@ ruvia::task<void> ResourceAcl::upsertGrant(
         actionsJson,
         actorUserId
     );
-    co_await service::system::OutboxService::notifyCommitted(c);
 }
 
 ruvia::task<void> ResourceAcl::revokeGrant(
@@ -540,9 +537,7 @@ ruvia::task<void> ResourceAcl::revokeGrant(
         .and_where(Grant::column<"subject_id">() == subjectId)
         .and_where(Grant::column<"resource_type">() == resourceType)
         .and_where(Grant::column<"resource_id">() == resourceId);
-    if ((co_await removeBuilder.execute()).affected_rows() > 0) {
-        co_await service::system::OutboxService::notifyCommitted(c);
-    }
+    (void)co_await removeBuilder.execute();
 }
 
 ruvia::task<std::vector<std::string>> AuthService::revokeUserSessions(ruvia::db_transaction& tx, service::common::UuidV7State& state, std::string_view userId) {
@@ -791,7 +786,6 @@ ruvia::task<LoginResultDto> AuthService::refresh(ruvia::context& c, const Refres
         std::string_view message = "刷新令牌无效";
         if (*failure != RefreshFailure::Missing) {
             invalidateLocal(c, { &payload.sessionId, 1 });
-            co_await service::system::OutboxService::notifyCommitted(c);
             message = *failure == RefreshFailure::Conflict ? "刷新令牌并发冲突，会话已注销" : "刷新令牌无效或已失效";
         }
         (void)co_await LoginRateLimiter::incrementKey(c, rateKey, LoginRateLimiter::refreshWindowMilliseconds);
@@ -818,7 +812,6 @@ ruvia::task<void> AuthService::logout(ruvia::context& c) {
         return revokeSession(tx, c.worker_state<service::common::UuidV7State>(), payload);
     });
     invalidateLocal(c, { &payload.sessionId, 1 });
-    co_await service::system::OutboxService::notifyCommitted(c);
 }
 
 ruvia::task<AuthUserInfoDto> AuthService::current(ruvia::context& c, std::string_view userId) {

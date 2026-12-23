@@ -30,7 +30,7 @@
 #include "service/features/command/command_events.h"
 #include "service/features/configuration/configuration.processor.h"
 #include "service/features/edge/edge.protocol.h"
-#include "service/features/live/live.processor.h"
+#include "service/infra/database/commit.h"
 #include "service/infra/redis/commands.h"
 #include "service/infra/worker/uuid_v7.h"
 #include "service/modules/command/command.tables.entity.h"
@@ -545,12 +545,11 @@ ruvia::task<CommandSubmitter::PrefetchedTarget> CommandSubmitter::prefetchTarget
 ruvia::task<std::vector<std::string>> CommandSubmitter::submit(const CommandSubmission& submission) {
     validateSubmission(submission);
     const auto prefetched = co_await prefetchTarget(submission.deviceId);
-    auto commandIds = co_await database_.in_transaction([this, &submission, &prefetched](ruvia::db_transaction& transaction) {
-        return submitInTransaction(transaction, submission, prefetched);
+    auto commandIds = co_await database_.in_transaction([this, &submission, &prefetched](ruvia::db_transaction& transaction) -> ruvia::task<std::vector<std::string>> {
+        (void)co_await transaction.query(infra::database::kDeferFlush);
+        co_return co_await submitInTransaction(transaction, submission, prefetched);
     });
-    if (!commandIds.empty() && identity_) {
-        co_await service::live::publishOutboxNotify(redis_, identity_->channels);
-    }
+    co_await infra::database::flushCommitted(database_);
     co_return commandIds;
 }
 

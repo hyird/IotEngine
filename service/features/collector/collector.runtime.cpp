@@ -14,7 +14,7 @@
 
 namespace service::collector {
 
-CollectorWorker::CollectorWorker(ruvia::event_loop_ref loop, std::unique_ptr<ruvia::redis_client> redisClient, common::WorkerIdentity identity, std::shared_ptr<service::common::LivePort> hub)
+CollectorWorker::CollectorWorker(ruvia::event_loop_ref loop, std::unique_ptr<ruvia::redis_client> redisClient, common::WorkerIdentity identity, std::shared_ptr<service::common::LivePort> hub, std::shared_ptr<const telemetry::Router> router)
     : identity_(std::move(identity)), workerInstanceId_(service::infra::nextUuidV7(uuidState_)), consumer_("collector-" + std::to_string(identity_.index)),
       config_{ message::configStream(identity_.index, identity_.instanceId) },
       control_{ message::controlStream(identity_.index, identity_.instanceId) },
@@ -43,7 +43,7 @@ CollectorWorker::CollectorWorker(ruvia::event_loop_ref loop, std::unique_ptr<ruv
       targets_(redis_, identity_, scheduler_, scope_, [this](const ClientTargetKey& target, std::string_view id, std::string reason) {
           tcp_.revokeTarget(target, id, std::move(reason));
       }),
-      sessions_(redis_, uuidState_, identity_, workerInstanceId_, group_, consumer_, workerHandle_, scope_, scheduler_, tcp_, targets_), snapshots_(redis_, identity_, workerInstanceId_, scope_, sessions_, tcp_) {}
+      sessions_(redis_, std::move(router), uuidState_, identity_, workerInstanceId_, group_, consumer_, workerHandle_, scheduler_, tcp_, targets_), snapshots_(redis_, identity_, workerInstanceId_, scope_, sessions_, tcp_) {}
 
 CollectorWorker::~CollectorWorker() {
     if (!stopping_) {
@@ -91,7 +91,7 @@ ruvia::task<void> CollectorWorker::shutdown() {
         co_return;
     }
     stop();
-    // TCP 关闭已将断开事件追加到各连接队尾。样本批次仍需使用业务 scope，排空后才能取消它。
+    // TCP 关闭已将断开事件追加到各连接队尾，先排空它们再取消后台任务。
     try {
         co_await sessions_.join();
     } catch (...) {

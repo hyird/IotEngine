@@ -1,31 +1,61 @@
-// Fault injection uses only the disposable local PostgreSQL/Redis fixture.
+// 在一次性本地数据库中注入故障，验证确认只在提交后发生、重投不产生重复历史。
 import assert from 'node:assert/strict';
-import { databaseUrl, redisUrl } from '../../fixtures/integration/architecture-fixture';
-import { ADMIN_USER_ID, until } from '../../fixtures/integration/integration-helpers-fixture';
-import { sharedChannel } from '../../fixtures/redis/redis_channel.fixture';
+import { historyFrames } from '../../fixtures/database/telemetry_frame.fixture';
+import { openTelemetrySource } from '../../fixtures/edge/telemetry.fixture';
+import { apiBase, databaseUrl } from '../../fixtures/integration/architecture-fixture';
 import {
-    appendTelemetry,
-    journal,
-    journalDrained,
-    journalScript,
-} from '../../fixtures/redis/telemetry.fixture';
+    ADMIN_USER_ID,
+    issueAccessToken,
+    until,
+} from '../../fixtures/integration/integration-helpers-fixture';
 
 const db = new Bun.SQL(databaseUrl);
-const redis = new Bun.RedisClient(redisUrl);
 const id = () => crypto.randomUUID();
 const device = id(),
     link = id(),
     model = id(),
-    event = id(),
     point = id();
 const admin = ADMIN_USER_ID;
-const node = `a${id().slice(1)}`,
-    otherNode = id(),
-    platform = id();
-const slDevice = id(),
-    slLink = id(),
-    slModel = id();
-let unlock: (() => void) | undefined;
+const fault = `reject_telemetry_${device.replaceAll('-', '')}`;
+const token = await issueAccessToken(db, admin);
+const source = await openTelemetrySource(db);
+
+async function latest() {
+    const response = await fetch(`${apiBase}/v1/devices/${device}`, {
+        headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(response.status, 200);
+    const { data } = await response.json();
+    return data.elements.find((element: { id: string }) => element.id === point)?.value;
+}
+const stored = async () => (await historyFrames(db, device)).map((frame) => frame.values[point]);
+
+// 故障期间上报必须保持未确认，修复后同一条记录只入库一次。
+async function reportThrough(
+    value: number,
+    block: () => Promise<void>,
+    repair: () => Promise<void>
+) {
+    const before = await stored();
+    const visible = await latest();
+    await block();
+    let acknowledged = false;
+    const pending = source.report([{ device, values: { [point]: value } }]).then(() => {
+        acknowledged = true;
+    });
+    try {
+        await Bun.sleep(500);
+        assert.equal(acknowledged, false, 'an uncommitted sample was acknowledged');
+        assert.equal(await latest(), visible, 'an uncommitted sample became visible');
+    } finally {
+        await repair();
+    }
+    await pending;
+    assert.deepEqual(await stored(), [...before, value]);
+    assert.equal(await latest(), String(value));
+}
+
+let release: (() => void) | undefined;
 let blocking: Promise<unknown> | undefined;
 try {
     const config = {
@@ -47,519 +77,137 @@ try {
         VALUES(${link},${link},'Modbus','{"transport":"tcp","mode":"TCP Server","ip":"0.0.0.0","port":55199,"targets":[]}'::jsonb,${admin},'collector','disabled')`;
     await db`INSERT INTO device(id,name,link_id,protocol_config_id,protocol_params,created_by)
         VALUES(${device},${device},${link},${model},'{"device_code":"1","slave_id":1,"modbus_mode":"TCP"}'::jsonb,${admin})`;
-    const now = String(Date.now());
-    const values = JSON.stringify({
-        values: { [point]: { name: 'temperature', unit: 'C', value: 42 } },
-    });
-    const fields = [
-        'acquisition_id',
-        event,
-        'raw_packet_ids',
-        '[]',
-        'message_id',
-        event,
-        'causation_id',
-        event,
-        'link_id',
-        link,
-        'device_id',
-        device,
-        'device_code',
-        '1',
-        'protocol',
-        'Modbus',
-        'connection_id',
-        id(),
-        'occurred_at_ms',
-        now,
-        'observed_at_ms',
-        now,
-        'model_id',
-        model,
-        'storage_policy',
-        'report',
-        'source',
-        'collector',
-        'online_window_ms',
-        '60000',
-        'values_json',
-        values,
-        'raw_payload_hex',
-        '[]',
-    ];
-    let locked!: () => void;
-    const acquired = new Promise<void>((resolve) => {
-        locked = resolve;
-    });
-    const release = new Promise<void>((resolve) => {
-        unlock = resolve;
-    });
-    blocking = db.begin(async (tx) => {
-        await tx`LOCK TABLE telemetry_frame IN ACCESS EXCLUSIVE MODE`;
-        locked();
-        await release;
-    });
-    await acquired;
-    await appendTelemetry(redis, [fields]);
-    await until(
-        async () => Number(await redis.send('HGET', [journal, 'pending'])) > 0,
-        'history write did not retain its claim'
-    );
-    assert(Number(await redis.send('HGET', [journal, 'entries'])) >= 1);
-    assert.equal(
-        (await db`SELECT 1 FROM telemetry_state WHERE device_id=${device}`).length,
-        0,
-        'checkpoint became visible before the history commit'
-    );
-    console.log('PASS stalled persistence does not acknowledge or expose an incomplete batch');
-    unlock();
-    await blocking;
-    blocking = undefined;
-    await until(
-        async () =>
-            (await db`SELECT 1 FROM telemetry_frame WHERE device_id=${device}`).length === 1,
-        'history consumer did not recover after lock release'
-    );
-    const [frame] = await db`SELECT model_id,points -> ${point}::text AS sample,
-        extract(epoch FROM occurred_at)*1000 AS occurred_ms
-        FROM telemetry_frame WHERE device_id=${device}`;
-    assert.equal(frame.model_id, model);
-    assert.equal(frame.sample.value_type, 'number');
-    assert.equal(frame.sample.value, 42);
-    assert.equal(frame.sample.quality, 'good');
-    assert.equal(Math.round(Number(frame.occurred_ms)), Number(now));
-    await appendTelemetry(redis, [fields]);
-    await Bun.sleep(500);
-    assert.equal(
-        (await db`SELECT count(*)::int AS count FROM telemetry_frame WHERE device_id=${device}`)[0]
-            .count,
-        1
-    );
-    console.log('PASS history recovery, typed provenance and duplicate ingestion');
+    await source.attach(device);
 
-    await db`INSERT INTO edge_node(id,platform_id,imei) VALUES
-        (${node},${platform},'100000000000001'),(${otherNode},${platform},'100000000000002')`;
-    await db`INSERT INTO edge_acquisition_epoch(node_id,epoch) VALUES (${node},7),(${otherNode},0)`;
-    const sample: Record<string, string> = {};
-    for (let i = 0; i < fields.length; i += 2) sample[fields[i]] = fields[i + 1];
-    // All stale samples have later observation times than the valid ones, so
-    // admitting even one of them would overwrite the expected current value.
-    const entries: string[][] = [];
-    const missing = id();
-    for (const [connection, epoch, offset, historyOnly] of [
-        [otherNode, 0, 1, false],
-        [node, 0, 3, false],
-        [otherNode, 7, 4, false],
-        [missing, 0, 5, false],
-        [missing, -1, 6, false],
-        [node, 7, 7, true],
-        [node.toUpperCase(), 7, 2, false],
-    ] as const) {
-        const acquisition = id();
-        const report = {
-            ...sample,
-            acquisition_id: acquisition,
-            message_id: acquisition,
-            causation_id: acquisition,
-            connection_id: connection,
-            source: 'edge',
-            configuration_digest: 'a'.repeat(64),
-            configuration_epoch: String(epoch),
-            history_only: historyOnly ? '1' : '0',
-            occurred_at_ms: String(Number(now) + offset),
-            observed_at_ms: String(Number(now) + offset),
-            values_json: JSON.stringify({ values: { [point]: { value: offset } } }),
-        };
-        entries.push(Object.entries(report).flat());
-    }
-    await appendTelemetry(redis, entries);
-    await until(() => journalDrained(redis), 'versioned telemetry was not drained');
-    const [latest] =
-        await db`SELECT points, alert_sequence FROM telemetry_state WHERE device_id=${device}`;
-    assert.equal(latest.points[point].value, 2);
-    assert.equal(latest.alert_sequence, '', 'a device without rules must not maintain alert state');
-    console.log('PASS per-node epoch fencing, UUID case, missing epochs and historical samples');
-
-    await db`INSERT INTO protocol_config(id,name,protocol,config,created_by)
-        VALUES(${slModel},${slModel},'SL651','{"storagePolicy":"report","elements":[]}'::jsonb,${admin})`;
-    await db`INSERT INTO link(id,name,protocol,endpoint,created_by,execution,status)
-        VALUES(${slLink},${slLink},'SL651','{"transport":"tcp","mode":"TCP Server","ip":"0.0.0.0","port":55200,"targets":[]}'::jsonb,${admin},'collector','disabled')`;
-    await db`INSERT INTO device(id,name,link_id,protocol_config_id,protocol_params,created_by)
-        VALUES(${slDevice},${slDevice},${slLink},${slModel},'{"device_code":"0001000102"}'::jsonb,${admin})`;
-    const raw =
-        '7E7E010001000102FFFA320031020025260914142500F1F1000100010249F0F02609141425392300000587371B000125272B0000000001FFB028000000000303CF39';
-    // The collector derives one acquisition ID per SL651 report and reuses it for retransmissions.
-    async function publishSlReport(
-        acquisition: string,
-        payload: string,
-        sampleTime: string,
-        receivedTime: string
-    ) {
-        const report = [...fields];
-        const replace = (key: string, value: string) => {
-            report[report.indexOf(key) + 1] = value;
-        };
-        replace('acquisition_id', acquisition);
-        replace('message_id', id());
-        replace('causation_id', id());
-        replace('connection_id', id());
-        replace('device_id', slDevice);
-        replace('link_id', slLink);
-        replace('model_id', slModel);
-        replace('protocol', 'SL651');
-        replace('observed_at_ms', sampleTime);
-        replace('occurred_at_ms', receivedTime);
-        replace('raw_payload_hex', JSON.stringify([payload]));
-        await appendTelemetry(redis, [report]);
-    }
-    const slReport = id();
-    await publishSlReport(slReport, raw, now, now);
-    await until(
-        async () =>
-            (await db`SELECT 1 FROM telemetry_frame WHERE device_id=${slDevice}`).length === 1,
-        'SL651 initial report did not persist'
-    );
-    const stored = (await db`SELECT id FROM telemetry_frame WHERE device_id=${slDevice}`)[0].id;
-    assert.equal(stored, slReport, 'history identity must be the collector acquisition ID');
-    await Promise.all(
-        [5000, 10000].map((offset) =>
-            publishSlReport(slReport, raw, now, String(Number(now) + offset))
-        )
-    );
-    // Simulate receipt expiration: durable uniqueness must also survive Redis receipt loss.
-    await Bun.sleep(500);
-    assert.equal(await redis.send('DEL', [`${journal}:receipt:${stored}`]), 1);
-    await publishSlReport(slReport, raw, now, String(Number(now) + 15000));
-    // A later sample acts as a processing barrier and must remain a separate record.
-    await publishSlReport(id(), raw, String(Number(now) + 60000), String(Number(now) + 60000));
-    await until(
-        async () =>
-            (await db`SELECT 1 FROM telemetry_frame WHERE device_id=${slDevice}`).length >= 2,
-        'SL651 next sample was incorrectly deduplicated'
-    );
-    await Bun.sleep(500);
-    assert.equal(
-        (
-            await db`SELECT count(*)::int AS count FROM telemetry_frame WHERE device_id=${slDevice}`
-        )[0].count,
-        2
-    );
-    console.log(
-        'PASS SL651 retransmission, reconnect, receipt loss and distinct sample persistence'
-    );
-
-    const root = `test:journal:${event}`;
-    const prefix = sharedChannel(redisUrl, `${root}:`);
-    const receipt = `${root}:receipt:${event}`;
-    const committed = prefix + 'committed';
-    const revisions = ['alert', 'sync', 'delivery'].map((key) => `${root}:${key}`);
-    const run = (keys: string[], ...args: string[]) =>
-        redis.send('EVAL', [journalScript, String(keys.length), ...keys, ...args]);
-    const command = (...args: string[]) => run([root], ...args);
-    const append = (...records: string[]) => run([root, prefix], 'append', ...records);
-    const read = (reader: string) => command('claim', 'ingest', reader, '256', '8');
-    type Partition = [id: string, reset: number, rows: [id: string, data: string, raw: string][]];
-    type Claim = [string, string, string[], Partition, ...Partition[]];
-    const claim = async (reader: string, count = 256, parallel = 8, keys: string[] = []) => {
-        const result = await run(
-            [root, ...keys],
-            'claim',
-            'ingest',
-            reader,
-            String(count),
-            String(parallel)
-        );
-        assert(Array.isArray(result), `expected work for ${reader}, received ${result}`);
-        return result as Claim;
-    };
-    const ack = (reader: string, [token, , , ...parts]: Claim, payload = '') =>
-        run(
-            payload ? [root, committed] : [root],
-            'ack',
-            'ingest',
-            reader,
-            token,
-            ...(payload ? [payload] : []),
-            ...parts.map(([partition]) => partition)
-        );
-    const old = `${root}:p:1:0`,
-        current = `${root}:p:2:0`,
-        sibling = `${root}:p:2:1`;
-    const subscriber = new Bun.RedisClient(redisUrl);
-    const notifications: { channel: string; entry: string }[] = [];
-    const barriers = new Map<string, () => void>();
-    const subscribe = async (channel: string) => {
-        await subscriber.subscribe(channel, (entry, receivedChannel) => {
-            const barrier = barriers.get(entry);
-            if (barrier) {
-                barriers.delete(entry);
-                barrier();
-            } else {
-                notifications.push({ channel: receivedChannel, entry });
-            }
-        });
-    };
-    const received = async () => {
-        const marker = `barrier:${id()}`;
-        const ready = new Promise<void>((resolve, reject) => {
-            const timer = setTimeout(
-                () => reject(new Error('input notification barrier timed out')),
-                5000
-            );
-            barriers.set(marker, () => {
-                clearTimeout(timer);
-                resolve();
+    await reportThrough(
+        42,
+        async () => {
+            const locked = Promise.withResolvers<void>();
+            const released = new Promise<void>((resolve) => {
+                release = resolve;
             });
+            blocking = db.begin(async (tx) => {
+                await tx`LOCK TABLE telemetry_frame IN ACCESS EXCLUSIVE MODE`;
+                locked.resolve();
+                await released;
+            });
+            await locked.promise;
+        },
+        async () => {
+            release?.();
+            await blocking;
+        }
+    );
+    console.log('PASS stalled persistence neither acknowledges nor exposes a sample');
+
+    await db.unsafe(`CREATE FUNCTION ${fault}() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN RAISE EXCEPTION 'injected history failure' USING ERRCODE = TG_ARGV[0]; END $$`);
+    const reject = (state: string, readings: string) =>
+        db.unsafe(`CREATE TRIGGER ${fault} BEFORE INSERT ON telemetry_frame FOR EACH ROW
+            WHEN (NEW.device_id = '${device}'::uuid AND NEW.readings = '${readings}'::jsonb)
+            EXECUTE FUNCTION ${fault}('${state}')`);
+    const accept = () => db.unsafe(`DROP TRIGGER IF EXISTS ${fault} ON telemetry_frame`);
+    await reportThrough(
+        43,
+        async () => {
+            await reject('57014', '[43]');
+        },
+        async () => {
+            await accept();
+        }
+    );
+    console.log('PASS a failed commit is retried without losing or duplicating the sample');
+
+    // 数据约束失败时隔离坏样本，不能回成功 ACK。修复后节点以原 ID 补传。
+    await reject('23514', '[666]');
+    const at = Date.now() - 10;
+    let complete = false;
+    const batch = source
+        .report(
+            [44, 666, 45].map((value, index) => ({
+                device,
+                at: at + index,
+                values: { [point]: value },
+            }))
+        )
+        .then(() => {
+            complete = true;
         });
-        await redis.send('PUBLISH', [prefix + 'ingest:a', marker]);
-        await ready;
-        return [...notifications];
-    };
     try {
-        await subscribe(prefix + 'ingest:a');
-        await subscribe(prefix + 'ingest:b');
-        await subscribe(committed);
-        await subscribe(`${committed}:local`);
-        await assert.rejects(command('init', 'other', prefix));
-        assert.equal(await command('init', 'ingest', prefix), 1);
-        assert.equal(await read('a'), -1);
-        for (let i = 0; i < 20; ++i) {
-            assert.equal(await read(`abandoned-${i}`), -1);
-        }
-        await command('init', 'ingest', prefix);
-        assert.deepEqual(await redis.send('ZRANGE', [`${root}:idle`, '0', '-1']), ['a']);
-        // A watchdog claim without work must not move a behind a later waiter.
-        assert.equal(await read('b'), -1);
-        await redis.send('ZADD', [`${root}:idle`, '0', 'a', '1', 'b']);
-        assert.equal(await read('a'), -1);
-
-        // A bad later partition must not commit an earlier row or its receipt.
-        await redis.send('SET', [old, 'wrong-type']);
-        await assert.rejects(append('128', event, 'normal', 'one', '0', '', 'normal', 'bad'));
-        assert.equal(await redis.send('EXISTS', [receipt, `${root}:p:1:1`]), 0);
-        await redis.send('DEL', [old]);
-        assert.deepEqual(await received(), []);
-        assert.equal(await append('0', event, 'normal', 'one', '0', event, 'normal', 'dup'), 1);
-        assert.equal(await append('0', event, 'normal', 'dup'), 1);
-        assert.deepEqual(await received(), [{ channel: prefix + 'ingest:a', entry: 'work' }]);
-        assert.equal(await redis.send('XLEN', [old]), 1);
-
-        await redis.send('MSET', [revisions[0], 'A', revisions[2], 'D']);
-        const original = await claim('a', 256, 8, revisions);
-        assert.equal(original[1], '1');
-        assert.deepEqual(original[2], ['A', '', 'D']);
-        assert.deepEqual(original[3].slice(0, 2), ['0', 1]);
-        const row = original[3][2][0];
-        assert.deepEqual(row.slice(1), ['one', '0']);
-        assert(Number(await read('b')) > 0, 'live lease was stolen');
-        await assert.rejects(command('resize', '1', '257'));
-        assert.equal(await command('resize', '1', '64'), 2);
-        await assert.rejects(command('resize', '2', '32'));
-        await append('0', event, 'raw', 'two');
-        assert.equal(await redis.send('XLEN', [current]), 1);
-        assert(Number(await read('b')) > 0, 'new version passed a pending claim');
-
-        // Transfer a live PEL without any additional input. Neither a stale
-        // lease nor a different worker may publish a commit notification.
-        await redis.send('ZADD', [`${root}:ready:1`, '0', '0']);
-        await redis.send('SET', [revisions[1], 'S']);
-        const replacement = await claim('b', 256, 8, revisions);
-        assert.equal(replacement[1], '1');
-        assert.deepEqual(replacement[2], ['A', 'S', 'D']);
-        assert.deepEqual(replacement[3], ['0', 1, [row]]);
-        const pending = (await redis.send('XPENDING', [
-            old,
-            'ingest',
-            '-',
-            '+',
-            '1',
-        ])) as unknown[][];
-        assert.equal(pending[0][0], row[0]);
-        assert.equal(Number(pending[0][3]), 2);
-        const beforeCommit = await received();
-        assert.equal(await ack('a', original, 'remote:stale'), 0);
-        assert.equal(await ack('a', replacement, 'remote:foreign'), 0);
-        assert.equal(await redis.send('XLEN', [old]), 1);
-        assert.equal(await ack('b', replacement, 'remote:committed'), 1);
-        const remoteCommit = await received();
-        assert.deepEqual(remoteCommit, [
-            ...beforeCommit,
-            { channel: committed, entry: 'remote:committed' },
-        ]);
-        const next = await claim('a');
-        assert.equal(next[1], '2');
-        assert.deepEqual(next[2], ['', '', '']);
-        assert.deepEqual(next[3][2][0].slice(1), ['two', '1'], 'raw replay was dropped');
-        assert.equal(await ack('a', next, 'local:delivered'), 1);
-        assert.deepEqual(await received(), remoteCommit, 'a local-only commit was echoed');
-        assert.equal(await redis.send('EXISTS', [old, old + ':meta']), 0);
-        assert.deepEqual(
-            await redis.send('HMGET', [root, 'entries', 'pending', 'bytes', 'replays']),
-            ['0', '0', '0', '1']
-        );
-
-        // The last successful owner gets the wake even though b waited longer.
-        assert.equal(await read('b'), -1);
-        assert.equal(await read('a'), -1);
-        const beforeWake = await received();
-        await append('0', '', 'normal', 'first', '0', '', 'normal', 'tail');
-        assert.deepEqual(await received(), [
-            ...beforeWake,
-            { channel: prefix + 'ingest:a', entry: 'work' },
-        ]);
-        const hot = await claim('a', 1);
-        assert.equal(hot[3][1], 0, 'warm owner was needlessly reset');
-        assert.equal(hot[3][2][0][1], 'first');
-        await append('0', '', 'normal', 'live', '64', '', 'normal', 'cold');
-        assert.equal(await ack('a', hot), 1);
-        assert.deepEqual(await redis.send('HMGET', [root, 'entries', 'bytes', 'pending']), [
-            '3',
-            '12',
-            '0',
-        ]);
-        const cold = await claim('a', 1, 1);
-        assert.equal(cold[3][0], '1', 'a hot partition jumped ahead of older runnable work');
-        assert.equal(await ack('a', cold), 1);
-
-        // Age past the short affinity window. A new reader may take over,
-        // but a retry with a smaller window must recover the entire PEL.
-        await redis.send('ZADD', [`${root}:ready:2`, '0', '0']);
-        const stolen = await claim('b');
-        assert.equal(stolen[3][1], 1);
-        assert.deepEqual(
-            stolen[3][2].map(([, data]) => data),
-            ['tail', 'live']
-        );
-        await append('0', '', 'normal', 'after');
-        assert.equal(await command('retry', 'ingest', 'b', stolen[0], '0'), 1);
-        await redis.send('ZADD', [`${root}:ready:2`, '0', '0']);
-        const replay = await claim('b', 1);
-        assert.deepEqual(replay[3], stolen[3]);
-        assert.equal(await ack('b', replay), 1);
-        const following = await claim('b');
-        assert.equal(following[3][1], 0);
-        assert.deepEqual(
-            following[3][2].map(([, data]) => data),
-            ['after']
-        );
-        assert.equal(await ack('b', following), 1);
-
-        // A failed multi-partition transaction must not pin healthy siblings.
-        await append('0', '', 'normal', 'bad', '64', '', 'normal', 'ok');
-        const ready = `${root}:ready:2`;
-        await redis.send('ZADD', [ready, '0', '0', '0', '1']);
-        const both = await claim('a');
-        assert.equal(both[3][1], 1);
-        assert.equal(both[4][1], 0);
-        await assert.rejects(command('ack', 'ingest', 'a', both[0], '0', '0'));
-        assert.equal(await command('retry', 'ingest', 'a', both[0], '0', '1'), 1);
-        assert.deepEqual(await redis.send('HMGET', [root, 'entries', 'bytes', 'pending']), [
-            '2',
-            '5',
-            '2',
-        ]);
-        await redis.send('ZADD', [ready, '0', '0', '0', '1']);
-        const failed = await claim('a');
-        assert.equal(failed.length, 4);
-        assert.equal(await command('retry', 'ingest', 'a', failed[0], '0'), 1);
-        const healthy = await claim('b');
-        assert.equal(healthy[3][0], '1');
-        assert.equal(await ack('b', healthy), 1);
-        assert.equal(await redis.send('XLEN', [current]), 1);
-        assert.equal(await redis.send('XLEN', [sibling]), 0);
-        await redis.send('ZADD', [ready, '0', '0']);
-        assert.equal(await ack('a', await claim('a')), 1);
-        assert.deepEqual(await redis.send('HMGET', [root, 'entries', 'bytes', 'pending']), [
-            '0',
-            '0',
-            '0',
-        ]);
-        // A single successful claim can release multiple PELs, but it must
-        // never send a separate live notification per partition.
-        await append('0', '', 'normal', 'left', '64', '', 'normal', 'right');
-        await redis.send('ZADD', [ready, '0', '0', '0', '1']);
-        const combined = await claim('a');
-        assert.deepEqual(combined[3].slice(0, 2), ['0', 0]);
-        assert.deepEqual(combined[4].slice(0, 2), ['1', 1]);
-        const beforeBatch = await received();
-        assert.equal(await ack('a', combined, ':both'), 1);
-        assert.deepEqual(await received(), [
-            ...beforeBatch,
-            { channel: committed, entry: ':both' },
-        ]);
-        for (const stream of [current, sibling]) {
-            assert.equal(await redis.send('XLEN', [stream]), 0);
-            const summary = (await redis.send('XPENDING', [stream, 'ingest'])) as unknown[];
-            assert.equal(Number(summary[0]), 0);
-        }
-        // Put a's warm lane behind three stealable lanes (more than the
-        // one-partition reader's old lookahead). Simulate elapsed Redis time
-        // without a sleep. A busy reader should not flip all four caches,
-        // but its own hot tail cannot keep jumping ahead of b's older work.
-        const neighbors = ['64', '128', '192'].flatMap((slot) => [slot, '', 'normal', slot]);
-        await append(...neighbors);
-        await redis.send('ZADD', [ready, '0', '1', '0', '2', '0', '3']);
-        assert.equal(await ack('b', await claim('b')), 1);
-        await append(...neighbors, '0', '', 'normal', 'warm');
-        await redis.send('HSET', [`${current}:meta`, 'turn', '0']);
-        await redis.send('ZADD', [ready, '1', '1', '1', '2', '1', '3', '2', '0']);
-        const warm = await claim('a', 1, 1);
-        assert.deepEqual(warm[3].slice(0, 2), ['0', 0]);
-        await append('0', '', 'normal', 'hot');
-        assert.equal(await ack('a', warm), 1);
-        const overdue = await claim('a', 1, 1);
-        assert.deepEqual(overdue[3].slice(0, 2), ['1', 1]);
-        assert.equal(await ack('a', overdue), 1);
-        assert.equal(await ack('b', await claim('b', 2, 2)), 1);
-        assert.equal(await ack('a', await claim('a')), 1);
-        assert.equal(await command('resize', '2', '1'), 3);
-        assert.equal(await read('a'), -1);
-        assert.equal(await redis.send('EXISTS', [current, sibling]), 0);
-        for (const [entries, bytes] of [
-            ['0', '536870912'],
-            ['262144', '0'],
-        ]) {
-            await redis.send('HSET', [root, 'entries', entries, 'bytes', bytes]);
-            await assert.rejects(append('0', 'capacity', 'normal', 'rejected'));
-            assert.equal(
-                await redis.send('EXISTS', [`${root}:p:3:0`, `${root}:receipt:capacity`]),
-                0
-            );
-        }
+        await until(async () => (await stored()).includes(45), 'valid samples were blocked');
+        assert.deepEqual(await stored(), [42, 43, 44, 45]);
+        assert.equal(complete, false, 'a rejected sample was acknowledged');
     } finally {
-        await subscriber.unsubscribe().catch(() => {});
-        subscriber.close();
-        const streams = [
-            old,
-            `${root}:p:1:1`,
-            current,
-            sibling,
-            `${root}:p:2:2`,
-            `${root}:p:2:3`,
-            `${root}:p:3:0`,
-        ];
-        await redis.send('DEL', [
-            root,
-            receipt,
-            `${root}:receipt:capacity`,
-            ...revisions,
-            ...streams,
-            ...streams.map((key) => `${key}:meta`),
-            ...[1, 2, 3].map((version) => `${root}:ready:${version}`),
-            `${root}:idle`,
-        ]);
+        await accept();
+        await batch;
     }
-    console.log('PASS ingest leases, affinity, resize barriers, replay, atomic ACK and capacity');
+    assert.deepEqual(await stored(), [42, 43, 44, 666, 45]);
+    assert.equal(await latest(), '45');
+    console.log('PASS a rejected sample is retried independently without blocking valid samples');
+
+    const [record] = await source.report([{ device, values: { [point]: 46 } }]);
+    await source.report([{ device, id: record, values: { [point]: 46 } }]);
+    await source.disconnect();
+    await source.report([{ device, id: record, values: { [point]: 46 } }]);
+    assert.deepEqual(await stored(), [42, 43, 44, 666, 45, 46]);
+    console.log('PASS redelivery within and across sessions is stored once');
+
+    const late = Date.now() - 60000;
+    const [lateId] = await source.report([
+        { device, at: late, values: { [point]: 47 } },
+        { device, values: { [point]: 48 }, historyOnly: true },
+    ]);
+    assert.equal(await latest(), '46', 'late or historical samples replaced the current value');
+    const frames = await historyFrames(db, device);
+    assert.equal(frames[0].at, late);
+    assert.deepEqual(
+        frames.filter((frame) => frame.backfill).map((frame) => frame.values[point]),
+        [48]
+    );
+    assert.equal(frames.length, 8);
+    console.log('PASS late and historical samples only extend history');
+
+    // 乱序上报只能靠快照恢复，连续上报可从历史恢复；重投的接收和观测时间都可能变化。
+    const [normal] = await source.report([{ device, values: { [point]: 49 } }]);
+    await source.disconnect();
+    await source.report(
+        [record, lateId, normal].map((id) => ({ device, id, values: { [point]: 50 } }))
+    );
+    assert.equal((await stored()).length, 9);
+    assert.equal(await latest(), '49');
+
+    // 同一毫秒内有多条采集，恢复顺序必须取决于到达顺序，而不是 UUID 大小。
+    const instant = Date.now();
+    const ids: string[] = [];
+    for (let start = 0; start < 257; start += 32) {
+        const batch = Array.from({ length: Math.min(32, 257 - start) }, (_, index) => ({
+            device,
+            at: instant,
+            values: { [point]: start + index + 100 },
+        }));
+        ids.push(...(await source.report(batch)));
+    }
+    await source.disconnect();
+    await source.report(
+        [ids[1], ids[128], ids[256]].map((id) => ({ device, id, values: { [point]: 500 } }))
+    );
+    assert.equal((await stored()).length, 266);
+    assert.equal(await latest(), '356');
+    await source.report([{ device, id: ids[0], values: { [point]: 501 } }]);
+    assert.equal((await stored()).length, 267);
+    assert.equal(await latest(), '501');
+    console.log(
+        'PASS reconnect restores the exact redelivery window across rollover and late samples'
+    );
 } finally {
-    unlock?.();
-    if (blocking) await blocking;
-    await db`DELETE FROM edge_node WHERE id IN (${node},${otherNode})`;
-    await db`UPDATE device SET deleted_at=NOW() WHERE id=${slDevice}`;
-    await db`UPDATE link SET deleted_at=NOW() WHERE id=${slLink}`;
-    await db`UPDATE protocol_config SET deleted_at=NOW() WHERE id=${slModel}`;
-    await db`UPDATE device SET deleted_at=NOW() WHERE id=${device}`;
-    await db`UPDATE link SET deleted_at=NOW() WHERE id=${link}`;
-    await db`UPDATE protocol_config SET deleted_at=NOW() WHERE id=${model}`;
+    release?.();
+    await blocking?.catch(() => undefined);
+    await db.unsafe(`DROP TRIGGER IF EXISTS ${fault} ON telemetry_frame`);
+    await db.unsafe(`DROP FUNCTION IF EXISTS ${fault}()`);
+    await source.close();
+    await db`DELETE FROM telemetry_frame WHERE device_id=${device}`;
+    await db`DELETE FROM device WHERE id=${device}`;
+    await db`DELETE FROM link WHERE id=${link}`;
+    await db`DELETE FROM protocol_config WHERE id=${model}`;
     await db.close();
-    redis.close();
 }

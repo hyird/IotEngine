@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { historyFrames } from '../../fixtures/database/telemetry_frame.fixture';
 import { apiBase, databaseUrl } from '../../fixtures/integration/architecture-fixture';
 import {
     ADMIN_USER_ID,
@@ -88,10 +89,23 @@ type LivePoint = {
 async function livePoints(id: string): Promise<LivePoint[]> {
     return (await http('GET', `/v1/devices/${id}`)).elements;
 }
-const latest = async () => {
-    const [state] = await db`SELECT points FROM telemetry_state WHERE device_id=${device}`;
-    return state?.points ?? {};
-};
+type StoredPoint = { id: string; text: string; value: unknown; unit: string; quality: string };
+// 历史中每个点位的最近一次取值；text 由 PostgreSQL 直接输出，不经 JavaScript 舍入。
+async function latest(): Promise<Record<string, StoredPoint>> {
+    const rows = await db`SELECT DISTINCT ON (point->>'id') point->>'id' AS id,
+            point->>'unit' AS unit,(frame.readings -> (position-1)::int)::text AS text,
+            COALESCE(frame.quality ->> (position-1)::text,'good') AS quality
+        FROM telemetry_frame frame JOIN telemetry_layout layout ON layout.id=frame.layout_id
+        CROSS JOIN LATERAL jsonb_array_elements(layout.points) WITH ORDINALITY AS p(point,position)
+        WHERE frame.device_id=${device}
+        ORDER BY point->>'id',frame.report_time DESC,frame.received_at DESC,frame.id DESC`;
+    return Object.fromEntries(
+        rows.map((row: Omit<StoredPoint, 'value'>) => [
+            row.id,
+            { ...row, value: JSON.parse(row.text) },
+        ])
+    );
+}
 try {
     const registers = [
         { id: pressure, name: 'pressure', unit: 'kPa', address: 0 },
@@ -208,22 +222,16 @@ try {
             points[overflow]?.value === null
         );
     }, 'typed outputs were not used by storage/downstream calculations');
-    // Cast JSON numbers to text in PostgreSQL, before JavaScript can round them.
-    const [exact] = await db`SELECT points,
-        (points -> ${signed64}::text -> 'value')::text AS signed,
-        (points -> ${unsigned64}::text -> 'value')::text AS unsigned
-        FROM telemetry_frame WHERE device_id=${device} AND points ? ${derived}::text
-        ORDER BY report_time DESC,id DESC LIMIT 1`;
-    assert.equal(exact.signed, '-9223372036854775808');
-    assert.equal(exact.unsigned, '18446744073709549568');
-    assert.deepEqual(
-        [derived, average, extended, rounded, truncated, float32, chained, overflow].map(
-            (id) => exact.points[id].value
-        ),
-        [2500, 2500, 87.33, -2, -1, Math.fround(0.1), -20, null],
-        'historical frame must retain typed outputs and invalid values'
+    const exact = await latest();
+    assert.equal(exact[signed64].text, '-9223372036854775808');
+    assert.equal(exact[unsigned64].text, '18446744073709549568');
+    const typedLive = await livePoints(device);
+    assert.equal(
+        typedLive.find((point) => point.id === signed64)?.value,
+        '-9223372036854775808',
+        'the live view must not round 64-bit outputs'
     );
-    assert.equal(exact.points[overflow].quality, 'overflow');
+    assert.equal(typedLive.find((point) => point.id === overflow)?.quality, 'overflow');
     await http('PUT', `/v1/protocols/${model}`, { config });
     const configured = await livePoints(device);
     assert.equal(configured.find((point) => point.id === rounded)?.dataType, 'INT16');
@@ -233,21 +241,18 @@ try {
         const points = await latest();
         return points[derived]?.value === 2.5 && points[derived]?.unit === 'MPa';
     }, 'value/unit snapshot did not change together');
-    const histories = await db`SELECT DISTINCT points -> ${derived}::text ->> 'unit' AS unit
-        FROM telemetry_frame WHERE device_id=${device} AND points ? ${derived}::text`;
+    const histories = await db`SELECT DISTINCT point->>'unit' AS unit
+        FROM telemetry_frame frame JOIN telemetry_layout layout ON layout.id=frame.layout_id
+        CROSS JOIN LATERAL jsonb_array_elements(layout.points) AS p(point)
+        WHERE frame.device_id=${device} AND point->>'id'=${derived}`;
     assert(
         histories.some((row) => row.unit === 'kPa') && histories.some((row) => row.unit === 'MPa'),
         'history lost per-sample units'
     );
-    const [checkpoint] = await db`SELECT derived->'state' AS state, derived_due_ms
-        FROM telemetry_state WHERE device_id=${device}`;
-    assert.equal(checkpoint.state.latest[derived].value, 2.5);
-    assert.equal(checkpoint.state.latest[derived].unit, 'MPa');
-    assert.equal(checkpoint.state.windows[average].samples.at(-1).value, 2500);
-    assert(Number(checkpoint.derived_due_ms) > checkpoint.state.latest[pressure].sample_time_ms);
-    const current = (await livePoints(device)).find((point) => point.id === derived);
-    assert.equal(Number(current?.value), 2.5);
-    assert.equal(current?.unit, 'MPa');
+    await until(async () => {
+        const current = (await livePoints(device)).find((point) => point.id === derived);
+        return Number(current?.value) === 2.5 && current?.unit === 'MPa';
+    }, 'live value and unit did not follow the committed sample');
     silent = true;
     await until(async () => {
         const points = await latest();
@@ -255,16 +260,14 @@ try {
     }, 'no-sample expiration did not invalidate derived value');
     const expired = (await latest())[derived];
     assert.equal(expired.unit, '', 'invalid conditional unit was guessed');
+    await until(
+        async () =>
+            (await livePoints(device)).find((point) => point.id === derived)?.quality === 'stale',
+        'the live view did not expire the derived value'
+    );
     const stale = (await livePoints(device)).find((point) => point.id === derived);
-    assert.equal(stale?.quality, 'stale');
     assert.equal(stale?.value, '-');
     assert.equal(stale?.unit, '', 'the live view must not substitute the configured default unit');
-    const [expiration] = await db`SELECT points -> ${derived}::text AS point
-        FROM telemetry_frame WHERE device_id=${device} AND points ? ${derived}::text
-        ORDER BY report_time DESC,id DESC LIMIT 1`;
-    assert.equal(expiration.point.quality, 'stale');
-    assert.equal(expiration.point.value, null);
-    assert.equal(expiration.point.unit, '');
     const movedConfig = {
         ...config,
         pointOrder: [average, mode, derived],
@@ -339,7 +342,7 @@ try {
         'SL651 pointOrder must use function IDs and retain function element order'
     );
     console.log(
-        'PASS real Modbus -> service calculation -> checkpoint, history and live view: conditional units, averages, timer expiration and invalid quality'
+        'PASS real Modbus -> service calculation -> history and live view: conditional units, averages, timer expiration and invalid quality'
     );
 } catch (error) {
     console.error(
@@ -347,10 +350,8 @@ try {
         JSON.stringify(
             {
                 latest: await latest(),
-                history:
-                    await db`SELECT source,points::text FROM telemetry_frame WHERE device_id=${device} ORDER BY report_time DESC LIMIT 10`,
-                checkpoint:
-                    await db`SELECT derived,derived_due_ms FROM telemetry_state WHERE device_id=${device}`,
+                live: await livePoints(device),
+                history: (await historyFrames(db, device)).slice(-10),
             },
             null,
             2

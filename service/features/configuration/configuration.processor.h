@@ -8,7 +8,6 @@
 #include <limits>
 #include <map>
 #include <optional>
-#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -22,15 +21,12 @@
 #include <ruvia/redis_executor.h>
 #include <ruvia/task.h>
 
-#include "service/common/alert/alert.message.h"
 #include "service/common/configuration/configuration.message.h"
-#include "service/common/database/advisory_lock.h"
 #include "service/common/live/live.message.h"
 #include "service/common/messaging/envelope.h"
 #include "service/common/messaging/redis_scope.h"
 #include "service/common/messaging/stream.h"
 #include "service/common/security/secret_key.h"
-#include "service/common/telemetry/parsed.message.h"
 #include "service/common/types/uuid.h"
 #include "service/common/worker/identity.h"
 #include "service/features/collector/collector.processor.h"
@@ -38,7 +34,6 @@
 #include "service/features/configuration/configuration.entity.h"
 #include "service/features/configuration/configuration.types.h"
 #include "service/features/live/live.processor.h"
-#include "service/features/messaging/messaging.processor.h"
 #include "service/features/messaging/messaging.transport.h"
 #include "service/infra/redis/commands.h"
 #include "service/infra/redis/startup_barrier.h"
@@ -50,73 +45,6 @@
 #include "service/modules/protocol/protocol.tables.entity.h"
 
 namespace service::configuration {
-
-// Configuration writers take the exclusive transaction lock in database triggers.
-// Read epochs and their immutable inputs in one database-only critical section.
-template <typename Context, ruvia::db_transaction_callback Callback>
-auto lockAcquisition(Context& context, Callback apply) {
-    return db(context).in_transaction([apply = std::move(apply)](ruvia::db_transaction& transaction) mutable -> ruvia::task<ruvia::db_transaction_result_t<Callback>> {
-        // pg_transaction::advisory_lock takes an exclusive lock; readers must share this one.
-        ruvia::db_query singleton;
-        singleton.values({ ruvia::db_expr::value(1) });
-        auto lock = transaction.repository<service::edge_node::entities::AcquisitionEpochEntity>().query_builder();
-        lock.with("singleton", singleton).from_cte("singleton").select({ { "locked", ruvia::db_expr::call("pg_advisory_xact_lock_shared", { (ruvia::db_expr::value(service::message::lock::kAcquisitionConfiguration)).cast(ruvia::db_data_type::big_int) }) } });
-        (void)co_await lock.get_raw_many();
-        co_return co_await apply(transaction);
-    });
-}
-
-template <typename Database>
-ruvia::task<std::int64_t> acquisitionEpoch(Database& database, std::string_view nodeId) {
-    using Epoch = service::edge_node::entities::AcquisitionEpochEntity;
-    auto query = database.template repository<Epoch>().query_builder();
-    query.select({ Epoch::column<"epoch">().select() }).where(Epoch::column<"node_id">() == nodeId);
-    co_return (co_await query.template get_scalar<std::int64_t>()).value_or(-1);
-}
-
-// Classify the whole batch at admission, then release the epoch lock before
-// dispatch: downstream work can await Redis or a separate database transaction.
-template <typename Context>
-ruvia::task<void> fenceAcquisition(Context& context, std::vector<service::message::ParsedDeviceMessage>& messages) {
-    std::map<ruvia::uuid, std::int64_t> epochs;
-    std::vector<ruvia::uuid> nodeIds;
-    for (auto& value : messages) {
-        if (value.historyOnly || value.configurationDigest.empty()) {
-            continue;
-        }
-        if (value.configurationEpoch < 0) {
-            value.historyOnly = true;
-            continue;
-        }
-        // PostgreSQL returns canonical UUIDs even when a stream used upper-case hex.
-        const ruvia::uuid nodeId{ value.connectionId };
-        if (epochs.try_emplace(nodeId, -1).second) {
-            nodeIds.push_back(nodeId);
-        }
-    }
-    if (nodeIds.empty()) {
-        co_return;
-    }
-    co_await lockAcquisition(context, [&messages, &epochs, &nodeIds](ruvia::db_transaction& transaction) -> ruvia::task<void> {
-        using Epoch = service::edge_node::entities::AcquisitionEpochEntity;
-        const auto repository = transaction.repository<Epoch>();
-        constexpr std::size_t batchSize = 1024;
-        auto remaining = std::span<const ruvia::uuid>{ nodeIds };
-        while (!remaining.empty()) {
-            const auto batch = remaining.first((std::min)(batchSize, remaining.size()));
-            const auto rows = co_await repository.find({ .where_ = Epoch::column<"node_id">().in(batch) });
-            for (const auto& row : rows) {
-                epochs.at(ruvia::uuid{ row.template get<"node_id">() }) = row.template get<"epoch">();
-            }
-            remaining = remaining.subspan(batch.size());
-        }
-        for (auto& value : messages) {
-            if (!value.historyOnly && !value.configurationDigest.empty()) {
-                value.historyOnly = value.configurationEpoch != epochs.at(ruvia::uuid{ value.connectionId });
-            }
-        }
-    });
-}
 
 // DTU 注册包/心跳包内容 → 字节。
 std::vector<std::uint8_t> packetBytes(std::string_view mode, std::string_view content);
@@ -362,38 +290,17 @@ class ConfigurationProcessor final {
         co_return std::nullopt;
     }
 
-    // 处理一批运行配置变更流条目：按持久回执跳过已处理事件；link/device/protocol 变更重新投影运行配置，
-    // device 变更另向告警元数据变更流发布一条通知（alert 运行时消费后刷新元数据），最后写入回执。
-    // 返回是否执行了投影；回执写入后才由调用方确认（XACK/XDEL）这些条目。
+    // 重建运行配置投影；投影总是取自当前库状态，重复处理同一批变更结果不变。
     template <typename Context>
-    static ruvia::task<bool> applyRuntimeChanges(Context& context, std::string_view consumer, const std::vector<service::message::StreamMessage>& messages) {
-        const auto eventIds = service::messaging::idempotency::eventIds(messages);
-        const auto pendingIds = co_await service::messaging::idempotency::pending(context, consumer, eventIds);
-        bool projectionRequired = false;
-        bool deviceChanged = false;
-        for (const auto& message : messages) {
-            if (!service::messaging::idempotency::shouldProcess(message, pendingIds)) {
-                continue;
-            }
+    static ruvia::task<bool> applyRuntimeChanges(Context& context, const std::vector<service::message::StreamMessage>& messages) {
+        const bool changed = std::ranges::any_of(messages, [](const auto& message) {
             const auto aggregate = message.get("aggregate");
-            projectionRequired = projectionRequired || aggregate == "link" || aggregate == "device" || aggregate == "protocol";
-            deviceChanged = deviceChanged || aggregate == "device";
-        }
-        if (projectionRequired) {
+            return aggregate == "link" || aggregate == "device" || aggregate == "protocol";
+        });
+        if (changed) {
             (void)co_await project(context, true);
         }
-        if (deviceChanged) {
-            const std::vector<service::message::StreamField> fields{ { "aggregate", "device" } };
-            (void)co_await service::infra::redis::appendStreamEntry(
-                redis(context),
-                context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels,
-                service::message::alert::kMetadataChangesStream,
-                fields,
-                10000
-            );
-        }
-        co_await service::messaging::idempotency::markProcessed(context, consumer, eventIds);
-        co_return projectionRequired;
+        co_return changed;
     }
 };
 

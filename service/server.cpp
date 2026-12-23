@@ -193,13 +193,15 @@ void startApplication(ruvia::application& app, ApplicationComponents& components
     }
 
     auto& supervisor = components.lifecycle;
-    supervisor.add({ .name = "prepare-workers", .start = [workers = std::move(workers), &components] {
+    const auto router = service::assembly::telemetryRouter(components.workers);
+    supervisor.add({ .name = "prepare-workers", .start = [workers = std::move(workers), router, &components] {
                         service::assembly::prepareServiceWorkers(
                             components.workers,
                             workers,
                             components.instanceId,
                             service::message::RedisChannelScope{ components.collectorRedis.database_ },
-                            components.firmwareDirectory
+                            components.firmwareDirectory,
+                            router
                         );
                     },
                      // Preparation registers cancellation directly with each Web Worker.
@@ -218,12 +220,20 @@ void startApplication(ruvia::application& app, ApplicationComponents& components
                          } });
         dependencies.push_back("gb28181-sdk");
     }
-    supervisor.add({ .name = "collector", .dependencies = std::move(dependencies), .start = [&components] {
+    // 采集端把样本交给 Service Worker 落库：后启动、先停止，停止时归属方仍能完成提交。
+    supervisor.add({ .name = "service-workers", .dependencies = std::move(dependencies), .start = [&components] {
+                        service::assembly::startServiceWorkers(components.workers);
+                    },
+                     .stop = [&components] {
+                         service::assembly::stopServiceWorkers(components.workers);
+                     } });
+    supervisor.add({ .name = "collector", .dependencies = { "service-workers" }, .start = [router, &components] {
                         components.collectorWorkers.start(
                             components.collectorRedis,
                             components.budget.collector,
                             components.gb28181,
-                            components.instanceId
+                            components.instanceId,
+                            router
                         );
                         try {
                             service::assembly::setCollectorStatus(components.workers, service::observability::ComponentState::Ready);
@@ -233,15 +243,12 @@ void startApplication(ruvia::application& app, ApplicationComponents& components
                             throw;
                         }
                     },
-                     .stop = [&components] {
+                     .stop = [router, &components] {
                          components.collectorWorkers.stop();
+                         if (!router->drain(std::chrono::seconds(5))) {
+                             LOG_WARN << "telemetry still pending at shutdown was not committed";
+                         }
                          service::assembly::setCollectorStatus(components.workers, service::observability::ComponentState::Stopped);
-                     } });
-    supervisor.add({ .name = "service-workers", .dependencies = { "collector" }, .start = [&components] {
-                        service::assembly::startServiceWorkers(components.workers);
-                    },
-                     .stop = [&components] {
-                         service::assembly::stopServiceWorkers(components.workers);
                      } });
     supervisor.start();
 }

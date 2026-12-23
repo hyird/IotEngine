@@ -18,7 +18,7 @@
 #include "service/common/command/command.message.h"
 #include "service/common/types/uuid.h"
 #include "service/features/command/command_events.h"
-#include "service/features/live/live.processor.h"
+#include "service/infra/database/commit.h"
 #include "service/modules/command/command.tables.entity.h"
 
 namespace service::command {
@@ -151,11 +151,12 @@ ruvia::task<void> ResultProjector::project(ruvia::web_worker_context& context, s
     if (!incoming) {
         co_return;
     }
-    const bool changed = co_await db(context).in_transaction([&context, &incoming, messages](ruvia::db_transaction& transaction) -> ruvia::task<bool> {
+    co_await db(context).in_transaction([&context, &incoming, messages](ruvia::db_transaction& transaction) -> ruvia::task<void> {
+        (void)co_await transaction.query(infra::database::kDeferFlush);
         auto outcomeBuilder = resultUpdate(transaction, *incoming);
         auto updated = co_await outcomeBuilder.get_scalars<std::int64_t>();
         if (updated.empty()) {
-            co_return false;
+            co_return;
         }
         // RETURNING 不保证顺序，按每条命令首个匹配回执的顺序分配事件 ID。
         std::ranges::sort(updated);
@@ -165,11 +166,8 @@ ruvia::task<void> ResultProjector::project(ruvia::web_worker_context& context, s
             ids.push_back(messages[static_cast<std::size_t>(index)].get("command_id"));
         }
         co_await appendUpdatedEvents(transaction, context.worker_state<common::UuidV7State>(), ids);
-        co_return true;
     });
-    if (changed) {
-        co_await service::live::notifyOutboxIfWorker(context);
-    }
+    co_await infra::database::flushCommitted(db(context));
 }
 
 } // namespace service::command

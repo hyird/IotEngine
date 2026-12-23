@@ -77,20 +77,18 @@
 #include "service/features/command/dispatch/command_dispatcher.h"
 #include "service/features/command/result/result_projector.h"
 #include "service/features/configuration/configuration.processor.h"
-#include "service/features/edge/acquisition/acquisition.processor.h"
-#include "service/features/edge/acquisition/acquisition.protocol.h"
 #include "service/features/edge/edge.protocol.h"
-#include "service/features/edge/metadata/metadata.types.h"
 #include "service/features/edge/session/session.processor.h"
 #include "service/features/edge/stream.protocol.h"
+#include "service/features/ingest/ingest.processor.h"
 #include "service/features/messaging/messaging.transport.h"
-#include "service/features/open_access/event_publisher.h"
 #include "service/features/packet_log/packet_log.transport.h"
 #include "service/features/telemetry/latest/latest.processor.h"
 #include "service/infra/logging/log.h"
 #include "service/infra/redis/commands.h"
 #include "service/infra/redis/streams.h"
 #include "service/infra/worker/uuid_v7.h"
+#include "service/infra/worker/wake.h"
 #include "service/utils/hex.h"
 #include "service/utils/number.h"
 
@@ -1121,12 +1119,15 @@ void testSl651MultiPacketImages() {
     require(parsed.valuesJson.find("\"is_multi_packet\":true") != std::string::npos && parsed.valuesJson.find("\"total_packets\":3") != std::string::npos, "SL651 image storage omitted multi-packet metadata");
     const std::vector<std::vector<std::uint8_t>> expectedRaw{ firstFrame, secondFrame, thirdFrame };
     require(parsed.rawPayloads == expectedRaw, "SL651 multi-packet raw frames were not stored in sequence order");
-    auto published = parsed;
-    published.messageId = "019f91c9-4087-7e6c-88c0-c431b0dc15d8";
-    const auto streamFields = service::message::parsedFields(published);
-    service::message::StreamMessage streamMessage{ .id = "1-0", .fields = streamFields };
-    const auto roundTrip = service::message::parsedFrom(streamMessage);
-    require(roundTrip.rawPayloads == expectedRaw && streamMessage.get("raw_payload_hex") == service::message::rawPayloadsJson(expectedRaw), "parsed Redis message did not preserve the ordered HEX payload array");
+    const auto imageId = parsed.acquisitionId;
+    (void)engine.disconnected("sl-image-connection", "remote_closed");
+    (void)engine.connected({ .connectionId = "sl-image-connection", .linkId = "sl-image-link", .sessionEpoch = 2 });
+    packet.messageId = "sl-image-retransmission";
+    for (const auto& part : expectedRaw) {
+        packet.payload = part;
+        actions = engine.consume(packet);
+    }
+    require(first(actions, collector::ProtocolActionKind::PublishParsed).parsed.acquisitionId == imageId, "SL651 assembly order or reconnect changed the image identity");
 
     const auto oldFirst = slMultiFrame(0x36, 2, 1, { 0x00, 0x01, 0x24, 0x01 });
     packet.payload = oldFirst;
@@ -1237,18 +1238,35 @@ void testSl651CommunicationModes() {
         const auto queryToken = first(actions, collector::ProtocolActionKind::ScheduleDeadline).deadlineToken;
         packet.payload = refreshCrc(slFrame(0x37, { 0, 2, 0x24, 1, 2, 3, 4, 6 }), 0x17);
         actions = engine.consume(packet);
-        actions = engine.parsedPublished("modes", first(actions, collector::ProtocolActionKind::PublishParsed).publicationToken);
+        const auto intermediate = first(actions, collector::ProtocolActionKind::PublishParsed);
+        require(ruvia::uuid::try_parse(intermediate.parsed.acquisitionId).has_value(), "SL651 query response did not have a valid acquisition UUID");
+        require(first(actions, collector::ProtocolActionKind::CancelDeadline).deadlineToken == queryToken && engine.deadline("modes", queryToken).empty(), "SL651 retried a valid ETB while waiting for commit");
+        require(!has(actions, collector::ProtocolActionKind::Send) && !has(actions, collector::ProtocolActionKind::CompleteCommand) && !has(actions, collector::ProtocolActionKind::ScheduleDeadline), "SL651 advanced a query before committing its ETB");
+        actions = engine.parsedPublished("modes", intermediate.publicationToken);
         require(!has(actions, collector::ProtocolActionKind::CompleteCommand), "intermediate ETB completed query");
         const auto& ack = first(actions, collector::ProtocolActionKind::Send).bytes;
         require(ack[ack.size() - 3] == 6 && ack[15] == 2, "intermediate query response did not receive ACK");
         require(engine.deadline("modes", queryToken).empty(), "stale query timer retransmitted");
+        const auto continuation = first(actions, collector::ProtocolActionKind::ScheduleDeadline).deadlineToken;
+        packet.messageId = "repeated-intermediate";
+        actions = engine.consume(packet);
+        const auto& replay = first(actions, collector::ProtocolActionKind::PublishParsed);
+        require(replay.parsed.acquisitionId == intermediate.parsed.acquisitionId && !has(actions, collector::ProtocolActionKind::CancelDeadline), "repeated ETB changed identity or cancelled the continuation");
+        actions = engine.parsedPublished("modes", replay.publicationToken);
+        require(has(actions, collector::ProtocolActionKind::Send) && !has(actions, collector::ProtocolActionKind::CompleteCommand), "repeated ETB did not receive only an ACK");
         packet.payload = slFrame(0x37, { 0, 3, 0x24, 1, 2, 3, 4, 7 });
         actions = engine.consume(packet);
-        actions = engine.parsedPublished("modes", first(actions, collector::ProtocolActionKind::PublishParsed).publicationToken);
+        const auto final = first(actions, collector::ProtocolActionKind::PublishParsed);
+        require(ruvia::uuid::try_parse(final.parsed.acquisitionId).has_value() && final.parsed.acquisitionId != intermediate.parsed.acquisitionId, "SL651 deduplicated different responses of one query");
+        require(first(actions, collector::ProtocolActionKind::CancelDeadline).deadlineToken == continuation && engine.deadline("modes", continuation).empty(), "SL651 retried after receiving the final response");
+        require(!has(actions, collector::ProtocolActionKind::Send) && !has(actions, collector::ProtocolActionKind::CompleteCommand) && has(execute("busy"), collector::ProtocolActionKind::FailCommand), "SL651 ended a query before committing its final response");
+        actions = engine.parsedPublished("modes", final.publicationToken);
         require(first(actions, collector::ProtocolActionKind::CompleteCommand).commandId == "query", "final query response did not complete original command");
         actions = execute("next-query");
         const auto initialToken = first(actions, collector::ProtocolActionKind::ScheduleDeadline).deadlineToken;
+        packet.messageId = "repeated-final";
         actions = engine.consume(packet);
+        require(first(actions, collector::ProtocolActionKind::PublishParsed).parsed.acquisitionId == final.parsed.acquisitionId && !has(actions, collector::ProtocolActionKind::CancelDeadline), "replayed final response changed identity or cancelled a newer query");
         actions = engine.parsedPublished("modes", first(actions, collector::ProtocolActionKind::PublishParsed).publicationToken);
         require(first(actions, collector::ProtocolActionKind::CompleteCommand).commandId == "query", "duplicate final response completed a newer query");
         auto token = initialToken;
@@ -1285,6 +1303,27 @@ void testSl651CommunicationModes() {
             missingToken = first(actions, collector::ProtocolActionKind::ScheduleDeadline).deadlineToken;
         }
         require(!has(engine.deadline("modes", missingToken), collector::ProtocolActionKind::Send), "M3 exceeded two missing-packet retries");
+
+        (void)engine.disconnected("modes", "remote_closed");
+        (void)engine.connected({ .connectionId = "modes", .linkId = "modes", .sessionEpoch = 2 });
+        packet.messageId = "after-reconnect";
+        packet.payload = slFrame(0x37, { 0, 3, 0x24, 1, 2, 3, 4, 7 });
+        actions = engine.consume(packet);
+        require(first(actions, collector::ProtocolActionKind::PublishParsed).parsed.acquisitionId == final.parsed.acquisitionId, "reconnected station duplicated a committed query response");
+        (void)engine.parsedPublished("modes", first(actions, collector::ProtocolActionKind::PublishParsed).publicationToken);
+        actions = execute("pipelined");
+        const auto pipelinedDeadline = first(actions, collector::ProtocolActionKind::ScheduleDeadline).deadlineToken;
+        packet.payload = refreshCrc(slFrame(0x37, { 0, 4, 0x24, 1, 2, 3, 4, 8, 0x01 }), 0x17);
+        actions = engine.consume(packet);
+        const auto earlier = first(actions, collector::ProtocolActionKind::PublishParsed);
+        packet.payload = slFrame(0x37, { 0, 4, 0x24, 1, 2, 3, 4, 8, 0x02 });
+        actions = engine.consume(packet);
+        const auto later = first(actions, collector::ProtocolActionKind::PublishParsed);
+        require(earlier.parsed.acquisitionId != later.parsed.acquisitionId && engine.deadline("modes", pipelinedDeadline).empty(), "different SL651 bodies shared one identity or a pending retry");
+        actions = engine.parsedPublished("modes", earlier.publicationToken);
+        require(has(actions, collector::ProtocolActionKind::Send) && !has(actions, collector::ProtocolActionKind::ScheduleDeadline), "committed ETB rearmed a deadline despite an already received final response");
+        actions = engine.disconnected("modes", "publication_rejected");
+        require(first(actions, collector::ProtocolActionKind::FailCommand).commandId == "pipelined" && engine.parsedPublished("modes", later.publicationToken).empty(), "rejected SL651 response survived disconnect");
     }
     collector::ElementDefinition numeric{ .name = "signed", .encoding = "BCD", .length = 3, .digits = 2 };
     collector::command::validateValue(numeric, "-12.34");
@@ -2167,6 +2206,29 @@ void testSessionDeadlines() {
     fixture.io.run_for(std::chrono::milliseconds(100));
     require(std::ranges::count(events, "live1") == 2 && events.size() == 2, "cancel, disconnect or a reentrant deadline lost the current generation");
     require(fixture.scheduler.size() == 0, "consumed or replaced deadlines retained callbacks");
+
+    // 目标信箱吃紧只影响新一轮采集；同一连接的应答超时和其他归属方的轮询仍正常触发。
+    service::infra::WakeLatch wake(worker);
+    const auto busy = std::make_shared<service::telemetry::Inbox>();
+    const service::telemetry::Router router({ busy, std::make_shared<service::telemetry::Inbox>() });
+    const auto deferBusy = router.pollGate("00000000-0000-7000-8000-000000000002");
+    const auto deferIdle = router.pollGate("00000000-0000-7000-8000-000000000001");
+    busy->open(worker, wake);
+    service::message::ParsedDeviceMessage sample;
+    sample.valuesJson.resize(service::telemetry::Inbox::kPollBytes * 3 / 4);
+    require(busy->push(sample, {}), "could not enqueue the in-flight poll");
+    deadlines.schedule("live", 2, overdue, deferBusy);
+    deadlines.schedule("live", 3, overdue);
+    deadlines.schedule("live", 4, overdue, deferIdle);
+    deadlines.schedule("closed", 5, overdue, deferBusy);
+    fixture.io.run_for(std::chrono::milliseconds(100));
+    require(events.size() == 4 && events[2] == "live3" && events[3] == "live4" && busy->deferred() == 2, "backpressure delayed a timeout or unrelated poll");
+    deadlines.disconnect("closed");
+    const auto held = busy->take(1);
+    busy->release(held.front().bytes());
+    fixture.io.run_for(std::chrono::milliseconds(1200));
+    require(events.size() == 5 && events.back() == "live2" && fixture.scheduler.size() == 0, "a deferred poll was lost, duplicated or delivered after disconnect");
+    busy->close();
     deadlines.schedule("live", 6, overdue);
     deadlines.stop();
     deadlines.schedule("late", 7, overdue);
@@ -2281,9 +2343,72 @@ ruvia::task<void> verifyConnectionLanes(ruvia::event_loop_ref loop) {
     require(scheduler.size() == 1, "a stale callback consumed a replacement deadline");
 }
 
+// 一个 Worker 的真实会话、TCP 与归属信箱；归属方由用例扮演，可以任意推迟提交。
+class SessionFixture final {
+  public:
+    SessionFixture(const ruvia::redis_executor& redis, ruvia::event_loop_ref loop)
+        : worker_(loop.worker()), closed(worker_), scheduler(loop), wake(worker_), scope_(worker_),
+          tcp_(uuid_, ruvia::asio_context(loop), scheduler.borrowTcpDeadlines(), 0, 1, [this](auto info) {
+              sessions_->connected(std::move(info));
+          },
+               [this](auto packet) {
+                   sessions_->received(std::move(packet));
+               },
+               [this](std::string id, std::string reason) {
+                   closeReason = reason;
+                   sessions_->disconnected(std::move(id), std::move(reason));
+                   closed.notify();
+               },
+               {}),
+          leases_(redis, identity, scheduler, scope_, {}) {
+        inbox->open(worker_, wake);
+        sessions_.emplace(redis, std::make_shared<const service::telemetry::Router>(std::vector{ inbox }), uuid_, identity, incarnation_, "group", "consumer", worker_, scheduler, tcp_, leases_);
+    }
+
+    void start(collector::RuntimeSnapshot snapshot) { sessions_->initialize(collector::makeRuntimeSnapshot(std::move(snapshot))); }
+
+    ruvia::task<void> waitForSamples(std::size_t count) {
+        inbox->demand(count);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (inbox->backlog().samples < count && std::chrono::steady_clock::now() < deadline) {
+            (void)co_await wake.wait({ .timeout_ = std::chrono::milliseconds(100) });
+        }
+    }
+
+    ruvia::task<void> stop() {
+        leases_.stop();
+        tcp_.stop();
+        sessions_->stop();
+        co_await sessions_->join();
+        co_await scope_.join();
+        co_await sessions_->releaseRoutes();
+        inbox->close();
+        scheduler.stop();
+    }
+
+  private:
+    const ruvia::worker_ref worker_;
+
+  public:
+    const service::common::WorkerIdentity identity{ "instance", 0, 1, kChannels };
+    ruvia::worker_signal closed;
+    std::string closeReason;
+    collector::DeadlineScheduler scheduler;
+    service::infra::WakeLatch wake;
+    std::shared_ptr<service::telemetry::Inbox> inbox = std::make_shared<service::telemetry::Inbox>();
+
+  private:
+    const std::string incarnation_ = "session-worker";
+    service::common::UuidV7State uuid_;
+    ruvia::task_group scope_;
+    std::optional<collector::SessionRuntime> sessions_;
+    collector::TcpTransport tcp_;
+    collector::TargetLeaseManager leases_;
+};
+
+// 轮询不等待提交：归属方一直不取样本，后续设备仍须按时查询，连接保持。
 ruvia::task<void> verifyPollAdvance(const ruvia::redis_executor& redis, ruvia::event_loop_ref loop) {
     using namespace std::chrono_literals;
-    const auto worker = loop.worker();
     auto& io = ruvia::asio_context(loop);
     asio::ip::tcp::acceptor server(io, { asio::ip::make_address("127.0.0.1"), 0 });
     asio::ip::tcp::socket peer(io);
@@ -2291,49 +2416,27 @@ ruvia::task<void> verifyPollAdvance(const ruvia::redis_executor& redis, ruvia::e
     auto& link = snapshot.links.front();
     link.targets.resize(1);
     link.targets.front().port = server.local_endpoint().port();
+    snapshot.devices.front().id = "00000000-0000-7000-8000-00000000000a";
+    snapshot.devices.back().id = "00000000-0000-7000-8000-00000000000b";
     snapshot.devices.back().slaveId = 2;
     for (auto& device : snapshot.devices) {
         device.targetId = link.targets.front().id;
         device.readInterval = 60;
         device.elements.push_back({ .id = "point", .dataType = "UINT16", .registerType = "HOLDING_REGISTER", .quantity = 1 });
     }
-
-    const service::common::WorkerIdentity identity{ "instance", 0, 1, kChannels };
-    (void)co_await redis.set(service::message::collector::linkOwnerKey(link.id), identity.instanceId);
-    // 故意让首个提交失败。第二台设备必须已经收到查询，且旧会话随后必须明确失败。
-    (void)co_await redis.set(service::message::telemetry::kJournal, "wrong-type");
+    SessionFixture fixture(redis, loop);
+    (void)co_await redis.set(service::message::collector::linkOwnerKey(link.id), fixture.identity.instanceId);
     auto events = redis.subscription();
     const auto debugChannel = service::message::live::channel(kChannels, service::message::live::topic::kPacketDebug);
     co_await subscribeConfirmed(events, debugChannel);
 
-    service::common::UuidV7State uuid;
-    ruvia::task_group scope(worker);
-    collector::DeadlineScheduler scheduler(loop);
-    ruvia::worker_signal ready(worker), closed(worker);
-    std::string closeReason;
-    std::optional<collector::SessionRuntime> sessions;
-    collector::TcpTransport tcp(uuid, io, scheduler.borrowTcpDeadlines(), 0, 1, [&sessions](auto info) {
-        sessions->connected(std::move(info));
-    },
-                                [&sessions](auto packet) {
-                                    sessions->received(std::move(packet));
-                                },
-                                [&sessions, &closed, &closeReason](std::string id, std::string reason) {
-                                    closeReason = reason;
-                                    sessions->disconnected(std::move(id), std::move(reason));
-                                    closed.notify();
-                                },
-                                {});
-    collector::TargetLeaseManager leases(redis, identity, scheduler, scope, {});
-    const std::string incarnation = "poll-worker";
-    sessions.emplace(redis, uuid, identity, incarnation, "group", "consumer", worker, scope, scheduler, tcp, leases);
+    ruvia::worker_signal ready(loop.worker());
     bool expired = false;
-    const auto timeout = scheduler.scheduleAfter(3s, [&expired, &server, &peer, &closed] {
+    const auto timeout = fixture.scheduler.scheduleAfter(3s, [&expired, &server, &peer] {
         expired = true;
         std::error_code ignored;
         server.close(ignored);
         peer.close(ignored);
-        closed.notify();
     });
     std::error_code ioError;
     const auto completed = [&ready, &ioError](std::error_code error, std::size_t = 0) {
@@ -2341,45 +2444,126 @@ ruvia::task<void> verifyPollAdvance(const ruvia::redis_executor& redis, ruvia::e
         ready.notify();
     };
     server.async_accept(peer, completed);
-    sessions->initialize(collector::makeRuntimeSnapshot(std::move(snapshot)));
+    fixture.start(std::move(snapshot));
     co_await ready.wait();
-    std::array<std::uint8_t, 12> request{};
-    if (!ioError) {
+    std::vector<int> units;
+    while (!ioError && units.size() < 2) {
+        std::array<std::uint8_t, 12> request{};
         asio::async_read(peer, asio::buffer(request), completed);
         co_await ready.wait();
-    }
-    const auto firstUnit = request[6];
-    if (!ioError && request[7] == 3) {
+        if (ioError) {
+            break;
+        }
+        units.push_back(request[6]);
         const auto response = modbusReadResponseForRequest(request, true);
         asio::async_write(peer, asio::buffer(response), completed);
         co_await ready.wait();
-        if (!ioError) {
-            asio::async_read(peer, asio::buffer(request), completed);
-            co_await ready.wait();
-        }
     }
-    if (!ioError && !expired) {
-        co_await closed.wait();
-    }
-    scheduler.cancel(timeout);
-    leases.stop();
-    tcp.stop();
-    sessions->stop();
-    co_await sessions->join();
-    co_await scope.join();
-    co_await sessions->releaseRoutes();
-    scheduler.stop();
-    require(!expired && !ioError && firstUnit == 1 && request[6] == 2 && request[7] == 3, "Modbus did not advance the next poll before Redis rejected the first");
-    require(closeReason == "poll_publication_failed", "failed deferred publication did not stop the affected connection");
+    co_await fixture.waitForSamples(2);
+    const auto samples = fixture.inbox->take(10);
+    fixture.scheduler.cancel(timeout);
+    const auto closeReason = fixture.closeReason;
+    co_await fixture.stop();
+    require(!expired && !ioError && units == std::vector<int>{ 1, 2 }, "Modbus waited for a commit before the next poll");
+    require(samples.size() == 2 && samples[0].sample.deviceId.ends_with('a') && samples[1].sample.deviceId.ends_with('b') && !samples[0].awaited() && !samples[1].awaited(), "polls did not reach their owner in order or wait for a receipt");
+    require(closeReason.empty(), "a stalled owner closed a polling connection");
+    // 未开启调试的链路不产生调试消息。
     (void)co_await redis.publish(debugChannel, "barrier");
     co_await expectPubSub(events, debugChannel, "barrier");
-    (void)co_await redisCommand(redis, { "DEL", service::message::telemetry::kJournal });
+}
+
+// SL651 上报提交后才确认：等待期间继续接收，确认按到达顺序，拒绝时不确认并断开。
+ruvia::task<void> verifyCommitAcknowledgement(const ruvia::redis_executor& redis, ruvia::event_loop_ref loop) {
+    using namespace std::chrono_literals;
+    auto& io = ruvia::asio_context(loop);
+    asio::ip::tcp::acceptor probe(io, { asio::ip::make_address("127.0.0.1"), 0 });
+    const auto endpoint = probe.local_endpoint();
+    probe.close();
+    collector::RuntimeSnapshot snapshot;
+    snapshot.links.push_back({ .id = "sl-commit-link", .mode = "TCP Server", .protocol = "SL651", .ip = "127.0.0.1", .port = endpoint.port(), .status = "enabled" });
+    collector::DeviceDefinition device;
+    device.id = "00000000-0000-7000-8000-00000000000c";
+    device.code = "0000000001";
+    device.linkId = "sl-commit-link";
+    device.protocol = "SL651";
+    device.sl651ResponseMode = "M2";
+    device.elements.push_back({ .id = "water", .name = "Water", .functionCode = "32", .guideHex = "3912", .encoding = "BCD", .length = 2, .digits = 2 });
+    snapshot.devices.push_back(std::move(device));
+
+    SessionFixture fixture(redis, loop);
+    (void)co_await redis.set(service::message::collector::linkOwnerKey("sl-commit-link"), fixture.identity.instanceId);
+    fixture.start(std::move(snapshot));
+    asio::ip::tcp::socket peer(io);
+    ruvia::worker_signal ready(loop.worker());
+    bool expired = false;
+    const auto timeout = fixture.scheduler.scheduleAfter(5s, [&expired, &peer, &fixture] {
+        expired = true;
+        std::error_code ignored;
+        peer.close(ignored);
+        fixture.closed.notify();
+    });
+    std::error_code ioError;
+    const auto completed = [&ready, &ioError](std::error_code error, std::size_t = 0) {
+        ioError = error;
+        ready.notify();
+    };
+    peer.async_connect(endpoint, completed);
+    co_await ready.wait();
+    const auto send = [&](std::uint8_t serial) -> ruvia::task<void> {
+        const auto report = slFrame(0x32, { 0x00, serial, 0x24, 0x01, 0x02, 0x03, 0x04, serial, 0x39, 0x12, 0x12, 0x34 });
+        asio::async_write(peer, asio::buffer(report), completed);
+        co_await ready.wait();
+    };
+    const auto acknowledgement = [&]() -> ruvia::task<int> {
+        std::vector<std::uint8_t> frame(14);
+        asio::async_read(peer, asio::buffer(frame), completed);
+        co_await ready.wait();
+        if (ioError) {
+            co_return -1;
+        }
+        std::vector<std::uint8_t> rest((static_cast<std::size_t>(frame[11] & 0x0FU) << 8U | frame[12]) + 3);
+        asio::async_read(peer, asio::buffer(rest), completed);
+        co_await ready.wait();
+        co_return ioError ? -1 : rest[1];
+    };
+    if (!ioError) {
+        co_await send(1);
+        co_await send(2);
+    }
+    co_await fixture.waitForSamples(2);
+    auto samples = fixture.inbox->take(10);
+    const bool received = samples.size() == 2 && samples[0].awaited() && samples[1].awaited() && samples[0].sample.deduplicate;
+    const bool early = !ioError && peer.available(ioError) != 0;
+    std::vector<int> acknowledged;
+    std::size_t rejectedSamples = 0;
+    if (received && !ioError) {
+        // 后到的先提交，也要等先到的一起按序确认。
+        samples[1].settle(true);
+        samples[0].settle(true);
+        acknowledged.push_back(co_await acknowledgement());
+        acknowledged.push_back(co_await acknowledgement());
+        co_await send(3);
+        co_await fixture.waitForSamples(1);
+        // 归属方丢弃样本，未结算即按拒绝。
+        rejectedSamples = fixture.inbox->take(10).size();
+        co_await fixture.closed.wait();
+        acknowledged.push_back(co_await acknowledgement());
+    }
+    fixture.scheduler.cancel(timeout);
+    const auto closeReason = fixture.closeReason;
+    samples.clear();
+    co_await fixture.stop();
+    require(!expired && received, "a pending commit blocked the reports that follow it");
+    require(!early, "a report was acknowledged before its commit");
+    require(acknowledged == std::vector<int>{ 1, 2, -1 }, "acknowledgements are out of order or a rejected report was acknowledged");
+    require(rejectedSamples == 1 && closeReason == "publication_rejected", "a rejected report did not close its connection for retransmission");
 }
 
 void testCollectorRuntimeOwners() {
     runRedisTest([](const ruvia::redis_executor& redis, ruvia::event_loop_ref loop) -> ruvia::task<void> {
         co_await verifyConnectionLanes(loop);
         co_await verifyPollAdvance(redis, loop);
+        co_await verifyCommitAcknowledgement(redis, loop);
         const auto worker = loop.worker();
         {
             ruvia::task_group scope(worker);
@@ -3019,10 +3203,7 @@ void testRealtimeProjectionContract() {
             service::message::controlStream(worker, instance),
             service::message::deadLetterStream(worker, instance),
             service::message::worker_metrics::snapshotId(worker, instance),
-            service::edge::dispatch::stream(worker, instance),
-            service::edge::projector_stream::stream(worker, instance),
-            service::edge::projector_stream::leaseKey(worker, instance),
-            service::edge::projector_stream::ownerToken(worker, instance)
+            service::edge::dispatch::stream(worker, instance)
         };
     };
     const auto keys = scopedKeys(2, "process-a");
@@ -3033,10 +3214,7 @@ void testRealtimeProjectionContract() {
         "iot:channel:control:worker:process-a:2",
         "iot:channel:dead-letter:worker:process-a:2",
         "process-a:worker:2",
-        "iot:v2:edge:dispatch:process-a:2",
-        "iot:v3:edge:projector:process-a:2",
-        "iot:v3:edge:projector:lease:process-a:2",
-        "process-a:2"
+        "iot:v2:edge:dispatch:process-a:2"
     };
     require(keys == expected, "explicit process identity changed persisted message keys");
     const auto otherWorker = scopedKeys(3, "process-a");
@@ -3069,8 +3247,11 @@ void testRealtimeProjectionContract() {
 void testBooleanPointValueContract() {
     namespace telemetry = service::message::telemetry;
     require(telemetry::canonicalPointText("true", "BOOL") == "1" && telemetry::canonicalPointText("false", "BOOL") == "0" && telemetry::canonicalPointText("1", "BOOL") == "1" && telemetry::canonicalPointText("0", "BOOL") == "0", "BOOL point text is not canonicalized to 0/1");
-    require(telemetry::canonicalPointJson("true", "BOOL") == "1" && telemetry::canonicalPointJson("false", "BOOL") == "0" && telemetry::canonicalPointJson("\"true\"", "BOOL") == "\"1\"" && telemetry::canonicalPointJson("\"false\"", "BOOL") == "\"0\"", "BOOL point JSON is not canonicalized to 0/1");
-    require(telemetry::canonicalPointText("true", "STRING") == "true" && telemetry::canonicalPointJson("true", "STRING") == "true", "non-BOOL point values were rewritten");
+    const auto json = [](std::string_view value, std::string_view type) {
+        return telemetry::canonicalPointValue(ruvia::json_value::parse(value).value(), type).take_string();
+    };
+    require(json("true", "BOOL") == "1" && json("false", "BOOL") == "0" && json("\"true\"", "BOOL") == "\"1\"" && json("\"false\"", "BOOL") == "\"0\"", "BOOL point JSON is not canonicalized to 0/1");
+    require(telemetry::canonicalPointText("true", "STRING") == "true" && json("true", "STRING") == "true", "non-BOOL point values were rewritten");
 }
 
 void testFreshnessDeadlineWait() {
@@ -3098,13 +3279,15 @@ void testEventPublicationNotifiesConsumers() {
         const auto inputChannel = service::message::consumer::inputChannel(kChannels, stream);
         auto input = redis.subscription();
         co_await subscribeConfirmed(input, inputChannel);
-        const auto script = co_await redis.script_load(service::messaging::stream::kPublishEventScript);
+        const auto publish = [&redis](std::string_view payload) {
+            return service::message::access::stream::encodeEventPublication(kChannels, "event-atomic", "telemetry", "device-atomic", "CODE", 1234, payload, [&redis](const auto& keys, const auto& args) {
+                return redis.eval_script(service::messaging::stream::publishEventScript(), keys, args);
+            });
+        };
         constexpr std::string_view data{ R"({"source":"telemetry","raw":"a\u0000b"})" };
-        auto pipeline = redis.pipeline();
-        service::access::event::queue(pipeline, kChannels, script, "event-atomic", "telemetry", "device-atomic", "CODE", 1234, data);
-        const auto replies = co_await std::move(pipeline).exec();
-        require(replies.size() == 1 && replies.front().is_string(), "event publication did not persist its entry");
-        const auto id = replies.front().string();
+        const auto published = co_await publish(data);
+        require(published.is_string(), "event publication did not persist its entry");
+        const auto id = published.string();
         co_await expectPubSub(input, inputChannel, id);
         co_await service::infra::redis::ensureGroup(redis, stream, "event-delivery");
         const ruvia::redis_stream_read_view reads[]{ { .stream_ = stream, .id_ = ">" } };
@@ -3119,9 +3302,7 @@ void testEventPublicationNotifiesConsumers() {
             return match == fields.end() ? std::string_view{} : match->value();
         };
         require(event.id() == id && fieldValue("event_id") == "event-atomic" && fieldValue("device_id") == "device-atomic" && fieldValue("data_json") == data, "persisted event identity or JSON changed before delivery");
-        auto replay = redis.pipeline();
-        service::access::event::queue(replay, kChannels, script, "event-atomic", "telemetry", "device-atomic", "CODE", 1234, data);
-        (void)co_await std::move(replay).exec();
+        (void)co_await publish(data);
         (void)co_await redis.publish(inputChannel, "event-barrier");
         co_await expectPubSub(input, inputChannel, "event-barrier");
         require(redisInteger(co_await redisCommand(redis, { "XLEN", stream })) == 1, "idempotent replay duplicated an event");
@@ -4000,457 +4181,6 @@ void testTcpCloseDuringPendingWrite() {
     fixture.stop();
 }
 
-void testEdgeRawAcquisitionContract() {
-    using Raw = service::edge::acquisition::RawAcquisition;
-    namespace pb = service::edge::pb;
-    collector::DeviceDefinition device;
-    device.id = "device";
-    device.code = "000000000001";
-    device.linkId = "link";
-    device.protocol = "Modbus";
-    device.modbusMode = "TCP";
-    device.slaveId = 1;
-    device.elements.push_back({ .id = "point", .name = "Value", .dataType = "UINT16", .byteOrder = "BIG_ENDIAN", .registerType = "HOLDING_REGISTER", .address = 100, .quantity = 1, .decimals = -1, .area = "D", .size = 2 });
-    pb::TelemetryRecord record;
-    record.set_record_id(std::string(16, 1));
-    record.set_device_id(std::string(16, 2));
-    record.set_observed_at_ms(1789582200000);
-    record.set_protocol(pb::PROTOCOL_MODBUS);
-    const auto append = [&](std::span<const std::uint8_t> request, std::span<const std::uint8_t> response) {
-        record.add_raw_requests(request.data(), request.size());
-        record.add_raw_payloads(response.data(), response.size());
-    };
-    const auto check = [&](std::string_view value) {
-        const auto decoded = Raw::decode(record, device);
-        require(decoded.valuesJson.find("\"value\":" + std::string(value)) != std::string::npos, "edge request address/config did not decode the business response");
-    };
-    const auto reject = [&] {
-        bool rejected = false;
-        try {
-            (void)Raw::decode(record, device);
-        } catch (const std::exception&) {
-            rejected = true;
-        }
-        require(rejected, "edge accepted an abnormal or mismatched business exchange");
-    };
-    append(std::array<std::uint8_t, 12>{ 0, 7, 0, 0, 0, 6, 1, 3, 0, 100, 0, 1 }, std::array<std::uint8_t, 11>{ 0, 7, 0, 0, 0, 5, 1, 3, 2, 0x12, 0x34 });
-    check("4660");
-    (*record.mutable_raw_payloads(0))[1] = 8;
-    reject();
-    record.clear_raw_requests();
-    record.clear_raw_payloads();
-    device.modbusMode = "RTU";
-    auto request = withModbusCrc({ 1, 3, 0, 100, 0, 1 });
-    auto response = withModbusCrc({ 1, 3, 2, 0x12, 0x34 });
-    append(request, response);
-    check("4660");
-    response.back() ^= 1;
-    record.set_raw_payloads(0, response.data(), response.size());
-    reject();
-    record.clear_raw_requests();
-    record.clear_raw_payloads();
-    device.protocol = "S7";
-    record.set_protocol(pb::PROTOCOL_S7);
-    device.elements[0].area = "DB";
-    device.elements[0].dbNumber = 1;
-    device.elements[0].start = 0;
-    request = s7ReadRequest(12);
-    request[24] = 2;
-    response = s7ReadResponse(12);
-    append(request, response);
-    check("4660");
-    device.elements[0].decimals = 1;
-    check("4660");
-    device.elements[0].decimals = -1;
-    (*record.mutable_raw_payloads(0))[12] = 13;
-    reject();
-    const auto checkS7Number = [&](std::string_view type, std::vector<std::uint8_t> bytes, std::int64_t decimals, std::string_view expected) {
-        record.clear_raw_requests();
-        record.clear_raw_payloads();
-        device.elements[0].dataType = type;
-        device.elements[0].size = bytes.size();
-        device.elements[0].decimals = decimals;
-        request = s7ReadRequest(12);
-        request[24] = static_cast<std::uint8_t>(bytes.size());
-        response = s7ReadResponse(12);
-        response.resize(25);
-        response.insert(response.end(), bytes.begin(), bytes.end());
-        response[3] = static_cast<std::uint8_t>(response.size());
-        response[16] = static_cast<std::uint8_t>(4 + bytes.size());
-        response[24] = static_cast<std::uint8_t>(bytes.size() * 8);
-        append(request, response);
-        check(expected);
-    };
-    checkS7Number("REAL", { 0x40, 0x20, 0, 0 }, 1, "2.5");
-    checkS7Number("LREAL", { 0x40, 4, 0, 0, 0, 0, 0, 0 }, 1, "2.5");
-    checkS7Number("UINT64", { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff }, 1, "18446744073709551615");
-    device.elements[0].decimals = -1;
-    record.clear_raw_requests();
-    record.clear_raw_payloads();
-    device.elements[0].dataType = "BOOL";
-    device.elements[0].startBit = 5;
-    device.elements[0].size = 1;
-    request = s7ReadRequest(14);
-    request[22] = 1;
-    request[30] = 5;
-    response = s7ReadResponse(14);
-    response.pop_back();
-    response[3] = 26;
-    response[16] = 5;
-    response[22] = 3;
-    response[24] = 1;
-    response[25] = 1;
-    append(request, response);
-    check("1");
-    record.clear_raw_requests();
-    record.clear_raw_payloads();
-    device.elements[0].dataType = "UINT16";
-    device.elements[0].size = 2;
-    device.elements[0].startBit = 0;
-    device.protocol = "MC";
-    device.elements[0].area = "D";
-    device.elements[0].byteOrder = "LITTLE_ENDIAN";
-    record.set_protocol(pb::PROTOCOL_MC);
-    for (bool four : { false, true }) {
-        collector::mc::Connection connection;
-        connection.frame = four ? collector::mc::FrameFormat::Binary4E : collector::mc::FrameFormat::Binary3E;
-        request = collector::mc::FrameCodec::read(connection, { .deviceCode = 0xa8, .number = 100, .count = 1 }, 7);
-        response = { 0xd0, 0, 0, 0xff, 0xff, 3, 0, 4, 0, 0, 0, 0x34, 0x12 };
-        if (four) {
-            response[0] = 0xd4;
-            response.insert(response.begin() + 2, { 7, 0, 0, 0 });
-        }
-        append(request, response);
-        check("4660");
-        (*record.mutable_raw_payloads(0))[four ? 13 : 9] = 1;
-        reject();
-        record.clear_raw_requests();
-        record.clear_raw_payloads();
-    }
-    device.protocol = "FINS";
-    device.elements[0].byteOrder = "BIG_ENDIAN";
-    record.set_protocol(pb::PROTOCOL_FINS);
-    collector::fins::Connection fins{ .destinationNode = 20, .sourceNode = 10 };
-    request = collector::fins::FrameCodec::read(fins, { .memoryArea = 0x82, .word = 100, .count = 1 }, 7);
-    response = { 'F', 'I', 'N', 'S', 0, 0, 0, 24, 0, 0, 0, 2, 0, 0, 0, 0, 0xc0, 0, 2, 0, 10, 0, 0, 20, 0, 7, 1, 1, 0, 0, 0x12, 0x34 };
-    append(request, response);
-    check("4660");
-    (*record.mutable_raw_payloads(0))[25] = 8;
-    reject();
-    record.clear_raw_requests();
-    record.clear_raw_payloads();
-    device.protocol = "DLT645";
-    record.set_protocol(pb::PROTOCOL_DLT645);
-    device.elements[0].dataType = "BCD";
-    device.elements[0].length = 4;
-    device.elements[0].digits = 2;
-    for (bool legacy : { false, true }) {
-        device.dlt645Connection.version = legacy ? collector::dlt645::Version::V1997 : collector::dlt645::Version::V2007;
-        device.elements[0].guideHex = legacy ? "9010" : "00000000";
-        const auto di = collector::dlt645::FrameCodec::identifier(device.elements[0].guideHex, device.dlt645Connection.version);
-        auto data = di;
-        data.insert(data.end(), { 0x78, 0x56 });
-        request = collector::dlt645::FrameCodec::read(device.dlt645Connection, device.code, device.elements[0].guideHex);
-        response = collector::dlt645::FrameCodec::frame(device.code, legacy ? 0xa1 : 0xb1, data);
-        append(request, response);
-        data = di;
-        data.insert(data.end(), { 0x34, 0x12, 1 });
-        request = collector::dlt645::FrameCodec::read(device.dlt645Connection, device.code, device.elements[0].guideHex, 1);
-        response = collector::dlt645::FrameCodec::frame(device.code, legacy ? 0x82 : 0x92, data);
-        append(request, response);
-        check("123456.78");
-        record.mutable_raw_requests()->RemoveLast();
-        reject();
-        record.clear_raw_requests();
-        record.clear_raw_payloads();
-    }
-    device.protocol = "SL651";
-    device.code = "0001000102";
-    device.sl651ResponseMode = "M2";
-    device.elements.clear();
-    device.elements.push_back({ .id = "point", .name = "Water", .functionCode = "32", .guideHex = "3923", .encoding = "BCD", .length = 4, .digits = 3 });
-    record.set_protocol(pb::PROTOCOL_SL651);
-    record.set_function_code("32");
-    response = service::utils::fromHex("7E7E010001000102FFFA320031020076260917021000F1F1000100010249F0F02609170210392300001521371B000654272B0000001458FFB02800000000190330CE");
-    append({}, response);
-    check("\"00001.521\"");
-    (*record.mutable_raw_payloads(0)).back() ^= 1;
-    reject();
-    record.clear_raw_requests();
-    record.clear_raw_payloads();
-    request = { 0x7e, 0x7e, 0, 1, 0, 1, 2, 1, 0xff, 0xfa, 0x32, 0x80, 8, 2, 0, 0, 0x26, 9, 0x17, 2, 0x10, 0, 5 };
-    const auto queryCrc = crc16(request);
-    request.push_back(static_cast<std::uint8_t>(queryCrc >> 8));
-    request.push_back(static_cast<std::uint8_t>(queryCrc));
-    append(request, response);
-    check("\"00001.521\"");
-}
-
-void testExternalIoCurrentUnit() {
-    namespace pb = service::edge::pb;
-    constexpr std::string_view nodeId = "019f8c99-913c-7a0c-b6ad-c43bb9b12764";
-    constexpr std::string_view deviceId = "019f91bf-6f83-7491-8a53-cd4fde034b72";
-    constexpr std::string_view pointId = "00000000-0000-4000-8000-000000000001";
-    service::edge::metadata::Catalog catalog;
-    catalog[std::string(nodeId)][std::string(deviceId)] = {
-        .linkId = "019f91bf-6f83-7491-8a53-cd4fde034b73",
-        .deviceCode = "IO",
-        .protocol = "ExternalIO",
-        .storagePolicy = "report",
-        .onlineWindowMs = 60000
-    };
-    pb::TelemetryBatch batch;
-    auto* record = batch.add_records();
-    std::uint8_t deviceBytes[16]{};
-    require(service::common::uuidBytes(deviceId, deviceBytes), "invalid IO device id");
-    record->set_record_id(std::string(16, '\x01'));
-    record->set_device_id(deviceBytes, 16);
-    record->set_model_id(std::string(16, '\x02'));
-    record->set_protocol(pb::PROTOCOL_EXTERNAL_IO);
-    record->set_observed_at_ms(1784856700000);
-    auto* point = record->add_values();
-    point->set_element_id(pointId.data(), pointId.size());
-    point->mutable_value()->set_kind(pb::VALUE_DOUBLE);
-    point->mutable_value()->set_double_value(12.345);
-    std::vector<pb::ConfigItem> items(1);
-    auto* binding = items[0].mutable_external_io();
-    binding->set_device_id(record->device_id());
-    binding->set_model_id(record->model_id());
-    binding->set_point_id(point->element_id());
-    binding->set_kind(pb::EXTERNAL_IO_AI);
-    binding->set_name("current");
-    binding->set_unit("mA");
-    std::map<std::string, service::configuration::DerivedConfiguration> calculations;
-    auto& sources = calculations[std::string(deviceId)].sources;
-    const auto collect = [&]() {
-        std::vector<service::message::ParsedDeviceMessage> output;
-        service::edge::projection::TelemetryProjection::collectTelemetry(catalog.at(std::string(nodeId)), nodeId, 1784856700000, *record, output, items, calculations);
-        require(output.size() == 1, "IO current projection missing");
-        return output.front().valuesJson;
-    };
-    sources = { R"({"storagePolicy":"report","points":[{"id":"00000000-0000-4000-8000-000000000001","kind":"AI","unit":"mA"}]})" };
-    const auto milliamps = collect();
-    require(milliamps.find("\"value\":12.345") != std::string::npos && milliamps.find("\"unit\":\"mA\"") != std::string::npos, "mA sample was changed during projection");
-    sources = { R"({"storagePolicy":"report","points":[{"id":"00000000-0000-4000-8000-000000000001","kind":"AI","unit":"uA"}]})" };
-    const auto existing = collect();
-    require(existing.find("\"value\":12345") != std::string::npos && existing.find("\"unit\":\"uA\"") != std::string::npos, "existing configured unit changed its formula input");
-    point->mutable_value()->set_kind(pb::VALUE_SIGNED);
-    point->mutable_value()->set_signed_value(12345);
-    bool rejected = false;
-    try {
-        (void)collect();
-    } catch (const std::runtime_error&) {
-        rejected = true;
-    }
-    require(rejected, "old firmware IO scalar was accepted");
-}
-
-void testEdgeParsedMessageContract() {
-    namespace pb = service::edge::pb;
-    service::message::ParsedDeviceMessage parsed;
-    parsed.messageId = "019f91c9-4087-7e6c-88c0-c431b0dc15d8";
-    parsed.acquisitionId = parsed.messageId;
-    parsed.causationId = parsed.messageId;
-    parsed.linkId = "019f91bf-6f83-7491-8a53-cd4fde034b73";
-    parsed.deviceId = "019f91bf-6f83-7491-8a53-cd4fde034b72";
-    parsed.deviceCode = "PCS7";
-    parsed.protocol = "S7";
-    parsed.connectionId = "019f8c99-913c-7a0c-b6ad-c43bb9b12764";
-    parsed.occurredAtMs = 1784856700000;
-    parsed.observedAtMs = 1784856700000;
-    parsed.storagePolicy = "change";
-    parsed.source = "edge";
-    parsed.valuesJson = R"json({"values":{"VW0":{"name":"VW0","value":1,"unit":""}}})json";
-
-    service::message::StreamMessage streamMessage{ .id = "1-0",
-                                                   .fields = service::message::parsedFields(parsed) };
-    const auto roundTrip = service::message::parsedFrom(streamMessage);
-    require(roundTrip.linkId == parsed.linkId, "edge parsed message lost its link identity");
-    require(roundTrip.rawPayloads.empty(), "edge parsed message changed empty raw payloads");
-    parsed.rawPayloads = { { 0x00, 0x01, 0xFF }, { 0x03, 0x00, 0x04, 0x00 } };
-    service::message::StreamMessage rawStream{
-        .id = "2-0",
-        .fields = service::message::parsedFields(parsed)
-    };
-    require(service::message::parsedFrom(rawStream).rawPayloads == parsed.rawPayloads, "edge history raw response array lost bytes or ordering in Redis serialization");
-    using service::edge::projection::TelemetryProjection;
-    using service::edge::projection::TelemetryUploads;
-    service::edge::metadata::Catalog catalog;
-    catalog[parsed.connectionId][parsed.deviceId] = {
-        .linkId = parsed.linkId,
-        .deviceCode = parsed.deviceCode,
-        .protocol = "S7",
-        .storagePolicy = "report",
-        .onlineWindowMs = 60000
-    };
-    service::edge::pb::TelemetryBatch batch;
-    auto* record = batch.add_records();
-    record->set_record_id(std::string(16, '\x01'));
-    std::uint8_t deviceBytes[16]{};
-    require(service::common::uuidBytes(parsed.deviceId, deviceBytes), "invalid edge fixture device id");
-    record->set_device_id(service::edge::protocol::bytes(deviceBytes, sizeof(deviceBytes)));
-    record->set_protocol(service::edge::pb::PROTOCOL_S7);
-    record->set_observed_at_ms(parsed.observedAtMs);
-    record->add_raw_payloads(std::string("\x03\x00\x00\x04", 4));
-    record->add_raw_packet_ids(std::string(16, '\x05'));
-    std::vector<service::message::ParsedDeviceMessage> projected;
-    TelemetryProjection::collectTelemetry(catalog.at(parsed.connectionId), parsed.connectionId, parsed.occurredAtMs, *record, projected);
-    require(projected.size() == 1 && projected.front().rawPayloads == std::vector<std::vector<std::uint8_t>>{ { 0x03, 0x00, 0x00, 0x04 } }, "edge wire response did not become a single-item history raw payload array");
-    record->set_raw_payloads(0, std::string("\x7e\x7e\x00\xff", 4));
-    projected.clear();
-    TelemetryProjection::collectTelemetry(catalog.at(parsed.connectionId), parsed.connectionId, parsed.occurredAtMs, *record, projected);
-    require(projected.front().rawPayloads == std::vector<std::vector<std::uint8_t>>{ { 0x7e, 0x7e, 0x00, 0xff } }, "edge raw array did not preserve the exact response");
-    record->clear_raw_packet_ids();
-    record->add_raw_payloads(std::string("\x01\x02", 2));
-    projected.clear();
-    TelemetryProjection::collectTelemetry(catalog.at(parsed.connectionId), parsed.connectionId, parsed.occurredAtMs, *record, projected);
-    const auto legacyRecord = projected.front();
-    require(legacyRecord.rawPacketIds.size() == 2 && legacyRecord.rawPacketIds[0] != legacyRecord.rawPacketIds[1], "legacy telemetry did not retain distinct original frame identities");
-    projected.clear();
-    TelemetryProjection::collectTelemetry(catalog.at(parsed.connectionId), parsed.connectionId, parsed.occurredAtMs, *record, projected);
-    require(projected.front().rawPacketIds == legacyRecord.rawPacketIds, "legacy telemetry replay changed original frame identities");
-    pb::TelemetryBatch rawBatch;
-    auto& rawRecord = *rawBatch.add_records();
-    rawRecord = *record;
-    rawRecord.clear_raw_payloads();
-    rawRecord.clear_raw_packet_ids();
-    auto read = s7ReadRequest(22);
-    read[24] = 2;
-    const auto reply = s7ReadResponse(22);
-    rawRecord.add_raw_requests(read.data(), read.size());
-    rawRecord.add_raw_payloads(reply.data(), reply.size());
-    rawRecord.add_raw_packet_ids(std::string(16, 9));
-    std::vector<pb::ConfigItem> configuration(2);
-    auto* configured = configuration[0].mutable_device();
-    configured->set_device_id(record->device_id());
-    configured->set_protocol(pb::PROTOCOL_S7);
-    std::uint8_t linkBytes[16]{};
-    require(service::common::uuidBytes(parsed.linkId, linkBytes), "invalid raw link fixture");
-    configured->set_endpoint_id(linkBytes, 16);
-    auto* area = configuration[1].mutable_s7_area();
-    area->set_device_id(record->device_id());
-    area->set_element_id("word");
-    area->set_area("DB");
-    area->set_db_number(1);
-    area->set_size(2);
-    area->set_data_type("UINT16");
-    area->set_scale(1.0);
-    area->set_decimals(-1);
-    projected.clear();
-    TelemetryProjection::collectTelemetry(catalog.at(parsed.connectionId), parsed.connectionId, parsed.occurredAtMs, rawRecord, projected, configuration);
-    const auto rawProjected = projected.front();
-    require(rawProjected.rawPayloads == std::vector<std::vector<std::uint8_t>>{ read, reply } && rawProjected.rawPacketIds.size() == 2 && rawProjected.rawPacketIds[0] == rawProjected.rawPacketIds[1] + ":request" && rawProjected.valuesJson.find("4660") != std::string::npos, "platform projection did not retain paired original requests and responses");
-    record->mutable_raw_payloads()->RemoveLast();
-    record->add_raw_packet_ids(std::string(16, '\x05'));
-    std::vector<service::edge::pb::TelemetryRecord> parts(3, *record);
-    for (std::size_t index = 0; index < parts.size(); ++index) {
-        parts[index].set_protocol(service::edge::pb::PROTOCOL_SL651);
-        parts[index].set_record_id(std::string(16, static_cast<char>(index + 1)));
-        parts[index].set_report_id(std::string(16, '\x04'));
-        parts[index].set_part_count(3);
-        parts[index].set_part_index(static_cast<std::uint32_t>(index));
-        parts[index].set_configuration_sha256(std::string(32, '\x0a'));
-        parts[index].clear_raw_packet_ids();
-        parts[index].clear_raw_payloads();
-    }
-    auto* value = parts[0].add_values();
-    value->set_element_id("temperature");
-    value->mutable_value()->set_double_value(12.5);
-    parts[1].add_raw_payloads(std::string("\x7e\x7e\x01\x00", 4));
-    parts[2].add_raw_payloads(std::string("\x7e\x7e\x02\xff", 4));
-    parts[1].add_raw_packet_ids(std::string(16, '\x06'));
-    parts[2].add_raw_packet_ids(std::string(16, '\x07'));
-    const auto assembled = TelemetryUploads::assembleTelemetryParts(parts);
-    require(assembled.values_size() == 1 && assembled.values(0).element_id() == "temperature" && assembled.raw_payloads_size() == 2 && assembled.raw_payloads(0) == parts[1].raw_payloads(0) && assembled.raw_payloads(1) == parts[2].raw_payloads(0) && assembled.record_id() == parts[0].report_id() && assembled.report_id().empty() && assembled.part_count() == 0, "SL651 upload did not reconstruct one complete history record with ordered raw frames");
-    auto incomplete = parts;
-    incomplete.pop_back();
-    bool rejectedIncomplete = false;
-    try {
-        (void)TelemetryUploads::assembleTelemetryParts(incomplete);
-    } catch (const std::runtime_error&) {
-        rejectedIncomplete = true;
-    }
-    require(rejectedIncomplete, "SL651 incomplete upload was published as a historical record");
-    auto mixed = parts;
-    mixed[2].set_device_id(std::string(16, '\x09'));
-    bool rejectedMixed = false;
-    try {
-        (void)TelemetryUploads::assembleTelemetryParts(mixed);
-    } catch (const std::runtime_error&) {
-        rejectedMixed = true;
-    }
-    require(rejectedMixed, "SL651 upload mixed raw frames from different devices");
-    mixed = parts;
-    mixed[2].set_configuration_sha256(std::string(32, '\x0b'));
-    bool rejectedMixedSnapshot = false;
-    try {
-        (void)TelemetryUploads::assembleTelemetryParts(mixed);
-    } catch (const std::runtime_error&) {
-        rejectedMixedSnapshot = true;
-    }
-    require(rejectedMixedSnapshot, "SL651 upload mixed different acquisition snapshots");
-    runRedisTest([&parts, &parsed, &assembled](const ruvia::redis_executor& redis) -> ruvia::task<void> {
-        std::vector<std::string> completed;
-        const auto store = [&redis, &parsed, &completed](const pb::TelemetryRecord& part) {
-            return TelemetryUploads::storeTelemetryPart(redis, parsed.connectionId, part, completed);
-        };
-        auto otherDevice = parts[1];
-        otherDevice.set_device_id(std::string(16, '\x09'));
-        require(!co_await store(parts[2]), "SL651 last part alone emitted telemetry");
-        require(!co_await store(otherDevice), "SL651 partial upload crossed devices");
-        require(!co_await store(parts[0]), "SL651 incomplete stored upload emitted telemetry");
-        const auto report = co_await store(parts[1]);
-        require(report && report->SerializeAsString() == assembled.SerializeAsString(), "SL651 out-of-order stored upload lost frames or device isolation");
-        co_await TelemetryUploads::finishTelemetryUploads(redis, completed);
-        require(!co_await store(parts[1]), "SL651 finalized upload was emitted on replay");
-    });
-    require(roundTrip.deviceCode == "PCS7" && roundTrip.source == "edge" && roundTrip.storagePolicy == "change", "edge parsed message did not round-trip required fields");
-
-    auto invalidPolicy = streamMessage;
-    for (auto& field : invalidPolicy.fields) {
-        if (field.name == "storage_policy") {
-            field.value = "interval";
-        }
-    }
-    bool rejectedInvalidPolicy = false;
-    try {
-        (void)service::message::parsedFrom(invalidPolicy);
-    } catch (const std::runtime_error&) {
-        rejectedInvalidPolicy = true;
-    }
-    require(rejectedInvalidPolicy, "parsed message accepted an invalid storage policy");
-
-    parsed.occurredAtMs = 1784856700000;
-    parsed.observedAtMs = 4102444800000;
-    streamMessage.fields = service::message::parsedFields(parsed);
-    const auto future = service::message::parsedFrom(streamMessage);
-    require(future.observedAtMs == parsed.occurredAtMs, "future device timestamp poisoned telemetry ordering");
-
-    parsed.observedAtMs = parsed.occurredAtMs - 60'000;
-    streamMessage.fields = service::message::parsedFields(parsed);
-    const auto historical = service::message::parsedFrom(streamMessage);
-    require(historical.observedAtMs == parsed.observedAtMs, "valid historical device timestamp was replaced by receive time");
-
-    parsed.storageIntervalSeconds = 86400;
-    streamMessage.fields = service::message::parsedFields(parsed);
-    require(service::message::parsedFrom(streamMessage).storageIntervalSeconds == 86400, "parsed message lost its storage interval");
-    for (const auto* invalid : { "", "-1", "86401", "1.5", "x" }) {
-        auto rejected = streamMessage;
-        for (auto& field : rejected.fields) {
-            if (field.name == "storage_interval_seconds") {
-                field.value = invalid;
-            }
-        }
-        bool thrown = false;
-        try {
-            (void)service::message::parsedFrom(rejected);
-        } catch (const std::runtime_error&) {
-            thrown = true;
-        }
-        require(thrown, "parsed message accepted an invalid storage interval");
-    }
-}
-
 void testAtomicPendingCommandDispatch() {
     service::message::ProtocolTask first;
     first.messageId = "019f91c9-4087-7e6c-88c0-c431b0dc15d8";
@@ -4595,9 +4325,6 @@ int main() {
         run("atomic event publication notifications", testEventPublicationNotifiesConsumers);
         run("decimal signs", testDecimalSigns);
         run("command value decimal parsing", testCommandValueDecimalParsing);
-        run("external IO current unit", testExternalIoCurrentUnit);
-        run("edge parsed message contract", testEdgeParsedMessageContract);
-        run("edge raw acquisition six protocols", testEdgeRawAcquisitionContract);
         run("atomic pending command dispatch", testAtomicPendingCommandDispatch);
         run("packet log", testPacketLog);
         std::cout << "collector protocol tests passed\n";

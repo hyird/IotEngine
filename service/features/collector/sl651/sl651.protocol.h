@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <iomanip>
 #include <map>
 #include <optional>
@@ -289,6 +290,8 @@ class Session final : public ProtocolSession,
         std::chrono::milliseconds timeout{ 3000 };
         std::vector<std::uint8_t> retryFrame;
         unsigned retries = 0;
+        std::uint64_t latestPublication = 0;
+        bool finalReceived = false;
     };
 
     struct MultiPacket {
@@ -306,10 +309,17 @@ class Session final : public ProtocolSession,
 
     struct UnpublishedReport {
         std::string commandId;
-        std::string identity;
         ParsedFrame header;
         bool confirm = false;
     };
+
+    struct RecentResponse {
+        std::string acquisitionId;
+        std::string completedCommand;
+        bool confirm = false;
+    };
+
+    [[nodiscard]] std::string reportAcquisition(const DeviceDefinition& device, const ParsedFrame& frame) const;
 
     [[nodiscard]] std::vector<std::uint8_t> confirmation(const ParsedFrame& frame, std::uint8_t ending, std::uint16_t sequence = 0) const;
 
@@ -372,10 +382,7 @@ class Session final : public ProtocolSession,
     std::uint64_t nextPublicationToken_ = 1;
     std::map<std::string, ParsedFrame, std::less<>> stationHeaders_;
     std::map<std::uint64_t, UnpublishedReport> unpublishedReports_;
-    std::map<std::string, std::vector<std::string>, std::less<>> recentResponses_;
-    std::map<std::string, std::vector<std::pair<std::string, std::string>>, std::less<>> reportAcquisitions_;
-    std::map<std::string, std::map<std::string, std::string>, std::less<>> completedResponses_;
-    std::map<std::string, std::set<std::string>, std::less<>> confirmedResponses_;
+    std::map<std::string, std::deque<RecentResponse>, std::less<>> recentResponses_;
 
     struct PredecodedGuide final {
         std::vector<std::uint8_t> bytes;

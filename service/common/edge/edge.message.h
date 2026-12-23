@@ -57,17 +57,9 @@ inline constexpr std::string_view kDefaultPlatformId{
 
 inline constexpr std::size_t kMaxMessageSize{ 16U * 1024U };
 
-inline std::string authKey(std::string_view imei) {
-    return "iot:edge:auth:" + std::string(imei);
-}
-
 // Node session lease written by the edge gateway and read by management modules.
 inline std::string sessionKey(std::string_view nodeId) {
     return "iot:edge:session:" + std::string(nodeId);
-}
-
-inline std::string metadataKey(std::string_view nodeId) {
-    return "iot:edge:metadata:" + std::string(nodeId);
 }
 
 inline std::string egressKey(std::string_view nodeId) {

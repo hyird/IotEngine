@@ -11,8 +11,6 @@ import { sharedChannel } from '../../fixtures/redis/redis_channel.fixture';
 
 const db = new Bun.SQL(databaseUrl);
 const presence = new Bun.RedisClient(redisUrl);
-const notifyOutbox = () =>
-    presence.send('PUBLISH', [sharedChannel(redisUrl, 'outbox:notify'), '1']);
 const platform = '00000000-0000-7000-8000-000000000001';
 const admin = ADMIN_USER_ID;
 const network = '00000000-0000-7000-8000-000000000004';
@@ -494,15 +492,12 @@ try {
     await db`UPDATE vpn_network SET hub_public_key=${publicKey()},hub_endpoint='127.0.0.1',hub_listen_port=51820,status='enabled' WHERE id=${network}`;
     await db`INSERT INTO sys_resource_grant(id,subject_type,subject_id,resource_type,resource_id,actions,created_by)
         VALUES (${randomUUID()},'user',${user},'vpn_network',${network},'["control"]'::jsonb,${admin})`;
-    await notifyOutbox();
     for (const [edge, name, address, imei] of [
         [edgeA, 'Edge A', '100.96.0.20', imeiA],
         [edgeB, 'Edge B', '100.96.0.21', imeiB],
     ]) {
         await db`INSERT INTO edge_node(id,platform_id,imei,name,model,enrollment_status,approved_by,approved_at,capability) VALUES
             (${edge},${platform},${imei},${name},'test','approved',${admin},NOW(),'{"vpn":{"supportsVpn":true}}'::jsonb)`;
-        // The gateway authorizes Hello from the Redis enrollment cache, which is hydrated only at startup.
-        await presence.send('SET', [`iot:edge:auth:${imei}`, `${edge}|approved`]);
         await db`INSERT INTO vpn_peer(id,network_id,peer_type,edge_node_id,name,public_key,assigned_ipv4,status) VALUES
             (${edge},${network},'edge',${edge},${name},${edge === edgeA ? edgeKey : publicKey()},${address}::inet,'active')`;
     }
@@ -754,7 +749,6 @@ try {
         const payload = { data: { nodeId: edgeA, publicKey: key, sessionEpoch } };
         await db`INSERT INTO outbox_event(id,event_type,aggregate_type,aggregate_id,action,schema_version,payload)
             VALUES(${id},'edge-capability','vpn',${edgeA},'notify',1,${payload}::jsonb)`;
-        await notifyOutbox();
         await waitForConfig(async () =>
             Boolean(
                 (await db`SELECT published_at FROM outbox_event WHERE id=${id}`)[0]?.published_at
@@ -857,7 +851,6 @@ try {
     }, 'permission revocation lost behind an in-flight Hub snapshot');
     await presence.del(sessionKey);
     await db`UPDATE sys_role SET permissions='["iot:vpn:query","iot:vpn:enroll"]'::jsonb WHERE id=${roleVpn}`;
-    await notifyOutbox();
     console.log('PASS trailing permission revocation stops a real Edge without a desktop RPC');
     // A durable desktop session without an SSE connection models a client whose
     // Worker disappeared without running closeDesktopSession. Only its actual
@@ -1116,18 +1109,15 @@ try {
     const live = await openStream(`/v1/vpn/desktop/peers/${peer}/config/events`);
     await live.next();
     await db`UPDATE vpn_route SET virtual_cidr='172.31.11.0/24' WHERE id=${routeA}`;
-    await notifyOutbox();
     const changed = await live.next((x) => x.data?.allowedRoutes.includes('172.31.11.0/24'));
     assert.deepEqual(changed.data.edgeNodeIds, [edgeA]);
     assert.ok(!changed.data.allowedRoutes.includes('172.31.10.0/24'));
     await db`UPDATE vpn_route SET enabled=false,status='disabled' WHERE id=${routeA}`;
-    await notifyOutbox();
     await live.next(
         (x) =>
             x.data?.allowedRoutes.length === 2 && !x.data?.allowedRoutes.includes('172.31.11.0/24')
     );
     await db`UPDATE edge_node SET enrollment_status='pending' WHERE id=${edgeA}`;
-    await notifyOutbox();
     await live.next((x) => x.data?.allowedRoutes.length === 0);
     assert.equal(
         check(await enroll(key, [edgeA])).peerId,
@@ -1139,10 +1129,8 @@ try {
     // This direct database fixture restores a fully applied mapping. Restoring
     // only enabled leaves a concurrent Edge acknowledgement's disabled status.
     await db`UPDATE vpn_route SET enabled=true,status='active' WHERE id=${routeA}`;
-    await notifyOutbox();
     await live.next((x) => x.data?.allowedRoutes.includes('172.31.11.0/24'));
     await db`UPDATE sys_role SET permissions='["iot:vpn:query"]'::jsonb WHERE id=${roleVpn}`;
-    await notifyOutbox();
     const revoked = await live.next((x) => !!x.error);
     assert.equal(revoked.error?.code, 11007);
     assert.equal(
@@ -1161,21 +1149,17 @@ try {
     );
     await db`UPDATE sys_role SET permissions='["iot:vpn:query","iot:vpn:enroll"]'::jsonb WHERE id=${roleVpn}`;
     await db`UPDATE sys_role SET permissions='[]'::jsonb WHERE id=${roleEdge}`;
-    await notifyOutbox();
     check(await request('GET', '/v1/vpn/desktop/devices', undefined, token), 11007);
     await db`UPDATE sys_role SET permissions='["iot:edge:query"]'::jsonb WHERE id=${roleEdge}`;
-    await notifyOutbox();
     const pauseStream = await openStream(`/v1/vpn/desktop/peers/${peer}/config/events`, token);
     await pauseStream.next();
     await db`UPDATE vpn_network SET status='disabled' WHERE id=${network}`;
-    await notifyOutbox();
     const paused = await pauseStream.next((x) => x.data?.networkEnabled === false);
     assert.deepEqual(paused.data.allowedRoutes, []);
     assert.deepEqual(paused.data.edgeAddresses, []);
     assert.deepEqual(check(await request('GET', '/v1/vpn/desktop/devices')), []);
     check(await enroll(publicKey(), [edgeA]), 21004);
     await db`UPDATE vpn_network SET status='enabled' WHERE id=${network}`;
-    await notifyOutbox();
     await pauseStream.next(
         (x) => x.data?.networkEnabled === true && x.data.allowedRoutes.length > 0
     );
@@ -1200,7 +1184,6 @@ try {
         assert.equal((await fetch(api + path)).status, 401, path);
 } finally {
     await presence.del(`iot:edge:session:${edgeA}`);
-    await presence.send('DEL', [`iot:edge:auth:${imeiA}`, `iot:edge:auth:${imeiB}`]);
     presence.close();
     for (const release of releases) release();
 

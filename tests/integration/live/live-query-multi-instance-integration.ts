@@ -2,6 +2,7 @@
 // Run only against the disposable architecture fixture.
 import assert from 'node:assert/strict';
 import { type IncomingMessage, request } from 'node:http';
+import { openTelemetrySource, type TelemetrySource } from '../../fixtures/edge/telemetry.fixture';
 import { databaseUrl, redisUrl } from '../../fixtures/integration/architecture-fixture';
 import {
     ADMIN_USER_ID,
@@ -15,7 +16,6 @@ import {
     type SnapshotSubscription,
 } from '../../fixtures/live/sse-fixture';
 import { sharedChannel } from '../../fixtures/redis/redis_channel.fixture';
-import { appendTelemetry } from '../../fixtures/redis/telemetry.fixture';
 
 const dbUrl = databaseUrl;
 const ports = (Bun.env.LIVE_QUERY_API_PORTS ?? '')
@@ -302,7 +302,7 @@ async function telemetryAcrossInstances() {
     const device = crypto.randomUUID();
     const model = crypto.randomUUID();
     const point = crypto.randomUUID();
-    const redis = new Bun.RedisClient(redisUrl);
+    let source: TelemetrySource | undefined;
     const views: SnapshotSubscription[] = [];
     const config = {
         registers: [
@@ -334,6 +334,9 @@ async function telemetryAcrossInstances() {
         await db`INSERT INTO protocol_config(id,name,protocol,config,created_by) VALUES(${model},${model},'Modbus',${config}::jsonb,${admin})`;
         await db`INSERT INTO device(id,name,link_id,protocol_config_id,protocol_params,created_by)
             VALUES(${device},${device},${linkId},${model},'{"device_code":"1","slave_id":1,"modbus_mode":"TCP"}'::jsonb,${admin})`;
+        // 上报只进入第一个实例，另一个实例经由提交后的通知读到同样的值。
+        source = await openTelemetrySource(db, { baseUrl: `http://127.0.0.1:${ports[0]}` });
+        await source.attach(device);
         for (const port of ports) {
             views.push(
                 await openSnapshotSubscription('/v1/devices/events', token(), {
@@ -343,28 +346,7 @@ async function telemetryAcrossInstances() {
         }
         await Promise.all(views.map((view) => read(view)));
         for (const value of [19, 23]) {
-            const id = crypto.randomUUID();
-            const at = String(Date.now());
-            await appendTelemetry(redis, [
-                Object.entries({
-                    acquisition_id: id,
-                    causation_id: id,
-                    device_id: device,
-                    device_code: '1',
-                    model_id: model,
-                    link_id: linkId,
-                    protocol: 'Modbus',
-                    source: 'collector',
-                    connection_id: crypto.randomUUID(),
-                    storage_policy: 'report',
-                    observed_at_ms: at,
-                    occurred_at_ms: at,
-                    online_window_ms: '60000',
-                    raw_packet_ids: '[]',
-                    raw_payload_hex: '[]',
-                    values_json: JSON.stringify({ values: { [point]: { value } } }),
-                }).flat(),
-            ]);
+            await source.report([{ device, values: { [point]: value } }]);
             await Promise.all(views.map((view) => read(view, String(value))));
         }
         for (const port of ports) {
@@ -374,7 +356,7 @@ async function telemetryAcrossInstances() {
         console.log('PASS both instances deliver committed readings to SSE and HTTP');
     } finally {
         await Promise.all(views.map((view) => view.close()));
-        redis.close();
+        await source?.close();
         await db`DELETE FROM telemetry_frame WHERE device_id=${device}`;
         await db`DELETE FROM device WHERE id=${device}`;
         await db`DELETE FROM protocol_config WHERE id=${model}`;

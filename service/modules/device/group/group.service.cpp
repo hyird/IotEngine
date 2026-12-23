@@ -24,7 +24,6 @@
 #include "service/modules/device_access/device_access_policy.service.h"
 #include "service/modules/device_access/device_scope_query.service.h"
 #include "service/modules/system/auth/auth.service.h"
-#include "service/modules/system/outbox/outbox.service.h"
 #include "service/modules/system/role/role.service.h"
 
 namespace service::device {
@@ -140,7 +139,6 @@ ruvia::task<void> DeviceGroupService::create(service::middleware::RequestContext
             id
         );
     });
-    co_await service::system::OutboxService::notifyCommitted(c);
 }
 
 ruvia::task<void> DeviceGroupService::update(service::middleware::RequestContext& c, std::string_view id, const UpdateDeviceGroupBody& body) {
@@ -169,7 +167,6 @@ ruvia::task<void> DeviceGroupService::update(service::middleware::RequestContext
     }
     updateBuilder.set(Group::column<"updated_at">().set_now()).where(Group::column<"id">() == id);
     (void)co_await updateBuilder.execute();
-    co_await service::system::OutboxService::notifyCommitted(c);
 }
 
 ruvia::task<void> DeviceGroupService::remove(service::middleware::RequestContext& c, std::string_view id) {
@@ -190,7 +187,6 @@ ruvia::task<void> DeviceGroupService::remove(service::middleware::RequestContext
     auto removeQueryBuilder = db(c).repository<entities::DeviceGroupEntity>().update_builder();
     removeQueryBuilder.set(entities::DeviceGroupEntity::column<"deleted_at">().set_now()).set(entities::DeviceGroupEntity::column<"updated_at">().set_now()).where(ruvia::db_expr::column(entities::DeviceGroupEntity::column_name<"id">()) == sql::uuid(id));
     (void)co_await removeQueryBuilder.execute();
-    co_await service::system::OutboxService::notifyCommitted(c);
 }
 
 } // namespace service::device

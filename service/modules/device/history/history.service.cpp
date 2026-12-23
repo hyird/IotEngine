@@ -1,16 +1,15 @@
 #include "service/modules/device/history/history.service.h"
 
-#include <array>
-#include <cstdint>
-#include <optional>
+#include <algorithm>
+#include <map>
+#include <memory>
+#include <stdexcept>
 #include <string>
-#include <string_view>
 #include <utility>
 
-#include <ruvia/db_entity_codec.h>
-#include <ruvia/db_executor.h>
+#include <ruvia/db_installer.h>
 #include <ruvia/db_pg_query.h>
-#include <ruvia/db_query.h>
+#include <ruvia/db_repository.h>
 #include <ruvia/db_result.h>
 #include <ruvia/http_date.h>
 
@@ -48,100 +47,198 @@ void validateHistoryQuery(const DeviceHistoryQuery& query, ruvia::model_issue_si
 
 namespace {
 
-ruvia::db_query historyQuery(std::string_view deviceId, const DeviceHistoryQuery& body) {
-    const auto& requested = body.get<"page">();
-    const auto page = requested ? std::optional{ service::common::normalizePage(*requested, *body.get<"pageSize">()) } : std::nullopt;
-    using Acquisition = entities::TelemetryFrameEntity;
-    const auto reportTime = Acquisition::column<"report_time">("record").to_expr();
-    const auto timestamp = [](std::string_view value) {
-        return ruvia::db_expr::value(value).cast(ruvia::db_data_type::timestamp_tz);
-    };
-    const auto device = Acquisition::column<"device_id">("record").to_expr();
-    const auto inRange = (device == sql::uuid(deviceId)) && reportTime.between(timestamp(body.get<"startTime">().view()), timestamp(body.get<"endTime">().view()));
-    const auto direction = page ? ruvia::order_direction::desc : ruvia::order_direction::asc;
-    const auto id = Acquisition::column<"id">("record").to_expr();
-    const auto protocol = Acquisition::column<"protocol">("record").to_expr();
-    const auto source = Acquisition::column<"source">("record").to_expr();
-    const auto functionCode = Acquisition::column<"function_code">("record").to_expr();
-    const auto rawPayload = Acquisition::column<"raw_payload_hex">("record").to_expr();
-    const auto points = Acquisition::column<"points">("record").to_expr();
-    auto wireTime = ruvia::db_expr::call("iot_utc_timestamp", { reportTime });
+using Type = ruvia::db_data_type;
+using Expr = ruvia::db_expr;
+using Frame = entities::TelemetryFrameEntity;
+using Layout = entities::TelemetryLayoutEntity;
+using message::telemetry::FrameLayout;
+
+// 导出整个范围时分段读取，单段的解析不长时间占用 Worker。
+constexpr std::int64_t kRangeChunk = 2000;
+
+Expr timestamp(std::string_view value) {
+    return Expr::value(value).cast(Type::timestamp_tz);
+}
+
+ruvia::db_predicate inRange(const HistoryRange& range) {
+    return (Frame::column<"device_id">("f").to_expr() == sql::uuid(range.deviceId)) && Frame::column<"report_time">("f").to_expr().between(timestamp(range.start), timestamp(range.end));
+}
+
+ruvia::db_query countQuery(const HistoryRange& range, std::optional<std::int64_t> limit) {
+    ruvia::db_query matching;
+    matching.select(Frame::column<"id">("f").to_expr()).from(Frame::table_name(), "f").where(inRange(range));
+    if (limit) {
+        matching.limit(static_cast<std::uint64_t>(*limit));
+    }
     ruvia::db_query result;
-    ruvia::db_query items;
-    ruvia::db_query counted;
-    counted.select(ruvia::db_expr::count().as("total"));
-    if (page) {
-        counted.from(Acquisition::table_name(), "record").where(inRange);
-        ruvia::db_query filtered;
-        filtered.select({ reportTime, id, protocol, source, functionCode, rawPayload, points })
-            .from(Acquisition::table_name(), "record")
-            .where(inRange)
-            .order_by(reportTime, direction)
-            .add_order_by(id, direction)
-            .limit(static_cast<std::uint64_t>(page->pageSize));
-        if (const auto& cursorTime = body.get<"cursorReportTime">()) {
-            const ruvia::db_tuple key{ reportTime, id };
-            const ruvia::db_tuple after{ timestamp(cursorTime->view()), sql::uuid(body.get<"cursorId">()->view()) };
-            filtered.and_where(key < after);
-            // 同一快照校验锚点，过期或不属于本设备、范围的游标不能当作空页。
-            ruvia::db_query anchor;
-            anchor.select(id).from(Acquisition::table_name(), "record").where(inRange && (key == after));
-            result.where(ruvia::db_predicate::exists(anchor));
-        } else {
-            filtered.offset(static_cast<std::uint64_t>(page->offset));
-        }
-        items.from(std::move(filtered), "record");
-        // 整秒保持旧格式，其余保留 PostgreSQL 的微秒精度供下一页定位。
-        wireTime = ruvia::db_expr::case_when(
-            { { ruvia::db_expr::call("date_trunc", { sql::text("second"), reportTime }) == reportTime, wireTime } },
-            ruvia::db_expr::call("to_char", { ruvia::pg_expr::at_time_zone(reportTime, "UTC"), sql::text(R"(YYYY-MM-DD"T"HH24:MI:SS.US"Z")") })
-        );
-    } else {
-        // 同一快照内先限量计数，点值和原始报文只在未超限时由列表子查询读取。
-        ruvia::db_query bounded;
-        bounded.select(id).from(Acquisition::table_name(), "record").where(inRange).limit(static_cast<std::uint64_t>(kHistoryRangeRecordLimit + 1));
-        counted.from(std::move(bounded), "bounded");
-        items.from(Acquisition::table_name(), "record").where(inRange);
-    }
-    const auto item = ruvia::pg_expr::jsonb_build_object({ sql::text("id"), id, sql::text("protocol"), protocol, sql::text("reportTime"), wireTime, sql::text("source"), source, sql::text("functionCode"), functionCode, sql::text("values"), points, sql::text("rawPayloadHex"), rawPayload });
-    const std::array<ruvia::db_order_term, 2> historyOrder{ { { reportTime, direction, ruvia::db_nulls_order::default_ },
-                                                              { id, direction, ruvia::db_nulls_order::default_ } } };
-    items.select(ruvia::pg_expr::jsonb_agg(item, historyOrder).as("list"));
-    result.with("items", std::move(items));
-    ruvia::db_query listResult;
-    listResult.select(ruvia::db_expr::column("list")).from("items");
-    const auto total = ruvia::db_expr::table_column("counted", "total");
-    const auto empty = ruvia::db_expr::value("[]").cast(ruvia::db_data_type::jsonb);
-    auto list = ruvia::db_expr::coalesce({ ruvia::db_expr::subquery(listResult), empty });
-    if (!page) {
-        // 超限时不执行列表子查询，既不读点值也不构造大 JSON。
-        list = ruvia::db_expr::case_when({ { total <= sql::integer(kHistoryRangeRecordLimit), list } }, empty);
-    }
-    // 不分页时整个范围即唯一一页：page 为 1，pageSize 等于返回条数，totalPages 为 0（无记录）或 1。
-    const auto bigint = [](std::int64_t value) {
-        return ruvia::db_expr::value(value).cast(ruvia::db_data_type::big_int);
-    };
-    const auto pageNumber = page ? bigint(page->page) : bigint(1);
-    const auto pageSize = page ? bigint(page->pageSize) : total;
-    const auto totalPages = page ? ruvia::db_expr::call("ceil", { ruvia::db_expr(total).cast(ruvia::db_data_type::numeric) / ruvia::db_expr(pageSize).cast(ruvia::db_data_type::numeric) }).cast(ruvia::db_data_type::big_int)
-                                 : ruvia::db_expr::least({ total, bigint(1) });
-    const auto payload = ruvia::pg_expr::jsonb_build_object({ sql::text("list"), list, sql::text("total"), total, sql::text("page"), pageNumber, sql::text("pageSize"), pageSize, sql::text("totalPages"), totalPages }).cast(ruvia::db_data_type::text);
-    result.select({ payload.as("payload"), total.as("total") }).from(std::move(counted), "counted");
+    result.select(Expr::count()).from(std::move(matching), "matching");
     return result;
+}
+
+ruvia::db_query cursorQuery(const HistoryRange& range, const HistoryCursor& cursor) {
+    ruvia::db_query result;
+    result.select(Expr::count()).from(Frame::table_name(), "f").where(inRange(range) && Frame::column<"report_time">("f").to_expr() == timestamp(cursor.reportTime) && Frame::column<"id">("f").to_expr() == sql::uuid(cursor.id));
+    return result;
+}
+
+void selectRecords(ruvia::db_query_builder<Frame>& query, const HistoryRange& range, const HistoryWindow& window) {
+    const auto time = Frame::column<"report_time">("f").to_expr();
+    const auto id = Frame::column<"id">("f").to_expr();
+    const auto milliseconds = [](const Expr& value) {
+        return Expr::call("round", { ruvia::pg_expr::extract(ruvia::pg_date_part::epoch, value) * 1000 }).cast(Type::big_int);
+    };
+    // 整秒只写到秒，其余保留数据库的微秒精度供下一页定位。
+    const auto wireTime = Expr::case_when(
+        { { Expr::call("date_trunc", { sql::text("second"), time }) == time, Expr::call("iot_utc_timestamp", { time }) } },
+        Expr::call("to_char", { ruvia::pg_expr::at_time_zone(time, "UTC"), sql::text(R"(YYYY-MM-DD"T"HH24:MI:SS.US"Z")") })
+    );
+    const auto direction = window.ascending ? ruvia::order_direction::asc : ruvia::order_direction::desc;
+    query.select({ { "id", id.cast(Type::text) }, { "at", milliseconds(time) }, { "received", milliseconds(Frame::column<"received_at">("f").to_expr()) }, { "report_time", wireTime }, { "layout_id", Frame::column<"layout_id">("f").to_expr().cast(Type::text) }, { "readings", Frame::column<"readings">("f").to_expr().cast(Type::text) }, { "quality", Frame::column<"quality">("f").to_expr().cast(Type::text) }, { "raw_payloads", Expr::coalesce({ Frame::column<"raw_payloads">("f").to_expr().cast(Type::text), sql::text("[]") }) } })
+        .where(inRange(range))
+        .order_by(time, direction)
+        .add_order_by(id, direction)
+        .limit(static_cast<std::uint64_t>(window.limit));
+    if (window.offset) {
+        query.offset(static_cast<std::uint64_t>(window.offset));
+    }
+    if (window.after) {
+        const ruvia::db_tuple key{ time, id };
+        const ruvia::db_tuple after{ timestamp(window.after->reportTime), sql::uuid(window.after->id) };
+        query.and_where(window.ascending ? key > after : key < after);
+    }
+}
+
+void append(ruvia::model_boxed_array<HistoryRecordDto>& list, const HistoryRecord& record) {
+    const auto& frame = *record.frame;
+    const auto& layout = *frame.layout;
+    auto& item = list.emplace_back();
+    item.set<"id">(frame.id).set<"protocol">(layout.protocol).set<"reportTime">(record.reportTime).set<"source">(layout.source).set<"rawPayloadHex">(ruvia::json_value::parse(record.rawPayloads).value());
+    if (layout.functionCode.empty()) {
+        item.set_null<"functionCode">();
+    } else {
+        item.set<"functionCode">(layout.functionCode);
+    }
+    auto& values = item.ensure<"values">();
+    for (std::uint32_t ordinal = 0; ordinal < frame.size(); ++ordinal) {
+        const message::telemetry::Reading reading{ record.frame, ordinal };
+        values.insert_or_assign(reading.point().get<"id">().view(), message::telemetry::framePoint(reading));
+    }
+}
+
+ruvia::task<HistoryPageDto> readPage(ruvia::db_executor database, HistoryRange range, const DeviceHistoryQuery& body) {
+    const auto page = service::common::normalizePage(*body.get<"page">(), *body.get<"pageSize">());
+    HistoryWindow window{ .limit = page.pageSize, .offset = page.offset, .after = {} };
+    if (const auto& cursorTime = body.get<"cursorReportTime">()) {
+        window.offset = 0;
+        window.after = HistoryCursor{ cursorTime->view(), body.get<"cursorId">()->view() };
+        // 过期或不属于本设备、范围的游标不能当作空页。
+        const auto anchor = co_await database.query(cursorQuery(range, *window.after));
+        if (anchor.front()[0].as<std::int64_t>().value() == 0) {
+            service::common::fail(18002, "历史游标已失效，请按页码重新查询", 400);
+        }
+    }
+    const auto total = co_await DeviceHistoryService::count(database, range);
+    HistoryPageDto result;
+    auto& list = result.ensure<"list">();
+    for (const auto& record : co_await DeviceHistoryService::records(database, range, window)) {
+        append(list, record);
+    }
+    result.set<"total">(total).set<"page">(page.page).set<"pageSize">(page.pageSize).set<"totalPages">((total + page.pageSize - 1) / page.pageSize);
+    co_return result;
+}
+
+// 不分页时整个范围即唯一一页，按时间升序返回。先限量计数，超限时不读取点值。
+ruvia::task<HistoryPageDto> readRange(ruvia::db_executor database, HistoryRange range) {
+    const auto total = co_await DeviceHistoryService::count(database, range, kHistoryRangeRecordLimit + 1);
+    if (total > kHistoryRangeRecordLimit) {
+        service::common::fail(18002, "所选时间范围内历史记录超过 " + std::to_string(kHistoryRangeRecordLimit) + " 条，请缩小时间范围", 400);
+    }
+    HistoryPageDto result;
+    auto& list = result.ensure<"list">();
+    list.reserve(static_cast<std::size_t>(total));
+    HistoryRecord last;
+    HistoryWindow window{ .ascending = true, .limit = kRangeChunk, .after = {} };
+    bool more = total > 0;
+    while (more) {
+        auto records = co_await DeviceHistoryService::records(database, range, window);
+        for (const auto& record : records) {
+            append(list, record);
+        }
+        more = records.size() == static_cast<std::size_t>(kRangeChunk);
+        if (more) {
+            last = std::move(records.back());
+            window.after = HistoryCursor{ last.reportTime, last.frame->id };
+        }
+    }
+    const auto count = static_cast<std::int64_t>(list.size());
+    result.set<"total">(count).set<"page">(1).set<"pageSize">(count).set<"totalPages">((std::min)(count, std::int64_t{ 1 }));
+    co_return result;
 }
 
 } // namespace
 
-ruvia::task<ruvia::json_value> DeviceHistoryService::list(service::middleware::RequestContext& c, std::string_view id, const DeviceHistoryQuery& body) {
-    co_await DeviceAccessService::require(c, id, DeviceAccessLevel::view);
-    entities::DeviceHistoryPage result;
-    try {
-        // 计数即使没有采集记录也返回一行（list 为 []），只有游标校验失败时没有结果行。
-        const auto rows = co_await db(c).query(historyQuery(id, body));
-        if (rows.empty()) {
-            service::common::fail(18002, "历史游标已失效，请按页码重新查询", 400);
+ruvia::task<std::int64_t> DeviceHistoryService::count(ruvia::db_executor database, HistoryRange range, std::optional<std::int64_t> limit) {
+    const auto rows = co_await database.query(countQuery(range, limit));
+    co_return rows.front()[0].as<std::int64_t>().value();
+}
+
+ruvia::task<std::vector<FrameLayout>> DeviceHistoryService::layouts(ruvia::db_executor database, std::span<const std::string_view> ids) {
+    auto query = database.repository<Layout>().query_builder();
+    query.where(Layout::column<"id">().in(ids));
+    std::vector<FrameLayout> result;
+    for (auto& row : co_await query.get_many()) {
+        auto& layout = result.emplace_back();
+        layout.points = ruvia::parse_json<message::telemetry::LayoutPoints>(row.get<"points">()).value();
+        layout.functionCode = row.has_value<"function_code">() ? row.get<"function_code">() : std::string{};
+        layout.modelId = row.has_value<"model_id">() ? row.get<"model_id">() : std::string{};
+        layout.id = std::move(row).take<"id">();
+        layout.protocol = std::move(row).take<"protocol">();
+        layout.source = std::move(row).take<"source">();
+    }
+    co_return result;
+}
+
+ruvia::task<std::vector<HistoryRecord>> DeviceHistoryService::records(ruvia::db_executor database, HistoryRange range, HistoryWindow window) {
+    auto query = database.repository<Frame>().query_builder("f");
+    selectRecords(query, range, window);
+    auto rows = co_await query.get_many<entities::HistoryFrameRow>();
+    std::vector<std::string_view> ids;
+    for (const auto& row : rows) {
+        if (std::ranges::find(ids, std::string_view(row.get<"layout_id">())) == ids.end()) {
+            ids.push_back(row.get<"layout_id">());
         }
-        result = ruvia::decode_db_row<entities::DeviceHistoryPage>(rows.front());
+    }
+    std::map<std::string, std::shared_ptr<const FrameLayout>, std::less<>> known;
+    if (!ids.empty()) {
+        for (auto& layout : co_await layouts(database, ids)) {
+            auto id = layout.id;
+            known.emplace(std::move(id), std::make_shared<const FrameLayout>(std::move(layout)));
+        }
+    }
+    std::vector<HistoryRecord> result;
+    result.reserve(rows.size());
+    for (auto& row : rows) {
+        const auto layout = known.find(row.get<"layout_id">());
+        if (layout == known.end()) {
+            throw std::runtime_error("telemetry layout is missing");
+        }
+        auto frame = std::make_shared<message::telemetry::Frame>();
+        frame->deviceId = range.deviceId;
+        frame->at = row.get<"at">();
+        frame->receivedAt = row.get<"received">();
+        frame->layout = layout->second;
+        frame->restore(row.get<"readings">(), row.has_value<"quality">() ? std::string_view(row.get<"quality">()) : std::string_view{});
+        frame->id = std::move(row).take<"id">();
+        result.push_back({ .frame = std::move(frame), .reportTime = std::move(row).take<"report_time">(), .rawPayloads = std::move(row).take<"raw_payloads">() });
+    }
+    co_return result;
+}
+
+ruvia::task<HistoryPageDto> DeviceHistoryService::list(service::middleware::RequestContext& c, std::string_view id, const DeviceHistoryQuery& body) {
+    co_await DeviceAccessService::require(c, id, DeviceAccessLevel::view);
+    const HistoryRange range{ id, body.get<"startTime">().view(), body.get<"endTime">().view() };
+    try {
+        co_return co_await (body.get<"page">() ? readPage(db(c), range, body) : readRange(db(c), range));
     } catch (const ruvia::db_error& error) {
         const auto state = error.sqlstate();
         if (state == "22007" || state == "22008" || state == "22009") {
@@ -149,21 +246,6 @@ ruvia::task<ruvia::json_value> DeviceHistoryService::list(service::middleware::R
         }
         throw;
     }
-    if (!body.get<"page">() && result.get<"total">() > kHistoryRangeRecordLimit) {
-        service::common::fail(18002, "所选时间范围内历史记录超过 " + std::to_string(kHistoryRangeRecordLimit) + " 条，请缩小时间范围", 400);
-    }
-    // The 50,000-row DB projection includes a JSON index as well as the wire bytes.
-    // Keep this larger budget local to history; request bodies retain their normal limits.
-    constexpr ruvia::model_parse_options historyBudget{
-        .max_array_elements_ = 1024 * 1024,
-        .max_representation_bytes_ = 256 * 1024 * 1024,
-        .max_scanned_tokens_ = 4 * 1024 * 1024,
-    };
-    auto payload = ruvia::json_value::parse(std::move(result).take<"payload">(), historyBudget);
-    if (!payload) {
-        service::common::fail(18002, "历史数据过大，请缩小时间范围或分页查询", 400);
-    }
-    co_return std::move(*payload);
 }
 
 } // namespace service::device

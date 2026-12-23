@@ -1,36 +1,45 @@
 #include "service/features/edge/config_snapshot/config_snapshot.protocol.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <google/protobuf/io/coded_stream.h>
 #include <google/protobuf/io/zero_copy_stream_impl_lite.h>
 #include <limits>
 #include <set>
+#include <span>
 #include <utility>
 
 #include <ruvia/binary_text_encoding.h>
 #include <ruvia/model_json.h>
 
 #include "service/common/edge/edge.message.h"
+#include "service/common/telemetry/defaults.h"
+#include "service/common/telemetry/derived_point.h"
 #include "service/common/types/uuid.h"
 #include "service/features/configuration/configuration.protocol.h"
 #include "service/features/derived/derived.protocol.h"
-#include "service/features/edge/metadata/metadata.protocol.h"
 #include "service/utils/base64.h"
+#include "service/utils/number.h"
 
 namespace service::edge {
+namespace {
+
+RUVIA_MODEL(DeclaredProtocols, RUVIA_OPTIONAL_FIELD(protocols, ruvia::model_array<ruvia::model_string>, RUVIA_NULLABLE));
+RUVIA_MODEL(StorageIntervalConfig, RUVIA_OPTIONAL_FIELD(storageIntervalSeconds, std::int64_t, RUVIA_NULLABLE));
+
+} // namespace
 
 std::string ConfigSnapshotCodec::snapshotDocument(const Snapshot& snapshot) {
     SnapshotDocument document;
-    document.set<"epoch">(snapshot.epoch);
     auto& wires = document.ensure<"wires">();
     wires.reserve(snapshot.wires.size());
     for (const auto& wire : snapshot.wires) {
         wires.emplace_back(ruvia::base64_encode(wire));
     }
     auto& calculations = document.ensure<"calculations">();
-    calculations.reserve(snapshot.calculations.size());
-    for (const auto& [deviceId, definition] : snapshot.calculations) {
+    calculations.reserve(snapshot.configuration.calculations.size());
+    for (const auto& [deviceId, definition] : snapshot.configuration.calculations) {
         auto& calculation = calculations.emplace_back();
         calculation.set<"deviceId">(deviceId).set<"config">(definition.config);
         auto& sources = calculation.ensure<"sources">();
@@ -42,7 +51,7 @@ std::string ConfigSnapshotCodec::snapshotDocument(const Snapshot& snapshot) {
     return ruvia::to_json(document);
 }
 
-ConfigSnapshotCodec::Snapshot ConfigSnapshotCodec::decodeSnapshot(std::string_view nodeId, std::uint64_t revision, std::string_view digest, std::string_view payload) {
+ConfigSnapshotCodec::Snapshot ConfigSnapshotCodec::decodeSnapshot(std::string_view nodeId, std::uint64_t revision, std::string_view digest, std::string content, std::string_view payload) {
     const auto parsedDocument = ruvia::parse_json<SnapshotDocument>(payload);
     if (!parsedDocument.has_value()) {
         throw std::runtime_error("invalid persisted edge acquisition snapshot");
@@ -54,13 +63,14 @@ ConfigSnapshotCodec::Snapshot ConfigSnapshotCodec::decodeSnapshot(std::string_vi
     }
     Snapshot snapshot;
     snapshot.revision = revision;
-    snapshot.epoch = document.get<"epoch">();
     snapshot.digest = digest;
-    snapshot.itemCount = wires.size() - 2;
+    auto& configuration = snapshot.configuration;
+    configuration.content = std::move(content);
+    const auto itemCount = wires.size() - 2;
     ruvia::sha256 itemDigests;
     std::array<char, 2 * ruvia::sha256_digest_size> hex;
     snapshot.wires.reserve(wires.size());
-    snapshot.items.reserve(snapshot.itemCount);
+    configuration.items.reserve(itemCount);
     for (std::size_t index = 0; index < wires.size(); ++index) {
         auto wire = service::utils::decode_base64(wires[index].view(), service::message::edge::kMaxMessageSize);
         pb::Envelope envelope;
@@ -68,7 +78,7 @@ ConfigSnapshotCodec::Snapshot ConfigSnapshotCodec::decodeSnapshot(std::string_vi
             throw std::runtime_error("invalid persisted edge snapshot envelope");
         }
         if (index == 0) {
-            if (!envelope.has_config_begin() || envelope.config_begin().revision() != revision || envelope.config_begin().item_count() != snapshot.itemCount ||
+            if (!envelope.has_config_begin() || envelope.config_begin().revision() != revision || envelope.config_begin().item_count() != itemCount ||
                 envelope.config_begin().sha256().size() != ruvia::sha256_digest_size || ruvia::encode_lower_hex(hex, envelope.config_begin().sha256()) != digest) {
                 throw std::runtime_error("invalid persisted edge snapshot begin");
             }
@@ -94,7 +104,7 @@ ConfigSnapshotCodec::Snapshot ConfigSnapshotCodec::decodeSnapshot(std::string_vi
             }
             itemDigests.update(actual);
             item.set_sha256(std::move(expected));
-            snapshot.items.push_back(std::move(item));
+            configuration.items.push_back(std::move(item));
         }
         snapshot.wires.push_back(std::move(wire));
     }
@@ -107,10 +117,11 @@ ConfigSnapshotCodec::Snapshot ConfigSnapshotCodec::decodeSnapshot(std::string_vi
         for (const auto& source : calculation.get<"sources">()) {
             value.sources.emplace_back(source.view());
         }
-        if (value.sources.size() > 2 || !snapshot.calculations.emplace(std::string(calculation.get<"deviceId">().view()), std::move(value)).second) {
+        if (value.sources.size() > 2 || !configuration.calculations.emplace(std::string(calculation.get<"deviceId">().view()), std::move(value)).second) {
             throw std::runtime_error("invalid persisted edge calculation snapshot");
         }
     }
+    configuration.devices = deviceProfiles(configuration);
     return snapshot;
 }
 
@@ -168,43 +179,17 @@ ruvia::sha256_digest ConfigSnapshotCodec::itemDigest(std::string_view canonical)
     return digest;
 }
 
-void ConfigSnapshotCodec::appendWire(std::vector<std::string>& output, const pb::Envelope& envelope) {
+std::string ConfigSnapshotCodec::encodeWire(const pb::Envelope& envelope) {
     auto wire = protocol::encode(envelope);
     if (wire.empty()) {
         throw std::runtime_error("cannot encode edge configuration envelope");
     }
-    output.push_back(std::move(wire));
+    return wire;
 }
 
-bool ConfigSnapshotCodec::snapshotMatches(const AcquisitionSnapshot& snapshot, const std::vector<pb::ConfigItem>& current, const std::map<std::string, service::configuration::DerivedConfiguration>& calculations) {
-    if (snapshot.items.size() != current.size() || snapshot.calculations.size() != calculations.size()) {
-        return false;
-    }
-    for (std::size_t index = 0; index < current.size(); ++index) {
-        auto previous = snapshot.items[index];
-        auto now = current[index];
-        previous.clear_revision();
-        previous.clear_index();
-        previous.clear_sha256();
-        now.clear_revision();
-        now.clear_index();
-        now.clear_sha256();
-        if (previous.SerializeAsString() != now.SerializeAsString()) {
-            return false;
-        }
-    }
-    for (const auto& [id, previous] : snapshot.calculations) {
-        const auto found = calculations.find(id);
-        if (found == calculations.end() || previous.config != found->second.config || previous.sources != found->second.sources) {
-            return false;
-        }
-    }
-    return true;
-}
-
-metadata::NodeSnapshot ConfigSnapshotCodec::snapshotCatalog(const AcquisitionSnapshot& snapshot) {
-    metadata::NodeSnapshot result;
-    for (const auto& item : snapshot.items) {
+std::map<std::string, DeviceProfile, std::less<>> ConfigSnapshotCodec::deviceProfiles(const NodeConfiguration& configuration) {
+    std::map<std::string, DeviceProfile, std::less<>> result;
+    for (const auto& item : configuration.items) {
         if (!item.has_device()) {
             continue;
         }
@@ -212,25 +197,147 @@ metadata::NodeSnapshot ConfigSnapshotCodec::snapshotCatalog(const AcquisitionSna
         if (device.device_id().size() != 16 || device.endpoint_id().size() != 16) {
             throw std::runtime_error("invalid snapshot device identity");
         }
-        const auto id = service::common::uuidText(device.device_id());
-        const auto calculation = snapshot.calculations.find(id);
-        if (calculation == snapshot.calculations.end()) {
+        auto id = service::common::uuidText(device.device_id());
+        const auto calculation = configuration.calculations.find(id);
+        if (calculation == configuration.calculations.end()) {
             throw std::runtime_error("snapshot device calculation is missing");
         }
         const auto& primary = calculation->second.sources.empty() ? calculation->second.config : calculation->second.sources.front();
-        const auto parsedConfig = ruvia::json_value::parse(primary);
-        if (!parsedConfig.has_value()) {
-            throw std::runtime_error("invalid snapshot device policy");
-        }
-        const auto& config = parsedConfig.value();
-        const auto policy = config.get<service::configuration::StoragePolicyConfig>();
-        const auto protocol = protocol::TelemetryValues::protocolName(device.protocol());
+        const auto config = ruvia::json_value::parse(primary);
+        const auto policy = config ? config->get<service::configuration::StoragePolicyConfig>() : std::nullopt;
+        auto protocol = protocol::TelemetryValues::protocolName(device.protocol());
         if (!policy || protocol.empty()) {
             throw std::runtime_error("invalid snapshot device policy");
         }
-        result.emplace(id, metadata::Device{ service::common::uuidText(device.endpoint_id()), device.device_code(), protocol, std::string(policy->get<"storagePolicy">().view()), metadata::onlineWindowMilliseconds(device.online_timeout_sec()), metadata::storageIntervalSeconds(config) });
+        result.emplace(std::move(id), DeviceProfile{ service::common::uuidText(device.endpoint_id()), device.device_code(), std::move(protocol), std::string(policy->get<"storagePolicy">().view()), onlineWindowMilliseconds(device.online_timeout_sec()), storageIntervalSeconds(*config) });
     }
     return result;
+}
+
+std::string ConfigSnapshotCodec::contentDigest(const NodeConfiguration& configuration) {
+    ruvia::sha256 hash;
+    // 每段带长度，不同字段划分不会得到相同摘要。
+    const auto append = [&hash](std::string_view value) {
+        hash.update_u64_le(value.size());
+        hash.update(value);
+    };
+    std::string wire;
+    hash.update_u64_le(configuration.items.size());
+    for (const auto& item : configuration.items) {
+        if (!encodeItem(item, wire)) {
+            throw std::runtime_error("cannot encode edge config item");
+        }
+        append(wire);
+    }
+    for (const auto& [id, calculation] : configuration.calculations) {
+        append(id);
+        append(calculation.config);
+        hash.update_u64_le(calculation.sources.size());
+        for (const auto& source : calculation.sources) {
+            append(source);
+        }
+    }
+    return ruvia::encode_lower_hex(hash.finish());
+}
+
+void ConfigSnapshotCodec::requireSupport(std::string_view capability, const std::vector<pb::ConfigItem>& items) {
+    std::set<std::string_view> required;
+    for (const auto& item : items) {
+        if (!item.has_device()) {
+            continue;
+        }
+        switch (item.device().protocol()) {
+            case pb::PROTOCOL_MC:
+                required.emplace("MC");
+                break;
+            case pb::PROTOCOL_FINS:
+                required.emplace("FINS");
+                break;
+            case pb::PROTOCOL_DLT645:
+                required.emplace("DLT645");
+                break;
+            case pb::PROTOCOL_EXTERNAL_IO:
+                required.emplace("ExternalIO");
+                break;
+            default:
+                break;
+        }
+    }
+    if (!required.empty()) {
+        const auto document = ruvia::json_value::parse(capability);
+        const auto declared = document ? service::common::derivedRecord<DeclaredProtocols>(*document) : DeclaredProtocols{};
+        if (const auto& protocols = declared.get<"protocols">()) {
+            for (const auto& protocol : *protocols) {
+                required.erase(protocol.view());
+            }
+        }
+        if (!required.empty()) {
+            throw UnsupportedConfiguration("边缘固件尚未声明支持协议 " + std::string(*required.begin()));
+        }
+    }
+    if (items.size() > 512) {
+        throw UnsupportedConfiguration("配置条目超过 nanopb v1 的 512 条上限");
+    }
+}
+
+NodeConfiguration ConfigSnapshotCodec::configuration(std::string_view capability, std::span<const std::string> channels, const std::vector<service::configuration::DeviceModel>& devices) {
+    const auto supported = capability.empty() ? service::common::DeviceConfigCapability{} : service::common::deviceConfigCapability(capability);
+    const auto& externalIo = supported.get<"externalIo">();
+    const bool externalIoSupported = externalIo && externalIo->get<"supported">().value_or(false);
+    NodeConfiguration result;
+    for (const auto& model : devices) {
+        const auto& device = model.device;
+        result.devices.emplace(device.id, DeviceProfile{ device.linkId, device.code, device.protocol, device.storagePolicy, onlineWindowMilliseconds(device.onlineTimeout), device.storageIntervalSeconds });
+        result.calculations.emplace(device.id, externalIoSupported ? model.calculation : service::configuration::DerivedConfiguration{ device.calculationConfig, {} });
+        for (const auto* id : { &device.id, &device.linkId, &device.modelId, &model.externalIoModelId }) {
+            if (!id->empty()) {
+                result.references.insert(*id);
+            }
+        }
+    }
+    try {
+        if (!channels.empty() && !supported.get<"dtu">().value_or(false)) {
+            throw UnsupportedConfiguration("边缘固件尚未声明支持 DTU 透传，不能下发透传配置");
+        }
+        for (std::string_view encoded : channels) {
+            // 历史 DTU 记录只消费完整字节，末尾孤立的半字节不参与解码。
+            encoded.remove_suffix(encoded.size() % 2);
+            std::string wire(encoded.size() / 2, '\0');
+            auto& item = result.items.emplace_back();
+            item.set_kind(pb::CONFIG_ITEM_DTU);
+            if (!ruvia::decode_hex(encoded, ruvia::as_mutable_bytes(std::span(wire))) || !item.mutable_dtu()->ParseFromString(wire)) {
+                throw std::runtime_error("invalid DTU configuration");
+            }
+        }
+        appendConfiguredDevices(result.items, devices, service::common::derivedFunctionLevel(supported), externalIoSupported, supported.get<"derivedOutputTypes">().value_or(false));
+        requireSupport(capability, result.items);
+        result.content = contentDigest(result);
+    } catch (const std::exception& error) {
+        result.items.clear();
+        result.rejection = error.what();
+    }
+    return result;
+}
+
+std::int64_t ConfigSnapshotCodec::onlineWindowMilliseconds(std::int64_t seconds) noexcept {
+    if (seconds < 1) {
+        seconds = 300;
+    }
+    if (seconds > std::numeric_limits<std::int64_t>::max() / 1000) {
+        return std::numeric_limits<std::int64_t>::max();
+    }
+    return seconds * 1000;
+}
+
+std::int64_t ConfigSnapshotCodec::storageIntervalSeconds(std::string_view field) {
+    const auto value = service::utils::parseInt64(field);
+    return std::clamp<std::int64_t>(value.value_or(0), 0, service::message::kStorageIntervalSecondsMaximum);
+}
+
+std::int64_t ConfigSnapshotCodec::storageIntervalSeconds(const ruvia::json_value& config) {
+    const auto fields = config.get<StorageIntervalConfig>();
+    const auto value = fields ? fields->get<"storageIntervalSeconds">().value_or(0) : 0;
+    return std::clamp<std::int64_t>(value, 0, service::message::kStorageIntervalSecondsMaximum);
 }
 
 void ConfigSnapshotCodec::appendConfiguredDevices(std::vector<pb::ConfigItem>& items, const std::vector<service::configuration::DeviceModel>& devices, unsigned derivedFunctionLevel, bool externalIoSupported, bool derivedOutputTypes) {
@@ -256,7 +363,7 @@ void ConfigSnapshotCodec::appendConfiguredDevices(std::vector<pb::ConfigItem>& i
             value->set_enabled(link.enabled);
             if (link.transport == "io") {
                 if (protocol != pb::PROTOCOL_EXTERNAL_IO || !externalIoSupported) {
-                    throw std::invalid_argument("external IO endpoint requires node capability");
+                    throw UnsupportedConfiguration("边缘固件尚未声明支持外部 IO，不能下发独立 IO 设备");
                 }
                 value->set_transport(pb::TRANSPORT_EXTERNAL_IO);
             } else if (link.transport == "serial") {
@@ -357,14 +464,14 @@ void ConfigSnapshotCodec::appendConfiguredDevices(std::vector<pb::ConfigItem>& i
                 continue;
             }
             if (derivedFunctionLevel == 0) {
-                throw DerivedFunctionsUnsupported("边缘固件尚不支持派生点，请先升级固件");
+                throw UnsupportedConfiguration("边缘固件尚不支持派生点，请先升级固件");
             }
             const auto required = service::derived::derivedFunctionRequirements(point, derivedFunctionLevel);
             if (required.level > derivedFunctionLevel) {
-                throw DerivedFunctionsUnsupported("设备「" + definition.name + "」的派生点「" + point.name + "」使用的 " + required.names + " 需要公式函数级别 " + std::to_string(required.level) + "，固件仅支持级别 " + std::to_string(derivedFunctionLevel) + "，请先升级边缘固件");
+                throw UnsupportedConfiguration("设备「" + definition.name + "」的派生点「" + point.name + "」使用的 " + required.names + " 需要公式函数级别 " + std::to_string(required.level) + "，固件仅支持级别 " + std::to_string(derivedFunctionLevel) + "，请先升级边缘固件");
             }
             if (!derivedOutputTypes && service::derived::hasExtendedDerivedOutput(point)) {
-                throw DerivedFunctionsUnsupported("设备「" + definition.name + "」的派生点「" + point.name + "」的输出数据类型需要升级边缘固件至 0.3.89 或更新版本");
+                throw UnsupportedConfiguration("设备「" + definition.name + "」的派生点「" + point.name + "」的输出数据类型需要升级边缘固件至 0.3.89 或更新版本");
             }
             pb::ConfigItem item;
             item.set_kind(pb::CONFIG_ITEM_DERIVED_POINT);

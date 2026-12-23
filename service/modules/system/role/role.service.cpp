@@ -21,7 +21,6 @@
 #include "service/infra/worker/uuid_v7.h"
 #include "service/modules/system/dept/dept.service.h"
 #include "service/modules/system/identity/identity.service.h"
-#include "service/modules/system/outbox/outbox.service.h"
 #include "service/modules/system/role/role.entity.h"
 #include "service/modules/system/role/role.error.h"
 
@@ -279,7 +278,6 @@ ruvia::task<void> RoleService::create(ruvia::context& c, const CreateRoleBody& b
         role.set_null<"description">();
     }
     (void)co_await ruvia::db(c).repository<entities::RoleEntity>().insert(role);
-    co_await service::system::OutboxService::notifyCommitted(c);
 }
 
 ruvia::task<void> RoleService::update(ruvia::context& c, std::string_view id, const UpdateRoleBody& body, std::string_view operatorId) {
@@ -318,7 +316,6 @@ ruvia::task<void> RoleService::update(ruvia::context& c, std::string_view id, co
     if (!changed) {
         co_return;
     }
-    co_await service::system::OutboxService::notifyCommitted(c);
 }
 
 ruvia::task<void> RoleService::remove(ruvia::context& c, std::string_view id, std::string_view operatorId) {
@@ -336,7 +333,6 @@ ruvia::task<void> RoleService::remove(ruvia::context& c, std::string_view id, st
             deletionChanges
         );
     });
-    co_await service::system::OutboxService::notifyCommitted(c);
 }
 
 } // namespace service::role

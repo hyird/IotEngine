@@ -11,7 +11,6 @@
 
 #include "service/common/access/access.message.h"
 #include "service/common/access/webhook.headers.h"
-#include "service/common/configuration/configuration.message.h"
 #include "service/common/types/timestamp.h"
 #include "service/features/open_access/delivery_payload.h"
 #include "service/features/open_access/delivery_store.h"
@@ -77,10 +76,8 @@ void testWebhookEnvelope() {
     require(data(R"({"dev\u0069ce":{"id":"spoofed"},"status":"online","details":{ "value":1.20e+3, "text":"\u0061" }})") == R"({"device":{"id":"device-1","code":"dev","name":"a\n\"b"},"status":"online","details":{ "value":1.20e+3, "text":"\u0061" }})", "webhook lost trusted device identity or raw field values");
     require(data(R"({"status":true,"statu\u0073":false})") == R"({"device":{"id":"device-1","code":"dev","name":"a\n\"b"}})", "duplicate event fields must not resolve to one occurrence");
     event.eventType = "device.image.reported";
-    require(data(R"({"values":{"camera":{"type":"JPEG","name":"Camera","value":"data:image/jpeg;base64,AQ=="}}})") == R"({"device":{"id":"device-1","code":"dev","name":"a\n\"b"},"image":{"id":"camera","name":"Camera","data":"data:image/jpeg;base64,AQ==","time":"1970-01-01T00:00:00Z"}})", "webhook image payload contract changed");
+    require(data(R"({"id":"camera","name":"Camera","data":"data:image/jpeg;base64,AQ=="})") == R"({"device":{"id":"device-1","code":"dev","name":"a\n\"b"},"image":{"id":"camera","name":"Camera","data":"data:image/jpeg;base64,AQ==","time":"1970-01-01T00:00:00Z"}})", "webhook image payload contract changed");
     require(data("invalid") == R"({"device":{"id":"device-1","code":"dev","name":"a\n\"b"}})", "malformed image event fallback changed");
-    require(data(R"({"values":{"not-an-image":{"value":5},"camera":{"value":"data:image/png;base64,AQ=="}}})") == R"({"device":{"id":"device-1","code":"dev","name":"a\n\"b"},"image":{"id":"camera","name":"image","data":"data:image/png;base64,AQ==","time":"1970-01-01T00:00:00Z"}})", "image detection lost the first data URL or exposed a different point");
-    require(data(R"({"values":{"missing":{"type":"JPEG"},"cleared":{"type":"JPEG","value":null}}})") == R"({"device":{"id":"device-1","code":"dev","name":"a\n\"b"},"image":{"id":"cleared","name":"image","data":null,"time":"1970-01-01T00:00:00Z"}})", "image event confused a missing field with an explicit null");
     event.eventType = "device.command.updated";
     require(data(R"({"commandId":"c","status":"done","actualValues":[ null,1.0 ]})") == R"({"device":{"id":"device-1","code":"dev","name":"a\n\"b"},"command":{"id":"c","status":"done","reason":null,"elements":[],"actual_values":[ null,1.0 ]}})", "command event lost nulls, fallback arrays, or actual_values");
     require(data(R"({"commandId":"c","elements":[{"elementId":"switch","value":"001"}],"actualValues":null})") == R"({"device":{"id":"device-1","code":"dev","name":"a\n\"b"},"command":{"id":"c","status":null,"reason":null,"elements":[{"elementId":"switch","value":"001"}],"actual_values":null}})", "command payload changed element spelling or replaced explicit null with a default");
@@ -131,9 +128,6 @@ int main() {
                 "open-access publication idempotency key changed");
         require(dataPublication != service::message::access::stream::eventPublicationKey("019fd9f6-4be5-7272-a194-9e571bce848d", "device.command.updated"), "different event types incorrectly share an idempotency key");
         require(service::message::access::stream::event() == "iot:channel:open-access:event" && service::message::access::stream::deliveryResult() == "iot:channel:open-access:delivery-result" && service::message::access::stream::sessionChanges() == "iot:channel:open-access:session-change", "shared access streams changed");
-        require(service::message::access::stream::catalogChanges(0) != service::message::access::stream::catalogChanges(1), "webhook workers share a catalog refresh Stream");
-        require(service::message::access::stream::catalogChanges(0) != service::message::access::stream::sessionChanges(), "local catalog refresh and shared session work must use distinct streams");
-        require(service::message::configuration::runtimeChangesStream() != service::message::access::stream::catalogChanges(0), "independent config consumers must not XDEL from a shared Stream");
         const auto encodedSession = service::message::access::session::encode(
             "019fd9f6-4be5-7272-a194-9e571bce848d",
             "production key",

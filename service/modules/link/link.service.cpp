@@ -172,12 +172,11 @@ ruvia::task<void> LinkService::create(service::middleware::RequestContext& c, co
         );
         co_await service::system::OutboxService::enqueueConfigEvent(transaction, "link", "created", id, service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>()));
     });
-    co_await service::system::OutboxService::notifyCommitted(c);
 }
 
 ruvia::task<void> LinkService::update(service::middleware::RequestContext& c, std::string_view id, const SaveLinkBody& body) {
     requireCollector(body);
-    const auto changed = co_await db(c).in_transaction([&c, id, &body](ruvia::db_transaction& transaction) -> ruvia::task<bool> {
+    co_await db(c).in_transaction([&c, id, &body](ruvia::db_transaction& transaction) -> ruvia::task<void> {
         co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kAcquisitionConfiguration);
         auto lookupBuilder = transaction.repository<entities::LinkEntity>().query_builder();
         lookupBuilder.select({ { "mode", ruvia::pg_expr::json_get_text(entities::LinkEntity::column<"endpoint">().to_expr(), "mode") }, entities::LinkEntity::column<"protocol">().select(), { "created_by", sql::text(entities::LinkEntity::column<"created_by">().to_expr()) }, { "endpoint", sql::text(entities::LinkEntity::column<"endpoint">().to_expr()) } }).where(sql::activeId<entities::LinkEntity>(id) && entities::LinkEntity::column<"execution">() == "collector");
@@ -195,14 +194,10 @@ ruvia::task<void> LinkService::update(service::middleware::RequestContext& c, st
         queryBuilder.and_where((nameChanged || endpointChanged) || statusChanged);
         const auto updated = co_await queryBuilder.execute();
         if (updated.affected_rows() == 0) {
-            co_return false;
+            co_return;
         }
         co_await service::system::OutboxService::enqueueConfigEvent(transaction, "link", "updated", config.id, service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>()));
-        co_return true;
     });
-    if (changed) {
-        co_await service::system::OutboxService::notifyCommitted(c);
-    }
 }
 
 ruvia::task<void> LinkService::remove(service::middleware::RequestContext& c, std::string_view id) {
@@ -234,7 +229,6 @@ ruvia::task<void> LinkService::remove(service::middleware::RequestContext& c, st
         );
         co_await service::system::OutboxService::enqueueConfigEvent(transaction, "link", "deleted", id, service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>()));
     });
-    co_await service::system::OutboxService::notifyCommitted(c);
 }
 
 } // namespace service::link

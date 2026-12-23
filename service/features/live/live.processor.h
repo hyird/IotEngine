@@ -23,33 +23,6 @@
 namespace service::live {
 
 template <typename Redis>
-ruvia::task<void> publishOutboxNotify(const Redis& redis, const service::message::RedisChannelScope& scope) {
-    try {
-        (void)co_await redis.publish(service::message::live::outboxNotifyChannel(scope), "1");
-    } catch (const std::exception& error) {
-        // Outbox rows are durable in PostgreSQL and recovered by the coordinator's
-        // bounded poll if a wakeup notification cannot be published.
-        LOG_WARN << "publish outbox notify failed: " << error.what();
-    }
-}
-
-template <typename Context>
-ruvia::task<void> notifyOutboxIfWorker(Context& context) {
-    if constexpr (requires {
-                      context.template worker_state<std::optional<service::common::WorkerIdentity>>();
-                      ruvia::redis(context);
-                  }) {
-        try {
-            if (const auto& identity = context.template worker_state<std::optional<service::common::WorkerIdentity>>()) {
-                co_await publishOutboxNotify(ruvia::redis(context), identity->channels);
-            }
-        } catch (const std::logic_error&) {
-        }
-    }
-    co_return;
-}
-
-template <typename Redis>
 ruvia::task<void> publishAuthRevoke(
     const Redis& redis,
     const service::message::RedisChannelScope& scope,

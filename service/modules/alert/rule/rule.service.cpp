@@ -11,7 +11,6 @@
 #include <ruvia/db_query.h>
 #include <ruvia/db_repository.h>
 
-#include "service/common/alert/alert.port.h"
 #include "service/common/http/http.h"
 #include "service/common/types/uuid.h"
 #include "service/infra/worker/uuid_v7.h"
@@ -24,7 +23,6 @@
 #include "service/modules/device_access/device_access.service.h"
 #include "service/modules/device_access/device_scope_query.service.h"
 #include "service/modules/system/auth/auth.service.h"
-#include "service/modules/system/outbox/outbox.service.h"
 #include "service/utils/text.h"
 
 namespace service::alert {
@@ -93,16 +91,9 @@ ruvia::task<void> resolveAndRemove(service::middleware::RequestContext& c, ruvia
             .and_where(Record::column<"status">().in({ "active", "acknowledged" }));
         (void)co_await recordsBuilder.execute();
     });
-    co_await rule::notifyCommitted(c);
 }
 
 } // namespace
-
-ruvia::task<void> rule::notifyCommitted(service::middleware::RequestContext& c) {
-    co_await service::system::OutboxService::notifyCommitted(c);
-    co_await service::common::requirePort<service::common::AlertControlPort>(c, "Alert control port is not registered")
-        .refresh(service::common::connectionContext(c));
-}
 
 ruvia::task<std::string> AlertRuleService::list(service::middleware::RequestContext& c, const AlertListQuery& parameters) {
     const auto actor = co_await service::device::DeviceAccessService::actor(c);
@@ -175,7 +166,6 @@ ruvia::task<void> AlertRuleService::create(service::middleware::RequestContext& 
             id
         );
     });
-    co_await rule::notifyCommitted(c);
 }
 
 ruvia::task<void> AlertRuleService::update(service::middleware::RequestContext& c, std::string_view id, const RuleInput& input) {
@@ -199,7 +189,6 @@ ruvia::task<void> AlertRuleService::update(service::middleware::RequestContext& 
         .and_where(ruvia::db_expr::column(Rule::column_name<"id">()) == ruvia::db_expr::value(id).cast(Type::uuid))
         .and_where(ruvia::db_expr::column(Rule::column_name<"deleted_at">()).is_null());
     (void)co_await queryBuilder.execute();
-    co_await rule::notifyCommitted(c);
 }
 
 ruvia::task<void> AlertRuleService::remove(service::middleware::RequestContext& c, std::string_view id) {

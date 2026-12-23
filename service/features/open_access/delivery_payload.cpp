@@ -46,31 +46,13 @@ std::string serializeEvent(const Delivery& delivery, Data data) {
 }
 
 std::optional<Image> eventImage(std::string_view payload, std::string_view occurredAt) {
-    auto report = ruvia::parse_json<message::telemetry::ReportedValues>(payload);
+    auto report = ruvia::parse_json<wire::ReportedImage>(payload);
     if (!report) {
         return std::nullopt;
     }
-    for (auto& entry : report->ensure<"values">()) {
-        auto& point = entry.value_;
-        if (!point.is_present<"value">()) {
-            continue;
-        }
-        const auto& type = point.get<"type">();
-        if (!type || type->view() != "JPEG") {
-            const auto& value = point.get<"value">();
-            const auto text = value ? value->get<ruvia::model_string>() : std::nullopt;
-            if (!text || !text->view().starts_with("data:image/")) {
-                continue;
-            }
-        }
-        Image image;
-        image.set<"id">(entry.key_.view())
-            .set<"name">(std::move(point).take<"name">().value_or(ruvia::model_string("image")))
-            .set<"data">(std::move(point).take<"value">().value_or(ruvia::json_value{}))
-            .set<"time">(occurredAt);
-        return image;
-    }
-    return std::nullopt;
+    Image image;
+    image.set<"id">(std::move(*report).take<"id">()).set<"name">(std::move(*report).take<"name">()).set<"data">(std::move(*report).take<"data">()).set<"time">(occurredAt);
+    return image;
 }
 
 Command eventCommand(std::string_view payload) {
@@ -115,8 +97,8 @@ ruvia::json_value formatRealtimeData(std::string_view deviceId, const DeviceCata
             .set<"access">(point.writable ? "rw" : "ro")
             .set<"unit">(point.unit())
             .set<"value">(message::telemetry::latestPointValue(point));
-        if (point.reading && point.reading->at > 0) {
-            value.set<"time">(service::common::utcTimestampFromMilliseconds(point.reading->at));
+        if (point.reading && point.reading.frame->at > 0) {
+            value.set<"time">(service::common::utcTimestampFromMilliseconds(point.reading.frame->at));
         } else {
             value.set_null<"time">();
         }

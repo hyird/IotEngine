@@ -13,7 +13,6 @@
 #include "service/common/vpn/vpn.message.h"
 #include "service/modules/system/audit/audit.service.h"
 #include "service/modules/system/auth/auth.service.h"
-#include "service/modules/system/outbox/outbox.service.h"
 #include "service/modules/vpn/control.internal.h"
 #include "service/modules/vpn/query.internal.h"
 #include "service/modules/vpn/vpn.entity.h"
@@ -117,7 +116,6 @@ ruvia::task<void> VpnRouteService::update(
         }
         co_return std::move(*current).take<"edge_peer_id">();
     });
-    co_await service::system::OutboxService::notifyCommitted(c);
     co_await service::audit::recordSuccess(db(c), c.worker_state<service::common::UuidV7State>(), c.userId, "vpn.route.update", "vpn_route", id);
     co_await queueEdgeConfig(c, edgePeerId);
 }

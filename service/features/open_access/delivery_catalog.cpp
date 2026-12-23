@@ -16,7 +16,6 @@
 #include "service/common/access/access.message.h"
 #include "service/common/database/expression.h"
 #include "service/common/security/secret_key.h"
-#include "service/features/messaging/messaging.processor.h"
 #include "service/features/open_access/access.entity.h"
 #include "service/modules/device/device.tables.entity.h"
 #include "service/modules/open_access/open_access.tables.entity.h"
@@ -72,9 +71,15 @@ std::shared_ptr<const Target> decodeTarget(persistence::DeliveryTarget& row, std
 
 } // namespace
 
-ruvia::task<BoundDevices> loadBoundDevices(ruvia::web_worker_context& context) {
-    auto query = ruvia::db(context).repository<Binding>().query_builder();
-    query.select({ { "device_id", sql::text(Binding::column<"device_id">().to_expr()) } }).distinct();
+ruvia::task<BoundDevices> loadBoundDevices(ruvia::db_executor database) {
+    const auto events = ruvia::pg_column<Entity, "event_types">("t");
+    auto query = database.repository<Entity>().query_builder("t");
+    query.select({ { "device_id", sql::text(Binding::column<"device_id">("binding").to_expr()) } })
+        .distinct()
+        .join<Binding>(ruvia::db_join_type::inner, "binding", Binding::column<"access_key_id">("binding") == Entity::column<"access_key_id">("t"))
+        .where(Entity::column<"deleted_at">("t").is_null())
+        .and_where(Entity::column<"status">("t") == "enabled")
+        .and_where(events.json_contains(R"(["device.data.reported"])") || events.json_contains(R"(["device.image.reported"])"));
     auto ids = co_await query.get_scalars<std::string>();
     co_return BoundDevices(std::make_move_iterator(ids.begin()), std::make_move_iterator(ids.end()));
 }
@@ -122,13 +127,6 @@ ruvia::task<Catalog> loadCatalog(ruvia::web_worker_context& context, std::span<c
         }
     }
     co_return catalog;
-}
-
-ruvia::task<BoundDevices> reloadCatalog(ruvia::web_worker_context& context, std::string_view receiptConsumer, const std::vector<message::StreamMessage>& messages) {
-    const auto eventIds = service::messaging::idempotency::eventIds(messages);
-    auto devices = co_await loadBoundDevices(context);
-    co_await service::messaging::idempotency::markProcessed(context, receiptConsumer, eventIds);
-    co_return devices;
 }
 
 } // namespace service::access::delivery

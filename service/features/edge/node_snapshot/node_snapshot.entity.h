@@ -7,9 +7,7 @@
 
 namespace service::edge::persistence {
 
-RUVIA_DB_PROJECTION(EdgeAuthorization, RUVIA_DB_COLUMN(imei, std::string), RUVIA_DB_COLUMN(id, std::string), RUVIA_DB_COLUMN(enrollment_status, std::string));
-
-RUVIA_DB_PROJECTION(CapabilityDelta, RUVIA_DB_COLUMN(replay, bool), RUVIA_DB_COLUMN(changed, bool), RUVIA_DB_COLUMN(vpn_changed, bool));
+RUVIA_DB_PROJECTION(CapabilityDelta, RUVIA_DB_COLUMN(new_session, bool), RUVIA_DB_COLUMN(changed, bool), RUVIA_DB_COLUMN(vpn_changed, bool));
 
 inline constexpr std::string_view kSaveIoStateScript = R"lua(
 if redis.call('GET',KEYS[2]) ~= ARGV[2] then return 0 end

@@ -12,8 +12,6 @@ namespace service::messaging::persistence {
 
 RUVIA_DB_PROJECTION(PendingEvent, RUVIA_DB_COLUMN(id, std::string), RUVIA_DB_COLUMN(event_type, std::string), RUVIA_DB_COLUMN(aggregate_type, std::string), RUVIA_DB_COLUMN(aggregate_id, std::string), RUVIA_DB_COLUMN(action, std::string), RUVIA_DB_COLUMN(schema_version, std::int32_t), RUVIA_DB_COLUMN(occurred_at_ms, std::int64_t), RUVIA_DB_COLUMN(device_code, std::string), RUVIA_DB_COLUMN(data, std::string));
 
-RUVIA_DB_ENTITY(OutboxCountEntity, "outbox_count", RUVIA_DB_COLUMN(stripe, std::int32_t, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::integer, .primary_key_ = true }), RUVIA_DB_COLUMN(pending, std::int64_t, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::big_int }), RUVIA_DB_COLUMN(dead, std::int64_t, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::big_int }));
-
 RUVIA_DB_PROJECTION(OutboxMetrics, RUVIA_DB_COLUMN(pending, std::int64_t), RUVIA_DB_COLUMN(dead_lettered, std::int64_t), RUVIA_DB_COLUMN(oldest_at_ms, std::int64_t));
 
 } // namespace service::messaging::persistence

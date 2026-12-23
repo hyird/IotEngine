@@ -25,7 +25,6 @@
 #include "service/modules/edge_node/expression.internal.h"
 #include "service/modules/edge_node/network/network.internal.h"
 #include "service/modules/edge_node/operations/operations.service.h"
-#include "service/modules/system/outbox/outbox.service.h"
 
 namespace service::edge_node {
 
@@ -212,7 +211,6 @@ ruvia::task<void> createNetworkTaskAndQueue(
     entities::EdgeTaskEntity task;
     task.set<"id">(taskId).set<"node_id">(nodeId).set<"task_type">("network").set<"request">(ruvia::to_json(metadata)).set<"created_by">(c.userId);
     (void)co_await db(c).repository<entities::EdgeTaskEntity>().insert(task);
-    co_await service::system::OutboxService::notifyCommitted(c);
     co_await EdgeOperationService::queueControl(c, nodeId, service::message::edge::NodeOperation::QueueNetwork, request);
 }
 

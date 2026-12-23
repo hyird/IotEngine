@@ -541,16 +541,16 @@ void requireAuthSessionCacheAndLiveHub() {
 
     auto hub = std::make_shared<service::live::LiveHub>();
     service::common::LivePort& port = *hub;
-    hub->configureChannels("auth:revoke", { "outbox:notify" });
-    int outboxNotifications = 0;
+    hub->configureChannels("auth:revoke", { "topic:static" });
+    int staticConfirmations = 0;
     std::string lastRevokeKind;
     std::string lastRevokeTarget;
-    const auto outbox = port.watch({ "outbox:notify" }, {}, [&outboxNotifications](bool ready) {
+    const auto fixed = port.watch({ "topic:static" }, {}, [&staticConfirmations](bool ready) {
         if (ready) {
-            ++outboxNotifications;
+            ++staticConfirmations;
         }
     });
-    hub->onChannelConfirmed("outbox:notify");
+    hub->onChannelConfirmed("topic:static");
     hub->setAuthRevoke([&](std::string_view kind, std::string_view targetId) {
         lastRevokeKind = kind;
         lastRevokeTarget = targetId;
@@ -590,7 +590,7 @@ void requireAuthSessionCacheAndLiveHub() {
     require(subA->consumeScopeChanged() && !subB->consumeScopeChanged(), "session channel must toggle scopeChanged only for matching subscriber");
 
     hub->onSubscriptionReady(true);
-    require(outbox->confirmed() && outboxNotifications == 1 && lastRevokeKind == "invalidate" && subA->consumeOverflow(), "recovered Pub/Sub subscription must trigger outbox/auth/overflow recovery");
+    require(fixed->confirmed() && staticConfirmations == 1 && lastRevokeKind == "invalidate" && subA->consumeOverflow(), "recovered Pub/Sub subscription must trigger channel, auth and overflow recovery");
 
     require(subB->consumeOverflow(), "recovery skipped the other subscriber");
     const auto sibling = port.subscribe({}, std::nullopt, userA, sessionA2, {});

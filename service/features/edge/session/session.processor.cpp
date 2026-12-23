@@ -8,12 +8,10 @@
 
 namespace service::edge {
 
-void SessionDispatcher::activate(std::size_t index) {
+void SessionDispatcher::activate() {
     if (running_) {
         throw std::runtime_error("edge dispatcher is already running");
     }
-    workerIndex_ = index;
-    failed_ = false;
     running_ = true;
 }
 
@@ -22,18 +20,16 @@ void SessionDispatcher::clear() noexcept {
     sessions_.clear();
 }
 
-std::size_t SessionDispatcher::workerIndex() const {
-    if (!workerIndex_) {
+void SessionDispatcher::registerSession(const std::string& nodeId, std::uint64_t epoch, SessionCallbacks callbacks) {
+    if (!running_) {
         throw std::runtime_error("edge dispatcher is not ready");
     }
-    return *workerIndex_;
-}
-
-void SessionDispatcher::registerSession(std::string nodeId, std::uint64_t epoch, SessionWake wake, SessionFailure failure) {
-    if (!running_ || failed_ || !wake) {
-        throw std::runtime_error("edge dispatcher is not ready");
+    Target target{ epoch, std::move(callbacks) };
+    if (const auto [current, inserted] = sessions_.try_emplace(nodeId, std::move(target)); !inserted) {
+        // 先登记新会话再通知旧会话，旧会话注销时按 epoch 识别，不影响新会话。
+        std::swap(current->second, target);
+        target.callbacks.replaced();
     }
-    sessions_.insert_or_assign(std::move(nodeId), SessionTarget{ epoch, std::move(wake), std::move(failure) });
 }
 
 void SessionDispatcher::unregisterSession(std::string_view nodeId, std::uint64_t epoch) noexcept {
@@ -43,42 +39,24 @@ void SessionDispatcher::unregisterSession(std::string_view nodeId, std::uint64_t
     }
 }
 
-bool SessionDispatcher::failed() const noexcept {
-    return failed_;
-}
-
-void SessionDispatcher::failSessions(std::string_view reason) noexcept {
-    failed_ = true;
-    // Socket abort can synchronously unregister the session or its peers.
-    while (!sessions_.empty()) {
-        auto session = sessions_.extract(sessions_.begin());
-        auto& target = session.mapped();
-        try {
-            if (target.failure) {
-                target.failure(reason);
-            }
-        } catch (const std::exception& error) {
-            LOG_WARN << "edge session failure notification failed: " << error.what();
-        } catch (...) {
-            LOG_WARN << "edge session failure notification failed: unknown error";
-        }
-    }
-}
-
 bool SessionDispatcher::deliver(std::string_view nodeId) {
     const auto current = sessions_.find(nodeId);
     if (current == sessions_.end()) {
         return true;
     }
     try {
-        current->second.wake();
+        current->second.callbacks.wake();
         return true;
     } catch (const std::exception& error) {
-        LOG_WARN << "edge dispatch worker " << workerIndex() << " wake failed: " << error.what();
-    } catch (...) {
-        LOG_WARN << "edge dispatch worker " << workerIndex() << " wake failed: unknown error";
+        LOG_WARN << "edge session wake failed: node=" << nodeId << " error=" << error.what();
     }
     return false;
+}
+
+void SessionDispatcher::notifyChanged(std::span<const std::string_view> ids) const {
+    for (const auto& [nodeId, target] : sessions_) {
+        target.callbacks.changed(ids);
+    }
 }
 
 } // namespace service::edge

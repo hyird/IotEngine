@@ -1,15 +1,11 @@
-#include <exception>
 #include <utility>
 
 #include <ruvia/db_executor.h>
 #include <ruvia/db_repository.h>
-#include <ruvia/redis_executor.h>
 
-#include "service/common/access/access.message.h"
 #include "service/common/database/expression.h"
 #include "service/common/http/http.h"
 #include "service/common/types/uuid.h"
-#include "service/infra/logging/log.h"
 #include "service/infra/worker/uuid_v7.h"
 #include "service/modules/open_access/catalog/catalog.internal.h"
 #include "service/modules/open_access/open_access.error.h"
@@ -74,16 +70,6 @@ ruvia::task<void> removeTarget(service::middleware::RequestContext& c, std::stri
         }
         co_await system::OutboxService::enqueueConfigEvent(transaction, kind, "deleted", id, infra::nextUuidV7(c.worker_state<common::UuidV7State>()));
     });
-    co_await notifyCatalogCommitted(c);
-}
-
-ruvia::task<void> notifyCatalogCommitted(service::middleware::RequestContext& c) {
-    co_await service::system::OutboxService::notifyCommitted(c);
-    try {
-        (void)co_await redis(c).incr(service::message::access::session::kCatalogRevisionKey);
-    } catch (const std::exception& error) {
-        LOG_WARN << "open access catalog revision update failed: " << error.what();
-    }
 }
 
 } // namespace service::open_access

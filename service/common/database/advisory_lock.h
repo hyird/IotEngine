@@ -12,13 +12,12 @@ inline constexpr std::int64_t kVpnAddressAllocation{ 5282804697543808068 };
 inline constexpr std::int64_t kVpnReconciliation{ 5282804697543808071 };
 // History chunk interval and compression policy reconciliation at startup.
 inline constexpr std::int64_t kDeviceDataStoragePolicy{ 5282804697543808078 };
-inline constexpr std::int64_t kOutboxReceiptCleanup{ 734624 };
+inline constexpr std::int64_t kOutboxCleanup{ 734624 };
 // Two-key form pg_advisory_xact_lock(int4, int4) guarding firmware storage.
 inline constexpr std::int32_t kFirmwareStorageClass{ 17011 };
 inline constexpr std::int32_t kFirmwareStorageObject{ 1 };
 // Seeds for hashtextextended(<resource>, seed), which derives per-resource lock keys.
 inline constexpr std::int64_t kVpnEdgeConfigSeed{ 5282804697543808072 };
-inline constexpr std::int64_t kTelemetryDeviceSeed{ 734621 };
 inline constexpr std::int64_t kAcquisitionConfiguration{ 5282804697543808077 };
 inline constexpr std::int64_t kGb28181OwnerSeed{ 28181 };
 inline constexpr std::int64_t kCommandIdempotencySeed{ 0 };

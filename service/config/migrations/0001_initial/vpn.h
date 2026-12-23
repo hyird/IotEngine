@@ -103,7 +103,7 @@ CREATE INDEX idx_vpn_route_created_by ON public.vpn_route (created_by) WHERE cre
 CREATE FUNCTION public.stage_vpn_release() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
     NEW.release_id := gen_random_uuid();
-    PERFORM public.enqueue_query_change('vpn-hub', ARRAY[''], TG_OP);
+    PERFORM public.notify_query_change('vpn-hub', '{}');
     RETURN NEW;
 END;
 $$;

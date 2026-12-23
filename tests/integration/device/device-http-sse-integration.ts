@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { insertFrame } from '../../fixtures/database/telemetry_frame.fixture';
+import { openTelemetrySource, type TelemetrySource } from '../../fixtures/edge/telemetry.fixture';
 import { apiBase, databaseUrl, redisUrl } from '../../fixtures/integration/architecture-fixture';
 import {
     ADMIN_USER_ID,
@@ -10,11 +12,9 @@ import {
     type SnapshotSubscription,
 } from '../../fixtures/live/sse-fixture';
 import { sharedChannel } from '../../fixtures/redis/redis_channel.fixture';
-import { appendTelemetry } from '../../fixtures/redis/telemetry.fixture';
 
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
-const notifyOutbox = () => redis.send('PUBLISH', [sharedChannel(redisUrl, 'outbox:notify'), '1']);
 const admin = ADMIN_USER_ID;
 const user = crypto.randomUUID(),
     role = crypto.randomUUID();
@@ -128,30 +128,7 @@ async function nextPayload(
 function change(topic: string, ...ids: string[]) {
     return redis.send('PUBLISH', [sharedChannel(redisUrl, `live:topic:${topic}`), ids.join(',')]);
 }
-async function report(value: number) {
-    const id = crypto.randomUUID();
-    const at = Date.now();
-    await appendTelemetry(redis, [
-        Object.entries({
-            acquisition_id: id,
-            causation_id: id,
-            link_id: link,
-            device_id: device,
-            device_code: `MB-${tag}`,
-            protocol: 'Modbus',
-            connection_id: crypto.randomUUID(),
-            occurred_at_ms: String(at),
-            observed_at_ms: String(at),
-            online_window_ms: '120000',
-            model_id: model,
-            storage_policy: 'report',
-            source: 'collector',
-            values_json: JSON.stringify({ values: { [modbusPointId]: { value } } }),
-            raw_payload_hex: '[]',
-        }).flat(),
-    ]);
-    return at;
-}
+let source: TelemetrySource | undefined;
 try {
     await ensureAuthSession(db, admin);
     await request('GET', '/v1/devices', undefined, 11004, null);
@@ -251,11 +228,14 @@ try {
         nested: { empty: null },
     });
     assert(rowsOf(view, 'realtime').some((row) => row.id === device));
+    source = await openTelemetrySource(db);
+    await source.attach(device);
     // Apply trailing create notifications before isolating a telemetry-only change.
     await settle(list, view);
     await list.expectQuiet();
     assert(list.commentCount > 0, 'idle connection must use comment-only keepalive');
-    const reported = await report(21);
+    const reported = Date.now();
+    await source.report([{ device, at: reported, values: { [modbusPointId]: 21 } }]);
     const telemetryEvent = await list.next();
     assert.equal(telemetryEvent.event, 'realtime', 'telemetry must not rebuild metadata or groups');
     const telemetry: ChannelPayload = JSON.parse(telemetryEvent.data);
@@ -348,14 +328,28 @@ try {
         value: unknown,
         unit = ''
     ): HistoryPoint => ({ name, unit, value_type, quality: 'good', value });
-    const insertHistory = async (
+    const insertHistory = (
         reportTime: string,
         points: Record<string, HistoryPoint>,
-        acqId = crypto.randomUUID()
-    ) => {
-        await db`INSERT INTO telemetry_frame(id,device_id,link_id,protocol,report_time,connection_id,source,occurred_at,points)
-            VALUES(${acqId},${device},${link},'Modbus',${reportTime},${crypto.randomUUID()},'collector',${reportTime},${JSON.stringify(points)}::text::jsonb)`;
-    };
+        options: Parameters<typeof insertFrame>[4] = {}
+    ) =>
+        insertFrame(
+            db,
+            device,
+            reportTime,
+            Object.fromEntries(
+                Object.entries(points).map(([id, { name, unit, value_type, value }]) => [
+                    id,
+                    {
+                        name,
+                        unit,
+                        value: value_type === 'boolean' ? value === 1 : value,
+                        type: value_type === 'media' ? 'JPEG' : undefined,
+                    },
+                ])
+            ),
+            options
+        );
     // Inserted out of order; one sample lies outside the range.
     for (const minute of [2, 0, 1])
         await insertHistory(historyAt(minute), {
@@ -438,8 +432,12 @@ try {
     }
     // Equal times order by UUID, and an acquisition UUID may recur at a different time.
     const [olderId, newerId] = [crypto.randomUUID(), crypto.randomUUID()].sort();
-    await insertHistory(historyAt(11), { level: historyPoint('level', 'number', 11) }, olderId);
-    await insertHistory(historyAt(11), {}, newerId);
+    await insertHistory(
+        historyAt(11),
+        { level: historyPoint('level', 'number', 11) },
+        { id: olderId }
+    );
+    await insertHistory(historyAt(11), {}, { id: newerId });
     await insertHistory(
         historyAt(12),
         {
@@ -448,10 +446,8 @@ try {
             missing: historyPoint('Missing', 'null', null),
             status: historyPoint('Status', 'json', { alarms: [true, null] }),
         },
-        olderId
+        { id: olderId, functionCode: '03', rawPayloads: ['0C'] }
     );
-    await db`UPDATE telemetry_frame SET raw_payload_hex='["0C"]',function_code='03'
-        WHERE device_id=${device} AND id=${olderId} AND report_time=${historyAt(12)}`;
     const tiedPath = `/v1/devices/${device}/history?startTime=${encodeURIComponent(historyAt(11))}&endTime=${encodeURIComponent(historyAt(12))}`;
     const tiedPage = await request('GET', `${tiedPath}&page=1&pageSize=2`);
     assert.equal(tiedPage.total, 3);
@@ -493,8 +489,8 @@ try {
     const left = '2026-02-01T00:13:00.123001Z';
     const right = '2026-02-01T00:13:00.123002Z';
     const microId = crypto.randomUUID();
-    await insertHistory(left, { level: historyPoint('level', 'number', 1) }, microId);
-    await insertHistory(right, { level: historyPoint('level', 'number', 2) }, microId);
+    await insertHistory(left, { level: historyPoint('level', 'number', 1) }, { id: microId });
+    await insertHistory(right, { level: historyPoint('level', 'number', 2) }, { id: microId });
     const microPath = `/v1/devices/${device}/history?startTime=${encodeURIComponent(left)}&endTime=${encodeURIComponent(historyAt(14))}&pageSize=1`;
     const microFirst = await request('GET', `${microPath}&page=1`);
     assert.equal(microFirst.total, 2);
@@ -515,14 +511,6 @@ try {
     await db`DELETE FROM telemetry_frame WHERE device_id=${device} AND id=${microId} AND report_time=${right}`;
     await request('GET', microNext, undefined, 18002);
 
-    await assert.rejects(
-        async () => {
-            await db`UPDATE telemetry_frame SET points='not-json'
-                WHERE device_id=${device} AND id=${olderId} AND report_time=${historyAt(11)}`;
-        },
-        { errno: '22P02' },
-        'malformed JSON must be rejected on write, not break history reads'
-    );
     assert.deepEqual((await request('GET', tiedPath)).list, [
         lastPage.list[0],
         tiedPage.list[1],
@@ -546,14 +534,14 @@ try {
     );
     // One record over the limit rejects the unpaged range instead of truncating it; paging the same range still works.
     const bulkStart = new Date(Date.UTC(2026, 2, 1));
-    await db`INSERT INTO telemetry_frame(id,device_id,link_id,protocol,report_time,connection_id,source,occurred_at)
-        SELECT gen_random_uuid(), ${device}::uuid, ${link}::uuid, 'Modbus',
-               ${bulkStart}::timestamptz + n * interval '1 second', gen_random_uuid(), 'collector', ${bulkStart}::timestamptz + n * interval '1 second'
-        FROM generate_series(1, 50001) AS n`;
-    const bulkRange = `startTime=${encodeURIComponent(bulkStart.toISOString())}&endTime=${encodeURIComponent(new Date(bulkStart.getTime() + 86400000).toISOString())}`;
     const widePoints = { message: historyPoint('Message', 'string', 'x'.repeat(64 * 1024)) };
-    await db`UPDATE telemetry_frame SET points=${JSON.stringify(widePoints)}::text::jsonb
-        WHERE device_id=${device} AND report_time=${bulkStart}::timestamptz + interval '1 second'`;
+    await insertHistory(new Date(bulkStart.getTime() + 1000).toISOString(), widePoints);
+    const emptyLayout = await insertHistory(new Date(bulkStart.getTime() + 2000).toISOString(), {});
+    await db`INSERT INTO telemetry_frame(device_id,report_time,id,layout_id,received_at,readings)
+        SELECT ${device}::uuid, ${bulkStart}::timestamptz + n * interval '1 second', gen_random_uuid(),
+               ${emptyLayout}::uuid, ${bulkStart}::timestamptz + n * interval '1 second', '[]'
+        FROM generate_series(3, 50001) AS n`;
+    const bulkRange = `startTime=${encodeURIComponent(bulkStart.toISOString())}&endTime=${encodeURIComponent(new Date(bulkStart.getTime() + 86400000).toISOString())}`;
     const overLimit = await fetch(`${apiBase}/v1/devices/${device}/history?${bulkRange}`, {
         headers: { Accept: 'application/json', Authorization: `Bearer ${token(admin)}` },
         signal: AbortSignal.timeout(15000),
@@ -663,7 +651,6 @@ try {
     await db`UPDATE command_operation SET status='AWAITING_RESULT',queue_key=${tag},queue_kind='list',
         payload='["AA"]'::jsonb,node_id=gen_random_uuid(),max_length=1024,
         claimed_at=now(),dispatched_at=now(),deadline=now()+interval '5 minutes' WHERE id=${awaitingId}`;
-    await notifyOutbox();
     const commandScope = commandIds.join(',');
     const commands = await subscribe(
         `/v1/devices/events?debugDeviceId=${device}&commandIds=${encodeURIComponent(commandScope)}`
@@ -681,13 +668,11 @@ try {
     await commands.expectQuiet();
     // The gateway's one-time send claim does not change the public command snapshot.
     await db`UPDATE command_operation SET sent_at=now() WHERE id=${awaitingId}`;
-    await notifyOutbox();
     await commands.expectQuiet();
     // No telemetry event: a command-only change must not query the metrics channel.
-    const [checkpoint] = await db`UPDATE telemetry_state
-        SET last_report_at_ms=${reported + 30000} WHERE device_id=${device}
-        RETURNING points -> ${modbusPointId}::text AS point`;
-    assert.equal(checkpoint.point.value, 21);
+    const checkpoint = await db`UPDATE telemetry_state
+        SET last_report_at_ms=${reported + 30000} WHERE device_id=${device} RETURNING device_id`;
+    assert.equal(checkpoint.length, 1);
     const readings = Array.from({ length: 9 }, (_, index) => ({
         elementId: `reading-${index}`,
         name: `读数 "${index}"`,
@@ -698,7 +683,6 @@ try {
     await db`UPDATE command_operation SET status='SUCCEEDED',completed_at=NOW(),
         actual_values=CASE WHEN id=${commandIds[0]} THEN ${JSON.stringify(readings)}::text::jsonb
         ELSE ${JSON.stringify([readings[0]])}::text::jsonb END WHERE request_id=${commandRequest}`;
-    await notifyOutbox();
     console.log('device integration: command batch completion');
     const completion = await commands.next();
     assert.equal(completion.event, 'commands');
@@ -716,7 +700,6 @@ try {
     await commands.close();
     await db`DELETE FROM command_operation WHERE request_id=${commandRequest}`;
     await db`DELETE FROM command_request WHERE id=${commandRequest}`;
-    await notifyOutbox();
     await request('PUT', `/v1/devices/groups/${group}`, { name: `${tag}_updated` });
     assert.equal(
         (await db`SELECT name FROM device_group WHERE id=${group}`)[0].name,
@@ -823,7 +806,7 @@ try {
         rowsOf(modbusView, 'realtime').map((row) => row.id),
         [device]
     );
-    await report(22);
+    await source.report([{ device, values: { [modbusPointId]: 22 } }]);
     await until(modbus, modbusView, () =>
         rowsOf(modbusView, 'realtime').some(
             (row) => row.id === device && row.elements?.[0]?.value === '22'
@@ -915,7 +898,6 @@ try {
     await request('PUT', `/v1/devices/groups/${group}/shares`, { shares: [] });
     // Each channel enforces its own permission without terminating authorized channels.
     await db`UPDATE sys_role SET permissions='["iot:device:query"]'::jsonb WHERE id=${role}`;
-    await notifyOutbox();
     await request('GET', modbusCommandEvents, undefined, 11007, user);
     console.log('device integration: channel permission isolation');
     const partial = await subscribe(
@@ -933,7 +915,6 @@ try {
     assert.equal(initialChannels.get('packets').code, 11007);
     assert.equal(initialChannels.get('commands').code, 11007);
     await db`UPDATE sys_role SET permissions='["iot:device-group:query"]'::jsonb WHERE id=${role}`;
-    await notifyOutbox();
     await request('GET', historyPath, undefined, 11007, user);
     await request('GET', `${modbusApi}/devices`, undefined, 11007, user);
     let revokedModbus = await modbus.next();
@@ -1011,7 +992,6 @@ try {
 } finally {
     await db`DELETE FROM command_operation WHERE request_id=${commandRequest}`;
     await db`DELETE FROM command_request WHERE id=${commandRequest}`;
-    await notifyOutbox();
     await redis.send('DEL', [
         `iot:debug:v4:device:${device}`,
         `iot:debug:v4:acquisition:${acquisition}`,
@@ -1019,7 +999,7 @@ try {
         `iot:debug:v4:packet:${packet}`,
     ]);
     for (const stream of streams) await stream.close();
-
+    await source?.close();
     if (device) {
         await db`DELETE FROM telemetry_frame WHERE device_id=${device}`;
         await db`DELETE FROM sys_resource_grant WHERE resource_type='device' AND resource_id=${device}`;

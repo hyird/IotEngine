@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
+import { openTelemetrySource } from '../../fixtures/edge/telemetry.fixture';
 import { apiBase, databaseUrl, redisUrl } from '../../fixtures/integration/architecture-fixture';
 import {
     ADMIN_USER_ID,
     ensureAuthSession,
     signAccessToken,
+    until,
 } from '../../fixtures/integration/integration-helpers-fixture';
 import { sharedChannel } from '../../fixtures/redis/redis_channel.fixture';
 
@@ -13,6 +15,7 @@ const admin = ADMIN_USER_ID;
 const user = crypto.randomUUID(),
     role = crypto.randomUUID();
 const tag = `access_http_${crypto.randomUUID()}`;
+const point = crypto.randomUUID();
 let model = '',
     link = '',
     device = '',
@@ -170,7 +173,16 @@ try {
             storagePolicy: 'report',
             readInterval: 10,
             byteOrder: 'BIG_ENDIAN',
-            registers: [],
+            registers: [
+                {
+                    id: point,
+                    name: 'T',
+                    registerType: 'HOLDING_REGISTER',
+                    dataType: 'UINT16',
+                    address: 0,
+                    quantity: 1,
+                },
+            ],
         },
     });
     model = (await db`SELECT id FROM protocol_config WHERE name=${tag}`)[0].id;
@@ -496,6 +508,44 @@ try {
     );
     await request('DELETE', `/v1/open-access/webhooks/${webhook}`);
     assert.deepEqual(await webhooks(), []);
+    const source = await openTelemetrySource(db);
+    try {
+        await source.attach(device);
+        await request('PUT', `/v1/open-access/keys/${key}`, {
+            scopes: ['device:realtime', 'device:history'],
+        });
+        const range = `startTime=${new Date(Date.now() - 60000).toISOString()}&endTime=${new Date(Date.now() + 60000).toISOString()}`;
+        const path = `/open-api/device/history?deviceId=${device}&${range}`;
+        await until(async () => {
+            const response = await fetch(apiBase + path, {
+                headers: { 'X-Access-Key': rotated.accessKey, Accept: 'application/json' },
+            });
+            await response.arrayBuffer();
+            return response.ok;
+        }, 'history grant was not projected');
+        const history = await publicFrames(path, rotated.accessKey);
+        try {
+            const first = await history.next();
+            assert.equal(first.event, 'snapshot');
+            assert.equal(JSON.parse(first.data).data.total, 0);
+            await source.report([{ device, values: { [point]: 38 }, historyOnly: true }]);
+            for (;;) {
+                const next = await history.next();
+                assert.notEqual(next.event, 'error', next.data);
+                if (next.event !== 'snapshot') continue;
+                const { data } = JSON.parse(next.data);
+                if (!data.total) continue;
+                assert.equal(data.total, 1);
+                assert.equal(data.list[0].points[0].value, 38);
+                break;
+            }
+        } finally {
+            history.close();
+        }
+    } finally {
+        await source.close();
+    }
+    console.log('PASS a history-only commit wakes a history SSE without a realtime subscriber');
     // Expiration must close an already-open SSE without a heartbeat query.
     // The access event may refresh its cached session once, but the deadline
     // itself is enforced locally without another business notification.

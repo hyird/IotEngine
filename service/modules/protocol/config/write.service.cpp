@@ -100,7 +100,6 @@ ruvia::task<std::vector<std::string>> stageUpdate(
 }
 
 ruvia::task<void> publishUpdate(middleware::RequestContext& c, std::string_view id, const std::vector<std::string>& events) {
-    co_await service::system::OutboxService::notifyCommitted(c);
     try {
         co_await service::common::requirePort<service::common::TelemetryPort>(c, "Telemetry port is not registered")
             .projectProtocol(service::common::connectionContext(c), id);

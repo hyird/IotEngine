@@ -16,7 +16,6 @@
 #include "service/common/types/uuid.h"
 #include "service/common/vpn/vpn.message.h"
 #include "service/modules/system/auth/auth.service.h"
-#include "service/modules/system/outbox/outbox.service.h"
 #include "service/modules/vpn/control.internal.h"
 #include "service/modules/vpn/network/network.internal.h"
 #include "service/modules/vpn/query.internal.h"
@@ -44,7 +43,7 @@ ruvia::task<std::string> ensureDefaultNetwork(service::middleware::RequestContex
     const auto hubPublicKey = std::string(c.env().get("VPN_HUB_PUBLIC_KEY").value_or(""));
     const auto hubEndpoint = std::string(c.env().get("VPN_HUB_ENDPOINT").value_or(""));
     const auto hubListenPort = c.env().get<std::uint16_t>("VPN_HUB_LISTEN_PORT").value_or(51820);
-    auto [networkId, changed] = co_await db(c).in_transaction([&c, &hubPublicKey, &hubEndpoint, hubListenPort](ruvia::db_transaction& transaction) -> ruvia::task<std::pair<std::string, bool>> {
+    co_return co_await db(c).in_transaction([&c, &hubPublicKey, &hubEndpoint, hubListenPort](ruvia::db_transaction& transaction) -> ruvia::task<std::string> {
         co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kVpnDefaultNetwork);
         auto existingQueryBuilder = transaction.repository<Network>().query_builder();
         existingQueryBuilder
@@ -87,12 +86,8 @@ ruvia::task<std::string> ensureDefaultNetwork(service::middleware::RequestContex
             updateBuilder.set(Network::column<"name">().set(service::message::vpn::kDefaultNetworkName)).set(Network::column<"overlay_cidr">().set(kDefaultOverlayCidr)).set(Network::column<"status">().set("enabled")).set(Network::column<"deleted_at">().set_null()).set(Network::column<"updated_at">().set_now()).where(ruvia::db_expr::column(Network::column_name<"id">()) == ruvia::db_expr::value(networkId).cast(ruvia::db_data_type::uuid));
             (void)co_await updateBuilder.execute();
         }
-        co_return std::pair{ std::move(networkId), !existing || needsUpdate };
+        co_return networkId;
     });
-    if (changed) {
-        co_await service::system::OutboxService::notifyCommitted(c);
-    }
-    co_return std::move(networkId);
 }
 
 // An enrollment may be the first request after a crash or an overdue timer.

@@ -25,22 +25,20 @@
 #include "service/common/live/live.message.h"
 #include "service/common/messaging/redis_scope.h"
 #include "service/common/telemetry/telemetry.port.h"
-#include "service/features/ingest/telemetry.protocol.h"
 #include "service/features/live/live.processor.h"
 #include "service/features/telemetry/latest/latest.entity.h"
+#include "service/features/telemetry/state/state.processor.h"
 #include "service/infra/redis/commands.h"
 
 namespace service::telemetry::latest {
 
-// 仅为有订阅的、已提交的实时上报生成一次。点值拥有独立存储，跨 Worker 不借用采集帧。
+// 一帧已提交的实时上报。帧不可变，跨 Worker 只传递共享指针。
 struct LiveDelta final {
-    std::string deviceId;
+    FramePtr frame;
+    // 派生样本不刷新活动时间，为 0。
     std::int64_t lastReportAtMs{};
     std::int64_t onlineUntilMs{};
-    std::vector<std::pair<std::string, std::shared_ptr<const message::telemetry::LiveReading>>> points;
 };
-
-[[nodiscard]] LiveDelta makeDelta(const contract::Observation& observation);
 
 // 每个 Service Worker 只保存有读者的设备。跨挂起点只交付不可变快照；变更时按需写时复制。
 class LiveView final {
@@ -61,8 +59,9 @@ class LiveView final {
 
     [[nodiscard]] std::uint64_t generation() const { return generation_; }
 
-    [[nodiscard]] Snapshot restore(const persistence::LiveCheckpoint& row, std::uint64_t started, std::int64_t nowMs);
-    ruvia::task<message::telemetry::LiveBatch> read(ruvia::db_executor database, std::span<const std::string_view> ids);
+    // state 为空表示设备从未上报。
+    [[nodiscard]] Snapshot restore(const persistence::LiveDirectory& row, const DeviceState* state, std::uint64_t started, std::int64_t nowMs);
+    ruvia::task<message::telemetry::LiveBatch> read(ruvia::db_executor database, LayoutCache& layouts, std::span<const std::string_view> ids);
 
   private:
     class Subscription;
@@ -70,7 +69,7 @@ class LiveView final {
     struct Pending {
         std::int64_t lastReportAtMs{};
         std::int64_t onlineUntilMs{};
-        std::map<std::string, std::shared_ptr<const message::telemetry::LiveReading>, std::less<>> points;
+        std::map<std::string, Reading, std::less<>> points;
     };
 
     struct Slot {
@@ -93,11 +92,8 @@ class LiveView final {
     std::function<void()> wake_;
 };
 
-std::unique_ptr<common::LiveSubscription> subscribe(ruvia::context& context);
-ruvia::task<message::telemetry::LiveBatch> readLive(ruvia::context& context, std::span<const std::string_view> ids);
 ruvia::task<message::telemetry::LiveBatch> readLive(ruvia::web_worker_context& context, std::span<const std::string_view> ids);
-ruvia::task<void> projectDevice(ruvia::context& context, std::string_view id);
-ruvia::task<void> projectProtocol(ruvia::context& context, std::string_view id);
+[[nodiscard]] common::TelemetryPort projectionPort();
 
 // Publishes realtime changes of the given devices; empty ids mean every device.
 template <typename Redis>
@@ -147,7 +143,7 @@ ruvia::task<std::optional<std::int64_t>> nextDeadline(const Redis& redis) {
     co_return service::infra::redis::deadlineScore(entries.front().score());
 }
 
-std::optional<std::chrono::milliseconds>
+[[nodiscard]] std::optional<std::chrono::milliseconds>
 deadlineWait(std::int64_t now, std::optional<std::int64_t> deadline);
 
 } // namespace service::telemetry::latest

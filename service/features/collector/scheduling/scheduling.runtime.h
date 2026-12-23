@@ -86,19 +86,29 @@ class SessionDeadlines final {
 
     ~SessionDeadlines() { stop(); }
 
-    void schedule(const std::string& connectionId, std::uint64_t token, DeadlineScheduler::Deadline deadline);
+    // 只有周期轮询可以退让，命令、握手和应答超时始终准时下发。
+    void schedule(const std::string& connectionId, std::uint64_t token, DeadlineScheduler::Deadline deadline, std::function<bool()> deferPoll = {});
     void cancel(const std::string& connectionId, std::uint64_t token);
     void disconnect(std::string_view connectionId);
     void stop() noexcept;
 
   private:
     using ProtocolKey = std::pair<std::string, std::uint64_t>;
+
+    struct Pending {
+        DeadlineScheduler::Token registration{};
+        std::function<bool()> deferPoll;
+    };
+
+    using Deadlines = std::map<ProtocolKey, Pending>;
+
+    void arm(Deadlines::iterator entry, DeadlineScheduler::Deadline deadline);
     ruvia::task<void> deliverProtocol(ProtocolKey key, DeadlineScheduler::Token registration);
 
     DeadlineScheduler& scheduler_;
     IngressQueue& ingress_;
     ProtocolDue protocolDue_;
-    std::map<ProtocolKey, DeadlineScheduler::Token> protocol_;
+    Deadlines protocol_;
     bool stopped_ = false;
 };
 

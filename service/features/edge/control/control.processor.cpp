@@ -19,7 +19,6 @@
 #include "service/features/edge/edge.config.h"
 #include "service/features/edge/edge.protocol.h"
 #include "service/features/edge/session/session.processor.h"
-#include "service/features/live/live.processor.h"
 #include "service/infra/worker/uuid_v7.h"
 #include "service/modules/edge_node/edge_node.tables.entity.h"
 
@@ -44,9 +43,7 @@ ruvia::task<std::optional<std::chrono::milliseconds>> NodeCommandDispatcher::exp
         .set(Task::column<"completed_at">().set_now())
         .where(pending)
         .and_where(deadline <= now);
-    if ((co_await expired.execute()).affected_rows() > 0) {
-        co_await service::live::notifyOutboxIfWorker(context);
-    }
+    (void)co_await expired.execute();
     auto next = ruvia::db(context).repository<Task>().query_builder();
     next.select({ { "delay", ((ruvia::db_expr::min)(deadline)-now).cast(ruvia::db_data_type::big_int) } }).where(pending);
     const auto delay = co_await next.get_scalar<std::int64_t>();

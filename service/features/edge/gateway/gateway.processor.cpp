@@ -15,14 +15,14 @@
 #include "service/common/messaging/envelope.h"
 #include "service/common/types/uuid.h"
 #include "service/common/worker/identity.h"
-#include "service/features/edge/config_snapshot/config_snapshot.processor.h"
-#include "service/features/edge/projection/publisher.processor.h"
+#include "service/features/edge/edge.config.h"
+#include "service/features/edge/node_snapshot/node_snapshot.processor.h"
+#include "service/features/edge/projection/projection.processor.h"
 #include "service/features/edge/serial_debug/serial_debug.processor.h"
 #include "service/features/edge/session/session.processor.h"
 #include "service/features/edge/terminal/terminal.processor.h"
 #include "service/features/packet_log/packet_log.processor.h"
 #include "service/infra/redis/commands.h"
-#include "service/infra/worker/uuid_v7.h"
 #include "service/modules/command/command.tables.entity.h"
 #include "service/modules/device/device.tables.entity.h"
 #include "service/modules/edge_node/edge_node.tables.entity.h"
@@ -91,28 +91,6 @@ ruvia::task<void> storeDebugPacket(ruvia::upgraded_context& c, std::string_view 
     }
     const auto nodeName = link->is_null<"node_name">() ? std::string_view{} : std::string_view(link->get<"node_name">());
     co_await packet_log::DebugPacketProcessor::recordPacket(redis(c), c.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, c.worker_state<service::common::UuidV7State>(), linkId, deviceId, packet.direction(), "edge", packet.client_address(), std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(packet.payload().data()), packet.payload().size()), packet.observed_at_ms(), captureLink, captureDevice, std::string(nodeId) + ":" + service::common::uuidText(packet.packet_id()), packet.status(), packet.reason(), parsedJson, packet.reply_to_packet_id().size() == 16 ? std::string(nodeId) + ":" + service::common::uuidText(packet.reply_to_packet_id()) : std::string{}, packet.has_parsed_value(), packet.payload_offset(), acquisitionId, nodeId, nodeName);
-}
-
-bool projectedPayload(const pb::Envelope& input) {
-    switch (input.payload_case()) {
-        case pb::Envelope::kHeartbeat:
-        case pb::Envelope::kCapabilityReport:
-        case pb::Envelope::kNetworkConfigResult:
-        case pb::Envelope::kVpnConfigResult:
-        case pb::Envelope::kFirmwareUpdateResult:
-        case pb::Envelope::kModemControlResult:
-        case pb::Envelope::kPlatformConfigResult:
-        case pb::Envelope::kConfigApplied:
-        case pb::Envelope::kConfigRejected:
-        case pb::Envelope::kTelemetryBatch:
-        case pb::Envelope::kCommandResult:
-        case pb::Envelope::kDeviceStatusReport:
-        case pb::Envelope::kDtuStatus:
-        case pb::Envelope::kExternalIoStatus:
-            return true;
-        default:
-            return false;
-    }
 }
 
 ruvia::task<void> saveLogResult(ruvia::upgraded_context& c, std::string_view nodeId, const pb::LogResult& result) {
@@ -212,116 +190,46 @@ std::uint64_t GatewayProcessor::newSessionEpoch() {
     return value == 0 ? 1 : value;
 }
 
-GatewayProcessor::ConnectionRegistration::ConnectionRegistration(
-    ruvia::upgraded_context& context,
-    const ConnectionIdentity& identity,
-    std::function<void()> wake,
-    std::function<void(std::string_view)> failure
-) : dispatcher_(context.worker_state<SessionDispatcher>()),
-    nodeId_(identity.nodeId), epoch_(identity.epoch) {
-    dispatcher_.registerSession(std::string(nodeId_), epoch_, std::move(wake), std::move(failure));
+GatewayProcessor::ConnectionRegistration::ConnectionRegistration(ruvia::upgraded_context& context, const ConnectionIdentity& identity, SessionCallbacks callbacks)
+    : dispatcher_(context.worker_state<SessionDispatcher>()), identity_(identity) {
+    dispatcher_.registerSession(identity_.nodeId, identity_.epoch, std::move(callbacks));
 }
 
 GatewayProcessor::ConnectionRegistration::~ConnectionRegistration() {
-    dispatcher_.unregisterSession(nodeId_, epoch_);
+    dispatcher_.unregisterSession(identity_.nodeId, identity_.epoch);
 }
 
-ruvia::task<std::optional<Enrollment>> GatewayProcessor::acceptHello(
-    ruvia::upgraded_context& c,
-    std::size_t workerIndex,
-    std::string_view wire,
-    std::string_view imei
-) {
-    const auto& worker = c.worker_state<std::optional<service::common::WorkerIdentity>>().value();
-    if (!co_await ProjectionPublisher::publishIngress(
-            ruvia::redis(c),
-            worker.channels,
-            workerIndex,
-            wire,
-            service::message::utcNowMilliseconds(),
-            worker.instanceId
-        )) {
-        co_return std::nullopt;
-    }
-    co_return co_await loadEnrollment(c, imei);
+ruvia::task<Enrollment> GatewayProcessor::acceptHello(ruvia::upgraded_context& c, const pb::Hello& hello) {
+    co_await projection::NodeSnapshotProjection::saveHello(c, hello, service::message::utcNowMilliseconds());
+    co_return co_await loadEnrollment(c, hello.imei());
 }
 
-ruvia::task<IngressStatus> GatewayProcessor::openSession(ruvia::upgraded_context& c, const ConnectionIdentity& identity) {
+ConnectionIdentity GatewayProcessor::connectionIdentity(ruvia::upgraded_context& c, std::string nodeId, std::uint64_t epoch) {
     const auto& worker = c.worker_state<std::optional<service::common::WorkerIdentity>>().value();
-    if (!co_await session_state::claim(
-            ruvia::redis(c),
-            worker.channels,
-            identity.nodeId,
-            identity.epoch,
-            identity.workerIndex,
-            worker.instanceId
-        )) {
-        co_return IngressStatus::SessionReplaced;
-    }
-    // Metadata must precede all subsequent payloads on the same durable
-    // Worker-isolated stream so reconnects rebuild the local projection.
-    if (!co_await ProjectionPublisher::publishMetadata(ruvia::redis(c), worker.channels, identity.workerIndex, identity.nodeId, worker.instanceId)) {
-        co_await closeSession(c, identity);
-        co_return IngressStatus::WorkerLeaseLost;
-    }
-    co_return IngressStatus::Accepted;
+    return { std::move(nodeId), epoch, worker.index, session_state::value(epoch, worker.index, worker.instanceId) };
+}
+
+ruvia::task<void> GatewayProcessor::openSession(ruvia::upgraded_context& c, const ConnectionIdentity& identity) {
+    co_await session_state::claim(ruvia::redis(c), c.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, identity.nodeId, identity.lease);
 }
 
 ruvia::task<bool> GatewayProcessor::renewSession(ruvia::upgraded_context& c, const ConnectionIdentity& identity) {
-    const auto& worker = c.worker_state<std::optional<service::common::WorkerIdentity>>().value();
-    co_return co_await session_state::refresh(
-        ruvia::redis(c),
-        worker.channels,
-        identity.nodeId,
-        identity.epoch,
-        identity.workerIndex,
-        worker.instanceId
-    );
+    co_return co_await session_state::refresh(ruvia::redis(c), c.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, identity.nodeId, identity.lease);
 }
 
 ruvia::task<void> GatewayProcessor::closeSession(ruvia::upgraded_context& c, const ConnectionIdentity& identity) {
-    const auto& worker = c.worker_state<std::optional<service::common::WorkerIdentity>>().value();
-    (void)co_await session_state::release(
-        ruvia::redis(c),
-        worker.channels,
-        identity.nodeId,
-        identity.epoch,
-        identity.workerIndex,
-        worker.instanceId
-    );
+    co_await session_state::release(ruvia::redis(c), c.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, identity.nodeId, identity.lease);
 }
 
-ruvia::task<IngressStatus> GatewayProcessor::acceptIngress(
+ruvia::task<projection::Projected> GatewayProcessor::acceptPayload(
     ruvia::upgraded_context& c,
     const ConnectionIdentity& identity,
-    const pb::Envelope& envelope,
-    std::string_view wire,
-    bool freshTelemetry
-) {
-    const auto& worker = c.worker_state<std::optional<service::common::WorkerIdentity>>().value();
-    if (freshTelemetry && projectedPayload(envelope) &&
-        !co_await ProjectionPublisher::publishIngress(
-            ruvia::redis(c),
-            c.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels,
-            identity.workerIndex,
-            wire,
-            service::message::utcNowMilliseconds(),
-            worker.instanceId
-        )) {
-        co_return IngressStatus::WorkerLeaseLost;
-    }
-    co_return IngressStatus::Accepted;
-}
-
-// Transport acknowledgements are produced only after the corresponding
-// business operation has accepted the payload.
-ruvia::task<void> GatewayProcessor::acceptPayload(
-    ruvia::upgraded_context& c,
-    const ConnectionIdentity& identity,
+    acquisition::NodeAcquisition& node,
     const pb::Envelope& input,
     bool capabilitySeen,
     std::uint64_t configSentAtMs
 ) {
+    using projection::EdgeProjector;
     const terminal_state::ConnectionIdentity terminalIdentity{
         identity.nodeId,
         identity.epoch,
@@ -330,13 +238,9 @@ ruvia::task<void> GatewayProcessor::acceptPayload(
     switch (input.payload_case()) {
         case pb::Envelope::kHeartbeat: {
             constexpr std::uint64_t retryIntervalMs = 30000;
-            const auto now = service::message::utcNowMilliseconds();
-            if (capabilitySeen && (configSentAtMs == 0 || now - configSentAtMs >= retryIntervalMs)) {
-                co_await ConfigSnapshotPublisher::requeueIfStale(
-                    c,
-                    identity.nodeId,
-                    input.heartbeat().active_config_version()
-                );
+            (void)co_await EdgeProjector::project(c, identity, node, input);
+            if (capabilitySeen && (configSentAtMs == 0 || service::message::utcNowMilliseconds() - configSentAtMs >= retryIntervalMs)) {
+                co_await EdgeProjector::recoverConfiguration(c, node);
             }
             break;
         }
@@ -349,7 +253,7 @@ ruvia::task<void> GatewayProcessor::acceptPayload(
             co_await serial_debug::SerialDebugProcessor::saveEvent(
                 c,
                 identity.nodeId,
-                session_state::value(identity.epoch, identity.workerIndex, c.worker_state<std::optional<service::common::WorkerIdentity>>().value().instanceId),
+                identity.lease,
                 input.serial_debug_event()
             );
             break;
@@ -379,8 +283,9 @@ ruvia::task<void> GatewayProcessor::acceptPayload(
             }
             break;
         default:
-            break;
+            co_return co_await EdgeProjector::project(c, identity, node, input);
     }
+    co_return projection::Projected{};
 }
 
 bool GatewayProcessor::queuedEnvelopeIsCurrent(
@@ -455,7 +360,6 @@ ruvia::task<std::optional<QueuedEnvelope>> GatewayProcessor::takeQueuedEnvelope(
         if (!(co_await claim.execute()).affected_rows()) {
             co_return result;
         }
-        co_await service::live::notifyOutboxIfWorker(c);
     } else if (result.envelope.has_command_request()) {
         const auto id = service::common::uuidText(result.envelope.command_request().command_id());
         const auto deadlineMs = co_await claimCommand(c, id, identity.nodeId);
@@ -522,15 +426,17 @@ ruvia::task<pb::FirmwareChunk> GatewayProcessor::firmwareChunk(
     co_return chunk;
 }
 
-ruvia::task<Enrollment> GatewayProcessor::loadEnrollment(ruvia::upgraded_context& c, std::string_view imei, std::string_view pendingNodeId) {
-    const auto value = co_await ruvia::redis(c).get(service::message::edge::authKey(imei));
-    if (value) {
-        auto record = EnrollmentRecord::decode(std::string_view(value->data(), value->size()));
-        if (record) {
-            co_return Enrollment{ std::move(record->nodeId), record->status == "approved" };
-        }
+ruvia::task<Enrollment> GatewayProcessor::loadEnrollment(ruvia::upgraded_context& c, std::string_view imei) {
+    using Node = service::edge_node::entities::EdgeNodeEntity;
+    auto query = db(c).repository<Node>().query_builder();
+    query.select({ Node::column<"id">().select(), Node::column<"enrollment_status">().select() })
+        .where(Node::column<"platform_id">() == std::string_view(c.worker_state<service::edge::config::PlatformIdentity>().id))
+        .and_where(Node::column<"imei">() == imei);
+    const auto row = co_await query.get_first();
+    if (!row) {
+        co_return Enrollment{};
     }
-    co_return Enrollment{ pendingNodeId.empty() ? service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>()) : std::string(pendingNodeId), false };
+    co_return Enrollment{ row->get<"id">(), row->get<"enrollment_status">() == "approved" };
 }
 
 ruvia::task<std::int64_t> GatewayProcessor::databaseTimeMilliseconds(ruvia::upgraded_context& context) {

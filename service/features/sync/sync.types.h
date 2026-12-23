@@ -16,7 +16,7 @@
 #include <ruvia/decimal_text.h>
 #include <ruvia/json_value.h>
 
-#include "service/common/telemetry/latest.message.h"
+#include "service/common/telemetry/frame.message.h"
 #include "service/features/collector/collector.protocol.h"
 #include "service/utils/crypto.h"
 #include "service/utils/expression.h"
@@ -24,7 +24,7 @@
 
 namespace service::sync {
 
-// 一条启用规则在本次样本处理中的定义；表达式、死区、上下限与修订时间在规则行锁内重新读取。
+// 一条启用规则的路由；表达式、上下限与修订时间在规则行锁内重新读取。
 struct Rule {
     std::string id;
     std::string sourceDeviceId;
@@ -46,16 +46,10 @@ struct RuleDefinition {
     std::string revision;
 };
 
-// 源点位的一次有效取值：数值（含布尔 1/0 与严格数值文本）或文本；text 为状态表中保存的规范文本。
+// 源点位的一次有效取值：数值（含布尔 1/0 与严格数值文本）或文本；text 为规则行中保存的规范文本。
 struct SourceValue {
     std::string text;
     std::optional<double> number;
-};
-
-// 状态表中最近已处理样本的身份；observedAtMs 为 0 表示尚未处理任何样本。
-struct ProcessedSample {
-    std::int64_t observedAtMs{};
-    std::string messageId;
 };
 
 inline std::string formatNumber(double value) {
@@ -95,32 +89,26 @@ inline SourceValue sourceValueFromText(std::string_view text) {
     return SourceValue{ std::string(text), std::nullopt };
 }
 
-// 发布端已将测点统一为带 value 的对象；缺失、null 或非标量不触发同步。
-inline std::optional<SourceValue> sourceValue(const message::telemetry::ReportedValues& report, std::string_view pointId) {
-    const auto* point = report.get<"values">().find(pointId);
-    if (!point || !point->get<"value">()) {
-        return std::nullopt;
+// 缺失、null 或非标量取值不触发同步。
+inline std::optional<SourceValue> sourceValue(const message::telemetry::Reading& reading) {
+    const auto token = reading.value();
+    switch (token.front()) {
+        case 't':
+            return SourceValue{ "1", 1.0 };
+        case 'f':
+            return SourceValue{ "0", 0.0 };
+        case '"': {
+            const auto value = ruvia::json_value::parse(token).value();
+            const auto text = value.get<ruvia::model_string>().value();
+            return sourceValueFromText(text.view());
+        }
+        case 'n':
+        case '{':
+        case '[':
+            return std::nullopt;
+        default:
+            return sourceValueFromText(token);
     }
-    const auto& value = *point->get<"value">();
-    if (value.is_boolean()) {
-        const bool flag = *value.get<bool>();
-        return SourceValue{ flag ? "1" : "0", flag ? 1.0 : 0.0 };
-    }
-    if (value.is_number()) {
-        return sourceValueFromText(value.view());
-    }
-    if (value.is_string()) {
-        return sourceValueFromText(value.get<ruvia::model_string>()->view());
-    }
-    return std::nullopt;
-}
-
-// 迟到或重放判定：(观测时间, 消息 ID) 不新于已处理样本时跳过。
-inline bool newerThan(const ProcessedSample& processed, std::int64_t observedAtMs, std::string_view messageId) {
-    if (processed.observedAtMs == 0 && processed.messageId.empty()) {
-        return true;
-    }
-    return observedAtMs > processed.observedAtMs || (observedAtMs == processed.observedAtMs && messageId > processed.messageId);
 }
 
 // 相对上次已同步源值的变化判定：数值按死区（0 表示任何变化），非数值按文本不等；无基线时总是同步。
@@ -135,6 +123,60 @@ inline bool changedBeyondDeadband(const std::optional<std::string>& synced, cons
     }
     return *synced != next.text;
 }
+
+// 每条规则只保留一个待办。取走候选后提交结果未知，期间的回落值也要保留。
+class SourceQueue final {
+  public:
+    struct Candidate final {
+        SourceValue source;
+        std::string frameId;
+    };
+
+    [[nodiscard]] bool pending() const noexcept { return latest_.has_value(); }
+
+    void forget() noexcept {
+        synced_.reset();
+        forgotten_ = true;
+    }
+
+    void compare(SourceValue source, const std::string& frameId, double deadband) {
+        if (changedBeyondDeadband(synced_, source, deadband)) {
+            latest_.emplace(std::move(source), frameId);
+        } else {
+            latest_.reset();
+        }
+    }
+
+    [[nodiscard]] Candidate take() {
+        synced_.reset();
+        forgotten_ = false;
+        auto value = std::move(*latest_);
+        latest_.reset();
+        return value;
+    }
+
+    void retry(Candidate candidate) {
+        if (!latest_) {
+            latest_ = std::move(candidate);
+        }
+    }
+
+    void confirm(std::string synced, double deadband) {
+        // 下发期间设备已重新认领，不能用之前的结果恢复预筛基线。
+        if (forgotten_) {
+            return;
+        }
+        synced_ = std::move(synced);
+        if (latest_ && !changedBeyondDeadband(synced_, latest_->source, deadband)) {
+            latest_.reset();
+        }
+    }
+
+  private:
+    std::optional<std::string> synced_;
+    std::optional<Candidate> latest_;
+    bool forgotten_{};
+};
 
 // 规则公式：可解析且唯一变量为 x。
 inline service::utils::Expression ruleExpression(std::string_view text) {

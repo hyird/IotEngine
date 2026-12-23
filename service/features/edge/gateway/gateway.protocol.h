@@ -17,18 +17,19 @@ namespace service::edge::gateway {
 class GatewayProtocol final {
   public:
     static constexpr std::size_t kMaxOutboundFrames = 512;
+    // 已确认记录的回执数量。确认丢失时节点很快重传，只需覆盖最近的记录。
+    static constexpr std::size_t kTelemetryReceipts = 64;
 
+    // 一条已收到的记录；尚未提交时没有确认时间。
     struct TelemetryReceipt {
-        std::array<std::uint8_t, 16> recordId{};
-        std::uint64_t acknowledgedAtMs{};
-        bool occupied{};
+        std::string recordId;
+        std::optional<std::uint64_t> acknowledgedAtMs;
     };
 
     struct Session {
         std::string nodeId;
         std::array<std::uint8_t, 16> nodeBytes{};
         std::array<std::uint8_t, 16> platformBytes{};
-        std::size_t workerIndex{};
         std::uint64_t epoch{};
         std::uint64_t inboundSequence{};
         std::uint64_t outboundSequence{};
@@ -40,22 +41,24 @@ class GatewayProtocol final {
         };
 
         std::deque<OutboundFrame> outbound;
-        std::array<TelemetryReceipt, 64> telemetryReceipts{};
-        std::size_t nextTelemetryReceipt{};
+        std::deque<TelemetryReceipt> telemetryReceipts;
         gateway::FirmwareTransfer firmwareTransfer;
         bool capabilitySeen{};
         bool deviceStatusSeen{};
     };
 
-    static Session makeSession(std::string nodeId, std::string_view platformId, std::size_t workerIndex, std::uint64_t epoch);
+    static Session makeSession(std::string nodeId, std::string_view platformId, std::uint64_t epoch);
     static bool validInbound(const pb::Envelope& input, const Session& session);
 
-    struct TelemetryDecision {
-        bool publish{ true };
-        bool acknowledge{ true };
-    };
+    enum class Admission { Process,     // 首次收到，处理完成后确认
+                           Acknowledge, // 已提交，确认可能丢失，重新确认
+                           Ignore };    // 仍在提交，或刚确认过
 
-    static TelemetryDecision telemetryDecision(Session& session, const pb::Envelope& input, std::uint64_t now);
+    // 只登记遥测记录；其他报文总是处理。
+    static Admission admit(Session& session, const pb::Envelope& input, std::uint64_t now);
+    // 记录已提交，此后重传直接重新确认。
+    static void commitTelemetry(Session& session, std::string_view recordId, std::uint64_t now);
+    static std::string_view telemetryRecordId(const pb::Envelope& input);
     static std::string serialize(const pb::Envelope& envelope);
     static void enqueue(Session& session, const pb::Envelope& envelope);
     static std::optional<Session::OutboundFrame> nextOutboundFrame(Session& session);

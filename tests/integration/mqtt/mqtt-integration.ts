@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import net from 'node:net';
+import { historyFrames } from '../../fixtures/database/telemetry_frame.fixture';
 import { apiBase, databaseUrl, redisUrl } from '../../fixtures/integration/architecture-fixture';
 import {
     ADMIN_USER_ID,
@@ -398,11 +399,12 @@ async function verifyOfflineQueue(
         modelId = (await db`SELECT id FROM protocol_config WHERE name=${clientId}`)[0].id;
         linkId = await createLink(clientId, targetId, proxy.port);
         deviceId = await createDevice(clientId, code, linkId, targetId, modelId);
-        const samples = () => db`SELECT p.key AS point_id,p.value AS sample,
-            EXTRACT(EPOCH FROM occurred_at)*1000 AS time FROM telemetry_frame
-            CROSS JOIN LATERAL jsonb_each(points) AS p
-            WHERE device_id=${deviceId} AND p.key IN (${point},${enabledPoint})
-            ORDER BY occurred_at`;
+        const samples = async () =>
+            (await historyFrames(db, deviceId)).flatMap((frame) =>
+                [point, enabledPoint]
+                    .filter((id) => id in frame.values)
+                    .map((id) => ({ id, time: frame.at, value: frame.values[id] }))
+            );
         const start = Date.now() - 5000;
         const temperature = (value: number, time: number) =>
             publish(measurement, 1, { devices: [{ code, metrics: { temperature: value }, time }] });
@@ -451,7 +453,7 @@ async function verifyOfflineQueue(
             'QoS 2 should resume with PUBREL, not another PUBLISH'
         );
         await until(
-            async () => (await samples()).some((row) => row.point_id === enabledPoint),
+            async () => (await samples()).some((row) => row.id === enabledPoint),
             'PUBREL alone did not recover the original QoS 2 payload'
         );
 
@@ -472,7 +474,7 @@ async function verifyOfflineQueue(
         await until(
             async () =>
                 proxy.frames(0x40).length === 4 &&
-                (await samples()).some((row) => Number(row.time) === start + 3),
+                (await samples()).some((row) => row.time === start + 3),
             'live telemetry stopped after the repeated PUBREL'
         );
         assert.equal(
@@ -491,23 +493,18 @@ async function verifyOfflineQueue(
         await enabled(state, true, start + 4);
         await enabled(replacement, false, start + 5);
         await until(
-            async () => (await samples()).some((row) => Number(row.time) === start + 5),
+            async () => (await samples()).some((row) => row.time === start + 5),
             'replacement topic was not collected'
         );
         assert.equal(proxy.publications(state).length, 1, 'broker kept the retired subscription');
         assert.deepEqual(
-            (await samples()).map((row) => [
-                row.point_id,
-                Number(row.time),
-                row.sample.value_type,
-                row.sample.value,
-            ]),
+            (await samples()).map((row) => [row.id, row.time, row.value]),
             [
-                [point, start, 'number', 210],
-                [point, start + 1, 'number', 220],
-                [enabledPoint, start + 2, 'boolean', 1],
-                [point, start + 3, 'number', 230],
-                [enabledPoint, start + 5, 'boolean', 0],
+                [point, start, 210],
+                [point, start + 1, 220],
+                [enabledPoint, start + 2, true],
+                [point, start + 3, 230],
+                [enabledPoint, start + 5, false],
             ],
             'offline delivery, retransmission or subscription sync lost or duplicated a sample'
         );
@@ -719,31 +716,23 @@ try {
     );
     published = true;
     for (const socket of clients) telemetry(socket);
-    await until(
-        async () =>
-            (
-                await db`SELECT DISTINCT device_id FROM telemetry_frame
-                    WHERE device_id IN (${devices[0]},${devices[1]}) AND protocol='MQTT' AND points ? ${point}::text`
-            ).length === 2,
-        'MQTT batch did not reach both devices'
-    );
     for (const [index, id] of devices.entries()) {
-        const [row] = await db`SELECT points -> ${point}::text -> 'value' AS value,
-            EXTRACT(EPOCH FROM occurred_at)*1000 AS time,
-            (SELECT points -> ${derived}::text -> 'value' FROM telemetry_frame
-             WHERE device_id=${id} AND points ? ${derived}::text ORDER BY occurred_at DESC LIMIT 1) AS derived_value
-            FROM telemetry_frame WHERE device_id=${id} AND points ? ${point}::text
-            ORDER BY occurred_at DESC LIMIT 1`;
-        assert(Math.abs(Number(row.value) - (index === 0 ? 256 : 281)) < 0.00001);
-        assert(Math.abs(Number(row.derived_value) - (index === 0 ? 24.6 : 27.1)) < 0.00001);
-        assert.equal(Number(row.time), time);
+        const reported = async (key: string) =>
+            (await historyFrames(db, id)).find((frame) => key in frame.values);
+        await until(async () => !!(await reported(point)), 'MQTT batch did not reach both devices');
+        const native = await reported(point);
+        assert.equal(native?.protocol, 'MQTT');
+        assert.equal(native?.values[point], index === 0 ? 256 : 281);
+        assert.equal(native?.at, time);
+        // 派生值与原始样本在同一事务中可见。
+        const calculated = Number((await reported(derived))?.values[derived]);
+        assert(Math.abs(calculated - (index === 0 ? 24.6 : 27.1)) < 0.00001);
     }
     await until(
         async () =>
-            (
-                await db`SELECT 1 FROM telemetry_frame WHERE device_id=${devices[0]}
-                    AND points -> ${enabledPoint}::text @> '{"value_type":"boolean","value":1}' LIMIT 1`
-            ).length === 1,
+            (await historyFrames(db, devices[0])).some(
+                (frame) => frame.values[enabledPoint] === true
+            ),
         'second MQTT report did not use its own mapping'
     );
     const statePreview = await ok('POST', '/v1/protocols/preview-mqtt', {

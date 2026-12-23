@@ -1,15 +1,13 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { dirname, join, resolve, sep } from 'node:path';
-import { unlink, readdir } from 'node:fs/promises';
+import { readdir, unlink } from 'node:fs/promises';
 import { createConnection } from 'node:net';
+import { dirname, join, resolve, sep } from 'node:path';
 import {
     apiBase,
     databaseUrl,
     fixtureDirectory,
-    redisUrl,
 } from '../../fixtures/integration/architecture-fixture';
-import { sharedChannel } from '../../fixtures/redis/redis_channel.fixture';
 import {
     ADMIN_USER_ID,
     ensureAuthSession,
@@ -17,8 +15,7 @@ import {
     until,
 } from '../../fixtures/integration/integration-helpers-fixture';
 
-const db = new Bun.SQL(databaseUrl),
-    redis = new Bun.RedisClient(redisUrl);
+const db = new Bun.SQL(databaseUrl);
 const platform = '00000000-0000-7000-8000-000000000001',
     admin = ADMIN_USER_ID;
 const node = crypto.randomUUID();
@@ -126,7 +123,6 @@ try {
     );
     await ensureAuthSession(db, admin);
     await db`INSERT INTO edge_node(id,platform_id,imei,enrollment_status) VALUES(${node},${platform},${identity},'approved')`;
-    await redis.send('SET', [`iot:edge:auth:${identity}`, `${node}|approved`]);
     let sequence = 1n,
         epoch = 0n;
     const commands: Map<number, bigint | Buffer>[] = [];
@@ -227,11 +223,9 @@ try {
     await db`INSERT INTO sys_user_role(id,user_id,role_id) VALUES(${crypto.randomUUID()},${user},${role})`;
     await db`INSERT INTO sys_resource_grant(id,subject_type,subject_id,resource_type,resource_id,actions,created_by)
         VALUES(${crypto.randomUUID()},'user',${user},'edge_node',${node},'["read","write","control","manage"]'::jsonb,${admin})`;
-    await redis.send('PUBLISH', [sharedChannel(redisUrl, 'outbox:notify'), '1']);
     const revoked = await partial('revoked.bin', `Bearer ${signAccessToken(user)}`);
     await until(async () => (await staged()).length === 1, 'revoked upload not staged');
     await db`UPDATE sys_role SET permissions='[]'::jsonb WHERE id=${role}`;
-    await redis.send('PUBLISH', [sharedChannel(redisUrl, 'outbox:notify'), '1']);
     revoked.connection.write('bc');
     await Promise.race([
         revoked.closed,
@@ -266,6 +260,5 @@ try {
     await db`DELETE FROM sys_user_role WHERE user_id=${user}`;
     await db`DELETE FROM sys_role WHERE id=${role}`;
     await db`DELETE FROM sys_user WHERE id=${user}`;
-    await redis.close();
     await db.close();
 }

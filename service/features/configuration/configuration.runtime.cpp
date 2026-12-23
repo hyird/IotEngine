@@ -67,7 +67,7 @@ ruvia::task<void> ConfigReconciliationRuntime::run(ruvia::web_worker_context& co
                 for (const auto& batch : batches) {
                     received.insert(received.end(), batch.messages.begin(), batch.messages.end());
                 }
-                if (co_await ConfigurationProcessor::applyRuntimeChanges(context, kGroup, received)) {
+                if (co_await ConfigurationProcessor::applyRuntimeChanges(context, received)) {
                     cleanupAt = co_await ConfigurationProcessor::retireSnapshots(context);
                 }
                 for (const auto& batch : batches) {

@@ -27,7 +27,6 @@
 #include "service/modules/system/auth/auth.service.h"
 #include "service/modules/system/dept/dept.service.h"
 #include "service/modules/system/identity/identity.service.h"
-#include "service/modules/system/outbox/outbox.service.h"
 
 namespace service::device {
 
@@ -215,7 +214,6 @@ ruvia::task<void> DeviceShareService::replace(service::middleware::RequestContex
             shares
         );
     });
-    co_await service::system::OutboxService::notifyCommitted(c);
 }
 
 ruvia::task<ruvia::model_boxed_array<DeviceShareItemDto>> DeviceShareService::listGroup(service::middleware::RequestContext& c, std::string_view groupId) {
@@ -259,7 +257,6 @@ ruvia::task<void> DeviceShareService::replaceGroup(service::middleware::RequestC
             shares
         );
     });
-    co_await service::system::OutboxService::notifyCommitted(c);
 }
 
 } // namespace service::device

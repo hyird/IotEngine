@@ -35,19 +35,9 @@ inline ruvia::json_value canonicalPointValue(ruvia::json_value value, std::strin
     return value;
 }
 
-inline std::string canonicalPointJson(std::string_view value, std::string_view dataType) {
-    if (dataType != "BOOL") {
-        return std::string(value);
-    }
-    return canonicalPointValue(ruvia::json_value::parse(value).value(), dataType).take_string();
-}
-
-inline constexpr std::string_view kJournal = "iot:v5:telemetry";
-inline constexpr std::string_view kJournalGroup = "ingest";
+// 其他实例有实时读者时，才向 kCommittedChannel 发布已提交的设备 ID；读者周期性续报 kInterestChannel。
 inline constexpr std::string_view kCommittedChannel{ "telemetry:committed" };
-
-inline constexpr std::string_view kAlertRevision{ "iot:alert:metadata-ready" };
-inline constexpr std::string_view kSyncRevision{ "iot:sync:ready" };
+inline constexpr std::string_view kInterestChannel{ "telemetry:interest" };
 
 } // namespace service::message::telemetry
 

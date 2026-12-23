@@ -17,7 +17,7 @@ const state = await health.json();
 for (const component of [
     'collector',
     'telemetry',
-    'edge-projector',
+    'edge-dispatcher',
     'outbox',
     'gb28181-projector',
     'vpn',
@@ -137,18 +137,12 @@ try {
     const added = after.filter((key) => !before.has(key));
     assert.equal(added.length, 1, 'Workers must share one completed startup projection');
     const instance = added[0]!.slice(prefix.length);
-    for (const key of [
-        added[0]!,
-        `iot:v3:startup:latest:${instance}`,
-        `iot:v3:edge:projector:startup:${instance}`,
-    ]) {
-        assert.equal(
-            await redis.get(key),
-            'ready',
-            'readiness preceded a required startup projection'
-        );
-        assert(Number(await redis.send('TTL', [key])) > 0, 'startup metadata must expire');
-    }
+    assert.equal(
+        await redis.get(added[0]!),
+        'ready',
+        'readiness preceded the required startup projection'
+    );
+    assert(Number(await redis.send('TTL', [added[0]!])) > 0, 'startup metadata must expire');
     console.log('PASS two Workers wait for claimed projections before readiness');
 
     const collectors = [0, 1].map((index) => `iot:runtime:collector:${instance}:${index}`);

@@ -524,7 +524,6 @@ try {
     await request('PUT', `/v1/links/${link}`, configuration, 15007);
     await request('DELETE', `/v1/links/${link}`, undefined, 15007);
     await db`UPDATE sys_role SET permissions='["iot:link:query"]'::jsonb WHERE id=${role}`;
-    await redis.send('PUBLISH', [sharedChannel(redisUrl, 'outbox:notify'), '1']);
     const deniedDebug = await subscribe(
         `/v1/links/events?keyword=${tag}&debugLinkId=${link}`,
         other

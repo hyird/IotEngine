@@ -25,7 +25,6 @@
 #include "service/modules/device_access/device_access.service.h"
 #include "service/modules/protocol/protocol.tables.entity.h"
 #include "service/modules/system/auth/auth.service.h"
-#include "service/modules/system/outbox/outbox.service.h"
 #include "service/utils/text.h"
 
 namespace service::alert {
@@ -166,7 +165,6 @@ ruvia::task<void> AlertTemplateService::create(service::middleware::RequestConte
     });
     queryBuilder.insert_from(queryColumns, queryValues.query());
     (void)co_await queryBuilder.execute();
-    co_await service::system::OutboxService::notifyCommitted(c);
 }
 
 ruvia::task<void> AlertTemplateService::update(service::middleware::RequestContext& c, std::string_view id, const TemplateInput& input) {
@@ -193,7 +191,6 @@ ruvia::task<void> AlertTemplateService::update(service::middleware::RequestConte
         .and_where(ruvia::db_expr::column(Template::column_name<"id">()) == ruvia::db_expr::value(id).cast(Type::uuid))
         .and_where(ruvia::db_expr::column(Template::column_name<"deleted_at">()).is_null());
     (void)co_await queryBuilder.execute();
-    co_await service::system::OutboxService::notifyCommitted(c);
 }
 
 ruvia::task<void> AlertTemplateService::remove(service::middleware::RequestContext& c, std::string_view id) {
@@ -205,7 +202,6 @@ ruvia::task<void> AlertTemplateService::remove(service::middleware::RequestConte
         .and_where(ruvia::db_expr::column(Template::column_name<"id">()) == ruvia::db_expr::value(id).cast(Type::uuid))
         .and_where(ruvia::db_expr::column(Template::column_name<"deleted_at">()).is_null());
     (void)co_await removalBuilder.execute();
-    co_await service::system::OutboxService::notifyCommitted(c);
 }
 
 ruvia::task<ApplyTemplateResult> AlertTemplateService::apply(service::middleware::RequestContext& c, const ApplyTemplateInput& input) {
@@ -270,7 +266,6 @@ ruvia::task<ApplyTemplateResult> AlertTemplateService::apply(service::middleware
             .set<"createdIds">(std::move(createdIds));
         co_return response;
     });
-    co_await rule::notifyCommitted(c);
     co_return result;
 }
 

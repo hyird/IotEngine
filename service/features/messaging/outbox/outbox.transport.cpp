@@ -195,7 +195,7 @@ void consume(PGconn* connection) {
 }
 
 ruvia::task<void> subscribe(PGconn* connection, SocketWatch& socket, const ruvia::stop_token& stop, ruvia::operation_deadline deadline) {
-    if (!PQsendQuery(connection, kListenOutbox)) {
+    if (!PQsendQuery(connection, kListenChanges)) {
         throw std::runtime_error("PostgreSQL LISTEN send failed");
     }
     while (const auto pending = PQflush(connection)) {
@@ -226,7 +226,7 @@ ruvia::task<void> subscribe(PGconn* connection, SocketWatch& socket, const ruvia
 
 } // namespace
 
-ruvia::task<void> listenForOutboxChanges(
+ruvia::task<void> listenForChanges(
     const ruvia::worker_ref& worker,
     const ruvia::db_config& database,
     ruvia::stop_token stop,
@@ -255,7 +255,7 @@ ruvia::task<void> listenForOutboxChanges(
             if (stop.stop_requested()) {
                 co_return;
             }
-            LOG_WARN << "outbox listener: " << error.what() << "; retry in " << retry.count() << " ms";
+            LOG_WARN << "database listener: " << error.what() << "; retry in " << retry.count() << " ms";
         }
         if (co_await ruvia::sleep_for(worker, retry, stop) != ruvia::sleep_status::elapsed) {
             co_return;

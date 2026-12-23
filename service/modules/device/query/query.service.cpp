@@ -393,7 +393,7 @@ void applyLatestElements(Item& item, const service::message::telemetry::LiveDevi
             .set<"decimals">(element.decimals)
             .set<"name">(element.name())
             .set<"unit">(element.unit())
-            .set<"quality">(element.reading ? std::string_view(element.reading->quality) : "missing");
+            .set<"quality">(element.reading ? element.reading.quality() : "missing");
         if (!element.dataType().empty()) {
             dto.set<"dataType">(element.dataType());
         }

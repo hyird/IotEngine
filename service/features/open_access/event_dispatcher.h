@@ -19,7 +19,7 @@ class EventDeliveryDispatcher final {
   public:
     explicit EventDeliveryDispatcher(TargetDelivery& targets) : targets_(targets) {}
 
-    ruvia::task<void> dispatch(ruvia::web_worker_context& context, std::string_view stream, std::string_view group, std::vector<message::StreamMessage>& messages, const BoundDevices& boundDevices, ruvia::stop_token stop);
+    ruvia::task<void> dispatch(ruvia::web_worker_context& context, std::string_view stream, std::string_view group, std::vector<message::StreamMessage>& messages, ruvia::stop_token stop);
 
   private:
     ruvia::task<void> deliver(ruvia::web_worker_context& context, const message::StreamMessage& message, const Catalog& catalog, const RealtimeBatch& realtime, ruvia::stop_token stop);

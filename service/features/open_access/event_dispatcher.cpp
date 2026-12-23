@@ -22,12 +22,12 @@
 
 namespace service::access::delivery {
 
-ruvia::task<void> EventDeliveryDispatcher::dispatch(ruvia::web_worker_context& context, std::string_view stream, std::string_view group, std::vector<message::StreamMessage>& messages, const BoundDevices& boundDevices, ruvia::stop_token stop) {
+ruvia::task<void> EventDeliveryDispatcher::dispatch(ruvia::web_worker_context& context, std::string_view stream, std::string_view group, std::vector<message::StreamMessage>& messages, ruvia::stop_token stop) {
     DeviceEventQueue queues;
     std::vector<message::StreamMessage> completed;
     completed.reserve(messages.size());
     for (auto& event : messages) {
-        if (boundDevices.contains(event.get("device_id")) && message::supportedEvent(event.get("event_type"))) {
+        if (message::supportedEvent(event.get("event_type"))) {
             queues.push(event);
         } else {
             completed.push_back(std::move(event));

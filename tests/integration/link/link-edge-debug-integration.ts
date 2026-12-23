@@ -9,8 +9,9 @@ import {
     signAccessToken,
     until,
 } from '../../fixtures/integration/integration-helpers-fixture';
-import { sharedChannel } from '../../fixtures/redis/redis_channel.fixture';
 import { openSnapshotSubscription } from '../../fixtures/live/sse-fixture';
+import { watchTopic } from '../../fixtures/live/topic.fixture';
+import { sharedChannel } from '../../fixtures/redis/redis_channel.fixture';
 
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
@@ -352,31 +353,16 @@ try {
         0,
         'SSE comment heartbeat recreated an expired debug lease'
     );
-    const renameCount = Number(
-        (
-            await db`SELECT count(*)::int AS n FROM outbox_event WHERE event_type='query.changed' AND aggregate_type='link' AND aggregate_id='' AND schema_version=2`
-        )[0].n
-    );
+    const linkChanges = await watchTopic(redisUrl, 'link');
     const renamed = nextLinkRow(subscription, link);
     await request('PUT', `/v1/edge-nodes/${node}/name`, { name: `${tag}_renamed` });
     assert.equal((await renamed).name, `${tag}_renamed · Modbus`);
-    assert.equal(
-        Number(
-            (
-                await db`SELECT count(*)::int AS n FROM outbox_event WHERE event_type='query.changed' AND aggregate_type='link' AND aggregate_id='' AND schema_version=2`
-            )[0].n
-        ),
-        renameCount + 1
-    );
+    await linkChanges.settled();
+    assert.deepEqual(linkChanges.payloads, ['']);
     await request('PUT', `/v1/edge-nodes/${node}/name`, { name: `${tag}_renamed` });
-    assert.equal(
-        Number(
-            (
-                await db`SELECT count(*)::int AS n FROM outbox_event WHERE event_type='query.changed' AND aggregate_type='link' AND aggregate_id='' AND schema_version=2`
-            )[0].n
-        ),
-        renameCount + 1
-    );
+    await linkChanges.settled();
+    assert.deepEqual(linkChanges.payloads, ['']);
+    await linkChanges.close();
     await subscription.expectQuiet(750);
     await subscription.close();
     assert.equal(
@@ -416,7 +402,6 @@ try {
         true
     );
     await db`UPDATE sys_role SET permissions='["iot:link:query"]'::jsonb WHERE id=${role}`;
-    await redis.send('PUBLISH', [sharedChannel(redisUrl, 'outbox:notify'), '1']);
     await request('PUT', `/v1/links/${link}/debug`, { enabled: false }, 11007);
     actor = admin;
     await db`UPDATE link SET created_by=${other} WHERE id=${link}`;
@@ -460,7 +445,6 @@ try {
         `iot:debug:lease:link:${deniedLink}`,
         `iot:edge:config:${node}`,
         `iot:edge:config-revision:${node}`,
-        `iot:edge:metadata:${node}`,
     ]);
     await db`DELETE FROM device WHERE id=${device}`;
     await db`DELETE FROM outbox_event WHERE aggregate_id IN (${link},${device},${model})`;

@@ -21,6 +21,15 @@ CREATE TABLE public.data_sync_rule (
     deleted_at timestamptz,
     lower_limit double precision,
     upper_limit double precision,
+    -- 最近一次同步的结果。源值与 synced_source 的差超过死区才会再次下发。
+    synced_source text,
+    synced_target text,
+    synced_status varchar(16) NOT NULL DEFAULT 'IDLE',
+    synced_error text NOT NULL DEFAULT '',
+    synced_clamped boolean NOT NULL DEFAULT false,
+    synced_command_id uuid,
+    synced_at timestamptz,
+    CHECK (synced_status IN ('IDLE', 'SUBMITTED', 'FAILED')),
     CHECK ((source_device_id, source_point_id) <> (target_device_id, target_point_id)),
     CHECK (lower_limit > '-Infinity' AND lower_limit < 'Infinity'),
     CHECK (upper_limit > '-Infinity' AND upper_limit < 'Infinity'),
@@ -31,21 +40,6 @@ CREATE TABLE public.data_sync_rule (
 CREATE INDEX idx_data_sync_rule_source_status ON public.data_sync_rule (source_device_id, status) WHERE deleted_at IS NULL;
 CREATE UNIQUE INDEX idx_data_sync_rule_name_active ON public.data_sync_rule (name) WHERE deleted_at IS NULL;
 CREATE INDEX ON public.data_sync_rule (target_device_id) WHERE deleted_at IS NULL;
-
-CREATE TABLE public.data_sync_state (
-    rule_id uuid PRIMARY KEY REFERENCES public.data_sync_rule(id) ON DELETE CASCADE,
-    observed_at_ms bigint NOT NULL DEFAULT 0,
-    message_id uuid,
-    source_value text,
-    target_value text,
-    command_id uuid,
-    status varchar(16) NOT NULL DEFAULT 'IDLE',
-    error text NOT NULL DEFAULT '',
-    synced_at timestamptz,
-    updated_at timestamptz NOT NULL DEFAULT now(),
-    clamped boolean NOT NULL DEFAULT false,
-    CHECK (status IN ('IDLE', 'SUBMITTED', 'FAILED'))
-);
 )sql";
 
 } // namespace service::config::migrations::initial

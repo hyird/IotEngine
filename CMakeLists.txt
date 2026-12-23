@@ -309,13 +309,6 @@ target_link_libraries(iot-engine-schema PUBLIC
     ruvia::db)
 iot_engine_configure_target(iot-engine-schema)
 
-# Embed the same atomic log operations used by the online resize command.
-set(partition_script "${CMAKE_CURRENT_SOURCE_DIR}/service/infra/redis/partition_log.lua")
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${partition_script}")
-file(READ "${partition_script}" partition_source)
-file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated/partition_script.h"
-    CONTENT "#pragma once\nnamespace service::infra::redis {\ninline constexpr char kPartitionScript[] = R\"partition(@partition_source@)partition\";\n}\n" @ONLY)
-
 add_library(iot-engine-core STATIC
     service/assembly/component_lifecycle.cpp
     service/features/alert/alert.processor.cpp
@@ -323,12 +316,11 @@ add_library(iot-engine-core STATIC
     service/features/configuration/configuration.runtime.cpp
     service/features/derived/derived.processor.cpp
     service/features/derived/derived.protocol.cpp
-    service/features/derived/derived.runtime.cpp
     service/features/derived/timer.processor.cpp
+    service/features/ingest/ingest.processor.cpp
     service/features/live/hub/hub.processor.cpp
     service/features/live/live.runtime.cpp
     service/features/live/session/session.processor.cpp
-    service/features/messaging/messaging.processor.cpp
     service/features/messaging/messaging.runtime.cpp
     service/features/messaging/outbox/outbox.processor.cpp
     service/features/messaging/outbox/outbox.transport.cpp
@@ -348,11 +340,10 @@ add_library(iot-engine-core STATIC
     service/features/open_access/webhook.transport.cpp
     service/features/packet_log/expiry/expiry.processor.cpp
     service/features/packet_log/packet_log.transport.cpp
-    service/features/ingest/journal.processor.cpp
+    service/features/telemetry/frame/frame.processor.cpp
     service/features/telemetry/latest/latest.processor.cpp
-    service/features/telemetry/telemetry.processor.cpp
+    service/features/telemetry/state/state.processor.cpp
     service/infra/redis/consumer_notifications.cpp
-    service/infra/redis/partition_log.cpp
     service/middleware/live/live.collection.cpp
     service/middleware/live/live.stream.cpp
     service/middleware/live/live.subscription.cpp
@@ -447,8 +438,7 @@ add_library(iot-engine-core STATIC
     service/modules/vpn/route/route.service.cpp)
 target_include_directories(iot-engine-core PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}"
-    "${EDGENODE_GENERATED_DIR}"
-    PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
+    "${EDGENODE_GENERATED_DIR}")
 target_link_libraries(iot-engine-core PUBLIC
     iot-engine-schema
     ruvia::db
@@ -516,15 +506,12 @@ add_library(iot-engine-edge STATIC
     service/features/edge/config_snapshot/status.processor.cpp
     service/features/edge/control/control.processor.cpp
     service/features/edge/edge.protocol.cpp
+    service/features/edge/gateway/commit_window.cpp
     service/features/edge/gateway/gateway.processor.cpp
     service/features/edge/gateway/gateway.protocol.cpp
     service/features/edge/gateway/gateway.runtime.cpp
-    service/features/edge/metadata/metadata.processor.cpp
-    service/features/edge/metadata/metadata.protocol.cpp
     service/features/edge/node_snapshot/node_snapshot.processor.cpp
     service/features/edge/projection/projection.processor.cpp
-    service/features/edge/projection/projection.runtime.cpp
-    service/features/edge/projection/publisher.processor.cpp
     service/features/edge/serial_debug/serial_debug.processor.cpp
     service/features/edge/serial_debug/serial_debug.protocol.cpp
     service/features/edge/session/session.processor.cpp
@@ -582,14 +569,14 @@ if(MSVC)
 endif()
 
 add_library(iot-engine-runtime STATIC
-    service/features/alert/alert.runtime.cpp
     service/features/command/command.runtime.cpp
     service/features/command/command_events.cpp
     service/features/command/dispatch/command_dispatcher.cpp
     service/features/command/result/result_projector.cpp
     service/features/command/submission/command_submitter.cpp
     service/features/sync/sync.processor.cpp
-    service/features/telemetry_flow/dispatch.processor.cpp
+    service/features/telemetry_flow/fanout.processor.cpp
+    service/features/telemetry_flow/owner.processor.cpp
     service/features/telemetry_flow/telemetry.runtime.cpp)
 target_link_libraries(iot-engine-runtime PUBLIC
     iot-engine-core
@@ -632,7 +619,12 @@ foreach(engine_target iot-engine iot-engine-edge-liveness-fixture)
     ruvia_link_controllers(${engine_target} iot-engine-main)
     target_link_libraries(${engine_target} PRIVATE iot-engine-runtime)
     iot_engine_configure_target(${engine_target})
+    if(VCPKG_TARGET_TRIPLET STREQUAL "x64-linux-musl")
+        target_sources(${engine_target} PRIVATE ports/musl/memory.c)
+    endif()
 endforeach()
+# The compiler must not turn these definitions back into calls to themselves.
+set_source_files_properties(ports/musl/memory.c PROPERTIES COMPILE_OPTIONS "-O3;-fno-builtin")
 target_compile_definitions(iot-engine-edge-liveness-fixture PRIVATE IOT_ENGINE_TESTING)
 
 enable_testing()
@@ -712,9 +704,18 @@ iot_engine_add_test(edge-serial-debug
     SOURCES tests/unit/edge/edge-serial-debug-test.cpp
     LIBRARIES iot-engine-edge)
 
-iot_engine_add_test(telemetry-contract
-    SOURCES tests/unit/telemetry/telemetry-contract-test.cpp
-    LIBRARIES ruvia::web OpenSSL::Crypto)
+iot_engine_add_test(telemetry-frame LARGE
+    SOURCES tests/unit/telemetry/telemetry-frame-test.cpp
+    LIBRARIES iot-engine-core)
+
+iot_engine_add_test(telemetry-state LARGE
+    SOURCES tests/unit/telemetry/telemetry-state-test.cpp
+    LIBRARIES iot-engine-core)
+
+iot_engine_add_test(telemetry-router
+    SOURCES tests/unit/telemetry/telemetry-router-test.cpp
+    LIBRARIES iot-engine-core)
+set_tests_properties(telemetry-router PROPERTIES TIMEOUT 30)
 
 iot_engine_add_test(vpn-cidr
     SOURCES tests/unit/vpn/vpn-cidr-test.cpp
@@ -745,13 +746,23 @@ iot_engine_add_test(edge-debug-request LARGE
     SOURCES tests/unit/edge/edge-debug-request-test.cpp
     LIBRARIES iot-engine-core)
 
-iot_engine_add_test(edge-metadata
-    SOURCES tests/unit/edge/edge-metadata-test.cpp service/features/edge/metadata/metadata.protocol.cpp
-    LIBRARIES ruvia::db)
+iot_engine_add_test(edge-telemetry LARGE
+    SOURCES tests/unit/edge/edge-telemetry-test.cpp
+    LIBRARIES iot-engine-edge
+    DEFINITIONS
+        "IOT_TEST_REDIS_SERVER=\"${REDIS_SERVER_EXECUTABLE}\""
+        "IOT_TEST_BUILD_DIRECTORY=\"${CMAKE_CURRENT_BINARY_DIR}\""
+    MSVC_DEFINITIONS NOMINMAX WIN32_LEAN_AND_MEAN)
+set_tests_properties(edge-telemetry PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
 
 iot_engine_add_test(collector-state
     SOURCES tests/unit/collector/collector-state-test.cpp
     LIBRARIES iot-engine-collector)
+
+iot_engine_add_test(collector-sample LARGE
+    SOURCES tests/unit/collector/collector-sample-test.cpp
+    LIBRARIES iot-engine-collector)
+set_tests_properties(collector-sample PROPERTIES TIMEOUT 30)
 
 iot_engine_add_test(collector-route LARGE
     SOURCES tests/unit/collector/collector-route-test.cpp
@@ -797,8 +808,8 @@ iot_engine_add_test(worker-isolation
     SOURCES tests/unit/architecture/worker-isolation-test.cpp
     LIBRARIES iot-engine-core)
 
-iot_engine_add_test(alert-runtime LARGE
-    SOURCES tests/unit/alert/alert-runtime-test.cpp
+iot_engine_add_test(alert-rule LARGE
+    SOURCES tests/unit/alert/alert-rule-test.cpp
     LIBRARIES iot-engine-core)
 
 iot_engine_add_test(data-sync
@@ -907,7 +918,6 @@ foreach(test_path
         edge/edge-dtu-integration
         edge/edge-firmware-integration
         edge/edge-http-sse-integration
-        edge/edge-recovery-integration
         edge/edge-session-integration
         edge/edge-telemetry-upload-integration
         edge/edge-vpn-integration
@@ -962,11 +972,6 @@ if(WIN32)
         FIXTURE api EXECUTABLE "${IOT_ENGINE_WINDOWS_CLIENT_PROBE}")
 endif()
 
-# Expiring a Redis owner makes the instance permanently unready. The test also
-# revokes SCAN from its private Redis server's default user.
-iot_engine_add_integration_fixture(edge-recovery PER_TEST)
-iot_engine_add_integration(edge/edge-recovery-application FIXTURE edge-recovery RUN_SERIAL)
-
 iot_engine_add_integration_fixture(gb28181 GB28181)
 iot_engine_add_integration(gb28181/gb28181-worker-integration FIXTURE gb28181)
 
@@ -999,6 +1004,10 @@ iot_engine_add_integration(link/link-http-sse-integration FIXTURE link-sse RUN_S
 iot_engine_add_integration_fixture(edge-debug PER_TEST)
 iot_engine_add_integration(edge/edge-serial-debug-integration FIXTURE edge-debug RUN_SERIAL)
 iot_engine_add_integration(edge/edge-terminal-integration FIXTURE edge-debug RUN_SERIAL)
+
+# The test kills and restarts its own iot-engine process.
+iot_engine_add_integration_fixture(telemetry-restart PER_TEST)
+iot_engine_add_integration(telemetry/telemetry-restart-integration FIXTURE telemetry-restart)
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.env")
     add_custom_target(iot-engine-env ALL

@@ -1,50 +1,30 @@
 #pragma once
 
-#include <chrono>
-#include <cstddef>
 #include <cstdint>
-#include <functional>
-#include <span>
-#include <string>
 #include <string_view>
-#include <vector>
 
-#include <ruvia/redis_executor.h>
-#include <ruvia/stop_token.h>
+#include <ruvia/context.h>
 #include <ruvia/task.h>
-#include <ruvia/web_worker.h>
 
-#include "service/common/messaging/redis_scope.h"
-#include "service/common/messaging/stream.h"
+#include "service/features/edge/acquisition/acquisition.processor.h"
+#include "service/features/edge/edge.protocol.h"
+#include "service/features/edge/gateway/gateway.types.h"
 #include "service/features/edge/projection/projection.types.h"
-#include "service/infra/worker/wake.h"
 
 namespace service::edge::projection {
-inline constexpr std::string_view kIngressGroup{ "iot-engine:edge-projector" };
 
-// Lease, fencing and dead-Stream recovery of the projector Streams in Redis.
-class ProjectorStreams final {
-  public:
-    static ruvia::task<void> withNotifications(ruvia::web_worker_context& context, std::span<const std::string> streams, ruvia::stop_token stop, std::function<ruvia::task<void>(infra::WakeLatch&)> consume);
-    static ProjectorStreamOwner current(std::size_t workerIndex, std::string_view instance);
-    static ruvia::task<bool> claimLease(const ruvia::redis_executor& redis, std::string_view key, std::string_view token);
-    static ruvia::task<bool> renewLease(const ruvia::redis_executor& redis, std::string_view key, std::string_view token);
-    static ruvia::task<bool> leaseOwned(const ruvia::redis_executor& redis, std::string_view key, std::string_view token);
-    static ruvia::task<bool> releaseLease(const ruvia::redis_executor& redis, std::string_view key, std::string_view token);
-    static ruvia::task<void> registerStream(const ruvia::redis_executor& redis, std::string_view streamName);
-    static ruvia::task<void> cleanupRegistry(const ruvia::redis_executor& redis);
-    static ruvia::task<std::vector<ProjectorStreamOwner>> discoverDeadStreams(const ruvia::redis_executor& redis, std::string_view currentStream, std::size_t workerIndex, std::string_view instance);
-    static ruvia::task<bool> eraseDeadStream(const ruvia::redis_executor& redis, const ProjectorStreamOwner& deadStream);
-    static ruvia::task<bool> acknowledgeFenced(const ruvia::redis_executor& redis, const service::message::RedisChannelScope& scope, const ProjectorStreamOwner& owner, const std::vector<service::message::StreamMessage>& messages);
-    static ruvia::task<std::chrono::milliseconds> nextRecoveryDelay(const ruvia::redis_executor& redis);
-};
-
-// Lease-bound ingress and metadata events share only this Worker's projection state.
+// 在接入 Worker 的会话协程上处理一条上行报文。返回的样本由调用方提交，提交后才能确认。
 class EdgeProjector final {
   public:
-    static ruvia::task<void> initialize(ruvia::web_worker_context& context);
-    static ruvia::task<void> project(ruvia::web_worker_context& context, ProjectionState& state, std::string_view wire, std::string_view receivedAtText, ProjectionBatch& batch);
-    static ruvia::task<void> refreshMetadata(ruvia::web_worker_context& context, ProjectionState& state, std::string_view nodeId);
+    static ruvia::task<Projected> project(ruvia::upgraded_context& context, const gateway::ConnectionIdentity& identity, acquisition::NodeAcquisition& node, const pb::Envelope& envelope);
+
+    // 节点报告的配置版本与平台不一致时重发或重建。
+    static ruvia::task<void> recoverConfiguration(ruvia::upgraded_context& context, acquisition::NodeAcquisition& node);
+
+  private:
+    static ruvia::task<Projected> projectTelemetry(ruvia::upgraded_context& context, acquisition::NodeAcquisition& node, std::int64_t receivedAtMs, const pb::TelemetryRecord& record);
+    static ruvia::task<Projected> projectCommandResult(ruvia::upgraded_context& context, const gateway::ConnectionIdentity& identity, acquisition::NodeAcquisition& node, std::int64_t receivedAtMs, const pb::Envelope& envelope);
+    static ruvia::task<bool> ownsSession(ruvia::upgraded_context& context, const gateway::ConnectionIdentity& identity);
 };
 
 } // namespace service::edge::projection

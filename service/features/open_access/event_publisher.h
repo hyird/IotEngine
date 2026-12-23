@@ -1,35 +1,28 @@
 #pragma once
 
 #include <cstdint>
-#include <span>
 #include <string_view>
 
-#include <ruvia/task.h>
-#include <ruvia/web_worker.h>
+#include <ruvia/db_executor.h>
+#include <ruvia/db_pipeline.h>
+#include <ruvia/model_json.h>
 
-#include "service/common/access/access.message.h"
-#include "service/common/messaging/redis_scope.h"
-#include "service/common/telemetry/parsed.message.h"
+#include "service/common/telemetry/frame.message.h"
 
 namespace service::access::event {
 
-// 将一条开放接入事件按 service::message::access::stream 契约加入 pipeline（scriptSha 为 kPublishEventScript）。
-template <typename Pipeline>
-void queue(Pipeline& pipeline, const service::message::RedisChannelScope& scope, std::string_view scriptSha, std::string_view eventId, std::string_view eventType, std::string_view deviceId, std::string_view deviceCode, std::int64_t occurredAtMs, std::string_view dataJson) {
-    service::message::access::stream::encodeEventPublication(
-        scope,
-        eventId,
-        eventType,
-        deviceId,
-        deviceCode,
-        occurredAtMs,
-        dataJson,
-        [&](const auto& keys, const auto& args) {
-            pipeline.eval_sha(scriptSha, keys, args);
-        }
-    );
-}
+// 只为订阅设备随采集事务写入 Outbox。普通上报在投递时读取最新快照。
+class ReportBatch final {
+  public:
+    void add(const message::telemetry::Frame& frame, std::string_view deviceCode);
 
-ruvia::task<void> publishTelemetry(ruvia::web_worker_context& context, std::span<const message::ParsedDeviceMessage* const> samples);
+    [[nodiscard]] bool empty() const noexcept { return rows_.empty(); }
+
+    void append(ruvia::db_executor database, ruvia::db_pipeline& pipeline) const;
+
+  private:
+    RUVIA_MODEL(Report, RUVIA_REQUIRED_FIELD(id, ruvia::uuid), RUVIA_REQUIRED_FIELD(device, ruvia::model_string), RUVIA_REQUIRED_FIELD(event, ruvia::model_string), RUVIA_REQUIRED_FIELD(at, std::int64_t), RUVIA_REQUIRED_FIELD(payload, ruvia::json_value));
+    ruvia::model_array<Report> rows_;
+};
 
 } // namespace service::access::event

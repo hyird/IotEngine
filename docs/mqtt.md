@@ -119,7 +119,7 @@ JSON 模板支持嵌套对象和固定数组位置，最多 256 个消息属性�
 
 采集端使用 `Clean Session=false`。首次成功订阅后，平台停机期间的消息由 Broker 排队。重连时 `Session Present=0` 清除旧握手并全部订阅；为 1 时只增补或修改订阅、取消已删除的 Topic。新 Topic 生效前的上报不能补采。改地址或 Client ID 会切换队列；删除后由另一目标复用同一身份时，先用一次 Clean Session 清掉旧队列，避免跨设备投递。不要清空 Redis 再恢复 Broker：缺少归属记录的 Broker 会话也会被清理。
 
-收到 QoS 2 PUBLISH 后，先将原始报文及接收时间写入 Redis，再发 PUBREC。有效遥测的全部记录进入 Redis Stream 后才发 PUBACK 或 PUBCOMP，数据库由消费者异步写入。重投沿用原采集标识，重复 PUBREL 不再次入队。Redis 写入失败时断开，等待 Broker 重投。Redis 应使用持久卷、AOF 和 `noeviction`；`appendfsync everysec` 仍有掉电丢失窗口，对掉电敏感时评估 `always` 的延迟。Redis 会话记录离线保留 14 天，入队回执保留 7 天。
+收到 QoS 2 PUBLISH 后，先将原始报文及接收时间写入 Redis，再发 PUBREC。一条消息的全部有效记录写入数据库后才发 PUBACK 或 PUBCOMP；未提交即断线、重启或被拒绝时由 Broker 重投，沿用原采集标识去重。Redis 写入失败时断开，等待 Broker 重投。Redis 应使用持久卷、AOF 和 `noeviction`；`appendfsync everysec` 仍有掉电丢失窗口，对掉电敏感时评估 `always` 的延迟。Redis 会话记录离线保留 14 天。
 
 Mosquitto 2 可在主配置中 `include_dir` 引入只含 [collector.conf](../ports/mosquitto/collector.conf) 的目录。保留原有认证和 ACL，删除重复指令，将 `/mosquitto/data/` 挂载到可写持久卷。按每个 Client ID 的峰值消息率 × 最长停机时间估算条数和字节数，并为在途消息留余量。示例每个客户端最多排队 25,000 条或 128 MiB，先到为准，断开超过 7 天清理会话。每 30 秒保存 Broker 快照，不等于逐条刷盘。监控队列丢弃、磁盘和 Redis 内存；超限、过期、首次订阅前以及设备到 Broker 之间丢失的消息无法由平台恢复。
 

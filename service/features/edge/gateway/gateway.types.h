@@ -13,6 +13,7 @@
 
 namespace service::edge::gateway {
 
+// nodeId 为空表示节点尚无注册记录。
 struct Enrollment final {
     std::string nodeId;
     bool approved{};
@@ -22,11 +23,9 @@ struct ConnectionIdentity final {
     std::string nodeId;
     std::uint64_t epoch{};
     std::size_t workerIndex{};
+    // 会话租约的内容，本会话有效期间与 Redis 中的值相同。
+    std::string lease;
 };
-
-enum class IngressStatus { Accepted,
-                           SessionReplaced,
-                           WorkerLeaseLost };
 
 struct EgressQueues final {
     std::string configuration;

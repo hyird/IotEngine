@@ -12,7 +12,7 @@
 #include <ruvia/db_repository.h>
 
 #include "service/common/database/expression.h"
-#include "service/features/live/live.processor.h"
+#include "service/infra/database/commit.h"
 #include "service/modules/open_access/open_access.tables.entity.h"
 #include "service/utils/number.h"
 
@@ -98,9 +98,42 @@ auto targetResultsWrite(ruvia::web_worker_context& context, std::span<const mess
     const auto newer = last.is_null() || (last <= completed);
     const auto error = Expr::null_if(Expr::table_column("latest", "message"), Expr::value(""));
     const auto status = Expr::null_if(Expr::table_column("latest", "http_status"), Expr::value(0));
+    // 多个 Worker 会同时更新同一批目标，先按固定顺序加锁以免互相等待。
+    ruvia::db_query targets;
+    targets.select({ Expr::table_column("latest", "target_id") }).from("latest");
+    ruvia::db_query locked;
+    locked.select({ Entity::column<"id">("target").to_expr() })
+        .from(Entity::table_name(), "target")
+        .where(Entity::column<"id">("target").in(targets))
+        .order_by(Entity::column<"id">("target").to_expr())
+        .lock({ .mode_ = ruvia::db_row_lock::update });
+    ruvia::db_query lockedIds;
+    lockedIds.select({ Expr::table_column("locked", "id") }).from("locked");
+
     auto update = ruvia::db(context).repository<Entity>().update_builder("t");
-    update.with("incoming", incoming, { .columns_ = sourceColumns }).with("logged", logged).with("accepted", accepted).with("latest", latest.query()).with("summary", summary).set(Entity::column<"last_triggered_at">().set(Expr::greatest({ last, completed }))).set(Entity::column<"last_success_at">().set(Expr::greatest({ Entity::column<"last_success_at">("t").to_expr(), timestamp("summary", "last_success_ms") }))).set(Entity::column<"last_failure_at">().set(Expr::greatest({ Entity::column<"last_failure_at">("t").to_expr(), timestamp("summary", "last_failure_ms") }))).set(Entity::column<"last_error">().set(Expr::case_when({ { newer, error } }, Entity::column<"last_error">("t").to_expr()))).set(Entity::column<"last_http_status">().set(Expr::case_when({ { newer, status } }, Entity::column<"last_http_status">("t").to_expr()))).set(Entity::column<"updated_at">().set_now());
-    ruvia::pg_write_query_builder(update).update_from_cte("latest").builder().join_cte(ruvia::db_join_type::inner, "summary", "summary", (Expr::table_column("summary", "target_id") == Expr::table_column("latest", "target_id")) && (Expr::table_column("summary", "access_key_id") == Expr::table_column("latest", "access_key_id"))).where(Entity::column<"id">("t").to_expr() == Expr::table_column("latest", "target_id")).and_where(Entity::column<"kind">("t").to_expr() == Expr::table_column("latest", "kind")).and_where(Entity::column<"access_key_id">("t").to_expr() == Expr::table_column("latest", "access_key_id")).and_where(Entity::column<"deleted_at">("t").is_null());
+    update.with("incoming", incoming, { .columns_ = sourceColumns })
+        .with("logged", logged)
+        .with("accepted", accepted)
+        .with("latest", latest.query())
+        .with("summary", summary)
+        .with("locked", locked)
+        .set(Entity::column<"last_triggered_at">().set(Expr::greatest({ last, completed })))
+        .set(Entity::column<"last_success_at">().set(Expr::greatest({ Entity::column<"last_success_at">("t").to_expr(), timestamp("summary", "last_success_ms") })))
+        .set(Entity::column<"last_failure_at">().set(Expr::greatest({ Entity::column<"last_failure_at">("t").to_expr(), timestamp("summary", "last_failure_ms") })))
+        .set(Entity::column<"last_error">().set(Expr::case_when({ { newer, error } }, Entity::column<"last_error">("t").to_expr())))
+        .set(Entity::column<"last_http_status">().set(Expr::case_when({ { newer, status } }, Entity::column<"last_http_status">("t").to_expr())))
+        .set(Entity::column<"updated_at">().set_now());
+    const auto sameTarget = Expr::table_column("summary", "target_id") == Expr::table_column("latest", "target_id");
+    const auto sameKey = Expr::table_column("summary", "access_key_id") == Expr::table_column("latest", "access_key_id");
+    ruvia::pg_write_query_builder(update)
+        .update_from_cte("latest")
+        .builder()
+        .join_cte(ruvia::db_join_type::inner, "summary", "summary", sameTarget && sameKey)
+        .where(Entity::column<"id">("t").to_expr() == Expr::table_column("latest", "target_id"))
+        .and_where(Entity::column<"id">("t").in(lockedIds))
+        .and_where(Entity::column<"kind">("t").to_expr() == Expr::table_column("latest", "kind"))
+        .and_where(Entity::column<"access_key_id">("t").to_expr() == Expr::table_column("latest", "access_key_id"))
+        .and_where(Entity::column<"deleted_at">("t").is_null());
     return update;
 }
 
@@ -110,9 +143,13 @@ ruvia::task<void> persistResults(ruvia::web_worker_context& context, const std::
     if (messages.empty()) {
         co_return;
     }
-    auto write = targetResultsWrite(context, messages);
-    (void)co_await write.execute();
-    co_await service::live::notifyOutboxIfWorker(context);
+    const auto database = ruvia::db(context);
+    const auto write = targetResultsWrite(context, messages);
+    auto pipeline = database.pipeline();
+    pipeline.execute(write.query());
+    pipeline.query(infra::database::kDeferFlush);
+    (void)co_await pipeline.flush();
+    co_await infra::database::flushCommitted(database);
 }
 
 } // namespace service::access::delivery

@@ -5,7 +5,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
-#include <functional>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -27,15 +26,13 @@
 
 #include "service/common/database/advisory_lock.h"
 #include "service/common/edge/operations.port.h"
+#include "service/features/edge/acquisition/acquisition.processor.h"
 #include "service/features/edge/edge.protocol.h"
 #include "service/features/edge/gateway/gateway.entity.h"
 #include "service/features/edge/gateway/gateway.types.h"
-#include "service/features/live/live.processor.h"
+#include "service/features/edge/projection/projection.types.h"
+#include "service/features/edge/session/session.processor.h"
 #include "service/modules/edge_node/edge_node.tables.entity.h"
-
-namespace service::edge {
-class SessionDispatcher;
-}
 
 namespace service::edge::gateway {
 
@@ -47,12 +44,7 @@ class GatewayProcessor final {
     // registers its business delivery target; it owns no socket or running task.
     class ConnectionRegistration final {
       public:
-        ConnectionRegistration(
-            ruvia::upgraded_context& context,
-            const ConnectionIdentity& identity,
-            std::function<void()> wake,
-            std::function<void(std::string_view)> failure
-        );
+        ConnectionRegistration(ruvia::upgraded_context& context, const ConnectionIdentity& identity, SessionCallbacks callbacks);
 
         ConnectionRegistration(const ConnectionRegistration&) = delete;
         ConnectionRegistration& operator=(const ConnectionRegistration&) = delete;
@@ -61,38 +53,29 @@ class GatewayProcessor final {
 
       private:
         SessionDispatcher& dispatcher_;
-        std::string_view nodeId_;
-        std::uint64_t epoch_;
+        const ConnectionIdentity& identity_;
     };
 
-    // The hello is durably handed to this Worker's projector before enrollment
-    // is consulted, including for nodes that are still pending approval.
-    static ruvia::task<std::optional<Enrollment>> acceptHello(
-        ruvia::upgraded_context& c,
-        std::size_t workerIndex,
-        std::string_view wire,
-        std::string_view imei
-    );
+    // Hello 落库后才查询注册状态，待审批的节点也一样。
+    static ruvia::task<Enrollment> acceptHello(ruvia::upgraded_context& c, const pb::Hello& hello);
 
-    static ruvia::task<IngressStatus> openSession(ruvia::upgraded_context& c, const ConnectionIdentity& identity);
+    static ruvia::task<Enrollment> loadEnrollment(ruvia::upgraded_context& c, std::string_view imei);
+
+    [[nodiscard]] static ConnectionIdentity connectionIdentity(ruvia::upgraded_context& c, std::string nodeId, std::uint64_t epoch);
+
+    static ruvia::task<void> openSession(ruvia::upgraded_context& c, const ConnectionIdentity& identity);
 
     static ruvia::task<bool> renewSession(ruvia::upgraded_context& c, const ConnectionIdentity& identity);
 
     static ruvia::task<void> closeSession(ruvia::upgraded_context& c, const ConnectionIdentity& identity);
 
-    static ruvia::task<IngressStatus> acceptIngress(
-        ruvia::upgraded_context& c,
-        const ConnectionIdentity& identity,
-        const pb::Envelope& envelope,
-        std::string_view wire,
-        bool freshTelemetry
-    );
-
     // Transport acknowledgements are produced only after the corresponding
-    // business operation has accepted the payload.
-    static ruvia::task<void> acceptPayload(
+    // business operation has accepted the payload. A returned sample still
+    // awaits its owner's commit.
+    static ruvia::task<projection::Projected> acceptPayload(
         ruvia::upgraded_context& c,
         const ConnectionIdentity& identity,
+        acquisition::NodeAcquisition& node,
         const pb::Envelope& input,
         bool capabilitySeen,
         std::uint64_t configSentAtMs
@@ -126,8 +109,6 @@ class GatewayProcessor final {
         FirmwareTransfer& transfer,
         const pb::FirmwareChunkRequest& request
     );
-
-    static ruvia::task<Enrollment> loadEnrollment(ruvia::upgraded_context& c, std::string_view imei, std::string_view pendingNodeId = {});
 
     static ruvia::task<std::int64_t> databaseTimeMilliseconds(ruvia::upgraded_context& context);
 
@@ -218,9 +199,6 @@ class GatewayProcessor final {
             co_return result;
         }
         // 先提交删除记录；提交结果不确定时不删除文件，下一次按孤立文件回收。
-        if (!removedPaths.empty()) {
-            co_await service::live::notifyOutboxIfWorker(context);
-        }
         result.removedRecords = removedPaths.size();
         const bool hasRemovedPaths = !removedPaths.empty();
         auto removeExpiredFiles = [paths = std::move(removedPaths)]() {

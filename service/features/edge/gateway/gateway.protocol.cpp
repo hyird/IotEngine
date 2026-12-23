@@ -10,10 +10,9 @@
 
 namespace service::edge::gateway {
 
-GatewayProtocol::Session GatewayProtocol::makeSession(std::string nodeId, std::string_view platformId, std::size_t workerIndex, std::uint64_t epoch) {
+GatewayProtocol::Session GatewayProtocol::makeSession(std::string nodeId, std::string_view platformId, std::uint64_t epoch) {
     Session result;
     result.nodeId = std::move(nodeId);
-    result.workerIndex = workerIndex;
     service::common::uuidBytes(result.nodeId, result.nodeBytes);
     std::memcpy(result.platformBytes.data(), platformId.data(), result.platformBytes.size());
     result.epoch = epoch;
@@ -29,36 +28,51 @@ bool GatewayProtocol::validInbound(const pb::Envelope& input, const Session& ses
         input.platform_id() != protocol::bytes(session.platformBytes.data(), 16)) {
         return false;
     }
+    if (input.has_telemetry_batch()) {
+        return !telemetryRecordId(input).empty();
+    }
     return input.payload_case() != pb::Envelope::kHeartbeat ||
         (input.heartbeat().has_nonce() && input.heartbeat().nonce() != 0);
 }
 
-GatewayProtocol::TelemetryDecision GatewayProtocol::telemetryDecision(Session& session, const pb::Envelope& input, std::uint64_t now) {
-    if (input.payload_case() != pb::Envelope::kTelemetryBatch ||
-        input.telemetry_batch().records().empty() ||
-        input.telemetry_batch().records(0).record_id().size() != 16) {
+std::string_view GatewayProtocol::telemetryRecordId(const pb::Envelope& input) {
+    if (!input.has_telemetry_batch() || input.telemetry_batch().records_size() != 1) {
         return {};
     }
+    const auto& id = input.telemetry_batch().records(0).record_id();
+    return id.size() == 16 ? std::string_view(id) : std::string_view{};
+}
+
+GatewayProtocol::Admission GatewayProtocol::admit(Session& session, const pb::Envelope& input, std::uint64_t now) {
     constexpr std::uint64_t retryAckIntervalMs = 1000;
-    const auto recordId = input.telemetry_batch().records(0).record_id();
-    for (auto& receipt : session.telemetryReceipts) {
-        if (!receipt.occupied ||
-            std::memcmp(receipt.recordId.data(), recordId.data(), 16) != 0) {
-            continue;
-        }
-        if (now - receipt.acknowledgedAtMs < retryAckIntervalMs) {
-            return { .publish = false, .acknowledge = false };
-        }
-        receipt.acknowledgedAtMs = now;
-        return { .publish = false, .acknowledge = true };
+    const auto recordId = telemetryRecordId(input);
+    if (recordId.empty()) {
+        return Admission::Process;
     }
-    auto& receipt = session.telemetryReceipts[session.nextTelemetryReceipt];
-    std::memcpy(receipt.recordId.data(), recordId.data(), 16);
-    receipt.acknowledgedAtMs = now;
-    receipt.occupied = true;
-    session.nextTelemetryReceipt =
-        (session.nextTelemetryReceipt + 1) % session.telemetryReceipts.size();
-    return {};
+    auto& receipts = session.telemetryReceipts;
+    if (const auto found = std::ranges::find(receipts, recordId, &TelemetryReceipt::recordId); found != receipts.end()) {
+        if (!found->acknowledgedAtMs || now - *found->acknowledgedAtMs < retryAckIntervalMs) {
+            return Admission::Ignore;
+        }
+        found->acknowledgedAtMs = now;
+        return Admission::Acknowledge;
+    }
+    receipts.push_back({ std::string(recordId), std::nullopt });
+    return Admission::Process;
+}
+
+void GatewayProtocol::commitTelemetry(Session& session, std::string_view recordId, std::uint64_t now) {
+    auto& receipts = session.telemetryReceipts;
+    const auto acknowledged = [](const TelemetryReceipt& receipt) {
+        return receipt.acknowledgedAtMs.has_value();
+    };
+    // 在途记录必须保留到提交，只淘汰最早确认的回执。
+    if (static_cast<std::size_t>(std::ranges::count_if(receipts, acknowledged)) >= kTelemetryReceipts) {
+        receipts.erase(std::ranges::find_if(receipts, acknowledged));
+    }
+    if (const auto found = std::ranges::find(receipts, recordId, &TelemetryReceipt::recordId); found != receipts.end()) {
+        found->acknowledgedAtMs = now;
+    }
 }
 
 std::string GatewayProtocol::serialize(const pb::Envelope& envelope) {
@@ -90,7 +104,6 @@ GatewayProtocol::Session GatewayProtocol::approveSession(const Session& pending,
     return makeSession(
         std::move(nodeId),
         std::string_view(reinterpret_cast<const char*>(pending.platformBytes.data()), pending.platformBytes.size()),
-        pending.workerIndex,
         epoch
     );
 }
@@ -195,13 +208,11 @@ bool GatewayProtocol::acknowledgePayload(Session& session, const pb::Envelope& i
             session.deviceStatusSeen = false;
             return false;
         case pb::Envelope::kTelemetryBatch: {
-            auto* ack = reply.mutable_telemetry_ack();
-            for (const auto& record : input.telemetry_batch().records()) {
-                if (record.record_id().size() == 16) {
-                    ack->add_accepted_record_ids(record.record_id());
-                    break;
-                }
+            const auto recordId = telemetryRecordId(input);
+            if (recordId.empty()) {
+                return false;
             }
+            reply.mutable_telemetry_ack()->add_accepted_record_ids(std::string(recordId));
             return true;
         }
         case pb::Envelope::kRawPacket:

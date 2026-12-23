@@ -24,7 +24,6 @@
 #include "service/modules/edge_node/edge_node.tables.entity.h"
 #include "service/modules/edge_node/expression.internal.h"
 #include "service/modules/edge_node/operations/operations.service.h"
-#include "service/modules/system/outbox/outbox.service.h"
 
 namespace service::edge_node {
 
@@ -192,7 +191,6 @@ ruvia::task<void> DtuService::saveDtuChannel(service::middleware::RequestContext
         (void)co_await saveBuilder.execute();
         co_return co_await service::common::stageEdgeSnapshot(c, transaction, nodeId, c.userId);
     });
-    co_await service::system::OutboxService::notifyCommitted(c);
     try {
         (void)co_await service::common::queueEdgeSnapshot(c, eventId);
     } catch (...) {
@@ -213,7 +211,6 @@ ruvia::task<void> DtuService::deleteDtuChannel(service::middleware::RequestConte
     if (eventId.empty()) {
         co_return;
     }
-    co_await service::system::OutboxService::notifyCommitted(c);
     try {
         (void)co_await service::common::queueEdgeSnapshot(c, eventId);
     } catch (...) {

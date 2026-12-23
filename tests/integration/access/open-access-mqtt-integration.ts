@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { openTelemetrySource, type TelemetrySource } from '../../fixtures/edge/telemetry.fixture';
 import {
     apiBase,
     databaseUrl,
@@ -12,7 +13,6 @@ import {
     until,
 } from '../../fixtures/integration/integration-helpers-fixture';
 import { sharedChannel } from '../../fixtures/redis/redis_channel.fixture';
-import { appendTelemetry, journalDrained } from '../../fixtures/redis/telemetry.fixture';
 
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
@@ -55,6 +55,7 @@ const receiver = Bun.serve({
             : new Response('ok');
     },
 });
+let source: TelemetrySource | undefined;
 let subscriber: Bun.Socket | undefined;
 let buffer = Buffer.alloc(0);
 let subscribed = false;
@@ -455,32 +456,13 @@ try {
     };
     await ensureAuthSession(db, admin);
     await request('PUT', `/v1/protocols/${model}`, { config: modelConfig });
-    const report = async (point: string, value: number) => {
-        const event = crypto.randomUUID();
-        const at = String(Date.now());
-        await appendTelemetry(redis, [
-            Object.entries({
-                acquisition_id: event,
-                causation_id: event,
-                link_id: link,
-                device_id: device,
-                device_code: 'D001',
-                protocol: 'Modbus',
-                connection_id: crypto.randomUUID(),
-                occurred_at_ms: at,
-                observed_at_ms: at,
-                model_id: model,
-                storage_policy: 'report',
-                source: 'collector',
-                values_json: JSON.stringify({ values: { [point]: { value } } }),
-                raw_payload_hex: '[]',
-            }).flat(),
-        ]);
-        return event;
-    };
-    // The first point must come from the checkpoint, not the delivery's partial report.
+    const telemetry = await openTelemetrySource(db);
+    source = telemetry;
+    await telemetry.attach(device);
+    const report = async (point: string, value: number) =>
+        (await telemetry.report([{ device, values: { [point]: value } }]))[0];
+    // The first point must come from the device state, not the delivery's partial report.
     await report(readPoint, 25.6);
-    await until(() => journalDrained(redis), 'initial temperature was not acknowledged');
     const initial = await request('GET', `/v1/devices/${device}`);
     assert.deepEqual(
         initial.elements.map(({ id, value }: { id: string; value: string }) => [id, value]),
@@ -585,18 +567,26 @@ try {
         { errno: '23514' },
         'MQTT must not inherit a webhook TLS bypass'
     );
-    // Exercise the journal reader after binding a device that was absent
-    // from the startup catalog. Delivery still uses the full realtime view.
-    const event = await report(writePoint, 30);
+    // 新建的投递目标异步生效，此前的上报不产生事件。投递内容取完整实时视图。
+    const published = (value: number) =>
+        messages.find((row) =>
+            row.body.data.points?.some((point) => point.id === writePoint && point.value === value)
+        );
     await until(
-        () => messages.some((row) => row.body.deliveryId === event),
-        'telemetry was not published'
+        async () => {
+            if (!published(30)) await report(writePoint, 30);
+            return !!published(30);
+        },
+        'telemetry was not published',
+        25000,
+        250
     );
-    const telemetry = messages.find((row) => row.body.deliveryId === event);
-    assert(telemetry?.body.data.points, 'telemetry event did not include points');
-    assert.equal(telemetry.topic, `iot/${device}`);
+    const delivered = published(30);
+    assert(delivered?.body.data.points, 'telemetry event did not include points');
+    const event = delivered.body.deliveryId;
+    assert.equal(delivered.topic, `iot/${device}`);
     assert.deepEqual(
-        telemetry.body.data.points.map(({ id, name, unit, value, access }) => [
+        delivered.body.data.points.map(({ id, name, unit, value, access }) => [
             id,
             name,
             unit,
@@ -613,11 +603,11 @@ try {
         'Webhook copy was not delivered'
     );
     assert.deepEqual(
-        telemetry.body,
+        delivered.body,
         webhookBodies.find((body) => body.deliveryId === event),
         'MQTT and Webhook JSON differ'
     );
-    assert.match(telemetry.body.time, /Z$/);
+    assert.match(delivered.body.time, /Z$/);
     await until(
         async () =>
             (
@@ -625,11 +615,37 @@ try {
             ).length > 0,
         'MQTT success was not persisted'
     );
+    // A device-supplied acquisition ID may coincide with an existing Outbox ID.
+    const blockedId = event;
+    let pending: Promise<string[]> | undefined;
+    await db.begin(async (tx) => {
+        await tx`LOCK TABLE outbox_event IN SHARE MODE`;
+        pending = telemetry.report([{ device, id: blockedId, values: { [writePoint]: 31 } }]);
+        await until(async () => {
+            const rows = await tx`SELECT 1 FROM pg_locks WHERE relation='outbox_event'::regclass
+                AND NOT granted AND mode='RowExclusiveLock' AND pg_backend_pid()=ANY(pg_blocking_pids(pid))`;
+            return rows.length > 0;
+        }, 'the telemetry transaction did not reach the blocked outbox');
+        assert.equal(
+            (await tx`SELECT 1 FROM telemetry_frame WHERE device_id=${device} AND id=${blockedId}`)
+                .length,
+            0,
+            'history became visible before the report event could be committed'
+        );
+    });
+    await pending;
+    await until(
+        () =>
+            !!published(31) &&
+            webhookBodies.some((body) => body.deliveryId === published(31)?.body.deliveryId),
+        'the blocked telemetry event was not delivered after commit'
+    );
+    assert.notEqual(published(31)?.body.deliveryId, event);
     const { alert, command } = await publishOrderedPair();
     for (const eventId of [alert, command]) {
         assert.equal(
             messages.find((row) => row.body.deliveryId === eventId)?.topic,
-            telemetry.topic,
+            delivered.topic,
             'event type must not add a topic level'
         );
     }
@@ -851,6 +867,7 @@ try {
         'PASS open MQTT: real Broker, telemetry/alert/command schema, auth rejection, retry, secret retention, scope revocation, CRUD and logs'
     );
 } finally {
+    await source?.close();
     subscriber?.end();
     receiver.stop(true);
     gate.stop(true);

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { apiBase, databaseUrl, redisUrl } from '../../fixtures/integration/architecture-fixture';
+import { apiBase, databaseUrl } from '../../fixtures/integration/architecture-fixture';
 import {
     ADMIN_USER_ID,
     ensureAuthSession,
@@ -14,8 +14,7 @@ import {
 // deliver the event, otherwise the route state is lost.
 // Creating an edge peer maps its routes while the row is still revoked, then
 // reactivates it; the API result must be the same as a direct activation.
-const db = new Bun.SQL(databaseUrl),
-    redis = new Bun.RedisClient(redisUrl);
+const db = new Bun.SQL(databaseUrl);
 const platform = '00000000-0000-7000-8000-000000000001';
 const admin = ADMIN_USER_ID;
 const network = '00000000-0000-7000-8000-000000000004';
@@ -161,7 +160,6 @@ try {
         'Workers not ready'
     );
     await db`INSERT INTO edge_node(id,platform_id,imei,enrollment_status) VALUES(${node},${platform},${identity},'approved')`;
-    await redis.send('SET', [`iot:edge:auth:${identity}`, `${node}|approved`]);
     await db`INSERT INTO vpn_peer(id,network_id,peer_type,edge_node_id,name,public_key,assigned_ipv4,status) VALUES
         (${node},${network},'edge',${node},'Result retry',${crypto.getRandomValues(Buffer.alloc(32)).toString('base64')},${address}::inet,'active')`;
     await db`INSERT INTO vpn_route(id,network_id,edge_peer_id,lan_interface,target_cidr,virtual_cidr,created_by,status) VALUES
@@ -351,7 +349,5 @@ try {
         () => undefined
     );
     await db`DELETE FROM edge_node WHERE id IN (${node},${peerNode})`.catch(() => undefined);
-    await redis.send('DEL', [`iot:edge:auth:${identity}`]).catch(() => undefined);
-    redis.close();
     await db.close();
 }

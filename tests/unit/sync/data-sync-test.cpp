@@ -1,9 +1,12 @@
 #include <iostream>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 
+#include "service/common/telemetry/frame.message.h"
 #include "service/features/sync/sync.types.h"
 #include "service/modules/sync/sync.types.h"
 
@@ -48,48 +51,30 @@ std::string convert(std::string_view expression, const service::sync::SourceValu
 }
 
 void testSourceValues() {
-    using service::sync::sourceValue;
-    const auto values = ruvia::parse_json<service::message::telemetry::ReportedValues>(R"json({"values":{
-        "number":{"value":2500,"unit":"kPa"},
-        "fraction":{"value":2.50},
-        "text":{"value":"12.5"},
-        "word":{"value":"RUN"},
-        "flag":{"value":true},
-        "stale":{"value":null,"quality":"stale"},
-        "nested":{"value":{"raw":7}}
-    }})json")
-                            .value();
-    require(sourceValue(values, "number")->text == "2500" && *sourceValue(values, "number")->number == 2500, "numeric sample was not parsed");
-    require(sourceValue(values, "fraction")->text == "2.5", "numeric text was not canonicalized");
-    require(*sourceValue(values, "text")->number == 12.5, "numeric string sample was not treated as a number");
+    const auto sourceValue = [](std::string_view token) {
+        auto frame = std::make_shared<service::message::telemetry::Frame>();
+        frame->append(token);
+        return service::sync::sourceValue({ std::move(frame), 0 });
+    };
+    require(sourceValue("2500")->text == "2500" && *sourceValue("2500")->number == 2500, "numeric sample was not parsed");
+    require(sourceValue("2.50")->text == "2.5", "numeric text was not canonicalized");
+    require(*sourceValue(R"("12.5")")->number == 12.5, "numeric string sample was not treated as a number");
     const auto positive = service::sync::sourceValueFromText(" \t+1.25e2 ");
     require(positive.number == 125 && positive.text == "125", "signed exponential sample lost its numeric value");
     for (const auto text : { "+", "12.5V", "inf", "NaN", "1e999" }) {
         const auto sample = service::sync::sourceValueFromText(text);
         require(!sample.number && sample.text == text, "invalid numeric sample was not preserved as text");
     }
-    require(!sourceValue(values, "word")->number && sourceValue(values, "word")->text == "RUN", "text sample lost its value");
-    require(sourceValue(values, "flag")->text == "1" && *sourceValue(values, "flag")->number == 1, "boolean sample was not mapped to 1");
-    require(!sourceValue(values, "stale"), "null value must not be a sample");
-    require(!sourceValue(values, "missing"), "absent point must not be a sample");
-    require(!sourceValue(values, "nested"), "structured value became a scalar command");
-    const auto empty = ruvia::parse_json<service::message::telemetry::ReportedValues>(R"({"values":{}})").value();
-    require(!sourceValue(empty, "number"), "empty values produced a sample");
+    require(!sourceValue(R"("RUN")")->number && sourceValue(R"("RUN")")->text == "RUN", "text sample lost its value");
+    require(sourceValue(R"("a\"b")")->text == "a\"b", "escaped text sample kept its JSON form");
+    require(sourceValue("true")->text == "1" && *sourceValue("true")->number == 1 && sourceValue("false")->text == "0", "boolean sample was not mapped to 0/1");
+    require(!sourceValue("null"), "null value must not be a sample");
+    require(!sourceValue(R"({"raw":7})") && !sourceValue("[7]"), "structured value became a scalar command");
 }
 
-void testOrderingAndDeadband() {
+void testDeadband() {
     using service::sync::changedBeyondDeadband;
-    using service::sync::newerThan;
-    using service::sync::ProcessedSample;
     using service::sync::sourceValueFromText;
-    require(newerThan({}, 1, "a"), "first sample must be processed");
-    const ProcessedSample processed{ 1000, "00000000-0000-7000-8000-000000000005" };
-    require(!newerThan(processed, 999, "00000000-0000-7000-8000-000000000009"), "late sample was not skipped");
-    require(!newerThan(processed, 1000, "00000000-0000-7000-8000-000000000005"), "replayed sample was not skipped");
-    require(!newerThan(processed, 1000, "00000000-0000-7000-8000-000000000004"), "same-time older message was not skipped");
-    require(newerThan(processed, 1000, "00000000-0000-7000-8000-000000000006"), "same-time newer message was skipped");
-    require(newerThan(processed, 1001, "00000000-0000-7000-8000-000000000001"), "newer sample was skipped");
-
     require(changedBeyondDeadband(std::nullopt, sourceValueFromText("5"), 10), "first value must establish the baseline");
     require(!changedBeyondDeadband(std::string("10"), sourceValueFromText("10"), 0), "unchanged value triggered a write");
     require(changedBeyondDeadband(std::string("10"), sourceValueFromText("10.001"), 0), "zero deadband must react to any change");
@@ -99,6 +84,51 @@ void testOrderingAndDeadband() {
     require(changedBeyondDeadband(std::string("RUN"), sourceValueFromText("STOP"), 100), "text change was ignored");
     require(!changedBeyondDeadband(std::string("RUN"), sourceValueFromText("RUN"), 0), "unchanged text triggered a write");
     require(changedBeyondDeadband(std::string("RUN"), sourceValueFromText("1"), 100), "text to number change was ignored");
+}
+
+void testLatestSource() {
+    using service::sync::sourceValueFromText;
+    service::sync::SourceQueue values;
+    const auto sample = [&](std::string_view value, const std::string& id) {
+        values.compare(sourceValueFromText(value), id, 5);
+    };
+
+    values.confirm("20", 5);
+    sample("40", "rise");
+    sample("25", "return");
+    require(!values.pending(), "return to the deadband left an obsolete write queued");
+
+    sample("40", "rise");
+    auto attempt = values.take();
+    sample("22", "return");
+    values.confirm(std::move(attempt.source.text), 5);
+    require(values.pending(), "return during submission was lost against the previous baseline");
+    attempt = values.take();
+    require(attempt.source.text == "22" && attempt.frameId == "return", "recovery used the wrong sample");
+
+    // 锁内实际基线是 25，22 不写；随后到达的 29 也在 25 的死区内。
+    sample("29", "next");
+    values.confirm("25", 5);
+    require(!values.pending(), "skipped candidate replaced the locked baseline");
+
+    sample("40", "failed");
+    attempt = values.take();
+    sample("26", "recovery");
+    values.retry(std::move(attempt));
+    require(values.pending(), "database failure lost the recovery sample");
+    attempt = values.take();
+    require(attempt.frameId == "recovery", "failed submission overwrote a newer sample");
+    values.retry(std::move(attempt));
+    sample("25", "after-failure");
+    require(values.pending(), "unknown commit outcome reused the old baseline");
+    attempt = values.take();
+    values.retry(std::move(attempt));
+    require(values.take().frameId == "after-failure", "retry without a newer sample lost the source frame");
+
+    values.forget();
+    sample("25", "reclaimed");
+    values.confirm("25", 5);
+    require(values.pending(), "old submission confirmed a new owner's baseline");
 }
 
 void testConversion() {
@@ -302,7 +332,8 @@ void testCycles() {
 int main() {
     try {
         testSourceValues();
-        testOrderingAndDeadband();
+        testDeadband();
+        testLatestSource();
         testConversion();
         testLimits();
         testIdentity();

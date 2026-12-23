@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <memory>
 #include <optional>
@@ -10,6 +11,7 @@
 #include <vector>
 
 #include <ruvia/redis_executor.h>
+#include <ruvia/stop_token.h>
 #include <ruvia/task.h>
 #include <ruvia/task_group.h>
 #include <ruvia/worker_ref.h>
@@ -34,7 +36,7 @@ namespace service::collector {
 // 协议侧则按入队次序推进；配置刷新一次性切换全部相关代次。
 class SessionRuntime final {
   public:
-    SessionRuntime(ruvia::redis_executor redis, common::UuidV7State& uuidState, const common::WorkerIdentity& identity, const std::string& workerInstanceId, const std::string& group, const std::string& consumer, ruvia::worker_ref worker, ruvia::task_group& scope, DeadlineScheduler& scheduler, TcpTransport& tcp, TargetLeaseManager& targets);
+    SessionRuntime(ruvia::redis_executor redis, std::shared_ptr<const telemetry::Router> router, common::UuidV7State& uuidState, const common::WorkerIdentity& identity, const std::string& workerInstanceId, const std::string& group, const std::string& consumer, ruvia::worker_ref worker, DeadlineScheduler& scheduler, TcpTransport& tcp, TargetLeaseManager& targets);
     SessionRuntime(const SessionRuntime&) = delete;
     SessionRuntime& operator=(const SessionRuntime&) = delete;
 
@@ -52,11 +54,20 @@ class SessionRuntime final {
 
     void stop() noexcept;
 
-    [[nodiscard]] ruvia::task<void> join();
+    [[nodiscard]] ruvia::task<void> join() { co_await lanes_.join(); }
 
     ruvia::task<void> releaseRoutes() { return routes_.releaseAll(); }
 
   private:
+    // 已交给归属 Worker、提交后才能向设备确认的一条上报。
+    struct Publication final {
+        telemetry::Receipt receipt;
+        std::uint64_t sessionEpoch{};
+        std::uint64_t token{};
+        std::string packetId;
+        std::string acquisitionId;
+    };
+
     static ProtocolSessionFactoryRegistry protocols();
     ruvia::task<void> refreshClient(std::string connectionId);
     ruvia::task<void> dispatchTarget(const std::string& stream, const std::string& entryId, const message::ProtocolTask& task, bool high, const std::string& connectionId);
@@ -67,7 +78,10 @@ class SessionRuntime final {
     ruvia::task<void> captureDebug(std::string_view linkId, std::string_view connectionId, std::uint64_t sessionEpoch, std::string_view address, std::string_view direction, std::span<const std::uint8_t> bytes, std::int64_t timestamp, std::string_view knownDevice = {}, bool deviceOnly = false, std::string_view eventId = {}, std::string_view status = {}, std::string_view reason = {}, std::string_view parsedJson = {}, std::string_view replyToPacketId = {}, std::string_view acquisitionId = {});
     ruvia::task<void> finishDebugResponse(std::string_view connectionId, std::uint64_t sessionEpoch, bool success, std::string_view reason = {}, std::string_view commandId = {});
     ruvia::task<bool> checkpointMqtt(const std::string& connectionId, std::uint64_t sessionEpoch);
-    ruvia::task<void> applyActions(std::string connectionId, std::uint64_t sessionEpoch, std::vector<ProtocolAction> actions, std::string replyToPacketId = {}, std::string replyAcquisitionId = {});
+    ruvia::task<void> applyActions(std::string connectionId, std::uint64_t sessionEpoch, std::vector<ProtocolAction> actions);
+    void publish(const std::string& connectionId, std::uint64_t sessionEpoch, ProtocolAction& action);
+    ruvia::task<void> awaitCommits(std::string connectionId);
+    ruvia::task<void> acknowledge(std::string connectionId, std::vector<Publication> committed);
     ruvia::task<void> finishCommand(std::string_view commandId, bool success, std::string_view reason);
     ruvia::task<void> failUndeliverable(std::string_view stream, std::string_view entryId, const message::ProtocolTask& task, std::string_view reason);
     ruvia::task<void> failPendingForConnection(std::string_view connectionId, std::string_view reason);
@@ -86,7 +100,11 @@ class SessionRuntime final {
     RouteRegistry routes_;
     CollectorPacketProcessor packets_;
     CollectorCommandProcessor commands_;
+    std::shared_ptr<const telemetry::Router> router_;
     CollectorSampleProcessor samples_;
+    // 按到达顺序等待提交，等待期间连接继续接收；确认顺序与上报顺序一致。
+    std::map<std::string, std::deque<Publication>, std::less<>> publications_;
+    ruvia::stop_source commitWaits_;
     IngressQueue ingress_;
     SessionDeadlines deadlines_;
     std::map<std::string, EgressLogContext, std::less<>> debugPendingSends_;

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { historyFrames } from '../../fixtures/database/telemetry_frame.fixture';
 import { apiBase, databaseUrl, redisUrl } from '../../fixtures/integration/architecture-fixture';
 import {
     ADMIN_USER_ID,
@@ -148,8 +149,8 @@ try {
         -1,
         'unfinished acknowledged parts must survive long outages'
     );
-    await assert.rejects(store(1, 'conflicting'));
-    await assert.rejects(store(0, 'first', 'other-device'));
+    assert.equal(await store(1, 'conflicting'), -1);
+    assert.equal(await store(0, 'first', 'other-device'), -1);
     assert.deepEqual(await store(0, 'first'), ['first', 'second']);
     console.log(
         'PASS Redis out-of-order parts, duplicate retry, conflict rejection and durable partial state'
@@ -157,7 +158,6 @@ try {
 
     await db`INSERT INTO edge_node(id,platform_id,imei,enrollment_status) VALUES(${node},${platform},${imei},'approved')`;
     await db`UPDATE edge_node SET name=${nodeName} WHERE id=${node}`;
-    await redis.send('SET', [`iot:edge:auth:${imei}`, `${node}|approved`]);
     let epoch = 0n,
         sequence = 1n;
     const envelope = (tag: number, payload: Buffer) =>
@@ -171,17 +171,44 @@ try {
             field(8, sequence++),
             field(tag, payload),
         ]);
-    const acknowledgements = new Set<string>();
+    const acknowledgements: string[] = [];
+    let pong = 0n;
+    const throughPing = async () => {
+        const nonce = sequence;
+        pong = 0n;
+        socket!.send(envelope(80, field(1, nonce)));
+        await until(
+            () => pong === nonce,
+            'gateway did not process the preceding records',
+            5000,
+            10
+        );
+    };
+    const expectAcks = async (...ids: string[]) => {
+        await until(
+            () => acknowledgements.length >= ids.length,
+            `missing telemetry ACK for ${ids.join(', ')}`,
+            5000,
+            10
+        );
+        assert.deepEqual(
+            acknowledgements,
+            ids.map((id) => bytes(id).toString('hex'))
+        );
+        acknowledgements.length = 0;
+    };
     const connectOnce = async () => {
         socket?.close();
         epoch = 0n;
         sequence = 1n;
-        socket = new WebSocket(apiBase.replace('http:', 'ws:') + '/edge/v1/connect');
-        socket.binaryType = 'arraybuffer';
+        acknowledgements.length = 0;
+        const peer = new WebSocket(apiBase.replace('http:', 'ws:') + '/edge/v1/connect');
+        socket = peer;
+        peer.binaryType = 'arraybuffer';
         await new Promise<void>((resolve, reject) => {
             const timeout = setTimeout(() => reject(Error('Hello timeout')), 10000);
-            socket!.onopen = () =>
-                socket!.send(
+            peer.onopen = () =>
+                peer.send(
                     envelope(
                         20,
                         Buffer.concat([
@@ -192,25 +219,29 @@ try {
                         ])
                     )
                 );
-            socket!.onerror = () => {
+            peer.onerror = () => {
                 clearTimeout(timeout);
                 reject(Error('WebSocket failed'));
             };
-            socket!.onclose = () => {
+            peer.onclose = () => {
                 clearTimeout(timeout);
                 reject(Error('WebSocket closed before Hello'));
             };
-            socket!.onmessage = (event) => {
+            peer.onmessage = (event) => {
+                if (peer !== socket) return;
                 const message = decode(Buffer.from(event.data as ArrayBuffer));
                 if (message.has(21)) {
                     epoch = message.get(5) as bigint;
                     clearTimeout(timeout);
                     resolve();
                 }
-                if (message.has(80)) socket!.send(envelope(81, message.get(80) as Buffer));
+                if (message.has(80)) peer.send(envelope(81, message.get(80) as Buffer));
+                if (message.has(81)) pong = decode(message.get(81) as Buffer).get(1) as bigint;
                 if (message.has(41)) {
-                    const ack = decode(message.get(41) as Buffer).get(1) as Buffer;
-                    acknowledgements.add(ack.toString('hex'));
+                    assert.equal(message.get(5), epoch, 'telemetry ACK crossed sessions');
+                    const ack = message.get(41) as Buffer;
+                    assert.equal(ack.length, 18, 'expected one 16-byte record ID per ACK');
+                    acknowledgements.push((decode(ack).get(1) as Buffer).toString('hex'));
                 }
             };
         });
@@ -480,35 +511,124 @@ try {
             send(parts[0]);
             send(parts[2]);
             const key = `iot:edge:telemetry-upload:${node}:${device}:${report}`;
-            await until(
-                async () => Number(await redis.send('HLEN', [key])) >= 4,
-                'parts were not staged'
-            );
+            await throughPing();
+            await expectAcks(ids[2], ids[0]);
+            assert.equal(await redis.send('HLEN', [key]), 4, 'parts were not staged');
+            assert.equal(await redis.send('TTL', [key]), -1);
             assert.equal(
                 (await db`SELECT 1 FROM telemetry_frame WHERE device_id=${device}`).length,
                 0,
                 'partial upload became history'
             );
             await connect();
-            send(parts[1]);
-            await until(
-                async () =>
-                    (await db`SELECT 1 FROM telemetry_frame WHERE device_id=${device}`).length ===
-                    1,
-                'assembled history missing'
+            if (protocol === 'SL651') {
+                // 挡住历史写入；Pong 表明网关已处理末片及其重传，不依赖固定等待时间。
+                await db.begin(async (tx) => {
+                    await tx`LOCK TABLE telemetry_frame IN SHARE MODE`;
+                    const complete = async () => {
+                        send(parts[1]);
+                        send(parts[1]);
+                        await throughPing();
+                        assert.deepEqual(acknowledgements, [], 'ACK before history commit');
+                        assert.equal(await redis.send('HLEN', [key]), 5);
+                        assert.equal(await redis.send('HGET', [key, 'done']), null);
+                    };
+                    await complete();
+                    await until(
+                        async () =>
+                            (
+                                await tx`SELECT 1 FROM pg_locks WHERE NOT granted
+                                    AND relation='telemetry_frame'::regclass
+                                    AND pg_backend_pid() = ANY(pg_blocking_pids(pid))`
+                            ).length > 0,
+                        'history write did not reach the blocked transaction',
+                        5000,
+                        10
+                    );
+                    // 旧会话未拿到回执就断开，新会话只重发尚未确认的那一片。
+                    const previous = epoch;
+                    await connect();
+                    assert.notEqual(epoch, previous);
+                    await complete();
+                });
+            } else {
+                send(parts[1]);
+            }
+            await expectAcks(ids[1]);
+            assert.equal(
+                (await db`SELECT id FROM telemetry_frame WHERE device_id=${device}`)[0]?.id,
+                report,
+                'final part ACK did not follow the assembled report commit'
             );
-            for (const part of parts) send(part);
-            await until(
-                async () => (await redis.send('HGET', [key, 'done'])) === '1',
-                'completed upload not reclaimed'
-            );
+            assert.equal(await redis.send('HGET', [key, 'done']), '1');
             assert(Number(await redis.send('TTL', [key])) > 0);
             assert.equal(await redis.send('HLEN', [key]), 1);
+            if (protocol === 'SL651') {
+                // 传输层按 record_id 缓存回执；同会话重发越过限频后应能补到末片 ACK。
+                await until(
+                    () => {
+                        if (acknowledgements.length) return true;
+                        send(parts[1]);
+                        return false;
+                    },
+                    'completed part remained permanently in flight',
+                    5000,
+                    200
+                );
+                await expectAcks(ids[1]);
+            }
+            await connect();
+            for (const part of parts) send(part);
+            await throughPing();
+            await expectAcks(...ids);
+            assert.equal(await redis.send('HLEN', [key]), 1, 'replay reopened a completed upload');
+            if (protocol === 'SL651') {
+                const invalid = uuid();
+                const invalidKey = `iot:edge:telemetry-upload:${node}:${device}:${invalid}`;
+                const id = uuid();
+                // 分片到齐但缺少原始报文：v6 终止重传，不得冒充已入库。
+                send(record(id, [field(15, bytes(invalid)), field(17, 1), values]));
+                await expectAcks(id);
+                assert.equal(await redis.send('HGET', [invalidKey, 'done']), null);
+                assert.equal(await redis.send('HGET', [invalidKey, 'discarded']), '1');
+                assert.equal(
+                    (
+                        await db`SELECT 1 FROM telemetry_frame WHERE device_id=${device} AND id=${invalid}`
+                    ).length,
+                    0
+                );
+
+                const missing = uuid();
+                const missingKey = `iot:edge:telemetry-upload:${node}:${device}:${missing}`;
+                try {
+                    // 快照暂不可用：不能丢弃已收齐的分片，也不能发成功回执。
+                    send(
+                        record(uuid(), [
+                            field(15, bytes(missing)),
+                            field(17, 1),
+                            field(14, raw[0]),
+                            field(21, Buffer.alloc(32, 1)),
+                        ])
+                    );
+                    await until(
+                        () => socket!.readyState === WebSocket.CLOSED,
+                        'missing snapshot did not stop the session',
+                        5000
+                    );
+                    assert.deepEqual(acknowledgements, []);
+                    assert.equal(await redis.send('HEXISTS', [missingKey, 'part:0']), 1);
+                    assert.equal(await redis.send('TTL', [missingKey]), -1);
+                } finally {
+                    await redis.send('DEL', [missingKey, invalidKey]);
+                }
+                await connect();
+            }
         }
         // 后续采样作为处理屏障，确保前面的重复上传已经经过历史消费。
+        const barrier = uuid();
         send(
             record(
-                uuid(),
+                barrier,
                 [
                     values,
                     ...raw.map((value) => field(14, value)),
@@ -517,6 +637,7 @@ try {
                 observed + 1
             )
         );
+        await expectAcks(barrier);
         await until(
             async () =>
                 (
@@ -525,19 +646,19 @@ try {
                 ).length === 1,
             'history replay barrier missing'
         );
-        const acquisitions = await db`SELECT raw_payload_hex,protocol,source,model_id,
-            points -> ${point}::text AS sample FROM telemetry_frame
-            WHERE device_id=${device} AND report_time=to_timestamp(${observed}/1000.0)`;
+        const acquisitions = (await historyFrames(db, device)).filter(
+            (frame) => frame.at === observed
+        );
         assert.equal(acquisitions.length, 1);
         assert.deepEqual(
-            acquisitions[0].raw_payload_hex,
+            acquisitions[0].rawPayloads,
             raw.map((value) => value.toString('hex').toUpperCase())
         );
-        assert.equal(acquisitions[0].model_id, model);
+        assert.equal(acquisitions[0].id, report);
+        assert.equal(acquisitions[0].modelId, model);
         assert.equal(acquisitions[0].protocol, protocol);
         assert.equal(acquisitions[0].source, 'edge');
-        assert.equal(acquisitions[0].sample.value, 42);
-        assert.equal(acquisitions[0].sample.value_type, 'number');
+        assert.deepEqual(acquisitions[0].values, { [point]: 42 });
         for (const packetId of packetIds) {
             const key = `iot:debug:v4:packet:${node}:${packetId}`;
             assert.equal(await redis.send('HGET', [key, 'storage_status']), null);
@@ -621,7 +742,7 @@ try {
     }
 } finally {
     socket?.close();
-    await redis.send('DEL', [uploadKey, `iot:edge:auth:${imei}`, `iot:edge:metadata:${node}`]);
+    await redis.send('DEL', [uploadKey]);
     await db`DELETE FROM edge_task WHERE node_id=${node} AND task_type IN ('modem','platform_upsert')`;
     for (const device of devices) await db`UPDATE device SET deleted_at=NOW() WHERE id=${device}`;
     await db.close();

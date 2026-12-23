@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { apiBase, databaseUrl, redisUrl } from '../../fixtures/integration/architecture-fixture';
 import { ADMIN_USER_ID, until } from '../../fixtures/integration/integration-helpers-fixture';
+import { watchTopic } from '../../fixtures/live/topic.fixture';
 import { sharedChannel } from '../../fixtures/redis/redis_channel.fixture';
 
 const db = new Bun.SQL(databaseUrl);
@@ -33,8 +34,8 @@ async function listenerPids() {
 async function insert(delaySeconds = 0) {
     const id = crypto.randomUUID();
     ids.push(id);
-    await db`INSERT INTO outbox_event(id,event_type,aggregate_type,aggregate_id,action,schema_version,lane,available_at)
-        VALUES(${id},'query.changed','test',${id},'test',2,1,clock_timestamp()+make_interval(secs=>${delaySeconds}))`;
+    await db`INSERT INTO outbox_event(id,event_type,aggregate_type,aggregate_id,action,schema_version,available_at)
+        VALUES(${id},'config.changed','test',${id},'test',1,clock_timestamp()+make_interval(secs=>${delaySeconds}))`;
     return id;
 }
 async function coordinatorActive() {
@@ -77,17 +78,14 @@ try {
     const idle = await checks();
     await Bun.sleep(5500);
     assert.equal(await checks(), idle, 'empty outbox is still periodically dispatched');
-    await db`UPDATE sys_department SET name=name WHERE id=${crypto.randomUUID()}`;
-    await Bun.sleep(5500);
-    assert.equal(await checks(), idle, 'zero-row UPDATE emitted a false query change');
     console.log('PASS empty queue does not poll for dispatch work');
 
     const rolledBack = crypto.randomUUID();
     const rollback = new Error('intentional rollback');
     try {
         await db.begin(async (tx) => {
-            await tx`INSERT INTO outbox_event(id,event_type,aggregate_type,aggregate_id,action,schema_version,lane)
-                VALUES(${rolledBack},'query.changed','test',${rolledBack},'test',2,1)`;
+            await tx`INSERT INTO outbox_event(id,event_type,aggregate_type,aggregate_id,action,schema_version)
+                VALUES(${rolledBack},'config.changed','test',${rolledBack},'test',1)`;
             await Bun.sleep(500);
             assert.equal(await checks(), idle, 'uncommitted INSERT woke dispatch');
             throw rollback;
@@ -96,149 +94,104 @@ try {
         if (error !== rollback) throw error;
     }
     assert.equal((await db`SELECT id FROM outbox_event WHERE id=${rolledBack}`).length, 0);
-    // Commit directly on a drained queue: the producer dies before Redis PUBLISH.
     const immediate = await insert();
-    await until(() => published(immediate), 'commit without Redis PUBLISH did not wake dispatch');
-    console.log('PASS commit wakes dispatch without Redis PUBLISH; rollback does not publish');
+    await until(() => published(immediate), 'commit did not wake dispatch');
+    console.log('PASS commit wakes dispatch; rollback does not publish');
 
     // Cut just the coordinator's LISTEN session, not its database/Redis pools.
     const listeners = await listenerPids();
     assert.equal(listeners.length, 1, 'expected one listener across all workers');
     const missed = crypto.randomUUID();
     ids.push(missed);
+    const devices = await watchTopic(redisUrl, 'device');
     await db.begin(async (tx) => {
         const [result] = await tx`SELECT pg_terminate_backend(pid, 3000) AS stopped
             FROM pg_stat_activity WHERE pid=${listeners[0]} AND datname=current_database()
               AND usename=current_user AND application_name='iot-outbox-listener'`;
         assert.equal(result?.stopped, true);
-        await tx`INSERT INTO outbox_event(id,event_type,aggregate_type,aggregate_id,action,schema_version,lane)
-            VALUES(${missed},'query.changed','test',${missed},'test',2,1)`;
+        await tx`INSERT INTO outbox_event(id,event_type,aggregate_type,aggregate_id,action,schema_version)
+            VALUES(${missed},'config.changed','test',${missed},'test',1)`;
     });
     await until(async () => {
         const reconnected = await listenerPids();
         return reconnected.length === 1 && reconnected[0] !== listeners[0];
     }, 'coordinator did not re-establish its only LISTEN session');
     await until(() => published(missed), 'LISTEN reconnect did not catch up missed commits');
-    console.log('PASS listener reconnect catches up commits without Redis PUBLISH');
+    await devices.changed();
+    assert(devices.payloads.includes(''), 'LISTEN reconnect did not refresh missed query changes');
+    await devices.close();
+    console.log('PASS listener reconnect catches up commits and refreshes every view');
 
-    // Keep the dirty row locked in this transaction so the dispatcher cannot race the assertions.
+    const auth = await watchTopic(redisUrl, 'auth');
+    const key = crypto.randomUUID();
     try {
-        await db.begin(async (tx) => {
-            const key = crypto.randomUUID();
-            const claim = crypto.randomUUID();
-            await tx`INSERT INTO open_access_key(id,name,access_key_prefix,access_key_hash,created_by)
-                VALUES(${key},${key},'audit',${key},${ADMIN_USER_ID})`;
-            const [event] = await tx`UPDATE outbox_event SET claim_id=${claim}
-                WHERE lane=1 AND aggregate_type='auth' AND aggregate_id=''
-                  AND published_at IS NULL AND dead_lettered_at IS NULL RETURNING id`;
-            assert(event, 'creating a key did not publish an authorization change');
-            const activeClaim = async () =>
-                (await tx`SELECT claim_id FROM outbox_event WHERE id=${event.id}`)[0].claim_id;
-            await tx`UPDATE open_access_key SET last_used_at=now(),last_used_ip='127.0.0.1' WHERE id=${key}`;
-            assert.equal(
-                await activeClaim(),
-                claim,
-                'usage alone invalidated an authorization claim'
-            );
-            await tx`UPDATE open_access_key SET status='disabled',last_used_at=now() WHERE id=${key}`;
-            assert.equal(
-                await activeClaim(),
-                null,
-                'revocation did not invalidate the authorization claim'
-            );
-            throw rollback;
-        });
-    } catch (error) {
-        if (error !== rollback) throw error;
+        await db`INSERT INTO open_access_key(id,name,access_key_prefix,access_key_hash,created_by)
+            VALUES(${key},${key},'audit',${key},${ADMIN_USER_ID})`;
+        await auth.changed();
+        const created = auth.payloads.length;
+        await db`UPDATE open_access_key SET last_used_at=now(),last_used_ip='127.0.0.1' WHERE id=${key}`;
+        await db`UPDATE sys_department SET name=name WHERE id=${crypto.randomUUID()}`;
+        await auth.settled();
+        assert.equal(auth.payloads.length, created, 'usage or an empty update refreshed grants');
+        await db`UPDATE open_access_key SET status='disabled',last_used_at=now() WHERE id=${key}`;
+        await auth.changed();
+    } finally {
+        await db`DELETE FROM open_access_key WHERE id=${key}`;
+        await auth.close();
     }
+    console.log('PASS only authorization changes refresh grants');
 
-    const topic = `coalesce-${crypto.randomUUID()}`;
-    const oldClaim = crypto.randomUUID();
-    const dirty = await db.begin(async (tx) => {
-        await tx`SELECT enqueue_query_change(${topic}, ARRAY['b','a','b'], 'INSERT')`;
-        await tx`UPDATE outbox_event SET attempts=1,available_at=now()+interval '1 minute'
-            WHERE aggregate_type=${topic} AND aggregate_id='b'`;
-        await tx`SELECT enqueue_query_change(${topic}, ARRAY['c','b','c'], 'UPDATE') FROM generate_series(1,1000)`;
-        const rows =
-            await tx`SELECT id,aggregate_id,attempts,available_at=now()+interval '1 minute' AS delayed
-            FROM outbox_event WHERE aggregate_type=${topic} ORDER BY aggregate_id`;
+    const topic = `test-${crypto.randomUUID()}`;
+    const changes = await watchTopic(redisUrl, topic);
+    try {
+        const [first, second] = [crypto.randomUUID(), crypto.randomUUID()].sort();
+        await db`SELECT notify_query_change(${topic}, ARRAY[${second},${first},${second}]::text[])`;
+        await changes.changed();
+        assert.deepEqual(changes.payloads.splice(0), [`${first},${second}`]);
+        await db
+            .begin(async (tx) => {
+                await tx`SELECT notify_query_change(${topic}, ARRAY[${first}]::text[])`;
+                throw rollback;
+            })
+            .catch((error) => assert.equal(error, rollback));
+        await db`SELECT notify_query_change(${topic}, array_agg(gen_random_uuid()::text)) FROM generate_series(1,1000)`;
+        await until(() => changes.payloads.length > 0, 'an oversized change was not published');
         assert.deepEqual(
-            rows.map((row) => row.aggregate_id),
-            ['a', 'b', 'c']
+            changes.payloads,
+            [''],
+            'an oversized change must refresh the whole topic'
         );
-        assert.equal(rows[1].attempts, 1);
-        assert.equal(rows[1].delayed, true, 'coalescing bypassed retry backoff');
-        await tx`UPDATE outbox_event SET claim_id=${oldClaim},available_at=now()+interval '60 seconds'
-            WHERE aggregate_type=${topic}`;
-        return rows;
-    });
-    ids.push(...dirty.map((row) => row.id));
-    // The claim is committed before the next writer invalidates it. A late
-    // acknowledgement can still complete its neighbours, but not the new change.
-    await db`SELECT enqueue_query_change(${topic}, ARRAY['b','b'], 'DELETE')`;
-    const stale = await db`UPDATE outbox_event SET published_at=now(),claim_id=NULL
-        WHERE aggregate_type=${topic} AND claim_id=${oldClaim} RETURNING aggregate_id`;
-    assert.deepEqual(stale.map((row) => row.aggregate_id).sort(), ['a', 'c']);
-    await until(() => published(dirty[1].id), 'new change was lost to a stale claim');
+    } finally {
+        await changes.close();
+    }
+    console.log('PASS query changes publish distinct entities or the whole topic');
+
     const abandoned = crypto.randomUUID();
     ids.push(abandoned);
-    await db`INSERT INTO outbox_event(id,event_type,aggregate_type,aggregate_id,action,schema_version,lane,claim_id,available_at)
-        VALUES(${abandoned},'query.changed',${topic},'d','test',2,1,${oldClaim},now()+interval '1 second')`;
+    await db`INSERT INTO outbox_event(id,event_type,aggregate_type,aggregate_id,action,schema_version,claim_id,available_at)
+        VALUES(${abandoned},'config.changed','test','d','test',1,${crypto.randomUUID()},now()+interval '1 second')`;
     await until(() => published(abandoned), 'abandoned claim was not recovered at expiry');
-    console.log('PASS duplicate ids, retry backoff, stale claim and worker crash recovery');
-
-    const entityTopic = `test-${crypto.randomUUID()}`;
-    const wholeTopic = `test-${crypto.randomUUID()}`;
-    const entityId = crypto.randomUUID();
-    const liveSubscriber = new Bun.RedisClient(redisUrl);
-    const receivedTopics: Record<string, string> = {};
-    try {
-        for (const name of [entityTopic, wholeTopic]) {
-            const channel = sharedChannel(redisUrl, `live:topic:${name}`);
-            await liveSubscriber.subscribe(channel, (payload) => {
-                receivedTopics[name] = payload;
-            });
-        }
-        const events = await db.begin(async (tx) => {
-            await tx`SELECT enqueue_query_change(${entityTopic}, ARRAY[${entityId},${entityId}]::text[], 'UPDATE')`;
-            await tx`SELECT enqueue_query_change(${wholeTopic}, ARRAY['',''], 'DELETE')`;
-            return tx`SELECT id FROM outbox_event WHERE aggregate_type IN (${entityTopic},${wholeTopic})`;
-        });
-        ids.push(...events.map((row) => row.id));
-        assert.equal(events.length, 2);
-        await until(
-            async () =>
-                entityTopic in receivedTopics &&
-                wholeTopic in receivedTopics &&
-                (await published(events[0].id)) &&
-                (await published(events[1].id)),
-            'query changes were not dispatched'
-        );
-        assert.equal(receivedTopics[entityTopic], entityId);
-        assert.equal(receivedTopics[wholeTopic], '');
-    } finally {
-        await liveSubscriber.unsubscribe().catch(() => {});
-        liveSubscriber.close();
-    }
-    console.log('PASS query changes publish one entity or the whole topic');
+    console.log('PASS a crashed holder releases its claim at expiry');
 
     // Reverse the physical insertion order. Claiming updates available_at to
     // the lease deadline, but publication must still use the original order.
-    const orderedTopic = `ordered-${crypto.randomUUID()}`;
+    const sessions = Array.from({ length: 5 }, () => crypto.randomUUID());
     const received: string[] = [];
     const subscriber = new Bun.RedisClient(redisUrl);
     try {
-        await subscriber.subscribe(sharedChannel(redisUrl, `live:topic:${orderedTopic}`), (id) => {
-            received.push(id);
+        await subscriber.subscribe(sharedChannel(redisUrl, 'auth:revoke'), (event) => {
+            const session = event.replace('session:', '');
+            if (sessions.includes(session)) received.push(session);
         });
         const batch = await db`INSERT INTO outbox_event
-            (id,event_type,aggregate_type,aggregate_id,action,schema_version,lane,available_at)
-            SELECT gen_random_uuid(),'query.changed',${orderedTopic},n::text,'test',2,1,
-                   now() - make_interval(secs => 10 - n)
-            FROM generate_series(5,1,-1) AS n RETURNING id`;
+            (id,event_type,aggregate_type,aggregate_id,action,schema_version,available_at)
+            SELECT gen_random_uuid(),'auth.revoked','session',s.id,'revoke',1,
+                   now() - make_interval(secs => (10 - s.n)::float8)
+            FROM jsonb_array_elements_text(${JSON.stringify(sessions)}::text::jsonb) WITH ORDINALITY AS s(id,n)
+            ORDER BY s.n DESC RETURNING id`;
         ids.push(...batch.map((row) => row.id));
-        await until(() => received.length >= batch.length, 'ordered delivery did not drain');
-        assert.deepEqual(received, ['1', '2', '3', '4', '5']);
+        await until(() => received.length >= sessions.length, 'ordered delivery did not drain');
+        assert.deepEqual(received, sessions);
     } finally {
         await subscriber.unsubscribe().catch(() => {});
         subscriber.close();
@@ -262,7 +215,13 @@ try {
     const lease = 'iot:coordinator:outbox:lease';
     const temporaryHolder = crypto.randomUUID();
     let recovering: string;
-    const receiptConsumer = `alert-test:${crypto.randomUUID()}`;
+    const expiredTopic = `expired-${crypto.randomUUID()}`;
+    const expiredEvents = async () =>
+        Number(
+            (
+                await db`SELECT count(*) AS n FROM outbox_event WHERE aggregate_type=${expiredTopic}`
+            )[0].n
+        );
     await redis.send('SET', [lease, temporaryHolder, 'PX', '15000']);
     try {
         await until(
@@ -271,21 +230,13 @@ try {
             10000
         );
         recovering = await insert();
-        await db`INSERT INTO outbox_consumer_receipt(event_id,consumer_name,processed_at)
-            SELECT gen_random_uuid(),${receiptConsumer},
+        await db`INSERT INTO outbox_event(id,event_type,aggregate_type,aggregate_id,action,schema_version,published_at)
+            SELECT gen_random_uuid(),'config.changed',${expiredTopic},n::text,'test',1,
                    CASE WHEN n=0 THEN now() ELSE now()-interval '40 days' END
             FROM generate_series(0,2001) n`;
         const [cleanup] = await db`SELECT prune_outbox(30) AS delay`;
-        assert.equal(Number(cleanup.delay), 100, 'overdue receipt backlog must be resumed');
-        assert.equal(
-            Number(
-                (
-                    await db`SELECT count(*) AS remaining FROM outbox_consumer_receipt WHERE consumer_name=${receiptConsumer}`
-                )[0].remaining
-            ),
-            1002,
-            'one cleanup must remove only a bounded batch'
-        );
+        assert.equal(Number(cleanup.delay), 100, 'overdue backlog must be resumed');
+        assert.equal(await expiredEvents(), 1002, 'one cleanup must remove only a bounded batch');
     } finally {
         await redis.send('EVAL', [
             "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end; return 0",
@@ -301,12 +252,11 @@ try {
     );
     await until(() => coordinatorActive(), 'coordinator lease did not recover', 10000);
     assert.equal((await listenerPids()).length, 1, 'lease handover leaked a LISTEN session');
-    await until(async () => {
-        const remaining = await db`SELECT processed_at > now()-interval '30 days' AS fresh
-            FROM outbox_consumer_receipt WHERE consumer_name=${receiptConsumer}`;
-        return remaining.length === 1 && remaining[0].fresh;
-    }, 'coordinator must resume expired receipts without another delivery');
-    await db`DELETE FROM outbox_consumer_receipt WHERE consumer_name=${receiptConsumer}`;
+    await until(
+        async () => (await expiredEvents()) === 1,
+        'coordinator must resume expired events without another delivery'
+    );
+    await db`DELETE FROM outbox_event WHERE aggregate_type=${expiredTopic}`;
     console.log('PASS coordinator failover/reacquire catches up committed events');
 
     // This fixture owns Redis. Temporarily make the destination reject XADD to
@@ -362,8 +312,6 @@ try {
         const pendingId = crypto.randomUUID();
         await tx`INSERT INTO outbox_event(id,event_type,aggregate_type,aggregate_id,action,schema_version,occurred_at,available_at,attempts)
             VALUES(${pendingId},'config.changed','device',${pendingId},'test',1,now()-interval '40 days',now()+interval '1 day',4)`;
-        await tx`INSERT INTO outbox_consumer_receipt(consumer_name,event_id,processed_at)
-            VALUES('test',${immediate},now()-interval '40 days'),('test',${retryId},now())`;
         await tx`SELECT prune_outbox(30)`;
         const retained =
             await tx`SELECT id FROM outbox_event WHERE id IN (${immediate},${retryId},${exhaustedId},${pendingId})`;
@@ -371,22 +319,9 @@ try {
             retained.map((row) => row.id).sort(),
             [retryId, exhaustedId, pendingId].sort()
         );
-        const receipts =
-            await tx`SELECT event_id FROM outbox_consumer_receipt WHERE consumer_name='test'`;
-        assert.deepEqual(
-            receipts.map((row) => row.event_id),
-            [retryId]
-        );
-        const [counts] = await tx`SELECT
-            (SELECT sum(pending) FROM outbox_count) = count(*) FILTER(WHERE dead_lettered_at IS NULL) AS pending,
-            (SELECT sum(dead) FROM outbox_count) = count(*) FILTER(WHERE dead_lettered_at IS NOT NULL) AS dead
-            FROM outbox_event WHERE published_at IS NULL`;
-        assert.equal(counts.pending, true);
-        assert.equal(counts.dead, true);
-        await tx`DELETE FROM outbox_consumer_receipt WHERE consumer_name='test' AND event_id=${retryId}`;
         await tx`DELETE FROM outbox_event WHERE id=${pendingId}`;
     });
-    console.log('PASS retention protects retries and dead letters; counters reconcile');
+    console.log('PASS retention protects retries and dead letters');
     console.log('PASS publish retry, exponential backoff, recovery and dead-letter boundary');
 } finally {
     await restoreSessionStream();

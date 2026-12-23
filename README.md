@@ -4,7 +4,7 @@
 
 ## 核心组成
 
-- `service/`：C++20 + Ruvia 服务端（内嵌 ZLMediaKit `mk_api` 媒体面），采用 Share-Nothing Worker 架构；管理接口统一使用 `/v1/*` 复数资源路由。`features/` 可直接引用 `modules/` 的实体和公开 Service，管理模块调用同 Worker 后台能力经由 `service/common/<领域>/*.port.h` 的 `*Port` 契约端口解耦。认证会话、细粒度资源授权与实时推送由 `sys_auth_session`、`sys_resource_grant` 及各 Worker 独占连接复用的 `LiveHub` 配合 `outbox:notify` 驱动；遥测数据与原始采集报文分别写入 `device_data` 与 `device_data_acquisition` 双超表。
+- `service/`：C++20 + Ruvia 服务端（内嵌 ZLMediaKit `mk_api` 媒体面）。管理接口统一使用 `/v1/*` 复数资源路由。采集样本通过进程内有界信箱交给设备归属 Worker，批量写入 PostgreSQL；HTTP、SSE 和开放接口共用实时视图。详见[遥测写入与恢复](docs/build.md)。
 - `web/`：React 19 + Ant Design + Tailwind CSS 4 管理端，构建产物输出至 `build/web/` 并由后端静态托管。
 - `clients/windows/`：Windows 原生 WireGuard VPN 服务与 WinUI 客户端，以及独立的 Windows Modbus TCP Server 网关。
 - EdgeNode 与开放接入兼容：保留 `GET /edge/v1/connect` WebSocket 接入与 Nanopb/Protobuf 线协议（兼容 `0.3.70` 及 `0.3.86`–`0.3.89` 边缘固件的配置下发、原始采样与分块固件升级），并完整保留外部 Webhook（`X-IOT-Event`、`X-IOT-Timestamp`、`X-IOT-Delivery`、`X-IOT-Signature: sha256=<hex>` 及 6 种事件信封）与 `/open-api/device/{list,realtime,history,command,alert}` 外部接口契约。
@@ -71,10 +71,10 @@ cmake -E copy_directory build/web build/Release/web
 | 分组 | 核心变量 | 说明 |
 | :--- | :--- | :--- |
 | 监听与 Worker | `HOST`、`PORT`、`SERVICE_WORKERS`、`COLLECTOR_WORKERS`、`HTTP_ACCESS_LOG` | 默认 `0.0.0.0:1102`；Worker 留空按 CPU 分配，显式配置范围 `1–64` |
-| 数据库与存储策略 | `DB_HOST`、`DB_PORT`、`DB_USERNAME`、`DB_PASSWORD`、`DB_DATABASE`、`DB_POOL_SIZE_PER_WORKER`、`DEVICE_DATA_*` | 每个 Service Worker 的 PostgreSQL 连接数（默认 2，可设 2–4）与 `device_data`、`device_data_acquisition` 双超表分块及压缩窗口 |
-| Redis 与 Outbox | `REDIS_HOST`、`REDIS_PORT`、`REDIS_PASSWORD`、`OUTBOX_*` | Redis 连接、Transactional Outbox 告警阈值与回执保留天数 |
+| 数据库与存储策略 | `DB_HOST`、`DB_PORT`、`DB_USERNAME`、`DB_PASSWORD`、`DB_DATABASE`、`DB_POOL_SIZE_PER_WORKER`、`DEVICE_DATA_*` | 每个 Service Worker 的 PostgreSQL 连接数（默认 2，可设 2–4）与 `telemetry_frame` 超表的分块及压缩窗口 |
+| Redis 与 Outbox | `REDIS_HOST`、`REDIS_PORT`、`REDIS_PASSWORD`、`OUTBOX_*` | Redis 连接、Transactional Outbox 告警阈值与事件保留天数 |
 | 认证、加密与初始化 | `JWT_SECRET`、`JWT_REFRESH_SECRET`、`JWT_EXPIRES_IN`、`JWT_REFRESH_EXPIRES_IN`、`IOT_SECRET_KEY`、`IOT_INITIAL_ADMIN_PASSWORD` | 生产环境必须替换不少于 32 字符随机密钥（JWT 默认有效期 `1h` / `30d`，`IOT_SECRET_KEY` 用于静态凭据 AEAD 加密）；`IOT_INITIAL_ADMIN_PASSWORD` 至少 12 个字符 |
-| 边缘与报文日志 | `EDGE_PLATFORM_ID`、`PACKET_LOG_DIRECTORY`、`PACKET_LOG_LEVEL` | 平台实例唯一 UUID（多实例禁复用）与异步报文日志级别 |
+| 边缘与报文日志 | `EDGE_PLATFORM_ID`、`PACKET_LOG_DIRECTORY`、`PACKET_LOG_LEVEL` | 平台实例唯一 UUID（多实例禁复用）与异步报文日志级别（默认 `INFO`，`DEBUG` 逐帧记录收发报文，写盘量大） |
 | WireGuard VPN Hub | `VPN_HUB_ENABLED`、`VPN_HUB_INTERFACE`、`VPN_HUB_LISTEN_PORT` | Hub 后台对账开关（默认 `true`）、网卡名与兼容回退配置 |
 | GB28181 与媒体 | `GB28181_*`、`ZLM_*` | 默认关闭（`GB28181_ENABLED=false`），启用后在同进程启动 `mk_api` 与 SIP 接入 |
 

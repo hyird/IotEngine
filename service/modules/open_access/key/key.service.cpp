@@ -39,7 +39,6 @@ namespace sql = service::common::database;
 namespace {
 
 ruvia::task<void> notifyKeyCommitted(service::middleware::RequestContext& c) {
-    co_await notifyCatalogCommitted(c);
     co_await service::common::requirePort<service::common::AccessControlPort>(c, "Access control port is not registered")
         .refresh(service::common::connectionContext(c));
 }
