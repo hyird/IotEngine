@@ -58,19 +58,20 @@ class Delivery final {
 // 容量按字节计，处理中的样本在 release 之前仍占用额度。
 class Inbox final : public std::enable_shared_from_this<Inbox> {
   public:
-    // 数据库停顿时每个归属方最多缓存约十秒的常规采集；推送来源另有协议窗口约束，额度加倍。
+    // 两类样本共用总额。轮询不能占满信箱，推送不能挤掉已经发出请求的应答。
     static constexpr std::size_t kPollBytes = 64U * 1024 * 1024;
-    static constexpr std::size_t kPushBytes = 2 * kPollBytes;
+    static constexpr std::size_t kPollReserve = kPollBytes / 4;
+    static constexpr std::size_t kCapacity = 2 * kPollBytes;
 
     struct Backlog final {
         std::size_t samples{};
-        // 含有等待确认的样本，不宜久等凑批。
-        bool urgent{};
+        // 从信箱由空变为非空开始计时，取走部分积压不重开窗口。
+        std::chrono::steady_clock::time_point since{};
     };
 
     // 轮询开始前退让，留出四分之一额度给已发出请求的应答。最终准入仍由 push 判定。
     [[nodiscard]] bool deferPoll() noexcept {
-        if (bytes() < kPollBytes * 3 / 4) {
+        if (bytes() < kPollBytes - kPollReserve) {
             return false;
         }
         deferred_.fetch_add(1, std::memory_order_relaxed);
@@ -90,7 +91,8 @@ class Inbox final : public std::enable_shared_from_this<Inbox> {
     [[nodiscard]] Backlog backlog() const;
     [[nodiscard]] std::vector<Delivery> take(std::size_t limit);
 
-    void release(std::size_t bytes) noexcept { bytes_.fetch_sub(bytes, std::memory_order_relaxed); }
+    // 归属方串行处理，整批处理结束后一次释放已取出的额度。
+    void release() noexcept;
 
     [[nodiscard]] std::size_t bytes() const noexcept { return bytes_.load(std::memory_order_relaxed); }
 
@@ -103,8 +105,12 @@ class Inbox final : public std::enable_shared_from_this<Inbox> {
     std::deque<Delivery> items_;
     ruvia::worker_ref worker_;
     std::size_t demand_{ 1 };
-    std::size_t urgent_{};
+    std::chrono::steady_clock::time_point since_{};
+    // 额度只在 mutex_ 内变更；轮询调度和停机排空只需在锁外读取总量。
     std::atomic<std::size_t> bytes_{};
+    std::size_t pollBytes_{};
+    std::size_t heldBytes_{};
+    std::size_t heldPollBytes_{};
     std::atomic<std::uint64_t> deferred_{};
     std::atomic<std::uint64_t> rejected_{};
     infra::WakeLatch* wake_{};

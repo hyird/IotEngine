@@ -214,7 +214,7 @@ void testBudgets() {
         receipts.push_back(std::move(receipt));
         push = sample(device, "push", size);
     }
-    require(!receipts.empty() && (polls + receipts.size()) * size <= Inbox::kPushBytes, "the push budget is missing or shared with polls");
+    require(!receipts.empty() && (polls + receipts.size()) * size <= Inbox::kCapacity, "the push budget is missing or shared with polls");
     require(push.acquisitionId == "push" && push.valuesJson.size() == size, "a rejected push was consumed");
 
     const auto held = inbox.bytes();
@@ -229,9 +229,51 @@ void testBudgets() {
     }
     require(inbox.bytes() == held && taken == held && !fixture.router->offer(poll), "samples in progress released their budget early");
     fixture.onOwner(0, [&] {
-        inbox.release(taken);
+        inbox.release();
     });
     require(inbox.bytes() == 0 && fixture.router->offer(poll), "released budget was not available again");
+}
+
+void testInFlightPoll() {
+    Fixture fixture;
+    const auto& device = fixture.devices[0];
+    auto& inbox = fixture.inbox(0);
+    const auto defer = fixture.router->pollGate(device);
+    require(!defer(), "an idle owner delayed the first poll");
+
+    // 请求已发出，随后推送填到预留区边缘。再推一条会吃掉应答的空间。
+    constexpr std::size_t size = 13U * 1024 * 1024;
+    std::vector<Receipt> receipts;
+    for (int index = 0; index < 8; ++index) {
+        auto push = sample(device, std::to_string(index), size);
+        receipts.push_back(fixture.submit({ &push, 1 }));
+    }
+    auto extra = sample(device, "extra", size);
+    const auto refused = fixture.submit({ &extra, 1 });
+    require(defer() && extra.acquisitionId == "extra" && !fixture.wait(refused).take_value(), "a push consumed the in-flight poll reserve");
+    auto poll = sample(device, "reply", size);
+    require(fixture.router->offer(poll), "push traffic blocked the outstanding poll reply");
+    auto over = sample(device, "over", size);
+    require(!fixture.router->offer(over) && inbox.bytes() <= Inbox::kCapacity, "poll replies exceeded the shared inbox limit");
+
+    auto pushes = fixture.take(0, receipts.size());
+    require(pushes.size() == receipts.size() && !fixture.router->offer(over), "taking pushes released their budget before commit");
+    fixture.onOwner(0, [&] {
+        for (auto& delivery : pushes) {
+            delivery.settle(true);
+        }
+        inbox.release();
+    });
+    for (const auto& receipt : receipts) {
+        require(fixture.wait(receipt).take_value(), "an admitted push was rejected");
+    }
+    require(!defer() && fixture.router->offer(over), "polling did not resume after committing the pushes");
+    const auto replies = fixture.take(0);
+    require(replies.size() == 2 && replies.front().sample.acquisitionId == "reply" && replies.back().sample.acquisitionId == "over", "reserved poll replies were lost or reordered");
+    fixture.onOwner(0, [&] {
+        inbox.release();
+    });
+    require(inbox.bytes() == 0 && inbox.rejected() == 3, "the mixed batch leaked capacity or miscounted rejections");
 }
 
 void testDrain() {
@@ -241,10 +283,10 @@ void testDrain() {
     auto poll = sample(fixture.devices[1], "poll");
     require(fixture.router->offer(poll), "a poll was not accepted");
     require(!fixture.router->drain(20ms), "an uncommitted sample counted as drained");
-    auto deliveries = fixture.take(1);
+    require(fixture.take(1).size() == 1, "the owner did not take the poll");
     require(!fixture.router->drain(20ms), "a sample still being committed counted as drained");
     fixture.onOwner(1, [&] {
-        fixture.inbox(1).release(deliveries.front().bytes());
+        fixture.inbox(1).release();
     });
     require(fixture.router->drain(0ms), "a committed sample was still pending");
 }
@@ -317,7 +359,7 @@ void testClose() {
     require(fixture.inbox(0).bytes() == taken.front().bytes(), "closing the inbox did not release just the queued samples");
     fixture.onOwner(0, [&] {
         taken.front().settle(true);
-        fixture.inbox(0).release(taken.front().bytes());
+        fixture.inbox(0).release();
     });
     require(fixture.router->drain(std::chrono::milliseconds(0)), "a closed and settled inbox blocked shutdown");
     require(!std::move(waiting).take_value(), "closing the inbox acknowledged the remaining samples");
@@ -360,26 +402,37 @@ void testWake() {
     auto idle = fixture.loop(1).submit(waitForWork(inbox, fixture.wake(0))).take_value();
     offer("1");
     const auto first = std::move(idle).take_value();
-    require(first.samples == 1 && !first.urgent, "the first poll did not wake its owner");
+    require(first.samples == 1 && first.since >= started, "the first poll did not start a gathering window");
 
     fixture.onOwner(0, [&] {
         inbox.demand(4);
     });
     auto gathering = fixture.loop(1).submit(waitForWork(inbox, fixture.wake(0))).take_value();
     offer("2");
-    offer("3");
-    offer("4");
-    require(std::move(gathering).take_value().samples == 4, "gathering ended before the requested batch was complete");
-
-    auto urgent = fixture.loop(1).submit(waitForWork(inbox, fixture.wake(0))).take_value();
-    auto push = sample(fixture.devices[0], "5");
+    auto push = sample(fixture.devices[0], "3");
     const auto receipt = fixture.submit({ &push, 1 });
-    require(std::move(urgent).take_value().urgent, "an awaited sample did not cut the gathering short");
-    require(std::chrono::steady_clock::now() - started < std::chrono::seconds(10), "an owner only woke by timeout");
-    require(fixture.take(0).size() == 5, "a sample was lost");
+    offer("4");
+    const auto full = std::move(gathering).take_value();
+    require(full.samples == 4 && full.since == first.since, "a push interrupted the gathering window");
+    require(fixture.take(0, 2).size() == 2, "a sample was lost");
     fixture.onOwner(0, [&] {
-        require(!inbox.backlog().urgent, "an empty inbox still reports awaited samples");
+        const auto tail = inbox.backlog();
+        require(tail.samples == 2 && tail.since == first.since, "a partial drain restarted the gathering window");
     });
+    auto rest = fixture.take(0);
+    require(rest.size() == 2 && rest.front().sample.acquisitionId == "3" && !fixture.ready(receipt), "a mixed batch reordered or acknowledged a push early");
+    fixture.onOwner(0, [&] {
+        rest.front().settle(true);
+    });
+    require(fixture.wait(receipt).take_value(), "a mixed batch lost its push receipt");
+
+    const auto restart = std::chrono::steady_clock::now();
+    auto next = fixture.loop(1).submit(waitForWork(inbox, fixture.wake(0))).take_value();
+    auto fresh = sample(fixture.devices[0], "5");
+    const auto pending = fixture.submit({ &fresh, 1 });
+    const auto waiting = std::move(next).take_value();
+    require(waiting.samples == 1 && waiting.since >= restart && !fixture.ready(pending), "an idle push did not start a new gathering window");
+    require(std::chrono::steady_clock::now() - started < std::chrono::seconds(10), "an owner only woke by timeout");
 }
 
 ruvia::task<void> own(Inbox& inbox, WakeLatch& wake, std::size_t expected) {
@@ -389,12 +442,10 @@ ruvia::task<void> own(Inbox& inbox, WakeLatch& wake, std::size_t expected) {
             (void)co_await wake.wait();
             continue;
         }
-        std::size_t bytes = 0;
         for (auto& delivery : deliveries) {
-            bytes += delivery.bytes();
             delivery.settle(true);
         }
-        inbox.release(bytes);
+        inbox.release();
         expected -= deliveries.size();
     }
 }
@@ -433,6 +484,7 @@ int main() {
     try {
         testOwnership();
         testBudgets();
+        testInFlightPoll();
         testDrain();
         testReceipts();
         testAbandonedDeliveries();

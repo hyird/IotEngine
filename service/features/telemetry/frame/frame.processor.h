@@ -82,20 +82,8 @@ class HistoryBatch final {
 
     [[nodiscard]] std::size_t size() const noexcept { return frames_.size(); }
 
-    // 同一帧重投时保留首次写入的内容。
-    template <typename Database>
-    void append(Database& database, ruvia::db_pipeline& pipeline) const {
-        if (!newLayouts_.empty()) {
-            auto insert = database.template repository<device::entities::TelemetryLayoutEntity>().insert_builder();
-            insertLayouts(insert);
-            pipeline.execute(insert.query());
-        }
-        if (!frames_.empty()) {
-            auto insert = database.template repository<device::entities::TelemetryFrameEntity>().insert_builder();
-            insertFrames(insert);
-            pipeline.execute(insert.query());
-        }
-    }
+    // 新帧直接插入；重投时按历史主键保留首次写入的内容。
+    void append(const ruvia::db_executor& database, ruvia::db_pipeline& pipeline, bool replay) const;
 
     void committed();
 
@@ -106,6 +94,7 @@ class HistoryBatch final {
     LayoutCache& layouts_;
     std::vector<LayoutPtr> newLayouts_;
     ruvia::model_array<persistence::FrameRow> frames_;
+    bool backfillOnly_{ true };
 };
 
 } // namespace service::telemetry

@@ -193,9 +193,27 @@ try {
     );
     assert.equal((await stored()).length, 266);
     assert.equal(await latest(), '356');
-    await source.report([{ device, id: ids[0], values: { [point]: 501 } }]);
+    // 同一主键已经滑出内存窗口。撞键后不能覆盖最新值，也不能挤掉窗口内的标识。
+    await source.report([{ device, id: ids[0], at: instant, values: { [point]: 500 } }]);
+    assert.equal(await latest(), '356');
+    // 清除网关本次连接的回执缓存，让重投真正到达归属方。
+    await source.disconnect();
+    await source.report([
+        { device, id: ids[0], at: instant, values: { [point]: 500 } },
+        { device, values: { [point]: 501 } },
+    ]);
+    const replayed = await stored();
+    assert.equal(replayed.length, 267);
+    assert(replayed.includes(100));
+    assert(!replayed.includes(500));
+    assert.equal(await latest(), '501');
+    await source.disconnect();
+    await source.report([{ device, id: ids[2], values: { [point]: 500 } }]);
     assert.equal((await stored()).length, 267);
     assert.equal(await latest(), '501');
+    await source.report([{ device, id: ids[1], values: { [point]: 502 } }]);
+    assert.equal((await stored()).length, 268);
+    assert.equal(await latest(), '502');
     console.log(
         'PASS reconnect restores the exact redelivery window across rollover and late samples'
     );

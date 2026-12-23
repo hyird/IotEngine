@@ -637,8 +637,8 @@ struct Owner final {
     void settle(bool accepted) {
         for (auto& delivery : inbox->take(1)) {
             delivery.settle(accepted);
-            inbox->release(delivery.bytes());
         }
+        inbox->release();
     }
 
     ruvia::worker_ref worker;

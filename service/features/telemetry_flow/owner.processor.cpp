@@ -12,6 +12,7 @@
 #include <utility>
 
 #include <ruvia/db_installer.h>
+#include <ruvia/db_pg_repository.h>
 #include <ruvia/db_result.h>
 #include <ruvia/worker_timer.h>
 
@@ -31,12 +32,13 @@ using namespace std::chrono_literals;
 using Clock = std::chrono::steady_clock;
 using Sample = message::ParsedDeviceMessage;
 
+RUVIA_MODEL(HistoryKey, RUVIA_REQUIRED_FIELD(slot, std::int64_t), RUVIA_REQUIRED_FIELD(device_id, ruvia::uuid), RUVIA_REQUIRED_FIELD(observed, std::int64_t), RUVIA_REQUIRED_FIELD(id, ruvia::uuid));
+
 // 积压达到 kFlushSize 立即提交；磁盘较慢时单个事务最多带走 kBatchLimit 条。
 constexpr std::size_t kFlushSize = 256;
 constexpr std::size_t kBatchLimit = 1024;
-// 首条样本到达后最多再等这么久凑批；来源在等待确认时缩短。
+// 推送有在途窗口，等待回执不阻塞接收。与轮询一起攒批，避免每次推送都提前刷盘。
 constexpr auto kLinger = 20ms;
-constexpr auto kUrgentLinger = 2ms;
 constexpr auto kRetryDelay = 100ms;
 constexpr auto kRetryDelayLimit = 5000ms;
 // 长时间停机后逐个窗口补算，单个事务只推进有限步。
@@ -72,6 +74,7 @@ struct Owner::Effects final {
 
     LayoutCache& layouts;
     HistoryBatch history;
+    std::set<const Sample*> persisted;
     SnapshotBatch snapshots;
     alert::AlertBatch alerts;
     std::vector<std::string_view> saved;
@@ -82,6 +85,36 @@ struct Owner::Effects final {
     ruvia::model_array<persistence::OwnerEpoch> owners;
     std::vector<const Frame*> updated;
     std::vector<sync::SynchronizationProcessor::Update> sources;
+
+    // 普通批次不查历史。窗口外重投撞主键时，整批已回滚，按原键一次查齐已存样本。
+    // 只跳过这些样本的计算，仍随本批核对归属、落盘并确认。
+    ruvia::task<void> findPersisted(ruvia::db_executor database, const Batch& batch) {
+        using History = device::entities::TelemetryFrameEntity;
+        using Expr = ruvia::db_expr;
+        using Type = ruvia::db_data_type;
+        ruvia::model_array<HistoryKey> keys;
+        std::vector<const Sample*> samples;
+        for (const auto& work : batch) {
+            for (const auto& delivery : work.samples) {
+                const auto& sample = delivery.sample;
+                keys.emplace_back().set<"slot">(static_cast<std::int64_t>(samples.size())).set<"device_id">(ruvia::uuid{ work.deviceId }).set<"observed">(sample.observedAtMs).set<"id">(ruvia::uuid{ sample.acquisitionId });
+                samples.push_back(&sample);
+            }
+        }
+        if (samples.empty()) {
+            co_return;
+        }
+        const ruvia::pg_source_column columns[]{ { "slot", { Type::big_int } }, { "device_id", { Type::uuid } }, { "observed", { Type::big_int } }, { "id", { Type::uuid } } };
+        auto query = database.repository<History>().query_builder("h");
+        const auto match = (History::column<"device_id">("h").to_expr() == Expr::table_column("k", "device_id")) &&
+            (History::column<"report_time">("h").to_expr() == persistence::timestamp(Expr::table_column("k", "observed"))) &&
+            (History::column<"id">("h").to_expr() == Expr::table_column("k", "id"));
+        query.select(Expr::table_column("k", "slot"), "slot");
+        ruvia::pg_query_builder(query).join_function(ruvia::pg_join_type::inner, persistence::records(keys), "k", match, { .columns_ = columns });
+        for (const auto slot : co_await query.get_scalars<std::int64_t>()) {
+            persisted.insert(samples.at(static_cast<std::size_t>(slot)));
+        }
+    }
 };
 
 ruvia::task<void> Owner::consume(ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop) {
@@ -131,6 +164,7 @@ ruvia::task<void> Owner::consume(ruvia::web_worker_context& context, infra::Star
     }
 
     inbox_->open(context.worker(), wake);
+    inbox_->demand(kFlushSize);
 
     struct Closing final {
         Inbox& inbox;
@@ -147,14 +181,9 @@ ruvia::task<void> Owner::consume(ruvia::web_worker_context& context, infra::Star
             }
             continue;
         }
-        std::size_t bytes = 0;
-        for (const auto& work : batch) {
-            for (const auto& delivery : work.samples) {
-                bytes += delivery.bytes();
-            }
-        }
         const bool available = co_await process(context, std::move(batch), stop);
-        inbox_->release(bytes);
+        inbox_->release();
+        reportBacklog();
         if (!available) {
             break;
         }
@@ -162,21 +191,17 @@ ruvia::task<void> Owner::consume(ruvia::web_worker_context& context, infra::Star
 }
 
 ruvia::task<Owner::Batch> Owner::collect(infra::WakeLatch& wake, ruvia::stop_token stop) {
-    std::optional<Clock::time_point> flush;
     while (!stop.stop_requested()) {
         const auto backlog = inbox_->backlog();
         const auto now = Clock::now();
-        if (backlog.samples >= kFlushSize || (flush && now >= *flush)) {
-            break;
+        std::optional<Clock::time_point> deadline;
+        if (backlog.samples) {
+            // 上一批等待落盘期间已在攒批，不从取到执行权时重新计时。
+            deadline = backlog.since + kLinger;
+            if (backlog.samples >= kFlushSize || now >= *deadline) {
+                break;
+            }
         }
-        if (backlog.samples && !flush) {
-            flush = now + kLinger;
-            inbox_->demand(kFlushSize);
-        }
-        if (backlog.urgent) {
-            flush = (std::min)(*flush, now + kUrgentLinger);
-        }
-        auto deadline = flush;
         if (const auto due = deadlines_.next()) {
             const auto delay = std::chrono::milliseconds(*due - message::utcNowMilliseconds());
             if (delay <= 0ms) {
@@ -215,17 +240,23 @@ ruvia::task<Owner::Batch> Owner::collect(infra::WakeLatch& wake, ruvia::stop_tok
 ruvia::task<bool> Owner::process(ruvia::web_worker_context& context, Batch batch, ruvia::stop_token stop) {
     std::vector<Batch> pending;
     pending.push_back(std::move(batch));
+    bool checkHistory = false;
     std::chrono::milliseconds delay = kRetryDelay;
     while (!pending.empty()) {
         auto& current = pending.back();
         std::string failure;
         bool unavailable = false;
         try {
-            co_await commit(context, current);
+            co_await commit(context, current, checkHistory);
             pending.pop_back();
             delay = kRetryDelay;
             continue;
         } catch (const ruvia::db_error& error) {
+            if (!checkHistory && error.sqlstate() == "23505") {
+                discard(current);
+                checkHistory = true;
+                continue;
+            }
             failure = error.what();
             unavailable = !invalidData(error);
         } catch (const std::exception& error) {
@@ -239,6 +270,7 @@ ruvia::task<bool> Owner::process(ruvia::web_worker_context& context, Batch batch
             }
             LOG_ERROR << "telemetry commit failed: " << failure;
             diagnostics_.incrementCounter("iot_engine_telemetry_commit_retries_total");
+            reportBacklog();
             (void)co_await ruvia::sleep_for(context.worker(), delay, stop);
             delay = (std::min)(delay * 2, kRetryDelayLimit);
             continue;
@@ -263,7 +295,7 @@ ruvia::task<bool> Owner::process(ruvia::web_worker_context& context, Batch batch
     co_return true;
 }
 
-ruvia::task<void> Owner::commit(ruvia::web_worker_context& context, Batch& batch) {
+ruvia::task<void> Owner::commit(ruvia::web_worker_context& context, Batch& batch, bool checkHistory) {
     const auto started = Clock::now();
     const auto now = message::utcNowMilliseconds();
     const auto database = ruvia::db(context);
@@ -294,6 +326,9 @@ ruvia::task<void> Owner::commit(ruvia::web_worker_context& context, Batch& batch
     }
 
     Effects effects(layouts, context.worker_state<common::UuidV7State>());
+    if (checkHistory) {
+        co_await effects.findPersisted(database, batch);
+    }
     effects.owners.reserve(batch.size());
     for (auto& work : batch) {
         auto& state = states_.at(work.deviceId);
@@ -302,11 +337,12 @@ ruvia::task<void> Owner::commit(ruvia::web_worker_context& context, Batch& batch
         apply(work, state, configured.contains(work.deviceId), now, effects);
     }
     // 一个隐式事务。先核对并锁住代次，任何一台设备被接管都回滚整批，再按原代次恢复。
-    auto pipeline = database.pipeline();
     auto guard = database.repository<device::entities::TelemetryStateEntity>().query_builder();
     guard.from_nothing().select(ruvia::db_expr::call("guard_telemetry", { ruvia::db_expr::value(ruvia::to_json(effects.owners)).cast(ruvia::db_data_type::jsonb) }), "guard");
+    const bool notifies = !effects.alerts.empty() || !effects.events.empty();
+    auto pipeline = database.pipeline();
     pipeline.query(guard.query());
-    effects.history.append(database, pipeline);
+    effects.history.append(database, pipeline, checkHistory);
     if (effects.snapshots.size()) {
         effects.snapshots.append(database, pipeline);
     }
@@ -314,7 +350,6 @@ ruvia::task<void> Owner::commit(ruvia::web_worker_context& context, Batch& batch
     if (!effects.events.empty()) {
         effects.events.append(database, pipeline);
     }
-    const bool notifies = !effects.alerts.empty() || !effects.events.empty();
     if (notifies) {
         pipeline.query(infra::database::kDeferFlush);
     }
@@ -345,6 +380,9 @@ ruvia::task<void> Owner::commit(ruvia::web_worker_context& context, Batch& batch
     diagnostics_.incrementCounter("iot_engine_telemetry_commits_total");
     diagnostics_.incrementCounter("iot_engine_telemetry_commit_microseconds_total", static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - started).count()));
     diagnostics_.setGauge("iot_engine_telemetry_devices", static_cast<std::int64_t>(states_.size()));
+}
+
+void Owner::reportBacklog() const {
     diagnostics_.setGauge("iot_engine_telemetry_inbox_bytes", static_cast<std::int64_t>(inbox_->bytes()));
     diagnostics_.setGauge("iot_engine_telemetry_deferred_polls", static_cast<std::int64_t>(inbox_->deferred()));
     diagnostics_.setGauge("iot_engine_telemetry_rejected_samples", static_cast<std::int64_t>(inbox_->rejected()));
@@ -455,6 +493,9 @@ void Owner::apply(Work& work, DeviceState& state, bool configured, std::int64_t 
     }
     for (auto& delivery : work.samples) {
         auto& sample = delivery.sample;
+        if (effects.persisted.contains(&sample)) {
+            continue;
+        }
         sample.observedAtMs = message::effectiveObservedAt(sample.observedAtMs, sample.occurredAtMs);
         if (sample.historyOnly) {
             const auto calculated = state.backfill.advance(sample);

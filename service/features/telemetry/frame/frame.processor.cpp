@@ -192,6 +192,7 @@ void HistoryBatch::require(const LayoutPtr& layout) {
 }
 
 void HistoryBatch::add(const Frame& frame, const std::vector<std::vector<std::uint8_t>>& rawPayloads, Kind kind) {
+    backfillOnly_ &= kind == Kind::Backfill;
     auto& row = frames_.emplace_back();
     row.set<"device_id">(ruvia::uuid{ frame.deviceId }).set<"observed">(frame.at).set<"id">(ruvia::uuid{ frame.id }).set<"layout_id">(ruvia::uuid{ frame.layout->id }).set<"received">(frame.receivedAt).set<"backfill">(kind == Kind::Backfill).set<"replayable">(kind == Kind::Replayable).set<"readings">(ruvia::json_value::parse(frame.valuesJson()).value());
     if (auto quality = frame.qualityMap(); !quality.empty()) {
@@ -230,7 +231,24 @@ void HistoryBatch::insertFrames(ruvia::db_write_query_builder<FrameEntity>& inse
     const ruvia::pg_source_column columns[]{ { "device_id", { Type::uuid } }, { "observed", { Type::big_int } }, { "id", { Type::uuid } }, { "layout_id", { Type::uuid } }, { "received", { Type::big_int } }, { "backfill", { Type::boolean } }, { "replayable", { Type::boolean } }, { "readings", { Type::jsonb } }, { "quality", { Type::jsonb } }, { "raw_payloads", { Type::jsonb } } };
     ruvia::pg_query source;
     source.select({ Expr::column("device_id"), persistence::timestamp(Expr::column("observed")), Expr::column("id"), Expr::column("layout_id"), persistence::timestamp(Expr::column("received")), Expr::column("backfill"), Expr::column("replayable"), Expr::column("readings"), Expr::column("quality"), Expr::column("raw_payloads") }).from_function(persistence::records(frames_), "batch", { .columns_ = columns });
-    insert.insert_from({ "device_id", "report_time", "id", "layout_id", "received_at", "backfill", "replayable", "readings", "quality", "raw_payloads" }, source.query()).on_conflict({ .do_nothing_ = true });
+    insert.insert_from({ "device_id", "report_time", "id", "layout_id", "received_at", "backfill", "replayable", "readings", "quality", "raw_payloads" }, source.query());
+}
+
+void HistoryBatch::append(const ruvia::db_executor& database, ruvia::db_pipeline& pipeline, bool replay) const {
+    if (!newLayouts_.empty()) {
+        auto insert = database.repository<LayoutEntity>().insert_builder();
+        insertLayouts(insert);
+        pipeline.execute(insert.query());
+    }
+    if (!frames_.empty()) {
+        auto insert = database.repository<FrameEntity>().insert_builder();
+        insertFrames(insert);
+        if (replay || backfillOnly_) {
+            const std::array<ruvia::borrowed_text, 3> key{ "device_id", "report_time", "id" };
+            insert.on_conflict({ .conflict_target_ = key, .do_nothing_ = true });
+        }
+        pipeline.execute(insert.query());
+    }
 }
 
 void HistoryBatch::committed() {

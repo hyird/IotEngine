@@ -2224,8 +2224,8 @@ void testSessionDeadlines() {
     fixture.io.run_for(std::chrono::milliseconds(100));
     require(events.size() == 4 && events[2] == "live3" && events[3] == "live4" && busy->deferred() == 2, "backpressure delayed a timeout or unrelated poll");
     deadlines.disconnect("closed");
-    const auto held = busy->take(1);
-    busy->release(held.front().bytes());
+    require(busy->take(1).size() == 1, "the in-flight poll did not reach its owner");
+    busy->release();
     fixture.io.run_for(std::chrono::milliseconds(1200));
     require(events.size() == 5 && events.back() == "live2" && fixture.scheduler.size() == 0, "a deferred poll was lost, duplicated or delivered after disconnect");
     busy->close();

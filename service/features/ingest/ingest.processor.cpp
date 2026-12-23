@@ -52,20 +52,27 @@ void Delivery::settle(bool accepted) noexcept {
 }
 
 bool Inbox::push(message::ParsedDeviceMessage& sample, std::shared_ptr<Commit> commit) {
-    const auto bytes = footprint(sample);
-    const auto limit = commit ? kPushBytes : kPollBytes;
+    const auto cost = footprint(sample);
+    const bool poll = !commit;
     ruvia::worker_ref worker;
     {
         const std::lock_guard lock(mutex_);
-        if (!worker_.valid() || bytes_.load(std::memory_order_relaxed) + bytes > limit) {
+        const auto used = bytes();
+        const auto free = kCapacity - used;
+        const auto pollRoom = kPollBytes - pollBytes_;
+        // 已由轮询用掉的预留空间不再重复扣减。
+        if (!worker_.valid() || cost > free || (poll ? cost > pollRoom : free - cost < (std::min)(kPollReserve, pollRoom))) {
             rejected_.fetch_add(1, std::memory_order_relaxed);
             return false;
         }
-        const bool urgent = commit && urgent_++ == 0;
-        items_.emplace_back(std::move(sample), std::move(commit), bytes);
-        bytes_.fetch_add(bytes, std::memory_order_relaxed);
-        // 首条样本、首条等待确认的样本唤醒归属方；攒批期间只在达到目标数量时再唤醒一次。
-        if (!urgent && items_.size() != 1 && items_.size() != demand_) {
+        items_.emplace_back(std::move(sample), std::move(commit), cost);
+        if (poll) {
+            pollBytes_ += cost;
+        }
+        bytes_.store(used + cost, std::memory_order_relaxed);
+        if (items_.size() == 1) {
+            since_ = std::chrono::steady_clock::now();
+        } else if (items_.size() != demand_) {
             return true;
         }
         worker = worker_;
@@ -95,14 +102,10 @@ void Inbox::close() noexcept {
     {
         const std::lock_guard lock(mutex_);
         worker_ = {};
-        urgent_ = 0;
         rejected.swap(items_);
+        pollBytes_ = heldPollBytes_;
+        bytes_.store(heldBytes_, std::memory_order_relaxed);
     }
-    std::size_t bytes = 0;
-    for (const auto& delivery : rejected) {
-        bytes += delivery.bytes();
-    }
-    release(bytes);
 }
 
 void Inbox::demand(std::size_t count) {
@@ -112,7 +115,7 @@ void Inbox::demand(std::size_t count) {
 
 Inbox::Backlog Inbox::backlog() const {
     const std::lock_guard lock(mutex_);
-    return { .samples = items_.size(), .urgent = urgent_ != 0 };
+    return { .samples = items_.size(), .since = since_ };
 }
 
 std::vector<Delivery> Inbox::take(std::size_t limit) {
@@ -121,11 +124,20 @@ std::vector<Delivery> Inbox::take(std::size_t limit) {
     const auto count = (std::min)(limit, items_.size());
     result.reserve(count);
     for (std::size_t index = 0; index < count; ++index) {
-        urgent_ -= items_.front().awaited() ? 1 : 0;
-        result.push_back(std::move(items_.front()));
+        const auto& delivery = result.emplace_back(std::move(items_.front()));
+        heldBytes_ += delivery.bytes();
+        if (!delivery.awaited()) {
+            heldPollBytes_ += delivery.bytes();
+        }
         items_.pop_front();
     }
     return result;
+}
+
+void Inbox::release() noexcept {
+    const std::lock_guard lock(mutex_);
+    pollBytes_ -= std::exchange(heldPollBytes_, 0);
+    bytes_.store(bytes() - std::exchange(heldBytes_, 0), std::memory_order_relaxed);
 }
 
 bool Receipt::ready() const noexcept {
