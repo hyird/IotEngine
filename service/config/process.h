@@ -24,6 +24,7 @@ namespace service::config {
 
 struct ProcessConfig final {
     ruvia::db_config database;
+    unsigned databasePoolSize{ 2 };
     ruvia::redis_config redis;
     std::string host{ "0.0.0.0" };
     std::uint16_t port{ 1102 };
@@ -114,6 +115,12 @@ struct ProcessConfig final {
             config.database.database_.assign(*value);
         }
         config.database.port_ = env.get<std::uint16_t>("DB_PORT").value_or(5432);
+        if (const auto size = env.get<unsigned>("DB_POOL_SIZE_PER_WORKER")) {
+            if (*size < 2 || *size > 4) {
+                throw std::invalid_argument("DB_POOL_SIZE_PER_WORKER must be between 2 and 4");
+            }
+            config.databasePoolSize = *size;
+        }
         config.database.acquire_timeout_ = std::chrono::seconds(5);
         config.database.connect_timeout_ = std::chrono::seconds(5);
         config.database.command_timeout_ = std::chrono::seconds(30);

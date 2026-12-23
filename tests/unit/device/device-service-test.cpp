@@ -6,6 +6,7 @@
 #include <string_view>
 
 #include <ruvia/db_query.h>
+#include <ruvia/model_form.h>
 #include <ruvia/model_json.h>
 
 #include "service/modules/device/device.types.h"
@@ -84,6 +85,31 @@ void verifyPacketValidation() {
     require(packetRejected(std::string(R"({"mode":"HEX","content":")") + std::string(514, 'F') + "\"}"), "oversized HEX accepted");
 }
 
+void verifyHistoryCursorValidation() {
+    const auto accepts = [](std::string_view fields) {
+        std::string query = "startTime=2026-01-01T00:00:00Z&endTime=2026-01-02T00:00:00Z";
+        return ruvia::parse_form<service::device::DeviceHistoryQuery>(query.append(fields)).has_value();
+    };
+    require(accepts(""), "unpaged history rejected");
+    require(accepts("&page=2&pageSize=100"), "offset pagination rejected");
+    constexpr auto cursor = "&cursorReportTime=2026-01-01T00:00:00Z&cursorId=00000000-0000-7000-8000-000000000001";
+    require(!accepts(cursor), "unpaged history accepted a cursor");
+    require(!accepts(std::string("&page=1&pageSize=1") + cursor), "first page accepted a cursor");
+    require(accepts(std::string("&page=2&pageSize=1") + cursor), "whole-second cursor rejected");
+    const std::string prefix = "&page=2&pageSize=1&cursorId=00000000-0000-7000-8000-000000000001";
+    require(!accepts(prefix), "cursor without a timestamp accepted");
+    require(!accepts(prefix + cursor), "duplicate cursor ID accepted");
+    require(!accepts("&page=2&pageSize=1&cursorReportTime=2026-01-01T00:00:00Z"), "cursor without an ID accepted");
+    require(!accepts("&page=2&pageSize=1&cursorReportTime=2026-01-01T00:00:00Z&cursorId=bad"), "invalid cursor UUID accepted");
+    const auto acceptsTime = [&](std::string_view time) {
+        return accepts((prefix + "&cursorReportTime=").append(time));
+    };
+    require(acceptsTime("2026-01-01T00:00:00.000001Z"), "microsecond cursor rejected");
+    for (const auto time : { "", "now", "2026-02-29T00:00:00Z", "2026-01-01T24:00:00Z", "2026-01-01 00:00:00Z", "2026-01-01T00:00:00.001Z", "2026-01-01T00:00:00.0000001Z", "2026-01-01T00:00:00+00:00" }) {
+        require(!acceptsTime(time), "invalid or imprecise history cursor accepted");
+    }
+}
+
 void verifyHistoryQueryShapes() {
     using service::device::DeviceHistoryService;
     const auto historySql = [](std::optional<DeviceHistoryService::Page> page) {
@@ -112,6 +138,7 @@ int main() {
     try {
         verifyDeviceCapabilities();
         verifyPacketValidation();
+        verifyHistoryCursorValidation();
         verifyHistoryQueryShapes();
         std::cout << "device access behavior tests passed\n";
         return 0;

@@ -3,9 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <initializer_list>
-#include <set>
-#include <stdexcept>
-#include <tuple>
+#include <map>
 
 #include <ruvia/db_installer.h>
 #include <ruvia/db_pg_repository.h>
@@ -41,13 +39,13 @@ ruvia::db_expr timestamp(std::int64_t milliseconds) {
 
 } // namespace
 
-void TelemetryProcessor::appendStoragePolicy(ruvia::db_query_builder<service::device::entities::DeviceDataEntity>& persistedBuilder, std::span<const message::ParsedDeviceMessage> messages, bool authoritativeDerivedHistory) {
+void TelemetryProcessor::appendStoragePolicy(ruvia::db_query_builder<service::device::entities::DeviceDataEntity>& persistedBuilder, HistoryMessages messages, bool authoritativeDerivedHistory) {
     using Type = ruvia::db_data_type;
     bool needsChange = false;
     bool needsInterval = false;
     ruvia::db_query incoming;
     for (std::size_t index = 0; index < messages.size(); ++index) {
-        const auto& parsed = messages[index];
+        const auto& parsed = *messages[index];
         const bool journalDerived = !authoritativeDerivedHistory && parsed.source == "derived" && !parsed.configurationDigest.empty();
         if (!parsed.historyOnly && !journalDerived) {
             needsChange |= parsed.storagePolicy == "change";
@@ -311,13 +309,8 @@ void TelemetryProcessor::appendLatestWrites(ruvia::db_query_builder<service::dev
     ruvia::pg_query_builder(persistedBuilder).with("new_observed", newObserved).with("observed_summary", observed).with("latest_elements", latestElements.query()).with("latest_values", latestValuesBuilder.query()).with("state_updated", stateUpdatedBuilder.query()).builder().select({ { "updated_count", ruvia::db_expr::table_column("update_barrier", "updated_count") }, { "latest_count", ruvia::db_expr::table_column("latest_barrier", "latest_count") } }).with("update_barrier", updateBarrier).from_cte("update_barrier").join(ruvia::db_join_type::cross, latestBarrier, "latest_barrier", {});
 }
 
-ruvia::task<void> TelemetryProcessor::persistTransaction(ruvia::db_transaction& transaction, std::span<const message::ParsedDeviceMessage> messages, bool authoritativeDerivedHistory) {
+ruvia::task<void> TelemetryProcessor::persistTransaction(ruvia::db_transaction& transaction, HistoryMessages messages, std::span<const std::string_view> deviceIds, bool authoritativeDerivedHistory) {
     using Type = ruvia::db_data_type;
-
-    std::set<std::string_view> deviceIds;
-    for (const auto& value : messages) {
-        deviceIds.insert(value.deviceId);
-    }
     ruvia::db_query requestedDevices;
     for (const auto deviceId : deviceIds) {
         requestedDevices.values({ (ruvia::db_expr::value(deviceId)).cast(Type::uuid) });
@@ -326,16 +319,20 @@ ruvia::task<void> TelemetryProcessor::persistTransaction(ruvia::db_transaction& 
 
     const std::array<ruvia::borrowed_text, 1> sourceColumns9{ { "device_id" } };
     locksBuilder.with("requested", requestedDevices, { .columns_ = sourceColumns9 }).select({ { "acquired_lock", ruvia::db_expr::call("pg_advisory_xact_lock", { ruvia::db_expr::call("hashtextextended", { (ruvia::db_expr::column("device_id")).cast(Type::text), (ruvia::db_expr::value(service::message::lock::kTelemetryDeviceSeed)).cast(Type::big_int) }) }) } }).from_cte("requested").add_order_by(ruvia::db_expr::table_column("requested", "device_id"));
-    (void)co_await locksBuilder.get_raw_many();
     ruvia::db_query deviceRows;
     deviceRows.select(ruvia::db_expr::column("device_id")).from("requested");
     const std::array<std::string_view, 1> seedColumns{ service::telemetry::persistence::DeviceDataIngestStateEntity::column<"device_id">().name() };
     auto seedBuilder = transaction.template repository<service::telemetry::persistence::DeviceDataIngestStateEntity>().insert_builder();
 
     seedBuilder.with("requested", requestedDevices, { .columns_ = sourceColumns9 }).insert_from(seedColumns, deviceRows).on_conflict({ .conflict_target_ = sourceColumns9, .do_nothing_ = true });
-    (void)co_await seedBuilder.execute();
-    auto persisted = persistenceQuery(transaction, messages, authoritativeDerivedHistory);
-    (void)co_await persisted.get_raw_many();
+    // 加锁前生成并编译整组语句。保留独立语句，等待锁后再取得读取基线和锚点的快照。
+    auto pipeline = transaction.pipeline();
+    pipeline.query(locksBuilder.query()).execute(seedBuilder.query());
+    {
+        const auto persisted = persistenceQuery(transaction, messages, authoritativeDerivedHistory);
+        pipeline.query(persisted.query());
+    }
+    (void)co_await pipeline.flush();
 }
 
 ruvia::task<void> TelemetryProcessor::persistSnapshotDerived(ruvia::web_worker_context&, ruvia::db_transaction& transaction, std::string_view nodeId, std::string_view digest, std::string_view deviceId, const std::vector<message::ParsedDeviceMessage>& messages, bool replace, std::optional<std::int64_t> lowerBoundMs) {
@@ -355,20 +352,76 @@ ruvia::task<void> TelemetryProcessor::persistSnapshotDerived(ruvia::web_worker_c
         }
         (void)co_await removeAcquisition.execute();
     }
+    // 派生重放只分语句，始终与调用方的日志、检查点及历史替换共享事务。
     constexpr std::size_t batchSize = 128;
+    std::array<const message::ParsedDeviceMessage*, batchSize> batch;
     for (std::size_t offset = 0; offset < messages.size(); offset += batchSize) {
         const auto count = (std::min)(batchSize, messages.size() - offset);
-        co_await persistTransaction(transaction, std::span{ messages }.subspan(offset, count), true);
+        for (std::size_t i = 0; i < count; ++i) {
+            batch[i] = &messages[offset + i];
+        }
+        co_await persistTransaction(transaction, HistoryMessages{ batch }.first(count), std::span{ &deviceId, 1 }, true);
     }
 }
 
 ruvia::task<void> TelemetryProcessor::persist(ruvia::web_worker_context& context, const std::vector<message::ParsedDeviceMessage>& messages) {
-    if (messages.empty()) {
-        co_return;
+    constexpr std::size_t maxDevices = 16;
+
+    struct Device {
+        std::vector<const message::ParsedDeviceMessage*> samples;
+        bool commitLast = false;
+        bool notify = false;
+    };
+
+    // 与 PostgreSQL 的 UUID 比较一致；同一设备即使大小写不同也只加一次锁，样本保留流内顺序。
+    std::map<ruvia::uuid, Device> devices;
+    for (const auto& sample : messages) {
+        auto& device = devices[ruvia::uuid{ sample.deviceId }];
+        device.samples.push_back(&sample);
+        device.notify |= sample.source != "derived" || sample.configurationDigest.empty();
+        // change 被过滤的观测没有历史行，重试时基线可能已改变。report 的间隔锚点只前进，
+        // 但带纪元的样本重试时可能转为绕过间隔的 history_only。两类设备整体留给最后一个事务。
+        device.commitLast |= !sample.historyOnly && (sample.storagePolicy == "change" || (sample.storageIntervalSeconds != 0 && !sample.configurationDigest.empty()));
     }
-    co_await ruvia::db(context).in_transaction([&messages](ruvia::db_transaction& transaction) {
-        return persistTransaction(transaction, messages);
+
+    std::vector<const decltype(devices)::value_type*> ordered;
+    ordered.reserve(devices.size());
+    for (const auto& entry : devices) {
+        ordered.push_back(&entry);
+    }
+    const auto independent = std::stable_partition(ordered.begin(), ordered.end(), [](const auto* entry) {
+        return !entry->second.commitLast;
     });
+    const auto independentCount = static_cast<std::size_t>(independent - ordered.begin());
+
+    const auto redis = ruvia::redis(context);
+    const auto& scope = context.worker_state<std::optional<common::WorkerIdentity>>().value().channels;
+    std::vector<const message::ParsedDeviceMessage*> batch;
+    std::vector<std::string_view> deviceIds;
+    std::vector<std::string> notifications;
+    batch.reserve(messages.size());
+    for (std::size_t offset = 0; offset < ordered.size();) {
+        const auto remaining = ordered.size() - offset;
+        const auto count = remaining <= maxDevices || offset >= independentCount ? remaining : (std::min)(maxDevices, independentCount - offset);
+        batch.clear();
+        deviceIds.clear();
+        notifications.clear();
+        for (const auto* entry : std::span{ ordered }.subspan(offset, count)) {
+            const auto& [id, device] = *entry;
+            batch.insert(batch.end(), device.samples.begin(), device.samples.end());
+            deviceIds.emplace_back(device.samples.front()->deviceId);
+            if (device.notify) {
+                notifications.push_back(id.to_string());
+            }
+        }
+        co_await ruvia::db(context).in_transaction([&batch, &deviceIds](ruvia::db_transaction& transaction) {
+            return persistTransaction(transaction, batch, deviceIds);
+        });
+        if (!notifications.empty()) {
+            co_await service::live::publish(redis, scope, message::live::topic::kDeviceHistory, notifications);
+        }
+        offset += count;
+    }
 }
 
 ruvia::task<void> TelemetryProcessor::apply(ruvia::web_worker_context& context, Consumer consumer, const std::vector<message::StreamMessage>& messages) {
@@ -401,35 +454,16 @@ ruvia::task<void> TelemetryProcessor::apply(ruvia::web_worker_context& context, 
     if (parsedMessages.empty()) {
         co_return;
     }
+    if (consumer == Consumer::History) {
+        co_await persist(context, parsedMessages);
+        co_return;
+    }
     const auto redis = ruvia::redis(context);
     const auto& scope = context.worker_state<std::optional<common::WorkerIdentity>>().value().channels;
-    switch (consumer) {
-        case Consumer::History: {
-            co_await persist(context, parsedMessages);
-            std::vector<std::string> deviceIds;
-            deviceIds.reserve(parsedMessages.size());
-            for (const auto& parsed : parsedMessages) {
-                if (parsed.source != "derived" || parsed.configurationDigest.empty()) {
-                    deviceIds.emplace_back(parsed.deviceId);
-                }
-            }
-            std::ranges::sort(deviceIds);
-            deviceIds.erase(std::unique(deviceIds.begin(), deviceIds.end()), deviceIds.end());
-            // Latest publishes device.realtime for the same samples; History
-            // only tells readers of persisted rows (open history stream).
-            if (!deviceIds.empty()) {
-                co_await service::live::publish(redis, scope, service::message::live::topic::kDeviceHistory, deviceIds);
-            }
-            break;
-        }
-        case Consumer::Latest:
-            co_await latest::update(redis, scope, parsedMessages);
-            break;
-        case Consumer::Delivery:
-            co_await service::access::event::publishMany(redis, scope, parsedMessages);
-            break;
-        case Consumer::Dispatch:
-            break;
+    if (consumer == Consumer::Latest) {
+        co_await latest::update(redis, scope, parsedMessages);
+    } else {
+        co_await service::access::event::publishMany(redis, scope, parsedMessages);
     }
 }
 

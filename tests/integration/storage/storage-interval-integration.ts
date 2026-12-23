@@ -9,6 +9,7 @@ import {
     redisUrl,
 } from '../../fixtures/integration/architecture-fixture';
 import { ADMIN_USER_ID, until } from '../../fixtures/integration/integration-helpers-fixture';
+import { sharedChannel } from '../../fixtures/redis/redis_channel.fixture';
 
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
@@ -97,34 +98,32 @@ async function publish(device: string, sample: Sample) {
     await publishFixtureEvent(redis, stream, sampleFields(device, sample, id), 'telemetry');
     return id;
 }
+async function appendBatch(target: string, entries: string[][]) {
+    return (await redis.send('EVAL', [
+        `local cursor=1
+local ids={}
+while cursor <= #ARGV do
+  local count=tonumber(ARGV[cursor])
+  ids[#ids+1]=redis.call('XADD',KEYS[1],'*',unpack(ARGV,cursor+1,cursor+count))
+  cursor=cursor+count+1
+end
+redis.call('PUBLISH',KEYS[2],ids[#ids])
+return ids`,
+        '2',
+        target,
+        sharedChannel(redisUrl, `consumer:input:${target}`),
+        ...entries.flatMap((fields) => [String(fields.length), ...fields]),
+    ])) as string[];
+}
 // Append atomically and wait for the newest observation (last in these batches).
 async function publishBatch(device: string, samples: Sample[]) {
-    const ids: string[] = [];
-    const arguments_: string[] = [];
-    for (const sample of samples) {
-        const id = crypto.randomUUID();
-        const fields = sampleFields(device, sample, id);
-        ids.push(id);
-        arguments_.push(String(fields.length), ...fields);
-    }
+    const ids = samples.map(() => crypto.randomUUID());
     const newest = ids.at(-1);
     assert.ok(newest);
-    await redis.send('EVAL', [
-        `local cursor=1
-for entry=1,tonumber(ARGV[1]) do
-  cursor=cursor+1
-  local count=tonumber(ARGV[cursor])
-  redis.call('XADD',KEYS[1],'*',unpack(ARGV,cursor+1,cursor+count))
-  cursor=cursor+count
-end
-return 1`,
-        '1',
+    await appendBatch(
         stream,
-        String(samples.length),
-        ...arguments_,
-    ]);
-    // Wake Dispatch through the fixture path with a sample of another device.
-    await publish(await createDevice(), { at: 0, interval: 0 });
+        samples.map((sample, index) => sampleFields(device, sample, ids[index]))
+    );
     await processed(device, newest);
     return ids;
 }
@@ -358,6 +357,120 @@ try {
         await db`SELECT (extract(epoch FROM last_stored_at) * 1000)::bigint - ${base}::bigint AS at FROM device_data_storage_state WHERE device_id=${batch} AND stream=${primary}`;
     assert.equal(Number(anchor.at), 222000, 'anchor follows the last stored observation');
     console.log('PASS one batch is judged sample by sample');
+
+    // Deliver a full, interleaved claim directly to History. Force the final transaction
+    // to fail after some report devices committed; the entire claim must remain pending.
+    const devices = (await Promise.all(Array.from({ length: 64 }, createDevice))).sort();
+    const first = devices[0];
+    const last = devices[devices.length - 1];
+    await send(first, [{ at: 0, value: 1, interval: 0 }]);
+    await send(last, [{ at: 0, value: 1, interval: 0 }]);
+    const historyStream = `${stream}:history`;
+    const group = 'iot-engine:telemetry-persistence:history';
+    const transitions: Sample[] = [
+        { at: 90, value: 2, interval: 60 },
+        { at: 70, value: 1, interval: 0, policy: 'change' },
+        { at: 100, value: 3, interval: 60, policy: 'change' },
+        { at: 120, value: 4, interval: 60, policy: 'change' },
+    ];
+    const entries = [60, 0, 30, 90].flatMap((at, index) =>
+        devices.map((device) => {
+            const sample =
+                device === first || device === last ? transitions[index] : { at, interval: 60 };
+            // Direct History inputs have already been normalized by Dispatch.
+            return sampleFields(
+                index % 2 ? device.toUpperCase() : device,
+                {
+                    ...sample,
+                    valuesJson: JSON.stringify({
+                        model: { id: primary },
+                        values: { [point]: { value: sample.value ?? sample.at } },
+                    }),
+                },
+                crypto.randomUUID()
+            );
+        })
+    );
+    const fault = `reject_history_${last.replaceAll('-', '')}`;
+    await db.unsafe(`CREATE FUNCTION ${fault}() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN RAISE EXCEPTION 'injected history failure'; END $$`);
+    let ids: string[];
+    try {
+        await db.unsafe(`CREATE TRIGGER ${fault} BEFORE UPDATE ON device_data_ingest_state
+            FOR EACH ROW WHEN (NEW.device_id = '${last}'::uuid) EXECUTE FUNCTION ${fault}()`);
+        ids = await appendBatch(historyStream, entries);
+        await until(async () => {
+            const pending = (await redis.send('XPENDING', [
+                historyStream,
+                group,
+                ids[0],
+                ids[0],
+                '1',
+            ])) as unknown[][];
+            return Number(pending[0]?.[3]) >= 2;
+        }, 'history did not retry the failed batch');
+        const pending = (await redis.send('XRANGE', [
+            historyStream,
+            ids[0],
+            ids[ids.length - 1],
+        ])) as unknown[];
+        assert.equal(
+            pending.length,
+            entries.length,
+            'a partially committed batch was acknowledged'
+        );
+        assert.deepEqual(
+            await stored(devices[1]),
+            [0, 60],
+            'unrelated reports did not commit independently'
+        );
+        assert.deepEqual(
+            await stored(first),
+            [0],
+            'a mixed-policy device escaped the failed transaction'
+        );
+        const [beforeRetry] =
+            await db`SELECT value FROM device_latest_value WHERE device_id=${first} AND element_id=${point}`;
+        assert.equal(beforeRetry.value.value, 1, 'rollback must preserve the change baseline');
+    } finally {
+        await db.unsafe(`DROP TRIGGER IF EXISTS ${fault} ON device_data_ingest_state`);
+        await db.unsafe(`DROP FUNCTION ${fault}()`);
+    }
+    await until(
+        async () =>
+            (
+                (await redis.send('XRANGE', [
+                    historyStream,
+                    ids[0],
+                    ids[ids.length - 1],
+                ])) as unknown[]
+            ).length === 0,
+        'history did not acknowledge the batch after recovery'
+    );
+    for (const device of [first, last]) {
+        assert.deepEqual(
+            await stored(device),
+            [0, 90],
+            'retry reclassified an unchanged observation'
+        );
+    }
+    const recovered = await db`SELECT d.id, l.value, s.last_observed_id, l.record_id,
+        jsonb_agg(((extract(epoch FROM h.report_time)*1000)::bigint - ${base}::bigint)/1000 ORDER BY h.report_time) AS times
+        FROM device d JOIN device_data h ON h.device_id=d.id AND h.point_id=${point}
+        JOIN device_latest_value l ON l.device_id=d.id AND l.element_id=${point}
+        JOIN device_data_ingest_state s ON s.device_id=d.id
+        WHERE d.id IN ${db(devices)}
+        GROUP BY d.id, l.value, s.last_observed_id, l.record_id`;
+    assert.equal(recovered.length, devices.length);
+    for (const row of recovered) {
+        const mixedPolicy = row.id === first || row.id === last;
+        assert.deepEqual(row.times, [0, mixedPolicy ? 90 : 60]);
+        assert.equal(row.value.value, mixedPolicy ? 4 : 90);
+        assert.equal(row.last_observed_id, row.record_id);
+    }
+    console.log(
+        'PASS interleaved devices retain change and interval decisions across partial retries'
+    );
 } finally {
     await db.close();
     redis.close();

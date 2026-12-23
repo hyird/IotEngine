@@ -100,10 +100,17 @@ export const DeviceHistoryModal = ({
     onClose: () => void;
 }) => {
     const [mode, setMode] = useState<HistoryViewMode>('table');
+    const [modalReady, setModalReady] = useState(false);
     const [chartTotal, setChartTotal] = useState<number>();
     // 窄屏用简洁分页，保证分页条单行，不把表格挤出弹窗。
     const compactPagination = !(Grid.useBreakpoint().sm ?? true);
-    const [pagination, setPagination] = useState({ page: 1, pageSize: 20 });
+    const [pagination, setPagination] = useState<
+        Omit<Device.HistoryRecordQuery, keyof Device.HistoryRange>
+    >({
+        page: 1,
+        pageSize: 20,
+    });
+    const resetPage = () => setPagination({ page: 1, pageSize: pagination.pageSize });
     const [range, setRange] = useState<[Dayjs, Dayjs]>(createDefaultHistoryRange);
     const historyRange = useMemo<Device.HistoryRange>(
         () => ({ startTime: range[0].toISOString(), endTime: range[1].toISOString() }),
@@ -113,13 +120,33 @@ export const DeviceHistoryModal = ({
         () => ({ ...pagination, ...historyRange }),
         [pagination, historyRange]
     );
-    const { data, isLoading, isFetching } = useDeviceHistory(device.id, query, mode === 'table');
+    const { data, isLoading, isFetching, isError, refetch } = useDeviceHistory(
+        device.id,
+        query,
+        mode === 'table'
+    );
     // 表体高度取自表格所在弹性区域：工具栏在窄屏换行时表格随之收缩，弹窗内只有表体一个滚动区域。
     const { containerRef: tableAreaRef, scrollY: tableBodyHeight } = useTableScrollY({
         minHeight: HISTORY_TABLE_MIN_BODY_HEIGHT,
-        enabled: mode === 'table',
+        enabled: modalReady && mode === 'table',
     });
     const records = data?.list ?? EMPTY_HISTORY_RECORDS;
+    const retryPage = () => {
+        if (pagination.cursorId) {
+            setPagination({ page: pagination.page, pageSize: pagination.pageSize });
+        } else {
+            void refetch();
+        }
+    };
+    const changePage = (page: number, pageSize: number) => {
+        const last = records.at(-1);
+        if (last && page === pagination.page + 1 && pageSize === pagination.pageSize) {
+            // 保留服务端的微秒精度；跳页、回退及换页大小不复用游标。
+            setPagination({ page, pageSize, cursorReportTime: last.reportTime, cursorId: last.id });
+        } else {
+            setPagination({ page, pageSize });
+        }
+    };
     const pointColumns = useMemo(
         () => buildHistoryPointColumns(device, records),
         [device, records]
@@ -166,6 +193,7 @@ export const DeviceHistoryModal = ({
             open
             centered
             onCancel={onClose}
+            afterOpenChange={setModalReady}
             title={`历史数据 - ${device.name || device.device_code}`}
             width="min(1240px, 95vw)"
             footer={null}
@@ -202,7 +230,7 @@ export const DeviceHistoryModal = ({
                             onChange={(value) => {
                                 if (!value?.[0] || !value[1]) return;
                                 setRange([value[0], value[1]]);
-                                setPagination((current) => ({ ...current, page: 1 }));
+                                resetPage();
                             }}
                         />
                     </Flex>
@@ -213,7 +241,7 @@ export const DeviceHistoryModal = ({
                         <Button
                             onClick={() => {
                                 setRange(createDefaultHistoryRange());
-                                setPagination((current) => ({ ...current, page: 1 }));
+                                resetPage();
                             }}
                         >
                             重置
@@ -238,7 +266,13 @@ export const DeviceHistoryModal = ({
                                 loading={isLoading || isFetching}
                                 scroll={{ x: tableWidth, y: tableBodyHeight }}
                                 locale={{
-                                    emptyText: <Empty description="当前时间范围暂无历史数据" />,
+                                    emptyText: isError ? (
+                                        <Empty description="历史数据加载失败">
+                                            <Button onClick={retryPage}>按页码重试</Button>
+                                        </Empty>
+                                    ) : (
+                                        <Empty description="当前时间范围暂无历史数据" />
+                                    ),
                                 }}
                             />
                         </div>
@@ -250,7 +284,7 @@ export const DeviceHistoryModal = ({
                                 simple={compactPagination}
                                 showSizeChanger={!compactPagination}
                                 showTotal={(total) => `共 ${total} 条`}
-                                onChange={(page, pageSize) => setPagination({ page, pageSize })}
+                                onChange={changePage}
                             />
                         </Flex>
                     </>

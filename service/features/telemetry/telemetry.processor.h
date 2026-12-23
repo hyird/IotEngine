@@ -200,8 +200,10 @@ class TelemetryProcessor {
     static ruvia::task<void> apply(ruvia::web_worker_context& context, Consumer consumer, const std::vector<message::StreamMessage>& messages);
 
   protected:
+    using HistoryMessages = std::span<const message::ParsedDeviceMessage* const>;
+
     template <typename Database>
-    static auto persistenceQuery(Database&& database, std::span<const message::ParsedDeviceMessage> messages, bool authoritativeDerivedHistory = false) {
+    static auto persistenceQuery(Database&& database, HistoryMessages messages, bool authoritativeDerivedHistory) {
         auto persistedBuilder = database.template repository<service::device::entities::DeviceDataEntity>().query_builder("update_barrier");
         appendStoragePolicy(persistedBuilder, messages, authoritativeDerivedHistory);
 
@@ -216,7 +218,7 @@ class TelemetryProcessor {
         return persistedBuilder;
     }
 
-    // 写入一批历史：按设备加锁并补齐写入状态后，在一条语句内写 device_data、device_data_storage_state、device_latest_value 与 device_data_ingest_state。
+    // 同设备的样本一起提交，提交后通知历史读取方；只有整批成功才由 Runtime 确认。
     static ruvia::task<void> persist(ruvia::web_worker_context& context, const std::vector<message::ParsedDeviceMessage>& messages);
 
   public:
@@ -224,13 +226,13 @@ class TelemetryProcessor {
     static ruvia::task<void> persistSnapshotDerived(ruvia::web_worker_context&, ruvia::db_transaction& transaction, std::string_view nodeId, std::string_view digest, std::string_view deviceId, const std::vector<message::ParsedDeviceMessage>& messages, bool replace = false, std::optional<std::int64_t> lowerBoundMs = std::nullopt);
 
   private:
-    static void appendStoragePolicy(ruvia::db_query_builder<service::device::entities::DeviceDataEntity>& persistedBuilder, std::span<const message::ParsedDeviceMessage> messages, bool authoritativeDerivedHistory);
+    static void appendStoragePolicy(ruvia::db_query_builder<service::device::entities::DeviceDataEntity>& persistedBuilder, HistoryMessages messages, bool authoritativeDerivedHistory);
 
     static void appendHistoryWrites(ruvia::db_query_builder<service::device::entities::DeviceDataEntity>& persistedBuilder, ruvia::db_write_query_builder<service::device::entities::DeviceDataAcquisitionEntity>& insertedAcqBuilder, ruvia::db_write_query_builder<service::device::entities::DeviceDataEntity>& insertedBuilder, ruvia::db_write_query_builder<persistence::DeviceDataStorageStateEntity>& storedAnchorsBuilder);
 
     static void appendLatestWrites(ruvia::db_query_builder<service::device::entities::DeviceDataEntity>& persistedBuilder, ruvia::db_write_query_builder<latest::persistence::DeviceLatestValueEntity>& latestValuesBuilder, ruvia::db_write_query_builder<persistence::DeviceDataIngestStateEntity>& stateUpdatedBuilder);
 
-    static ruvia::task<void> persistTransaction(ruvia::db_transaction& transaction, std::span<const message::ParsedDeviceMessage> messages, bool authoritativeDerivedHistory = false);
+    static ruvia::task<void> persistTransaction(ruvia::db_transaction& transaction, HistoryMessages messages, std::span<const std::string_view> deviceIds, bool authoritativeDerivedHistory = false);
 };
 
 [[nodiscard]] common::TelemetryPort projectionPort();

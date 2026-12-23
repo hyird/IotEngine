@@ -144,8 +144,10 @@ RUVIA_MODEL(UpdateDeviceGroupBody, RUVIA_OPTIONAL_FIELD(name, ruvia::model_strin
 
 RUVIA_MODEL(DeviceGroupItemDto, RUVIA_OPTIONAL_FIELD(id, ruvia::model_string), RUVIA_OPTIONAL_FIELD(name, ruvia::model_string), RUVIA_OPTIONAL_FIELD(parent_id, ruvia::model_string), RUVIA_OPTIONAL_FIELD(status, ruvia::model_string), RUVIA_OPTIONAL_FIELD(sort_order, std::int64_t), RUVIA_OPTIONAL_FIELD(remark, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("deviceCount", device_count, std::int64_t), RUVIA_OPTIONAL_FIELD(created_at, ruvia::model_string), RUVIA_OPTIONAL_FIELD(updated_at, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("can_share", canShare, bool));
 
-// page 与 pageSize 同时传入为分页查询，同时省略为按时间范围取全部记录；只传其一由 Service 拒绝。
-RUVIA_MODEL(DeviceHistoryQuery, RUVIA_REQUIRED_FIELD(startTime, ruvia::model_string, RUVIA_MIN_BYTES(1, "startTime 不能为空")), RUVIA_REQUIRED_FIELD(endTime, ruvia::model_string, RUVIA_MIN_BYTES(1, "endTime 不能为空")), RUVIA_OPTIONAL_FIELD(page, std::int64_t, RUVIA_MIN(1, "page 必须大于 0")), RUVIA_OPTIONAL_FIELD(pageSize, std::int64_t, RUVIA_MIN(1, "pageSize 必须在 1 - 100 之间"), RUVIA_MAX(100, "pageSize 必须在 1 - 100 之间")));
+// 省略分页参数时按范围取全部记录；续页可原样回传上页末行的 reportTime 和 id。
+struct DeviceHistoryQuery;
+void validateHistoryQuery(const DeviceHistoryQuery& query, ruvia::model_issue_sink& issues);
+RUVIA_MODEL(DeviceHistoryQuery, RUVIA_MODEL_VALIDATE(validateHistoryQuery), RUVIA_REQUIRED_FIELD(startTime, ruvia::model_string, RUVIA_MIN_BYTES(1, "startTime 不能为空")), RUVIA_REQUIRED_FIELD(endTime, ruvia::model_string, RUVIA_MIN_BYTES(1, "endTime 不能为空")), RUVIA_OPTIONAL_FIELD(page, std::int64_t, RUVIA_MIN(1, "page 必须大于 0")), RUVIA_OPTIONAL_FIELD(pageSize, std::int64_t, RUVIA_MIN(1, "pageSize 必须在 1 - 100 之间"), RUVIA_MAX(100, "pageSize 必须在 1 - 100 之间")), RUVIA_OPTIONAL_FIELD(cursorReportTime, ruvia::model_string), RUVIA_OPTIONAL_FIELD(cursorId, ruvia::model_string, RUVIA_UUID("cursorId 必须是 UUID")));
 
 RUVIA_MODEL(DeviceDebugPacketsResponse, RUVIA_OPTIONAL_FIELD(code, std::int64_t), RUVIA_OPTIONAL_FIELD(message, ruvia::model_string), RUVIA_OPTIONAL_FIELD(data, ruvia::model_boxed_array<service::debug::DebugAcquisitionDto>));
 RUVIA_MODEL(DeviceSharesResponse, RUVIA_OPTIONAL_FIELD(code, std::int64_t), RUVIA_OPTIONAL_FIELD(message, ruvia::model_string), RUVIA_OPTIONAL_FIELD(data, ruvia::model_boxed_array<DeviceShareItemDto>));

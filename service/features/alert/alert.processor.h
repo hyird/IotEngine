@@ -185,7 +185,13 @@ ruvia::task<void> removeOfflineDeadlines(
 }
 
 struct Activity final {
-    std::vector<bool> devices;
+    struct Device {
+        std::vector<const service::message::ParsedDeviceMessage*> samples;
+        bool active{ false };
+    };
+
+    // 借用本批消息。按设备 ID 排序以统一行锁顺序，设备内保留流顺序。
+    std::map<std::string_view, Device, std::less<>> devices;
     bool offlineRules{ false };
 };
 
@@ -197,17 +203,16 @@ ruvia::task<Activity> activity(
     if (messages.empty()) {
         co_return Activity{};
     }
-    std::map<std::string, std::vector<std::size_t>, std::less<>> positions;
-    for (std::size_t index = 0; index < messages.size(); ++index) {
-        positions[messages[index].deviceId].push_back(index);
+    Activity result;
+    for (const auto& message : messages) {
+        result.devices[message.deviceId].samples.push_back(&message);
     }
     for (int attempt = 0; attempt < 2; ++attempt) {
         auto pipeline = redis(context).pipeline();
         pipeline.exists(kReadyKey);
         pipeline.get(kOfflineRulesKey);
-        for (const auto& [deviceId, indexes] : positions) {
-            (void)indexes;
-            pipeline.sis_member(kRuleDevicesKey, deviceId);
+        for (const auto& device : result.devices) {
+            pipeline.sis_member(kRuleDevicesKey, device.first);
         }
         // GET 与可变数量的布尔结果混排，保持单次管线读取。
         const auto replies = co_await std::move(pipeline).exec();
@@ -216,17 +221,10 @@ ruvia::task<Activity> activity(
             co_await refresh(context);
             continue;
         }
-        Activity result;
-        result.devices.resize(messages.size(), false);
         result.offlineRules = replies[1].is_string() && replies[1].string() == "1";
         std::size_t replyIndex = 2;
-        for (const auto& [deviceId, indexes] : positions) {
-            (void)deviceId;
-            const bool active = replies[replyIndex].integer() != 0;
-            for (const auto index : indexes) {
-                result.devices[index] = active;
-            }
-            ++replyIndex;
+        for (auto& device : result.devices) {
+            device.second.active = replies[replyIndex++].integer() != 0;
         }
         co_return result;
     }
@@ -344,23 +342,14 @@ class AlertEvaluator final {
     using Type = ruvia::db_data_type;
 
   public:
-    // 消费 telemetry 告警复制流的一批条目（Dispatch 已规范化并修复 UTF-8，升级前的副本按需修复）：整批一次元数据读取与规则评估。
+    // 整批读取一次规则元数据；无规则设备合并推进输入，有规则设备按流顺序逐波评估。
     // 失败时整批不确认；重放由 alert_input_state.message_id 与 alert_evaluation_receipt 保证幂等。
     static ruvia::task<void> evaluateTelemetry(ruvia::web_worker_context& context, const std::vector<service::message::StreamMessage>& entries);
-
-    // 记录设备最新告警输入并返回本批样本前值；乱序或重放的样本不覆盖更新的输入。
-    template <typename Database>
-    static ruvia::task<std::vector<std::string>> recordInputBatch(
-        Database& database,
-        const std::vector<const service::message::ParsedDeviceMessage*>& values
-    );
 
     static ruvia::task<void> evaluateSamples(
         ruvia::web_worker_context& context,
         ruvia::db_transaction& transaction,
-        const std::vector<const service::message::ParsedDeviceMessage*>& messages,
-        const std::vector<std::string>& previousData,
-        const std::vector<bool>& active
+        const std::vector<const service::message::ParsedDeviceMessage*>& messages
     );
 
     static ruvia::task<void>
@@ -447,8 +436,7 @@ class AlertEvaluator final {
 
     static ruvia::db_query_builder<entities::AlertRuleEntity> telemetryEvaluationQuery(
         ruvia::db_transaction& transaction,
-        const std::vector<const service::message::ParsedDeviceMessage*>& messages,
-        const std::vector<std::string_view>& previousData
+        const std::vector<const service::message::ParsedDeviceMessage*>& messages
     );
 
     static void activeRules(auto& target) {

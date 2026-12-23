@@ -443,6 +443,8 @@ export interface DeviceHistoryRange {
 export interface DeviceHistoryQuery extends DeviceHistoryRange {
     page: number;
     pageSize: number;
+    cursorReportTime?: string;
+    cursorId?: string;
 }
 /** 历史表格列与曲线共用的点位元数据（名称、单位、可见性与展示精度） */
 export interface HistoryPointColumn {

@@ -367,13 +367,36 @@ try {
         totalPages: 1,
     });
     await request('GET', `${historyPath}&page=92233720368547760&pageSize=100`, undefined, 10002);
-    // Equal times order by UUID, and an acquisition UUID may recur at a different time.
     type HistoryRow = {
         id: string;
+        reportTime: string;
         values: Record<string, { value: number }>;
         rawPayloadHex: string[];
         functionCode: string | null;
     };
+    const after = ({ reportTime, id }: Pick<HistoryRow, 'reportTime' | 'id'>) =>
+        new URLSearchParams({ cursorReportTime: reportTime, cursorId: id }).toString();
+    const cursor = after(firstPage.list[1]);
+    const continuation = `${historyPath}&page=2&pageSize=2&${cursor}`;
+    assert.deepEqual(await request('GET', continuation), secondPage);
+    assert.deepEqual(
+        await request('GET', `${historyPath}&page=3&pageSize=2&${after(secondPage.list[0])}`),
+        { list: [], total: 3, page: 3, pageSize: 2, totalPages: 2 },
+        'the last row is a valid cursor even when no records follow'
+    );
+    await request('GET', continuation, undefined, 11004, null);
+    for (const invalid of [
+        cursor,
+        `page=1&pageSize=2&${cursor}`,
+        `page=2&pageSize=2&cursorId=${firstPage.list[1].id}`,
+        `page=2&pageSize=2&cursorReportTime=${encodeURIComponent(firstPage.list[1].reportTime)}`,
+        `page=2&pageSize=2&${after({ ...firstPage.list[1], id: 'bad' })}`,
+        `page=2&pageSize=2&${after({ ...firstPage.list[1], reportTime: 'now' })}`,
+        `page=2&pageSize=2&${after({ ...firstPage.list[1], reportTime: '2026-02-01T00:01:00.0000001Z' })}`,
+    ]) {
+        await request('GET', `${historyPath}&${invalid}`, undefined, 10001);
+    }
+    // Equal times order by UUID, and an acquisition UUID may recur at a different time.
     const [olderId, newerId] = [crypto.randomUUID(), crypto.randomUUID()].sort();
     await insertHistory(historyAt(11), { level: { value: 11, value_type: 'number' } }, olderId);
     await insertHistory(historyAt(11), {}, newerId);
@@ -401,6 +424,45 @@ try {
         lastPage.list.map((row: HistoryRow) => [row.id, row.values.level.value, row.rawPayloadHex]),
         [[olderId, 11, []]]
     );
+    assert.deepEqual(
+        await request('GET', `${tiedPath}&page=2&pageSize=2&${after(tiedPage.list[1])}`),
+        lastPage,
+        'a cursor inside an equal-time group must retain lower UUIDs'
+    );
+    await request('GET', `${tiedPath}&page=2&pageSize=2&${cursor}`, undefined, 18002);
+    await request(
+        'GET',
+        `${tiedPath}&page=2&pageSize=2&${after({ ...tiedPage.list[0], id: newerId })}`,
+        undefined,
+        18002
+    );
+    // One UUID occurs twice in a single millisecond; JS Date would discard the difference.
+    const left = '2026-02-01T00:13:00.123001Z';
+    const right = '2026-02-01T00:13:00.123002Z';
+    const microId = crypto.randomUUID();
+    await insertHistory(left, { level: { value: 1, value_type: 'number' } }, microId);
+    await insertHistory(right, { level: { value: 2, value_type: 'number' } }, microId);
+    const microPath = `/v1/devices/${device}/history?startTime=${encodeURIComponent(left)}&endTime=${encodeURIComponent(historyAt(14))}&pageSize=1`;
+    const microFirst = await request('GET', `${microPath}&page=1`);
+    assert.equal(microFirst.total, 2);
+    assert.equal(microFirst.list[0].reportTime, right);
+    assert.equal(microFirst.list[0].values.level.value, 2);
+    // An insert ahead of the cursor changes the exact count but must not shift the next row.
+    await insertHistory(historyAt(14), {});
+    const microNext = `${microPath}&page=2&${after(microFirst.list[0])}`;
+    const microSecond = await request('GET', microNext);
+    assert.deepEqual(
+        [microSecond.total, microSecond.totalPages, microSecond.page, microSecond.pageSize],
+        [3, 3, 2, 1]
+    );
+    assert.deepEqual(
+        microSecond.list.map((row: HistoryRow) => [row.id, row.reportTime, row.values.level.value]),
+        [[microId, left, 1]]
+    );
+    await db`DELETE FROM device_data WHERE device_id=${device} AND acquisition_id=${microId} AND report_time=${right}`;
+    await db`DELETE FROM device_data_acquisition WHERE device_id=${device} AND id=${microId} AND report_time=${right}`;
+    await request('GET', microNext, undefined, 18002);
+
     // A bad stored point is a server-side projection error, not a bad time range.
     await db`UPDATE device_data SET value_type='json', value_text='not-json', value_int=NULL, value_double=NULL
         WHERE device_id=${device} AND acquisition_id=${olderId} AND report_time=${historyAt(11)}`;
@@ -428,6 +490,10 @@ try {
                ${bulkStart}::timestamptz + n * interval '1 second', gen_random_uuid(), 'collector', ${bulkStart}::timestamptz + n * interval '1 second'
         FROM generate_series(1, 50001) AS n`;
     const bulkRange = `startTime=${encodeURIComponent(bulkStart.toISOString())}&endTime=${encodeURIComponent(new Date(bulkStart.getTime() + 86400000).toISOString())}`;
+    // This point cannot be projected. The range guard must run before point aggregation.
+    await db`INSERT INTO device_data(report_time,acquisition_id,device_id,point_id,link_id,connection_id,protocol,source,occurred_at,value_type,quality,value_text)
+        SELECT report_time,id,device_id,'invalid',link_id,connection_id,protocol,source,occurred_at,'json','good','not-json'
+        FROM device_data_acquisition WHERE device_id=${device} AND report_time=${bulkStart}::timestamptz + interval '1 hour'`;
     const overLimit = await fetch(`${apiBase}/v1/devices/${device}/history?${bulkRange}`, {
         headers: { Accept: 'application/json', Authorization: `Bearer ${token(admin)}` },
         signal: AbortSignal.timeout(15000),
@@ -453,12 +519,20 @@ try {
         ],
         [50001, 501, [bulkStart.getTime() + 1000]]
     );
+    const bulkPrevious = await request(
+        'GET',
+        `/v1/devices/${device}/history?${bulkRange}&page=500&pageSize=100`
+    );
+    const deepCursor = after(bulkPrevious.list.at(-1));
+    assert.deepEqual(
+        await request(
+            'GET',
+            `/v1/devices/${device}/history?${bulkRange}&page=501&pageSize=100&${deepCursor}`
+        ),
+        bulkLast
+    );
     await db`DELETE FROM device_data WHERE device_id=${device} AND report_time >= ${bulkStart}`;
-    await db`DELETE FROM device_data_acquisition WHERE device_id=${device} AND report_time >= ${bulkStart}`;
-    await db`INSERT INTO device_data_acquisition(id,device_id,link_id,protocol,report_time,connection_id,source,occurred_at)
-        SELECT gen_random_uuid(), ${device}::uuid, ${link}::uuid, 'Modbus',
-               ${bulkStart}::timestamptz + n * interval '1 second', gen_random_uuid(), 'collector', ${bulkStart}::timestamptz + n * interval '1 second'
-        FROM generate_series(1, 50000) AS n`;
+    await db`DELETE FROM device_data_acquisition WHERE device_id=${device} AND id=${bulkPage.list[0].id} AND report_time=${bulkPage.list[0].reportTime}`;
     const atLimit = await request('GET', `/v1/devices/${device}/history?${bulkRange}`);
     assert.deepEqual(
         [atLimit.total, atLimit.list.length, atLimit.pageSize],
@@ -587,6 +661,8 @@ try {
     await db`INSERT INTO sys_user_role(id,user_id,role_id) VALUES(${crypto.randomUUID()},${user},${role})`;
     await request('GET', `/v1/devices/${device}`, undefined, 18001, user);
     await request('GET', historyPath, undefined, 18001, user);
+    await request('GET', continuation, undefined, 18001, user);
+    await request('GET', microNext, undefined, 18001, user);
     const modbusApi = '/v1/modbus-server';
     const modbusPoints = `${modbusApi}/devices/${device}/points`;
     const modbusCommand = `${modbusApi}/devices/${device}/commands`;
@@ -628,6 +704,7 @@ try {
         3,
         'a view share grants unpaged history'
     );
+    assert.deepEqual(await request('GET', continuation, undefined, 0, user), secondPage);
     await redis.send('HSET', [
         `iot:v2:device:${device}:latest`,
         '_element_ids',
@@ -714,6 +791,7 @@ try {
         0
     );
     await request('GET', historyPath, undefined, 18001, user);
+    await request('GET', continuation, undefined, 18001, user);
     assert(
         !(await snapshot(shared, 'devices')).list.some((row: { id: string }) => row.id === device)
     );

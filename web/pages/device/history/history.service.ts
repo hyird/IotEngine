@@ -4,6 +4,9 @@ import * as api from '../device.api';
 import { deviceQueryKeys } from '../device.service';
 import type { Device } from '../device.types';
 
+const retryHistory = (failureCount: number, error: Error) =>
+    failureCount < 1 && !(error instanceof HttpRequestError && error.status < 500);
+
 export function useDeviceHistory(
     deviceId: string | undefined,
     query: Device.HistoryRecordQuery,
@@ -12,6 +15,7 @@ export function useDeviceHistory(
     return useQuery({
         queryKey: [...deviceQueryKeys.all, 'history', deviceId ?? '', query],
         queryFn: ({ signal }) => api.getDeviceHistory(deviceId as string, query, signal),
+        retry: retryHistory,
         enabled: Boolean(deviceId) && enabled,
         refetchOnWindowFocus: false,
     });
@@ -31,7 +35,6 @@ export function useDeviceHistoryRange(
         enabled: Boolean(deviceId) && enabled,
         refetchOnWindowFocus: false,
         gcTime: 0,
-        retry: (failureCount, error) =>
-            failureCount < 1 && !(error instanceof HttpRequestError && error.status < 500),
+        retry: retryHistory,
     });
 }

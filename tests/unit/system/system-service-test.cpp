@@ -347,6 +347,20 @@ void requireTextAndProcessValidation() {
         );
         const auto okConfig = service::config::ProcessConfig::fromEnv(base, true);
         require(okConfig.trustedProxies.size() == 2 && okConfig.secretKey.size() == 32, "valid ProcessConfig rejected");
+        for (const auto size : { 2U, 3U, 4U }) {
+            base.set("DB_POOL_SIZE_PER_WORKER", std::to_string(size));
+            require(ProcessConfig::fromEnv(base).databasePoolSize == size, "PostgreSQL worker budget was ignored");
+        }
+        for (const auto size : { "1", "5", "-1", "3x", "" }) {
+            base.set("DB_POOL_SIZE_PER_WORKER", size);
+            bool rejected = false;
+            try {
+                (void)ProcessConfig::fromEnv(base);
+            } catch (const std::invalid_argument&) {
+                rejected = true;
+            }
+            require(rejected, "invalid PostgreSQL worker budget was accepted");
+        }
     }
     {
         ruvia::env sameJwt;

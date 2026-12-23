@@ -118,14 +118,130 @@ async function publish(value: number, observedAt: number, messageId = crypto.ran
     return { messageId, fields };
 }
 
+const alertStream = 'iot:v3:telemetry:alerts';
+
+// Make the complete batch visible to the consumer at once, including replays.
+async function sendAlertBatch(...samples: string[][]) {
+    return (await redis.send('EVAL', [
+        `local width=tonumber(ARGV[1])
+         local ids={}
+         for i=2,#ARGV,width do
+             ids[#ids+1]=redis.call('XADD',KEYS[1],'*',unpack(ARGV,i,i+width-1))
+         end
+         redis.call('PUBLISH',KEYS[2],ids[#ids])
+         return ids`,
+        '2',
+        alertStream,
+        sharedChannel(redisUrl, `consumer:input:${alertStream}`),
+        String(samples[0].length),
+        ...samples.flat(),
+    ])) as string[];
+}
+
+async function acknowledged(ids: string[]) {
+    return (
+        ((await redis.send('XRANGE', [alertStream, ids[0], ids[ids.length - 1]])) as unknown[])
+            .length === 0
+    );
+}
+
+async function checkBatchedAlertInputs() {
+    const at = Date.now();
+    const [low, late, high, next] = Array.from({ length: 4 }, () => crypto.randomUUID()).sort();
+    const send = async (...samples: string[][]) => {
+        const ids = await sendAlertBatch(...samples);
+        await until(() => acknowledged(ids), 'alert input batch was not acknowledged');
+    };
+    const checkInput = async (id: string, message: string, current: number, previous: number) => {
+        const [row] =
+            await db`SELECT message_id, data, previous_data FROM alert_input_state WHERE device_id=${id}`;
+        assert.equal(row.message_id, message);
+        assert.equal(row.data.values[point].value, current);
+        assert.equal(row.previous_data.values[point].value, previous);
+    };
+    const burst = [
+        sampleFields(8, at - 1, crypto.randomUUID(), peerDevice),
+        sampleFields(20, at, low, peerDevice),
+        sampleFields(40, at, high, peerDevice),
+        sampleFields(90, at, late, peerDevice),
+        sampleFields(40, at, high, peerDevice),
+        sampleFields(30, at - 2, crypto.randomUUID(), peerDevice),
+    ];
+    // Observe committed row changes, not just the final cursor: no intermediate
+    // value should escape, and a full replay must not rewrite the row.
+    const audit = `alert_writes_${peerDevice.replaceAll('-', '')}`;
+    await db.unsafe(`CREATE TABLE ${audit}(message_id uuid NOT NULL)`);
+    try {
+        await db.unsafe(`CREATE FUNCTION ${audit}() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN INSERT INTO ${audit} VALUES (NEW.message_id); RETURN NEW; END $$`);
+        await db.unsafe(`CREATE TRIGGER ${audit} AFTER INSERT OR UPDATE ON alert_input_state
+            FOR EACH ROW WHEN (NEW.device_id = '${peerDevice}'::uuid) EXECUTE FUNCTION ${audit}()`);
+        await send(...burst);
+        await send(...burst);
+        await checkInput(peerDevice, high, 40, 20);
+        const writes = await db.unsafe(`SELECT message_id FROM ${audit}`);
+        assert.deepEqual(
+            writes.map((row) => row.message_id),
+            [high]
+        );
+    } finally {
+        await db.unsafe(`DROP TRIGGER IF EXISTS ${audit} ON alert_input_state`);
+        await db.unsafe(`DROP FUNCTION IF EXISTS ${audit}()`);
+        await db.unsafe(`DROP TABLE ${audit}`);
+    }
+
+    // The first candidate lost to the stored cursor, so only the second
+    // advanced it. The stored 40, not the late 90, is the real predecessor.
+    const latest = sampleFields(80, at, next, peerDevice);
+    await send(sampleFields(90, at, late, peerDevice), latest);
+    await checkInput(peerDevice, next, 80, 40);
+    assert.equal(
+        (await db`SELECT 1 FROM alert_evaluation_receipt WHERE device_id=${peerDevice}`).length,
+        0
+    );
+
+    const rate = await rule(
+        'batch-rate',
+        {
+            type: 'rate_of_change',
+            elementKey: point,
+            changeRate: 50,
+            changeDirection: 'rise',
+        },
+        peerDevice
+    );
+    const recovery = crypto.randomUUID();
+    const rise = crypto.randomUUID();
+    const idle = crypto.randomUUID();
+    // On activation replay 40 -> 80, recover at 85 and trigger again at 140.
+    // The other device still advances just once, with fresh in-batch history.
+    await send(
+        sampleFields(30, at - 2, crypto.randomUUID()),
+        latest,
+        sampleFields(60, at, crypto.randomUUID()),
+        sampleFields(85, at + 1, recovery, peerDevice),
+        sampleFields(50, at - 1, crypto.randomUUID()),
+        sampleFields(140, at + 2, rise, peerDevice),
+        sampleFields(80, at + 1, idle)
+    );
+    await checkInput(device, idle, 80, 60);
+    await checkInput(peerDevice, rise, 140, 85);
+    const receipts = await db`SELECT message_id FROM alert_evaluation_receipt
+        WHERE message_id IN (${next},${recovery},${rise},${idle})`;
+    assert.deepEqual(
+        new Set(receipts.map((row) => row.message_id)),
+        new Set([next, recovery, rise])
+    );
+    const records = await db`SELECT status FROM open_alert_record WHERE rule_id=${rate}`;
+    assert.deepEqual(records.map((row) => row.status).sort(), ['active', 'resolved']);
+    await request('DELETE', `/v1/alerts/rules/${rate}`);
+}
+
 async function checkAtomicAlertWave() {
-    const stream = 'iot:v3:telemetry:alerts';
     const group = 'iot-engine:telemetry-persistence:alerts';
     const peerMessage = crypto.randomUUID();
     const message = crypto.randomUUID();
     const at = Date.now();
-    await db`INSERT INTO device(id,name,link_id,protocol_config_id,protocol_params,created_by)
-        VALUES(${peerDevice},${`${prefix}-peer`},${link},${model},'{"device_code":"2","slave_id":2,"modbus_mode":"TCP"}'::jsonb,${admin})`;
     // One earlier device and 257 rules on the next one. Trigger only the
     // first and last rules so a failed tail could leak a real alert.
     const condition = { type: 'threshold', elementKey: point, operator: '>', value: 50 };
@@ -142,24 +258,7 @@ async function checkAtomicAlertWave() {
     ) SELECT (array_agg(id ORDER BY id))[1] AS first, (array_agg(id ORDER BY id))[257] AS last FROM inserted`;
     // The API refreshes the shared rule projection for both devices.
     const peerRule = await rule('peer', condition, peerDevice);
-    const sendWave = async () => {
-        const peer = sampleFields(61, at, peerMessage, peerDevice);
-        return (await redis.send('EVAL', [
-            `local split=tonumber(ARGV[1])+1
-             local a=redis.call('XADD',KEYS[1],'*',unpack(ARGV,2,split))
-             local b=redis.call('XADD',KEYS[1],'*',unpack(ARGV,split+1))
-             redis.call('PUBLISH',KEYS[2],b)
-             return {a,b}`,
-            '2',
-            stream,
-            sharedChannel(redisUrl, `consumer:input:${stream}`),
-            String(peer.length),
-            ...peer,
-            ...sampleFields(61, at, message),
-        ])) as string[];
-    };
-    const acknowledged = async (ids: string[]) =>
-        ((await redis.send('XRANGE', [stream, ids[0], ids[1]])) as unknown[]).length === 0;
+    const wave = [sampleFields(61, at, peerMessage, peerDevice), sampleFields(61, at, message)];
     const fault = `reject_alert_${message.replaceAll('-', '')}`;
     await db.unsafe(`CREATE FUNCTION ${fault}() RETURNS trigger LANGUAGE plpgsql AS $$
         BEGIN RAISE EXCEPTION 'injected final alert rule failure'; END $$`);
@@ -167,10 +266,10 @@ async function checkAtomicAlertWave() {
     try {
         await db.unsafe(`CREATE TRIGGER ${fault} BEFORE INSERT ON alert_rule_state
             FOR EACH ROW WHEN (NEW.rule_id = '${edges.last}'::uuid) EXECUTE FUNCTION ${fault}()`);
-        ids = await sendWave();
+        ids = await sendAlertBatch(...wave);
         await until(async () => {
             const pending = (await redis.send('XPENDING', [
-                stream,
+                alertStream,
                 group,
                 ids[1],
                 ids[1],
@@ -231,14 +330,14 @@ async function checkAtomicAlertWave() {
 
     // Replaying an already committed wave after resolution must not reopen it.
     const recovery = crypto.randomUUID();
-    await publishFixtureEvent(redis, stream, sampleFields(10, at + 1, recovery));
+    await publishFixtureEvent(redis, alertStream, sampleFields(10, at + 1, recovery));
     await until(
         async () =>
             (await db`SELECT 1 FROM alert_evaluation_receipt WHERE message_id=${recovery}`)
                 .length === 1,
         'cross-batch recovery did not commit'
     );
-    const replay = await sendWave();
+    const replay = await sendAlertBatch(...wave);
     await until(() => acknowledged(replay), 'cross-batch replay was not acknowledged');
     const resolved =
         await db`SELECT status FROM open_alert_record WHERE rule_id IN (${edges.first},${edges.last})`;
@@ -557,9 +656,12 @@ try {
         ids: [rate, bit, offline, batchOffline, ...applied.createdIds],
     });
     assert.equal((await request('GET', `/v1/alerts/rules?keyword=${prefix}`)).total, 0);
+    await db`INSERT INTO device(id,name,link_id,protocol_config_id,protocol_params,created_by)
+        VALUES(${peerDevice},${`${prefix}-peer`},${link},${model},'{"device_code":"2","slave_id":2,"modbus_mode":"TCP"}'::jsonb,${admin})`;
+    await checkBatchedAlertInputs();
     await checkAtomicAlertWave();
     console.log(
-        'PASS alert HTTP/SSE: rules/templates CRUD, trigger and acknowledgement pushes, shared records/stats SSE, pagination, thresholds, recovery, atomic multi-device replay and change storage'
+        'PASS alert HTTP/SSE: rules/templates CRUD, trigger and acknowledgement pushes, shared records/stats SSE, pagination, thresholds, recovery, batched input history, atomic multi-device replay and change storage'
     );
 } finally {
     for (const stream of streams) await stream.close();

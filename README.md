@@ -71,7 +71,7 @@ cmake -E copy_directory build/web build/Release/web
 | 分组 | 核心变量 | 说明 |
 | :--- | :--- | :--- |
 | 监听与 Worker | `HOST`、`PORT`、`SERVICE_WORKERS`、`COLLECTOR_WORKERS`、`HTTP_ACCESS_LOG` | 默认 `0.0.0.0:1102`；Worker 留空按 CPU 分配，显式配置范围 `1–64` |
-| 数据库与存储策略 | `DB_HOST`、`DB_PORT`、`DB_USERNAME`、`DB_PASSWORD`、`DB_DATABASE`、`DEVICE_DATA_*` | PostgreSQL / TimescaleDB 连接与 `device_data`、`device_data_acquisition` 双超表分块及压缩窗口 |
+| 数据库与存储策略 | `DB_HOST`、`DB_PORT`、`DB_USERNAME`、`DB_PASSWORD`、`DB_DATABASE`、`DB_POOL_SIZE_PER_WORKER`、`DEVICE_DATA_*` | 每个 Service Worker 的 PostgreSQL 连接数（默认 2，可设 2–4）与 `device_data`、`device_data_acquisition` 双超表分块及压缩窗口 |
 | Redis 与 Outbox | `REDIS_HOST`、`REDIS_PORT`、`REDIS_PASSWORD`、`OUTBOX_*` | Redis 连接、Transactional Outbox 告警阈值与回执保留天数 |
 | 认证、加密与初始化 | `JWT_SECRET`、`JWT_REFRESH_SECRET`、`JWT_EXPIRES_IN`、`JWT_REFRESH_EXPIRES_IN`、`IOT_SECRET_KEY`、`IOT_INITIAL_ADMIN_PASSWORD` | 生产环境必须替换不少于 32 字符随机密钥（JWT 默认有效期 `1h` / `30d`，`IOT_SECRET_KEY` 用于静态凭据 AEAD 加密）；`IOT_INITIAL_ADMIN_PASSWORD` 至少 12 个字符 |
 | 边缘与报文日志 | `EDGE_PLATFORM_ID`、`PACKET_LOG_DIRECTORY`、`PACKET_LOG_LEVEL` | 平台实例唯一 UUID（多实例禁复用）与异步报文日志级别 |

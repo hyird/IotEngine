@@ -259,8 +259,8 @@ void configureServer(
     const service::edge::config::Config& edge,
     const std::shared_ptr<ApplicationComponents>& components
 ) {
-    // 事务外查询自动流水化；显式事务独占连接，另一条可供同一 Worker 的其他操作使用。
-    process.database.pool_size_per_worker_ = 2;
+    // 只扩大业务池，启动迁移和初始化仍使用单连接。
+    process.database.pool_size_per_worker_ = process.databasePoolSize;
     if (process.accessLog) {
         app.set_callbacks(ruvia::http_server_callbacks{ .access_ = &logAccess });
     }
