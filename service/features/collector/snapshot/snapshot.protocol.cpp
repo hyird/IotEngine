@@ -17,7 +17,7 @@
 namespace service::collector::config {
 
 // 确定性的内容签名用于按需投影去重，不是安全散列。格式标识也参与签名，
-// 确保旧无序 Set 快照在启动投影时一次切换为有序 List，而不复用旧活动版本。
+// 确保启动投影不会复用缺少连接归属的设备目录。
 std::string signature(const RuntimeSnapshot& snapshot) {
     std::uint64_t value = 14695981039346656037ULL;
     const auto byte = [&value](std::uint8_t input) {
@@ -45,7 +45,7 @@ std::string signature(const RuntimeSnapshot& snapshot) {
         number(static_cast<std::uint64_t>(input));
     };
 
-    text("ordered-device-model-occurrences-v1");
+    text("routed-device-model-occurrences-v2");
     number(snapshot.links.size());
     for (const auto& link : snapshot.links) {
         text(link.id);

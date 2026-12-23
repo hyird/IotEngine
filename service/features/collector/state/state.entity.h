@@ -89,14 +89,39 @@ return {previous_worker, previous_connection, previous_instance}
 )lua";
 
     static constexpr std::string_view renewScript = R"lua(
-if redis.call('PTTL', KEYS[1]) <= 0 then return 0 end
-local route = redis.call('HMGET', KEYS[1], 'instance_id', 'worker_id', 'worker_instance_id', 'connection_id', 'session_epoch', 'link_id')
-for index = 1, 5 do if route[index] ~= ARGV[index] then return 0 end end
-if not route[6] or redis.call('GET', ARGV[7] .. route[6]) ~= ARGV[1] then return 0 end
-redis.call('PEXPIRE', KEYS[1], ARGV[6])
+local count, ttl = #KEYS - 1, tonumber(ARGV[4])
+if count < 1 or count > 128 or #ARGV ~= 5 + count * 3 or not ttl or ttl <= 0 or ttl > 15000 or ttl ~= math.floor(ttl) then
+  return redis.error_reply('invalid route renewal')
+end
+local kind = redis.call('TYPE', KEYS[1]).ok
+if kind ~= 'none' and kind ~= 'zset' then return redis.error_reply('invalid route deadline index') end
 local now = redis.call('TIME')
-redis.call('ZADD', KEYS[2], tonumber(now[1]) * 1000 + math.floor(tonumber(now[2]) / 1000) + tonumber(ARGV[6]), ARGV[8])
-return 1
+local expires = tonumber(now[1]) * 1000 + math.floor(tonumber(now[2]) / 1000) + ttl
+local results, owners, deadlines = {}, {}, {}
+for i = 1, count do
+  local key, arg = KEYS[i + 1], 3 * i + 3
+  results[i] = 0
+  if redis.call('PTTL', key) > 0 then
+    local route = redis.call('HMGET', key, 'instance_id', 'worker_id', 'worker_instance_id', 'connection_id', 'session_epoch', 'link_id')
+    local link = route[6]
+    if route[1] == ARGV[1] and route[2] == ARGV[2] and route[3] == ARGV[3] and route[4] == ARGV[arg] and route[5] == ARGV[arg+1] and link then
+      if owners[link] == nil then owners[link] = redis.call('GET', ARGV[5] .. link) == ARGV[1] end
+      if owners[link] then
+        results[i] = 1
+        deadlines[#deadlines+1] = expires
+        deadlines[#deadlines+1] = ARGV[arg+2]
+      end
+    end
+  end
+end
+-- No write until all routes and link owner keys have been checked.
+if #deadlines > 0 then
+  redis.call('ZADD', KEYS[1], unpack(deadlines))
+  for i = 1, count do
+    if results[i] == 1 then redis.call('PEXPIRE', KEYS[i+1], ttl) end
+  end
+end
+return results
 )lua";
 
     static constexpr std::string_view eraseScript = R"lua(

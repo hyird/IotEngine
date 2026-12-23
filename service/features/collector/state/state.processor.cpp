@@ -1,5 +1,7 @@
 #include "service/features/collector/state/state.processor.h"
 
+#include <algorithm>
+#include <span>
 #include <utility>
 
 #include "service/common/collector/collector.message.h"
@@ -106,21 +108,6 @@ ruvia::task<void> CollectorStateProcessor::markDeviceOffline(const ruvia::redis_
     }
 }
 
-ruvia::task<bool> CollectorStateProcessor::renewRoute(const ruvia::redis_executor& redis, std::string_view deviceId, std::string_view connectionId, std::uint64_t sessionEpoch, std::size_t workerIndex, std::string_view workerInstanceId, std::string_view instanceId) {
-    const auto key = message::collector::connectionKey(deviceId);
-    const auto worker = std::to_string(workerIndex);
-    const auto epoch = std::to_string(sessionEpoch);
-    const auto ttl = std::to_string(message::collector::kConnectionTtlMilliseconds);
-    const std::string_view keys[]{ key, message::collector::kConnectionDeadlinesKey };
-    const std::string_view args[]{ instanceId, worker, workerInstanceId, connectionId, epoch, ttl, message::collector::kLinkOwnerPrefix, deviceId };
-    static const ruvia::redis_script script{ CollectorDeviceRouteRecord::renewScript };
-    const auto reply = co_await redis.eval_script(script, keys, args);
-    if (reply.kind() != ruvia::redis_value::kind_type::integer) {
-        infra::redis::throwReplyError("renew device route", reply);
-    }
-    co_return reply.integer() == 1;
-}
-
 ruvia::task<void> CollectorStateProcessor::storeLinkEvent(const ruvia::redis_executor& redis, const message::StreamMessage& event, std::size_t workerIndex, std::string_view instanceId) {
     const auto record = CollectorLinkRecord::fromEvent(event, message::utcNowMilliseconds());
     const auto key =
@@ -202,27 +189,39 @@ ruvia::task<std::vector<bool>> CollectorStateProcessor::renewRoutesBatch(
     const auto ttl = std::to_string(message::collector::kConnectionTtlMilliseconds);
 
     static const ruvia::redis_script script{ CollectorDeviceRouteRecord::renewScript };
-    const auto replies = co_await infra::redis::evalShaPipeline(
-        redis,
-        script,
-        "renew device routes batch",
-        items.size(),
-        [&](auto& batch, std::string_view sha, std::size_t index) {
-            const auto& [connectionId, deviceId, epoch] = items[index];
-            const auto key = message::collector::connectionKey(deviceId);
-            const auto epochText = std::to_string(epoch);
-            const std::string_view keys[]{ key, message::collector::kConnectionDeadlinesKey };
-            const std::string_view args[]{ instanceId, worker, workerInstanceId, connectionId, epochText, ttl, message::collector::kLinkOwnerPrefix, deviceId };
-            batch.eval_sha(sha, keys, args);
-        }
-    );
+    constexpr std::size_t limit = 128;
+    const auto capacity = (std::min)(items.size(), limit);
     std::vector<bool> results;
-    results.reserve(replies.size());
-    for (const auto& reply : replies) {
-        if (reply.kind() != ruvia::redis_value::kind_type::integer) {
-            infra::redis::throwReplyError("renew device routes batch", reply);
+    results.reserve(items.size());
+    std::vector<std::string> storage;
+    storage.reserve(2 * capacity);
+    std::vector<std::string_view> keys{ message::collector::kConnectionDeadlinesKey };
+    std::vector<std::string_view> args{ instanceId, worker, workerInstanceId, ttl, message::collector::kLinkOwnerPrefix };
+    keys.reserve(1 + capacity);
+    args.reserve(5 + 3 * capacity);
+    auto remaining = std::span(items);
+    while (!remaining.empty()) {
+        const auto batch = remaining.first((std::min)(limit, remaining.size()));
+        keys.resize(1);
+        args.resize(5);
+        storage.clear();
+        for (const auto& [connectionId, deviceId, epoch] : batch) {
+            keys.emplace_back(storage.emplace_back(message::collector::connectionKey(deviceId)));
+            args.emplace_back(connectionId);
+            args.emplace_back(storage.emplace_back(std::to_string(epoch)));
+            args.emplace_back(deviceId);
         }
-        results.push_back(reply.integer() == 1);
+        const auto reply = co_await redis.eval_script(script, keys, args);
+        if (!reply.is_array() || reply.array().size() != batch.size()) {
+            infra::redis::throwReplyError("renew device routes", reply);
+        }
+        for (const auto& result : reply.array()) {
+            if (!result.is_integer()) {
+                infra::redis::throwReplyError("renew device route", result);
+            }
+            results.push_back(result.integer() == 1);
+        }
+        remaining = remaining.subspan(batch.size());
     }
     co_return results;
 }

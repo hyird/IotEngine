@@ -24,7 +24,7 @@ namespace service::collector {
 
 class SessionRuntime;
 
-// 保留完整期望配置和链路租约；实际启用的不可变快照只由协议引擎发布。
+// 保留本 Worker 的期望配置和链路租约；实际启用的不可变快照只由协议引擎发布。
 class SnapshotManager final {
   public:
     using Clock = std::chrono::steady_clock;

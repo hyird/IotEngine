@@ -229,7 +229,8 @@ Collector 的普通消费组读取使用 `xread_group()`，保留阻塞截止时
 ## 连接状态租约与升级
 
 Collector 的连接身份保存在 `iot:v3:device:connection:<deviceId>`，TTL 为 15 秒。
-所属 Worker 每 5 秒只为当前实际存活的连接续期，查询与命令路由读取均不续期。
+同一实例内，TCP Client 按链路和目标分配给一个 Collector Worker；同一网关的设备保持原顺序，跨实例建连前仍需认领目标。TCP Server 在各 Worker 保留接入配置。
+所属 Worker 错峰每 5 秒只为当前实际存活的连接续期，每批最多 128 条设备路由，查询与命令路由读取均不续期。
 续期和清理核对实例、Worker incarnation、连接及 session epoch；旧连接的迟到任务不能删除或复活新会话。
 连接到期索引使用 Redis 时钟和最早截止调度，实际到期后发布一次状态变化，供现有 SSE 更新页面。
 

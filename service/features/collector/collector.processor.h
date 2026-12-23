@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -25,6 +26,6 @@ ruvia::task<std::optional<std::string>> project(const ruvia::redis_executor& red
 
 ruvia::task<std::string> activeVersion(const ruvia::redis_executor& redis);
 
-ruvia::task<RuntimeSnapshot> load(const ruvia::redis_executor& redis, std::string version);
+ruvia::task<RuntimeSnapshot> load(const ruvia::redis_executor& redis, std::string version, std::size_t workerIndex, std::size_t workerCount);
 
 } // namespace service::collector::config

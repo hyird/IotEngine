@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
+#include <functional>
 #include <initializer_list>
 #include <optional>
 #include <span>
@@ -93,6 +95,15 @@ class SnapshotWriter final {
 
     void push(std::string_view key, std::string_view id) {
         pipeline_->rpush(key, id);
+        remember(key);
+    }
+
+    // 按原顺序发布设备与连接归属，不把实例的 Worker 数量写入共享快照。
+    void binding(std::string_view key, const DeviceDefinition& device) {
+        const bool client = device.linkMode == "TCP Client";
+        const std::string_view args[]{ "RPUSH", key, device.id, client ? std::string_view(device.linkId) : std::string_view{}, client ? std::string_view(device.targetId) : std::string_view{} };
+        pipeline_->command(args);
+        hasMultiPush_ = true;
         remember(key);
     }
 
@@ -263,7 +274,7 @@ ruvia::task<std::optional<std::string>> project(const ruvia::redis_executor& red
 
     for (const auto& device : snapshot.devices) {
         const auto key = deviceKey(version, device.id);
-        writer.push(devicesKey, device.id);
+        writer.binding(devicesKey, device);
         writer.hash(
             key,
             { { "id", device.id },
@@ -348,16 +359,25 @@ ruvia::task<std::string> activeVersion(const ruvia::redis_executor& redis) {
     co_return std::move(*version);
 }
 
-ruvia::task<RuntimeSnapshot> load(const ruvia::redis_executor& redis, std::string version) {
+ruvia::task<RuntimeSnapshot> load(const ruvia::redis_executor& redis, std::string version, std::size_t workerIndex, std::size_t workerCount) {
+    // 只在同一进程生命周期内分配主动连接。跨实例排他仍由链路和目标租约保证。
+    const auto assigned = [workerIndex, workerCount](std::string_view link, std::string_view target) {
+        const std::hash<std::string_view> hash;
+        return (std::rotl(hash(link), 13) ^ hash(target)) % workerCount == workerIndex;
+    };
     RuntimeSnapshot snapshot;
     using Ids = std::vector<std::string>;
     using Hash = std::vector<ruvia::redis_key_value>;
     const auto snapshotPrefix = prefix(version);
-    auto [linkIds, deviceIds] = co_await redis.pipeline()
-                                    .smembers(snapshotPrefix + ":links")
-                                    .lrange(snapshotPrefix + ":devices", 0, -1)
-                                    .exec_as<Ids, Ids>();
-    if (linkIds.empty() && deviceIds.empty()) {
+    auto [linkIds, bindings] = co_await redis.pipeline()
+                                   .smembers(snapshotPrefix + ":links")
+                                   .lrange(snapshotPrefix + ":devices", 0, -1)
+                                   .exec_as<Ids, Ids>();
+    constexpr std::size_t bindingSize = 3;
+    if (bindings.size() % bindingSize != 0 || (linkIds.empty() && !bindings.empty())) {
+        throw std::runtime_error("invalid device directory in runtime snapshot");
+    }
+    if (linkIds.empty()) {
         co_return snapshot;
     }
     std::ranges::sort(linkIds);
@@ -369,11 +389,6 @@ ruvia::task<RuntimeSnapshot> load(const ruvia::redis_executor& redis, std::strin
         hashes.hget_all(key);
         children.smembers(key + ":targets");
     }
-    for (const auto& id : deviceIds) {
-        const auto key = deviceKey(version, id);
-        hashes.hget_all(key);
-        children.lrange(key + ":elements", 0, -1);
-    }
     auto records = co_await std::move(hashes).exec_each<Hash>();
     auto childIds = co_await std::move(children).exec_each<Ids>();
     auto targets = redis.pipeline();
@@ -382,11 +397,20 @@ ruvia::task<RuntimeSnapshot> load(const ruvia::redis_executor& redis, std::strin
     for (std::size_t index = 0; index < linkIds.size(); ++index) {
         auto link = SnapshotCodec::link(hashFields(std::move(records[index])));
         auto& ids = childIds[index];
+        if (workerCount > 1 && link.mode == "TCP Client") {
+            const bool unconfigured = ids.empty();
+            std::erase_if(ids, [&](const auto& id) {
+                return !assigned(link.id, id);
+            });
+            if (ids.empty() && (!unconfigured || !assigned(link.id, {}))) {
+                continue;
+            }
+        }
         std::ranges::sort(ids);
         link.targets.reserve(ids.size());
         for (const auto& id : ids) {
             targets.hget_all(targetKey(version, link.id, id));
-            targetLinks.push_back(index);
+            targetLinks.push_back(snapshot.links.size());
         }
         snapshot.links.push_back(std::move(link));
     }
@@ -397,6 +421,26 @@ ruvia::task<RuntimeSnapshot> load(const ruvia::redis_executor& redis, std::strin
         }
     }
 
+    // 所有 Worker 仅读一次目录。未分配的目标不加载设备 Hash、协议模型或点表。
+    std::vector<std::size_t> positions;
+    auto devices = redis.pipeline();
+    auto points = redis.pipeline();
+    for (std::size_t i = 0; i < bindings.size(); i += bindingSize) {
+        if (!bindings[i + 1].empty() && !assigned(bindings[i + 1], bindings[i + 2])) {
+            continue;
+        }
+        positions.push_back(i);
+        const auto key = deviceKey(version, bindings[i]);
+        devices.hget_all(key);
+        points.lrange(key + ":elements", 0, -1);
+    }
+    if (positions.empty()) {
+        snapshot.buildIndexes();
+        co_return snapshot;
+    }
+    auto deviceRecords = co_await std::move(devices).exec_each<Hash>();
+    auto elementIds = co_await std::move(points).exec_each<Ids>();
+
     constexpr std::size_t elementBatchSize = 512;
     const auto fieldCount = ElementDefinition::kFieldNames.size();
     std::vector<message::StreamField> fields;
@@ -404,25 +448,30 @@ ruvia::task<RuntimeSnapshot> load(const ruvia::redis_executor& redis, std::strin
     for (const auto name : ElementDefinition::kFieldNames) {
         fields.push_back({ std::string(name), {} });
     }
-    snapshot.devices.reserve(deviceIds.size());
+    snapshot.devices.reserve(positions.size());
     std::size_t deviceIndex = 0;
     std::size_t ordinal = 0;
-    while (deviceIndex < deviceIds.size()) {
+    while (deviceIndex < positions.size()) {
         auto elements = redis.pipeline();
         std::array<std::size_t, elementBatchSize> owners;
         std::size_t count = 0;
-        while (deviceIndex < deviceIds.size() && count < elementBatchSize) {
-            const auto index = linkIds.size() + deviceIndex;
-            const auto& ids = childIds[index];
+        while (deviceIndex < positions.size() && count < elementBatchSize) {
+            const auto position = positions[deviceIndex];
+            const auto& ids = elementIds[deviceIndex];
             if (ordinal == 0) {
-                auto& device = snapshot.devices.emplace_back(SnapshotCodec::device(hashFields(std::move(records[index]))));
+                auto& device = snapshot.devices.emplace_back(SnapshotCodec::device(hashFields(std::move(deviceRecords[deviceIndex]))));
+                const bool client = device.linkMode == "TCP Client";
+                if (device.id != bindings[position] || client != !bindings[position + 1].empty() ||
+                    (client && (device.linkId != bindings[position + 1] || device.targetId != bindings[position + 2]))) {
+                    throw std::runtime_error("inconsistent device binding in runtime snapshot");
+                }
                 device.elements.reserve(ids.size());
             }
             for (; ordinal < ids.size() && count < elementBatchSize; ++ordinal) {
                 const auto names = elementFieldNames(ordinal);
                 std::array<std::string_view, fieldCount> views;
                 std::ranges::copy(names, views.begin());
-                elements.hmget(elementKey(version, deviceIds[deviceIndex], ids[ordinal]), views);
+                elements.hmget(elementKey(version, bindings[position], ids[ordinal]), views);
                 owners[count++] = deviceIndex;
             }
             if (ordinal == ids.size()) {

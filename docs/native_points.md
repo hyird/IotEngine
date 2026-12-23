@@ -151,7 +151,9 @@ Live View 按 pointId 聚合，位置取首次出现，配置元数据按函数�
 
 Edge 配置 SHA 由投影统一后的默认值、按 link/id 排列的设备、按配置数组排列的函数/点位及跟随设备输出的元素共同决定。SHA 算法、Protobuf 字段号、确定性序列化和 revision 参与计算的规则不变。相同 revision 和相同投影的重放字节/SHA 必须一致；不同 revision 的 SHA 不能当作纯配置内容哈希比较。
 
-Collector 内部版本化 Redis 快照的 `:devices`、`:elements` 从 Set 改为 List；同一现有 element Hash 的字段增加 occurrence ordinal 前缀（例如 `0:id`、`3:function_code`），Redis key 字符串不变。`ordered-device-model-occurrences-v1` 参与内容签名，确保旧 Set / 无 ordinal Hash 版本绝不被复用；这属于同一次已批准配置重载内的内部格式变更。相同内容后续继续去重。共享 Redis 的所有旧进程停止后统一切换，各新进程必须在启动 Collector 前完成初始化认领与新快照投影；不支持新旧二进制混跑或把 active 指针恢复到旧格式。投影全部写完才切换 active，失败前旧指针保持不动且新 Collector 不启动；已完成的旧版本只按原 grace 窗口清理，不是读取回退来源。旧二进制回退需要恢复同次数据库/Redis 备份或在旧进程接入前重新生成旧格式快照，不能只切换二进制。
+Collector 版本化 Redis 快照中，`:devices` 按原顺序保存设备 ID、主动连接链路 ID、目标 ID 三元组；被动接入的后两项为空。各实例按自己的 Worker 数量分配主动连接，不在目录中固化 Worker 编号。`:elements` 保留原顺序，同一 element Hash 的字段带 occurrence ordinal 前缀（例如 `0:id`、`3:function_code`）。格式标识 `routed-device-model-occurrences-v2` 参与内容签名，启动时重建旧格式快照，相同内容后续去重。
+
+共享 Redis 的旧进程须全部停止后统一切换。新进程在启动 Collector 前完成初始化认领和投影，全部写完才切换 active，失败时旧指针不变且新 Collector 不启动。旧版本仅按宽限期清理，不作为读取回退来源。禁止新旧二进制混跑；回退时恢复同次数据库和 Redis 备份，或在接入前重新生成旧格式快照。
 
 证据边界：可复核来源为本仓库协议解码器、Protobuf、接口校验和行为测试；边缘固件源码不在本仓库，本文不宣称已完成固件侧源码核对或实机刷机验收，保留现有 `0.3.70` 线协议和兼容路径，不从仓库外未核实实现推断新能力。
 

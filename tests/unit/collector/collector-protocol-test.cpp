@@ -2796,6 +2796,27 @@ void testCollectorLeaseBatches() {
         const auto renewed = co_await CollectorStateProcessor::renewRoutesBatch(redis, routes, 3, "a", instance);
         const auto routeTtl = (co_await redis.pttl(route)).remaining();
         require(renewed == std::vector<bool>{ true, false } && routeTtl && *routeTtl > std::chrono::seconds(10) && (co_await redis.zscore(keys::kConnectionDeadlinesKey, "device")).has_value(), "route renewal lost the deadline or confused current and stale epochs");
+
+        auto many = routes;
+        many.resize(256, { "conn", "absent", 7 });
+        many.emplace_back("conn", "device", 7);
+        const auto statuses = co_await CollectorStateProcessor::renewRoutesBatch(redis, many, 3, "a", instance);
+        require(statuses.size() == many.size() && statuses.front() && statuses.back() && std::count(statuses.begin(), statuses.end(), true) == 2, "route status order changed across renewal batches");
+
+        (void)co_await redis.pexpire(route, std::chrono::seconds(5));
+        const auto badKey = keys::connectionKey("bad");
+        (void)co_await redis.set(badKey, "not a route");
+        (void)co_await redis.pexpire(badKey, std::chrono::seconds(5));
+        auto invalid = routes;
+        invalid.emplace_back("conn", "bad", 7);
+        bool rejected = false;
+        try {
+            (void)co_await CollectorStateProcessor::renewRoutesBatch(redis, invalid, 3, "a", instance);
+        } catch (const ruvia::redis_error&) {
+            rejected = true;
+        }
+        const auto unchanged = (co_await redis.pttl(route)).remaining();
+        require(rejected && unchanged && *unchanged <= std::chrono::seconds(5), "malformed route partially extended its batch");
     });
 }
 
@@ -2848,7 +2869,7 @@ void testRuntimeProjectionRefreshesPreviousGrace() {
         require(co_await redis.exists(config::metadataKey(current)), "retirement using a stale pointer erased the active generation");
         const auto refreshed = co_await redis.zscore(projection::kRuntimeVersionsKey, previous);
         require(current != previous && refreshed && *refreshed > 0 && co_await config::activeVersion(redis) == current, "runtime projection did not restart the previous snapshot grace window");
-        const auto loaded = co_await config::load(redis, previous);
+        const auto loaded = co_await config::load(redis, previous, 0, 1);
         require(loaded.links.size() == 1 && loaded.links.front().name.empty() && loaded.links.front().targets == snapshot.links.front().targets && loaded.devices == snapshot.devices, "previous snapshot lost its targets, devices or ordered element occurrences");
         const auto pointsKey = projection::realtimeDevicePointsKey(previous, device.id);
         const auto points = co_await redis.lrange(pointsKey, 0, -1);
@@ -2861,11 +2882,68 @@ void testRuntimeProjectionRefreshesPreviousGrace() {
         (void)co_await redis.hdel(config::elementKey(current, device.id, "point"), "1:name");
         bool rejected = false;
         try {
-            (void)co_await config::load(redis, current);
+            (void)co_await config::load(redis, current, 0, 1);
         } catch (const std::runtime_error&) {
             rejected = true;
         }
         require(rejected, "runtime snapshot accepted a missing field in an ordered element");
+    });
+}
+
+void testRuntimeClientAssignment() {
+    runRedisTest([](const ruvia::redis_executor& redis) -> ruvia::task<void> {
+        service::common::UuidV7State uuidState;
+        collector::RuntimeSnapshot source;
+        source.links.push_back({ .id = "client", .mode = "TCP Client" });
+        for (int i = 0; i < 64; ++i) {
+            const auto target = std::to_string(i);
+            source.links.front().targets.push_back({ .id = target, .port = 502, .status = "enabled" });
+            for (const auto suffix : { "-b", "-a" }) {
+                source.devices.push_back({ .id = target + suffix, .linkId = "client", .linkMode = "TCP Client", .targetId = target, .elements = { { .id = "value", .name = target } } });
+            }
+        }
+        source.links.push_back({ .id = "server", .mode = "TCP Server" });
+        source.devices.push_back({ .id = "passive", .linkId = "server", .linkMode = "TCP Server" });
+        const auto version = co_await publishRuntime(redis, source, uuidState);
+        std::set<std::string> owners;
+        for (std::size_t worker = 0; worker < 4; ++worker) {
+            const auto local = co_await collector::config::load(redis, version, worker, 4);
+            require(local.findLink("server") && local.findDevice("passive"), "passive devices no longer follow the accepting Worker");
+            const auto* client = local.findLink("client");
+            require(client && !client->targets.empty() && local.devices.size() == 2 * client->targets.size() + 1, "active gateway assignment lost devices or replicated unrelated models");
+            for (const auto& target : client->targets) {
+                require(owners.insert(target.id).second, "multiple Workers can claim the same gateway");
+                const auto* first = local.findDevice(target.id + "-b");
+                const auto* second = local.findDevice(target.id + "-a");
+                require(first && second && first + 1 == second && first->elements.size() == 1 && first->elements.front().name == target.id, "target devices were separated, reordered or mapped to the wrong point");
+            }
+        }
+        require(owners.size() == source.links.front().targets.size(), "a gateway was never assigned");
+
+        source.links.resize(1);
+        source.links.front().targets.resize(1);
+        source.devices.resize(2);
+        const auto reduced = co_await publishRuntime(redis, source, uuidState);
+        std::size_t assigned = 0;
+        for (std::size_t worker = 0; worker < 4; ++worker) {
+            const auto local = co_await collector::config::load(redis, reduced, worker, 4);
+            if (local.links.empty()) {
+                require(local.devices.empty(), "unassigned Worker retained the removed gateway's devices");
+            } else {
+                ++assigned;
+                require(local.links == source.links && local.devices.size() == 2, "a single gateway was split after reload");
+            }
+        }
+        require(assigned == 1, "a single gateway must have one initiator after reload");
+        const auto directory = std::string(service::message::projection::kRuntimeVersionPrefix) + reduced + ":devices";
+        (void)co_await redis.command<void>("LSET", directory, "2", "another-target");
+        bool rejected = false;
+        try {
+            (void)co_await collector::config::load(redis, reduced, 0, 1);
+        } catch (const std::runtime_error&) {
+            rejected = true;
+        }
+        require(rejected, "a corrupt directory bound a device to the wrong gateway");
     });
 }
 
@@ -4476,6 +4554,7 @@ int main() {
         run("collector lease batches", testCollectorLeaseBatches);
         run("runtime projection Redis errors", testRuntimeProjectionRejectsRedisErrors);
         run("runtime projection previous grace", testRuntimeProjectionRefreshesPreviousGrace);
+        run("runtime client assignment", testRuntimeClientAssignment);
         run("runtime element ordering contract", testRuntimeElementOrderingContract);
         run("realtime projection contract", testRealtimeProjectionContract);
         run("BOOL point value contract", testBooleanPointValueContract);

@@ -545,12 +545,19 @@ async function assertCollector(version: string, present: (fixture: Fixture) => b
                 a.collectorLink.localeCompare(b.collectorLink) ||
                 a.collector.localeCompare(b.collector)
         )
-        .map((fixture) => fixture.collector);
-    const actualDevices = await list(`${prefix(version)}:devices`);
+        .map(({ collector, collectorLink, protocol, target }) =>
+            protocol === 'SL651' ? [collector, '', ''] : [collector, collectorLink, target]
+        );
+    const directory = await list(`${prefix(version)}:devices`);
+    assert.equal(directory.length % 3, 0, 'incomplete Collector binding');
+    const actualDevices: string[][] = [];
+    for (let i = 0; i < directory.length; i += 3) {
+        if (deviceIds.includes(directory[i])) actualDevices.push(directory.slice(i, i + 3));
+    }
     assert.deepEqual(
-        actualDevices.filter((id) => deviceIds.includes(id)),
+        actualDevices,
         expectedDevices,
-        'Collector device order must follow link_id,id, not fixture insertion order'
+        'Collector bindings must follow link_id,id and identify the active connection target'
     );
     for (const fixture of fixtures) {
         const key = deviceKey(version, fixture.collector);

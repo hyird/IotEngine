@@ -280,6 +280,11 @@ ruvia::task<void> verifyRouteIdentity(const ruvia::redis_executor& redis) {
     const auto route = service::message::collector::connectionKey(device);
     const auto owner = service::message::collector::linkOwnerKey(link);
     constexpr auto instance = kInstanceId;
+    const auto renew = [&redis, device](std::string_view connection, std::uint64_t epoch, std::size_t index, std::string_view worker, std::string_view process = kInstanceId) -> ruvia::task<bool> {
+        const std::vector<std::tuple<std::string, std::string, std::uint64_t>> routes{ { std::string(connection), std::string(device), epoch } };
+        const auto results = co_await CollectorStateProcessor::renewRoutesBatch(redis, routes, index, worker, process);
+        co_return results.at(0);
+    };
     const auto channel = service::message::live::channel(kChannels, service::message::live::topic::kDeviceState);
     auto subscription = redis.subscription();
     co_await subscribe(subscription, channel);
@@ -296,7 +301,7 @@ ruvia::task<void> verifyRouteIdentity(const ruvia::redis_executor& redis) {
     const auto ttl = integer(co_await command(redis, { "PTTL", route }));
     require(ttl > 0 && ttl <= service::message::collector::kConnectionTtlMilliseconds, "connection route did not receive its bounded lease");
     (void)co_await command(redis, { "PEXPIRE", route, "500" });
-    require(co_await CollectorStateProcessor::renewRoute(redis, device, "connection-a", 11, 3, "worker-a", kInstanceId), "current connection could not renew its lease");
+    require(co_await renew("connection-a", 11, 3, "worker-a"), "current connection could not renew its lease");
     require(integer(co_await command(redis, { "PTTL", route })) > 10000, "successful renewal did not restore the route TTL");
     (void)co_await CollectorStateProcessor::bindRoute(redis, kChannels, action, 12, 3, "worker-b", std::string(link), kInstanceId);
     co_await expectQuiet(redis, subscription, channel);
@@ -304,14 +309,12 @@ ruvia::task<void> verifyRouteIdentity(const ruvia::redis_executor& redis) {
              std::tuple<std::uint64_t, std::size_t, std::string_view>{ 11, 3, "worker-b" },
              { 12, 4, "worker-b" },
              { 12, 3, "worker-a" } }) {
-        require(!(co_await CollectorStateProcessor::renewRoute(redis, device, "connection-a", epoch, workerIndex, incarnation, kInstanceId)), "stale identity renewed a replacement connection");
+        require(!(co_await renew("connection-a", epoch, workerIndex, incarnation)), "stale identity renewed a replacement connection");
         co_await CollectorStateProcessor::markDeviceOffline(redis, kChannels, device, "connection-a", epoch, workerIndex, incarnation, kInstanceId);
     }
-    require(!(co_await CollectorStateProcessor::renewRoute(redis, device, "old-connection", 12, 3, "worker-b", kInstanceId)), "old connection renewed a replacement connection");
+    require(!(co_await renew("old-connection", 12, 3, "worker-b")), "old connection renewed a replacement connection");
     co_await CollectorStateProcessor::markDeviceOffline(redis, kChannels, device, "old-connection", 12, 3, "worker-b", kInstanceId);
-    const std::string_view keys[]{ route, service::message::collector::kConnectionDeadlinesKey };
-    const std::string_view arguments[]{ "retired-instance", "3", "worker-b", "connection-a", "12", "15000", service::message::collector::kLinkOwnerPrefix, device };
-    require(integer(co_await redis.eval(service::collector::CollectorDeviceRouteRecord::renewScript, keys, arguments)) == 0, "foreign process renewed a live route");
+    require(!(co_await renew("connection-a", 12, 3, "worker-b", "retired-instance")), "foreign process renewed a live route");
     const std::string_view eraseKeys[]{ route, channel, service::message::collector::kConnectionDeadlinesKey };
     const std::string_view eraseArguments[]{ "retired-instance", "3", "worker-b", "connection-a", "12", device };
     require(integer(co_await redis.eval(service::collector::CollectorDeviceRouteRecord::eraseScript, eraseKeys, eraseArguments)) == 0, "foreign process erased a live route");
@@ -324,7 +327,7 @@ ruvia::task<void> verifyRouteIdentity(const ruvia::redis_executor& redis) {
     require((co_await field(redis, route, "session_epoch")) == "12" && (co_await field(redis, route, "worker_instance_id")) == "worker-b" && staleBindRejected, "late bind or cleanup replaced the new epoch");
     co_await expectQuiet(redis, subscription, channel);
     (void)co_await command(redis, { "SET", owner, "replacement-process", "PX", "60000" });
-    require(!(co_await CollectorStateProcessor::renewRoute(redis, device, "connection-a", 12, 3, "worker-b", kInstanceId)), "lost link owner continued to renew the route");
+    require(!(co_await renew("connection-a", 12, 3, "worker-b")), "lost link owner continued to renew the route");
     bool rejected = false;
     try {
         (void)co_await CollectorStateProcessor::bindRoute(redis, kChannels, action, 13, 3, "worker-b", std::string(link), kInstanceId);
@@ -340,7 +343,7 @@ ruvia::task<void> verifyRouteIdentity(const ruvia::redis_executor& redis) {
     co_await expectQuiet(redis, subscription, channel);
     co_await CollectorStateProcessor::markDeviceOffline(redis, kChannels, device, "connection-a", 12, 3, "worker-b", kInstanceId);
     co_await expectQuiet(redis, subscription, channel);
-    require(!(co_await CollectorStateProcessor::renewRoute(redis, device, "connection-a", 12, 3, "worker-b", kInstanceId)), "disconnected connection was revived by renewal");
+    require(!(co_await renew("connection-a", 12, 3, "worker-b")), "disconnected connection was revived by renewal");
 }
 
 struct PeerExpiryState final {
