@@ -20,7 +20,7 @@ namespace service::collector {
 // 本地从发起请求起最多使用 12 秒，不把慢响应算作新的可用时间。
 class TargetLeaseManager final {
   public:
-    using Revoked = std::function<void(std::string_view, std::string)>;
+    using Revoked = std::function<void(const ClientTargetKey&, std::string_view, std::string)>;
     TargetLeaseManager(ruvia::redis_executor redis, const common::WorkerIdentity& identity, DeadlineScheduler& scheduler, ruvia::task_group& scope, Revoked revoked);
     TargetLeaseManager(const TargetLeaseManager&) = delete;
     TargetLeaseManager& operator=(const TargetLeaseManager&) = delete;

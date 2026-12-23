@@ -2483,9 +2483,9 @@ void testCollectorRuntimeOwners() {
         collector::DeadlineScheduler scheduler(loop);
         ruvia::task_group scope(worker);
         std::vector<std::string> revoked;
-        collector::TargetLeaseManager leases(redis, identity, scheduler, scope, [&](std::string_view id, std::string reason) {
-            revoked.emplace_back(std::string(id) + ":" + reason);
-            leases.release({ "link", "lost" }, std::string(id));
+        collector::TargetLeaseManager leases(redis, identity, scheduler, scope, [&](const collector::ClientTargetKey& target, std::string_view id, std::string reason) {
+            revoked.emplace_back(target.first + "/" + target.second + ":" + std::string(id) + ":" + reason);
+            leases.release(target, std::string(id));
         });
         int acquired = 0;
         const auto completed = [&](bool success) {
@@ -2500,7 +2500,7 @@ void testCollectorRuntimeOwners() {
         const auto held = service::message::collector::targetOwnerKey("link", "held");
         (void)co_await redis.set(lost, "replacement");
         co_await leases.renew();
-        require(revoked == std::vector<std::string>{ "old:target_ownership_lost" } && scheduler.size() == 2, "lost renewal kept the old deadline or revoked another target");
+        require(revoked == std::vector<std::string>{ "link/lost:old:target_ownership_lost" } && scheduler.size() == 2, "lost renewal kept the old deadline or revoked another target");
         leases.stop();
         bool rejected = false;
         leases.request({ "link", "late" }, "late", [&](bool success) {
@@ -2769,21 +2769,41 @@ void testCollectorLeaseBatches() {
         const auto second = collector::CollectorLinkRecord::key("two", 3, instance);
         (void)co_await redis.hset(first, "worker_instance_id", "a", "state", "connected");
         (void)co_await redis.pexpire(first, std::chrono::seconds(2));
-        const std::vector<service::message::StreamMessage> events{
-            { {}, { { "link_id", "one" }, { "worker_instance_id", "a" }, { "state", "replaced" } } },
-            { {}, { { "link_id", "two" }, { "worker_instance_id", "b" }, { "state", "listening" } } }
+        const std::array snapshots{
+            collector::CollectorLinkRecord::fromState({ .linkId = "one", .workerIndex = 3, .state = "replaced" }, instance),
+            collector::CollectorLinkRecord::fromState({ .linkId = "two", .workerIndex = 3, .state = "listening" }, instance)
         };
-        co_await CollectorStateProcessor::retainLinkSnapshotsBatch(redis, events, 3, instance);
+        co_await CollectorStateProcessor::writeLinkSnapshots(redis, snapshots, "a", collector::LinkWrite::Retain);
         const auto ttl = (co_await redis.pttl(first)).remaining();
-        require(ttl && *ttl > std::chrono::seconds(10) && co_await redis.hget(first, "state") == "connected" && co_await redis.hget(second, "worker_instance_id") == "b" && co_await redis.hget(second, "state") == "listening", "batched heartbeat lost short owner identities or overwrote live link state");
+        require(ttl && *ttl > std::chrono::seconds(10) && co_await redis.hget(first, "state") == "connected" && co_await redis.hget(second, "worker_instance_id") == "a" && co_await redis.hget(second, "state") == "listening", "batched heartbeat lost short owner identities or overwrote live link state");
+        (void)co_await redis.hset(first, "target:gone:state", "connected");
+        co_await CollectorStateProcessor::writeLinkSnapshots(redis, snapshots, "a", collector::LinkWrite::Publish);
+        require(co_await redis.hget(first, "state") == "replaced" && !(co_await redis.hget(first, "target:gone:state")) && co_await redis.hget(second, "state") == "listening", "link batch leaked removed targets or mixed links");
 
         require(co_await collector::ownership::retainTarget(redis, "one", "target", "a"), "target lease was not acquired");
-        const std::vector<collector::ownership::TargetRenewal> targets{
+        const auto targetKey = keys::targetOwnerKey("one", "target");
+        (void)co_await redis.pexpire(targetKey, std::chrono::seconds(2));
+        std::vector<collector::ownership::TargetRenewal> targets{
             { { "one", "target" }, "b" },
             { { "one", "target" }, "a" }
         };
+        targets.resize(256, { { "one", "missing" }, "a" });
+        targets.push_back({ { "one", "target" }, "a" });
         const auto retained = co_await collector::ownership::renewTargetsBatch(redis, targets);
-        require(retained == std::vector<bool>{ false, true }, "target renewal mixed owners or reordered results");
+        const auto targetTtl = (co_await redis.pttl(targetKey)).remaining();
+        require(retained.size() == targets.size() && retained[1] && retained.back() && std::count(retained.begin(), retained.end(), true) == 2 && targetTtl && *targetTtl > std::chrono::seconds(10) && !(co_await redis.exists(keys::targetOwnerKey("one", "missing"))), "target batch renewed a foreign or missing owner, or reordered results");
+        (void)co_await redis.pexpire(targetKey, std::chrono::seconds(5));
+        (void)co_await redis.hset(keys::targetOwnerKey("one", "bad"), "field", "not a lease");
+        targets.resize(2);
+        targets.push_back({ { "one", "bad" }, "a" });
+        bool invalidTarget = false;
+        try {
+            (void)co_await collector::ownership::renewTargetsBatch(redis, targets);
+        } catch (const ruvia::redis_error&) {
+            invalidTarget = true;
+        }
+        const auto untouched = (co_await redis.pttl(targetKey)).remaining();
+        require(invalidTarget && untouched && *untouched <= std::chrono::seconds(5), "malformed target partially extended its batch");
 
         const auto route = keys::connectionKey("device");
         (void)co_await redis.set(keys::linkOwnerKey("one"), instance);
@@ -3630,26 +3650,37 @@ void testTcpClientTargetReconcile() {
 
     std::map<std::string, std::vector<std::string>, std::less<>> connectedByTarget;
     std::vector<std::string> disconnected;
+    std::map<std::string, collector::LinkState> states;
     service::common::UuidV7State tcpUuids;
     collector::TcpTransport tcp(tcpUuids, io, fixture.scheduler.borrowTcpDeadlines(), 0, 1, [&connectedByTarget](collector::ProtocolConnectionInfo info) {
-        connectedByTarget[info.targetId].push_back(std::move(info.connectionId));
+        connectedByTarget[info.linkId + "/" + info.targetId].push_back(std::move(info.connectionId));
     },
                                 [](collector::IngressPacket) {
                                 },
                                 [&disconnected](std::string connectionId, std::string) {
                                     disconnected.push_back(std::move(connectionId));
                                 },
-                                [](collector::LinkState) {
+                                [&states](collector::LinkState state) {
+                                    states.insert_or_assign(state.linkId, std::move(state));
                                 });
 
     auto previous = clientReconcileSnapshot();
     previous.links.front().targets.front().port = firstServer.local_endpoint().port();
     previous.links.front().targets.back().port = secondServer.local_endpoint().port();
+    auto sibling = previous.links.front();
+    sibling.id = "sibling";
+    sibling.targets.resize(1);
+    previous.links.push_back(std::move(sibling));
+    acceptOne(firstServer, firstAccepted);
     tcp.reload(previous);
     io.run_for(std::chrono::milliseconds(250));
-    require(connectedByTarget["target-a"].size() == 1 && connectedByTarget["target-b"].size() == 1, "initial TCP Client targets did not both connect");
-    const auto originalFirst = connectedByTarget["target-a"].front();
-    const auto originalSecond = connectedByTarget["target-b"].front();
+    const auto& first = connectedByTarget["client-link/target-a"];
+    const auto& second = connectedByTarget["client-link/target-b"];
+    const auto& third = connectedByTarget["sibling/target-a"];
+    require(first.size() == 1 && second.size() == 1 && third.size() == 1, "initial TCP Client targets did not connect");
+    const auto originalFirst = first.front();
+    const auto originalSecond = second.front();
+    require(states.at("client-link").remoteEndpoints.size() == 2 && states.at("sibling").targets.size() == 1 && tcp.connectionIds("sibling") == third, "TCP discovery or diagnostics leaked another link");
 
     auto next = previous;
     next.devices.front().readInterval = 10;
@@ -3657,10 +3688,18 @@ void testTcpClientTargetReconcile() {
     tcp.reconcile(next, plan);
     io.run_for(std::chrono::milliseconds(250));
 
-    require(connectedByTarget["target-a"].size() == 1 && connectedByTarget["target-a"].front() == originalFirst, "Modbus device update reconnected its unchanged TCP Client target");
-    require(connectedByTarget["target-b"].size() == 1 && connectedByTarget["target-b"].front() == originalSecond, "unchanged sibling target was disconnected");
+    require(first.size() == 1 && first.front() == originalFirst, "Modbus device update reconnected its unchanged TCP Client target");
+    require(second.size() == 1 && second.front() == originalSecond, "unchanged sibling target was disconnected");
     require(std::ranges::find(disconnected, originalFirst) == disconnected.end() && std::ranges::find(disconnected, originalSecond) == disconnected.end(), "device-only update emitted a TCP disconnect notification");
     require(tcp.advanceSessionEpoch(originalFirst) != 0, "live TCP connection could not rotate its protocol session epoch");
+    require(!tcp.revokeTarget({ "sibling", "target-a" }, originalFirst) && !tcp.revokeTarget({ "client-link", "target-a" }, third.front()), "foreign lease revoked a live connection");
+    require(tcp.revokeTarget({ "client-link", "target-a" }, originalFirst), "current lease did not revoke the matching connection");
+    const auto& remaining = states.at("client-link");
+    require(remaining.state == "connected" && remaining.remoteEndpoints.size() == 1 && remaining.targets.size() == 2 && remaining.targets[0].state == "reconnecting" && remaining.targets[1].state == "connected" && tcp.connectionIds("client-link") == second && tcp.connectionIds("sibling") == third, "revocation lost a sibling or advertised a stale target");
+    auto removed = next;
+    removed.links.pop_back();
+    tcp.reconcile(removed, collector::ProtocolEngine(sessionFactories()).planReconcile(next, removed));
+    require(tcp.connectionIds("sibling").empty() && tcp.connectionIds("client-link") == second && tcp.advanceSessionEpoch(third.front()) == 0, "link removal retained a stale socket or closed a foreign one");
 
     tcp.stop();
     firstServer.close();
@@ -3751,7 +3790,7 @@ void testTcpClientTargetsUseConnectionClaim() {
     firstWorker.reload(snapshot);
     secondWorker.reload(snapshot);
     io.run_for(std::chrono::milliseconds(250));
-    require(claimAttempts == 2, "every Collector Worker did not attempt the TCP Client target");
+    require(claimAttempts == 2, "independent instances did not fence the same target before connecting");
     require(connectedWorkers.size() == 1, "connection claim did not leave exactly one owning Worker");
     require(accepted.size() == 1, "a losing Worker opened a physical TCP connection before claiming the target");
 
@@ -3886,7 +3925,7 @@ void testTcpClientRevokePendingConnect() {
 
     tcp.reload(snapshot);
     require(!claimedToken.empty() && completeClaim, "TCP target claim did not produce a generation before connect");
-    require(tcp.revokeTarget(claimedToken, "test_revoke"), "pending target connect generation was not revocable");
+    require(tcp.revokeTarget({ snapshot.links.front().id, snapshot.links.front().targets.front().id }, claimedToken, "test_revoke"), "pending target connect generation was not revocable");
     completeClaim(true);
     io.run_for(std::chrono::milliseconds(250));
     require(accepted.empty(), "revoking a pending target connect still reached the device");
@@ -3917,6 +3956,7 @@ void testTcpCloseDuringPendingWrite() {
     std::vector<std::string> completions;
     std::vector<std::int64_t> activity;
     std::vector<std::int64_t> published;
+    bool detached = false;
     service::common::UuidV7State tcpUuids;
     collector::TcpTransport tcp(tcpUuids, io, fixture.scheduler.borrowTcpDeadlines(), 0, 1, [&connectionId](collector::ProtocolConnectionInfo info) {
         connectionId = std::move(info.connectionId);
@@ -3952,6 +3992,7 @@ void testTcpCloseDuringPendingWrite() {
     }
 
     tcp.send(connectionId, { 0x5A }, [&](bool success) {
+        detached = tcp.connectionIds(snapshot.links.front().id).empty();
         completions.emplace_back(success ? "unexpected success" : "active");
     });
     tcp.send(connectionId, { 0x5B }, [&](bool success) {
@@ -3959,7 +4000,7 @@ void testTcpCloseDuringPendingWrite() {
     });
     tcp.close(connectionId, "test_close_during_write");
     io.poll();
-    require(completions == std::vector<std::string>{ "active", "queued", "closed" }, "closing a socket lost, duplicated or reordered pending TCP writes");
+    require(detached && completions == std::vector<std::string>{ "active", "queued", "closed" }, "closing a socket exposed a stale connection or lost, duplicated or reordered pending TCP writes");
     require(activity.size() == 3 && published.size() == 2 && published.back() == activity.back() && fixture.scheduler.size() == 1, "disconnect omitted the final activity or retained a stale connected update alongside reconnect");
 
     tcp.stop();

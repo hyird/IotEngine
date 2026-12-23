@@ -150,9 +150,6 @@ void SessionRuntime::disconnected(std::string connectionId, std::string reason) 
     if (!info) {
         return;
     }
-    if (!info->targetId.empty()) {
-        targets_.release({ info->linkId, info->targetId }, std::move(connectionId));
-    }
     packets_.connectionClosed(*info, reason);
     ingress_.push({ .connected = false, .info = std::move(*info), .reason = std::move(reason) });
 }

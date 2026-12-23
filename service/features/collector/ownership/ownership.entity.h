@@ -12,8 +12,16 @@ return 1
 )lua";
 
 inline constexpr std::string_view kRenewTargetScript = R"lua(
-if redis.call('GET',KEYS[1])~=ARGV[1] then return 0 end
-return redis.call('PEXPIRE',KEYS[1],15000)
+if #KEYS == 0 or #KEYS > 128 or #ARGV ~= #KEYS then error('invalid target lease batch') end
+local result = {}
+for i,key in ipairs(KEYS) do
+    if ARGV[i] == '' then error('missing target owner') end
+    result[i] = redis.call('GET',key) == ARGV[i] and 1 or 0
+end
+for i,key in ipairs(KEYS) do
+    if result[i] == 1 then redis.call('PEXPIRE',key,15000) end
+end
+return result
 )lua";
 
 inline constexpr std::string_view kReleaseTargetScript = R"lua(

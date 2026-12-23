@@ -108,13 +108,6 @@ ruvia::task<void> CollectorStateProcessor::markDeviceOffline(const ruvia::redis_
     }
 }
 
-ruvia::task<void> CollectorStateProcessor::storeLinkEvent(const ruvia::redis_executor& redis, const message::StreamMessage& event, std::size_t workerIndex, std::string_view instanceId) {
-    const auto record = CollectorLinkRecord::fromEvent(event, message::utcNowMilliseconds());
-    const auto key =
-        CollectorLinkRecord::key(event.get("link_id"), workerIndex, instanceId);
-    co_await storeSnapshot(redis, key, record.fields);
-}
-
 ruvia::task<void> CollectorStateProcessor::publishWorker(const ruvia::redis_executor& redis, std::size_t workerIndex, std::string_view workerInstanceId, std::string_view version, std::string_view instanceId) {
     const CollectorWorkerRecord record{
         workerIndex,
@@ -132,35 +125,27 @@ ruvia::task<void> CollectorStateProcessor::renewWorkerSnapshot(const ruvia::redi
     co_await retainSnapshot(redis, key, workerInstanceId, record.fields());
 }
 
-ruvia::task<void> CollectorStateProcessor::retainLinkSnapshot(const ruvia::redis_executor& redis, const message::StreamMessage& event, std::size_t workerIndex, std::string_view instanceId) {
-    const auto record = CollectorLinkRecord::fromEvent(event, message::utcNowMilliseconds());
-    const auto key = CollectorLinkRecord::key(event.get("link_id"), workerIndex, instanceId);
-    co_await retainSnapshot(redis, key, event.get("worker_instance_id"), record.fields);
-}
-
-ruvia::task<void> CollectorStateProcessor::retainLinkSnapshotsBatch(const ruvia::redis_executor& redis, const std::vector<message::StreamMessage>& events, std::size_t workerIndex, std::string_view instanceId) {
-    if (events.empty()) {
-        co_return;
-    }
-    const auto now = message::utcNowMilliseconds();
+ruvia::task<void> CollectorStateProcessor::writeLinkSnapshots(const ruvia::redis_executor& redis, std::span<const CollectorLinkRecord> records, std::string_view workerInstanceId, LinkWrite mode) {
+    const auto now = std::to_string(message::utcNowMilliseconds());
     const auto ttl = std::to_string(message::collector::kConnectionTtlMilliseconds);
-
-    static const ruvia::redis_script script{ CollectorWorkerRecord::retainScript };
-    std::vector<std::string_view> args;
+    static const ruvia::redis_script publish{ CollectorWorkerRecord::storeScript };
+    static const ruvia::redis_script retain{ CollectorWorkerRecord::retainScript };
+    std::vector<std::string_view> args{ ttl };
+    if (mode == LinkWrite::Retain) {
+        args.push_back(workerInstanceId);
+    }
+    args.insert(args.end(), { "worker_instance_id", workerInstanceId, "updated_at_ms", now });
+    const auto prefix = args.size();
     const auto replies = co_await infra::redis::evalShaPipeline(
         redis,
-        script,
-        "retain collector link snapshots",
-        events.size(),
+        mode == LinkWrite::Retain ? retain : publish,
+        "write collector link snapshots",
+        records.size(),
         [&](auto& batch, std::string_view sha, std::size_t index) {
-            const auto& event = events[index];
-            const auto key = CollectorLinkRecord::key(event.get("link_id"), workerIndex, instanceId);
-            const auto record = CollectorLinkRecord::fromEvent(event, now);
-            const std::string_view keys[]{ key };
-            args.clear();
-            args.reserve(2 + record.fields.size() * 2);
-            args.push_back(ttl);
-            args.push_back(event.get("worker_instance_id"));
+            const auto& record = records[index];
+            const std::string_view keys[]{ record.redisKey };
+            args.resize(prefix);
+            args.reserve(prefix + record.fields.size() * 2);
             for (const auto& field : record.fields) {
                 args.push_back(field.name);
                 args.push_back(field.value);
@@ -170,7 +155,7 @@ ruvia::task<void> CollectorStateProcessor::retainLinkSnapshotsBatch(const ruvia:
     );
     for (const auto& reply : replies) {
         if (reply.kind() != ruvia::redis_value::kind_type::integer) {
-            infra::redis::throwReplyError("retain collector snapshot batch", reply);
+            infra::redis::throwReplyError("write collector link snapshots", reply);
         }
     }
 }

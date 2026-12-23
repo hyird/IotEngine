@@ -14,8 +14,6 @@
 #include <ruvia/task.h>
 #include <ruvia/task_group.h>
 
-#include "service/common/messaging/stream.h"
-#include "service/common/types/uuid.h"
 #include "service/common/worker/identity.h"
 #include "service/features/collector/collector.types.h"
 #include "service/features/collector/tcp/tcp.types.h"
@@ -28,7 +26,7 @@ class SessionRuntime;
 class SnapshotManager final {
   public:
     using Clock = std::chrono::steady_clock;
-    SnapshotManager(ruvia::redis_executor redis, common::UuidV7State& uuidState, const common::WorkerIdentity& identity, const std::string& workerInstanceId, ruvia::task_group& scope, SessionRuntime& sessions);
+    SnapshotManager(ruvia::redis_executor redis, const common::WorkerIdentity& identity, const std::string& workerInstanceId, ruvia::task_group& scope, SessionRuntime& sessions);
     SnapshotManager(const SnapshotManager&) = delete;
     SnapshotManager& operator=(const SnapshotManager&) = delete;
 
@@ -49,12 +47,10 @@ class SnapshotManager final {
     ruvia::task<bool> refreshConfigState(bool readSnapshot);
     ruvia::task<ownership::OwnedSnapshot> retainLinks(bool refresh);
     ruvia::task<void> renewWorkerState();
-    [[nodiscard]] std::vector<message::StreamField> linkStateFields(const LinkState& state);
     ruvia::task<void> flushLinkStates(ruvia::lane_lease lease);
 
     static constexpr auto kConfigRecoveryWindow = std::chrono::seconds(60);
     ruvia::redis_executor redis_;
-    common::UuidV7State& uuidState_;
     const common::WorkerIdentity& identity_;
     const std::string& workerInstanceId_;
     ruvia::task_group& scope_;

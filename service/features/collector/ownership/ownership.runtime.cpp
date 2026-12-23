@@ -127,7 +127,7 @@ void TargetLeaseManager::revoke(const ClientTargetKey& target, std::string reaso
     auto removed = leases_.extract(target);
     scheduler_.cancel(removed.mapped().token);
     scheduleRenewal();
-    revoked_(removed.mapped().connectionId, std::move(reason));
+    revoked_(removed.key(), removed.mapped().connectionId, std::move(reason));
 }
 
 void TargetLeaseManager::stop() noexcept {

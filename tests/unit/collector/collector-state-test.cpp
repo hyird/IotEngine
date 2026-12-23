@@ -102,16 +102,19 @@ void verifyImmutableRuntimeSnapshotAndPrepareCommit() {
 
 int main() {
     try {
-        const service::message::StreamMessage event{
-            "100-0",
-            { { "message_id", "source-id" }, { "created_at_ms", "10" }, { "link_id", "link-a" }, { "state", "ready" }, { "remote_address", "[::1]:5000" }, { "updated_at_ms", "11" }, { "vendor_field", std::string("a\0b", 3) } }
+        const service::collector::LinkState state{
+            .linkId = "link-a",
+            .workerIndex = 2,
+            .state = "connected",
+            .remoteEndpoints = { "[::1]:5000", "127.0.0.1:502" },
+            .targets = { { .id = "one", .state = "connected", .lastActivityAtMs = 123 },
+                         { .id = "two", .state = "error", .error = std::string("a\0b", 3) } },
+            .lastActivityAtMs = 123
         };
-        const auto snapshot = service::collector::CollectorLinkRecord::fromEvent(event, 1700000000000);
+        const auto snapshot = service::collector::CollectorLinkRecord::fromState(state, "instance");
         const auto stored = hash(snapshot.fields);
-        require(!stored.contains("message_id") && !stored.contains("created_at_ms"), "link snapshot leaked message metadata");
-        require(stored.at("updated_at_ms") == "1700000000000", "source event timestamp overrode snapshot time");
-        require(stored.at("remote_address") == "[::1]:5000" && stored.at("vendor_field") == std::string("a\0b", 3), "link snapshot lost dynamic or binary field content");
-        require(event.get("updated_at_ms") == "11", "mapping modified the source event");
+        require(stored.at("connection_count") == "2" && stored.at("remote_endpoints") == "[::1]:5000,127.0.0.1:502", "link snapshot lost connected endpoints");
+        require(stored.at("target:one:last_activity_at_ms") == "123" && stored.at("target:two:error") == std::string("a\0b", 3), "link snapshot mixed target activity or lost binary error content");
         const service::collector::CollectorWorkerRecord worker{ 3, "version-a", "applied", 1700000000000, "worker-incarnation-a" };
         const auto workerHash = hash(worker.fields());
         require(workerHash.size() == 5 && workerHash.at("worker_id") == "3" && workerHash.at("version") == "version-a" && workerHash.at("state") == "applied" && workerHash.at("applied_at_ms") == "1700000000000" && workerHash.at("worker_instance_id") == "worker-incarnation-a", "worker snapshot changed the stored field contract");

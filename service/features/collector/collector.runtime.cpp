@@ -40,10 +40,10 @@ CollectorWorker::CollectorWorker(ruvia::event_loop_ref loop, std::unique_ptr<ruv
            [this](std::string link, std::string target, std::string id) {
                targets_.release({ std::move(link), std::move(target) }, std::move(id));
            }),
-      targets_(redis_, identity_, scheduler_, scope_, [this](std::string_view id, std::string reason) {
-          tcp_.revokeTarget(id, std::move(reason));
+      targets_(redis_, identity_, scheduler_, scope_, [this](const ClientTargetKey& target, std::string_view id, std::string reason) {
+          tcp_.revokeTarget(target, id, std::move(reason));
       }),
-      sessions_(redis_, uuidState_, identity_, workerInstanceId_, group_, consumer_, workerHandle_, scope_, scheduler_, tcp_, targets_), snapshots_(redis_, uuidState_, identity_, workerInstanceId_, scope_, sessions_) {}
+      sessions_(redis_, uuidState_, identity_, workerInstanceId_, group_, consumer_, workerHandle_, scope_, scheduler_, tcp_, targets_), snapshots_(redis_, identity_, workerInstanceId_, scope_, sessions_) {}
 
 CollectorWorker::~CollectorWorker() {
     if (!stopping_) {

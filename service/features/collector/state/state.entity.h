@@ -8,6 +8,7 @@
 
 #include "service/common/collector/collector.message.h"
 #include "service/common/messaging/stream.h"
+#include "service/features/collector/tcp/tcp.types.h"
 
 namespace service::collector {
 
@@ -46,19 +47,36 @@ return redis.call('DEL', KEYS[1])
     }
 };
 
-// 链路快照保留事件携带的动态字段；消息 ID 和创建时间不属于存储快照。
+// 状态是 Worker 本地快照，不生成中间 Stream 消息。批次独占编码后的动态字段。
 struct CollectorLinkRecord final {
+    std::string redisKey;
     std::vector<message::StreamField> fields;
 
-    static CollectorLinkRecord fromEvent(const message::StreamMessage& event, std::int64_t updatedAtMs) {
-        CollectorLinkRecord record;
-        record.fields.reserve(event.fields.size() + 1);
-        for (const auto& field : event.fields) {
-            if (field.name != "message_id" && field.name != "created_at_ms") {
-                record.fields.push_back(field);
+    static CollectorLinkRecord fromState(const LinkState& state, std::string_view instance) {
+        CollectorLinkRecord record{ .redisKey = key(state.linkId, state.workerIndex, instance) };
+        auto& fields = record.fields;
+        fields.reserve(8 + 4 * state.targets.size());
+        fields.push_back({ "link_id", state.linkId });
+        fields.push_back({ "worker_id", std::to_string(state.workerIndex) });
+        fields.push_back({ "state", state.state });
+        fields.push_back({ "state_reason", state.reason });
+        fields.push_back({ "error", state.error });
+        fields.push_back({ "connection_count", std::to_string(state.remoteEndpoints.size()) });
+        auto& endpoints = fields.emplace_back(message::StreamField{ "remote_endpoints", {} }).value;
+        for (const auto& endpoint : state.remoteEndpoints) {
+            if (!endpoints.empty()) {
+                endpoints.push_back(',');
             }
+            endpoints += endpoint;
         }
-        record.fields.push_back({ "updated_at_ms", std::to_string(updatedAtMs) });
+        fields.push_back({ "last_activity_at_ms", std::to_string(state.lastActivityAtMs) });
+        for (const auto& target : state.targets) {
+            const auto prefix = "target:" + target.id + ':';
+            fields.push_back({ prefix + "state", target.state });
+            fields.push_back({ prefix + "reason", target.reason });
+            fields.push_back({ prefix + "error", target.error });
+            fields.push_back({ prefix + "last_activity_at_ms", std::to_string(target.lastActivityAtMs) });
+        }
         return record;
     }
 

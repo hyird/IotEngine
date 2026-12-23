@@ -7,19 +7,21 @@
 
 #include <ruvia/timeout_duration.h>
 
-#include "service/common/messaging/envelope.h"
 #include "service/features/collector/collector.processor.h"
 #include "service/features/collector/ownership/ownership.processor.h"
 #include "service/features/collector/session/session.runtime.h"
 #include "service/features/collector/snapshot/snapshot.protocol.h"
 #include "service/features/collector/state/state.processor.h"
 #include "service/infra/logging/log.h"
-#include "service/infra/worker/uuid_v7.h"
 
 namespace service::collector {
 
-SnapshotManager::SnapshotManager(ruvia::redis_executor redis, common::UuidV7State& uuidState, const common::WorkerIdentity& identity, const std::string& workerInstanceId, ruvia::task_group& scope, SessionRuntime& sessions)
-    : redis_(std::move(redis)), uuidState_(uuidState), identity_(identity), workerInstanceId_(workerInstanceId), scope_(scope), sessions_(sessions) {}
+namespace {
+constexpr std::size_t kLinkBatch = 128;
+}
+
+SnapshotManager::SnapshotManager(ruvia::redis_executor redis, const common::WorkerIdentity& identity, const std::string& workerInstanceId, ruvia::task_group& scope, SessionRuntime& sessions)
+    : redis_(std::move(redis)), identity_(identity), workerInstanceId_(workerInstanceId), scope_(scope), sessions_(sessions) {}
 
 ruvia::task<ownership::OwnedSnapshot> SnapshotManager::retainLinks(bool refresh) {
     auto owned = co_await ownership::retain(redis_, desiredSnapshot_, identity_.instanceId, linkLeases_, refresh ? nullptr : sessions_.snapshot());
@@ -140,68 +142,48 @@ auto SnapshotManager::renewWorkerState() -> ruvia::task<void> {
     nextStateRefresh_ = ruvia::deadline_after(std::chrono::seconds(5));
     co_await sessions_.renewRoutes();
     co_await CollectorStateProcessor::renewWorkerSnapshot(redis_, identity_.index, workerInstanceId_, loadedConfigVersion_, identity_.instanceId);
-    std::vector<message::StreamMessage> snapshots;
     const auto snapshot = sessions_.snapshot();
-    snapshots.reserve(snapshot->links.size());
+    std::vector<CollectorLinkRecord> batch;
+    batch.reserve((std::min)(kLinkBatch, snapshot->links.size()));
     for (const auto& link : snapshot->links) {
         const auto state = linkStates_.find(link.id);
         if (state == linkStates_.end()) {
             continue;
         }
-        snapshots.push_back({ {}, linkStateFields(state->second) });
-    }
-    co_await CollectorStateProcessor::retainLinkSnapshotsBatch(redis_, snapshots, identity_.index, identity_.instanceId);
-}
-
-auto SnapshotManager::linkStateFields(const LinkState& state) -> std::vector<message::StreamField> {
-    std::string endpoints;
-    for (const auto& endpoint : state.remoteEndpoints) {
-        if (!endpoints.empty()) {
-            endpoints.push_back(',');
+        batch.push_back(CollectorLinkRecord::fromState(state->second, identity_.instanceId));
+        if (batch.size() == kLinkBatch) {
+            co_await CollectorStateProcessor::writeLinkSnapshots(redis_, batch, workerInstanceId_, LinkWrite::Retain);
+            batch.clear();
         }
-        endpoints += endpoint;
     }
-    std::vector<message::StreamField> fields{
-        { "message_id", service::infra::nextUuidV7(uuidState_) },
-        { "worker_instance_id", workerInstanceId_ },
-        { "link_id", state.linkId },
-        { "worker_id", std::to_string(state.workerIndex) },
-        { "state", state.state },
-        { "state_reason", state.reason },
-        { "error", state.error },
-        { "connection_count", std::to_string(state.remoteEndpoints.size()) },
-        { "remote_endpoints", endpoints },
-        { "last_activity_at_ms", std::to_string(state.lastActivityAtMs) },
-        { "created_at_ms", std::to_string(message::utcNowMilliseconds()) }
-    };
-    for (const auto& target : state.targets) {
-        const auto prefix = "target:" + target.id + ':';
-        fields.push_back({ prefix + "state", target.state });
-        fields.push_back({ prefix + "reason", target.reason });
-        fields.push_back({ prefix + "error", target.error });
-        fields.push_back(
-            { prefix + "last_activity_at_ms", std::to_string(target.lastActivityAtMs) }
-        );
+    if (!batch.empty()) {
+        co_await CollectorStateProcessor::writeLinkSnapshots(redis_, batch, workerInstanceId_, LinkWrite::Retain);
     }
-    return fields;
 }
 
 auto SnapshotManager::flushLinkStates(ruvia::lane_lease lease) -> ruvia::task<void> {
     const auto active = std::move(lease);
+    std::vector<CollectorLinkRecord> batch;
     while (!stopping_ && !dirtyLinkStates_.empty()) {
-        const auto next = dirtyLinkStates_.begin();
-        const auto linkId = *next;
-        dirtyLinkStates_.erase(next);
-        const auto state = linkStates_.find(linkId);
-        if (state == linkStates_.end()) {
-            continue;
-        }
-        try {
-            const message::StreamMessage event{ {}, linkStateFields(state->second) };
-            co_await CollectorStateProcessor::storeLinkEvent(redis_, event, identity_.index, identity_.instanceId);
-        } catch (const std::exception& error) {
-            if (!stopping_) {
-                LOG_WARN << "[Collector] link state write failed for " << linkId << ": " << error.what();
+        // 挂起后的新变化进入下一轮，热点链路不能反复插队。
+        auto dirty = std::exchange(dirtyLinkStates_, {});
+        auto next = dirty.begin();
+        while (!stopping_ && next != dirty.end()) {
+            batch.clear();
+            for (; next != dirty.end() && batch.size() < kLinkBatch; ++next) {
+                if (const auto state = linkStates_.find(*next); state != linkStates_.end()) {
+                    batch.push_back(CollectorLinkRecord::fromState(state->second, identity_.instanceId));
+                }
+            }
+            if (batch.empty()) {
+                break;
+            }
+            try {
+                co_await CollectorStateProcessor::writeLinkSnapshots(redis_, batch, workerInstanceId_, LinkWrite::Publish);
+            } catch (const std::exception& error) {
+                if (!stopping_) {
+                    LOG_WARN << "[Collector] link snapshot batch failed: count=" << batch.size() << " " << error.what();
+                }
             }
         }
     }

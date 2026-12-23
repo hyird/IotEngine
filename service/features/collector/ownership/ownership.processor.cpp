@@ -31,30 +31,38 @@ ruvia::task<std::vector<bool>> renewTargetsBatch(
     const ruvia::redis_executor& redis,
     const std::vector<TargetRenewal>& items
 ) {
-    if (items.empty()) {
-        co_return std::vector<bool>{};
-    }
     static const ruvia::redis_script script{ kRenewTargetScript };
-    const auto replies = co_await infra::redis::evalShaPipeline(
-        redis,
-        script,
-        "renew target ownership batch",
-        items.size(),
-        [&](auto& batch, std::string_view sha, std::size_t index) {
-            const auto& item = items[index];
-            const auto key = message::collector::targetOwnerKey(item.target.first, item.target.second);
-            const std::string_view keys[]{ key };
-            const std::string_view args[]{ item.owner };
-            batch.eval_sha(sha, keys, args);
-        }
-    );
+    constexpr std::size_t limit = 128;
+    const auto capacity = (std::min)(items.size(), limit);
     std::vector<bool> results;
-    results.reserve(replies.size());
-    for (const auto& reply : replies) {
-        if (reply.kind() != ruvia::redis_value::kind_type::integer) {
+    results.reserve(items.size());
+    std::vector<std::string> storage;
+    std::vector<std::string_view> keys;
+    std::vector<std::string_view> owners;
+    storage.reserve(capacity);
+    keys.reserve(capacity);
+    owners.reserve(capacity);
+    auto remaining = std::span(items);
+    while (!remaining.empty()) {
+        const auto batch = remaining.first((std::min)(limit, remaining.size()));
+        keys.clear();
+        owners.clear();
+        storage.clear();
+        for (const auto& item : batch) {
+            keys.emplace_back(storage.emplace_back(message::collector::targetOwnerKey(item.target.first, item.target.second)));
+            owners.push_back(item.owner);
+        }
+        const auto reply = co_await redis.eval_script(script, keys, owners);
+        if (!reply.is_array() || reply.array().size() != batch.size()) {
             infra::redis::throwReplyError("renew target ownership batch", reply);
         }
-        results.push_back(reply.integer() == 1);
+        for (const auto& result : reply.array()) {
+            if (!result.is_integer()) {
+                infra::redis::throwReplyError("renew target ownership", result);
+            }
+            results.push_back(result.integer() == 1);
+        }
+        remaining = remaining.subspan(batch.size());
     }
     co_return results;
 }
