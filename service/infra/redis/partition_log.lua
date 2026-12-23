@@ -25,6 +25,21 @@ if op == 'init' then
     end
     if not layout then
         redis.call('HSET', root, 'groups', ARGV[2], 'prefix', ARGV[3], 'version', 1, 'partitions', 32, 'entries', 0, 'bytes', 0)
+    else
+        -- Worker shutdown can cancel Redis before leave. Reap abandoned
+        -- waiters even across idle restarts, without expiring live readers.
+        -- A disconnected reader claims again after subscription confirmation.
+        local stale = {}
+        for group in string.gmatch(layout,'[a-z]+') do
+            local idle = root..':idle:'..group
+            for _,worker in ipairs(redis.call('ZRANGE',idle,0,-1)) do
+                local channel = ARGV[3]..group..':'..worker
+                if redis.call('PUBSUB','NUMSUB',channel)[2] == 0 then
+                    stale[#stale+1] = {idle,worker}
+                end
+            end
+        end
+        for _,entry in ipairs(stale) do redis.call('ZREM',entry[1],entry[2]) end
     end
     return 1
 end

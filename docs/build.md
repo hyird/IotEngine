@@ -126,6 +126,8 @@ Ruvia 使用 Asio 的公开运行时配置与 disposition API，与 `ports/vcpkg
 
 升级前停止采集输入，让旧版本将 `iot:v3:telemetry` 及其 `:history`、`:latest`、`:alerts`、`:delivery`、`:sync` 全部排空；非空时新版本拒绝启动。回滚前同样先停输入并等新版 `entries` 和 `pending` 归零。不要删除队列或手改进度。监控 `iot_engine_stream_telemetry_` 前缀的 `entries`（未回收条数）、`bytes`、`pending`（各组在途合计）、`replays`、`partitions` 和 `version`；积压持续增长时先检查最慢组和存储延迟。
 
+Redis ACL 需允许 `PUBSUB NUMSUB`。启动时按专属订阅频道清理已断开连接的等待者，保留其他实例的在线等待者；未确认的消费租约仍按原截止时间接管。
+
 在仓库根目录、使用与运行版本匹配的脚本和同一 Redis 逻辑库在线扩缩分区（1–256）。以下示例将版本 1 调至 64 个分区。调整后新样本直接写入新版本，每个消费组排空旧版本后独立切换；`previous` 消失前或预期版本不符时拒绝再次调整。不会自动扩缩分区。
 
 ```sh

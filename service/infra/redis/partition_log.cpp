@@ -218,6 +218,11 @@ ruvia::task<void> consumePartitions(ruvia::web_worker_context& context, std::str
         }
     }
     watcher.reset();
+    // Worker shutdown cancels its Redis capability. The next init or wake
+    // reaps the disconnected subscriber; component-only stops can still leave.
+    if (context.worker_state<ruvia::stop_token>().stop_requested()) {
+        co_return;
+    }
     const std::string_view leave[]{ "leave", group, worker };
     try {
         const auto result = co_await ruvia::redis(context).with_options({ .timeout_ = 1s }).eval_script(partitionScript(), keys, leave);

@@ -319,6 +319,11 @@ try {
         await redis.send('DEL', [legacy]);
         await command('init', 'history,latest', prefix);
         assert.equal(await claim('history'), -1);
+        for (let i = 0; i < 20; ++i) {
+            assert.equal(await claim('history', `abandoned-${i}`), -1);
+        }
+        await command('init', 'history,latest', prefix);
+        assert.deepEqual(await redis.send('ZRANGE', [`${root}:idle:history`, '0', '-1']), ['a']);
         await redis.send('SET', [old, 'wrong-type']);
         await assert.rejects(transition('', 'next', true));
         assert.equal(await redis.send('EXISTS', [state, receipt]), 0);
