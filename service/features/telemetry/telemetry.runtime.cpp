@@ -2,8 +2,7 @@
 
 #include "service/common/live/live.port.h"
 #include "service/infra/redis/commands.h"
-#include "service/infra/redis/consumer_notifications.h"
-#include "service/infra/redis/streams.h"
+#include "service/infra/redis/partition_log.h"
 #include "service/infra/worker/task_group.h"
 #include "service/infra/worker/wake.h"
 
@@ -16,36 +15,8 @@ void TelemetryIngestRuntime::start(const infra::WorkerLaunch& launch) {
 }
 
 ruvia::task<void> TelemetryIngestRuntime::consume(ruvia::web_worker_context& context, const Route& route, infra::StartupSignal& ready, ruvia::stop_token stop) {
-    const auto& identity = context.worker_state<std::optional<common::WorkerIdentity>>().value();
-    const auto redis = ruvia::redis(context).with_options({ .stop_token_ = stop });
-    const auto group = std::string(kGroup) + ":" + std::string(route.name);
-    const auto consumer = identity.instanceId + ":service-" + std::to_string(identity.index);
-    const std::vector<std::string> streams{ consumerStream(route.consumer) };
-    co_await infra::redis::ensureGroup(redis, streams.front(), group);
-    const auto& hub = context.worker_state<std::shared_ptr<service::common::LivePort>>();
-    co_await service::infra::withConsumerNotifications(redis, identity.channels, context.worker(), hub, streams, group, stop, [&](service::infra::WakeLatch& notifications) -> ruvia::task<void> {
-        ready.markReady();
-        bool recovering = true;
-        while (!stop.stop_requested()) {
-            bool failed = false;
-            try {
-                auto batches = co_await infra::redis::consumeGroup(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, streams, group, consumer, recovering, notifications, stop);
-                for (const auto& batch : batches) {
-                    co_await TelemetryProcessor::apply(context, route.consumer, batch.messages);
-                    co_await infra::redis::acknowledgeAndDeleteMany(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, batch.stream, group, batch.messages);
-                }
-            } catch (const std::exception& error) {
-                if (stop.stop_requested()) {
-                    break;
-                }
-                LOG_ERROR << "telemetry " << route.name << " persistence failed: " << error.what();
-                recovering = true;
-                failed = true;
-            }
-            if (failed) {
-                (void)co_await ruvia::sleep_for(context.worker(), std::chrono::milliseconds(250), stop);
-            }
-        }
+    return infra::redis::consumePartitions(context, message::telemetry::kJournal, route.name, ready, stop, [&context, consumer = route.consumer](const auto& messages) {
+        return TelemetryProcessor::apply(context, consumer, messages);
     });
 }
 

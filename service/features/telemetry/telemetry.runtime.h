@@ -42,8 +42,7 @@ class TelemetryIngestRuntime final {
         std::string_view name;
     };
 
-    static constexpr std::string_view kGroup = "iot-engine:telemetry-persistence";
-    static constexpr std::array<Route, 4> kRoutes{ { { Consumer::Dispatch, "dispatch" }, { Consumer::History, "history" }, { Consumer::Latest, "latest" }, { Consumer::Delivery, "delivery" } } };
+    static constexpr std::array<Route, 3> kRoutes{ { { Consumer::History, "history" }, { Consumer::Latest, "latest" }, { Consumer::Delivery, "delivery" } } };
 
     ruvia::task<void> consume(ruvia::web_worker_context& context, const Route& route, infra::StartupSignal& ready, ruvia::stop_token stop);
 

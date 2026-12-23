@@ -1,14 +1,16 @@
 import assert from 'node:assert/strict';
 import { apiBase, databaseUrl, redisUrl } from '../../fixtures/integration/architecture-fixture';
 import {
-    openSnapshotSubscription,
-    type SnapshotSubscription,
-} from '../../fixtures/live/sse-fixture';
-import {
     ADMIN_USER_ID,
     issueAccessToken,
     until,
 } from '../../fixtures/integration/integration-helpers-fixture';
+import {
+    openSnapshotSubscription,
+    type SnapshotSubscription,
+} from '../../fixtures/live/sse-fixture';
+import { journalDrained } from '../../fixtures/redis/telemetry.fixture';
+
 const db = new Bun.SQL(databaseUrl),
     redis = new Bun.RedisClient(redisUrl);
 const platform = '00000000-0000-7000-8000-000000000001',
@@ -539,7 +541,7 @@ try {
                 'late actual readback was not retained in history'
             );
             await until(
-                async () => Number(await redis.send('XLEN', ['iot:v3:telemetry:latest'])) === 0,
+                () => journalDrained(redis),
                 'late readback latest consumer did not finish'
             );
             assert.equal(

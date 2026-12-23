@@ -25,6 +25,7 @@
 #include "service/features/edge/projection/projection.runtime.h"
 #include "service/features/edge/session/session.runtime.h"
 #include "service/features/gb28181/gb28181.runtime.h"
+#include "service/features/ingest/journal.processor.h"
 #include "service/features/live/hub/hub.processor.h"
 #include "service/features/live/live.runtime.h"
 #include "service/features/messaging/messaging.runtime.h"
@@ -143,6 +144,7 @@ void prepareServiceWorkers(const ServiceWorkers& owners, std::span<const ruvia::
                     context.worker_state<std::shared_ptr<service::common::LivePort>>() = owner->liveHub;
                     context.worker_state<std::shared_ptr<service::auth::AuthSessionCache>>() = owner->authSessionCache;
                     context.worker_state<std::shared_ptr<service::vpn::VpnHubProcessor>>() = owner->vpnHub;
+                    co_await service::telemetry::initializeJournal(ruvia::redis(context), identity.channels);
                     (void)co_await service::edge_node::FirmwareRecovery::recover(context, directory);
                     co_await service::configuration::ConfigurationProcessor::initialize(context);
                     co_await service::telemetry::latest::hydrate(context);

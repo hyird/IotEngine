@@ -38,7 +38,6 @@ class AlertRuntime final {
 
   private:
     // Preserve deployed consumer groups so upgrades recover pending messages.
-    static constexpr std::string_view kTelemetryGroup{ "iot-engine:telemetry-persistence:alerts" };
     static constexpr std::string_view kMetadataGroup{ "iot-engine:alert-metadata" };
     static constexpr auto kFailureBackoff = std::chrono::milliseconds(250);
 

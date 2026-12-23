@@ -22,7 +22,7 @@
 
 ## 触发与写入
 
-1. 遥测 Dispatch 把每条规范化样本（含派生值）复制到同步专用流 `iot:v3:telemetry:sync`，由各 Service Worker 以消费组 `iot-engine:telemetry-persistence:sync` 认领；整批处理提交后才 ACK 并删除条目。
+1. Service Worker 以 `sync` 组从[遥测分区日志](build.md)按设备顺序认领规范化样本（含派生值）；整批处理提交后才 ACK，所有组确认后才回收条目。
 2. 只处理当前配置的样本（采集配置栅栏判定，`historyOnly` 样本忽略），并按源设备匹配启用规则。源点位值缺失或为 `null` 时不处理。
 3. 每条规则在一个事务内锁定规则行（共享锁）与状态行（排他锁）：
    - 样本的 `(observed_at_ms, message_id)` 不新于状态中已处理的样本时跳过（迟到或重放）。

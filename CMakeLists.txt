@@ -309,6 +309,13 @@ target_link_libraries(iot-engine-schema PUBLIC
     ruvia::db)
 iot_engine_configure_target(iot-engine-schema)
 
+# Embed the same atomic log operations used by the online resize command.
+set(partition_script "${CMAKE_CURRENT_SOURCE_DIR}/service/infra/redis/partition_log.lua")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${partition_script}")
+file(READ "${partition_script}" partition_source)
+file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated/partition_script.h"
+    CONTENT "#pragma once\nnamespace service::infra::redis {\ninline constexpr char kPartitionScript[] = R\"partition(@partition_source@)partition\";\n}\n" @ONLY)
+
 add_library(iot-engine-core STATIC
     service/assembly/component_lifecycle.cpp
     service/features/configuration/configuration.processor.cpp
@@ -337,10 +344,12 @@ add_library(iot-engine-core STATIC
     service/features/open_access/webhook.transport.cpp
     service/features/packet_log/expiry/expiry.processor.cpp
     service/features/packet_log/packet_log.transport.cpp
+    service/features/ingest/journal.processor.cpp
     service/features/telemetry/latest/latest.processor.cpp
     service/features/telemetry/telemetry.processor.cpp
     service/features/telemetry/telemetry.runtime.cpp
     service/infra/redis/consumer_notifications.cpp
+    service/infra/redis/partition_log.cpp
     service/middleware/live/live.collection.cpp
     service/middleware/live/live.stream.cpp
     service/middleware/live/live.subscription.cpp
@@ -435,7 +444,8 @@ add_library(iot-engine-core STATIC
     service/modules/vpn/route/route.service.cpp)
 target_include_directories(iot-engine-core PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}"
-    "${EDGENODE_GENERATED_DIR}")
+    "${EDGENODE_GENERATED_DIR}"
+    PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_link_libraries(iot-engine-core PUBLIC
     iot-engine-schema
     ruvia::db

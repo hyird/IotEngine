@@ -33,6 +33,7 @@
 #include <ruvia/redis_subscription.h>
 #include <ruvia/task_group.h>
 #include <ruvia/worker_pool.h>
+#include <ruvia/worker_signal.h>
 
 #include "service/common/access/access.message.h"
 #include "service/common/collector/collector.message.h"
@@ -1419,7 +1420,7 @@ void testModbus() {
         const auto scheduled = std::ranges::find_if(actions, [](const auto& action) {
             return action.kind == collector::ProtocolActionKind::ScheduleDeadline && action.commandId.empty() && action.deviceId == "modbus-device";
         });
-        require(cancelled && scheduled != actions.end() && scheduled->deadlineAfter == std::chrono::seconds(1), "Modbus write readback did not switch polling to the fast-read interval");
+        require(cancelled && scheduled != actions.end() && scheduled->deadlineAfter.count() > 0 && scheduled->deadlineAfter <= std::chrono::seconds(1), "Modbus write readback did not switch polling to the next fast-read phase");
         pollToken = scheduled->deadlineToken;
     };
 
@@ -1485,7 +1486,9 @@ void testModbus() {
     const auto nextPoll = std::ranges::find_if(actions, [](const auto& action) {
         return action.kind == collector::ProtocolActionKind::ScheduleDeadline && action.commandId.empty() && action.deviceId == "modbus-device";
     });
-    require(nextPoll != actions.end() && nextPoll->deadlineAfter == std::chrono::seconds(1), "Modbus poll inside the fast-read window did not keep the fast-read interval");
+    require(nextPoll != actions.end() && nextPoll->deadlineAfter.count() > 0 && nextPoll->deadlineAfter < std::chrono::milliseconds(1500), "Modbus poll escaped the fast-read cadence");
+    const auto publication = std::ranges::find(actions, collector::ProtocolActionKind::PublishParsed, &collector::ProtocolAction::kind);
+    require(publication != actions.end() && nextPoll < publication, "Modbus did not arm its poll timer before publishing");
 }
 
 void testAcquisitionCycle() {
@@ -1914,7 +1917,7 @@ void testS7() {
         const auto scheduled = std::ranges::find_if(result, [](const auto& action) {
             return action.kind == collector::ProtocolActionKind::ScheduleDeadline && action.commandId.empty() && action.deviceId == "s7-device";
         });
-        require(cancelled && scheduled != result.end() && scheduled->deadlineAfter == std::chrono::seconds(1), "S7 write readback did not switch polling to the fast-read interval");
+        require(cancelled && scheduled != result.end() && scheduled->deadlineAfter.count() > 0 && scheduled->deadlineAfter <= std::chrono::seconds(1), "S7 write readback did not switch polling to the next fast-read phase");
         pollToken = scheduled->deadlineToken;
     };
 
@@ -2164,18 +2167,25 @@ struct CollectorTestWorker {
 
 void testSessionDeadlines() {
     CollectorTestWorker fixture;
+    const auto loop = fixture.worker.loop();
+    const auto& worker = loop.worker();
+    ruvia::task_group scope(worker);
+    collector::IngressQueue queue(scope, {}, {});
     std::vector<std::string> events;
     collector::SessionDeadlines deadlines(
         fixture.scheduler,
-        [&](std::string id, std::uint64_t token) {
+        queue,
+        [&](std::string id, std::uint64_t token) -> ruvia::task<void> {
             events.push_back(id + std::to_string(token));
             if (events.size() == 1) {
                 // 同一协议回调可以重新设置自己的 token。
                 deadlines.schedule(id, token, std::chrono::milliseconds(0));
             }
+            co_return;
         },
-        [&](std::string device, std::string id, std::uint64_t revision) {
+        [&](std::string device, std::string id, std::uint64_t revision) -> ruvia::task<void> {
             events.push_back(device + "/" + id + std::to_string(revision));
+            co_return;
         }
     );
     const auto now = service::message::utcNowMilliseconds();
@@ -2224,8 +2234,95 @@ void testConnectionGenerations() {
     require(!connections.session("conn") && !connections.network("conn"), "drained connection still reachable");
 }
 
+collector::RuntimeSnapshot clientReconcileSnapshot();
+
+ruvia::task<void> verifyConnectionLanes(ruvia::event_loop_ref loop) {
+    const auto worker = loop.worker();
+    ruvia::task_group scope(worker);
+    ruvia::task_group commands(worker);
+    ruvia::worker_signal release(worker);
+    ruvia::worker_signal timerFired(worker);
+    collector::DeadlineScheduler scheduler(loop);
+    collector::ProtocolEngine engine(sessionFactories());
+    auto snapshot = clientReconcileSnapshot();
+    snapshot.devices.front().elements.push_back({ .id = "point", .dataType = "UINT16", .registerType = "HOLDING_REGISTER", .quantity = 1 });
+    engine.reload(std::move(snapshot));
+
+    const collector::ProtocolConnectionInfo info{ .connectionId = "slow", .linkId = "client-link", .targetId = "target-a", .sessionEpoch = 1 };
+    std::vector<std::string> events;
+    std::optional<collector::SessionDeadlines> deadlines;
+    collector::IngressQueue queue(
+        scope,
+        [&](collector::IngressPacket packet) -> ruvia::task<void> {
+            if (packet.connectionId == info.connectionId) {
+                const auto actions = engine.consume(packet);
+                const auto token = first(actions, collector::ProtocolActionKind::CancelDeadline).deadlineToken;
+                deadlines->cancel(packet.connectionId, token);
+                // 已到期并入队的旧回调不得拿走重用同一 token 的新定时器。
+                deadlines->schedule(packet.connectionId, token, std::chrono::hours(1));
+                if (has(actions, collector::ProtocolActionKind::PublishParsed)) {
+                    events.emplace_back("first-response");
+                }
+            } else {
+                events.emplace_back("fast-response");
+            }
+            co_return;
+        },
+        [&](collector::IngressQueue::ConnectionEvent event) -> ruvia::task<void> {
+            if (event.connected) {
+                co_await release.wait();
+                events.emplace_back("ready");
+            } else {
+                (void)engine.disconnected(event.info.connectionId, event.reason);
+                events.emplace_back("close");
+            }
+        },
+        2,
+        1
+    );
+    deadlines.emplace(scheduler, queue, [&](std::string id, std::uint64_t token) -> ruvia::task<void> {
+        events.emplace_back("timeout");
+        (void)engine.deadline(id, token);
+        co_return;
+    },
+                      collector::SessionDeadlines::DerivedDue{});
+    const auto actions = engine.connected(info);
+    const auto response = modbusReadResponseForRequest(first(actions, collector::ProtocolActionKind::Send).bytes, true);
+    const auto token = first(actions, collector::ProtocolActionKind::ScheduleDeadline).deadlineToken;
+    const auto command = [&]() -> ruvia::task<void> {
+        events.emplace_back("command");
+        throw std::runtime_error("command failed");
+        co_return;
+    };
+
+    queue.push({ .connected = true, .info = info });
+    const bool admitted = queue.push(collector::IngressPacket{ .messageId = "first", .linkId = info.linkId, .connectionId = info.connectionId, .sessionEpoch = 1, .payload = response });
+    const bool overflow = !queue.push(collector::IngressPacket{ .connectionId = info.connectionId });
+    const bool other = queue.push(collector::IngressPacket{ .connectionId = "fast" });
+    commands.spawn(queue.run(worker, info.connectionId, command()));
+    deadlines->schedule(info.connectionId, token, std::chrono::milliseconds(0));
+    (void)scheduler.scheduleAfter(std::chrono::milliseconds(0), [&] {
+        timerFired.notify();
+    });
+    co_await timerFired.wait();
+    queue.push({ .connected = false, .info = info, .reason = "remote_closed" });
+    queue.stop();
+    release.notify();
+    co_await scope.join();
+    bool commandFailed = false;
+    try {
+        co_await commands.join();
+    } catch (const std::runtime_error& error) {
+        commandFailed = std::string_view(error.what()) == "command failed";
+    }
+    require(admitted && overflow && other, "one congested connection exhausted another connection's admission budget");
+    require(commandFailed && events == std::vector<std::string>{ "fast-response", "ready", "first-response", "command", "close" }, "a queued first response lost to its timeout, a command escaped FIFO, or shutdown discarded work");
+    require(scheduler.size() == 1, "a stale callback consumed a replacement deadline");
+}
+
 void testCollectorRuntimeOwners() {
     runRedisTest([](const ruvia::redis_executor& redis, ruvia::event_loop_ref loop) -> ruvia::task<void> {
+        co_await verifyConnectionLanes(loop);
         const auto worker = loop.worker();
         {
             ruvia::task_group scope(worker);
@@ -2245,9 +2342,8 @@ void testCollectorRuntimeOwners() {
                         collector::IngressPacket excess{ .messageId = "excess" };
                         refused = !queue.push(std::move(excess)) && excess.messageId == "excess";
                         queue.push({ .connected = false, .info = std::move(event.info), .reason = "overload" });
-                        queue.push({ .connected = true, .info = {}, .reason = {} });
-                    } else {
                         queue.stop();
+                        queue.push({ .connected = true, .info = {}, .reason = {} });
                     }
                     co_return;
                 },
@@ -3210,33 +3306,61 @@ void testRuntimeReconcile() {
         refreshEngine.connected({ .connectionId = "refreshed-connection", .linkId = "client-link", .remoteAddress = "127.0.0.1:15001", .targetId = "target-a", .sessionEpoch = 2 });
     require(has(initialActions, collector::ProtocolActionKind::BindDevice) && has(initialActions, collector::ProtocolActionKind::Send), "initial Modbus client session was not active");
     refreshEngine.reloadRetainingSessions(pollingUpdate);
-    const auto refreshes =
-        refreshEngine.refreshClientSessions(pollingPlan.refreshClientSessions);
-    require(refreshes.size() == 1 && refreshes.front().connectionId == "refreshed-connection", "changed Modbus target did not rebuild its protocol session");
-    require(has(refreshes.front().retiredActions, collector::ProtocolActionKind::CancelDeadline) && has(refreshes.front().startedActions, collector::ProtocolActionKind::BindDevice) && has(refreshes.front().startedActions, collector::ProtocolActionKind::Send), "protocol session refresh did not retire old work and start the new definition");
+    require(pollingPlan.refreshClientSessions.contains({ "client-link", "target-a" }), "changed Modbus target was not selected for refresh");
+    const auto refresh = refreshEngine.refreshClientSession("refreshed-connection");
+    require(refresh && refresh->connectionId == "refreshed-connection", "changed Modbus target did not rebuild its protocol session");
+    require(has(refresh->retiredActions, collector::ProtocolActionKind::CancelDeadline) && has(refresh->startedActions, collector::ProtocolActionKind::BindDevice) && has(refresh->startedActions, collector::ProtocolActionKind::Send), "protocol session refresh did not retire old work and start the new definition");
     const auto& initialSend = first(initialActions, collector::ProtocolActionKind::Send);
-    const auto& refreshedSend =
-        first(refreshes.front().startedActions, collector::ProtocolActionKind::Send);
+    const auto& refreshedSend = first(refresh->startedActions, collector::ProtocolActionKind::Send);
     require(initialSend.bytes.size() >= 2 && refreshedSend.bytes.size() >= 2 && (initialSend.bytes[0] != refreshedSend.bytes[0] || initialSend.bytes[1] != refreshedSend.bytes[1]), "refreshed Modbus TCP session reused an in-flight transaction id");
     require(refreshEngine.contains("refreshed-connection"), "protocol session refresh discarded the live TCP connection identity");
 }
 
 void testPollStagger() {
-    const auto now = std::chrono::steady_clock::time_point(std::chrono::seconds(12345));
-    const auto interval = std::chrono::seconds(997);
-    const auto delay = collector::staggeredPollDelay("device-a", interval, now);
-    require(delay > std::chrono::milliseconds::zero() && delay <= interval, "staggered poll delay escaped its configured interval");
-    require(delay == collector::staggeredPollDelay("device-a", interval, now), "poll phase was not stable for the same device");
-    const auto nextEpoch =
-        std::chrono::duration_cast<std::chrono::seconds>(now.time_since_epoch() + delay).count();
-    require(nextEpoch % interval.count() == collector::stablePollHash("device-a") % static_cast<std::uint64_t>(interval.count()), "poll deadline did not land on the device's stable phase");
-
-    std::set<std::chrono::milliseconds> phases;
-    for (int index = 0; index < 32; ++index) {
-        phases.insert(collector::staggeredPollDelay("device-" + std::to_string(index), interval, now));
+    using namespace std::chrono_literals;
+    using Milliseconds = std::chrono::milliseconds;
+    const auto now = std::chrono::steady_clock::time_point(12345s + 137ms + 400us);
+    const auto epoch = std::chrono::floor<Milliseconds>(now.time_since_epoch());
+    for (const auto interval : { 1s, 997s }) {
+        const auto delay = collector::staggeredPollDelay("device-a", interval, now);
+        require(delay > 0ms && delay <= interval, "staggered poll delay escaped its configured interval");
+        const auto phase = Milliseconds(collector::stablePollHash("device-a")) % interval;
+        require((epoch + delay) % interval == phase, "polling lost the absolute millisecond phase");
+        const auto slot = std::chrono::steady_clock::time_point(epoch + delay);
+        require(collector::staggeredPollDelay("device-a", interval, slot - 100us) == 1ms, "sub-millisecond remainder fired early");
+        require(collector::staggeredPollDelay("device-a", interval, slot) == interval, "polling repeated the same slot");
+        require(collector::staggeredPollDelay("device-a", interval, slot + 187ms) == interval - 187ms, "response time drifted the next poll");
+        require(collector::staggeredPollDelay("device-a", interval, slot + 4 * interval + 187ms) == interval - 187ms, "delayed round was replayed");
+        require(collector::staggeredPollDelay("device-a", interval, slot - 20000 * interval) == interval, "pre-epoch poll phase did not normalize");
     }
-    require(phases.size() > 1, "different devices collapsed onto one polling phase");
-    require(collector::staggeredPollDelay("device-a", std::chrono::seconds(1), now) == std::chrono::seconds(1), "one-second polling interval was changed by staggering");
+
+    std::array<unsigned, 1000> slots{};
+    for (int index = 0; index < 10240; ++index) {
+        const auto delay = collector::staggeredPollDelay("device-" + std::to_string(index), 1s, now);
+        require(delay > 0ms && delay <= 1s, "one-second poll escaped its period");
+        ++slots[static_cast<std::size_t>(delay.count() - 1)];
+    }
+    require(std::ranges::count(slots, 0U) < 100 && std::ranges::max(slots) < 40, "one-second device fleet clustered on too few milliseconds");
+
+    collector::DeviceDefinition device{ .id = "device-a", .readInterval = 1 };
+    const auto slot = std::chrono::steady_clock::time_point(epoch + collector::staggeredPollDelay(device.id, 1s, now));
+    collector::PollSchedule schedule;
+    std::vector<collector::ProtocolAction> actions;
+    schedule.begin(slot - 200ms);
+    schedule.arm(device, "connection", 1, actions, std::nullopt, slot - 190ms);
+    require(actions.back().deadlineAfter == 1190ms, "immediate first read was followed by a burst or lost its absolute phase");
+    require(!schedule.missed(slot + 1999ms) && schedule.missed(slot + 2s), "stale timer was not retired at the next slot");
+    schedule.begin(slot + 1s);
+    schedule.arm(device, "connection", 2, actions, std::nullopt, slot + 1900ms);
+    require(actions.back().deadlineAfter == 100ms, "a slow but timely response lost the next poll");
+    schedule.arm(device, "connection", 3, actions, std::nullopt, slot + 5237ms);
+    require(actions.back().deadlineAfter == 763ms, "delayed completion caused catch-up sends");
+    device.readInterval = 300;
+    require(schedule.openFastRead(5, slot + 6s), "readback did not open a fast-read window");
+    schedule.arm(device, "connection", 4, actions, std::nullopt, slot + 6100ms);
+    require(actions.back().deadlineAfter == 900ms, "fast reads did not align to the device's one-second phase");
+    schedule.arm(device, "connection", 5, actions, std::nullopt, slot + 11s);
+    require(actions.back().deadlineAfter == collector::staggeredPollDelay(device.id, 300s, slot + 11s), "expired fast reads did not return to the normal phase");
 
     collector::FastReadWindow window;
     require(window.pollInterval(300, 2, now) == std::chrono::seconds(300), "closed fast-read window did not use readInterval");
@@ -3251,6 +3375,42 @@ void testPollStagger() {
     const auto nearLimit = std::chrono::steady_clock::time_point::max() - std::chrono::seconds(1);
     window.open(60, nearLimit);
     require(window.active(nearLimit) && !window.active(std::chrono::steady_clock::time_point::max()), "fast-read deadline wrapped past the clock limit");
+}
+
+void testPhasedClientPoll() {
+    using Kind = collector::ProtocolActionKind;
+    using namespace std::chrono_literals;
+    auto registry = sessionFactories();
+    for (const auto* protocol : { "Modbus", "S7" }) {
+        auto config = std::make_shared<collector::RuntimeSnapshot>();
+        config->links.push_back({ .id = "link", .mode = "TCP Client", .protocol = protocol });
+        for (const auto* id : { "one", "two" }) {
+            config->devices.push_back({ .id = id, .code = id, .linkId = "link", .targetId = id, .protocol = protocol, .modbusMode = "TCP", .readInterval = 1 });
+            config->devices.back().elements.push_back({ .id = "point", .dataType = "UINT16", .registerType = "HOLDING_REGISTER", .quantity = 1, .area = "DB", .dbNumber = 1, .size = 2 });
+        }
+        auto session = registry.require(protocol).createSession(config->links.front(), "c", "one", config);
+        auto actions = session->connected();
+        const auto& phase = first(actions, Kind::ScheduleDeadline);
+        require(!has(actions, Kind::Send) && phase.deadlineAfter > 0ms && phase.deadlineAfter <= 1s, "batch connect sent before its first phase");
+        const auto token = phase.deadlineToken;
+        auto* deadlines = session->deadlineCapability();
+        actions = deadlines->deadline(token);
+        const auto& request = first(actions, Kind::ScheduleDeadline);
+        require(has(actions, Kind::Send) && request.deadlineToken != token && request.deadlineAfter > 1s, "poll phase replaced the handshake or response timeout");
+        require(deadlines->deadline(token).empty(), "expired poll token changed an in-flight request");
+
+        if (config->links.front().protocol == "Modbus") {
+            auto other = registry.require(protocol).createSession(config->links.front(), "c2", "two", config);
+            const auto firstToken = first(other->connected(), Kind::ScheduleDeadline).deadlineToken;
+            actions = other->commandCapability()->execute({ .id = "control", .deviceId = "two", .kind = "read", .payload = modbusRead(7), .timeout = 3s });
+            const auto controlTimeout = first(actions, Kind::ScheduleDeadline).deadlineToken;
+            require(first(actions, Kind::Send).commandId == "control", "initial phase held up a control request");
+            actions = other->deadlineCapability()->deadline(firstToken);
+            require(!has(actions, Kind::Send) && !has(actions, Kind::CancelDeadline) && !has(actions, Kind::FailCommand) && has(actions, Kind::ScheduleDeadline), "poll displaced an in-flight control request");
+            actions = other->deadlineCapability()->deadline(controlTimeout);
+            require(first(actions, Kind::FailCommand).commandId == "control", "poll timer swallowed the control timeout");
+        }
+    }
 }
 
 void testTcpServerListenersAreWorkerLocal() {
@@ -3630,20 +3790,37 @@ void testTcpCloseDuringPendingWrite() {
     auto& io = fixture.io;
     asio::ip::tcp::acceptor server(io, { asio::ip::make_address("127.0.0.1"), 0 });
     auto accepted = std::make_shared<asio::ip::tcp::socket>(io);
-    server.async_accept(*accepted, [](const std::error_code&) {
+    const auto sendByte = [&] {
+        const std::array<std::uint8_t, 1> payload{ 0x42 };
+        asio::write(*accepted, asio::buffer(payload));
+    };
+    server.async_accept(*accepted, [&](const std::error_code& error) {
+        if (!error) {
+            sendByte();
+        }
     });
 
     std::string connectionId;
-    int writeCompletions = 0;
+    std::vector<std::string> completions;
+    std::vector<std::int64_t> activity;
+    std::vector<std::int64_t> published;
     service::common::UuidV7State tcpUuids;
     collector::TcpTransport tcp(tcpUuids, io, fixture.scheduler.borrowTcpDeadlines(), 0, 1, [&connectionId](collector::ProtocolConnectionInfo info) {
         connectionId = std::move(info.connectionId);
     },
-                                [](collector::IngressPacket) {
+                                [&](collector::IngressPacket packet) {
+                                    activity.push_back(packet.occurredAtMs);
+                                    if (activity.size() == 1) {
+                                        sendByte();
+                                    }
                                 },
-                                [](std::string, std::string) {
+                                [&](std::string, std::string) {
+                                    completions.emplace_back("closed");
                                 },
-                                [](collector::LinkState) {
+                                [&](collector::LinkState state) {
+                                    if (state.lastActivityAtMs > 0) {
+                                        published.push_back(state.lastActivityAtMs);
+                                    }
                                 });
 
     auto snapshot = clientReconcileSnapshot();
@@ -3652,15 +3829,25 @@ void testTcpCloseDuringPendingWrite() {
     snapshot.devices.resize(1);
     snapshot.devices.front().targetId = snapshot.links.front().targets.front().id;
     tcp.reload(snapshot);
-    io.run_for(std::chrono::milliseconds(250));
+    const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (published.empty() && io.run_one_until(limit)) {
+    }
     require(!connectionId.empty(), "pending-write fixture did not connect");
+    require(activity.size() == 2 && published == std::vector<std::int64_t>{ activity.back() }, "TCP activity did not coalesce the burst and publish its trailing timestamp");
+    sendByte();
+    while (activity.size() != 3 && io.run_one_until(limit)) {
+    }
 
-    tcp.send(connectionId, std::vector<std::uint8_t>(8 * 1024 * 1024, 0x5A), [&writeCompletions](bool) {
-        ++writeCompletions;
+    tcp.send(connectionId, { 0x5A }, [&](bool success) {
+        completions.emplace_back(success ? "unexpected success" : "active");
+    });
+    tcp.send(connectionId, { 0x5B }, [&](bool success) {
+        completions.emplace_back(success ? "unexpected success" : "queued");
     });
     tcp.close(connectionId, "test_close_during_write");
-    io.run_for(std::chrono::milliseconds(250));
-    require(writeCompletions == 1, "closing a pending TCP write completed its callback more than once");
+    io.poll();
+    require(completions == std::vector<std::string>{ "active", "queued", "closed" }, "closing a socket lost, duplicated or reordered pending TCP writes");
+    require(activity.size() == 3 && published.size() == 2 && published.back() == activity.back() && fixture.scheduler.size() == 1, "disconnect omitted the final activity or retained a stale connected update alongside reconnect");
 
     tcp.stop();
     server.close();
@@ -4221,6 +4408,7 @@ int main() {
         run("runtime reconcile", testRuntimeReconcile);
         run("acquisition cycle", testAcquisitionCycle);
         run("poll stagger", testPollStagger);
+        run("phased client poll", testPhasedClientPoll);
         run("TCP Server worker-local listeners", testTcpServerListenersAreWorkerLocal);
         run("TCP Client target reconcile", testTcpClientTargetReconcile);
         run("TCP Client connection claim", testTcpClientTargetsUseConnectionClaim);

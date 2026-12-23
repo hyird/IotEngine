@@ -3,18 +3,13 @@
 // judged in observation order, interval 0, independent anchors for an attached ExternalIO scheme,
 // history_only samples, and latest values that keep every sample.
 import assert from 'node:assert/strict';
-import {
-    databaseUrl,
-    publishFixtureEvent,
-    redisUrl,
-} from '../../fixtures/integration/architecture-fixture';
+import { databaseUrl, redisUrl } from '../../fixtures/integration/architecture-fixture';
 import { ADMIN_USER_ID, until } from '../../fixtures/integration/integration-helpers-fixture';
-import { sharedChannel } from '../../fixtures/redis/redis_channel.fixture';
+import { appendTelemetry, fixturePartition } from '../../fixtures/redis/telemetry.fixture';
 
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
 const admin = ADMIN_USER_ID;
-const stream = 'iot:v3:telemetry';
 const base = Date.now() - 86400000;
 const point = crypto.randomUUID();
 const link = crypto.randomUUID();
@@ -95,33 +90,16 @@ function sampleFields(device: string, sample: Sample, id: string) {
 }
 async function publish(device: string, sample: Sample) {
     const id = crypto.randomUUID();
-    await publishFixtureEvent(redis, stream, sampleFields(device, sample, id), 'telemetry');
+    await appendTelemetry(redis, [sampleFields(device, sample, id)]);
     return id;
-}
-async function appendBatch(target: string, entries: string[][]) {
-    return (await redis.send('EVAL', [
-        `local cursor=1
-local ids={}
-while cursor <= #ARGV do
-  local count=tonumber(ARGV[cursor])
-  ids[#ids+1]=redis.call('XADD',KEYS[1],'*',unpack(ARGV,cursor+1,cursor+count))
-  cursor=cursor+count+1
-end
-redis.call('PUBLISH',KEYS[2],ids[#ids])
-return ids`,
-        '2',
-        target,
-        sharedChannel(redisUrl, `consumer:input:${target}`),
-        ...entries.flatMap((fields) => [String(fields.length), ...fields]),
-    ])) as string[];
 }
 // Append atomically and wait for the newest observation (last in these batches).
 async function publishBatch(device: string, samples: Sample[]) {
     const ids = samples.map(() => crypto.randomUUID());
     const newest = ids.at(-1);
     assert.ok(newest);
-    await appendBatch(
-        stream,
+    await appendTelemetry(
+        redis,
         samples.map((sample, index) => sampleFields(device, sample, ids[index]))
     );
     await processed(device, newest);
@@ -365,8 +343,8 @@ try {
     const last = devices[devices.length - 1];
     await send(first, [{ at: 0, value: 1, interval: 0 }]);
     await send(last, [{ at: 0, value: 1, interval: 0 }]);
-    const historyStream = `${stream}:history`;
-    const group = 'iot-engine:telemetry-persistence:history';
+    const historyStream = await fixturePartition(redis);
+    const group = 'history';
     const transitions: Sample[] = [
         { at: 90, value: 2, interval: 60 },
         { at: 70, value: 1, interval: 0, policy: 'change' },
@@ -377,13 +355,11 @@ try {
         devices.map((device) => {
             const sample =
                 device === first || device === last ? transitions[index] : { at, interval: 60 };
-            // Direct History inputs have already been normalized by Dispatch.
             return sampleFields(
                 index % 2 ? device.toUpperCase() : device,
                 {
                     ...sample,
                     valuesJson: JSON.stringify({
-                        model: { id: primary },
                         values: { [point]: { value: sample.value ?? sample.at } },
                     }),
                 },
@@ -398,7 +374,7 @@ try {
     try {
         await db.unsafe(`CREATE TRIGGER ${fault} BEFORE UPDATE ON device_data_ingest_state
             FOR EACH ROW WHEN (NEW.device_id = '${last}'::uuid) EXECUTE FUNCTION ${fault}()`);
-        ids = await appendBatch(historyStream, entries);
+        ids = await appendTelemetry(redis, entries);
         await until(async () => {
             const pending = (await redis.send('XPENDING', [
                 historyStream,

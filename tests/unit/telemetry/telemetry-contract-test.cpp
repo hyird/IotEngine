@@ -8,7 +8,7 @@
 #include "service/common/telemetry/latest.message.h"
 #include "service/common/telemetry/parsed.message.h"
 #include "service/common/types/uuid.h"
-#include "service/features/telemetry/telemetry.protocol.h"
+#include "service/features/ingest/telemetry.protocol.h"
 #include "service/infra/worker/uuid_v7.h"
 
 void require(bool value, const char* message) {

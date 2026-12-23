@@ -22,126 +22,18 @@
 #include "service/common/telemetry/telemetry.message.h"
 #include "service/common/telemetry/telemetry.port.h"
 #include "service/common/worker/identity.h"
+#include "service/features/ingest/telemetry.protocol.h"
 #include "service/features/telemetry/latest/latest.entity.h"
 #include "service/features/telemetry/latest/latest.processor.h"
 #include "service/features/telemetry/telemetry.entity.h"
-#include "service/features/telemetry/telemetry.protocol.h"
 #include "service/infra/redis/commands.h"
 #include "service/modules/device/device.tables.entity.h"
 
 namespace service::telemetry {
 
-// Dispatch 读取 parsedStream() 并复制到各消费者流；告警复制流由 alert 组件消费。
-enum class Consumer { Dispatch,
-                      History,
+enum class Consumer { History,
                       Latest,
                       Delivery };
-
-std::string consumerStream(Consumer consumer);
-
-// 一批遥测的复制回执与五份消费者副本在一个脚本内原子提交；消费者流从不修剪待确认条目，各消费者自行 XACK+XDEL。
-// KEYS[1..5]: history、latest、alerts、delivery、sync 消费者流；KEYS[6..10]: 对应流的输入通知频道；KEYS[11..]: 每条遥测的复制回执键。
-// ARGV: 按条目顺序依次为 <字段名值个数> <name> <value> ...
-// 回执已存在时不重复复制；若重复投递携带原始帧身份（raw_packet_ids 非空），只向 history 追加以补记原始帧关联。
-// 每条遥测只规范化一次，整批一次 EVAL 复制到全部消费者流；每条受影响流在整批结束时至多 PUBLISH 一次最新条目 ID。
-inline constexpr std::string_view kFanoutScript = R"lua(
-for i=1,5 do
- local kind = redis.call('TYPE',KEYS[i]).ok
- if kind ~= 'none' and kind ~= 'stream' then
-  return redis.error_reply('telemetry consumer key must be a stream')
- end
-end
-local copied = 0
-local published = {}
-local cursor = 1
-for entry=11,#KEYS do
- local count = tonumber(ARGV[cursor])
- if not count then return redis.error_reply('telemetry fanout field count is missing') end
- local fields = {'*'}
- local replay = false
- local history_only = false
- for i=cursor+1,cursor+count,2 do
-  fields[#fields+1]=ARGV[i]
-  fields[#fields+1]=ARGV[i+1]
-  if ARGV[i] == 'raw_packet_ids' and ARGV[i+1] ~= '[]' then replay = true end
-  if ARGV[i] == 'history_only' and ARGV[i+1] == '1' then history_only = true end
- end
- cursor = cursor + count + 1
- if redis.call('EXISTS',KEYS[entry]) ~= 0 then
-  if replay then
-   published[1] = redis.call('XADD',KEYS[1],unpack(fields))
-  end
- else
-  local last = history_only and 1 or 5
-  for i=1,last do
-   published[i] = redis.call('XADD',KEYS[i],unpack(fields))
-  end
-  redis.call('SET',KEYS[entry],'1','EX',604800)
-  copied = copied + 1
- end
-end
-for i=1,5 do
- if published[i] then
-  redis.call('PUBLISH',KEYS[i+5],published[i])
- end
-end
-return copied
-)lua";
-
-template <class Redis>
-ruvia::task<void> fanout(const Redis& redis, const service::message::RedisChannelScope& scope, const std::vector<message::StreamMessage>& messages) {
-    if (messages.empty()) {
-        co_return;
-    }
-    std::vector<std::string> receipts;
-    std::vector<std::vector<message::StreamField>> entries;
-    std::vector<std::string> counts;
-    receipts.reserve(messages.size());
-    entries.reserve(messages.size());
-    counts.reserve(messages.size());
-    std::size_t argumentCount = 0;
-    for (const auto& input : messages) {
-        auto parsed = message::parsedFrom(input);
-        // Dispatch 读取 parsedStream 时带条目 ID；边缘原始遥测直接扇出，没有发布顺序。
-        parsed.sequence = input.id.empty() ? std::string{} : contract::streamSequence(input.id);
-        contract::normalize(parsed);
-        receipts.push_back(std::string(message::telemetry::kFanoutReceiptPrefix) + parsed.messageId);
-        auto fields = message::parsedFields(parsed);
-        counts.push_back(std::to_string(fields.size() * 2));
-        argumentCount += 1 + fields.size() * 2;
-        entries.push_back(std::move(fields));
-    }
-    const std::string inputChannels[]{
-        message::consumer::inputChannel(scope, message::telemetry::kHistoryStream),
-        message::consumer::inputChannel(scope, message::telemetry::kLatestStream),
-        message::consumer::inputChannel(scope, message::telemetry::kAlertsStream),
-        message::consumer::inputChannel(scope, message::telemetry::kDeliveryStream),
-        message::consumer::inputChannel(scope, message::telemetry::kSyncStream)
-    };
-    std::vector<std::string_view> keys;
-    keys.reserve(10 + receipts.size());
-    keys.insert(keys.end(), { message::telemetry::kHistoryStream, message::telemetry::kLatestStream, message::telemetry::kAlertsStream, message::telemetry::kDeliveryStream, message::telemetry::kSyncStream });
-    for (const auto& channel : inputChannels) {
-        keys.push_back(channel);
-    }
-    for (const auto& receipt : receipts) {
-        keys.push_back(receipt);
-    }
-    std::vector<std::string_view> arguments;
-    arguments.reserve(argumentCount);
-    for (std::size_t index = 0; index < entries.size(); ++index) {
-        arguments.push_back(counts[index]);
-        for (const auto& field : entries[index]) {
-            arguments.push_back(field.name);
-            arguments.push_back(field.value);
-        }
-    }
-    static const ruvia::redis_script script{ kFanoutScript };
-    const auto reply = co_await redis.eval_script(script, keys, arguments);
-    if (reply.kind() != ruvia::redis_value::kind_type::integer) {
-        infra::redis::throwReplyError("telemetry fanout", reply);
-    }
-}
 
 class TelemetryProcessor {
   public:
@@ -194,9 +86,6 @@ class TelemetryProcessor {
         );
     }
 
-    static ruvia::task<void> ingest(ruvia::web_worker_context& context, const std::vector<message::StreamMessage>& messages);
-
-    // 消费者副本已由 Dispatch 规范化；这里只解码流字段。
     static ruvia::task<void> apply(ruvia::web_worker_context& context, Consumer consumer, const std::vector<message::StreamMessage>& messages);
 
   protected:

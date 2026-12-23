@@ -29,6 +29,7 @@
 #include "service/features/collector/sample/sample.processor.h"
 #include "service/features/collector/state/state.entity.h"
 #include "service/features/collector/state/state.processor.h"
+#include "service/features/ingest/journal.processor.h"
 #include "service/features/live/live.processor.h"
 #include "service/features/telemetry/latest/latest.processor.h"
 #include "service/infra/redis/consumer_notifications.h"
@@ -111,7 +112,7 @@ ruvia::task<void> seedRoute(const ruvia::redis_executor& redis, std::string_view
     (void)co_await command(redis, { "SET", owner, instance, "PX", "5000" });
 }
 
-ruvia::task<void> verifyMqttRecovery(const ruvia::redis_executor& redis) {
+ruvia::task<void> verifyMqttRecovery(const ruvia::redis_executor& redis, const ruvia::worker_ref& worker) {
     using namespace service::collector;
     mqtt::SessionOwner owner{ "link", "broker", "worker-a", "client-a" };
     require(co_await ownership::retainTarget(redis, owner.linkId, owner.targetId, owner.token), "MQTT target not acquired");
@@ -135,13 +136,14 @@ ruvia::task<void> verifyMqttRecovery(const ruvia::redis_executor& redis) {
 
     service::common::UuidV7State uuid;
     const service::common::WorkerIdentity identity{ "instance", 0, 1, kChannels };
-    CollectorDerivedProcessor collector(redis, uuid, identity);
+    co_await service::telemetry::initializeJournal(redis, kChannels);
+    ruvia::task_group scope(worker);
+    CollectorDerivedProcessor collector(redis, uuid, identity, worker, scope);
     service::message::ParsedDeviceMessage sample{ .acquisitionId = "replay", .messageId = "replay", .deviceId = "sensor", .protocol = "MQTT", .valuesJson = R"({"values":{}})" };
-    const auto stream = service::message::parsedStream();
-    const auto before = integer(co_await command(redis, { "XLEN", stream }));
     (void)co_await collector.append(sample, true);
     (void)co_await collector.append(sample, true);
-    require(integer(co_await command(redis, { "XLEN", stream })) == before + 1, "replayed MQTT sample entered telemetry twice");
+    require((co_await field(redis, service::message::telemetry::kJournal, "entries")) == "1", "replayed MQTT sample entered telemetry twice");
+    co_await scope.join();
 }
 
 ruvia::task<void> verifyReadLease(const ruvia::redis_executor& redis, const ruvia::worker_ref& worker) {
@@ -723,7 +725,7 @@ ruvia::task<void> verifyRoutes(ruvia::event_loop_ref loop, ruvia::event_loop_ref
             co_await verifyConsumerRecovery(redis, worker);
             co_await verifyDatabaseNotifications(loop, configuration, redis);
             co_await verifyReadLease(redis, worker);
-            co_await verifyMqttRecovery(redis);
+            co_await verifyMqttRecovery(redis, worker);
             auto presence = redis.subscription();
             co_await subscribe(presence, service::message::collector::presenceChannel(kChannels, kInstanceId));
             co_await verifyRouteIdentity(redis);

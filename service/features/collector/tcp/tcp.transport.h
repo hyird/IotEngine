@@ -8,7 +8,6 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
-#include <iterator>
 #include <map>
 #include <memory>
 #include <set>
@@ -101,7 +100,7 @@ class TcpTransport final {
     class Connection final : public std::enable_shared_from_this<Connection> {
       public:
         using BytesHandler =
-            std::function<void(std::string_view, std::string_view, std::vector<std::uint8_t>)>;
+            std::function<void(const std::string&, const std::string&, std::vector<std::uint8_t>)>;
         using CloseHandler = std::function<void(std::string_view, std::string_view)>;
 
         Connection(asio::ip::tcp::socket socket, std::string id, std::string remote, BytesHandler onBytes, CloseHandler onClose)
@@ -112,7 +111,11 @@ class TcpTransport final {
 
         [[nodiscard]] const std::string& remote() const noexcept { return remote_; }
 
-        void start() { read(); }
+        void start() {
+            if (!closed_) {
+                read();
+            }
+        }
 
         void close(std::string reason) { finish(std::move(reason)); }
 
@@ -144,16 +147,18 @@ class TcpTransport final {
                 if (self->closed_) {
                     return;
                 }
+                if (size != 0) {
+                    std::vector<std::uint8_t> bytes(
+                        self->readBuffer_.begin(),
+                        self->readBuffer_.begin() + static_cast<std::ptrdiff_t>(size)
+                    );
+                    self->onBytes_(self->id_, self->remote_, std::move(bytes));
+                }
                 if (error) {
                     self->finish(std::string(classify(error).reason));
-                    return;
+                } else if (!self->closed_) {
+                    self->read();
                 }
-                std::vector<std::uint8_t> bytes(
-                    self->readBuffer_.begin(),
-                    self->readBuffer_.begin() + static_cast<std::ptrdiff_t>(size)
-                );
-                self->onBytes_(self->id_, self->remote_, std::move(bytes));
-                self->read();
             });
         }
 
@@ -164,16 +169,15 @@ class TcpTransport final {
             }
             writing_ = true;
             asio::async_write(socket_, asio::buffer(writes_.front().bytes), [self = shared_from_this()](const std::error_code& error, std::size_t) {
-                if (self->writes_.empty()) {
-                    self->writing_ = false;
+                if (self->closed_) {
                     return;
                 }
                 auto handler = std::move(self->writes_.front().handler);
                 self->writes_.pop_front();
-                if (handler) {
-                    handler(!error && !self->closed_);
-                }
                 self->writing_ = false;
+                if (handler) {
+                    handler(!error);
+                }
                 if (self->closed_) {
                     return;
                 }
@@ -181,7 +185,9 @@ class TcpTransport final {
                     self->finish(std::string(classify(error).reason));
                     return;
                 }
-                self->writeNext();
+                if (!self->writing_) {
+                    self->writeNext();
+                }
             });
         }
 
@@ -194,17 +200,16 @@ class TcpTransport final {
             socket_.cancel(ignored);
             socket_.shutdown(asio::ip::tcp::socket::shutdown_both, ignored);
             socket_.close(ignored);
-            // The active async_write borrows the first buffer until its completion callback.
-            // Keep that entry alive and let the callback fail it exactly once; queued entries
-            // after it have not started and can be failed immediately.
-            const auto firstQueued = writing_ && !writes_.empty() ? std::next(writes_.begin())
-                                                                  : writes_.begin();
-            for (auto pending = firstQueued; pending != writes_.end(); ++pending) {
-                if (pending->handler) {
-                    pending->handler(false);
+            // 先按发送顺序完成所有回调，再通知断开。Asio 仍借用首项缓冲区，
+            // 但其迟到的完成回调不能再访问已经停机的会话。
+            for (auto& pending : writes_) {
+                if (auto handler = std::move(pending.handler)) {
+                    handler(false);
                 }
             }
-            writes_.erase(firstQueued, writes_.end());
+            while (writes_.size() > (writing_ ? 1U : 0U)) {
+                writes_.pop_back();
+            }
             onClose_(id_, reason);
         }
 
@@ -254,6 +259,9 @@ class TcpTransport final {
       private:
         void accept() {
             acceptor_.async_accept([self = shared_from_this()](const std::error_code& error, asio::ip::tcp::socket socket) {
+                if (!self->acceptor_.is_open()) {
+                    return;
+                }
                 if (!error) {
                     std::string remote;
                     std::error_code endpointError;
@@ -268,7 +276,7 @@ class TcpTransport final {
                     }
                     return;
                 }
-                if (error == asio::error::operation_aborted || !self->acceptor_.is_open()) {
+                if (error == asio::error::operation_aborted) {
                     return;
                 }
                 self->retryToken_ = self->deadlines_.scheduleAfter(std::chrono::milliseconds(50), [self] {
@@ -449,7 +457,6 @@ class TcpTransport final {
                 auto socket = std::move(*currentAttempt->socket);
                 currentAttempt->socket.reset();
                 self->owner.addConnection(self->link, self->target.id, currentAttempt->token, self->endpoint(), std::move(socket));
-                self->owner.publish(self->link.id, "connected");
             };
             if (!addressError) {
                 currentAttempt->socket->async_connect({ address, target.port }, connected);
@@ -590,9 +597,15 @@ class TcpTransport final {
 
     void removeConnection(std::string_view id, std::string_view reason, bool notifyClient);
 
+    void publishActivity(const std::string& linkId, bool server);
+
     void publish(std::string_view linkId, std::string state, std::string_view reason = {}, std::string_view error = {}) {
-        if (!onState_) {
+        if (!onState_ || stopped_) {
             return;
+        }
+        if (const auto pending = activityUpdates_.find(linkId); pending != activityUpdates_.end()) {
+            deadlines_.cancel(pending->second);
+            activityUpdates_.erase(pending);
         }
         LinkState status{ .linkId = std::string(linkId),
                           .workerIndex = workerIndex_,
@@ -637,6 +650,7 @@ class TcpTransport final {
     std::map<std::string, std::string, std::less<>> connectionTargets_;
     std::map<std::string, std::uint64_t, std::less<>> connectionEpochs_;
     std::map<std::string, std::int64_t, std::less<>> lastActivity_;
+    std::map<std::string, TcpDeadlineCallbacks::Token, std::less<>> activityUpdates_;
     std::uint64_t sessionEpoch_ = 0;
     bool stopped_ = true;
 };

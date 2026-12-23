@@ -48,8 +48,7 @@ struct ParsedDeviceMessage {
     std::int64_t storageIntervalSeconds = 0;
     std::int64_t onlineWindowMs = 300000;
     std::string source = "push";
-    // 进入 parsedStream 的遥测（采集与派生）的发布顺序：条目 ID 的定宽可排序文本，由 Dispatch 扇出时写入。
-    // 派生输出在状态 CAS 内追加到 parsedStream，相同观测时间下以此裁决最新值；直接扇出的边缘原始遥测为空。
+    // 分区版本和流条目 ID 的定宽排序键；观测时间相同时按发布顺序裁决。
     std::string sequence;
     std::string valuesJson;
     std::vector<std::vector<std::uint8_t>> rawPayloads;

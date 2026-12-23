@@ -7,6 +7,7 @@ import {
     signAccessToken,
     until,
 } from '../../fixtures/integration/integration-helpers-fixture';
+import { journalDrained } from '../../fixtures/redis/telemetry.fixture';
 
 // 真实链路：HTTP 建规则 → 源设备经 EdgeNode 上报遥测 → 同步消费者经指令提交写入目标设备 → EdgeNode 收到命令并回执。
 const db = new Bun.SQL(databaseUrl),
@@ -187,10 +188,7 @@ async function processed(recordId: string) {
             (await db`SELECT 1 FROM device_data_acquisition WHERE id=${recordId}`).length > 0,
         `telemetry ${recordId} was not persisted`
     );
-    await until(
-        async () => Number(await redis.send('XLEN', ['iot:v3:telemetry:sync'])) === 0,
-        'data sync stream was not drained'
-    );
+    await until(() => journalDrained(redis), 'data sync stream was not drained');
 }
 // 样本时间取过去的固定时钟偏移，确保设备时间不被接收时间截断，重放时观测时间不变。
 const clock = Date.now() - 120000;

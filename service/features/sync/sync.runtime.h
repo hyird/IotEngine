@@ -18,7 +18,7 @@
 
 namespace service::sync {
 
-// 每个 Service Worker 以同一消费组认领遥测同步副本；整批处理提交后才确认并删除条目。
+// 同步组按分区认领，提交后独立确认。
 class DataSyncRuntime final {
   public:
     DataSyncRuntime() = default;
@@ -32,9 +32,6 @@ class DataSyncRuntime final {
     void stop() noexcept { tasks_.stop(); }
 
   private:
-    static constexpr std::string_view kTelemetryGroup{ "iot-engine:telemetry-persistence:sync" };
-    static constexpr auto kFailureBackoff = std::chrono::milliseconds(250);
-
     ruvia::task<void> consumeTelemetry(ruvia::web_worker_context& context, service::infra::StartupSignal& ready, ruvia::stop_token stop);
 
     infra::WorkerTaskGroup<> tasks_;

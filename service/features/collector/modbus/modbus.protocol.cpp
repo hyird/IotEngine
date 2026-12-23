@@ -54,7 +54,11 @@ auto Session::connected() -> std::vector<ProtocolAction> {
     std::vector<ProtocolAction> actions;
     for (const auto* device : boundDevices_) {
         actions.push_back(bindAction(*device));
-        enqueuePollNow(*device);
+        if (staggerFirstPoll(link_, *device, *snapshot_)) {
+            schedulePoll(*device, actions);
+        } else {
+            enqueuePollNow(*device);
+        }
     }
     appendNext(actions);
     return actions;
@@ -172,13 +176,13 @@ auto Session::disconnected(std::string_view reason) -> std::vector<ProtocolActio
         appendQueueFailures(queue.highReads, reason, actions);
         appendQueueFailures(queue.normalWrites, reason, actions);
         appendQueueFailures(queue.normalReads, reason, actions);
+        queue.pollDeadline = 0;
     }
     for (const auto& [token, device] : pollDeadlines_) {
         (void)device;
         actions.push_back({ .kind = ProtocolActionKind::CancelDeadline, .connectionId = connectionId_, .deadlineToken = token });
     }
     pollDeadlines_.clear();
-    pollDevices_.clear();
     inflight_.reset();
     receiveBuffer_.clear();
     return actions;
@@ -295,10 +299,15 @@ auto Session::deadline(std::uint64_t token) -> std::vector<ProtocolAction> {
     if (poll != pollDeadlines_.end()) {
         const auto* device = poll->second;
         pollDeadlines_.erase(poll);
-        pollDevices_.erase(device->id);
+        auto& queue = queues_.at(device->id);
+        queue.pollDeadline = 0;
         std::vector<ProtocolAction> actions;
-        enqueuePollNow(*device);
-        appendNext(actions);
+        if (queue.schedule.missed() || (inflight_ && inflight_->device == device) || queue.size() >= kMaximumDeviceQueue) {
+            schedulePoll(*device, actions);
+        } else {
+            enqueuePollNow(*device);
+            appendNext(actions);
+        }
         return actions;
     }
     if (!inflight_ || inflight_->deadlineToken != token) {
@@ -401,31 +410,23 @@ auto Session::compileElementCommand(const DeviceDefinition& device, ProtocolComm
 }
 
 auto Session::schedulePoll(const DeviceDefinition& device, std::vector<ProtocolAction>& actions) -> void {
-    if (device.elements.empty() || pollDevices_.contains(device.id)) {
+    auto& queue = queues_.at(device.id);
+    if (device.elements.empty() || queue.pollDeadline != 0) {
         return;
     }
-    const auto token = nextDeadlineToken_++;
-    pollDeadlines_[token] = &device;
-    pollDevices_.insert(device.id);
-    const auto interval = fastReads_[device.id].pollInterval(device.readInterval, device.commandFastReadInterval);
-    actions.push_back({ .kind = ProtocolActionKind::ScheduleDeadline, .connectionId = connectionId_, .deviceId = device.id, .deviceCode = device.code, .deadlineToken = token, .deadlineAfter = staggeredPollDelay(device.id, interval) });
+    queue.pollDeadline = nextDeadlineToken_++;
+    pollDeadlines_.emplace(queue.pollDeadline, &device);
+    queue.schedule.arm(device, connectionId_, queue.pollDeadline, actions);
 }
 
 auto Session::openFastRead(const DeviceDefinition& device, std::vector<ProtocolAction>& actions) -> void {
-    auto& window = fastReads_[device.id];
-    window.open(device.commandFastReadDuration);
-    if (!window.active()) {
+    auto& queue = queues_.at(device.id);
+    if (!queue.schedule.openFastRead(device.commandFastReadDuration) || queue.pollDeadline == 0) {
         return;
     }
-    const auto pending = std::find_if(pollDeadlines_.begin(), pollDeadlines_.end(), [&](const auto& entry) {
-        return entry.second->id == device.id;
-    });
-    if (pending == pollDeadlines_.end()) {
-        return;
-    }
-    actions.push_back({ .kind = ProtocolActionKind::CancelDeadline, .connectionId = connectionId_, .deadlineToken = pending->first });
-    pollDeadlines_.erase(pending);
-    pollDevices_.erase(device.id);
+    actions.push_back({ .kind = ProtocolActionKind::CancelDeadline, .connectionId = connectionId_, .deadlineToken = queue.pollDeadline });
+    pollDeadlines_.erase(queue.pollDeadline);
+    queue.pollDeadline = 0;
     schedulePoll(device, actions);
 }
 
@@ -440,6 +441,7 @@ auto Session::enqueuePollNow(const DeviceDefinition& device) -> void {
     if (alreadyQueued) {
         return;
     }
+    queue.schedule.begin();
     for (auto& command : pollCommands(device)) {
         if (queue.size() >= kMaximumDeviceQueue) {
             break;
@@ -768,15 +770,15 @@ auto Session::consumeResponse(const ProtocolInput& input, const DeviceDefinition
         return actions;
     }
 
-    const auto parsed =
+    auto parsed =
         parsedAction(input, device, frame, inflight_->request, inflight_->command.id);
-    if (inflight_->command.kind == "poll") {
-        pollCycles_[device.id].observe(parsed, actions);
-    } else {
-        actions.push_back(parsed);
-    }
     if (inflight_->phase == Phase::Readback) {
         openFastRead(device, actions);
+    }
+    if (inflight_->command.kind == "poll") {
+        pollCycles_[device.id].observe(std::move(parsed), actions);
+    } else {
+        actions.push_back(std::move(parsed));
     }
     if (inflight_->phase == Phase::Readback &&
         !inflight_->command.expectedReadbackData.empty()) {
@@ -911,8 +913,8 @@ auto Session::finishCompletedOperation(const ProtocolCommand& completed, const D
             pollCycles_[device.id].fail();
         }
         if (!pollRemaining) {
-            pollCycles_[device.id].finish(actions);
             schedulePoll(device, actions);
+            pollCycles_[device.id].finish(actions);
         }
     }
     appendNext(actions);

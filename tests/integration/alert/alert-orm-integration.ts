@@ -1,10 +1,5 @@
 import assert from 'node:assert/strict';
-import {
-    apiBase,
-    databaseUrl,
-    publishFixtureEvent,
-    redisUrl,
-} from '../../fixtures/integration/architecture-fixture';
+import { apiBase, databaseUrl, redisUrl } from '../../fixtures/integration/architecture-fixture';
 import {
     ADMIN_USER_ID,
     ensureAuthSession,
@@ -12,7 +7,7 @@ import {
     until,
 } from '../../fixtures/integration/integration-helpers-fixture';
 import { openSnapshotSubscription } from '../../fixtures/live/sse-fixture';
-import { sharedChannel } from '../../fixtures/redis/redis_channel.fixture';
+import { appendTelemetry, fixturePartition } from '../../fixtures/redis/telemetry.fixture';
 
 const db = new Bun.SQL(databaseUrl);
 const streams: Awaited<ReturnType<typeof openSnapshotSubscription>>[] = [];
@@ -108,7 +103,7 @@ function sampleFields(value: number, observedAt: number, messageId: string, devi
 
 async function publish(value: number, observedAt: number, messageId = crypto.randomUUID()) {
     const fields = sampleFields(value, observedAt, messageId);
-    await publishFixtureEvent(redis, 'iot:v3:telemetry', fields, 'telemetry');
+    await appendTelemetry(redis, [fields]);
     await until(
         async () =>
             (await db`SELECT 1 FROM alert_evaluation_receipt WHERE message_id=${messageId}`)
@@ -118,24 +113,10 @@ async function publish(value: number, observedAt: number, messageId = crypto.ran
     return { messageId, fields };
 }
 
-const alertStream = 'iot:v3:telemetry:alerts';
+const alertStream = await fixturePartition(redis);
 
-// Make the complete batch visible to the consumer at once, including replays.
-async function sendAlertBatch(...samples: string[][]) {
-    return (await redis.send('EVAL', [
-        `local width=tonumber(ARGV[1])
-         local ids={}
-         for i=2,#ARGV,width do
-             ids[#ids+1]=redis.call('XADD',KEYS[1],'*',unpack(ARGV,i,i+width-1))
-         end
-         redis.call('PUBLISH',KEYS[2],ids[#ids])
-         return ids`,
-        '2',
-        alertStream,
-        sharedChannel(redisUrl, `consumer:input:${alertStream}`),
-        String(samples[0].length),
-        ...samples.flat(),
-    ])) as string[];
+function sendAlertBatch(...samples: string[][]) {
+    return appendTelemetry(redis, samples);
 }
 
 async function acknowledged(ids: string[]) {
@@ -238,7 +219,7 @@ async function checkBatchedAlertInputs() {
 }
 
 async function checkAtomicAlertWave() {
-    const group = 'iot-engine:telemetry-persistence:alerts';
+    const group = 'alerts';
     const peerMessage = crypto.randomUUID();
     const message = crypto.randomUUID();
     const at = Date.now();
@@ -330,7 +311,7 @@ async function checkAtomicAlertWave() {
 
     // Replaying an already committed wave after resolution must not reopen it.
     const recovery = crypto.randomUUID();
-    await publishFixtureEvent(redis, alertStream, sampleFields(10, at + 1, recovery));
+    await sendAlertBatch(sampleFields(10, at + 1, recovery));
     await until(
         async () =>
             (await db`SELECT 1 FROM alert_evaluation_receipt WHERE message_id=${recovery}`)
@@ -467,25 +448,8 @@ try {
         await db`SELECT rule_id,status FROM open_alert_record WHERE device_id=${device}`;
     assert.deepEqual(new Set(records.map((row) => row.rule_id)), new Set([threshold, rate, bit]));
     assert(records.every((row) => row.status === 'active'));
-    const replayId = String(
-        await publishFixtureEvent(
-            redis,
-            'iot:v3:telemetry:alerts',
-            triggered.fields,
-            'telemetry-alerts'
-        )
-    );
-    await until(
-        async () =>
-            (
-                (await redis.send('XRANGE', [
-                    'iot:v3:telemetry:alerts',
-                    replayId,
-                    replayId,
-                ])) as unknown[]
-            ).length === 0,
-        'duplicate alert input was not acknowledged'
-    );
+    const replayIds = await sendAlertBatch(triggered.fields);
+    await until(() => acknowledged(replayIds), 'duplicate alert input was not acknowledged');
     assert.equal((await db`SELECT id FROM open_alert_record WHERE device_id=${device}`).length, 3);
     await publish(20, timestamp + 20);
     assert(

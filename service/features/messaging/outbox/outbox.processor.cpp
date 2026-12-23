@@ -21,6 +21,7 @@
 #include <ruvia/db_pg_repository.h>
 #include <ruvia/db_query.h>
 #include <ruvia/db_repository.h>
+#include <ruvia/decimal_text.h>
 #include <ruvia/model_scalars.h>
 #include <ruvia/operation_options.h>
 #include <ruvia/redis_executor.h>
@@ -39,6 +40,7 @@
 #include "service/common/messaging/stream.h"
 #include "service/common/observability/observability.message.h"
 #include "service/common/packet_log/packet_log.message.h"
+#include "service/common/telemetry/telemetry.message.h"
 #include "service/common/types/uuid.h"
 #include "service/common/vpn/vpn.message.h"
 #include "service/common/vpn/vpn.port.h"
@@ -366,7 +368,6 @@ ruvia::task<void> OutboxProcessor::collectMetrics(ruvia::web_worker_context& con
     streams.reserve(4 + serviceWorkerCount_ + collectorWorkerCount_);
     streams.push_back({ "runtime_config", service::message::configuration::runtimeChangesStream(), "iot-engine:runtime-reconciler" });
     streams.push_back({ "access_session", service::message::access::stream::sessionChanges(), "iot-engine:open-webhook" });
-    streams.push_back({ "telemetry", message::parsedStream(), "iot-engine:telemetry-persistence:dispatch" });
     streams.push_back({ "command_result", message::commandResultStream(), "iot-engine:command-result" });
     for (std::size_t index = 0; index < serviceWorkerCount_; ++index) {
         streams.push_back({ "webhook_config_" + std::to_string(index), service::message::access::stream::catalogChanges(index), "iot-engine:open-webhook" });
@@ -377,6 +378,10 @@ ruvia::task<void> OutboxProcessor::collectMetrics(ruvia::web_worker_context& con
     // Dynamic XLEN/XPENDING slots have different reply shapes. A missing
     // group must not suppress the other streams' metrics.
     auto pipeline = ruvia::redis(context).pipeline();
+    constexpr std::array<std::string_view, 6> fields{ "entries", "pending", "bytes", "version", "partitions", "replays" };
+    for (auto field : fields) {
+        pipeline.command("HGET", message::telemetry::kJournal, field);
+    }
     for (const auto& spec : streams) {
         pipeline.command("XLEN", spec.stream);
         if (!spec.group.empty()) {
@@ -385,6 +390,14 @@ ruvia::task<void> OutboxProcessor::collectMetrics(ruvia::web_worker_context& con
     }
     const auto replies = co_await std::move(pipeline).exec();
     std::size_t replyIndex = 0;
+    for (auto field : fields) {
+        const auto& value = replies.at(replyIndex++);
+        if (!value.is_null() && !value.is_string()) {
+            infra::redis::throwReplyError("telemetry metrics", value);
+        }
+        const auto number = value.is_null() ? 0 : ruvia::parse_integer<std::int64_t>(value.string()).value();
+        observability_.setGauge("iot_engine_stream_telemetry_" + std::string(field), number);
+    }
     for (const auto& spec : streams) {
         if (replyIndex < replies.size() && replies[replyIndex].is_integer()) {
             observability_.setGauge("iot_engine_stream_" + spec.suffix + "_entries", replies[replyIndex].integer());

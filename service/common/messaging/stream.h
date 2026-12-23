@@ -20,10 +20,6 @@ inline std::string configStream(std::size_t workerIndex, std::string_view instan
     return workerStream(kConfigStreamPrefix, workerIndex, {}, instance);
 }
 
-inline std::string parsedStream() {
-    return "iot:v3:telemetry";
-}
-
 inline std::string commandStream(std::size_t workerIndex, bool highPriority, std::string_view instance) {
     return workerStream(kCommandStreamPrefix, workerIndex, highPriority ? ":high" : ":normal", instance);
 }

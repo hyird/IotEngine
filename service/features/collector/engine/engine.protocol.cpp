@@ -179,42 +179,27 @@ std::shared_ptr<const RuntimeSnapshot> ProtocolEngine::snapshot() const noexcept
     return snapshot_;
 }
 
-std::vector<ProtocolSessionRefresh>
-ProtocolEngine::refreshClientSessions(const std::set<ClientTargetKey>& targets) {
-    std::vector<ProtocolSessionRefresh> refreshed;
-    for (auto& [connectionId, entry] : sessions_) {
-        if (entry.info.targetId.empty() ||
-            !targets.contains({ entry.info.linkId, entry.info.targetId })) {
-            continue;
-        }
-
-        const auto* link = snapshot_->findLink(entry.info.linkId);
-        if (!link || link->mode != "TCP Client" ||
-            link->status != "enabled") {
-            continue;
-        }
-        const auto target = std::find_if(
-            link->targets.begin(),
-            link->targets.end(),
-            [&entry](const auto& candidate) {
-                return candidate.id == entry.info.targetId && candidate.status == "enabled";
-            }
-        );
-        // A removed or disabled target is being closed by TcpTransport. Let its real disconnected
-        // event retire the protocol session and connection epoch in the normal order.
-        if (target == link->targets.end()) {
-            continue;
-        }
-
-        const auto& factory = registry_.require(link->protocol);
-        auto nextSession = factory.createSession(*link, connectionId, entry.info.targetId, snapshot_);
-        nextSession->inheritTransportState(*entry.session);
-        auto startedActions = nextSession->connected();
-        auto retiredActions = entry.session->disconnected("configuration_reloaded");
-        entry.session = std::move(nextSession);
-        refreshed.push_back({ .connectionId = connectionId, .retiredActions = std::move(retiredActions), .startedActions = std::move(startedActions) });
+std::optional<ProtocolSessionRefresh> ProtocolEngine::refreshClientSession(std::string_view connectionId) {
+    const auto current = sessions_.find(connectionId);
+    if (current == sessions_.end()) {
+        return std::nullopt;
     }
-    return refreshed;
+    auto& entry = current->second;
+    const auto* link = snapshot_->findLink(entry.info.linkId);
+    if (!link || link->mode != "TCP Client" || link->status != "enabled" ||
+        std::ranges::none_of(link->targets, [&entry](const auto& target) {
+            return target.id == entry.info.targetId && target.status == "enabled";
+        })) {
+        return std::nullopt;
+    }
+
+    const auto& factory = registry_.require(link->protocol);
+    auto next = factory.createSession(*link, current->first, entry.info.targetId, snapshot_);
+    next->inheritTransportState(*entry.session);
+    auto started = next->connected();
+    auto retired = entry.session->disconnected("configuration_reloaded");
+    entry.session = std::move(next);
+    return ProtocolSessionRefresh{ .connectionId = current->first, .retiredActions = std::move(retired), .startedActions = std::move(started) };
 }
 
 std::vector<ProtocolAction> ProtocolEngine::connected(ProtocolConnectionInfo info) {

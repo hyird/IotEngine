@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <span>
 #include <stdexcept>
@@ -59,8 +60,7 @@ class ProtocolEngine final {
 
     [[nodiscard]] std::shared_ptr<const RuntimeSnapshot> snapshot() const noexcept;
 
-    [[nodiscard]] std::vector<ProtocolSessionRefresh>
-    refreshClientSessions(const std::set<ClientTargetKey>& targets);
+    [[nodiscard]] std::optional<ProtocolSessionRefresh> refreshClientSession(std::string_view connectionId);
 
     [[nodiscard]] std::vector<ProtocolAction> connected(ProtocolConnectionInfo info);
 

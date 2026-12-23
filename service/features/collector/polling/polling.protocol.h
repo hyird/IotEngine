@@ -177,6 +177,10 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
         for (auto& state : devices_) {
             if (token == state.pollDeadline) {
                 state.pollDeadline = 0;
+                if (state.schedule.missed() || (pending_ && &devices_[pending_->device] == &state)) {
+                    schedulePoll(state, actions);
+                    break;
+                }
                 state.pollIndex = 0;
                 state.polling = !state.device->elements.empty();
                 try {
@@ -204,7 +208,7 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
         std::size_t pollIndex = 0;
         std::uint64_t pollDeadline = 0;
         AcquisitionCycle cycle;
-        FastReadWindow fastRead;
+        PollSchedule schedule;
     };
 
     struct Operation {
@@ -226,8 +230,13 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
             throw std::invalid_argument("polling_connection_requires_one_device");
         }
         for (const auto* device : selected) {
-            devices_.push_back({ device, Exchange(*device), false, !device->elements.empty() });
+            auto& state = devices_.emplace_back(DeviceState{ device, Exchange(*device) });
             actions.push_back({ .kind = ProtocolActionKind::BindDevice, .connectionId = connectionId_, .deviceId = device->id, .deviceCode = device->code });
+            if (staggerFirstPoll(link_, *device, *snapshot_)) {
+                schedulePoll(state, actions);
+            } else {
+                state.polling = !device->elements.empty();
+            }
         }
     }
 
@@ -326,12 +335,17 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
         requestDeadline_ = 0;
     }
 
+    void schedulePoll(DeviceState& state, std::vector<ProtocolAction>& actions) {
+        state.pollDeadline = nextToken_++;
+        state.schedule.arm(*state.device, connectionId_, state.pollDeadline, actions);
+    }
+
     void advance(std::vector<ProtocolAction>& actions) {
         if (closed_ || pending_) {
             return;
         }
         for (std::size_t i = 0; i < devices_.size(); ++i) {
-            if (!devices_[i].ready) {
+            if (!devices_[i].ready && (devices_[i].pollDeadline == 0 || !commands_.empty())) {
                 auto bytes = devices_[i].exchange.handshake();
                 if (!bytes.empty()) {
                     pending_ = Operation{ .device = i, .phase = Phase::Handshake };
@@ -365,11 +379,12 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
             }
             if (state.pollIndex >= state.device->elements.size()) {
                 state.polling = false;
+                schedulePoll(state, actions);
                 state.cycle.finish(actions);
-                state.pollDeadline = nextToken_++;
-                const auto interval = state.fastRead.pollInterval(state.device->readInterval, state.device->commandFastReadInterval);
-                actions.push_back({ .kind = ProtocolActionKind::ScheduleDeadline, .connectionId = connectionId_, .deviceId = state.device->id, .deadlineToken = state.pollDeadline, .deadlineAfter = staggeredPollDelay(state.device->id, interval) });
                 continue;
+            }
+            if (state.pollIndex == 0) {
+                state.schedule.begin();
             }
             pending_ = Operation{ .device = i, .element = &state.device->elements[state.pollIndex], .phase = Phase::Read };
             roundRobin_ = (i + 1) % devices_.size();
@@ -414,7 +429,7 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
         }
         auto parsed = parsedAction(input, state, operation, reply.data);
         if (operation.phase == Phase::Readback) {
-            state.fastRead.open(state.device->commandFastReadDuration);
+            (void)state.schedule.openFastRead(state.device->commandFastReadDuration);
             actions.push_back(std::move(parsed));
             actions.push_back(commandResult(operation, reply.data == operation.expected, "polling_readback_mismatch"));
         } else {

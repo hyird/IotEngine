@@ -5,8 +5,10 @@
 #include <initializer_list>
 #include <map>
 
+#include <ruvia/binary_text_encoding.h>
 #include <ruvia/db_installer.h>
 #include <ruvia/db_pg_repository.h>
+#include <ruvia/model_json.h>
 #include <ruvia/stop_token.h>
 
 #include "service/common/database/advisory_lock.h"
@@ -30,12 +32,34 @@ void selectColumns(ruvia::db_query& query, std::initializer_list<std::string_vie
 }
 
 ruvia::db_expr unpackValue(const ruvia::db_expr& value) {
-    return ruvia::db_expr::case_when({ { (ruvia::db_expr::call("jsonb_typeof", { value }) == "object") && ruvia::pg_expr::json_has_key(value, "value"), ruvia::pg_expr::json_get(value, "value") } }, value);
+    // -> 对缺键和非对象返回 SQL NULL，显式的 JSON null 则仍是一个 jsonb 值。
+    return ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get(value, "value"), value });
 }
 
-ruvia::db_expr timestamp(std::int64_t milliseconds) {
-    return ruvia::db_expr::call("to_timestamp", { ruvia::db_expr::value(milliseconds).cast(ruvia::db_data_type::double_) / 1000.0 });
+ruvia::db_expr timestamp(const ruvia::db_expr& milliseconds) {
+    return ruvia::db_expr::call("to_timestamp", { milliseconds.cast(ruvia::db_data_type::double_) / 1000.0 });
 }
+
+RUVIA_MODEL(
+    HistoryInput,
+    RUVIA_REQUIRED_FIELD(input_sequence, std::int64_t),
+    RUVIA_REQUIRED_FIELD(observed_at_ms, std::int64_t),
+    RUVIA_REQUIRED_FIELD(id, ruvia::uuid),
+    RUVIA_REQUIRED_FIELD(device_id, ruvia::uuid),
+    RUVIA_REQUIRED_FIELD(link_id, ruvia::uuid),
+    RUVIA_REQUIRED_FIELD(connection_id, ruvia::uuid),
+    RUVIA_REQUIRED_FIELD(protocol, ruvia::model_string),
+    RUVIA_REQUIRED_FIELD(source, ruvia::model_string),
+    RUVIA_REQUIRED_FIELD(occurred_at_ms, std::int64_t),
+    RUVIA_REQUIRED_FIELD(data, ruvia::json_object),
+    RUVIA_REQUIRED_FIELD(raw_payload_hex, ruvia::model_array<ruvia::model_string>),
+    RUVIA_REQUIRED_FIELD(storage_policy, ruvia::model_string),
+    RUVIA_REQUIRED_FIELD(history_only, bool),
+    RUVIA_OPTIONAL_FIELD(configuration_digest, ruvia::model_string),
+    RUVIA_REQUIRED_FIELD(journal_derived, bool),
+    RUVIA_REQUIRED_FIELD(storage_interval, std::int64_t),
+    RUVIA_REQUIRED_FIELD(sequence, ruvia::model_string)
+);
 
 } // namespace
 
@@ -43,7 +67,8 @@ void TelemetryProcessor::appendStoragePolicy(ruvia::db_query_builder<service::de
     using Type = ruvia::db_data_type;
     bool needsChange = false;
     bool needsInterval = false;
-    ruvia::db_query incoming;
+    ruvia::model_array<HistoryInput> rows;
+    rows.resize(messages.size());
     for (std::size_t index = 0; index < messages.size(); ++index) {
         const auto& parsed = *messages[index];
         const bool journalDerived = !authoritativeDerivedHistory && parsed.source == "derived" && !parsed.configurationDigest.empty();
@@ -51,19 +76,58 @@ void TelemetryProcessor::appendStoragePolicy(ruvia::db_query_builder<service::de
             needsChange |= parsed.storagePolicy == "change";
             needsInterval |= parsed.storageIntervalSeconds != 0;
         }
-        incoming.values({ ruvia::db_expr::value(static_cast<std::int64_t>(index)).cast(Type::big_int), timestamp(parsed.observedAtMs), ruvia::db_expr::value(parsed.messageId).cast(Type::uuid), ruvia::db_expr::value(parsed.deviceId).cast(Type::uuid), ruvia::db_expr::value(parsed.linkId).cast(Type::uuid), ruvia::db_expr::value(parsed.connectionId).cast(Type::uuid), ruvia::db_expr::value(parsed.protocol).cast(Type::text), ruvia::db_expr::value(parsed.source).cast(Type::text), timestamp(parsed.occurredAtMs), ruvia::db_expr::value(parsed.valuesJson).cast(Type::jsonb), ruvia::db_expr::value(message::rawPayloadsJson(parsed.rawPayloads)).cast(Type::jsonb), ruvia::db_expr::value(parsed.storagePolicy).cast(Type::text), ruvia::db_expr::value(parsed.historyOnly).cast(Type::boolean), parsed.configurationDigest.empty() ? ruvia::db_expr::null().cast(Type::text) : ruvia::db_expr::value(parsed.configurationDigest).cast(Type::text), ruvia::db_expr::value(journalDerived).cast(Type::boolean), ruvia::db_expr::value(parsed.storageIntervalSeconds).cast(Type::big_int), ruvia::db_expr::value(parsed.sequence).cast(Type::text) });
+        auto& row = rows[index];
+        row.set<"input_sequence">(static_cast<std::int64_t>(index))
+            .set<"observed_at_ms">(parsed.observedAtMs)
+            .set<"id">(ruvia::uuid{ parsed.messageId })
+            .set<"device_id">(ruvia::uuid{ parsed.deviceId })
+            .set<"link_id">(ruvia::uuid{ parsed.linkId })
+            .set<"connection_id">(ruvia::uuid{ parsed.connectionId })
+            .set<"protocol">(parsed.protocol)
+            .set<"source">(parsed.source)
+            .set<"occurred_at_ms">(parsed.occurredAtMs)
+            .set<"data">(ruvia::json_object::parse(parsed.valuesJson).value())
+            .set<"storage_policy">(parsed.storagePolicy)
+            .set<"history_only">(parsed.historyOnly)
+            .set<"journal_derived">(journalDerived)
+            .set<"storage_interval">(parsed.storageIntervalSeconds)
+            .set<"sequence">(parsed.sequence);
+        if (!parsed.configurationDigest.empty()) {
+            row.set<"configuration_digest">(parsed.configurationDigest);
+        }
+        auto& payloads = row.ensure<"raw_payload_hex">();
+        payloads.reserve(parsed.rawPayloads.size());
+        for (const auto& payload : parsed.rawPayloads) {
+            payloads.emplace_back(ruvia::encode_upper_hex(std::as_bytes(std::span(payload))));
+        }
     }
-    ruvia::db_query valid;
-    valid.select(ruvia::db_expr::star("incoming")).from("incoming").join(ruvia::db_join_type::inner, service::device::entities::DeviceEntity::table_name(), "current_device", (service::device::entities::DeviceEntity::column<"id">("current_device").to_expr() == ruvia::db_expr::table_column("incoming", "device_id")) && ((service::device::entities::DeviceEntity::column<"link_id">("current_device").to_expr() == ruvia::db_expr::table_column("incoming", "link_id")) || ruvia::db_expr::table_column("incoming", "history_only").is_true()));
-    ruvia::db_query requested;
-    requested.select(ruvia::db_expr::column("device_id")).distinct().from("valid_incoming");
-    ruvia::db_query states;
-    selectColumns(states, { "device_id", "last_observed_at", "last_observed_id", "last_data" }, "state");
-    states.from(persistence::DeviceDataIngestStateEntity::table_name(), "state").join_using(ruvia::db_join_type::inner, "requested", { persistence::DeviceDataIngestStateEntity::column<"device_id">().name() });
-    ruvia::db_query ordered;
-    ordered.select(ruvia::db_expr::star("incoming"))
-        .from("valid_incoming", "incoming")
-        .join_using(ruvia::db_join_type::inner, "states", { "device_id" });
+
+    // 整批只绑定一个参数；点位保留原始 JSON 数字，设备、时间和溯源字段只转换一次。
+    const ruvia::pg_source_column columns[]{
+        { "input_sequence", { Type::big_int } },
+        { "observed_at_ms", { Type::big_int } },
+        { "id", { Type::uuid } },
+        { "device_id", { Type::uuid } },
+        { "link_id", { Type::uuid } },
+        { "connection_id", { Type::uuid } },
+        { "protocol", { Type::text } },
+        { "source", { Type::text } },
+        { "occurred_at_ms", { Type::big_int } },
+        { "data", { Type::jsonb } },
+        { "raw_payload_hex", { Type::jsonb } },
+        { "storage_policy", { Type::text } },
+        { "history_only", { Type::boolean } },
+        { "configuration_digest", { Type::text } },
+        { "journal_derived", { Type::boolean } },
+        { "storage_interval", { Type::big_int } },
+        { "sequence", { Type::text } }
+    };
+    using Device = service::device::entities::DeviceEntity;
+    const auto data = ruvia::db_expr::table_column("incoming", "data");
+    ruvia::pg_query ordered;
+    ordered.select({ ruvia::db_expr::star("incoming"), timestamp(ruvia::db_expr::table_column("incoming", "observed_at_ms")).as("report_time"), timestamp(ruvia::db_expr::table_column("incoming", "occurred_at_ms")).as("occurred_at"), ruvia::pg_expr::json_path_text(data, { "model", "id" }).cast(Type::uuid).as("model_id"), ruvia::pg_expr::json_get_text(data, "function_code").as("function_code") })
+        .from_function(ruvia::db_expr::call("jsonb_to_recordset", { ruvia::db_expr::value(ruvia::to_json(rows)).cast(Type::jsonb) }), "incoming", { .columns_ = columns })
+        .join(ruvia::pg_join_type::inner, Device::table_name(), "current_device", (Device::column<"id">("current_device").to_expr() == ruvia::db_expr::table_column("incoming", "device_id")) && ((Device::column<"link_id">("current_device").to_expr() == ruvia::db_expr::table_column("incoming", "link_id")) || ruvia::db_expr::table_column("incoming", "history_only").is_true()));
     // 展开一次，历史写入保留完整点位，变化判断复用解包值，最新值保留元数据。
     const auto emptyJson = ruvia::db_expr::value("{}").cast(Type::jsonb);
     const auto rawPoint = ruvia::db_expr::table_column("point", "value");
@@ -78,9 +142,8 @@ void TelemetryProcessor::appendStoragePolicy(ruvia::db_query_builder<service::de
         incomingPoints.add_select(checkChange.as("check_change"));
     }
     const ruvia::pg_cte_options materialized{ .materialization_ = ruvia::pg_materialization::materialized };
-    const std::array<ruvia::borrowed_text, 17> sourceColumns{ { "input_sequence", "report_time", "id", "device_id", "link_id", "connection_id", "protocol", "source", "occurred_at", "data", "raw_payload_hex", "storage_policy", "history_only", "configuration_digest", "journal_derived", "storage_interval", "sequence" } };
     auto builder = ruvia::pg_query_builder(persistedBuilder);
-    builder.with("incoming", incoming, { .columns_ = sourceColumns }).with("valid_incoming", valid, materialized).with("requested", requested).with("states", states, materialized).with("ordered", ordered).with("incoming_points", incomingPoints.query(), materialized);
+    builder.with("ordered", ordered.query(), materialized).with("incoming_points", incomingPoints.query(), materialized);
 
     ruvia::db_query policy;
     policy.from("ordered");
@@ -116,9 +179,11 @@ void TelemetryProcessor::appendStoragePolicy(ruvia::db_query_builder<service::de
         policyAccepted.or_where((ruvia::db_expr::table_column("ordered", "storage_policy") == "change") && ruvia::db_expr::table_column("point_changes", "changed").is_true());
     }
     // 存储流：平台派生样本为 derived，其余按样本模型（主协议或附加 ExternalIO 方案）区分，无模型为 device。
-    const auto modelStream = ((ruvia::pg_expr::json_path_text(ruvia::db_expr::table_column("ordered", "data"), { "model", "id" })).cast(Type::uuid)).cast(Type::text);
+    const auto modelStream = ruvia::db_expr::table_column("ordered", "model_id").cast(Type::text);
     const auto stream = ruvia::db_expr::case_when({ { ruvia::db_expr::table_column("ordered", "source") == "derived", (ruvia::db_expr::value("derived")).cast(Type::text) } }, ruvia::db_expr::coalesce({ modelStream, (ruvia::db_expr::value("device")).cast(Type::text) }));
-    policy.select({ ruvia::db_expr::star("ordered"), stream.as("stream") });
+    // 策略和历史行不携带完整样本，避免每个物化阶段重复拷贝点位 JSON。
+    selectColumns(policy, { "input_sequence", "report_time", "id", "device_id", "link_id", "connection_id", "protocol", "source", "occurred_at", "raw_payload_hex", "history_only", "configuration_digest", "journal_derived", "storage_interval", "model_id", "function_code" }, "ordered");
+    policy.add_select(stream.as("stream"));
     if (!needsInterval) {
         // 不限间隔时无需读取锚点或递归；两条路径统一按实际通过的历史推进锚点。
         const ruvia::db_expr accepted = historyOnly || (notJournal && policyAccepted);
@@ -174,16 +239,21 @@ void TelemetryProcessor::appendHistoryWrites(ruvia::db_query_builder<service::de
     using Acquisition = service::device::entities::DeviceDataAcquisitionEntity;
     using Data = service::device::entities::DeviceDataEntity;
 
-    const auto model = ruvia::pg_expr::json_get(ruvia::db_expr::table_column("filtered", "data"), "model");
-    const auto modelIdExpr = (ruvia::pg_expr::json_get_text(model, "id")).cast(Type::uuid);
-    const auto functionCodeExpr = ruvia::pg_expr::json_get_text(ruvia::db_expr::table_column("filtered", "data"), "function_code");
+    const auto modelIdExpr = ruvia::db_expr::table_column("filtered", "model_id");
+    const auto functionCodeExpr = ruvia::db_expr::table_column("filtered", "function_code");
 
-    ruvia::db_query acquisitionRows;
+    // 原始帧补投可和首份样本落在同批。每个冲突键只提交一次，优先保留第一份非空帧。
+    ruvia::pg_query acquisitionRows;
     acquisitionRows
         .select({ ruvia::db_expr::table_column("filtered", "id"), ruvia::db_expr::table_column("filtered", "report_time"), ruvia::db_expr::table_column("filtered", "device_id"), ruvia::db_expr::table_column("filtered", "link_id"), ruvia::db_expr::table_column("filtered", "connection_id"), ruvia::db_expr::table_column("filtered", "protocol"), ruvia::db_expr::table_column("filtered", "source"), ruvia::db_expr::table_column("filtered", "occurred_at"), functionCodeExpr, ruvia::db_expr::table_column("filtered", "raw_payload_hex"), modelIdExpr, ruvia::db_expr::table_column("filtered", "configuration_digest") })
+        .distinct_on({ ruvia::db_expr::column("id"), ruvia::db_expr::column("report_time") })
         .from("filtered")
         .and_where(ruvia::db_expr::table_column("filtered", "accepted"))
-        .and_where(ruvia::db_expr::table_column("filtered", "journal_derived").is_false());
+        .and_where(ruvia::db_expr::table_column("filtered", "journal_derived").is_false())
+        .add_order_by(ruvia::db_expr::column("id"))
+        .add_order_by(ruvia::db_expr::column("report_time"))
+        .add_order_by(ruvia::db_expr::call("jsonb_array_length", { ruvia::db_expr::column("raw_payload_hex") }) > 0, ruvia::order_direction::desc)
+        .add_order_by(ruvia::db_expr::column("input_sequence"));
     const std::array<std::string_view, 12> insertedAcqColumns{ Acquisition::column<"id">().name(), Acquisition::column<"report_time">().name(), Acquisition::column<"device_id">().name(), Acquisition::column<"link_id">().name(), Acquisition::column<"connection_id">().name(), Acquisition::column<"protocol">().name(), Acquisition::column<"source">().name(), Acquisition::column<"occurred_at">().name(), Acquisition::column<"function_code">().name(), Acquisition::column<"raw_payload_hex">().name(), Acquisition::column<"model_id">().name(), Acquisition::column<"configuration_digest">().name() };
     const std::array<ruvia::borrowed_text, 2> acqConflictTarget{ { Acquisition::column<"id">().name(), Acquisition::column<"report_time">().name() } };
     const std::array<ruvia::db_assignment, 1> acqConflictUpdates{ { Acquisition::column<"raw_payload_hex">().set_excluded() } };
@@ -265,9 +335,9 @@ void TelemetryProcessor::appendLatestWrites(ruvia::db_query_builder<service::dev
                                                 .order_by_ = windowOrder5 };
     const auto previousData = ruvia::db_expr::call("lead", { ruvia::db_expr::table_column("incoming", "data") }).over(newestOrder);
     newObserved.select({ ruvia::db_expr::table_column("incoming", "device_id"), ruvia::db_expr::table_column("incoming", "report_time").as("last_observed_at"), ruvia::db_expr::table_column("incoming", "id").as("last_observed_id"), ruvia::db_expr::table_column("incoming", "data").as("last_data"), ruvia::db_expr::coalesce({ previousData, ruvia::db_expr::table_column("states", "last_data") }).as("previous_data"), ruvia::db_expr::call("row_number").over(newestOrder).as("newest") })
-        .from("valid_incoming", "incoming")
+        .from("ordered", "incoming")
         .and_where(ruvia::db_expr::table_column("incoming", "history_only").is_false())
-        .join_using(ruvia::db_join_type::inner, "states", { "device_id" })
+        .join_using(ruvia::db_join_type::inner, persistence::DeviceDataIngestStateEntity::table_name(), "states", { "device_id" })
         .and_where(ruvia::db_expr::table_column("states", "last_observed_at").is_null() || ruvia::db_tuple({ ruvia::db_expr::table_column("incoming", "report_time"), ruvia::db_expr::table_column("incoming", "id") }) > ruvia::db_tuple({ ruvia::db_expr::table_column("states", "last_observed_at"), ruvia::db_expr::table_column("states", "last_observed_id") }));
     ruvia::db_query observed;
     observed.select(ruvia::db_expr::star("new_observed")).from("new_observed").and_where(ruvia::db_expr::column("newest") == ruvia::db_expr::value(1));
@@ -290,12 +360,7 @@ void TelemetryProcessor::appendLatestWrites(ruvia::db_query_builder<service::dev
     const std::array<ruvia::borrowed_text, 2> sourceColumns6{ { Latest::column<"device_id">().name(), Latest::column<"element_id">().name() } };
     const std::array<ruvia::db_assignment, 5> conflictUpdates7{ { Latest::column<"value">().set_excluded(), Latest::column<"observed_at">().set_excluded(), Latest::column<"sequence">().set_excluded(), Latest::column<"record_id">().set_excluded(), Latest::column<"updated_at">().set_now() } };
 
-    latestValuesBuilder.insert_from(latestValuesColumns, latestRows).on_conflict({ .conflict_target_ = sourceColumns6, .update_set_ = conflictUpdates7, .update_where_ = ruvia::db_tuple({ Latest::column<"observed_at">().excluded(), Latest::column<"sequence">().excluded(), Latest::column<"record_id">().excluded() }) > ruvia::db_tuple({ Latest::column<"observed_at">().to_expr(), Latest::column<"sequence">().to_expr(), Latest::column<"record_id">().to_expr() }) }).returning({ Latest::column<"device_id">().select() });
-    const auto barrier = [&](std::string_view table, std::string_view countName) {
-        ruvia::db_query query;
-        query.select((ruvia::db_expr::count()).as(countName)).from(table);
-        return query;
-    };
+    latestValuesBuilder.insert_from(latestValuesColumns, latestRows).on_conflict({ .conflict_target_ = sourceColumns6, .update_set_ = conflictUpdates7, .update_where_ = ruvia::db_tuple({ Latest::column<"observed_at">().excluded(), Latest::column<"sequence">().excluded(), Latest::column<"record_id">().excluded() }) > ruvia::db_tuple({ Latest::column<"observed_at">().to_expr(), Latest::column<"sequence">().to_expr(), Latest::column<"record_id">().to_expr() }) });
     // 仅更新有更新观测的设备。历史和锚点的写 CTE 独立执行，不依赖状态更新是否命中。
     using State = persistence::DeviceDataIngestStateEntity;
     stateUpdatedBuilder.set(State::column<"last_observed_at">().set(ruvia::db_expr::table_column("observed", "last_observed_at")))
@@ -303,31 +368,34 @@ void TelemetryProcessor::appendLatestWrites(ruvia::db_query_builder<service::dev
         .set(State::column<"last_data">().set(ruvia::db_expr::table_column("observed", "last_data")))
         .set(State::column<"previous_data">().set(ruvia::db_expr::table_column("observed", "previous_data")))
         .set(State::column<"updated_at">().set_now());
-    ruvia::pg_write_query_builder(stateUpdatedBuilder).update_from_cte("observed_summary", "observed").builder().and_where(State::column<"device_id">("state").to_expr() == ruvia::db_expr::table_column("observed", "device_id")).returning({ State::column<"device_id">("state").select() });
-    auto updateBarrier = barrier("state_updated", "updated_count");
-    auto latestBarrier = barrier("latest_values", "latest_count");
-    ruvia::pg_query_builder(persistedBuilder).with("new_observed", newObserved).with("observed_summary", observed).with("latest_elements", latestElements.query()).with("latest_values", latestValuesBuilder.query()).with("state_updated", stateUpdatedBuilder.query()).builder().select({ { "updated_count", ruvia::db_expr::table_column("update_barrier", "updated_count") }, { "latest_count", ruvia::db_expr::table_column("latest_barrier", "latest_count") } }).with("update_barrier", updateBarrier).from_cte("update_barrier").join(ruvia::db_join_type::cross, latestBarrier, "latest_barrier", {});
+    ruvia::pg_write_query_builder(stateUpdatedBuilder).update_from_cte("observed_summary", "observed").builder().and_where(State::column<"device_id">("state").to_expr() == ruvia::db_expr::table_column("observed", "device_id"));
+    // 写 CTE 均执行到完成，无需为每个最新点位生成 RETURNING 结果。
+    ruvia::pg_query_builder(persistedBuilder).with("new_observed", newObserved).with("observed_summary", observed).with("latest_elements", latestElements.query()).with("latest_values", latestValuesBuilder.query()).with("state_updated", stateUpdatedBuilder.query()).builder().select({ { "sample_count", ruvia::db_expr::count() } }).from_cte("ordered");
 }
 
 ruvia::task<void> TelemetryProcessor::persistTransaction(ruvia::db_transaction& transaction, HistoryMessages messages, std::span<const std::string_view> deviceIds, bool authoritativeDerivedHistory) {
     using Type = ruvia::db_data_type;
-    ruvia::db_query requestedDevices;
+    using State = persistence::DeviceDataIngestStateEntity;
+    ruvia::model_array<ruvia::uuid> ids;
+    ids.reserve(deviceIds.size());
     for (const auto deviceId : deviceIds) {
-        requestedDevices.values({ (ruvia::db_expr::value(deviceId)).cast(Type::uuid) });
+        ids.emplace_back(deviceId);
     }
-    auto locksBuilder = transaction.template repository<service::telemetry::persistence::DeviceDataIngestStateEntity>().query_builder("requested");
-
-    const std::array<ruvia::borrowed_text, 1> sourceColumns9{ { "device_id" } };
-    locksBuilder.with("requested", requestedDevices, { .columns_ = sourceColumns9 }).select({ { "acquired_lock", ruvia::db_expr::call("pg_advisory_xact_lock", { ruvia::db_expr::call("hashtextextended", { (ruvia::db_expr::column("device_id")).cast(Type::text), (ruvia::db_expr::value(service::message::lock::kTelemetryDeviceSeed)).cast(Type::big_int) }) }) } }).from_cte("requested").add_order_by(ruvia::db_expr::table_column("requested", "device_id"));
+    // 与边缘回放和其他实例共用设备锁。按 UUID 顺序取锁，锁定后才为下一条语句取得基线快照。
+    const auto deviceId = ruvia::db_expr::column("value").cast(Type::uuid);
+    const auto lockKey = ruvia::db_expr::call("hashtextextended", { deviceId.cast(Type::text), ruvia::db_expr::value(message::lock::kTelemetryDeviceSeed).cast(Type::big_int) });
+    const ruvia::pg_source_column idColumn[]{ { "value" } };
+    ruvia::pg_query locks;
+    locks.select({ deviceId.as("device_id"), ruvia::db_expr::call("pg_advisory_xact_lock", { lockKey }).as("acquired_lock") })
+        .from_function(ruvia::db_expr::call("jsonb_array_elements_text", { ruvia::db_expr::value(ruvia::to_json(ids)).cast(Type::jsonb) }), "requested", { .columns_ = idColumn })
+        .add_order_by(deviceId);
     ruvia::db_query deviceRows;
-    deviceRows.select(ruvia::db_expr::column("device_id")).from("requested");
-    const std::array<std::string_view, 1> seedColumns{ service::telemetry::persistence::DeviceDataIngestStateEntity::column<"device_id">().name() };
-    auto seedBuilder = transaction.template repository<service::telemetry::persistence::DeviceDataIngestStateEntity>().insert_builder();
-
-    seedBuilder.with("requested", requestedDevices, { .columns_ = sourceColumns9 }).insert_from(seedColumns, deviceRows).on_conflict({ .conflict_target_ = sourceColumns9, .do_nothing_ = true });
-    // 加锁前生成并编译整组语句。保留独立语句，等待锁后再取得读取基线和锚点的快照。
+    deviceRows.select(ruvia::db_expr::column("device_id")).from("locked");
+    const std::array<ruvia::borrowed_text, 1> target{ State::column<"device_id">().name() };
+    auto seedBuilder = transaction.repository<State>().insert_builder();
+    seedBuilder.with("locked", locks.query()).insert_from({ State::column<"device_id">().name() }, deviceRows).on_conflict({ .conflict_target_ = target, .do_nothing_ = true });
     auto pipeline = transaction.pipeline();
-    pipeline.query(locksBuilder.query()).execute(seedBuilder.query());
+    pipeline.execute(seedBuilder.query());
     {
         const auto persisted = persistenceQuery(transaction, messages, authoritativeDerivedHistory);
         pipeline.query(persisted.query());
@@ -342,13 +410,13 @@ ruvia::task<void> TelemetryProcessor::persistSnapshotDerived(ruvia::web_worker_c
         auto removeData = transaction.template repository<Data>().delete_builder();
         removeData.where(((Data::column<"connection_id">() == nodeId) && (Data::column<"device_id">() == deviceId) && (Data::column<"configuration_digest">() == digest) && (Data::column<"source">() == "derived")));
         if (lowerBoundMs) {
-            removeData.and_where(Data::column<"report_time">().to_expr() >= timestamp(*lowerBoundMs));
+            removeData.and_where(Data::column<"report_time">().to_expr() >= timestamp(ruvia::db_expr::value(*lowerBoundMs)));
         }
         (void)co_await removeData.execute();
         auto removeAcquisition = transaction.template repository<Acquisition>().delete_builder();
         removeAcquisition.where(((Acquisition::column<"connection_id">() == nodeId) && (Acquisition::column<"device_id">() == deviceId) && (Acquisition::column<"configuration_digest">() == digest) && (Acquisition::column<"source">() == "derived")));
         if (lowerBoundMs) {
-            removeAcquisition.and_where(Acquisition::column<"report_time">().to_expr() >= timestamp(*lowerBoundMs));
+            removeAcquisition.and_where(Acquisition::column<"report_time">().to_expr() >= timestamp(ruvia::db_expr::value(*lowerBoundMs)));
         }
         (void)co_await removeAcquisition.execute();
     }
@@ -365,8 +433,6 @@ ruvia::task<void> TelemetryProcessor::persistSnapshotDerived(ruvia::web_worker_c
 }
 
 ruvia::task<void> TelemetryProcessor::persist(ruvia::web_worker_context& context, const std::vector<message::ParsedDeviceMessage>& messages) {
-    constexpr std::size_t maxDevices = 16;
-
     struct Device {
         std::vector<const message::ParsedDeviceMessage*> samples;
         bool commitLast = false;
@@ -384,35 +450,31 @@ ruvia::task<void> TelemetryProcessor::persist(ruvia::web_worker_context& context
         device.commitLast |= !sample.historyOnly && (sample.storagePolicy == "change" || (sample.storageIntervalSeconds != 0 && !sample.configurationDigest.empty()));
     }
 
-    std::vector<const decltype(devices)::value_type*> ordered;
-    ordered.reserve(devices.size());
-    for (const auto& entry : devices) {
-        ordered.push_back(&entry);
-    }
-    const auto independent = std::stable_partition(ordered.begin(), ordered.end(), [](const auto* entry) {
-        return !entry->second.commitLast;
-    });
-    const auto independentCount = static_cast<std::size_t>(independent - ordered.begin());
-
     const auto redis = ruvia::redis(context);
     const auto& scope = context.worker_state<std::optional<common::WorkerIdentity>>().value().channels;
     std::vector<const message::ParsedDeviceMessage*> batch;
     std::vector<std::string_view> deviceIds;
     std::vector<std::string> notifications;
     batch.reserve(messages.size());
-    for (std::size_t offset = 0; offset < ordered.size();) {
-        const auto remaining = ordered.size() - offset;
-        const auto count = remaining <= maxDevices || offset >= independentCount ? remaining : (std::min)(maxDevices, independentCount - offset);
+    deviceIds.reserve(devices.size());
+    notifications.reserve(devices.size());
+    // 消费者每批最多 256 条，按是否可独立重放分至多两个事务，不再按设备数切碎。
+    for (const bool commitLast : { false, true }) {
         batch.clear();
         deviceIds.clear();
         notifications.clear();
-        for (const auto* entry : std::span{ ordered }.subspan(offset, count)) {
-            const auto& [id, device] = *entry;
+        for (const auto& [id, device] : devices) {
+            if (device.commitLast != commitLast) {
+                continue;
+            }
             batch.insert(batch.end(), device.samples.begin(), device.samples.end());
             deviceIds.emplace_back(device.samples.front()->deviceId);
             if (device.notify) {
                 notifications.push_back(id.to_string());
             }
+        }
+        if (batch.empty()) {
+            continue;
         }
         co_await ruvia::db(context).in_transaction([&batch, &deviceIds](ruvia::db_transaction& transaction) {
             return persistTransaction(transaction, batch, deviceIds);
@@ -420,19 +482,19 @@ ruvia::task<void> TelemetryProcessor::persist(ruvia::web_worker_context& context
         if (!notifications.empty()) {
             co_await service::live::publish(redis, scope, message::live::topic::kDeviceHistory, notifications);
         }
-        offset += count;
     }
 }
 
 ruvia::task<void> TelemetryProcessor::apply(ruvia::web_worker_context& context, Consumer consumer, const std::vector<message::StreamMessage>& messages) {
-    if (consumer == Consumer::Dispatch) {
-        co_await ingest(context, messages);
-        co_return;
-    }
     std::vector<message::ParsedDeviceMessage> parsedMessages;
     parsedMessages.reserve(messages.size());
     for (const auto& message : messages) {
         auto parsed = message::parsedFrom(message);
+        const auto version = message.get("partition_version");
+        if (version.empty() || version.size() > 10) {
+            throw std::runtime_error("invalid telemetry version");
+        }
+        parsed.sequence = "v4:" + std::string(10 - version.size(), '0') + std::string(version) + ":" + contract::streamSequence(message.id);
         if (consumer != Consumer::Latest && contract::isSl651EmptyReport(parsed)) {
             continue;
         }
@@ -465,24 +527,6 @@ ruvia::task<void> TelemetryProcessor::apply(ruvia::web_worker_context& context, 
     } else {
         co_await service::access::event::publishMany(redis, scope, parsedMessages);
     }
-}
-
-ruvia::task<void> TelemetryProcessor::ingest(ruvia::web_worker_context& context, const std::vector<message::StreamMessage>& messages) {
-    co_await fanout(ruvia::redis(context), context.worker_state<std::optional<common::WorkerIdentity>>().value().channels, messages);
-}
-
-std::string consumerStream(Consumer consumer) {
-    switch (consumer) {
-        case Consumer::History:
-            return std::string(message::telemetry::kHistoryStream);
-        case Consumer::Latest:
-            return std::string(message::telemetry::kLatestStream);
-        case Consumer::Delivery:
-            return std::string(message::telemetry::kDeliveryStream);
-        case Consumer::Dispatch:
-            break;
-    }
-    return message::parsedStream();
 }
 
 common::TelemetryPort projectionPort() {

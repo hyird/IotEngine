@@ -16,12 +16,15 @@
 
 #include <ruvia/event_loop_ref.h>
 #include <ruvia/move_only_function.h>
+#include <ruvia/task.h>
 #include <ruvia/timeout_duration.h>
 #include <ruvia/worker_timer.h>
 
 #include "service/features/collector/tcp/tcp.types.h"
 
 namespace service::collector {
+
+class IngressQueue;
 
 // 每个 Collector Worker 只保留一个 Worker 定时注册；协议会话和传输层共用此调度器。
 class DeadlineScheduler final {
@@ -77,9 +80,9 @@ class DeadlineScheduler final {
 // 只有重建会话、更换配置或停止时才需要主动丢弃。
 class SessionDeadlines final {
   public:
-    using ProtocolDue = std::function<void(std::string, std::uint64_t)>;
-    using DerivedDue = std::function<void(std::string, std::string, std::uint64_t)>;
-    SessionDeadlines(DeadlineScheduler& scheduler, ProtocolDue protocolDue, DerivedDue derivedDue);
+    using ProtocolDue = std::function<ruvia::task<void>(std::string, std::uint64_t)>;
+    using DerivedDue = std::function<ruvia::task<void>(std::string, std::string, std::uint64_t)>;
+    SessionDeadlines(DeadlineScheduler& scheduler, IngressQueue& ingress, ProtocolDue protocolDue, DerivedDue derivedDue);
     SessionDeadlines(const SessionDeadlines&) = delete;
     SessionDeadlines& operator=(const SessionDeadlines&) = delete;
 
@@ -98,10 +101,15 @@ class SessionDeadlines final {
         DeadlineScheduler::Token token;
     };
 
+    using ProtocolKey = std::pair<std::string, std::uint64_t>;
+    ruvia::task<void> deliverProtocol(ProtocolKey key, DeadlineScheduler::Token registration);
+    ruvia::task<void> deliverDerived(std::string deviceId, std::uint64_t revision, DeadlineScheduler::Token registration);
+
     DeadlineScheduler& scheduler_;
+    IngressQueue& ingress_;
     ProtocolDue protocolDue_;
     DerivedDue derivedDue_;
-    std::map<std::pair<std::string, std::uint64_t>, DeadlineScheduler::Token> protocol_;
+    std::map<ProtocolKey, DeadlineScheduler::Token> protocol_;
     std::map<std::string, Expiry, std::less<>> derived_;
     bool stopped_ = false;
 };

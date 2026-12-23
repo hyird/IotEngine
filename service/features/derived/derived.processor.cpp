@@ -14,7 +14,9 @@
 #include "service/common/telemetry/parsed.message.h"
 #include "service/common/telemetry/telemetry.message.h"
 #include "service/features/derived/derived.entity.h"
+#include "service/features/ingest/journal.processor.h"
 #include "service/infra/redis/commands.h"
+#include "service/infra/redis/partition_log.h"
 
 namespace service::derived {
 
@@ -122,20 +124,15 @@ ruvia::task<Result> runCasTransition(
 
 ruvia::task<Result> appendMultipleSources(const ruvia::redis_executor& redis, const service::message::RedisChannelScope& scope, const DeviceCalculation& device, message::ParsedDeviceMessage& message, bool expiration, bool deduplicate) {
     const auto incoming = inputSamples(device, message, expiration);
-    const auto stream = message::parsedStream();
-    const auto inputChannel = message::consumer::inputChannel(scope, stream);
-    const auto receipt = message::telemetry::derivedReceiptKey(message.messageId);
-    std::vector<std::string_view> keys{ device.stateKey, stream, inputChannel };
-    if (deduplicate) {
-        keys.push_back(receipt);
-    }
+    const auto prefix = scope.name({ message::telemetry::kJournal, ":" });
+    const auto receipt = deduplicate ? message::telemetry::derivedReceiptKey(message.messageId) : std::string{};
+    const std::string_view keys[]{ message::telemetry::kJournal, prefix, device.stateKey, receipt };
     bool hasOutputs = false;
     std::int64_t evaluationTime = message::effectiveObservedAt(message.observedAtMs, message.occurredAtMs);
-    static const ruvia::redis_script script{ kMultiSourceTransitionScript };
     co_return co_await runCasTransition(
         redis,
         device.stateKey,
-        script,
+        infra::redis::partitionScript(),
         keys,
         [&](std::string_view before, State& state, std::vector<std::string>& store) {
             evaluationTime = message::effectiveObservedAt(message.observedAtMs, message.occurredAtMs);
@@ -145,21 +142,13 @@ ruvia::task<Result> appendMultipleSources(const ruvia::redis_executor& redis, co
                 }
             }
             const auto outputs = device.calculation.advance(state, incoming, evaluationTime);
-            std::vector<std::vector<message::StreamField>> publications;
+            store.assign({ "append", std::string(before), StateCodec::encode(state) });
             if (!expiration) {
-                publications.push_back(message::parsedFields(message));
+                telemetry::encodeJournalEntry(store, { &message, false });
             }
             if (!outputs.empty()) {
                 const auto derived = derivedMessage(device, message, outputs, evaluationTime);
-                publications.push_back(message::parsedFields(derived));
-            }
-            store.assign({ std::string(before), StateCodec::encode(state), std::to_string(publications.size()) });
-            for (auto& publication : publications) {
-                store.push_back(std::to_string(publication.size() * 2));
-                for (auto& field : publication) {
-                    store.push_back(std::move(field.name));
-                    store.push_back(std::move(field.value));
-                }
+                telemetry::encodeJournalEntry(store, { &derived, false });
             }
             hasOutputs = !outputs.empty();
             return device.calculation.nextDeadline(state, evaluationTime);
@@ -230,20 +219,15 @@ ruvia::task<Result> DerivedPointProcessor::append(const ruvia::redis_executor& r
         });
     }
     fields.reserve(fields.size() + definitions.size());
-    const auto stream = message::parsedStream();
-    const auto receipt = message::telemetry::derivedReceiptKey(message.messageId);
-    const auto inputChannel = message::consumer::inputChannel(scope, stream);
-    std::vector<std::string_view> keys{ device.stateKey, stream, inputChannel };
-    if (deduplicate) {
-        keys.push_back(receipt);
-    }
+    const auto prefix = scope.name({ message::telemetry::kJournal, ":" });
+    const auto receipt = deduplicate ? message::telemetry::derivedReceiptKey(message.messageId) : std::string{};
+    const std::string_view keys[]{ message::telemetry::kJournal, prefix, device.stateKey, receipt };
     bool hasOutputs = false;
     std::optional<std::string> emittedValuesJson;
-    static const ruvia::redis_script script{ kStateTransitionScript };
     co_return co_await runCasTransition(
         redis,
         device.stateKey,
-        script,
+        infra::redis::partitionScript(),
         keys,
         [&](std::string_view before, State& state, std::vector<std::string>& store) {
             const auto outputs = calculation.advance(state, incoming, message.occurredAtMs);
@@ -268,15 +252,16 @@ ruvia::task<Result> DerivedPointProcessor::append(const ruvia::redis_executor& r
                 });
                 valuesJson = ruvia::to_json(envelope);
             }
-            store.assign({ std::string(before), after, !expiration || !outputs.empty() ? "1" : "0" });
-            // 只替换值字段编码派生样本，不复制原始报文。
-            std::swap(message.valuesJson, valuesJson);
-            auto publication = message::parsedFields(message);
-            std::swap(message.valuesJson, valuesJson);
-            store.reserve(store.size() + publication.size() * 2);
-            for (auto& field : publication) {
-                store.push_back(std::move(field.name));
-                store.push_back(std::move(field.value));
+            store.assign({ "append", std::string(before), after });
+            if (!expiration || !outputs.empty()) {
+                std::swap(message.valuesJson, valuesJson);
+                try {
+                    telemetry::encodeJournalEntry(store, { &message, !deduplicate && message.protocol == "SL651" });
+                } catch (...) {
+                    std::swap(message.valuesJson, valuesJson);
+                    throw;
+                }
+                std::swap(message.valuesJson, valuesJson);
             }
             hasOutputs = !outputs.empty();
             emittedValuesJson = std::move(valuesJson);

@@ -6,9 +6,9 @@ import {
     issueAccessToken,
     until,
 } from '../../fixtures/integration/integration-helpers-fixture';
+
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
-const reader = new Bun.RedisClient(redisUrl);
 const admin = ADMIN_USER_ID;
 const tag = `publication-${crypto.randomUUID()}`;
 const token = await issueAccessToken(db, admin, { username: 'business-orm-test' });
@@ -46,7 +46,7 @@ const port = (probe.address() as net.AddressInfo).port;
 await new Promise<void>((resolve) => probe.close(() => resolve()));
 let socket: net.Socket | undefined;
 let received = Buffer.alloc(0);
-const stream = 'iot:v3:telemetry';
+const stream = 'iot:v4:telemetry';
 const savedStream = `${stream}:publication-test-backup`;
 let fault = false;
 let saved = false;
@@ -192,8 +192,6 @@ try {
         socket.on('error', () => {});
         return true;
     }, 'collector listener did not start');
-    const ingress = reader.send('XREAD', ['BLOCK', '10000', 'STREAMS', stream, '$']);
-    await Bun.sleep(100);
     socket!.write(frame(1));
     await until(async () => received.length >= 18, 'first report was not acknowledged');
     await until(
@@ -205,10 +203,8 @@ try {
             ) > 0,
         'first report was not persisted'
     );
-    const raw = (await ingress) as Record<string, [string, string[]][]>;
-    assert(raw?.[stream]?.length, 'raw telemetry publication was not observed');
-    const fields = raw[stream][0][1];
-    const first = fields[fields.indexOf('message_id') + 1];
+    const [{ id: first }] =
+        await db`SELECT id FROM device_data_acquisition WHERE device_id=${device}`;
     assert.match(first, /^[0-9a-f]{8}-[0-9a-f]{4}-8[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i);
     const debugRows = async (scope: string, id: string) => {
         const rounds = (await redis.send('ZRANGE', [
@@ -273,9 +269,9 @@ try {
         socket!.destroy();
         if (second === 0x15)
             assert.equal(
-                Number(await redis.send('DEL', [`iot:telemetry:fanout:${initial.id}`])),
+                Number(await redis.send('DEL', [`iot:derived:receipt:${initial.id}`])),
                 1,
-                'receipt-loss test must remove an existing fanout receipt'
+                'receipt-loss test must remove an existing report receipt'
             );
         received = Buffer.alloc(0);
         socket = net.createConnection({ host: '127.0.0.1', port });
@@ -380,7 +376,6 @@ try {
     await db`UPDATE device SET deleted_at=NOW(),updated_at=NOW() WHERE name=${tag}`;
     await db`UPDATE link SET deleted_at=NOW(),updated_at=NOW() WHERE name=${tag}`;
     await db`UPDATE protocol_config SET deleted_at=NOW(),updated_at=NOW() WHERE name=${tag}`;
-    reader.close();
     redis.close();
     await db.close();
 }

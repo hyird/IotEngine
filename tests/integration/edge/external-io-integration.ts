@@ -10,6 +10,7 @@ import {
     type SnapshotSubscription,
 } from '../../fixtures/live/sse-fixture';
 import { sharedChannel } from '../../fixtures/redis/redis_channel.fixture';
+import { appendTelemetry, journalDrained } from '../../fixtures/redis/telemetry.fixture';
 
 const db = new Bun.SQL(databaseUrl),
     redis = new Bun.RedisClient(redisUrl);
@@ -1096,12 +1097,7 @@ try {
     const flat = Object.entries(fields).flat();
     await db.begin(async (tx) => {
         await tx`SELECT pg_advisory_xact_lock(5282804697543808077::bigint)`;
-        for (const kind of ['history', 'latest', 'alerts', 'delivery']) {
-            const queue = `iot:v3:telemetry:${kind}`;
-            const id = String(await redis.send('XADD', [queue, '*', ...flat]));
-            const database = Number(new URL(redisUrl).pathname.slice(1) || 0);
-            await redis.send('PUBLISH', [`iot:db:${database}:consumer:input:${queue}`, id]);
-        }
+        await appendTelemetry(redis, [flat]);
         await until(
             async () =>
                 Number(
@@ -1117,13 +1113,7 @@ try {
         async () => (await db`SELECT 1 FROM device_data_acquisition WHERE id=${raced}`).length > 0,
         'sample queued across configuration switch was not retained as history'
     );
-    await until(
-        async () =>
-            Number(await redis.send('XLEN', ['iot:v3:telemetry:latest'])) === 0 &&
-            Number(await redis.send('XLEN', ['iot:v3:telemetry:alerts'])) === 0 &&
-            Number(await redis.send('XLEN', ['iot:v3:telemetry:delivery'])) === 0,
-        'stale consumer copies were not drained'
-    );
+    await until(() => journalDrained(redis), 'stale journal records were not drained');
     assert.equal(
         JSON.parse(String(await redis.send('HGET', [`iot:v2:device:${device}:latest`, point])))
             .value,

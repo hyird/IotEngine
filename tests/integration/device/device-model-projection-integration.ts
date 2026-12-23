@@ -3,14 +3,14 @@ import { createHash } from 'node:crypto';
 import net from 'node:net';
 import { apiBase, databaseUrl, redisUrl } from '../../fixtures/integration/architecture-fixture';
 import {
-    openSnapshotSubscription,
-    type SnapshotSubscription,
-} from '../../fixtures/live/sse-fixture';
-import {
     ADMIN_USER_ID,
     issueAccessToken,
     until,
 } from '../../fixtures/integration/integration-helpers-fixture';
+import {
+    openSnapshotSubscription,
+    type SnapshotSubscription,
+} from '../../fixtures/live/sse-fixture';
 
 // Run through the disposable CTest fixture, just like industrial-edge-integration.
 // Local TCP peers and a captured edge WebSocket exercise the real HTTP model
@@ -1175,24 +1175,23 @@ async function assertRepeatedSl651(fixture: Fixture, snapshot: Snapshot) {
                 },
                 `SL651 ${sample.code.toString(16)} ${sample.value} was not ingested under the shared external point ID`
             );
-            // History and latest have independent consumers. Require fanout and
-            // durable removal of THIS acquisition from latest's stream before
-            // asserting that an older report did not change the existing value.
+            // Wait for the latest group to pass this acquisition, including older frames.
             await until(
                 async () =>
                     Number(
                         await redis.send('EVAL', [
-                            `if redis.call('EXISTS', KEYS[1]) == 0 then return 0 end
-                 for _,entry in ipairs(redis.call('XRANGE', KEYS[2], '-', '+')) do
-                   local fields = entry[2]
-                   for i=1,#fields,2 do
-                     if (fields[i] == 'acquisition_id' or fields[i] == 'message_id') and fields[i+1] == ARGV[1] then return 0 end
-                   end
-                 end
-                 return 1`,
-                            '2',
-                            `iot:telemetry:fanout:${acquisition}`,
-                            'iot:v3:telemetry:latest',
+                            `local width=redis.call('HGET', KEYS[1], 'partitions')
+                     local version=redis.call('HGET', KEYS[1], 'version')
+                     for p=0,width-1 do
+                       local key=KEYS[1]..':p:'..version..':'..p
+                       local ack=redis.call('HGET',key..':meta','ack:latest')
+                       for _,entry in ipairs(redis.call('XRANGE', key, ack and '('..ack or '-', '+')) do
+                         if string.find(entry[2][2],ARGV[1],1,true) then return 0 end
+                       end
+                     end
+                     return 1`,
+                            '1',
+                            'iot:v4:telemetry',
                             acquisition,
                         ])
                     ) === 1,

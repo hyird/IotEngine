@@ -1,6 +1,7 @@
 #include "service/features/collector/scheduling/scheduling.runtime.h"
 
 #include "service/common/messaging/envelope.h"
+#include "service/features/collector/ingress/ingress.runtime.h"
 
 namespace service::collector {
 
@@ -124,19 +125,27 @@ void DeadlineScheduler::runExpired() {
     arm();
 }
 
-SessionDeadlines::SessionDeadlines(DeadlineScheduler& scheduler, ProtocolDue protocolDue, DerivedDue derivedDue)
-    : scheduler_(scheduler), protocolDue_(std::move(protocolDue)), derivedDue_(std::move(derivedDue)) {}
+SessionDeadlines::SessionDeadlines(DeadlineScheduler& scheduler, IngressQueue& ingress, ProtocolDue protocolDue, DerivedDue derivedDue)
+    : scheduler_(scheduler), ingress_(ingress), protocolDue_(std::move(protocolDue)), derivedDue_(std::move(derivedDue)) {}
 
 void SessionDeadlines::schedule(const std::string& connectionId, std::uint64_t token, std::chrono::milliseconds delay) {
     if (stopped_) {
         return;
     }
-    auto& registration = protocol_[{ connectionId, token }];
-    scheduler_.cancel(registration);
-    registration = scheduler_.scheduleAfter(delay, [this, connectionId, token]() mutable {
-        protocol_.erase({ connectionId, token });
-        protocolDue_(std::move(connectionId), token);
+    const auto entry = protocol_.try_emplace({ connectionId, token }).first;
+    scheduler_.cancel(entry->second);
+    entry->second = scheduler_.scheduleAfter(delay, [this, entry] {
+        ingress_.post(entry->first.first, deliverProtocol(entry->first, entry->second));
     });
+}
+
+ruvia::task<void> SessionDeadlines::deliverProtocol(ProtocolKey key, DeadlineScheduler::Token registration) {
+    // 到期只入队。先到的响应仍可取消它；刷新后即使协议重用相同 token 也不能误触发。
+    const auto current = protocol_.find(key);
+    if (current != protocol_.end() && current->second == registration) {
+        protocol_.erase(current);
+        co_await protocolDue_(std::move(key.first), key.second);
+    }
 }
 
 void SessionDeadlines::cancel(const std::string& connectionId, std::uint64_t token) {
@@ -155,21 +164,26 @@ void SessionDeadlines::scheduleDerived(const std::string& deviceId, const std::s
         return;
     }
     const auto delay = std::chrono::milliseconds((std::max)(std::int64_t{ 1 }, *at - message::utcNowMilliseconds()));
-    const auto token = scheduler_.scheduleAfter(delay, [this, deviceId, revision]() mutable {
-        auto expired = derived_.extract(deviceId);
-        derivedDue_(std::move(expired.key()), std::move(expired.mapped().connectionId), revision);
+    const auto entry = derived_.emplace(deviceId, Expiry{ connectionId, 0 }).first;
+    entry->second.token = scheduler_.scheduleAfter(delay, [this, entry, revision] {
+        ingress_.post(entry->second.connectionId, deliverDerived(entry->first, revision, entry->second.token));
     });
-    derived_.emplace(deviceId, Expiry{ connectionId, token });
+}
+
+ruvia::task<void> SessionDeadlines::deliverDerived(std::string deviceId, std::uint64_t revision, DeadlineScheduler::Token registration) {
+    const auto current = derived_.find(deviceId);
+    if (current != derived_.end() && current->second.token == registration) {
+        auto expired = derived_.extract(current);
+        co_await derivedDue_(std::move(deviceId), std::move(expired.mapped().connectionId), revision);
+    }
 }
 
 void SessionDeadlines::disconnect(std::string_view connectionId) {
-    std::erase_if(protocol_, [&](const auto& item) {
-        if (item.first.first != connectionId) {
-            return false;
-        }
-        scheduler_.cancel(item.second);
-        return true;
-    });
+    auto current = protocol_.lower_bound({ std::string(connectionId), 0 });
+    while (current != protocol_.end() && current->first.first == connectionId) {
+        scheduler_.cancel(current->second);
+        current = protocol_.erase(current);
+    }
 }
 
 void SessionDeadlines::refresh(std::string_view connectionId) {

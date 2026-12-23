@@ -43,7 +43,7 @@ CollectorWorker::CollectorWorker(ruvia::event_loop_ref loop, std::unique_ptr<ruv
       targets_(redis_, identity_, scheduler_, scope_, [this](std::string_view id, std::string reason) {
           tcp_.revokeTarget(id, std::move(reason));
       }),
-      sessions_(redis_, uuidState_, identity_, workerInstanceId_, group_, consumer_, scope_, scheduler_, tcp_, targets_), snapshots_(redis_, uuidState_, identity_, workerInstanceId_, scope_, sessions_) {}
+      sessions_(redis_, uuidState_, identity_, workerInstanceId_, group_, consumer_, workerHandle_, scope_, scheduler_, tcp_, targets_), snapshots_(redis_, uuidState_, identity_, workerInstanceId_, scope_, sessions_) {}
 
 CollectorWorker::~CollectorWorker() {
     if (!stopping_) {
@@ -80,10 +80,10 @@ void CollectorWorker::stop() noexcept {
     workWatcher_.reset();
     scheduler_.cancel(tickToken_);
     snapshots_.stop();
-    sessions_.stop();
+    workWake_.close();
     targets_.stop();
     tcp_.stop();
-    scope_.request_stop();
+    sessions_.stop();
 }
 
 ruvia::task<void> CollectorWorker::shutdown() {
@@ -91,6 +91,13 @@ ruvia::task<void> CollectorWorker::shutdown() {
         co_return;
     }
     stop();
+    // TCP 关闭已将断开事件追加到各连接队尾。样本批次仍需使用业务 scope，排空后才能取消它。
+    try {
+        co_await sessions_.join();
+    } catch (...) {
+        logShutdownFailure("sessions");
+    }
+    scope_.request_stop();
     try {
         co_await scope_.join();
     } catch (...) {
@@ -172,9 +179,11 @@ ruvia::task<bool> CollectorWorker::consumeConfig() {
 ruvia::task<bool> CollectorWorker::consumeCommand(bool high) {
     auto& input = high ? high_ : normal_;
     const auto messages = co_await readAvailable(input, kCommandConsumeBatch);
+    ruvia::task_group batch(workerHandle_);
     for (const auto& message : messages) {
-        co_await sessions_.dispatch(input.stream, message, high);
+        batch.spawn(sessions_.dispatch(input.stream, message, high));
     }
+    co_await batch.join();
     co_return !messages.empty();
 }
 

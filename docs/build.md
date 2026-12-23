@@ -120,7 +120,18 @@ Ruvia 使用 Asio 的公开运行时配置与 disposition API，与 `ports/vcpkg
 每个 Worker 通过 `LiveHub` 复用单一独占 Redis Pub/Sub 连接向本 Worker 内的实时连接扇出（不再为每条 SSE 连接或同进程跨层调用分配独立订阅连接）；订阅确认及断线重连后重新验证会话并对齐快照，Pub/Sub 只通知，可靠结果仍从持久化结果键及序号/ACK 恢复，业务写事务提交后由所属 Worker 显式发布 `outbox:notify` 唤醒投递。同 Worker 内，`features/` 可直接引用 `modules/` 的 `.entity.h` 和 `.service.h`，反向调用经由 `service/common/<领域>/*.port.h` 的 `*Port` 契约端口执行。PostgreSQL 与 Redis 错误统一通过 `backend_error_code` 和标准 `std::error_code` 判断，不再使用各异常类型内的旧错误枚举。
 业务变更分别发布到 `iot:db:<database>:live:topic:<topic>`；共享频道由实际 `REDIS_DATABASE` 显式派生，DB0 也不使用裸频道。同一数据库的多进程共享通知，不同数据库互不唤醒；Redis `SELECT` 本身不隔离 Pub/Sub。SSE 的权限缓存只属于当前连接，收到 auth 或丢失订阅时失效，恢复后只发送一次完整快照。终端输出一直保留到浏览器序号 ACK，取消订阅后仍能重放未确认帧。开发代理在 SSE 上游 close/error 时结束下游，浏览器仅在真实断流时有界退避重连，不再使用 45 秒空闲 watchdog。
 重订阅全部确认后、连接重新就绪前再次清空权限缓存并推进 generation，防止断线期间在途查询重填旧授权。第三方 SSE 在首帧提交前的认证、范围及查询错误保留原 HTTP 状态和 JSON；已建连后的撤权才使用 SSE error 并结束连接。终端刷新令牌不会丢弃待渲染帧：已接收但未渲染的重放不提前 ACK，已渲染帧重放会重发可确认序号，原 ACK 或重放 ACK 首次成功只推进一次渲染队列。
-`iot:live:changes` 只保留 runtime-config 的持久中继，不用于页面或定向回执。遥测、命令、配置及设备接入的持久消费流与业务截止时间 wake 流保留；每次实际 `XADD` 在同一 Lua 内发布 `iot:db:<database>:consumer:input:<stream>`，消费前先确认输入/截止时间订阅。PEL 可见性期限写入独立有序集合，ACK 同时移除对应期限并通知 `iot:db:<database>:consumer:deadline:<group>:<stream>`，消费者按最近期限唤醒，不固定周期扫描 PEL。开放接入事件与 Webhook wake 同时持久化、同时通知，幂等重放不重复入队或通知。持久键、Stream、结果与专属 UUID 频道不变。
+`iot:live:changes` 只保留 runtime-config 的持久中继，不用于页面或定向回执。命令、配置及设备接入的持久消费流每次实际 `XADD` 在同一 Lua 内发布 `iot:db:<database>:consumer:input:<stream>`，消费前先确认输入/截止时间订阅。PEL 可见性期限写入独立有序集合，ACK 同时移除对应期限并通知 `iot:db:<database>:consumer:deadline:<group>:<stream>`，消费者按最近期限唤醒，不固定周期扫描 PEL。开放接入事件与 Webhook wake 同时持久化、同时通知，幂等重放不重复入队或通知。
+
+遥测使用独立 Redis 逻辑库内的 `iot:v4:telemetry` 分区日志（单机 Redis，不支持 Cluster 跨槽）。按设备映射到 4096 个固定槽，默认 32 个物理分区，不绑定 Worker 编号。历史、最新值、告警、外部投递和同步独立认领，全部确认才回收。认领租约 30 秒；超时会重投，业务操作须幂等。采集端最多等 5 ms 合批，正常每批最多 256 条，按估算 512 KiB 分批，大报文单独提交。日志上限 262144 条或 512 MiB 编码数据，任一超限拒绝整批，不裁剪待处理数据。为索引、回执、PEL 和其他业务另留内存，配置 `noeviction` 并按允许的掉电损失窗口启用 Redis AOF；内存缓冲不保证故障期间零丢样。
+
+升级前停止采集输入，让旧版本将 `iot:v3:telemetry` 及其 `:history`、`:latest`、`:alerts`、`:delivery`、`:sync` 全部排空；非空时新版本拒绝启动。回滚前同样先停输入并等新版 `entries` 和 `pending` 归零。不要删除队列或手改进度。监控 `iot_engine_stream_telemetry_` 前缀的 `entries`（未回收条数）、`bytes`、`pending`（各组在途合计）、`replays`、`partitions` 和 `version`；积压持续增长时先检查最慢组和存储延迟。
+
+在仓库根目录、使用与运行版本匹配的脚本和同一 Redis 逻辑库在线扩缩分区（1–256）。以下示例将版本 1 调至 64 个分区。调整后新样本直接写入新版本，每个消费组排空旧版本后独立切换；`previous` 消失前或预期版本不符时拒绝再次调整。不会自动扩缩分区。
+
+```sh
+redis-cli -n "$REDIS_DATABASE" HMGET iot:v4:telemetry version partitions previous entries pending bytes
+redis-cli -n "$REDIS_DATABASE" --eval service/infra/redis/partition_log.lua iot:v4:telemetry , resize 1 64
+```
 共享频道命名为一次性切换，不保留裸频道旁路。升级与回滚都须先停止使用同一 Redis 数据库的全部旧版本 IotEngine 进程，再统一启动目标版本，不允许新旧版本滚动混跑；保留持久流，由启动恢复流程处理未确认任务。
 
 本版仅支持全新数据库或已安装同一基线的数据库。安装前备份旧库、停止旧实例，为新部署准备独立的空库和 Redis 逻辑库。不要删除或改写旧库的迁移记录。旧基线即使同名也会因校验和不同而被拒绝；有未注册的迁移记录也会停止启动。回滚时切回旧程序和配套数据。

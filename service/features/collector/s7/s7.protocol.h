@@ -380,7 +380,7 @@ class Session final : public ProtocolSession,
     std::map<std::string, const DeviceDefinition*, std::less<>> devicesByCode_;
     std::map<std::string, DeviceQueues, std::less<>> queues_;
     AcquisitionCycle pollCycle_;
-    FastReadWindow fastRead_;
+    PollSchedule pollSchedule_;
     std::string sessionAcquisitionId_;
     mutable std::uint64_t nextPacketSequence_ = 0;
     const DeviceDefinition* device_ = nullptr;

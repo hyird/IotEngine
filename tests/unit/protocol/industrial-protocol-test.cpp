@@ -171,8 +171,40 @@ std::vector<ProtocolAction> receive(ProtocolSession& session, std::span<const st
     return session.consume({ .messageId = "packet", .linkId = "link", .connectionId = "connection", .receivedAtMs = 1700000000000, .bytes = bytes });
 }
 
+void testPhasedClientPoll() {
+    using namespace std::chrono_literals;
+    const auto check = [](const ProtocolSessionFactory& factory) {
+        auto config = snapshot(std::string(factory.definition().name));
+        auto& device = config->devices.front();
+        device.readInterval = 1;
+        if (device.protocol == "DLT645") {
+            auto& point = device.elements.front();
+            point.dataType = "BCD";
+            point.guideHex = "00000000";
+            point.length = 4;
+        }
+        config->devices.push_back({ .id = "other", .linkId = "link", .targetId = "other", .protocol = device.protocol, .readInterval = 1 });
+        auto session = factory.createSession(config->links.front(), "connection", "target", config);
+        auto actions = session->connected();
+        const auto& phase = action(actions, ProtocolActionKind::ScheduleDeadline);
+        require(contains(actions, ProtocolActionKind::BindDevice) && !contains(actions, ProtocolActionKind::Send) && phase.deadlineAfter > 0ms && phase.deadlineAfter <= 1s, "industrial client did not spread its first request");
+        const auto token = phase.deadlineToken;
+        auto* deadlines = session->deadlineCapability();
+        actions = deadlines->deadline(token);
+        const auto& request = action(actions, ProtocolActionKind::ScheduleDeadline);
+        require(contains(actions, ProtocolActionKind::Send) && request.deadlineAfter > 1s && request.deadlineToken != token, "industrial phase replaced its response timeout");
+        require(deadlines->deadline(token).empty(), "industrial poll timer fired twice");
+        const auto expired = deadlines->deadline(request.deadlineToken);
+        require(contains(expired, ProtocolActionKind::Close), "industrial request timeout was lost");
+    };
+    check(mc::SessionFactory{});
+    check(fins::SessionFactory{});
+    check(dlt645::SessionFactory{});
+}
+
 void testMcSession() {
     auto config = snapshot("MC");
+    config->devices.front().readInterval = 1;
     auto session = mc::SessionFactory{}.createSession(config->links[0], "connection", "target", config);
     auto actions = session->connected();
     require(contains(actions, ProtocolActionKind::BindDevice), "MC client did not bind");
@@ -210,8 +242,10 @@ void testPollingReceiveWindow() {
     auto& device = config->devices[0];
     device.registrationMode = "HEX";
     device.registrationBytes = { 0xff, 0, 1 };
+    device.readInterval = 1;
     device.heartbeatMode = "HEX";
     device.heartbeatBytes = { 0xab, 0 };
+    config->devices.push_back({ .id = "other", .linkId = "link", .protocol = "MC", .registrationMode = "HEX", .registrationBytes = { 0xde, 0xad } });
     auto session = mc::SessionFactory{}.createSession(config->links[0], "connection", "", config);
     require(session->connected().empty(), "polling bound before registration");
     require(receive(*session, std::array<std::uint8_t, 2>{ 0xff, 0 }).empty(), "polling rejected partial registration");
@@ -362,6 +396,7 @@ int main() {
         testMcFrames();
         testFinsFrames();
         testDlt645Frames();
+        testPhasedClientPoll();
         testMcSession();
         testPollingReceiveWindow();
         testFinsSession();

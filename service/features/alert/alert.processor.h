@@ -207,14 +207,17 @@ ruvia::task<Activity> activity(
     for (const auto& message : messages) {
         result.devices[message.deviceId].samples.push_back(&message);
     }
+    std::vector<std::string_view> membership;
+    membership.reserve(2 + result.devices.size());
+    membership.insert(membership.end(), { "SMISMEMBER", kRuleDevicesKey });
+    for (const auto& device : result.devices) {
+        membership.push_back(device.first);
+    }
     for (int attempt = 0; attempt < 2; ++attempt) {
         auto pipeline = redis(context).pipeline();
         pipeline.exists(kReadyKey);
         pipeline.get(kOfflineRulesKey);
-        for (const auto& device : result.devices) {
-            pipeline.sis_member(kRuleDevicesKey, device.first);
-        }
-        // GET 与可变数量的布尔结果混排，保持单次管线读取。
+        pipeline.command(membership);
         const auto replies = co_await std::move(pipeline).exec();
         service::infra::redis::requirePipelineSuccess("read alert metadata", replies);
         if (replies.front().integer() == 0) {
@@ -222,9 +225,13 @@ ruvia::task<Activity> activity(
             continue;
         }
         result.offlineRules = replies[1].is_string() && replies[1].string() == "1";
-        std::size_t replyIndex = 2;
+        if (replies[2].kind() != ruvia::redis_value::kind_type::array || replies[2].array().size() != result.devices.size()) {
+            service::infra::redis::throwReplyError("read alert rule membership", replies[2]);
+        }
+        const auto& active = replies[2].array();
+        std::size_t index = 0;
         for (auto& device : result.devices) {
-            device.second.active = replies[replyIndex++].integer() != 0;
+            device.second.active = active[index++].integer() != 0;
         }
         co_return result;
     }

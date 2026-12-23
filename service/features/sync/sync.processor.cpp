@@ -22,9 +22,9 @@
 #include "service/features/command/command.types.h"
 #include "service/features/command/submission/command_submitter.h"
 #include "service/features/configuration/configuration.processor.h"
+#include "service/features/ingest/telemetry.protocol.h"
 #include "service/features/live/live.processor.h"
 #include "service/features/sync/sync.types.h"
-#include "service/features/telemetry/telemetry.protocol.h"
 #include "service/modules/device/device.tables.entity.h"
 #include "service/modules/sync/sync.tables.entity.h"
 

@@ -38,6 +38,7 @@
 #include "service/features/edge/metadata/metadata.processor.h"
 #include "service/features/edge/metadata/metadata.protocol.h"
 #include "service/features/edge/node_snapshot/node_snapshot.processor.h"
+#include "service/features/ingest/journal.processor.h"
 #include "service/features/live/live.processor.h"
 #include "service/features/telemetry/telemetry.processor.h"
 #include "service/infra/redis/commands.h"
@@ -778,7 +779,7 @@ ruvia::task<std::vector<DerivedDeadline>> TelemetryProjection::publishTelemetry(
     std::vector<DerivedDeadline> deadlines;
     co_await recomputeHistoricalDerived(context, projected);
     co_await service::configuration::fenceAcquisition(context, projected.telemetry);
-    std::vector<service::message::StreamMessage> messages;
+    std::vector<service::telemetry::JournalEntry> messages;
     messages.reserve(projected.telemetry.size());
     for (auto& parsed : projected.telemetry) {
         const auto calculation = projected.rawCalculations.find(parsed.messageId);
@@ -804,11 +805,9 @@ ruvia::task<std::vector<DerivedDeadline>> TelemetryProjection::publishTelemetry(
                 continue;
             }
         }
-        service::message::StreamMessage message;
-        message.fields = service::message::parsedFields(parsed);
-        messages.push_back(std::move(message));
+        messages.push_back({ &parsed, true });
     }
-    co_await service::telemetry::TelemetryProcessor::ingest(context, messages);
+    co_await service::telemetry::publishJournal(ruvia::redis(context), context.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, messages);
     co_await TelemetryUploads::finishTelemetryUploads(ruvia::redis(context), projected.completedUploads);
     co_return deadlines;
 }

@@ -50,14 +50,8 @@ inline std::string canonicalPointJson(std::string_view value, std::string_view d
     return canonicalPointValue(ruvia::json_value::parse(value).value(), dataType).take_string();
 }
 
-// Dispatch 把 parsedStream() 的每条规范化遥测复制到五个消费者流；各消费者独立 XACK+XDEL。
-inline constexpr std::string_view kHistoryStream{ "iot:v3:telemetry:history" };
-inline constexpr std::string_view kLatestStream{ "iot:v3:telemetry:latest" };
-inline constexpr std::string_view kAlertsStream{ "iot:v3:telemetry:alerts" };
-inline constexpr std::string_view kDeliveryStream{ "iot:v3:telemetry:delivery" };
-inline constexpr std::string_view kSyncStream{ "iot:v3:telemetry:sync" };
-// 每条遥测 messageId 的复制回执：<prefix><messageId>，7 天过期。
-inline constexpr std::string_view kFanoutReceiptPrefix{ "iot:telemetry:fanout:" };
+inline constexpr std::string_view kJournal = "iot:v4:telemetry";
+inline constexpr std::string_view kJournalGroups = "history,latest,alerts,delivery,sync";
 
 inline constexpr std::string_view kOnlineDeadlinesBase{ "iot:v2:schedule:device:online-deadlines" };
 inline constexpr std::string_view kDerivedReceiptPrefix{ "iot:derived:receipt:" };

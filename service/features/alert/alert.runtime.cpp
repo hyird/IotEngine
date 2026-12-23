@@ -7,6 +7,7 @@
 #include "service/infra/logging/log.h"
 #include "service/infra/redis/commands.h"
 #include "service/infra/redis/consumer_notifications.h"
+#include "service/infra/redis/partition_log.h"
 #include "service/infra/redis/startup_barrier.h"
 #include "service/infra/redis/streams.h"
 #include "service/infra/worker/task_group.h"
@@ -25,58 +26,9 @@ std::string AlertRuntime::consumerName(const service::common::WorkerIdentity& id
 }
 
 ruvia::task<void> AlertRuntime::consumeTelemetry(ruvia::web_worker_context& context, service::infra::StartupSignal& ready, ruvia::stop_token stop) {
-    const auto& identity = context.worker_state<std::optional<service::common::WorkerIdentity>>().value();
-    const auto redis = ruvia::redis(context);
-    const std::vector<std::string> streams{ std::string(service::message::telemetry::kAlertsStream) };
-    const auto consumer = consumerName(identity);
-    co_await service::infra::redis::ensureGroup(redis, streams.front(), kTelemetryGroup);
-    bool recovering = true;
-    const auto& hub = context.worker_state<std::shared_ptr<service::common::LivePort>>();
-    co_await service::infra::withConsumerNotifications(
-        redis,
-        identity.channels,
-        context.worker(),
-        hub,
-        streams,
-        kTelemetryGroup,
-        stop,
-        [&](service::infra::WakeLatch& notifications) -> ruvia::task<void> {
-            ready.markReady();
-            while (!stop.stop_requested()) {
-                bool failed = false;
-                try {
-                    const auto batches = co_await service::infra::redis::consumeGroup(
-                        redis,
-                        context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels,
-                        streams,
-                        kTelemetryGroup,
-                        consumer,
-                        recovering,
-                        notifications,
-                        stop
-                    );
-                    for (const auto& batch : batches) {
-                        if (stop.stop_requested()) {
-                            break;
-                        }
-                        // Commit the complete evaluation before acknowledging it.
-                        co_await AlertEvaluator::evaluateTelemetry(context, batch.messages);
-                        co_await service::infra::redis::acknowledgeAndDeleteMany(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, batch.stream, kTelemetryGroup, batch.messages);
-                    }
-                } catch (const std::exception& error) {
-                    if (stop.stop_requested()) {
-                        break;
-                    }
-                    LOG_ERROR << "alert telemetry evaluation failed for service worker " << identity.index << ": " << error.what();
-                    recovering = true;
-                    failed = true;
-                }
-                if (failed) {
-                    (void)co_await ruvia::sleep_for(context.worker(), kFailureBackoff, stop);
-                }
-            }
-        }
-    );
+    return infra::redis::consumePartitions(context, message::telemetry::kJournal, "alerts", ready, stop, [&context](const auto& messages) {
+        return AlertEvaluator::evaluateTelemetry(context, messages);
+    });
 }
 
 ruvia::task<void> AlertRuntime::maintain(ruvia::web_worker_context& context, service::infra::StartupSignal& ready, ruvia::stop_token stop) {

@@ -8,6 +8,7 @@ namespace service::collector {
 namespace {
 
 constexpr std::size_t kMaxTcpConnections = 4096;
+constexpr auto kActivityWindow = std::chrono::milliseconds(100);
 
 } // namespace
 
@@ -45,10 +46,7 @@ auto TcpTransport::stopLinks(const std::set<std::string, std::less<>>& linkIds) 
         }
     }
     for (const auto& connectionId : closing) {
-        const auto current = connections_.find(connectionId);
-        if (current != connections_.end()) {
-            current->second->close("config_reloaded");
-        }
+        close(connectionId, "config_reloaded");
     }
     for (const auto& linkId : linkIds) {
         lastActivity_.erase(linkId);
@@ -305,6 +303,21 @@ auto TcpTransport::reconcileClientTargets(
     }
 }
 
+// 只有收到数据才安排一次尾沿发布；同一窗口内持续更新最后活动时间。
+// 建连、断开和配置切换均立即发布最新状态，同时撤销旧窗口，避免迟到覆盖。
+void TcpTransport::publishActivity(const std::string& linkId, bool server) {
+    if (!onState_) {
+        return;
+    }
+    const auto [pending, inserted] = activityUpdates_.try_emplace(linkId);
+    if (inserted) {
+        pending->second = deadlines_.scheduleAfter(kActivityWindow, [this, linkId, server] {
+            activityUpdates_.erase(linkId);
+            publish(linkId, server ? "listening" : "connected");
+        });
+    }
+}
+
 auto TcpTransport::addConnection(const LinkDefinition& link, std::string targetId, std::string id, std::string remote, asio::ip::tcp::socket socket) -> void {
     const auto connectionId = id;
     const auto sessionEpoch = ++sessionEpoch_;
@@ -313,27 +326,24 @@ auto TcpTransport::addConnection(const LinkDefinition& link, std::string targetI
         std::move(socket),
         id,
         remote,
-        [this, linkId = link.id](std::string_view currentId, std::string_view currentRemote, std::vector<std::uint8_t> bytes) {
+        [this, linkId = link.id, targetKey = targetId.empty() ? std::string{} : link.id + ':' + targetId](const std::string& currentId, const std::string& currentRemote, std::vector<std::uint8_t> bytes) {
             auto& activity = lastActivity_[linkId];
             activity = message::utcNowMilliseconds();
-            const auto targetId = connectionTargets_.find(std::string(currentId));
-            if (targetId != connectionTargets_.end() && !targetId->second.empty()) {
-                const auto client = clients_.find(linkId + ':' + targetId->second);
+            if (!targetKey.empty()) {
+                const auto client = clients_.find(targetKey);
                 if (client != clients_.end()) {
                     client->second->lastActivityAtMs = activity;
                 }
             }
             IngressPacket packet{ .messageId = service::infra::nextUuidV7(uuidState_),
                                   .linkId = linkId,
-                                  .connectionId = std::string(currentId),
-                                  .remoteAddress = std::string(currentRemote),
-                                  .sessionEpoch = connectionEpochs_.at(
-                                      std::string(currentId)
-                                  ),
+                                  .connectionId = currentId,
+                                  .remoteAddress = currentRemote,
+                                  .sessionEpoch = connectionEpochs_.at(currentId),
                                   .occurredAtMs = activity,
                                   .payload = std::move(bytes) };
+            publishActivity(linkId, targetKey.empty());
             onPacket_(std::move(packet));
-            publish(linkId, definitions_[linkId].mode == "TCP Server" ? "listening" : "connected");
         },
         [this](std::string_view currentId, std::string_view reason) {
             removeConnection(currentId, reason, true);
@@ -343,8 +353,10 @@ auto TcpTransport::addConnection(const LinkDefinition& link, std::string targetI
     connectionLinks_[connectionId] = link.id;
     connectionTargets_[connectionId] = targetId;
     onConnected_({ .connectionId = connectionId, .linkId = link.id, .remoteAddress = remote, .targetId = std::move(targetId), .sessionEpoch = sessionEpoch });
-    publish(link.id, link.mode == "TCP Server" ? "listening" : "connected");
-    connection->start();
+    if (connections_.contains(connectionId)) {
+        publish(link.id, link.mode == "TCP Server" ? "listening" : "connected");
+        connection->start();
+    }
 }
 
 auto TcpTransport::removeConnection(std::string_view id, std::string_view reason, bool notifyClient) -> void {
@@ -389,6 +401,10 @@ auto TcpTransport::removeConnection(std::string_view id, std::string_view reason
 }
 
 auto TcpTransport::stopTransports() noexcept -> void {
+    for (const auto& [linkId, token] : activityUpdates_) {
+        deadlines_.cancel(token);
+    }
+    activityUpdates_.clear();
     for (auto& [id, listener] : listeners_) {
         (void)id;
         listener->stop();
@@ -400,7 +416,7 @@ auto TcpTransport::stopTransports() noexcept -> void {
     }
     clients_.clear();
     while (!connections_.empty()) {
-        connections_.begin()->second->close("local_closed");
+        close(connections_.begin()->first);
     }
     connectionLinks_.clear();
     connectionTargets_.clear();

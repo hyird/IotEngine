@@ -1,12 +1,14 @@
 // Fault injection uses only the disposable local PostgreSQL/Redis fixture.
 import assert from 'node:assert/strict';
-import {
-    databaseUrl,
-    publishFixtureEvent,
-    redisUrl,
-} from '../../fixtures/integration/architecture-fixture';
+import { databaseUrl, redisUrl } from '../../fixtures/integration/architecture-fixture';
 import { ADMIN_USER_ID, until } from '../../fixtures/integration/integration-helpers-fixture';
 import { sharedChannel } from '../../fixtures/redis/redis_channel.fixture';
+import {
+    appendTelemetry,
+    journal,
+    journalDrained,
+    journalScript,
+} from '../../fixtures/redis/telemetry.fixture';
 
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
@@ -25,7 +27,6 @@ const slDevice = id(),
     slModel = id();
 let unlock: (() => void) | undefined;
 let blocking: Promise<unknown> | undefined;
-const stream = 'iot:v3:telemetry';
 try {
     const config = {
         registers: [
@@ -107,7 +108,7 @@ try {
         await release;
     });
     await acquired;
-    await publishFixtureEvent(redis, stream, fields, 'telemetry');
+    await appendTelemetry(redis, [fields]);
     await until(
         async () => !!(await redis.send('HGET', [`iot:v2:device:${device}:latest`, point])),
         'latest consumer was blocked by history persistence'
@@ -117,7 +118,7 @@ try {
             (await db`SELECT 1 FROM alert_input_state WHERE device_id=${device}`).length === 1,
         'alert consumer was blocked by history persistence'
     );
-    assert(Number(await redis.send('XLEN', [`${stream}:history`])) >= 1);
+    assert(Number(await redis.send('HGET', [journal, 'entries'])) >= 1);
     console.log('PASS latest and alert consumers progress while history table is locked');
     unlock();
     await blocking;
@@ -134,7 +135,7 @@ try {
     assert.equal(rows[0].value_type, 'number');
     assert.equal(rows[0].quality, 'good');
     assert.equal(Math.round(Number(rows[0].occurred_ms)), Number(now));
-    await publishFixtureEvent(redis, stream, fields, 'telemetry');
+    await appendTelemetry(redis, [fields]);
     await Bun.sleep(500);
     assert.equal(
         (
@@ -147,12 +148,11 @@ try {
     await db`INSERT INTO edge_node(id,platform_id,imei) VALUES
         (${node},${platform},'100000000000001'),(${otherNode},${platform},'100000000000002')`;
     await db`INSERT INTO edge_acquisition_epoch(node_id,epoch) VALUES (${node},7),(${otherNode},0)`;
-    const latestQueue = `${stream}:latest`;
     const sample: Record<string, string> = {};
     for (let i = 0; i < fields.length; i += 2) sample[fields[i]] = fields[i + 1];
     // All stale samples have later observation times than the valid ones, so
     // admitting even one of them would overwrite the expected current value.
-    const entries: string[] = [];
+    const entries: string[][] = [];
     const missing = id();
     for (const [connection, epoch, offset, historyOnly] of [
         [otherNode, 0, 1, false],
@@ -178,18 +178,10 @@ try {
             observed_at_ms: String(Number(now) + offset),
             values_json: JSON.stringify({ values: { [point]: { value: offset } } }),
         };
-        entries.push(
-            String(await publishFixtureEvent(redis, latestQueue, Object.entries(report).flat()))
-        );
+        entries.push(Object.entries(report).flat());
     }
-    await until(async () => {
-        const pending = (await redis.send('XRANGE', [
-            latestQueue,
-            entries[0],
-            entries[entries.length - 1],
-        ])) as [string, string[]][];
-        return pending.every(([entry]) => !entries.includes(entry));
-    }, 'versioned telemetry was not drained');
+    await appendTelemetry(redis, entries);
+    await until(() => journalDrained(redis), 'versioned telemetry was not drained');
     const latest = await redis.send('HGET', [`iot:v2:device:${device}:latest`, point]);
     assert.equal(JSON.parse(String(latest)).value, '2');
     console.log('PASS per-node epoch fencing, UUID case, missing epochs and historical samples');
@@ -224,7 +216,7 @@ try {
         replace('observed_at_ms', sampleTime);
         replace('occurred_at_ms', receivedTime);
         replace('raw_payload_hex', JSON.stringify([payload]));
-        await publishFixtureEvent(redis, stream, report, 'telemetry');
+        await appendTelemetry(redis, [report]);
     }
     const slReport = id();
     await publishSlReport(slReport, raw, now, now);
@@ -244,7 +236,7 @@ try {
     );
     // Simulate receipt expiration: durable uniqueness must also survive Redis receipt loss.
     await Bun.sleep(500);
-    await redis.send('DEL', [`iot:telemetry:fanout:${stored}`]);
+    assert.equal(await redis.send('DEL', [`iot:derived:receipt:${stored}`]), 1);
     await publishSlReport(slReport, raw, now, String(Number(now) + 15000));
     // A later sample acts as a processing barrier and must remain a separate record.
     await publishSlReport(id(), raw, String(Number(now) + 60000), String(Number(now) + 60000));
@@ -265,12 +257,18 @@ try {
         'PASS SL651 retransmission, reconnect, receipt loss and distinct sample persistence'
     );
 
-    const source = await Bun.file('service/features/telemetry/telemetry.processor.h').text();
-    const lua = source.match(/kFanoutScript = R"lua\(([\s\S]*?)\)lua"/)![1];
-    // KEYS: five consumer streams, their five input channels, then one receipt per entry.
-    const streams = Array.from({ length: 5 }, (_, i) => `test:fanout:${event}:${i}`);
-    const channels = streams.map((stream) => sharedChannel(redisUrl, `consumer:input:${stream}`));
-    const keys = [...streams, ...channels, `test:fanout:${event}:receipt`];
+    const root = `test:journal:${event}`;
+    const prefix = sharedChannel(redisUrl, `${root}:`);
+    const state = `${root}:state`,
+        receipt = `${root}:receipt`;
+    const legacy = `${root}:legacy`;
+    const run = (keys: string[], ...args: string[]) =>
+        redis.send('EVAL', [journalScript, String(keys.length), ...keys, ...args]);
+    const command = (...args: string[]) => run([root], ...args);
+    const claim = (group: string, reader = 'a') => command('claim', group, reader, '256', '8');
+    const ack = (group: string, token: string) => command('ack', group, 'a', token, '0');
+    const old = `${root}:p:1:0`,
+        current = `${root}:p:2:0`;
     const subscriber = new Bun.RedisClient(redisUrl);
     const notifications: { channel: string; entry: string }[] = [];
     const barriers = new Map<string, () => void>();
@@ -297,99 +295,115 @@ try {
                 resolve();
             });
         });
-        await redis.send('PUBLISH', [channels[0], marker]);
+        await redis.send('PUBLISH', [prefix + 'history:a', marker]);
         await ready;
         return [...notifications];
     };
-    const appended = async (stream: string, channel: string) => {
-        const rows = (await redis.send('XRANGE', [stream, '-', '+'])) as [string, string[]][];
-        return rows.map(([entry]) => ({ channel, entry }));
-    };
-    const fanout = (selectedFields = fields) =>
-        redis.send('EVAL', [
-            lua,
-            String(keys.length),
-            ...keys,
-            String(selectedFields.length),
-            ...selectedFields,
-        ]);
-    const derivedKeys = [
-        `test:derived:${event}:state`,
-        `test:derived:${event}:samples`,
-        `test:derived:${event}:samples-channel`,
-        `test:derived:${event}:receipt`,
-    ];
+    const transition = (before: string, after: string, output: boolean) =>
+        run(
+            [root, prefix, state, receipt],
+            'append',
+            before,
+            after,
+            ...(output ? ['0', '', 'normal', 'one'] : [])
+        );
     const latestDevice = id();
     const latestRuntime = `iot:v2:runtime:device:${latestDevice}`;
     const latestHash = `iot:v2:device:${latestDevice}:latest`;
     const latestKeys = [`test:latest:${event}:deadlines`, `test:latest:${event}:wake-channel`];
     try {
-        for (const channel of channels) await subscribe(channel);
-        await redis.send('SET', [keys[2], 'wrong-type']);
-        await assert.rejects(fanout());
-        assert.equal(await redis.send('EXISTS', [keys[0], keys[1], keys[3], keys[4], keys[10]]), 0);
-        assert.deepEqual(await received(), [], 'failed append must not notify');
-        await redis.send('DEL', [keys[2]]);
-        assert.equal(await fanout(), 1);
-        assert.equal(await fanout(), 0);
-        const initial = await Promise.all(
-            streams.map((stream, index) => appended(stream, channels[index]))
-        );
-        assert(initial.every((entries) => entries.length === 1));
+        await subscribe(prefix + 'history:a');
+        await redis.send('XADD', [legacy, '*', 'v', 'old']);
+        await assert.rejects(run([root, legacy], 'init', 'history,latest', prefix));
+        assert.equal(await redis.send('EXISTS', [root]), 0);
+        await redis.send('DEL', [legacy]);
+        await command('init', 'history,latest', prefix);
+        assert.equal(await claim('history'), -1);
+        await redis.send('SET', [old, 'wrong-type']);
+        await assert.rejects(transition('', 'next', true));
+        assert.equal(await redis.send('EXISTS', [state, receipt]), 0);
+        await redis.send('DEL', [old]);
+        assert.equal(await transition('wrong', 'next', true), 0);
+        assert.deepEqual(await received(), []);
+        assert.equal(await transition('', 'next', true), 1);
+        assert.equal(await transition('', 'next', true), 2);
+        assert.deepEqual(await received(), [{ channel: prefix + 'history:a', entry: 'work' }]);
+        assert.equal(await redis.send('XLEN', [old]), 1);
+        const [token, version] = (await claim('history')) as string[];
+        assert.equal(version, '1');
+        assert(Number(await claim('history', 'b')) > 0);
+        await assert.rejects(command('resize', '1', '257'));
+        assert.equal(await command('resize', '1', '64'), 2);
+        await assert.rejects(command('resize', '2', '32'));
+        await run([root, prefix], 'append', '', '', '0', receipt, 'raw', 'two');
+        assert.equal(await redis.send('XLEN', [current]), 1);
+        assert(Number(await claim('history', 'b')) > 0, 'new version passed a pending claim');
+        const [latestToken] = (await claim('latest')) as string[];
+        assert.equal(await ack('latest', latestToken), 1);
+        assert.equal(await redis.send('XLEN', [old]), 1, 'slow group lost its pending record');
+        const [nextLatest, newVersion] = (await claim('latest')) as string[];
+        assert.equal(newVersion, '2');
+        assert.equal(await ack('latest', nextLatest), 1);
+        // Simulate a crashed owner's expired lease using the Redis deadline index.
+        await redis.send('ZADD', [`${root}:ready:history:1`, '0', '0']);
+        const [replacement, oldVersion] = (await claim('history', 'b')) as string[];
+        assert.equal(oldVersion, '1');
+        assert.equal(await ack('history', token), 0, 'late ACK removed the new owner’s work');
+        assert.equal(await command('ack', 'history', 'b', replacement, '0'), 1);
+        const [nextHistory, epoch, partition] = (await claim('history')) as [
+            string,
+            string,
+            [string, [string, string[]][]],
+        ];
+        assert.equal(epoch, '2');
+        assert.equal(partition[1][0][1][5], '1', 'raw replay was not marked history-only');
+        assert.equal(await ack('history', nextHistory), 1);
+        assert.equal(await redis.send('EXISTS', [old, old + ':meta']), 0);
         assert.deepEqual(
-            await received(),
-            initial.flat(),
-            'one input notification per actual append, none for duplicate'
+            await redis.send('HMGET', [root, 'entries', 'pending', 'bytes', 'replays']),
+            ['0', '0', '0', '1']
         );
-        const replay = [...fields];
-        replay[replay.indexOf('raw_packet_ids') + 1] = JSON.stringify([id()]);
-        assert.equal(await fanout(replay), 0);
-        const history = await appended(streams[0], channels[0]);
-        assert.equal(history.length, 2);
-        assert.deepEqual(
-            await received(),
-            [...initial.flat(), history[1]],
-            'raw frame replay wakes only history'
+        // A failed transaction can span two partitions. On replay the healthy
+        // partition must commit without waiting for the bad sample to succeed.
+        await run(
+            [root, prefix],
+            'append',
+            '',
+            '',
+            '0',
+            '',
+            'normal',
+            'bad',
+            '64',
+            '',
+            'normal',
+            'ok'
         );
-        for (const stream of streams.slice(1)) assert.equal(await redis.send('XLEN', [stream]), 1);
-
-        const derivedSource = await Bun.file('service/features/derived/derived.entity.h').text();
-        const derivedLua = derivedSource.match(
-            /kStateTransitionScript = R"lua\(([\s\S]*?)\)lua"/
-        )![1];
-        await subscribe(derivedKeys[2]);
-        const transition = (before: string, after: string, publish: string) =>
-            redis.send('EVAL', [
-                derivedLua,
-                String(derivedKeys.length),
-                ...derivedKeys,
-                before,
-                after,
-                publish,
-                'message_id',
-                event,
-            ]);
-        const beforeDerived = await received();
-        assert.equal(await transition('conflict', 'next', '1'), 0);
-        assert.deepEqual(await received(), beforeDerived, 'failed CAS does not notify');
-        assert.equal(await transition('', 'next', '1'), 1);
-        assert.equal(await transition('', 'next', '1'), 2);
-        const derivedAppends = await appended(derivedKeys[1], derivedKeys[2]);
-        assert.equal(derivedAppends.length, 1);
-        assert.deepEqual(
-            await received(),
-            [...beforeDerived, ...derivedAppends],
-            'derived receipt retry does not notify'
-        );
-        await redis.send('DEL', [derivedKeys[3]]);
-        assert.equal(await transition('next', 'silent', '0'), 1);
-        assert.equal(await redis.send('GET', [derivedKeys[0]]), 'silent');
+        const [both] = (await claim('history')) as string[];
+        assert.equal(await command('retry', 'history', 'a', both, '0', '1'), 1);
+        const [fast] = (await claim('latest')) as string[];
+        assert.equal(await command('ack', 'latest', 'a', fast, '0', '1'), 1);
+        await redis.send('ZADD', [`${root}:ready:history:2`, '0', '0', '0', '1']);
+        const [failed] = (await claim('history')) as string[];
+        assert.equal(await command('retry', 'history', 'a', failed, '0'), 1);
+        const [healthy] = (await claim('history', 'b')) as string[];
+        assert.equal(await command('ack', 'history', 'b', healthy, '1'), 1);
+        assert.equal(await redis.send('XLEN', [current]), 1);
+        assert.equal(await redis.send('XLEN', [`${root}:p:2:1`]), 0);
+        await redis.send('ZADD', [`${root}:ready:history:2`, '0', '0']);
+        const [recovered] = (await claim('history')) as string[];
+        assert.equal(await ack('history', recovered), 1);
+        assert.equal(await command('resize', '2', '1'), 3);
+        await claim('history');
+        await claim('latest');
+        await redis.send('DEL', [receipt]);
+        assert.equal(await transition('next', 'silent', false), 1);
+        assert.equal(await redis.send('GET', [state]), 'silent');
+        assert.equal(await redis.send('HGET', [root, 'entries']), '0');
+        await redis.send('HSET', [root, 'bytes', '536870912']);
+        await assert.rejects(run([root, prefix], 'append', '', '', '0', '', 'normal', 'rejected'));
+        assert.equal(await redis.send('EXISTS', [`${root}:p:3:0`]), 0);
         const beforeLatest = await received();
-        assert.deepEqual(
-            beforeLatest,
-            [...beforeDerived, ...derivedAppends],
-            'state-only transition does not notify'
-        );
 
         const latestSource = await Bun.file(
             'service/features/telemetry/latest/latest.processor.h'
@@ -422,15 +436,26 @@ try {
         await subscriber.unsubscribe().catch(() => {});
         subscriber.close();
         await redis.send('DEL', [
-            ...keys,
-            ...derivedKeys,
+            root,
+            state,
+            receipt,
+            legacy,
+            old,
+            current,
+            `${root}:p:2:1`,
+            ...[old, current, `${root}:p:2:1`].map((key) => `${key}:meta`),
+            ...['history', 'latest'].flatMap((group) =>
+                [1, 2, 3].map((version) => `${root}:ready:${group}:${version}`)
+            ),
+            `${root}:idle:history`,
+            `${root}:idle:latest`,
             ...latestKeys,
             latestRuntime,
             latestHash,
         ]);
     }
     console.log(
-        'PASS durable fanout, replay, derived dedupe/CAS and freshness publish actual entry IDs atomically'
+        'PASS partition resize barriers, takeover, retention, capacity, derived CAS and freshness'
     );
 } finally {
     unlock?.();

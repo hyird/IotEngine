@@ -61,8 +61,12 @@ auto Session::connected() -> std::vector<ProtocolAction> {
         return {};
     }
     std::vector<ProtocolAction> actions;
-    pollPending_ = !device_->elements.empty();
-    appendHandshake(actions);
+    if (staggerFirstPoll(link_, *device_, *snapshot_)) {
+        schedulePoll(actions);
+    } else {
+        pollPending_ = !device_->elements.empty();
+        appendHandshake(actions);
+    }
     return actions;
 }
 
@@ -273,8 +277,12 @@ auto Session::deadline(std::uint64_t token) -> std::vector<ProtocolAction> {
     if (token != 0 && token == pollDeadlineToken_) {
         pollDeadlineToken_ = 0;
         std::vector<ProtocolAction> actions;
-        pollPending_ = device_ && !device_->elements.empty();
-        appendNext(actions);
+        if (pollSchedule_.missed() || inflight_ || deadlineToken_ != 0) {
+            schedulePoll(actions);
+        } else {
+            pollPending_ = true;
+            appendNext(actions);
+        }
         return actions;
     }
     if (token == 0 || token != deadlineToken_) {
@@ -468,6 +476,9 @@ auto Session::appendHandshake(std::vector<ProtocolAction>& actions) -> void {
     if (!device_ || state_ == State::WaitCotp || state_ == State::WaitSetup ||
         state_ == State::WaitDirectProbe || state_ == State::Ready || state_ == State::Closed) {
         return;
+    }
+    if (pollPending_) {
+        pollSchedule_.begin();
     }
     sessionAcquisitionId_ = pollCycle_.id(connectionId_);
     const auto& queue = queues_.at(device_->id);
@@ -754,13 +765,13 @@ auto Session::consumeFrame(const ProtocolInput& input, std::vector<std::uint8_t>
         return actions;
     }
     auto parsed = parsedAction(input, *inflight_->device, frame, *payloads, inflight_->request, inflight_->command.id);
+    if (inflight_->phase == Phase::Readback) {
+        openFastRead(actions);
+    }
     if (inflight_->command.kind == "poll") {
         pollCycle_.observe(std::move(parsed), actions);
     } else {
         actions.push_back(std::move(parsed));
-    }
-    if (inflight_->phase == Phase::Readback) {
-        openFastRead(actions);
     }
     if (inflight_->phase == Phase::Readback && inflight_->boolElement) {
         const auto bit = static_cast<unsigned>(
@@ -837,11 +848,11 @@ auto Session::preparePendingPoll() -> void {
     if (!pollPending_ || !device_) {
         return;
     }
-    pollPending_ = false;
     auto& queue = queues_.at(device_->id);
-    if (!queue.normalReads.empty()) {
+    if (!queue.normalReads.empty() || queue.size() >= kMaximumDeviceQueue) {
         return;
     }
+    pollPending_ = false;
     for (auto& command : pollCommands(*device_)) {
         if (queue.size() >= kMaximumDeviceQueue) {
             break;
@@ -928,8 +939,8 @@ auto Session::finishCompletedOperation(const ProtocolCommand& completed, std::ve
             appendNext(actions);
             return;
         }
-        pollCycle_.finish(actions);
         schedulePoll(actions);
+        pollCycle_.finish(actions);
     }
     if (!queues_.empty() && std::any_of(queues_.begin(), queues_.end(), [](const auto& entry) {
             const auto& q = entry.second;
@@ -977,15 +988,11 @@ auto Session::schedulePoll(
         return;
     }
     pollDeadlineToken_ = nextDeadlineToken_++;
-    const auto interval = fastRead_.pollInterval(device_->readInterval, device_->commandFastReadInterval);
-    const auto deadlineAfter =
-        delay.value_or(staggeredPollDelay(device_->id, interval));
-    actions.push_back({ .kind = ProtocolActionKind::ScheduleDeadline, .connectionId = connectionId_, .deviceId = device_->id, .deviceCode = device_->code, .deadlineToken = pollDeadlineToken_, .deadlineAfter = deadlineAfter });
+    pollSchedule_.arm(*device_, connectionId_, pollDeadlineToken_, actions, delay);
 }
 
 auto Session::openFastRead(std::vector<ProtocolAction>& actions) -> void {
-    fastRead_.open(device_->commandFastReadDuration);
-    if (!fastRead_.active() || pollDeadlineToken_ == 0) {
+    if (!pollSchedule_.openFastRead(device_->commandFastReadDuration) || pollDeadlineToken_ == 0) {
         return;
     }
     actions.push_back({ .kind = ProtocolActionKind::CancelDeadline, .connectionId = connectionId_, .deadlineToken = pollDeadlineToken_ });

@@ -19,8 +19,8 @@
 #include "service/common/telemetry/latest.message.h"
 #include "service/common/telemetry/parsed.message.h"
 #include "service/common/telemetry/telemetry.message.h"
+#include "service/features/ingest/telemetry.protocol.h"
 #include "service/features/telemetry/latest/latest.processor.h"
-#include "service/features/telemetry/telemetry.protocol.h"
 #include "service/infra/redis/commands.h"
 
 #include "tests/fixtures/redis/redis_server.fixture.h"

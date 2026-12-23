@@ -10,7 +10,6 @@
 #include <deque>
 #include <map>
 #include <optional>
-#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -83,6 +82,8 @@ class Session final : public ProtocolSession,
         std::deque<ProtocolCommand> highReads;
         std::deque<ProtocolCommand> normalWrites;
         std::deque<ProtocolCommand> normalReads;
+        PollSchedule schedule;
+        std::uint64_t pollDeadline = 0;
 
         [[nodiscard]] std::size_t size() const noexcept {
             return highWrites.size() + highReads.size() + normalWrites.size() + normalReads.size();
@@ -226,14 +227,12 @@ class Session final : public ProtocolSession,
     std::map<std::string, const DeviceDefinition*, std::less<>> devicesByCode_;
     std::map<std::string, DeviceQueues, std::less<>> queues_;
     std::map<std::string, AcquisitionCycle, std::less<>> pollCycles_;
-    std::map<std::string, FastReadWindow, std::less<>> fastReads_;
     mutable std::uint64_t nextPacketSequence_ = 0;
     std::vector<const DeviceDefinition*> boundDevices_;
     std::vector<std::uint8_t> receiveBuffer_;
     std::optional<Inflight> inflight_;
     std::optional<Discovery> discovery_;
     std::map<std::uint64_t, const DeviceDefinition*> pollDeadlines_;
-    std::set<std::string, std::less<>> pollDevices_;
     std::size_t roundRobinIndex_ = 0;
     std::uint64_t nextDeadlineToken_ = 1;
     std::uint16_t nextTransactionId_ = 1;
