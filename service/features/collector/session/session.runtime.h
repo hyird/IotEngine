@@ -61,6 +61,7 @@ class SessionRuntime final {
     ruvia::task<void> completeDirectEgress(bool success, EgressLogContext egressLog);
     ruvia::task<void> captureDebug(std::string_view linkId, std::string_view connectionId, std::uint64_t sessionEpoch, std::string_view address, std::string_view direction, std::span<const std::uint8_t> bytes, std::int64_t timestamp, std::string_view knownDevice = {}, bool deviceOnly = false, std::string_view eventId = {}, std::string_view status = {}, std::string_view reason = {}, std::string_view parsedJson = {}, std::string_view replyToPacketId = {}, std::string_view acquisitionId = {});
     ruvia::task<void> finishDebugResponse(std::string_view connectionId, std::uint64_t sessionEpoch, bool success, std::string_view reason = {}, std::string_view commandId = {});
+    ruvia::task<bool> checkpointMqtt(const std::string& connectionId, std::uint64_t sessionEpoch);
     ruvia::task<void> applyActions(std::string connectionId, std::uint64_t sessionEpoch, std::vector<ProtocolAction> actions, std::string replyToPacketId = {}, std::string replyAcquisitionId = {});
     ruvia::task<void> finishCommand(std::string_view commandId, bool success, std::string_view reason);
     ruvia::task<void> failUndeliverable(std::string_view stream, std::string_view entryId, const message::ProtocolTask& task, std::string_view reason);

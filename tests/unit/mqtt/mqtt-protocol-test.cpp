@@ -83,7 +83,7 @@ struct Fixture {
 
     void start() {
         const auto connect = session->connected();
-        require(connect.front().bytes == mqtt::Bytes({ 0x10, 25, 0, 4, 'M', 'Q', 'T', 'T', 4, 2, 0, 60, 0, 13, 'p', 'l', 'a', 't', 'f', 'o', 'r', 'm', '-', 't', 'e', 's', 't' }), "CONNECT golden frame mismatch");
+        require(connect.front().bytes == mqtt::Bytes({ 0x10, 25, 0, 4, 'M', 'Q', 'T', 'T', 4, 0, 0, 60, 0, 13, 'p', 'l', 'a', 't', 'f', 'o', 'r', 'm', '-', 't', 'e', 's', 't' }), "CONNECT golden frame mismatch");
         const auto subscribe = receive({ 0x20, 2, 0, 0 });
         require(subscribe.front().bytes.front() == 0x82, "missing SUBSCRIBE");
         const auto suback = receive({ 0x90, 3, 0, 1, 2 });
@@ -137,6 +137,52 @@ void testQos2AndCommand() {
     require(fixture.receive({ 0x50, 2, 0, 2 }).front().bytes == mqtt::Bytes({ 0x62, 2, 0, 2 }), "outbound QoS2 missing PUBREL");
     const auto complete = fixture.receive({ 0x70, 2, 0, 2 });
     require(complete.back().kind == ProtocolActionKind::CompleteCommand, "outbound QoS2 did not complete");
+}
+
+void testPersistentSession() {
+    Fixture first;
+    first.start();
+    auto& session = dynamic_cast<mqtt::Session&>(*first.session);
+    const auto incoming = publication("devices/0", R"({"temperature":15})", 1, 9);
+    const auto original = first.receive(incoming);
+    require(first.receive(publication("devices/0", R"({"temperature":10})", 2)).front().bytes == mqtt::acknowledgement(0x50, 7), "missing initial PUBREC");
+    const auto command = first.execute({ .id = "outgoing", .deviceId = "0", .elements = { { "temperature", "1" } } });
+    require(command.front().bytes.front() == 0x34 && first.receive({ 0x50, 2, 0, 2 }).front().bytes == mqtt::acknowledgement(0x62, 2), "missing initial PUBREL");
+    const auto journal = session.takeChanges().fields;
+    first.session.reset();
+
+    Fixture next;
+    auto& resumed = dynamic_cast<mqtt::Session&>(*next.session);
+    require(!resumed.restore(journal), "same target retired its own session");
+    (void)resumed.connected();
+    const auto handshake = next.receive({ 0x20, 2, 1, 0 });
+    require(handshake.front().bytes == mqtt::acknowledgement(0x62, 2) && std::ranges::count(handshake, ProtocolActionKind::Send, &ProtocolAction::kind) == 1, "recovery should only repeat PUBREL");
+    require(next.receive({ 0x70, 2, 0, 2 }).empty(), "old PUBCOMP resolved a new command");
+    auto duplicate = incoming;
+    duplicate[0] |= 8;
+    const auto retry = next.receive(duplicate);
+    require(retry.size() == 2 && retry[0].parsed.acquisitionId == original[0].parsed.acquisitionId, "lost identity of partially committed publish");
+    require(resumed.parsedPublished(retry[0].publicationToken).front().bytes == mqtt::acknowledgement(0x40, 9), "retry did not finish");
+    require(next.receive(duplicate).front().bytes == mqtt::acknowledgement(0x40, 9), "completed DUP was republished");
+    const auto reused = next.receive(incoming);
+    require(reused.size() == 2 && reused.front().parsed.acquisitionId != original.front().parsed.acquisitionId, "new publication reusing a packet ID was suppressed");
+    const auto release = next.receive({ 0x62, 2, 0, 7 });
+    require(release.size() == 2 && release.front().parsed.valuesJson.find("10") != std::string::npos, "restart lost the QoS 2 payload");
+
+    Fixture lost;
+    require(!dynamic_cast<mqtt::Session&>(*lost.session).restore(journal), "unexpected owner mismatch");
+    (void)lost.session->connected();
+    require(lost.receive({ 0x20, 2, 0, 0 }).front().bytes.front() == 0x82, "new broker session did not resubscribe");
+    require(lost.receive({ 0x62, 2, 0, 7 }).front().bytes == mqtt::acknowledgement(0x70, 7), "stale release replayed a previous session");
+    require(lost.receive({ 0x90, 3, 0, 1, 0 }).back().kind == ProtocolActionKind::Close, "accepted QoS 0 subscription");
+
+    Fixture replacement;
+    replacement.snapshot->links.front().id = "another-link";
+    replacement.snapshot->devices.front().linkId = "another-link";
+    replacement.session = userSession(replacement.snapshot);
+    auto& reassigned = dynamic_cast<mqtt::Session&>(*replacement.session);
+    require(reassigned.restore(journal) && reassigned.connected().front().bytes.at(9) == 2, "reassigned target inherited another link's offline queue");
+    require(replacement.receive({ 0x20, 2, 0, 0 }).front().kind == ProtocolActionKind::Close && reassigned.takeChanges().reset, "retired session accepted traffic");
 }
 
 void testDataTimeSelection() {
@@ -606,6 +652,7 @@ int main() {
         testConfiguredCommandResponses();
         testFramingAndRouting();
         testQos2AndCommand();
+        testPersistentSession();
         testDataTimeSelection();
         testIsoReportTime();
         testFailuresAndKeepAlive();

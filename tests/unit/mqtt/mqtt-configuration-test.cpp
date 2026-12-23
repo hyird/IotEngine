@@ -383,7 +383,7 @@ void testCommandResponseConfiguration() {
 void testDevicePropertyBinding() {
     const auto mqtt = service::collector::mqtt::reportPort();
     auto properties = configuration();
-    properties.set<"commandTopic">("commands/{param:route}");
+    properties.set<"qos">(0).set<"commandTopic">("commands/{param:route}");
     properties.ensure<"points">().front().set<"writable">(true);
     const ruvia::json_value config(properties);
     const auto check = [&](std::string_view values) {

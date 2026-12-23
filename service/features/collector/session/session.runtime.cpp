@@ -11,6 +11,7 @@
 #include "service/features/collector/mc/mc.protocol.h"
 #include "service/features/collector/modbus/modbus.protocol.h"
 #include "service/features/collector/mqtt/mqtt.protocol.h"
+#include "service/features/collector/mqtt/session_store.processor.h"
 #include "service/features/collector/s7/s7.protocol.h"
 #include "service/features/collector/sl651/sl651.protocol.h"
 #include "service/infra/logging/log.h"
@@ -231,7 +232,20 @@ auto SessionRuntime::consumeConnectionEvent(IngressQueue::ConnectionEvent event)
                 packets_.staleConnection(event.info);
                 co_return;
             }
-            co_await applyActions(connectionId, event.info.sessionEpoch, engine_.connected(event.info));
+            auto actions = engine_.connected(event.info);
+            if (auto* session = dynamic_cast<mqtt::Session*>(engine_.session(connectionId))) {
+                mqtt::SessionOwner owner{ event.info.linkId, event.info.targetId, targets_.ownerToken(connectionId), session->brokerIdentity() };
+                auto fields = co_await mqtt::loadSession(redis_, std::move(owner));
+                if (!connections_.live(connectionId, event.info.sessionEpoch)) {
+                    co_return;
+                }
+                // Only an explicit reassignment of this Broker + Client ID needs
+                // a one-off clean CONNECT. Normal reconnects retain the queue.
+                if (session->restore(std::move(fields))) {
+                    actions = session->connected();
+                }
+            }
+            co_await applyActions(connectionId, event.info.sessionEpoch, std::move(actions));
         } else if (connections_.session(connectionId) == event.info.sessionEpoch) {
             auto actions = engine_.disconnected(connectionId, event.reason);
             // 断开需先摘除路由，再等待可能耗时的命令终结通知。
@@ -261,6 +275,10 @@ auto SessionRuntime::consumeIngress(IngressPacket packet) -> ruvia::task<void> {
         packets_.ingressRejected(packet);
         co_return;
     }
+    const bool mqttSession = dynamic_cast<mqtt::Session*>(engine_.session(packet.connectionId)) != nullptr;
+    if (mqttSession && !connections_.live(packet.connectionId, packet.sessionEpoch)) {
+        co_return;
+    }
     std::string failure;
     try {
         auto actions = engine_.consume(packet);
@@ -286,6 +304,10 @@ auto SessionRuntime::consumeIngress(IngressPacket packet) -> ruvia::task<void> {
                     std::find(action.parsed.rawPayloads.begin(), action.parsed.rawPayloads.end(), packet.payload) != action.parsed.rawPayloads.end();
             });
             if (!completeFrame) {
+                // 调试记录也会挂起，不能让并发命令取走入站确认的前置写入。
+                if (mqttSession && !co_await checkpointMqtt(packet.connectionId, packet.sessionEpoch)) {
+                    co_return;
+                }
                 co_await captureDebug(packet.linkId, packet.connectionId, packet.sessionEpoch, packet.remoteAddress, "RX", packet.payload, packet.occurredAtMs, {}, false, packet.messageId, "received", {}, {}, {}, inputAcquisition);
             }
         }
@@ -296,13 +318,38 @@ auto SessionRuntime::consumeIngress(IngressPacket packet) -> ruvia::task<void> {
     } catch (...) {
         failure = "unknown_protocol_exception";
     }
-    // 协议会话已消费这些字节，不重放；记录后保持连接，需要确认的协议在遥测发布成功前不会确认，
-    // 设备会在同一连接上重发（如 SL651 重传上报）。
+    // MQTT 3.1.1 只保证重连时重投。其他协议（如 SL651）仍可在原连接重传。
+    if (mqttSession) {
+        tcp_.close(packet.connectionId, "mqtt_ingress_failed");
+    }
     LOG_ERROR << "[Collector] ingress_processing_failed: connection_id=" << packet.connectionId << " " << failure;
     packets_.ingressFailed(packet, failure);
 }
 
+ruvia::task<bool> SessionRuntime::checkpointMqtt(const std::string& connectionId, std::uint64_t sessionEpoch) {
+    auto* session = dynamic_cast<mqtt::Session*>(engine_.session(connectionId));
+    const auto* info = connections_.network(connectionId);
+    if (!session || !info || info->sessionEpoch != sessionEpoch) {
+        co_return false;
+    }
+    if (!session->hasChanges()) {
+        co_return true;
+    }
+    mqtt::SessionOwner owner{ info->linkId, info->targetId, targets_.ownerToken(connectionId), session->brokerIdentity() };
+    try {
+        co_await mqtt::commitSession(redis_, std::move(owner), session->takeChanges());
+    } catch (...) {
+        tcp_.close(connectionId, "mqtt_checkpoint_failed");
+        throw;
+    }
+    co_return connections_.live(connectionId, sessionEpoch);
+}
+
 ruvia::task<void> SessionRuntime::applyActions(std::string connectionId, std::uint64_t sessionEpoch, std::vector<ProtocolAction> actions, std::string replyToPacketId, std::string replyAcquisitionId) {
+    // 命令和 parsedPublished 产生的状态也必须先于对应的报文提交。
+    if (auto* session = dynamic_cast<mqtt::Session*>(engine_.session(connectionId)); session && session->hasChanges() && !co_await checkpointMqtt(connectionId, sessionEpoch)) {
+        co_return;
+    }
     for (auto& action : actions) {
         if (action.connectionId.empty()) {
             action.connectionId = connectionId;
@@ -365,7 +412,7 @@ ruvia::task<void> SessionRuntime::applyActions(std::string connectionId, std::ui
                     break;
                 }
                 packets_.parsed(action.parsed, sessionEpoch);
-                if (const auto outcome = co_await derived_.append(action.parsed); outcome.revision != 0) {
+                if (const auto outcome = co_await derived_.append(action.parsed, action.parsed.protocol == "MQTT" && action.publicationToken != 0); outcome.revision != 0) {
                     deadlines_.scheduleDerived(action.parsed.deviceId, action.connectionId, outcome.revision, outcome.nextDeadline);
                 }
                 if (connections_.session(action.connectionId) == sessionEpoch) {

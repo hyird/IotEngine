@@ -26,7 +26,7 @@ ruvia::task<void> TargetLeaseManager::claim(ClientTargetKey target, std::string 
     const auto began = Clock::now();
     bool granted = false;
     try {
-        const auto retained = co_await ownership::retainTarget(redis_.with_options({ .timeout_ = std::chrono::seconds(3) }), target.first, target.second, ownerPrefix_ + connectionId);
+        const auto retained = co_await ownership::retainTarget(redis_.with_options({ .timeout_ = std::chrono::seconds(3) }), target.first, target.second, ownerToken(connectionId));
         if (retained) {
             if (!stopped_ && Clock::now() - began < kValidity && !leases_.contains(target)) {
                 auto current = leases_.try_emplace(target, std::move(connectionId)).first;
@@ -60,7 +60,7 @@ void TargetLeaseManager::release(ClientTargetKey target, std::string connectionI
 
 ruvia::task<void> TargetLeaseManager::releaseRemote(ClientTargetKey target, std::string connectionId) {
     try {
-        co_await ownership::releaseTarget(redis_, target.first, target.second, ownerPrefix_ + connectionId);
+        co_await ownership::releaseTarget(redis_, target.first, target.second, ownerToken(connectionId));
     } catch (const std::exception& error) {
         LOG_WARN << "[Collector] target_release_failed: " << error.what();
     } catch (...) {
@@ -75,7 +75,7 @@ ruvia::task<void> TargetLeaseManager::renew() {
     std::vector<ownership::TargetRenewal> items;
     items.reserve(leases_.size());
     for (const auto& [target, lease] : leases_) {
-        items.push_back({ target, ownerPrefix_ + lease.connectionId, lease.token });
+        items.push_back({ target, ownerToken(lease.connectionId), lease.token });
     }
     const auto began = Clock::now();
     std::vector<bool> results;

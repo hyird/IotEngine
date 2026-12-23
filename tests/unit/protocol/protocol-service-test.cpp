@@ -448,7 +448,9 @@ void testMqtt() {
              { "MQTT", R"({"qos":7,"topic":"a/#/b"})", false, kAccepted },
              { "MQTT", R"({"identityProperty":"serial","parameters":[{"name":"serial","dataType":"STRING"}],"storagePolicy":"report","points":[]})", true, "MQTT Topic 过滤器无效" },
              { "MQTT", withTopic("a/#/b"), true, "MQTT Topic 过滤器无效" },
-             { "MQTT", config(R"("qos":3,)", point), true, "MQTT QoS 必须是 0、1 或 2" },
+             { "MQTT", config(R"("qos":0,)", point), true, "MQTT 订阅 QoS 必须是 1 或 2" },
+             { "MQTT", config(R"("qos":2,)", point), true, kAccepted },
+             { "MQTT", config(R"("qos":3,)", point), true, "MQTT 订阅 QoS 必须是 1 或 2" },
              { "MQTT", config(R"("qos":"1",)", point), true, "MQTT 配置字段类型无效" },
              { "MQTT", config(R"("payloadFormat":"xml",)", point), true, "MQTT 负载格式或设备识别方式无效" },
              { "MQTT", config(R"("identitySource":"header",)", point), true, "MQTT 负载格式或设备识别方式无效" },
@@ -488,7 +490,10 @@ void testMqtt() {
              "reportTemplate":"{\"serial\":\"$point:温度\"}","pointFields":[{"pointId":"00000000-0000-7000-8000-000000000003","field":"/serial"}]}
         ]})";
     check({ "MQTT", reports, true, kAccepted });
-    check({ "MQTT", replaced(reports, R"("qos":1)", R"("qos":3)"), true, "MQTT QoS 必须是 0、1 或 2" });
+    check({ "MQTT", replaced(reports, R"("reports":)", R"("qos":0,"reports":)"), true, "MQTT 订阅 QoS 必须是 1 或 2" });
+    check({ "MQTT", replaced(reports, R"("qos":1)", R"("qos":0)"), true, "MQTT 订阅 QoS 必须是 1 或 2" });
+    check({ "MQTT", replaced(reports, R"("qos":1)", R"("qos":2)"), true, kAccepted });
+    check({ "MQTT", replaced(reports, R"("qos":1)", R"("qos":3)"), true, "MQTT 订阅 QoS 必须是 1 或 2" });
 }
 
 // ---- 派生点 ----

@@ -2,7 +2,12 @@ import { z } from 'zod';
 import { derivedPointSchema } from '@/utils/derived_point';
 import { deviceTypeStorageBasicsSchema } from '../shared/common.schema';
 import { validateMqttCommands } from './command.schema';
+import { MQTT_SUBSCRIPTION_QOS } from './mqtt.types';
 import { mqttReportMappings, mqttTimeField } from './report.schema';
+
+const mqttSubscriptionQosSchema = z.literal(MQTT_SUBSCRIPTION_QOS, {
+    error: 'MQTT 订阅 QoS 必须是 1 或 2',
+});
 
 const mqttTopicSchema = z
     .string()
@@ -59,7 +64,7 @@ export const mqttConfigSchema = deviceTypeStorageBasicsSchema
                         .array(z.object({ pointId: z.uuid(), field: mqttPathSchema }))
                         .min(1)
                         .max(256),
-                    qos: z.union([z.literal(0), z.literal(1), z.literal(2)]),
+                    qos: mqttSubscriptionQosSchema,
                     deviceCodeField: mqttPathSchema.optional(),
                     identitySource: z.enum(['bound', 'payload', 'topic']).optional(),
                     topicDeviceSegment: z.number().int().min(0).optional(),
@@ -142,7 +147,7 @@ export const mqttConfigSchema = deviceTypeStorageBasicsSchema
             .max(32)
             .optional(),
         reportTemplate: z.string().max(16384).optional(),
-        qos: z.union([z.literal(0), z.literal(1), z.literal(2)]),
+        qos: mqttSubscriptionQosSchema,
         points: z
             .array(
                 z.object({

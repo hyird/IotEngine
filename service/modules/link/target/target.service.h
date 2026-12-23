@@ -4,6 +4,7 @@
 #include <map>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include "service/modules/link/link.entity.h"
 #include "service/modules/link/link.types.h"
@@ -12,7 +13,10 @@ namespace service::link {
 
 class LinkTargetService final {
   public:
-    static void validateConfiguration(
+    // Client ID 视图由请求的 targets 持有，键为规范化的 Broker 主机和端口。
+    using MqttClients = std::map<std::pair<std::string, std::int64_t>, std::string_view>;
+
+    static MqttClients validateConfiguration(
         std::string_view mode,
         std::string_view protocol,
         std::string_view ip,

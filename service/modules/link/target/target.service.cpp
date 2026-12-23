@@ -4,23 +4,18 @@
 #include <stdexcept>
 #include <utility>
 
-#include <ruvia/dns_resolver.h>
-#include <ruvia/ip_address.h>
 #include <ruvia/model_json.h>
 
 #include "service/common/http/http.h"
 #include "service/common/security/secret_key.h"
 #include "service/modules/link/link.error.h"
 #include "service/modules/link/runtime/runtime.service.h"
+#include "service/utils/mqtt.h"
 #include "service/utils/network.h"
 
 namespace service::link {
 
 namespace {
-
-bool isBrokerHost(std::string_view host) noexcept {
-    return ruvia::ip_address::try_parse(host).has_value() || ruvia::is_valid_dns_host(host);
-}
 
 // 持久化的密码是密文，长度可以超过请求模型对明文的限制。
 RUVIA_MODEL(StoredMqttConnection, RUVIA_REQUIRED_FIELD(clientId, ruvia::model_string), RUVIA_OPTIONAL_FIELD(username, ruvia::model_string), RUVIA_OPTIONAL_FIELD(password, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(keepAliveSeconds, std::int64_t));
@@ -68,7 +63,7 @@ LinkTargetDto maskedTarget(StoredTarget& stored, const entities::LinkRuntimeReco
 
 } // namespace
 
-void LinkTargetService::validateConfiguration(
+LinkTargetService::MqttClients LinkTargetService::validateConfiguration(
     std::string_view mode,
     std::string_view protocol,
     std::string_view ip,
@@ -98,7 +93,7 @@ void LinkTargetService::validateConfiguration(
         if (!targets.empty()) {
             service::common::fail(kInvalidEndpointErrorCode, "TCP Server 不能配置目标地址", 400);
         }
-        return;
+        return {};
     }
     if (!ip.empty() || port != 0) {
         service::common::fail(kInvalidEndpointErrorCode, "TCP Client 不能配置监听地址", 400);
@@ -108,10 +103,11 @@ void LinkTargetService::validateConfiguration(
     }
     std::set<std::string_view> ids;
     std::set<std::pair<std::string_view, std::int64_t>> endpoints;
+    MqttClients clients;
     for (const auto& target : targets) {
         const auto& mqtt = target.get<"mqtt">();
-        if (protocol == "MQTT" && (!mqtt || mqtt->get<"clientId">().view().empty())) {
-            service::common::fail(kInvalidEndpointErrorCode, "MQTT 目标必须配置 Client ID", 400);
+        if (protocol == "MQTT" && (!mqtt || mqtt->get<"clientId">().view().empty() || !service::utils::mqtt::validText(mqtt->get<"clientId">().view()))) {
+            service::common::fail(kInvalidEndpointErrorCode, "MQTT 目标必须配置有效的 Client ID", 400);
         }
         const auto idView = target.get<"id">().view();
         const bool hasSubmittedPassword = mqtt && mqtt->get<"password">() && !mqtt->get<"password">()->view().empty();
@@ -130,16 +126,21 @@ void LinkTargetService::validateConfiguration(
         if (targetStatus != "enabled" && targetStatus != "disabled") {
             service::common::fail(kInvalidEndpointErrorCode, "目标状态无效", 400);
         }
-        if (name.empty() || !(protocol == "MQTT" ? isBrokerHost(targetIp) : service::utils::network::parseIpv4(targetIp).has_value()) || targetPort < 1 || targetPort > 65535) {
+        auto broker = protocol == "MQTT" ? service::utils::mqtt::brokerHostKey(targetIp) : std::string{};
+        if (name.empty() || (protocol == "MQTT" ? broker.empty() : !service::utils::network::parseIpv4(targetIp)) || targetPort < 1 || targetPort > 65535) {
             service::common::fail(kInvalidEndpointErrorCode, "目标地址配置无效", 400);
         }
         if (!ids.emplace(idView).second) {
             service::common::fail(kDuplicateTargetErrorCode, "同一链路内目标 ID 不能重复", 409);
         }
-        if (!endpoints.emplace(targetIp, targetPort).second) {
+        const bool inserted = protocol == "MQTT"
+            ? clients.emplace(std::pair{ std::move(broker), targetPort }, mqtt->get<"clientId">().view()).second
+            : endpoints.emplace(targetIp, targetPort).second;
+        if (!inserted) {
             service::common::fail(kDuplicateTargetErrorCode, "同一链路内目标地址不能重复", 409);
         }
     }
+    return clients;
 }
 
 LinkEndpointDto LinkTargetService::readEndpoint(const entities::LinkDetails& row, const entities::LinkRuntimeRecord& runtime) {

@@ -474,6 +474,7 @@ add_library(iot-engine-collector STATIC
     service/features/collector/ingress/ingress.runtime.cpp
     service/features/collector/modbus/modbus.protocol.cpp
     service/features/collector/mqtt/mqtt.protocol.cpp
+    service/features/collector/mqtt/session_store.processor.cpp
     service/features/collector/ownership/ownership.processor.cpp
     service/features/collector/ownership/ownership.runtime.cpp
     service/features/collector/packet/packet.processor.cpp

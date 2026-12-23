@@ -10,7 +10,7 @@
 | MQTT 配置 | 可复用的设备类型：消息属性、固有属性、设备标识符、上报和控制消息 |
 | 设备管理 | 绑定链路、Broker 目标和设备类型，填写每台设备的固有属性值 |
 
-链路选择 `MQTT`、`TCP Client`，地址支持 IPv4、IPv6 和域名。每条同时工作的连接须使用 Broker 内唯一的 Client ID，保活默认 60 秒。MQTT 只在平台 Collector 执行，不增加 EdgeNode 固件协议。
+链路选择 `MQTT`、`TCP Client`，地址支持 IPv4、IPv6 和域名。每个目标使用固定的 Client ID，不随进程、Worker 或连接变化。相同地址和端口下，未删除链路（含停用链路）不能重复使用同一 Client ID。地址比较会规范化 IP、域名大小写和尾点，不解析 DNS；指向同一 Broker 的不同别名也请勿复用 Client ID。保活默认 60 秒。MQTT 只在平台 Collector 执行，不增加 EdgeNode 固件协议。
 
 ## 用户定义属性
 
@@ -109,11 +109,21 @@ JSON 模板支持嵌套对象和固定数组位置，最多 256 个消息属性�
 - JSON 的 `recordsPath` 先选择对象或数组，字段相对每条记录；裸字段名表示顶层键，`/` 开头使用 JSON Pointer。
 - 文本使用字面值 `delimiter`、`recordDelimiter`，字段填写从 0 开始的列号，不解释 CSV 引号或转义。
 - 二进制字段为 `偏移:长度:编码[:字节序]`，支持 `UINT`、`INT`（1/2/4 字节）、`FLOAT`（4/8 字节）、`UTF8`、`HEX`，默认 `BE`，可选 `LE`；正 `recordLength` 按定长切分。
-- 普通 TCP、MQTT 3.1.1、Clean Session；当前不提供 TLS、MQTT 5、持久会话或离线订阅恢复。断线使用 TCP Client 的有界退避，重连后重新订阅；配置变更重建连接。
-- 上行 QoS 0/1/2，下行 QoS 1/2，控制消息不使用 retain。PUBACK/PUBCOMP 等待有效遥测进入持久 Redis 流水线，后续消费者写数据库；Clean Session 重连不恢复内存 QoS 2 状态。
+- 普通 TCP、MQTT 3.1.1，不提供 TLS 或 MQTT 5。断线使用 TCP Client 的有界退避。
+- 订阅可选 QoS 1/2，旧配置中的 0 按 1 订阅。**设备也必须用 QoS 1/2 发布**；订阅不能提升发布等级。在线仍可接收 QoS 0，但不能保证离线补发。控制消息使用 QoS 1/2，不使用 retain。
 - 无匹配设备、无有效属性或无效业务负载跳过并完成 MQTT 握手；非法协议帧关闭连接。单帧上限 1 MiB、单消息最多 256 条记录、在途最多 256、待处理接收帧最多 16 MiB。
 
 固有属性最多 256 项、256 KiB，名称为 1–100 UTF-8 字节且无首尾空格。设备 PATCH 省略 `parameters` 保持原值，`{}` 清空；显式 null、数组或不匹配的类型会被拒绝，设备标识符不得清空。其他协议继续复用固有属性的原有字段契约。
+
+## 离线队列与重启恢复
+
+采集端使用 `Clean Session=false`。首次成功订阅后，平台停机期间的消息由 Broker 排队。重连时 `Session Present=0` 清除旧握手并全部订阅；为 1 时只增补或修改订阅、取消已删除的 Topic。新 Topic 生效前的上报不能补采。改地址或 Client ID 会切换队列；删除后由另一目标复用同一身份时，先用一次 Clean Session 清掉旧队列，避免跨设备投递。不要清空 Redis 再恢复 Broker：缺少归属记录的 Broker 会话也会被清理。
+
+收到 QoS 2 PUBLISH 后，先将原始报文及接收时间写入 Redis，再发 PUBREC。有效遥测的全部记录进入 Redis Stream 后才发 PUBACK 或 PUBCOMP，数据库由消费者异步写入。重投沿用原采集标识，重复 PUBREL 不再次入队。Redis 写入失败时断开，等待 Broker 重投。Redis 应使用持久卷、AOF 和 `noeviction`；`appendfsync everysec` 仍有掉电丢失窗口，对掉电敏感时评估 `always` 的延迟。Redis 会话记录离线保留 14 天，入队回执保留 7 天。
+
+Mosquitto 2 可在主配置中 `include_dir` 引入只含 [collector.conf](../ports/mosquitto/collector.conf) 的目录。保留原有认证和 ACL，删除重复指令，将 `/mosquitto/data/` 挂载到可写持久卷。按每个 Client ID 的峰值消息率 × 最长停机时间估算条数和字节数，并为在途消息留余量。示例每个客户端最多排队 25,000 条或 128 MiB，先到为准，断开超过 7 天清理会话。每 30 秒保存 Broker 快照，不等于逐条刷盘。监控队列丢弃、磁盘和 Redis 内存；超限、过期、首次订阅前以及设备到 Broker 之间丢失的消息无法由平台恢复。
+
+升级时先配置 Broker 和 Redis，再启动新版并确认首次订阅成功。旧版停机到首次订阅之间没有持久队列，建议在两轮上报之间切换或启用设备端缓存。
 
 ## 验证
 

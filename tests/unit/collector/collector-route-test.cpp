@@ -24,7 +24,9 @@
 #include "service/common/messaging/redis_scope.h"
 #include "service/common/messaging/stream.h"
 #include "service/common/telemetry/telemetry.message.h"
+#include "service/features/collector/mqtt/session_store.processor.h"
 #include "service/features/collector/ownership/ownership.processor.h"
+#include "service/features/collector/sample/sample.processor.h"
 #include "service/features/collector/state/state.entity.h"
 #include "service/features/collector/state/state.processor.h"
 #include "service/features/live/live.processor.h"
@@ -107,6 +109,39 @@ ruvia::task<void> seedRoute(const ruvia::redis_executor& redis, std::string_view
     (void)co_await command(redis, { "HSET", route, "connection_id", connection, "instance_id", instance, "worker_id", "3", "worker_instance_id", "remote-worker-incarnation", "session_epoch", "11", "link_id", "read-link" });
     (void)co_await command(redis, { "PEXPIRE", route, "3000" });
     (void)co_await command(redis, { "SET", owner, instance, "PX", "5000" });
+}
+
+ruvia::task<void> verifyMqttRecovery(const ruvia::redis_executor& redis) {
+    using namespace service::collector;
+    mqtt::SessionOwner owner{ "link", "broker", "worker-a", "client-a" };
+    require(co_await ownership::retainTarget(redis, owner.linkId, owner.targetId, owner.token), "MQTT target not acquired");
+    require((co_await mqtt::loadSession(redis, owner)).empty(), "unexpected MQTT journal");
+    mqtt::SessionChanges initial{ true, { { "binding", "link:broker" }, { "r7", "pending" } } };
+    co_await mqtt::commitSession(redis, owner, std::move(initial));
+    co_await ownership::releaseTarget(redis, owner.linkId, owner.targetId, owner.token);
+    auto replacement = owner;
+    replacement.token = "worker-b";
+    require(co_await ownership::retainTarget(redis, owner.linkId, owner.targetId, replacement.token), "MQTT handover failed");
+    bool rejected = false;
+    try {
+        co_await mqtt::commitSession(redis, owner, { .reset = true });
+    } catch (const ruvia::redis_error&) {
+        rejected = true;
+    }
+    require(rejected && (co_await mqtt::loadSession(redis, replacement)).at("r7") == "pending", "stale worker erased pending MQTT delivery");
+    mqtt::SessionChanges completed{ false, { { "r7", "" } } };
+    co_await mqtt::commitSession(redis, replacement, std::move(completed));
+    require(!(co_await mqtt::loadSession(redis, replacement)).contains("r7"), "completed MQTT delivery stayed in flight");
+
+    service::common::UuidV7State uuid;
+    const service::common::WorkerIdentity identity{ "instance", 0, 1, kChannels };
+    CollectorDerivedProcessor collector(redis, uuid, identity);
+    service::message::ParsedDeviceMessage sample{ .acquisitionId = "replay", .messageId = "replay", .deviceId = "sensor", .protocol = "MQTT", .valuesJson = R"({"values":{}})" };
+    const auto stream = service::message::parsedStream();
+    const auto before = integer(co_await command(redis, { "XLEN", stream }));
+    (void)co_await collector.append(sample, true);
+    (void)co_await collector.append(sample, true);
+    require(integer(co_await command(redis, { "XLEN", stream })) == before + 1, "replayed MQTT sample entered telemetry twice");
 }
 
 ruvia::task<void> verifyReadLease(const ruvia::redis_executor& redis, const ruvia::worker_ref& worker) {
@@ -688,6 +723,7 @@ ruvia::task<void> verifyRoutes(ruvia::event_loop_ref loop, ruvia::event_loop_ref
             co_await verifyConsumerRecovery(redis, worker);
             co_await verifyDatabaseNotifications(loop, configuration, redis);
             co_await verifyReadLease(redis, worker);
+            co_await verifyMqttRecovery(redis);
             auto presence = redis.subscription();
             co_await subscribe(presence, service::message::collector::presenceChannel(kChannels, kInstanceId));
             co_await verifyRouteIdentity(redis);

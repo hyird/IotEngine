@@ -1,8 +1,9 @@
 #pragma once
 
-#include <deque>
+#include <chrono>
 #include <map>
 #include <set>
+#include <utility>
 
 #include <ruvia/decimal_text.h>
 #include <ruvia/model_json.h>
@@ -54,6 +55,14 @@ inline Bytes acknowledgement(std::uint8_t header, std::uint16_t id) {
     return packet(header, body);
 }
 
+// Empty values delete fields. A fresh CONNACK replaces the entire previous generation.
+using SessionFields = std::map<std::string, std::string, std::less<>>;
+
+struct SessionChanges {
+    bool reset = false;
+    SessionFields fields;
+};
+
 class Session final : public ProtocolSession, public CommandCapabilitySession, public DeadlineCapabilitySession {
   public:
     Session(const LinkDefinition& link, std::string connectionId, std::string_view targetId, std::shared_ptr<const RuntimeSnapshot> snapshot, std::vector<const DeviceDefinition*> devices);
@@ -61,6 +70,15 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
     [[nodiscard]] CommandCapabilitySession* commandCapability() noexcept override { return this; }
 
     [[nodiscard]] DeadlineCapabilitySession* deadlineCapability() noexcept override { return this; }
+
+    [[nodiscard]] const std::string& brokerIdentity() const noexcept { return brokerIdentity_; }
+
+    // A different target must retire the previous owner's broker session before it subscribes.
+    [[nodiscard]] bool restore(SessionFields fields);
+
+    [[nodiscard]] SessionChanges takeChanges() { return std::exchange(changes_, {}); }
+
+    [[nodiscard]] bool hasChanges() const noexcept { return changes_.reset || !changes_.fields.empty(); }
 
     std::vector<ProtocolAction> connected() override;
 
@@ -168,6 +186,7 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
         std::uint8_t qos;
         bool released = false;
         std::size_t remaining = 0;
+        std::size_t sequence = 0;
         Bytes frame;
         std::string topic, payload, messageId;
         std::int64_t time;
@@ -201,11 +220,30 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
 
     void receive(std::uint8_t header, std::span<const std::uint8_t> body, const Bytes& frame, const ProtocolInput& input, std::vector<ProtocolAction>& actions);
 
+    void resume(bool present, std::vector<ProtocolAction>& actions);
+    void subscriptionsReady(std::vector<ProtocolAction>& actions);
+    void completeInbound(std::uint16_t id);
+    static Inbound decodePublish(std::uint8_t header, std::span<const std::uint8_t> body, const Bytes& frame, const ProtocolInput& input, std::uint16_t& id);
+
     void publish(Inbound& message, std::uint16_t id, std::vector<ProtocolAction>& actions);
 
     void publishRecord(const Report& item, const service::common::MqttReportRecord& record, Inbound& message, std::uint16_t id, std::vector<ProtocolAction>& actions);
 
-    std::string linkId_, connectionId_;
+    std::string linkId_, connectionId_, brokerIdentity_, binding_;
+    SessionFields restored_;
+    SessionChanges changes_;
+    std::chrono::steady_clock::time_point refreshAt_;
+    std::map<std::string, std::uint8_t> previousTopics_, subscribing_;
+    std::set<std::uint16_t> recoveringCommands_;
+
+    struct Delivery {
+        std::string digest, seed;
+        std::int64_t time;
+        bool complete;
+    };
+
+    std::map<std::uint16_t, Delivery> deliveries_;
+    void rememberDelivery(std::uint16_t id, const Delivery& delivery);
     std::shared_ptr<const RuntimeSnapshot> snapshot_;
     Connection connection_;
     std::vector<Subscription> subscriptions_;
@@ -215,11 +253,11 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
     std::map<std::uint16_t, Outbound> outbound_;
     std::map<std::uint64_t, std::uint16_t> publications_;
     std::map<std::uint64_t, std::vector<ProtocolAction>> publishedAcks_;
-    std::uint16_t packetId_ = 0, subscribeId_ = 0;
+    std::uint16_t packetId_ = 0, subscribeId_ = 0, unsubscribeId_ = 0;
     std::uint64_t publicationId_ = 0;
     std::uint64_t acquisitionSequence_ = 0;
     std::int64_t keepAlive_ = 60;
-    bool connack_ = false, ready_ = false, closed_ = false;
+    bool connack_ = false, ready_ = false, closed_ = false, retiring_ = false;
 };
 
 class Factory final : public ProtocolSessionFactory {

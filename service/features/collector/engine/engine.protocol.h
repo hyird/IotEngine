@@ -76,6 +76,11 @@ class ProtocolEngine final {
 
     [[nodiscard]] bool contains(std::string_view connectionId) const noexcept;
 
+    [[nodiscard]] ProtocolSession* session(std::string_view connectionId) noexcept {
+        const auto it = sessions_.find(connectionId);
+        return it == sessions_.end() ? nullptr : it->second.session.get();
+    }
+
   private:
     struct SessionEntry {
         ProtocolConnectionInfo info;

@@ -27,6 +27,8 @@ class TargetLeaseManager final {
 
     ~TargetLeaseManager() { stop(); }
 
+    [[nodiscard]] std::string ownerToken(const std::string& connectionId) const { return ownerPrefix_ + connectionId; }
+
     void request(ClientTargetKey target, std::string connectionId, std::function<void(bool)> completed);
     void release(ClientTargetKey target, std::string connectionId);
     ruvia::task<void> renew();

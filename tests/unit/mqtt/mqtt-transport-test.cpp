@@ -143,7 +143,7 @@ void testBrokerReconnect() {
                 const mqtt::Bytes body(buffer.begin() + position, buffer.begin() + position + length);
                 buffer.erase(buffer.begin(), buffer.begin() + position + length);
                 if (phase == 0) {
-                    require(header == 0x10 && body.size() >= 10 && body[6] == 4 && body[7] == 2, "wire CONNECT version or clean session invalid");
+                    require(header == 0x10 && body.size() >= 10 && body[6] == 4 && body[7] == 0, "wire CONNECT did not request a persistent session");
                     const std::array<std::uint8_t, 4> connack{ 0x20, 2, 0, 0 };
                     asio::write(peer, asio::buffer(connack));
                     ++phase;

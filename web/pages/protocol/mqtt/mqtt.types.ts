@@ -14,6 +14,8 @@ export interface MqttPoint {
 
 export type MqttTimeSource = 'payload' | 'received';
 
+export const MQTT_SUBSCRIPTION_QOS = [1, 2] as const;
+
 export interface MqttConfig extends DeviceTypeCommonConfig {
     identityProperty: string;
     reports?: MqttReportMessage[];
@@ -34,7 +36,7 @@ export interface MqttConfig extends DeviceTypeCommonConfig {
     commandTemplate?: string;
     commands?: MqttCommandMessage[];
     reportTemplate?: string;
-    qos: 0 | 1 | 2;
+    qos: (typeof MQTT_SUBSCRIPTION_QOS)[number];
     points: MqttPoint[];
 }
 
@@ -44,7 +46,7 @@ export interface MqttReportMessage {
     topic: string;
     reportTemplate: string;
     pointFields: { pointId: string; field: string }[];
-    qos: 0 | 1 | 2;
+    qos: (typeof MQTT_SUBSCRIPTION_QOS)[number];
     deviceCodeField?: string;
     identitySource?: 'bound' | 'payload' | 'topic';
     topicDeviceSegment?: number;

@@ -2,16 +2,20 @@
 
 #include <algorithm>
 #include <exception>
+#include <span>
 #include <utility>
+#include <vector>
 
 #include "service/common/messaging/envelope.h"
 #include "service/common/messaging/stream.h"
 #include "service/common/telemetry/parsed.message.h"
+#include "service/common/telemetry/telemetry.message.h"
 #include "service/common/types/uuid.h"
+#include "service/features/collector/sample/sample.entity.h"
 #include "service/features/collector/sample/sample.types.h"
 #include "service/features/derived/derived.processor.h"
 #include "service/infra/logging/log.h"
-#include "service/infra/redis/streams.h"
+#include "service/infra/redis/commands.h"
 #include "service/infra/worker/uuid_v7.h"
 
 namespace service::collector {
@@ -41,15 +45,30 @@ void CollectorDerivedProcessor::reload(const RuntimeSnapshot& snapshot) {
     calculations_ = std::move(next);
 }
 
-ruvia::task<CollectorDerivedProcessor::Outcome> CollectorDerivedProcessor::append(message::ParsedDeviceMessage& parsed) {
+ruvia::task<CollectorDerivedProcessor::Outcome> CollectorDerivedProcessor::append(message::ParsedDeviceMessage& parsed, bool deduplicate) {
     const auto current = calculations_.find(parsed.deviceId);
     if (current == calculations_.end()) {
-        (void)co_await infra::redis::appendStreamEntry(redis_, identity_.channels, message::parsedStream(), message::parsedFields(parsed), 10000);
+        const auto stream = message::parsedStream();
+        const auto channel = message::consumer::inputChannel(identity_.channels, stream);
+        const auto receipt = deduplicate ? message::telemetry::derivedReceiptKey(parsed.messageId) : std::string{};
+        const std::string_view keys[]{ stream, channel, receipt };
+        const auto fields = message::parsedFields(parsed);
+        std::vector<std::string_view> args;
+        args.reserve(fields.size() * 2);
+        for (const auto& field : fields) {
+            args.emplace_back(field.name);
+            args.emplace_back(field.value);
+        }
+        static const ruvia::redis_script script{ kAppendSample };
+        const auto reply = co_await redis_.eval_script(script, std::span(keys).first(deduplicate ? 3 : 2), args);
+        if (!reply.is_integer()) {
+            infra::redis::throwReplyError("append collector sample", reply);
+        }
         co_return Outcome{};
     }
     // 持有本次使用的解析结果；等待 Redis 期间快照更新不会使其失效。
     const auto entry = current->second;
-    const auto result = co_await service::derived::DerivedPointProcessor::append(redis_, identity_.channels, *entry.calculation, parsed);
+    const auto result = co_await service::derived::DerivedPointProcessor::append(redis_, identity_.channels, *entry.calculation, parsed, false, deduplicate);
     const auto latest = calculations_.find(parsed.deviceId);
     if (latest == calculations_.end() || latest->second.revision != entry.revision) {
         co_return Outcome{};

@@ -15,9 +15,16 @@ namespace {
 
 // 多消息配置中，设备属性不含绑定字段；Topic、时间及字段路径均由消息提供。
 RUVIA_MODEL(ReportPoint, RUVIA_REQUIRED_FIELD(id, ruvia::model_string), RUVIA_REQUIRED_FIELD(name, ruvia::model_string), RUVIA_REQUIRED_FIELD(dataType, ruvia::model_string), RUVIA_OPTIONAL_FIELD(unit, ruvia::model_string), RUVIA_OPTIONAL_FIELD(writable, bool), RUVIA_OPTIONAL_FIELD(enumValues, ruvia::model_array<common::MqttValueMapping>));
-RUVIA_MODEL(ReportDevice, RUVIA_REQUIRED_FIELD(identityProperty, ruvia::model_string), RUVIA_OPTIONAL_FIELD(parameters, ruvia::model_array<DeviceParameterDefinition>), RUVIA_OPTIONAL_FIELD(storagePolicy, ruvia::model_string), RUVIA_OPTIONAL_FIELD(commandTopic, ruvia::model_string), RUVIA_OPTIONAL_FIELD(commandTemplate, ruvia::model_string), RUVIA_OPTIONAL_FIELD(commands, ruvia::model_array<MqttCommandMessage>), RUVIA_REQUIRED_FIELD(points, ruvia::model_array<ReportPoint>));
+RUVIA_MODEL(ReportDevice, RUVIA_REQUIRED_FIELD(identityProperty, ruvia::model_string), RUVIA_OPTIONAL_FIELD(parameters, ruvia::model_array<DeviceParameterDefinition>), RUVIA_OPTIONAL_FIELD(storagePolicy, ruvia::model_string), RUVIA_OPTIONAL_FIELD(qos, std::int64_t), RUVIA_OPTIONAL_FIELD(commandTopic, ruvia::model_string), RUVIA_OPTIONAL_FIELD(commandTemplate, ruvia::model_string), RUVIA_OPTIONAL_FIELD(commands, ruvia::model_array<MqttCommandMessage>), RUVIA_REQUIRED_FIELD(points, ruvia::model_array<ReportPoint>));
 
 constexpr std::string_view kMqttFieldTypeInvalid = "MQTT 配置字段类型无效";
+
+void validateSubscriptionQos(const MqttConfig& config) {
+    const auto qos = config.get<"qos">().value_or(1);
+    if (qos != 1 && qos != 2) {
+        fail(kMqttQosInvalid);
+    }
+}
 
 template <ruvia::fixed_string field>
 void moveOptional(auto& target, auto& source) {
@@ -68,6 +75,7 @@ MqttConfig mqttReportDevice(const ruvia::json_value& config) {
     typed.set<"identityProperty">(std::move(source).take<"identityProperty">()).set<"payloadFormat">("json");
     moveOptional<"parameters">(typed, source);
     moveOptional<"storagePolicy">(typed, source);
+    moveOptional<"qos">(typed, source);
     moveOptional<"commandTopic">(typed, source);
     moveOptional<"commandTemplate">(typed, source);
     moveOptional<"commands">(typed, source);
@@ -90,6 +98,7 @@ MqttConfig mqttReportDevice(const ruvia::json_value& config) {
 std::optional<common::MqttReportLayout> validateMqtt(const common::MqttReportPort& mqtt, const ruvia::json_value& config, const MqttPreviewBody* preview) {
     std::optional<common::MqttReportLayout> selected;
     const auto validate = [&](const MqttConfig& typed) {
+        validateSubscriptionQos(typed);
         auto timeField = validateMqttMessage(mqtt, typed);
         if (preview && !selected && matchesMqttExample(typed, *preview)) {
             selected.emplace(mqtt.layout({ .recordsPath = typed.get<"recordsPath">(), .deviceCodeField = typed.get<"deviceCodeField">(), .identitySource = typed.get<"identitySource">(), .timeFormat = typed.get<"timeFormat">(), .topicDeviceSegment = typed.get<"topicDeviceSegment">(), .payloadFormat = typed.get<"payloadFormat">(), .delimiter = typed.get<"delimiter">(), .recordDelimiter = typed.get<"recordDelimiter">(), .recordLength = typed.get<"recordLength">() }, *typed.get<"points">(), std::move(timeField)));
@@ -102,6 +111,7 @@ std::optional<common::MqttReportLayout> validateMqtt(const common::MqttReportPor
             return selected;
         }
         auto typed = mqttReportDevice(config);
+        validateSubscriptionQos(typed);
         auto& points = typed.ensure<"points">();
         std::set<std::string, std::less<>> pointIds;
         for (const auto& point : points) {

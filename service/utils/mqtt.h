@@ -7,7 +7,10 @@
 #include <string>
 #include <string_view>
 
+#include <ruvia/borrowed_text.h>
+#include <ruvia/dns_resolver.h>
 #include <ruvia/http_authority.h>
+#include <ruvia/ip_address.h>
 #include <ruvia/utf8.h>
 
 #include "service/utils/network.h"
@@ -19,6 +22,20 @@ struct BrokerAddress final {
     std::string host;
     std::string port;
 };
+
+// 仅用于比较 Broker 身份；连接仍使用原始主机名，不解析 DNS。
+[[nodiscard]] inline std::string brokerHostKey(std::string_view host) {
+    if (const auto address = ruvia::ip_address::try_parse(host)) {
+        return address->normalized_ipv4().to_string();
+    }
+    if (!ruvia::is_valid_dns_host(host)) {
+        return {};
+    }
+    if (host.ends_with('.')) {
+        host.remove_suffix(1);
+    }
+    return ruvia::http_ascii_lowercase(host);
+}
 
 inline bool validText(std::string_view text) {
     return text.size() <= 65535 && text.find('\0') == std::string_view::npos && ruvia::is_valid_utf8(text);

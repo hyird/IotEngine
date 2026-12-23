@@ -2,6 +2,9 @@ import { Button, Form, Input, Popconfirm, Select, Space } from 'antd';
 import { FormListCards } from '../shared/form_list_cards';
 import type { MessageEditorProps, MqttTemplateDraft } from './editor.types';
 import { MqttMessageInput } from './message_input';
+import { MQTT_SUBSCRIPTION_QOS } from './mqtt.types';
+
+const QOS_OPTIONS = MQTT_SUBSCRIPTION_QOS.map((value) => ({ value, label: `QoS ${value}` }));
 
 const EMPTY_MQTT_REPORTS: NonNullable<MqttTemplateDraft['reports']> = [];
 
@@ -74,13 +77,13 @@ export function ReportFields({
                             },
                             {
                                 label: '订阅 QoS',
+                                tooltip:
+                                    '设备也需使用 QoS 1 或 2 发布。QoS 0 消息仍可接收，但断线期间不保证补发。',
                                 render: (field) => (
                                     <Form.Item name={[field.name, 'qos']} className="!mb-0">
                                         <Select
-                                            options={[0, 1, 2].map((value) => ({
-                                                value,
-                                                label: `QoS ${value}`,
-                                            }))}
+                                            aria-label={`上报消息 ${field.name + 1} 订阅 QoS`}
+                                            options={QOS_OPTIONS}
                                         />
                                     </Form.Item>
                                 ),

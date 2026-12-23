@@ -66,6 +66,9 @@ export const protocolCreateSchema = baseSchema
         validateProtocolConfig(value.protocol, value.config, context);
     });
 
+// 局部配置只校验字段约束，完整的跨字段检查在合并后执行。
+const mqttConfigPatchSchema = z.object(mqttConfigSchema.shape).partial();
+
 // PATCH 若携带 protocol 或完整/局部协议字段，按对应协议校验；仅修改基础设置时校验已出现的基础字段。
 export const protocolUpdateSchema = baseSchema
     .extend({ protocol: protocolTypeSchema.optional() })
@@ -92,8 +95,13 @@ export const protocolUpdateSchema = baseSchema
         if (config.plcModel !== undefined || config.areas !== undefined) {
             validateS7Config(config, context, false);
         }
-        if (config.topic !== undefined || config.identityProperty !== undefined) {
-            for (const issue of configIssues(mqttConfigSchema.partial().safeParse(config)))
+        if (
+            config.topic !== undefined ||
+            config.identityProperty !== undefined ||
+            config.qos !== undefined ||
+            config.reports !== undefined
+        ) {
+            for (const issue of configIssues(mqttConfigPatchSchema.safeParse(config)))
                 context.addIssue(issue);
         }
         if (config.edgeNodeModel !== undefined) {

@@ -31,7 +31,7 @@ const runtimeKeys = [0, 1].map(
     (worker) => `iot:runtime:link:${runtimeLink}:worker:${runtimeOwner}:${worker}`
 );
 const token = (userId) => signAccessToken(userId);
-async function request(method: string, path: string, data?: unknown, code = 0, raw = false) {
+async function send(method: string, path: string, data?: unknown, raw = false) {
     const headers = new Headers({ 'Content-Type': 'application/json', Accept: 'application/json' });
     if (actor) headers.set('Authorization', `Bearer ${token(actor)}`);
     const response = await fetch(apiBase + path, {
@@ -40,7 +40,10 @@ async function request(method: string, path: string, data?: unknown, code = 0, r
         body: data === undefined ? undefined : raw ? String(data) : JSON.stringify(data),
         signal: AbortSignal.timeout(15000),
     });
-    const reply = await response.json();
+    return { response, reply: await response.json() };
+}
+async function request(method: string, path: string, data?: unknown, code = 0, raw = false) {
+    const { response, reply } = await send(method, path, data, raw);
     assert.equal(reply.code, code, `${method} ${path}: ${JSON.stringify(reply)}`);
     assert.equal(response.ok, code === 0);
     return reply.data;
@@ -192,6 +195,73 @@ async function verifySubscriptionRaceAndRecovery() {
         await db`DELETE FROM link WHERE id=${raceId}`;
     }
 }
+
+async function verifyMqttClientIdentity() {
+    const prefix = `mqtt-${crypto.randomUUID()}`;
+    const clientId = `Collector-${prefix}`;
+    type Broker = {
+        id: string;
+        name: string;
+        ip: string;
+        port: number;
+        mqtt: { clientId: string };
+    };
+    const broker = (ip: string, port = 1883, client = clientId): Broker => ({
+        id: crypto.randomUUID(),
+        name: 'broker',
+        ip,
+        port,
+        mqtt: { clientId: client },
+    });
+    const config = (suffix: string, ...targets: Broker[]) => ({
+        name: `${prefix}-${suffix}`,
+        protocol: 'MQTT',
+        status: 'disabled',
+        endpoint: { mode: 'TCP Client', targets },
+    });
+    const list = async () => (await request('GET', `/v1/links?keyword=${prefix}`)).list;
+    try {
+        const attempts = [
+            config('a', broker('broker.example.test')),
+            config('b', broker('BROKER.example.test.')),
+        ];
+        const saves = await Promise.all(attempts.map((body) => send('POST', '/v1/links', body)));
+        const winner = saves.findIndex(({ response }) => response.ok);
+        assert.notEqual(winner, -1);
+        assert.equal(saves[winner].reply.code, 0);
+        assert.equal(saves[1 - winner].response.status, 409);
+        assert.equal(saves[1 - winner].reply.code, 15004);
+        const [saved] = await list();
+        assert.equal(saved.name, attempts[winner].name);
+        assert.equal(saved.endpoint.targets[0].mqtt.clientId, clientId);
+        const url = `/v1/links/${saved.id}`;
+        await request('PUT', url, { ...attempts[winner], name: `${prefix}-renamed` });
+
+        const other = config(
+            'other',
+            broker('broker.example.test', 1883, clientId.toLowerCase()),
+            broker('broker.example.test', 1884),
+            broker('2001:db8::1')
+        );
+        await request('POST', '/v1/links', other);
+        await request(
+            'PUT',
+            url,
+            config('rejected', broker('unrelated.test'), broker('2001:0DB8:0:0::1')),
+            15004
+        );
+        const unchanged = (await list()).find((row: { id: string }) => row.id === saved.id);
+        assert.equal(unchanged.name, `${prefix}-renamed`);
+        assert.equal(unchanged.endpoint.targets[0].mqtt.clientId, clientId);
+        await request('DELETE', url);
+        await request('POST', '/v1/links', attempts[1 - winner]);
+    } finally {
+        await db`DELETE FROM outbox_event WHERE aggregate_type='link' AND aggregate_id IN (SELECT id::text FROM link WHERE starts_with(name,${prefix}))`;
+        await db`DELETE FROM sys_resource_grant WHERE resource_type='link' AND resource_id IN (SELECT id::text FROM link WHERE starts_with(name,${prefix}))`;
+        await db`DELETE FROM link WHERE starts_with(name,${prefix})`;
+    }
+}
+
 async function verifyRuntimeAggregation() {
     await redis.send('SET', [runtimeOwnerKey, runtimeOwner, 'EX', '300']);
     const endpoint = {
@@ -356,6 +426,7 @@ try {
     await ensureAuthSession(db, admin);
     await request('GET', '/v1/links', undefined, 11004);
     actor = admin;
+    await verifyMqttClientIdentity();
     await verifyRuntimeAggregation();
     await verifySubscriptionRaceAndRecovery();
     const endpoint = {

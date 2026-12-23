@@ -6,6 +6,11 @@ import {
     visitMqttTemplate,
 } from './template.schema';
 
+// 仅在读取历史配置时升级，不能把新写入的 QoS 0 静默改为 1。
+export function mqttStoredQos(qos: 0 | 1 | 2 | undefined) {
+    return qos === 0 || qos === undefined ? 1 : qos;
+}
+
 export function mqttReportMappings(
     text: string,
     identityProperty: string | undefined,

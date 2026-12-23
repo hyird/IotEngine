@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import net from 'node:net';
 import { apiBase, databaseUrl, redisUrl } from '../../fixtures/integration/architecture-fixture';
 import {
     ADMIN_USER_ID,
@@ -54,6 +56,29 @@ function text(input: string) {
     length.writeUInt16BE(value.length);
     return Buffer.concat([length, value]);
 }
+function readPackets(
+    buffer: Buffer,
+    receive: (header: number, body: Buffer, frame: Buffer) => void
+) {
+    while (buffer.length >= 2) {
+        let length = 0,
+            offset = 1,
+            multiplier = 1;
+        for (;;) {
+            if (offset === buffer.length) return buffer;
+            assert(offset <= 4, 'invalid MQTT remaining length');
+            const byte = buffer[offset++];
+            length += (byte & 127) * multiplier;
+            if (!(byte & 128)) break;
+            multiplier *= 128;
+        }
+        const end = offset + length;
+        if (buffer.length < end) break;
+        receive(buffer[0], buffer.subarray(offset, end), buffer.subarray(0, end));
+        buffer = buffer.subarray(end);
+    }
+    return buffer;
+}
 function telemetry(socket: Bun.Socket<{ buffer: Buffer; subscribed: boolean }>) {
     if (!published || !socket.data.subscribed) return;
     const payload = {
@@ -92,29 +117,13 @@ const broker = Bun.listen<{ buffer: Buffer; subscribed: boolean }>({
             clients.add(socket);
         },
         data(socket, data) {
-            let buffer = Buffer.concat([socket.data.buffer, Buffer.from(data)]);
-            for (;;) {
-                if (buffer.length < 2) break;
-                let length = 0,
-                    position = 1,
-                    multiplier = 1,
-                    complete = false;
-                for (let count = 0; count < 4 && position < buffer.length; ++count) {
-                    const byte = buffer[position++];
-                    length += (byte & 127) * multiplier;
-                    multiplier *= 128;
-                    if (!(byte & 128)) {
-                        complete = true;
-                        break;
-                    }
-                }
-                if (!complete || buffer.length < position + length) break;
-                const header = buffer[0],
-                    body = buffer.subarray(position, position + length);
-                buffer = buffer.subarray(position + length);
+            const buffer = Buffer.concat([socket.data.buffer, data]);
+            socket.data.buffer = readPackets(buffer, (header, body) => {
                 if (header === 0x10) {
                     assert.equal(body.subarray(2, 6).toString(), 'MQTT');
                     assert.equal(body[6], 4);
+                    assert.equal(body[7] & 2, 0, 'collector requested a clean session');
+                    assert.equal(body.subarray(12, 12 + body.readUInt16BE(10)).toString(), name);
                     socket.write(Buffer.from([0x20, 2, 0, 0]));
                 } else if (header === 0x82) {
                     const granted: number[] = [];
@@ -159,8 +168,7 @@ const broker = Bun.listen<{ buffer: Buffer; subscribed: boolean }>({
                     ++commands;
                     socket.write(Buffer.from([0x40, 2, body[2 + size], body[3 + size]]));
                 } else throw Error(`unexpected MQTT packet ${header}`);
-            }
-            socket.data.buffer = Buffer.from(buffer);
+            });
         },
         close(socket) {
             clients.delete(socket);
@@ -188,6 +196,335 @@ async function ok(method: string, path: string, data?: unknown, actor = admin) {
     assert.equal(response.status, 200, JSON.stringify(response.body));
     assert.equal(response.body.code, 0, JSON.stringify(response.body));
     return response.body.data;
+}
+
+async function createLink(name: string, target: string, port: number) {
+    await ok('POST', '/v1/links', {
+        name,
+        protocol: 'MQTT',
+        status: 'enabled',
+        endpoint: {
+            mode: 'TCP Client',
+            ip: '',
+            port: 0,
+            targets: [
+                {
+                    id: target,
+                    name: 'Broker',
+                    ip: 'localhost',
+                    port,
+                    status: 'enabled',
+                    mqtt: { clientId: name, keepAliveSeconds: 30 },
+                },
+            ],
+        },
+    });
+    return (await db`SELECT id FROM link WHERE name=${name}`)[0].id;
+}
+
+async function createDevice(
+    name: string,
+    code: string,
+    link: string,
+    target: string,
+    model: string
+) {
+    await ok('POST', '/v1/devices', {
+        name: `${name}-${code}`,
+        device_code: code,
+        link_id: link,
+        target_id: target,
+        protocol_config_id: model,
+        online_timeout: 60,
+        remote_control: true,
+        parameters: {
+            serial: code,
+            uuid: `user-${code}`,
+            address: code === 'D001' ? 'A001' : 'A002',
+            channel: 2,
+            enabled: true,
+            metadata: { type: 'water' },
+        },
+        timezone: '+08:00',
+        status: 'enabled',
+    });
+    return (await db`SELECT id FROM device WHERE name=${`${name}-${code}`}`)[0].id;
+}
+
+type BrokerAddress = { host: string; port: number };
+type Publisher = {
+    publish(topic: string, qos: 1 | 2, payload: unknown): Promise<void>;
+    close(): void;
+};
+
+async function collectorProxy(address: BrokerAddress) {
+    const sockets = new Set<net.Socket>();
+    const packets: { header: number; body: Buffer }[] = [];
+    let drop: number[] | undefined = [];
+    let refused = 0;
+    const relay = (source: net.Socket, destination: net.Socket) => {
+        let pending: Buffer = Buffer.alloc(0);
+        sockets.add(source);
+        source.on('data', (chunk: Buffer) => {
+            const buffer = pending.length ? Buffer.concat([pending, chunk]) : chunk;
+            pending = readPackets(buffer, (header, body, frame) => {
+                packets.push({ header, body });
+                if (drop && !drop.includes(header)) destination.write(frame);
+            });
+        });
+        source.on('error', () => source.destroy());
+        source.on('close', () => {
+            sockets.delete(source);
+            destination.destroy();
+        });
+    };
+    const server = net.createServer((collector) => {
+        if (!drop) {
+            ++refused;
+            collector.destroy();
+            return;
+        }
+        const upstream = net.createConnection(address);
+        relay(collector, upstream);
+        relay(upstream, collector);
+    });
+    const listening = once(server, 'listening');
+    server.listen(0, '127.0.0.1');
+    await listening;
+    const cut = () => {
+        drop = undefined;
+        for (const socket of sockets) socket.destroy();
+    };
+    return {
+        port: (server.address() as net.AddressInfo).port,
+        cut,
+        get refused() {
+            return refused;
+        },
+        resume(...ignoredHeaders: number[]) {
+            drop = ignoredHeaders;
+        },
+        frames: (header: number) => packets.filter((frame) => frame.header === header),
+        publications: (topic: string) =>
+            packets.filter(
+                ({ header, body }) =>
+                    header >> 4 === 3 &&
+                    body.subarray(2, 2 + body.readUInt16BE()).toString() === topic
+            ),
+        close() {
+            cut();
+            server.close();
+        },
+    };
+}
+
+// Publish directly, not through the cut collector connection. A completed exchange
+// means the broker accepted the non-retained message while the collector was away.
+async function openPublisher(address: BrokerAddress, clientId: string): Promise<Publisher> {
+    let reply: Buffer = Buffer.alloc(0);
+    const socket = await Bun.connect({
+        hostname: address.host,
+        port: address.port,
+        socket: {
+            data(_, bytes) {
+                reply = Buffer.concat([reply, bytes]);
+            },
+        },
+    });
+    async function exchange(request: Buffer, expected: number[]) {
+        socket.write(request);
+        await until(
+            () => reply.length >= expected.length,
+            `missing MQTT reply ${expected[0]}`,
+            5000
+        );
+        assert.deepEqual(reply, Buffer.from(expected));
+        reply = Buffer.alloc(0);
+    }
+    try {
+        await exchange(
+            packet(0x10, Buffer.concat([text('MQTT'), Buffer.from([4, 2, 0, 0]), text(clientId)])),
+            [0x20, 2, 0, 0]
+        );
+    } catch (error) {
+        socket.end();
+        throw error;
+    }
+    let sequence = 0;
+    return {
+        async publish(topic: string, qos: 1 | 2, payload: unknown) {
+            const id = Buffer.from([0, ++sequence]);
+            const body = Buffer.concat([text(topic), id, Buffer.from(JSON.stringify(payload))]);
+            await exchange(packet(0x30 | (qos << 1), body), [qos === 1 ? 0x40 : 0x50, 2, ...id]);
+            if (qos === 2) await exchange(packet(0x62, id), [0x70, 2, ...id]);
+        },
+        close() {
+            socket.end(Buffer.from([0xe0, 0]));
+        },
+    };
+}
+
+async function verifyOfflineQueue(
+    url: string,
+    config: { reports: { topic: string; qos: number }[] }
+) {
+    const brokerUrl = new URL(url);
+    assert.equal(brokerUrl.protocol, 'mqtt:');
+    const address = { host: brokerUrl.hostname, port: Number(brokerUrl.port) || 1883 };
+    const clientId = `${name}-queue`,
+        code = `Q${crypto.randomUUID().slice(0, 8)}`,
+        targetId = crypto.randomUUID();
+    const measurement = `${clientId}/temperature`,
+        state = `${clientId}/state`,
+        replacement = `${clientId}/replacement`;
+    const reports = [
+        { ...config.reports[0], topic: measurement, qos: 1 },
+        { ...config.reports[1], topic: state, qos: 2 },
+    ];
+    const proxy = await collectorProxy(address);
+    let modelId = '',
+        linkId = '',
+        deviceId = '';
+    let publisher: Publisher | undefined;
+    try {
+        publisher = await openPublisher(address, `${clientId}-publisher`);
+        const { publish } = publisher;
+        await ok('POST', '/v1/protocols', {
+            protocol: 'MQTT',
+            name: clientId,
+            enabled: true,
+            config: { ...config, topic: measurement, reports },
+        });
+        modelId = (await db`SELECT id FROM protocol_config WHERE name=${clientId}`)[0].id;
+        linkId = await createLink(clientId, targetId, proxy.port);
+        deviceId = await createDevice(clientId, code, linkId, targetId, modelId);
+        const samples = () => db`SELECT point_id, value_bool,
+            COALESCE(value_text, value_int::text, value_double::text) AS value,
+            EXTRACT(EPOCH FROM occurred_at)*1000 AS time FROM device_data
+            WHERE device_id=${deviceId} AND point_id IN (${point},${enabledPoint})
+            ORDER BY occurred_at`;
+        const start = Date.now() - 5000;
+        const temperature = (value: number, time: number) =>
+            publish(measurement, 1, { devices: [{ code, metrics: { temperature: value }, time }] });
+        const enabled = (topic: string, value: boolean, time: number) =>
+            publish(topic, 2, { device: code, state: { enabled: value }, time });
+
+        await until(() => {
+            const grants = proxy.frames(0x90).flatMap(({ body }) => [...body.subarray(2)]);
+            return grants.includes(1) && grants.includes(2);
+        }, 'Mosquitto did not grant both report QoS levels');
+        await temperature(210, start);
+        await until(
+            async () => proxy.frames(0x40).length === 1 && (await samples()).length === 1,
+            'initial live sample was not collected'
+        );
+
+        const subscriptions = proxy.frames(0x90).length;
+        proxy.cut();
+        await until(() => proxy.refused > 0, 'collector did not attempt to reconnect');
+        await temperature(220, start + 1);
+        await enabled(state, true, start + 2);
+        assert.equal((await samples()).length, 1, 'offline reports bypassed the proxy');
+
+        // Lose PUBACK and stop QoS 2 after Mosquitto received PUBREC but before
+        // the collector sees PUBREL. A resumed session now owes DUP and PUBREL.
+        const before = proxy.frames(0x20).length;
+        proxy.resume(0x40, 0x62);
+        await until(
+            () => proxy.frames(0x40).length === 2 && proxy.frames(0x62).length === 1,
+            'queued reports did not resume through PUBACK and PUBREL'
+        );
+        proxy.cut();
+        proxy.resume(0x70);
+        await until(
+            () => proxy.frames(0x40).length === 3 && proxy.frames(0x70).length === 1,
+            'collector did not finish the retransmitted QoS 1 and QoS 2 exchanges'
+        );
+        assert.deepEqual(
+            proxy.publications(measurement).map((frame) => frame.header),
+            [0x32, 0x32, 0x3a],
+            'Mosquitto did not retransmit the unacknowledged QoS 1 PUBLISH with DUP'
+        );
+        assert.deepEqual(
+            proxy.publications(state).map((frame) => frame.header),
+            [0x34],
+            'QoS 2 should resume with PUBREL, not another PUBLISH'
+        );
+        await until(
+            async () => (await samples()).some((row) => row.point_id === enabledPoint),
+            'PUBREL alone did not recover the original QoS 2 payload'
+        );
+
+        // Lose PUBCOMP too. A second PUBREL must be acknowledged without a second sample.
+        proxy.cut();
+        proxy.resume();
+        await until(() => proxy.frames(0x70).length === 2, 'repeated PUBREL was not acknowledged');
+        assert.equal(proxy.frames(0x62).length, 3);
+        assert.deepEqual(
+            proxy
+                .frames(0x20)
+                .slice(before)
+                .map(({ body }) => body[0]),
+            [1, 1, 1],
+            'Mosquitto did not resume the persistent session on each reconnect'
+        );
+        await temperature(230, start + 3);
+        await until(
+            async () =>
+                proxy.frames(0x40).length === 4 &&
+                (await samples()).some((row) => Number(row.time) === start + 3),
+            'live telemetry stopped after the repeated PUBREL'
+        );
+        assert.equal(
+            proxy.frames(0x90).length,
+            subscriptions,
+            'resuming an unchanged session unnecessarily replayed subscriptions'
+        );
+        await ok('PUT', `/v1/protocols/${modelId}`, {
+            config: { reports: [reports[0], { ...reports[1], topic: replacement }] },
+        });
+        await until(
+            () => proxy.frames(0xb0).length > 0 && proxy.frames(0x90).length > subscriptions,
+            'persistent subscriptions were not synchronized after a topic change'
+        );
+        assert.equal(proxy.frames(0x20).at(-1)?.body[0], 1, 'topic change reset the session');
+        await enabled(state, true, start + 4);
+        await enabled(replacement, false, start + 5);
+        await until(
+            async () => (await samples()).some((row) => Number(row.time) === start + 5),
+            'replacement topic was not collected'
+        );
+        assert.equal(proxy.publications(state).length, 1, 'broker kept the retired subscription');
+        assert.deepEqual(
+            (await samples()).map((row) => [
+                row.point_id,
+                Number(row.time),
+                row.value_bool ?? Number(row.value),
+            ]),
+            [
+                [point, start, 210],
+                [point, start + 1, 220],
+                [enabledPoint, start + 2, true],
+                [point, start + 3, 230],
+                [enabledPoint, start + 5, false],
+            ],
+            'offline delivery, retransmission or subscription sync lost or duplicated a sample'
+        );
+        console.log(
+            'PASS MQTT Mosquitto: offline QoS 1/2, DUP, repeated PUBREL, subscription sync'
+        );
+    } finally {
+        proxy.close();
+        publisher?.close();
+        try {
+            if (deviceId) await http('DELETE', `/v1/devices/${deviceId}`);
+            if (linkId) await http('DELETE', `/v1/links/${linkId}`);
+            if (modelId) await http('DELETE', `/v1/protocols/${modelId}`);
+        } finally {
+            // A final Clean Session CONNECT erases the test's persistent broker state.
+            if (linkId) (await openPublisher(address, clientId)).close();
+        }
+    }
 }
 
 async function reconnectFixtureSubscribers() {
@@ -342,48 +679,9 @@ try {
     assert.equal(preview.records[0].points[0].value, '256');
     await ok('POST', '/v1/protocols', { protocol: 'MQTT', name, enabled: true, config });
     model = (await db`SELECT id FROM protocol_config WHERE name=${name}`)[0].id;
-    await ok('POST', '/v1/links', {
-        name,
-        protocol: 'MQTT',
-        status: 'enabled',
-        endpoint: {
-            mode: 'TCP Client',
-            ip: '',
-            port: 0,
-            targets: [
-                {
-                    id: target,
-                    name: 'Broker',
-                    ip: 'localhost',
-                    port: broker.port,
-                    status: 'enabled',
-                    mqtt: { clientId: name, keepAliveSeconds: 30 },
-                },
-            ],
-        },
-    });
-    link = (await db`SELECT id FROM link WHERE name=${name}`)[0].id;
+    link = await createLink(name, target, broker.port);
     for (const code of ['D001', 'D002']) {
-        await ok('POST', '/v1/devices', {
-            name: `${name}-${code}`,
-            device_code: code,
-            link_id: link,
-            target_id: target,
-            protocol_config_id: model,
-            online_timeout: 60,
-            remote_control: true,
-            parameters: {
-                serial: code,
-                uuid: `user-${code}`,
-                address: code === 'D001' ? 'A001' : 'A002',
-                channel: 2,
-                enabled: true,
-                metadata: { type: 'water' },
-            },
-            timezone: '+08:00',
-            status: 'enabled',
-        });
-        devices.push((await db`SELECT id FROM device WHERE name=${`${name}-${code}`}`)[0].id);
+        devices.push(await createDevice(name, code, link, target, model));
     }
     type ModbusPoint = {
         id: string;
@@ -703,6 +1001,12 @@ try {
     console.log(
         `PASS MQTT integration: two devices, telemetry, legacy PUBACK, generic parameters, matched device success/failure, timeout without replay, missed result wake recovery`
     );
+    const brokerUrl = Bun.env.OPEN_MQTT_BROKER_URL ?? Bun.env.IOT_TEST_MQTT_URL;
+    if (brokerUrl) await verifyOfflineQueue(brokerUrl, config);
+    else
+        console.log(
+            'SKIP MQTT offline queue: set IOT_TEST_MQTT_URL to an anonymous Mosquitto broker'
+        );
 } finally {
     await db`DELETE FROM sys_resource_grant WHERE subject_type='user' AND subject_id=${viewer}`;
     await db`DELETE FROM sys_user_role WHERE user_id=${viewer}`;

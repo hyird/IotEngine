@@ -6,6 +6,8 @@
 #include <stdexcept>
 #include <utility>
 
+#include "service/utils/base64.h"
+
 namespace service::collector::mqtt {
 
 namespace {
@@ -13,6 +15,9 @@ namespace {
 using common::MqttReport;
 using common::MqttReportLayout;
 using common::MqttReportRecord;
+
+RUVIA_MODEL(SavedDelivery, RUVIA_REQUIRED_FIELD(digest, ruvia::model_string), RUVIA_REQUIRED_FIELD(seed, ruvia::model_string), RUVIA_REQUIRED_FIELD(time, std::int64_t), RUVIA_REQUIRED_FIELD(complete, bool));
+RUVIA_MODEL(SavedPublish, RUVIA_REQUIRED_FIELD(header, unsigned), RUVIA_REQUIRED_FIELD(body, ruvia::model_string), RUVIA_REQUIRED_FIELD(messageId, ruvia::model_string), RUVIA_REQUIRED_FIELD(time, std::int64_t));
 
 // 先按 reports 分流，points 留给对应的 Config / ReportDevice 强类型模型读取，
 // 避免单消息和多消息采用不同的点位约束时重复解码或误用旧字段。
@@ -331,6 +336,8 @@ Session::Session(const LinkDefinition& link, std::string connectionId, std::stri
     if (clientId.empty() || !validText(clientId) || keepAlive_ < 1 || keepAlive_ > 65535) {
         throw std::invalid_argument("invalid MQTT client ID or keep alive");
     }
+    brokerIdentity_ = utils::sha256Hex(utils::mqtt::brokerHostKey(target->ip) + '\0' + std::to_string(target->port) + '\0' + std::string(clientId));
+    binding_ = linkId_ + ":" + target->id;
     for (const auto* device : devices) {
         const auto parsedConfiguration = ruvia::json_value::parse(device->calculationConfig);
         if (!parsedConfiguration.has_value()) {
@@ -418,7 +425,7 @@ Session::Session(const LinkDefinition& link, std::string connectionId, std::stri
             if (!filter || qos < 0 || qos > 2) {
                 throw std::invalid_argument("invalid MQTT report Topic or QoS");
             }
-            Report report{ .device = device, .topic = deviceTopic(filter->view(), parameters, true), .identifier = identifier, .qos = static_cast<std::uint8_t>(qos), .layout = std::move(layout) };
+            Report report{ .device = device, .topic = deviceTopic(filter->view(), parameters, true), .identifier = identifier, .qos = static_cast<std::uint8_t>(qos == 0 ? 1 : qos), .layout = std::move(layout) };
             for (const auto& previous : subscriptions_) {
                 for (const auto& existing : previous.reports) {
                     if (existing.topic == report.topic && existing.layout.recordsPath == report.layout.recordsPath &&
@@ -515,7 +522,7 @@ Session::Session(const LinkDefinition& link, std::string connectionId, std::stri
                     for (const auto& field : configured->get<"matchFields">()) {
                         response->matchFields.emplace_back(field.view());
                     }
-                    topics_[response->topic] = 1;
+                    topics_.try_emplace(response->topic, 1);
                 }
                 if (!subscription.commands.emplace(std::string(message.get<"id">().view()), CompiledCommand{ topic, std::move(compiled), std::move(topicTokens), std::move(response) }).second) {
                     throw std::invalid_argument("控制消息标识重复");
@@ -524,6 +531,172 @@ Session::Session(const LinkDefinition& link, std::string connectionId, std::stri
         }
         subscriptions_.push_back(std::move(subscription));
     }
+}
+
+bool Session::restore(SessionFields fields) {
+    if (!fields.empty()) {
+        const auto binding = fields.find("binding");
+        if (binding == fields.end()) {
+            throw std::invalid_argument("missing MQTT session binding");
+        }
+        retiring_ = binding->second != binding_ || fields.contains("retire");
+        restored_ = std::move(fields);
+    }
+    return retiring_;
+}
+
+void Session::resume(bool present, std::vector<ProtocolAction>& actions) {
+    if (present && restored_.empty()) {
+        // 不接收无归属的旧队列。下次连接先清理 Broker，再以持久会话建连。
+        changes_.reset = true;
+        changes_.fields["binding"] = binding_;
+        changes_.fields["retire"] = "1";
+        throw std::invalid_argument("MQTT broker session has no local journal");
+    }
+    changes_.reset = !present;
+    changes_.fields["binding"] = binding_;
+    refreshAt_ = std::chrono::steady_clock::now() + std::chrono::hours(24);
+    std::size_t pendingBytes = 0;
+    if (present) {
+        for (const auto& [field, value] : restored_) {
+            if (field == "binding") {
+                continue;
+            }
+            if (field.starts_with("t:")) {
+                const auto topic = std::string_view(field).substr(2);
+                if (topic.empty() || !validText(topic) || value.size() != 1 || value[0] < '0' || value[0] > '2') {
+                    throw std::invalid_argument("invalid saved MQTT subscription");
+                }
+                previousTopics_.emplace(topic, static_cast<std::uint8_t>(value[0] - '0'));
+                continue;
+            }
+            if (field.size() < 2) {
+                throw std::invalid_argument("invalid MQTT session field");
+            }
+            const auto id = ruvia::parse_integer<std::uint16_t>(std::string_view(field).substr(1));
+            if (!id || !*id) {
+                throw std::invalid_argument("invalid saved MQTT packet identifier");
+            }
+            if (field.front() == 'd') {
+                auto saved = ruvia::parse_json<SavedDelivery>(value);
+                if (!saved || saved->get<"digest">().view().size() != 64 || saved->get<"seed">().view().empty()) {
+                    throw std::invalid_argument("invalid saved MQTT delivery");
+                }
+                deliveries_.emplace(*id, Delivery{ std::string(saved->get<"digest">().view()), std::string(saved->get<"seed">().view()), saved->get<"time">(), saved->get<"complete">() });
+            } else if (field.front() == 'r') {
+                auto saved = ruvia::parse_json<SavedPublish>(value);
+                if (!saved || (saved->get<"header">() & ~9U) != 0x34 || saved->get<"messageId">().view().empty() || inbound_.size() >= kMaxInflight) {
+                    throw std::invalid_argument("invalid saved MQTT PUBLISH");
+                }
+                const auto body = utils::decode_base64(saved->get<"body">().view(), kMaxPacket);
+                const auto header = static_cast<std::uint8_t>(saved->get<"header">());
+                const auto frame = packet(header, body);
+                std::uint16_t restoredId = 0;
+                auto message = decodePublish(header, { frame.data() + frame.size() - body.size(), body.size() }, frame, { .messageId = saved->get<"messageId">().view(), .receivedAtMs = saved->get<"time">() }, restoredId);
+                pendingBytes += frame.size();
+                if (restoredId != *id || pendingBytes > 16 * kMaxPacket) {
+                    throw std::invalid_argument("invalid saved MQTT inflight packet");
+                }
+                inbound_.emplace(*id, std::move(message));
+            } else if (field.front() == 's' && value == "1" && recoveringCommands_.size() < kMaxInflight) {
+                recoveringCommands_.insert(*id);
+                actions.push_back(send(acknowledgement(0x62, *id)));
+            } else {
+                throw std::invalid_argument("invalid saved MQTT session");
+            }
+        }
+    }
+    restored_.clear();
+
+    // Persist the union before sending. Zero means the request may have reached
+    // the broker but its acknowledgement has not been committed locally yet.
+    std::string removed;
+    for (const auto& [topic, qos] : previousTopics_) {
+        if (!topics_.contains(topic)) {
+            if (!unsubscribeId_) {
+                unsubscribeId_ = nextId();
+                word(removed, unsubscribeId_);
+            }
+            text(removed, topic);
+            changes_.fields["t:" + topic] = "0";
+        }
+    }
+    if (unsubscribeId_) {
+        actions.push_back(send(packet(0xa2, removed)));
+    }
+    std::string added;
+    for (const auto& [topic, qos] : topics_) {
+        const auto previous = previousTopics_.find(topic);
+        if (previous != previousTopics_.end() && previous->second == qos) {
+            continue;
+        }
+        if (!subscribeId_) {
+            subscribeId_ = nextId();
+            word(added, subscribeId_);
+        }
+        subscribing_.emplace(topic, qos);
+        text(added, topic);
+        added.push_back(static_cast<char>(qos));
+        changes_.fields["t:" + topic] = "0";
+    }
+    if (subscribeId_) {
+        actions.push_back(send(packet(0x82, added)));
+    }
+    subscriptionsReady(actions);
+}
+
+void Session::subscriptionsReady(std::vector<ProtocolAction>& actions) {
+    if (subscribeId_ || unsubscribeId_) {
+        return;
+    }
+    for (const auto& [topic, qos] : previousTopics_) {
+        if (!topics_.contains(topic)) {
+            changes_.fields["t:" + topic] = {};
+        }
+    }
+    for (const auto& [topic, qos] : subscribing_) {
+        changes_.fields["t:" + topic] = std::to_string(qos);
+    }
+    previousTopics_.clear();
+    subscribing_.clear();
+    ready_ = true;
+    actions.push_back(cancel(kHandshake));
+}
+
+void Session::rememberDelivery(std::uint16_t id, const Delivery& delivery) {
+    SavedDelivery saved;
+    saved.set<"digest">(delivery.digest).set<"seed">(delivery.seed).set<"time">(delivery.time).set<"complete">(delivery.complete);
+    changes_.fields["d" + std::to_string(id)] = ruvia::to_json(saved);
+}
+
+void Session::completeInbound(std::uint16_t id) {
+    if (inbound_.at(id).qos == 2) {
+        changes_.fields["r" + std::to_string(id)] = {};
+    } else {
+        auto& delivery = deliveries_.at(id);
+        delivery.complete = true;
+        rememberDelivery(id, delivery);
+    }
+    inbound_.erase(id);
+}
+
+Session::Inbound Session::decodePublish(std::uint8_t header, std::span<const std::uint8_t> body, const Bytes& frame, const ProtocolInput& input, std::uint16_t& id) {
+    const auto qos = static_cast<std::uint8_t>((header >> 1) & 3);
+    if (qos == 3 || (qos == 0 && (header & 8)) || body.size() < 2) {
+        throw std::invalid_argument("invalid MQTT PUBLISH");
+    }
+    const auto length = static_cast<std::size_t>((body[0] << 8) | body[1]);
+    if (!length || body.size() < 2 + length + (qos ? 2 : 0)) {
+        throw std::invalid_argument("truncated MQTT topic");
+    }
+    std::string topic(reinterpret_cast<const char*>(body.data() + 2), length);
+    if (!validText(topic) || topic.find_first_of("+#") != std::string::npos) {
+        throw std::invalid_argument("invalid MQTT publish topic");
+    }
+    const auto offset = 2 + length;
+    id = qos ? readId(body.subspan(offset)) : 0;
+    const auto payload = body.subspan(offset + (qos ? 2 : 0));
+    return { .qos = qos, .frame = frame, .topic = std::move(topic), .payload = std::string(reinterpret_cast<const char*>(payload.data()), payload.size()), .messageId = std::string(input.messageId), .time = input.receivedAtMs };
 }
 
 auto Session::connected() -> std::vector<ProtocolAction> {
@@ -536,7 +709,7 @@ auto Session::connected() -> std::vector<ProtocolAction> {
         throw std::invalid_argument("MQTT password requires a username");
     }
     const bool user = username && !username->view().empty(), pass = password && !password->view().empty();
-    body.push_back(static_cast<char>(2 | (user ? 128 : 0) | (pass ? 64 : 0))); // Clean Session，重连后重新订阅。
+    body.push_back(static_cast<char>((retiring_ ? 2 : 0) | (user ? 128 : 0) | (pass ? 64 : 0)));
     word(body, static_cast<std::uint16_t>(keepAlive_));
     text(body, connection_.get<"clientId">().view());
     if (user) {
@@ -566,7 +739,7 @@ auto Session::consume(const ProtocolInput& input) -> std::vector<ProtocolAction>
         }
         buffer_.insert(buffer_.end(), input.bytes.begin(), input.bytes.end());
         std::size_t cursor = 0;
-        while (buffer_.size() - cursor >= 2) {
+        while (!closed_ && buffer_.size() - cursor >= 2) {
             std::size_t length = 0, offset = 1, multiplier = 1;
             bool complete = false;
             for (unsigned i = 0; i < 4; ++i) {
@@ -626,7 +799,7 @@ auto Session::parsedPublished(std::uint64_t token) -> std::vector<ProtocolAction
         return {};
     }
     const auto qos = pending->second.qos;
-    inbound_.erase(pending);
+    completeInbound(id);
     auto actions = std::vector<ProtocolAction>{ send(acknowledgement(qos == 1 ? 0x40 : 0x70, id)) };
     publishedAcks_[token] = actions;
     return actions;
@@ -649,7 +822,7 @@ auto Session::execute(ProtocolCommand request) -> std::vector<ProtocolAction> {
     if (subscription == subscriptions_.end() || (subscription->commandTopic.empty() && subscription->commands.empty())) {
         return fail("mqtt_command_topic_missing");
     }
-    if (outbound_.size() >= kMaxInflight) {
+    if (outbound_.size() + recoveringCommands_.size() >= kMaxInflight) {
         return fail("mqtt_inflight_limit");
     }
     try {
@@ -785,7 +958,7 @@ auto Session::execute(ProtocolCommand request) -> std::vector<ProtocolAction> {
         text(body, topic);
         word(body, id);
         body.append(payload);
-        const auto qos = std::max<std::uint8_t>(1, primary.qos);
+        const auto qos = primary.qos;
         auto publication = send(packet(0x30 | (qos << 1), body));
         Outbound pending{ request.id, request.deviceId, qos, false };
         if (selected && selected->response) {
@@ -814,6 +987,10 @@ auto Session::execute(ProtocolCommand request) -> std::vector<ProtocolAction> {
         }
         const auto timeout = pending.response ? pending.response->timeoutMs : std::max<std::int64_t>(1, request.timeout.count());
         outbound_.emplace(id, std::move(pending));
+        if (qos == 2) {
+            // 断线时只补完已有交换，不重新发送控制载荷。
+            changes_.fields["s" + std::to_string(id)] = "1";
+        }
         publication.commandId = request.id;
         publication.deviceId = request.deviceId;
         return { std::move(publication), timer(kCommandBase + id, timeout) };
@@ -869,7 +1046,7 @@ auto Session::nextId() -> std::uint16_t {
         if (++packetId_ == 0) {
             ++packetId_;
         }
-    } while (outbound_.contains(packetId_) || subscribeId_ == packetId_);
+    } while (outbound_.contains(packetId_) || recoveringCommands_.contains(packetId_) || subscribeId_ == packetId_ || unsubscribeId_ == packetId_);
     return packetId_;
 }
 
@@ -883,72 +1060,66 @@ auto Session::readId(std::span<const std::uint8_t> bytes) -> std::uint16_t {
 auto Session::receive(std::uint8_t header, std::span<const std::uint8_t> body, const Bytes& frame, const ProtocolInput& input, std::vector<ProtocolAction>& actions) -> void {
     const auto type = header >> 4;
     if (type != 3 && header != 0x20 && header != 0x40 && header != 0x50 && header != 0x62 &&
-        header != 0x70 && header != 0x90 && header != 0xd0) {
+        header != 0x70 && header != 0x90 && header != 0xb0 && header != 0xd0) {
         throw std::invalid_argument("unexpected MQTT control packet");
     }
     if (!connack_ && type != 2) {
         throw std::invalid_argument("MQTT expected CONNACK");
     }
     if (type == 2) {
-        if (connack_ || body.size() != 2 || body[0] != 0 || body[1] != 0) {
+        if (connack_ || body.size() != 2 || body[0] > 1 || body[1] != 0 || (retiring_ && body[0])) {
             throw std::invalid_argument("MQTT broker rejected CONNECT");
         }
         connack_ = true;
-        if (subscriptions_.empty()) {
-            ready_ = true;
-            actions.push_back(cancel(kHandshake));
-        } else {
-            subscribeId_ = nextId();
-            std::string bytes;
-            word(bytes, subscribeId_);
-            for (const auto& [topic, qos] : topics_) {
-                text(bytes, topic);
-                bytes.push_back(static_cast<char>(qos));
-            }
-            actions.push_back(send(packet(0x82, bytes)));
+        if (retiring_) {
+            changes_.reset = true;
+            closed_ = true;
+            actions.push_back({ .kind = ProtocolActionKind::Close, .connectionId = connectionId_, .reason = "mqtt_session_retired" });
+            return;
         }
+        resume(body[0] != 0, actions);
         actions.push_back(timer(kKeepAlive, keepAlive_ * 500));
         return;
     }
+    if (type == 11) {
+        if (!unsubscribeId_ || body.size() != 2 || readId(body) != unsubscribeId_) {
+            throw std::invalid_argument("invalid MQTT UNSUBACK");
+        }
+        unsubscribeId_ = 0;
+        subscriptionsReady(actions);
+        return;
+    }
     if (type == 9) {
-        if (!subscribeId_ || readId(body) != subscribeId_ || body.size() != topics_.size() + 2) {
+        if (!subscribeId_ || readId(body) != subscribeId_ || body.size() != subscribing_.size() + 2) {
             throw std::invalid_argument("invalid MQTT SUBACK");
         }
         std::size_t i = 2;
-        for (const auto& [topic, qos] : topics_) {
-            if (body[i++] > qos) {
+        for (const auto& [topic, qos] : subscribing_) {
+            const auto granted = body[i++];
+            if (granted == 0 || granted > qos) {
                 throw std::invalid_argument("MQTT subscription rejected");
             }
         }
         subscribeId_ = 0;
-        ready_ = true;
-        actions.push_back(cancel(kHandshake));
+        subscriptionsReady(actions);
         return;
     }
     if (type == 13) {
         if (!body.empty()) {
             throw std::invalid_argument("invalid MQTT PINGRESP");
         }
+        if (std::chrono::steady_clock::now() >= refreshAt_) {
+            changes_.fields["binding"] = binding_;
+            refreshAt_ = std::chrono::steady_clock::now() + std::chrono::hours(24);
+        }
         actions.push_back(cancel(kPing));
         actions.push_back(timer(kKeepAlive, keepAlive_ * 500));
         return;
     }
     if (type == 3) {
-        const auto qos = static_cast<std::uint8_t>((header >> 1) & 3);
-        if (qos == 3 || (qos == 0 && (header & 8)) || body.size() < 2) {
-            throw std::invalid_argument("invalid MQTT PUBLISH");
-        }
-        const auto length = static_cast<std::size_t>((body[0] << 8) | body[1]);
-        if (!length || body.size() < 2 + length + (qos ? 2 : 0)) {
-            throw std::invalid_argument("truncated MQTT topic");
-        }
-        const std::string topic(reinterpret_cast<const char*>(body.data() + 2), length);
-        if (!validText(topic) || topic.find_first_of("+#") != std::string::npos) {
-            throw std::invalid_argument("invalid MQTT publish topic");
-        }
-        const auto offset = 2 + length;
-        const auto id = qos ? readId(body.subspan(offset)) : 0;
-        Inbound message{ .qos = qos, .frame = frame, .topic = topic, .payload = std::string(reinterpret_cast<const char*>(body.data() + offset + (qos ? 2 : 0)), body.size() - offset - (qos ? 2 : 0)), .messageId = std::string(input.messageId), .time = input.receivedAtMs };
+        std::uint16_t id = 0;
+        auto message = decodePublish(header, body, frame, input, id);
+        const auto qos = message.qos;
         if (!qos) {
             publish(message, 0, actions);
             return;
@@ -971,6 +1142,28 @@ auto Session::receive(std::uint8_t header, std::span<const std::uint8_t> body, c
         }
         if (pendingBytes > 16 * kMaxPacket) {
             throw std::invalid_argument("MQTT pending receive bytes exceeded");
+        }
+        if (qos == 1) {
+            const auto digest = utils::sha256Hex(std::string_view(reinterpret_cast<const char*>(body.data()), body.size()));
+            auto& delivery = deliveries_[id];
+            if ((header & 8) && delivery.digest == digest) {
+                if (delivery.complete) {
+                    actions.push_back(send(acknowledgement(0x40, id)));
+                    return;
+                }
+                message.messageId = delivery.seed;
+                message.time = delivery.time;
+            } else {
+                delivery = { digest, message.messageId, message.time, false };
+                rememberDelivery(id, delivery);
+            }
+        } else {
+            if (deliveries_.erase(id)) {
+                changes_.fields["d" + std::to_string(id)] = {};
+            }
+            SavedPublish saved;
+            saved.set<"header">(header).set<"body">(ruvia::base64_encode(ruvia::as_bytes(body))).set<"messageId">(message.messageId).set<"time">(message.time);
+            changes_.fields["r" + std::to_string(id)] = ruvia::to_json(saved);
         }
         auto& pending = inbound_.emplace(id, std::move(message)).first->second;
         if (qos == 2) {
@@ -999,6 +1192,18 @@ auto Session::receive(std::uint8_t header, std::span<const std::uint8_t> body, c
         }
         return;
     }
+    if (recoveringCommands_.contains(id)) {
+        if (type == 5) {
+            actions.push_back(send(acknowledgement(0x62, id)));
+            return;
+        }
+        if (type != 7) {
+            throw std::invalid_argument("unexpected recovered MQTT acknowledgement");
+        }
+        recoveringCommands_.erase(id);
+        changes_.fields["s" + std::to_string(id)] = {};
+        return;
+    }
     const auto found = outbound_.find(id);
     if (found == outbound_.end()) {
         throw std::invalid_argument("unknown MQTT acknowledgement");
@@ -1009,6 +1214,9 @@ auto Session::receive(std::uint8_t header, std::span<const std::uint8_t> body, c
         return;
     }
     if ((type == 4 && found->second.qos == 1) || (type == 7 && found->second.qos == 2 && found->second.released)) {
+        if (type == 7) {
+            changes_.fields["s" + std::to_string(id)] = {};
+        }
         found->second.brokerAcknowledged = true;
         if (found->second.response && !found->second.completed) {
             return;
@@ -1063,6 +1271,7 @@ auto Session::publish(Inbound& message, std::uint16_t id, std::vector<ProtocolAc
         }
     }
     for (const auto& subscription : subscriptions_) {
+        message.sequence = 0;
         for (const auto& item : subscription.reports) {
             if (!service::utils::mqtt::topicMatches(item.topic, message.topic)) {
                 continue;
@@ -1082,7 +1291,7 @@ auto Session::publish(Inbound& message, std::uint16_t id, std::vector<ProtocolAc
     // 无匹配点位的消息不进入业务流，但必须完成 MQTT 确认，避免毒消息反复重连。
     if (id && !message.remaining) {
         const auto qos = message.qos;
-        inbound_.erase(id);
+        completeInbound(id);
         actions.push_back(send(acknowledgement(qos == 1 ? 0x40 : 0x70, id)));
     }
 }
@@ -1115,7 +1324,10 @@ auto Session::publishRecord(const Report& item, const service::common::MqttRepor
     report.set<"functionCode">("PUBLISH");
     ProtocolAction action{ .kind = ProtocolActionKind::PublishParsed, .connectionId = connectionId_, .deviceId = item.device->id, .deviceCode = item.device->code, .publicationToken = id ? ++publicationId_ : 0 };
     action.parsed = { .rawPacketIds = { message.messageId }, .causationId = message.messageId, .linkId = linkId_, .deviceId = item.device->id, .modelId = item.device->modelId, .deviceCode = item.device->code, .protocol = "MQTT", .connectionId = connectionId_, .occurredAtMs = occurredAt, .observedAtMs = message.time, .storagePolicy = item.device->storagePolicy, .storageIntervalSeconds = item.device->storageIntervalSeconds, .onlineWindowMs = item.device->onlineTimeout * 1000, .valuesJson = ruvia::to_json(report), .rawPayloads = { message.frame } };
-    action.parsed.acquisitionId = acquisitionIdentity(connectionId_, ++acquisitionSequence_);
+    // A TCP read can contain multiple PUBLISH packets. Preserve the original input
+    // identity and distinguish packet, device and batch record across a reconnect.
+    action.parsed.acquisitionId = id ? acquisitionIdentity(message.messageId + ":" + std::to_string(id) + ":" + item.device->id, ++message.sequence)
+                                     : acquisitionIdentity(connectionId_, ++acquisitionSequence_);
     if (id) {
         publications_.emplace(action.publicationToken, id);
         ++message.remaining;

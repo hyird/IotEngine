@@ -1,8 +1,8 @@
 import { formatJson, type JsonValue, parseJson } from '@/utils/json';
 import { compileMqttTemplate } from './compile.schema';
 import type { MqttTemplateDraft } from './editor.types';
-import type { MqttConfig } from './mqtt.types';
-import { mqttReportMappings } from './report.schema';
+import type { MqttConfig, MqttReportMessage } from './mqtt.types';
+import { mqttReportMappings, mqttStoredQos } from './report.schema';
 import { mqttCanonicalField, mqttPointer } from './template.schema';
 
 // 旧配置的时间选择器已经确定字段位置；只替换该 token，保留其他 JSON 原文。
@@ -50,13 +50,19 @@ function mqttRestoreTimeMarker(template: string, field: string): string {
     return template.slice(0, span[0]) + JSON.stringify('$time') + template.slice(span[1]);
 }
 
-export function mqttTemplateDraft(config: MqttConfig): MqttTemplateDraft {
+type StoredReport<T> = Omit<T, 'qos'> & { qos?: 0 | MqttReportMessage['qos'] };
+type StoredMqttConfig = StoredReport<Omit<MqttConfig, 'reports'>> & {
+    reports?: StoredReport<MqttReportMessage>[];
+};
+
+export function mqttTemplateDraft(config: StoredMqttConfig): MqttTemplateDraft {
     if (config.reports) {
         const reports = config.reports.map((report) => {
             const single = mqttTemplateDraft({
                 ...config,
                 reports: undefined,
                 ...report,
+                qos: report.qos,
                 timeField: report.timeField ?? '',
                 timeSource: report.timeSource,
                 timeFormat: report.timeFormat,
@@ -172,7 +178,7 @@ export function mqttTemplateDraft(config: MqttConfig): MqttTemplateDraft {
         ...(config.pointOrder ? { pointOrder: config.pointOrder } : {}),
         ...(config.pointVisibility ? { pointVisibility: config.pointVisibility } : {}),
         reportTemplate,
-        qos: config.qos,
+        qos: mqttStoredQos(config.qos),
         storagePolicy: config.storagePolicy,
         ...(config.storageIntervalSeconds !== undefined
             ? { storageIntervalSeconds: config.storageIntervalSeconds }

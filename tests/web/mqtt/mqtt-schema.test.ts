@@ -15,7 +15,10 @@ import {
     formatMqttFieldPath,
     formatMqttTemplate,
 } from '../../../web/pages/protocol/mqtt/template.schema';
-import { parseProtocolImport } from '../../../web/pages/protocol/protocol.schema';
+import {
+    parseProtocolImport,
+    protocolUpdateSchema,
+} from '../../../web/pages/protocol/protocol.schema';
 
 const point = {
     id: '00000000-0000-7000-8000-000000000001',
@@ -340,6 +343,41 @@ function templateDraft(overrides: Partial<MqttTemplateDraft> = {}): MqttTemplate
         ...overrides,
     };
 }
+
+test('MQTT rejects QoS 0 on writes but upgrades it when editing stored subscriptions', () => {
+    const legacy = { ...config, qos: 0 as const };
+    expect(mqttConfigSchema.safeParse(legacy).success).toBe(false);
+    expect(protocolUpdateSchema.safeParse({ config: { qos: 0 } }).success).toBe(false);
+    expect(protocolUpdateSchema.parse({ config: { qos: 2 } }).config?.qos).toBe(2);
+    expect(compileMqttTemplate(mqttTemplateDraft(legacy)).qos).toBe(1);
+
+    const reports = [0, 2] as const;
+    const stored = {
+        ...legacy,
+        reports: reports.map((qos, index) => ({
+            id: `00000000-0000-7000-8000-00000000000${index + 1}`,
+            name: `上报 ${index + 1}`,
+            topic: `devices/{param:serial}/${index}`,
+            qos,
+            reportTemplate: '{"value":"$point:温度"}',
+            pointFields: [{ pointId: point.id, field: '/value' }],
+        })),
+    };
+    const edited = compileMqttTemplate(mqttTemplateDraft(stored));
+    expect(edited.qos).toBe(1);
+    expect(edited.reports?.map((report) => report.qos)).toEqual([1, 2]);
+    expect(stored.reports[0].qos).toBe(0);
+    const invalid = { ...edited, reports: stored.reports };
+    expect(() =>
+        parseProtocolImport(
+            JSON.stringify([{ protocol: 'MQTT', name: '测试', config: invalid }]),
+            'MQTT'
+        )
+    ).toThrow('MQTT 订阅 QoS 必须是 1 或 2');
+    expect(protocolUpdateSchema.safeParse({ config: { reports: stored.reports } }).success).toBe(
+        false
+    );
+});
 
 test('editing a legacy MQTT command preserves required array slots but not optional object members', () => {
     const optional = {
@@ -759,6 +797,7 @@ test('MQTT device identity and parameter references survive editing', () => {
     };
     const compiled = compileMqttTemplate(draft);
     expect(compileMqttTemplate(mqttTemplateDraft(compiled))).toEqual(compiled);
+    expect(compileMqttTemplate(mqttTemplateDraft({ ...compiled, qos: 0 }))).toEqual(compiled);
     for (const changes of [
         {
             commands: [

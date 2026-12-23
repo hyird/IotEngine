@@ -52,6 +52,7 @@ void verifyMqttTargetPasswordEncryptionAndMasking() {
     const auto created = readEndpoint(createdJson);
     const auto& dtoTargets = *created.get<"targets">();
     require(dtoTargets.size() == 1 && dtoTargets[0].get<"mqtt">().has_value(), "masked target DTO missing MQTT config");
+    require(dtoTargets[0].get<"mqtt">()->get<"clientId">().view() == "cid-1", "MQTT Client ID changed while saving or loading the target");
     require(dtoTargets[0].get<"mqtt">()->get<"hasPassword">() == std::optional<bool>(true), "masked MQTT DTO must expose hasPassword=true");
     require(ruvia::to_json(dtoTargets[0]).find("v1:") == std::string::npos, "masked target DTO exposed encrypted secret");
 
@@ -106,6 +107,36 @@ void verifyTargetHosts() {
     require(accepts("Modbus", "192.0.2.1") && !accepts("Modbus", "host.example") && !accepts("Modbus", "::1"), "non-MQTT targets must remain IPv4 only");
 }
 
+void verifyMqttSessionIdentity() {
+    using namespace service::link;
+    ruvia::model_array<LinkTargetBody> targets;
+    const auto add = [&](std::string_view id, std::string_view host) {
+        auto& target = targets.emplace_back();
+        target.set<"id">(id).set<"name">(id).set<"ip">(host).set<"port">(1883);
+        target.ensure<"mqtt">().set<"clientId">("Collector");
+    };
+    add("first", "broker.example");
+    add("second", "BROKER.Example.");
+    const auto rejects = [&](int status) {
+        try {
+            LinkTargetService::validateConfiguration("TCP Client", "MQTT", "", 0, targets);
+        } catch (const service::common::HttpError& error) {
+            return error.view().status().value() == status;
+        }
+        return false;
+    };
+    require(rejects(409), "case and trailing dot must not hide a duplicate MQTT broker");
+    targets[0].set<"ip">("2001:db8::1");
+    targets[1].set<"ip">("2001:0DB8:0:0:0:0:0:1");
+    require(rejects(409), "equivalent IPv6 MQTT targets claimed the same session");
+    targets[0].set<"ip">("192.0.2.1");
+    targets[1].set<"ip">("::ffff:192.0.2.1");
+    require(rejects(409), "IPv4-mapped MQTT targets claimed the same session");
+    targets[1].set<"port">(1884);
+    targets[1].ensure<"mqtt">().set<"clientId">(std::string_view("bad\0id", 6));
+    require(rejects(400), "invalid MQTT Client ID must fail before saving");
+}
+
 void verifyEndpointShapes() {
     using namespace service::link;
     const auto submitted = ruvia::parse_json<ruvia::model_array<LinkTargetBody>>(
@@ -130,6 +161,7 @@ int main() {
     try {
         verifyMqttTargetPasswordEncryptionAndMasking();
         verifyTargetHosts();
+        verifyMqttSessionIdentity();
         verifyEndpointShapes();
         std::cout << "link service tests passed\n";
         return 0;

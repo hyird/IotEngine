@@ -23,7 +23,7 @@ export interface MqttTemplateDraft
     commandTopic?: string;
     commandTemplate?: string;
     commands?: MqttCommandMessage[];
-    qos: 0 | 1 | 2;
+    qos: MqttReportMessage['qos'];
     storagePolicy: StoragePolicy;
     timeFormat?: 'unix_ms' | 'unix_s' | 'iso8601';
     points: MqttPoint[];

@@ -63,7 +63,7 @@ Linux CI 安装该工具并运行真实 Redis 回归；缺少工具的环境会�
 |---|---|
 |`IOT_TEST_POSTGRES_URL`|PostgreSQL/TimescaleDB 服务器，`postgres://user[:password]@host[:port][/database]`，账号须可建库|
 |`IOT_TEST_REDIS_URL`|Redis 服务器，`redis://[[user]:password@]host[:port]`，不带库号|
-|`IOT_TEST_MQTT_URL`|仅 `open-access-mqtt-integration` 使用的匿名 MQTT Broker，`mqtt://host:port`|
+|`IOT_TEST_MQTT_URL`|`open-access-mqtt-integration` 与 `mqtt-integration` 的离线重投场景使用的匿名 MQTT Broker，`mqtt://host:port`|
 
 每个 fixture 在该服务器上重建自己的 `iot_architecture_<fixture>` 数据库，独占一个 Redis 库号（1–15）与从
 `IOT_ENGINE_INTEGRATION_PORT_BASE`（默认 25100）起的十个本机端口，结束后删除数据库并清空 Redis 库；

@@ -41,7 +41,7 @@ class CollectorDerivedProcessor final {
     void reload(const RuntimeSnapshot& snapshot);
 
     // 有派生配置时与计算状态一起发布，否则直接发布原样本。
-    ruvia::task<Outcome> append(message::ParsedDeviceMessage& parsed);
+    ruvia::task<Outcome> append(message::ParsedDeviceMessage& parsed, bool deduplicate);
 
     // 输入或窗口到期时为设备生成派生样本；revision 与当前配置不一致（配置已更新）时不再生效。
     ruvia::task<Outcome> expire(const DeviceDefinition& device, std::string_view connectionId, std::optional<std::uint64_t> revision);
