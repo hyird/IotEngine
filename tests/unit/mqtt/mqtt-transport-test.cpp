@@ -106,8 +106,7 @@ void testBrokerReconnect() {
                      [&](std::string id, std::string reason) {
                          apply(engine.disconnected(id, reason));
                      },
-                     [](LinkState) {
-                     },
+                     {},
                      [&](std::string, std::string, std::string, std::function<void(bool)> result) {
                          ++claims;
                          result(true);

@@ -8,7 +8,6 @@ namespace service::collector {
 namespace {
 
 constexpr std::size_t kMaxTcpConnections = 4096;
-constexpr auto kActivityWindow = std::chrono::milliseconds(100);
 
 } // namespace
 
@@ -22,7 +21,6 @@ auto TcpTransport::reload(const RuntimeSnapshot& snapshot) -> void {
 
 auto TcpTransport::stopLink(LinkRuntime& runtime) -> void {
     runtime.stopping = true;
-    deadlines_.cancel(std::exchange(runtime.activityUpdate, 0));
     if (runtime.listener) {
         runtime.listener->stop();
     }
@@ -245,25 +243,38 @@ void TcpTransport::reconcileClientTargets(const LinkDefinition& link, LinkRuntim
 }
 
 void TcpTransport::publish(const std::string& linkId, std::string state, std::string_view reason, std::string_view error) {
-    if (!onState_ || stopped_) {
+    if (stopped_) {
         return;
     }
     auto& runtime = links_.at(linkId);
     if (runtime.stopping) {
         return;
     }
-    deadlines_.cancel(std::exchange(runtime.activityUpdate, 0));
     // 单个目标重连不改变同链路其他目标的连通性。错误保留在对应目标上。
     if (runtime.client && !runtime.endpoints.empty()) {
         state = "connected";
         reason = {};
         error = {};
     }
-    LinkState status{ .linkId = linkId,
+    runtime.state = std::move(state);
+    runtime.reason = reason;
+    runtime.error = error;
+    if (onState_) {
+        onState_(linkId);
+    }
+}
+
+auto TcpTransport::linkState(std::string_view linkId) const -> std::optional<LinkState> {
+    const auto link = links_.find(linkId);
+    if (link == links_.end() || link->second.stopping) {
+        return std::nullopt;
+    }
+    const auto& runtime = link->second;
+    LinkState status{ .linkId = link->first,
                       .workerIndex = workerIndex_,
-                      .state = std::move(state),
-                      .reason = std::string(reason),
-                      .error = std::string(error),
+                      .state = runtime.state,
+                      .reason = runtime.reason,
+                      .error = runtime.error,
                       .lastActivityAtMs = runtime.lastActivityAtMs };
     status.remoteEndpoints.reserve(runtime.endpoints.size());
     for (const auto& [id, remote] : runtime.endpoints) {
@@ -274,7 +285,7 @@ void TcpTransport::publish(const std::string& linkId, std::string state, std::st
     for (const auto& [id, client] : runtime.clients) {
         status.targets.push_back({ .id = id, .state = client->state, .reason = client->reason, .error = client->error, .lastActivityAtMs = client->lastActivityAtMs });
     }
-    onState_(std::move(status));
+    return status;
 }
 
 void TcpTransport::addConnection(std::string linkId, std::string targetId, std::string id, std::string remote, asio::ip::tcp::socket socket) {
@@ -301,12 +312,6 @@ void TcpTransport::receive(const ProtocolConnectionInfo& info, std::vector<std::
     runtime.lastActivityAtMs = activity;
     if (runtime.client) {
         runtime.clients.at(info.targetId)->lastActivityAtMs = activity;
-    }
-    // 同一窗口只发布最后一次活动。断开、重配或停机会撤销旧窗口。
-    if (onState_ && !runtime.activityUpdate) {
-        runtime.activityUpdate = deadlines_.scheduleAfter(kActivityWindow, [this, linkId = info.linkId, client = runtime.client] {
-            publish(linkId, client ? "connected" : "listening");
-        });
     }
     onPacket_({ .messageId = service::infra::nextUuidV7(uuidState_), .linkId = info.linkId, .connectionId = info.connectionId, .remoteAddress = info.remoteAddress, .sessionEpoch = info.sessionEpoch, .occurredAtMs = activity, .payload = std::move(bytes) });
 }

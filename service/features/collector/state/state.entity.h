@@ -49,6 +49,31 @@ return redis.call('DEL', KEYS[1])
 
 // 状态是 Worker 本地快照，不生成中间 Stream 消息。批次独占编码后的动态字段。
 struct CollectorLinkRecord final {
+    // 续期只能推进现存目标的活动时间，不能用迟到的快照替换连接状态或复活已删除的目标。
+    static constexpr std::string_view retainScript = R"lua(
+local owner = redis.call('HGET', KEYS[1], 'worker_instance_id')
+if not owner then
+    if redis.call('EXISTS', KEYS[1]) == 1 then return 0 end
+    redis.call('HSET', KEYS[1], unpack(ARGV, 3))
+elseif owner ~= ARGV[2] then
+    return 0
+else
+    local updates = {}
+    for i = 3, #ARGV, 2 do
+        local name = ARGV[i]
+        if name == 'last_activity_at_ms' or name:match('^target:.*:last_activity_at_ms$') then
+            local last = redis.call('HGET', KEYS[1], name)
+            if last and tonumber(last) < tonumber(ARGV[i + 1]) then
+                updates[#updates + 1] = name
+                updates[#updates + 1] = ARGV[i + 1]
+            end
+        end
+    end
+    if #updates > 0 then redis.call('HSET', KEYS[1], unpack(updates)) end
+end
+return redis.call('PEXPIRE', KEYS[1], ARGV[1])
+)lua";
+
     std::string redisKey;
     std::vector<message::StreamField> fields;
 

@@ -4,6 +4,7 @@
 #include <exception>
 #include <memory>
 #include <utility>
+#include <vector>
 
 #include <ruvia/timeout_duration.h>
 
@@ -12,6 +13,7 @@
 #include "service/features/collector/session/session.runtime.h"
 #include "service/features/collector/snapshot/snapshot.protocol.h"
 #include "service/features/collector/state/state.processor.h"
+#include "service/features/collector/tcp/tcp.transport.h"
 #include "service/infra/logging/log.h"
 
 namespace service::collector {
@@ -20,8 +22,8 @@ namespace {
 constexpr std::size_t kLinkBatch = 128;
 }
 
-SnapshotManager::SnapshotManager(ruvia::redis_executor redis, const common::WorkerIdentity& identity, const std::string& workerInstanceId, ruvia::task_group& scope, SessionRuntime& sessions)
-    : redis_(std::move(redis)), identity_(identity), workerInstanceId_(workerInstanceId), scope_(scope), sessions_(sessions) {}
+SnapshotManager::SnapshotManager(ruvia::redis_executor redis, const common::WorkerIdentity& identity, const std::string& workerInstanceId, ruvia::task_group& scope, SessionRuntime& sessions, const TcpTransport& tcp)
+    : redis_(std::move(redis)), identity_(identity), workerInstanceId_(workerInstanceId), scope_(scope), sessions_(sessions), tcp_(tcp) {}
 
 ruvia::task<ownership::OwnedSnapshot> SnapshotManager::retainLinks(bool refresh) {
     auto owned = co_await ownership::retain(redis_, desiredSnapshot_, identity_.instanceId, linkLeases_, refresh ? nullptr : sessions_.snapshot());
@@ -112,7 +114,6 @@ ruvia::task<bool> SnapshotManager::refreshConfigState(bool readSnapshot) {
         loadedSignature_ = std::move(signature);
         for (const auto& linkId : removedLinks) {
             dirtyLinkStates_.erase(linkId);
-            linkStates_.erase(linkId);
             co_await CollectorStateProcessor::eraseLink(redis_, linkId, identity_.index, workerInstanceId_, identity_.instanceId);
         }
         co_await sessions_.refresh(plan);
@@ -127,12 +128,11 @@ ruvia::task<void> SnapshotManager::erase() {
     return CollectorStateProcessor::eraseWorker(redis_, identity_.index, workerInstanceId_, identity_.instanceId);
 }
 
-void SnapshotManager::update(LinkState state) {
+void SnapshotManager::update(const std::string& linkId) {
     if (stopping_) {
         return;
     }
-    dirtyLinkStates_.insert(state.linkId);
-    linkStates_.insert_or_assign(state.linkId, std::move(state));
+    dirtyLinkStates_.insert(linkId);
     if (ruvia::lane_lease lease{ flushingLinkStates_ }) {
         scope_.spawn(flushLinkStates(std::move(lease)));
     }
@@ -146,11 +146,12 @@ auto SnapshotManager::renewWorkerState() -> ruvia::task<void> {
     std::vector<CollectorLinkRecord> batch;
     batch.reserve((std::min)(kLinkBatch, snapshot->links.size()));
     for (const auto& link : snapshot->links) {
-        const auto state = linkStates_.find(link.id);
-        if (state == linkStates_.end()) {
+        // 报文只更新 TCP 本地时间戳，随已有租约批次同步，不另设逐链路定时器。
+        const auto state = tcp_.linkState(link.id);
+        if (!state) {
             continue;
         }
-        batch.push_back(CollectorLinkRecord::fromState(state->second, identity_.instanceId));
+        batch.push_back(CollectorLinkRecord::fromState(*state, identity_.instanceId));
         if (batch.size() == kLinkBatch) {
             co_await CollectorStateProcessor::writeLinkSnapshots(redis_, batch, workerInstanceId_, LinkWrite::Retain);
             batch.clear();
@@ -171,8 +172,8 @@ auto SnapshotManager::flushLinkStates(ruvia::lane_lease lease) -> ruvia::task<vo
         while (!stopping_ && next != dirty.end()) {
             batch.clear();
             for (; next != dirty.end() && batch.size() < kLinkBatch; ++next) {
-                if (const auto state = linkStates_.find(*next); state != linkStates_.end()) {
-                    batch.push_back(CollectorLinkRecord::fromState(state->second, identity_.instanceId));
+                if (const auto state = tcp_.linkState(*next)) {
+                    batch.push_back(CollectorLinkRecord::fromState(*state, identity_.instanceId));
                 }
             }
             if (batch.empty()) {

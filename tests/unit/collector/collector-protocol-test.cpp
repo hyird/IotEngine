@@ -2779,6 +2779,16 @@ void testCollectorLeaseBatches() {
         (void)co_await redis.hset(first, "target:gone:state", "connected");
         co_await CollectorStateProcessor::writeLinkSnapshots(redis, snapshots, "a", collector::LinkWrite::Publish);
         require(co_await redis.hget(first, "state") == "replaced" && !(co_await redis.hget(first, "target:gone:state")) && co_await redis.hget(second, "state") == "listening", "link batch leaked removed targets or mixed links");
+        (void)co_await redis.hset(first, "target:active:last_activity_at_ms", "10", "target:quiet:last_activity_at_ms", "40");
+        const auto changedAt = co_await redis.hget(first, "updated_at_ms");
+        const std::array activity{
+            collector::CollectorLinkRecord::fromState({ .linkId = "one", .workerIndex = 3, .state = "stale", .targets = { { .id = "active", .lastActivityAtMs = 30 }, { .id = "quiet", .lastActivityAtMs = 20 }, { .id = "gone", .lastActivityAtMs = 30 } }, .lastActivityAtMs = 30 }, instance)
+        };
+        co_await CollectorStateProcessor::writeLinkSnapshots(redis, activity, "old", collector::LinkWrite::Retain);
+        require(co_await redis.hget(first, "last_activity_at_ms") == "0" && co_await redis.hget(first, "target:active:last_activity_at_ms") == "10", "foreign worker advanced link activity");
+        co_await CollectorStateProcessor::writeLinkSnapshots(redis, activity, "a", collector::LinkWrite::Retain);
+        require(co_await redis.hget(first, "last_activity_at_ms") == "30" && co_await redis.hget(first, "target:active:last_activity_at_ms") == "30" && co_await redis.hget(first, "target:quiet:last_activity_at_ms") == "40" && !(co_await redis.hget(first, "target:gone:last_activity_at_ms")), "heartbeat lost activity, moved it backwards or restored a removed target");
+        require(co_await redis.hget(first, "state") == "replaced" && co_await redis.hget(first, "updated_at_ms") == changedAt, "activity overwrote a state transition");
 
         require(co_await collector::ownership::retainTarget(redis, "one", "target", "a"), "target lease was not acquired");
         const auto targetKey = keys::targetOwnerKey("one", "target");
@@ -3559,10 +3569,6 @@ void testTcpServerListenersAreWorkerLocal() {
     collector::RuntimeSnapshot snapshot;
     snapshot.links.push_back({ .id = "server-link", .name = "server link", .mode = "TCP Server", .protocol = "Modbus", .ip = "0.0.0.0", .port = port, .status = "enabled" });
 
-    std::map<std::size_t, std::vector<collector::LinkState>> states;
-    const auto onState = [&states](collector::LinkState state) {
-        states[state.workerIndex].push_back(std::move(state));
-    };
     std::vector<std::size_t> acceptedWorkers;
     const auto onConnection0 = [&acceptedWorkers](collector::ProtocolConnectionInfo) {
         acceptedWorkers.push_back(0);
@@ -3576,26 +3582,15 @@ void testTcpServerListenersAreWorkerLocal() {
     };
 
     service::common::UuidV7State firstWorkerUuids;
-    collector::TcpTransport firstWorker(firstWorkerUuids, io, fixture.scheduler.borrowTcpDeadlines(), 0, 2, onConnection0, noPacket, noDisconnect, onState);
+    collector::TcpTransport firstWorker(firstWorkerUuids, io, fixture.scheduler.borrowTcpDeadlines(), 0, 2, onConnection0, noPacket, noDisconnect, {});
     service::common::UuidV7State secondWorkerUuids;
-    collector::TcpTransport secondWorker(secondWorkerUuids, io, fixture.scheduler.borrowTcpDeadlines(), 1, 2, onConnection1, noPacket, noDisconnect, onState);
+    collector::TcpTransport secondWorker(secondWorkerUuids, io, fixture.scheduler.borrowTcpDeadlines(), 1, 2, onConnection1, noPacket, noDisconnect, {});
     firstWorker.reload(snapshot);
     secondWorker.reload(snapshot);
 
-    const auto hasListening = [&states](std::size_t worker) {
-        const auto current = states.find(worker);
-        return current != states.end() &&
-            std::ranges::any_of(current->second, [](const auto& state) {
-                   return state.state == "listening";
-               });
-    };
-    require(hasListening(0) && hasListening(1), "both Collector Workers must establish local TCP listeners");
-    require(!std::ranges::any_of(states[0], [](const auto& state) {
-        return state.state == "idle";
-    }) && !std::ranges::any_of(states[1], [](const auto& state) {
-        return state.state == "idle";
-    }),
-            "a Collector Worker silently disabled its TCP Server listener");
+    const auto firstState = firstWorker.linkState("server-link");
+    const auto secondState = secondWorker.linkState("server-link");
+    require(firstState && secondState && firstState->workerIndex == 0 && secondState->workerIndex == 1 && firstState->state == "listening" && secondState->state == "listening", "both Collector Workers must establish local TCP listeners");
 
     std::vector<std::shared_ptr<asio::ip::tcp::socket>> clients;
     for (std::size_t index = 0; index < 8; ++index) {
@@ -3650,7 +3645,6 @@ void testTcpClientTargetReconcile() {
 
     std::map<std::string, std::vector<std::string>, std::less<>> connectedByTarget;
     std::vector<std::string> disconnected;
-    std::map<std::string, collector::LinkState> states;
     service::common::UuidV7State tcpUuids;
     collector::TcpTransport tcp(tcpUuids, io, fixture.scheduler.borrowTcpDeadlines(), 0, 1, [&connectedByTarget](collector::ProtocolConnectionInfo info) {
         connectedByTarget[info.linkId + "/" + info.targetId].push_back(std::move(info.connectionId));
@@ -3660,9 +3654,7 @@ void testTcpClientTargetReconcile() {
                                 [&disconnected](std::string connectionId, std::string) {
                                     disconnected.push_back(std::move(connectionId));
                                 },
-                                [&states](collector::LinkState state) {
-                                    states.insert_or_assign(state.linkId, std::move(state));
-                                });
+                                {});
 
     auto previous = clientReconcileSnapshot();
     previous.links.front().targets.front().port = firstServer.local_endpoint().port();
@@ -3680,7 +3672,9 @@ void testTcpClientTargetReconcile() {
     require(first.size() == 1 && second.size() == 1 && third.size() == 1, "initial TCP Client targets did not connect");
     const auto originalFirst = first.front();
     const auto originalSecond = second.front();
-    require(states.at("client-link").remoteEndpoints.size() == 2 && states.at("sibling").targets.size() == 1 && tcp.connectionIds("sibling") == third, "TCP discovery or diagnostics leaked another link");
+    const auto connected = tcp.linkState("client-link");
+    const auto other = tcp.linkState("sibling");
+    require(connected && connected->remoteEndpoints.size() == 2 && other && other->targets.size() == 1 && tcp.connectionIds("sibling") == third, "TCP discovery or diagnostics leaked another link");
 
     auto next = previous;
     next.devices.front().readInterval = 10;
@@ -3694,12 +3688,12 @@ void testTcpClientTargetReconcile() {
     require(tcp.advanceSessionEpoch(originalFirst) != 0, "live TCP connection could not rotate its protocol session epoch");
     require(!tcp.revokeTarget({ "sibling", "target-a" }, originalFirst) && !tcp.revokeTarget({ "client-link", "target-a" }, third.front()), "foreign lease revoked a live connection");
     require(tcp.revokeTarget({ "client-link", "target-a" }, originalFirst), "current lease did not revoke the matching connection");
-    const auto& remaining = states.at("client-link");
-    require(remaining.state == "connected" && remaining.remoteEndpoints.size() == 1 && remaining.targets.size() == 2 && remaining.targets[0].state == "reconnecting" && remaining.targets[1].state == "connected" && tcp.connectionIds("client-link") == second && tcp.connectionIds("sibling") == third, "revocation lost a sibling or advertised a stale target");
+    const auto remaining = tcp.linkState("client-link");
+    require(remaining && remaining->state == "connected" && remaining->remoteEndpoints.size() == 1 && remaining->targets.size() == 2 && remaining->targets[0].state == "reconnecting" && remaining->targets[1].state == "connected" && tcp.connectionIds("client-link") == second && tcp.connectionIds("sibling") == third, "revocation lost a sibling or advertised a stale target");
     auto removed = next;
     removed.links.pop_back();
     tcp.reconcile(removed, collector::ProtocolEngine(sessionFactories()).planReconcile(next, removed));
-    require(tcp.connectionIds("sibling").empty() && tcp.connectionIds("client-link") == second && tcp.advanceSessionEpoch(third.front()) == 0, "link removal retained a stale socket or closed a foreign one");
+    require(!tcp.linkState("sibling") && tcp.connectionIds("sibling").empty() && tcp.connectionIds("client-link") == second && tcp.advanceSessionEpoch(third.front()) == 0, "link removal retained a stale socket or closed a foreign one");
 
     tcp.stop();
     firstServer.close();
@@ -3762,8 +3756,6 @@ void testTcpClientTargetsUseConnectionClaim() {
     };
     const auto noDisconnect = [](std::string, std::string) {
     };
-    const auto noState = [](collector::LinkState) {
-    };
     service::common::UuidV7State firstWorkerUuids;
     collector::TcpTransport firstWorker(firstWorkerUuids, io, fixture.scheduler.borrowTcpDeadlines(), 0, 2, [&connectedWorkers, &claimTokens](collector::ProtocolConnectionInfo info) {
         require(claimTokens.contains(info.connectionId), "TCP connection lost its claimed generation");
@@ -3772,7 +3764,7 @@ void testTcpClientTargetsUseConnectionClaim() {
     },
                                         noPacket,
                                         noDisconnect,
-                                        noState,
+                                        {},
                                         claim,
                                         release);
     service::common::UuidV7State secondWorkerUuids;
@@ -3783,7 +3775,7 @@ void testTcpClientTargetsUseConnectionClaim() {
     },
                                          noPacket,
                                          noDisconnect,
-                                         noState,
+                                         {},
                                          claim,
                                          release);
 
@@ -3829,8 +3821,7 @@ void testTcpClientLateClaimCompletionAfterStop() {
                                 },
                                 [](std::string, std::string) {
                                 },
-                                [](collector::LinkState) {
-                                },
+                                {},
                                 [&claims, &leaseOwners](std::string, std::string, std::string token, std::function<void(bool)> complete) {
                                     const auto generation = token;
                                     claims.emplace_back(
@@ -3906,8 +3897,7 @@ void testTcpClientRevokePendingConnect() {
                                 },
                                 [](std::string, std::string) {
                                 },
-                                [](collector::LinkState) {
-                                },
+                                {},
                                 [&claimedToken, &completeClaim, &leaseOwners](std::string, std::string, std::string token, std::function<void(bool)> complete) {
                                     claimedToken = std::move(token);
                                     const auto generation = claimedToken;
@@ -3970,9 +3960,9 @@ void testTcpCloseDuringPendingWrite() {
                                 [&](std::string, std::string) {
                                     completions.emplace_back("closed");
                                 },
-                                [&](collector::LinkState state) {
-                                    if (state.lastActivityAtMs > 0) {
-                                        published.push_back(state.lastActivityAtMs);
+                                [&tcp, &published](const std::string& id) {
+                                    if (const auto state = tcp.linkState(id); state && state->lastActivityAtMs > 0) {
+                                        published.push_back(state->lastActivityAtMs);
                                     }
                                 });
 
@@ -3983,10 +3973,11 @@ void testTcpCloseDuringPendingWrite() {
     snapshot.devices.front().targetId = snapshot.links.front().targets.front().id;
     tcp.reload(snapshot);
     const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    while (published.empty() && io.run_one_until(limit)) {
+    while (activity.size() != 2 && io.run_one_until(limit)) {
     }
     require(!connectionId.empty(), "pending-write fixture did not connect");
-    require(activity.size() == 2 && published == std::vector<std::int64_t>{ activity.back() }, "TCP activity did not coalesce the burst and publish its trailing timestamp");
+    const auto current = tcp.linkState(snapshot.links.front().id);
+    require(activity.size() == 2 && current && current->lastActivityAtMs == activity.back() && current->targets.size() == 1 && current->targets.front().lastActivityAtMs == activity.back() && published.empty(), "TCP activity lost the latest local timestamp or emitted a spurious state change");
     sendByte();
     while (activity.size() != 3 && io.run_one_until(limit)) {
     }
@@ -4001,7 +3992,7 @@ void testTcpCloseDuringPendingWrite() {
     tcp.close(connectionId, "test_close_during_write");
     io.poll();
     require(detached && completions == std::vector<std::string>{ "active", "queued", "closed" }, "closing a socket exposed a stale connection or lost, duplicated or reordered pending TCP writes");
-    require(activity.size() == 3 && published.size() == 2 && published.back() == activity.back() && fixture.scheduler.size() == 1, "disconnect omitted the final activity or retained a stale connected update alongside reconnect");
+    require(activity.size() == 3 && published == std::vector<std::int64_t>{ activity.back() } && fixture.scheduler.size() == 1, "disconnect omitted the final activity or retained a stale connected update alongside reconnect");
 
     tcp.stop();
     server.close();

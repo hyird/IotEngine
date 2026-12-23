@@ -1,13 +1,11 @@
 #pragma once
 
 #include <chrono>
-#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
 #include <set>
 #include <string>
-#include <vector>
 
 #include <ruvia/lane_lease.h>
 #include <ruvia/redis_executor.h>
@@ -16,17 +14,17 @@
 
 #include "service/common/worker/identity.h"
 #include "service/features/collector/collector.types.h"
-#include "service/features/collector/tcp/tcp.types.h"
 
 namespace service::collector {
 
 class SessionRuntime;
+class TcpTransport;
 
 // 保留本 Worker 的期望配置和链路租约；实际启用的不可变快照只由协议引擎发布。
 class SnapshotManager final {
   public:
     using Clock = std::chrono::steady_clock;
-    SnapshotManager(ruvia::redis_executor redis, const common::WorkerIdentity& identity, const std::string& workerInstanceId, ruvia::task_group& scope, SessionRuntime& sessions);
+    SnapshotManager(ruvia::redis_executor redis, const common::WorkerIdentity& identity, const std::string& workerInstanceId, ruvia::task_group& scope, SessionRuntime& sessions, const TcpTransport& tcp);
     SnapshotManager(const SnapshotManager&) = delete;
     SnapshotManager& operator=(const SnapshotManager&) = delete;
 
@@ -37,7 +35,7 @@ class SnapshotManager final {
     [[nodiscard]] Clock::time_point nextDeadline() const noexcept;
     ruvia::task<bool> poll(bool notified);
     ruvia::task<void> onTimeout();
-    void update(LinkState state);
+    void update(const std::string& linkId);
 
     void stop() noexcept { stopping_ = true; }
 
@@ -55,6 +53,7 @@ class SnapshotManager final {
     const std::string& workerInstanceId_;
     ruvia::task_group& scope_;
     SessionRuntime& sessions_;
+    const TcpTransport& tcp_;
     std::shared_ptr<const RuntimeSnapshot> desiredSnapshot_;
     std::string desiredConfigVersion_;
     std::string loadedConfigVersion_;
@@ -63,7 +62,6 @@ class SnapshotManager final {
     std::optional<Clock::time_point> nextOwnershipRefresh_;
     Clock::time_point nextConfigRecovery_{};
     Clock::time_point nextStateRefresh_{};
-    std::map<std::string, LinkState, std::less<>> linkStates_;
     std::set<std::string, std::less<>> dirtyLinkStates_;
     bool flushingLinkStates_ = false;
     bool needsConfigSnapshot_ = false;

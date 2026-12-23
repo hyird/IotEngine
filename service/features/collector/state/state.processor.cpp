@@ -129,7 +129,7 @@ ruvia::task<void> CollectorStateProcessor::writeLinkSnapshots(const ruvia::redis
     const auto now = std::to_string(message::utcNowMilliseconds());
     const auto ttl = std::to_string(message::collector::kConnectionTtlMilliseconds);
     static const ruvia::redis_script publish{ CollectorWorkerRecord::storeScript };
-    static const ruvia::redis_script retain{ CollectorWorkerRecord::retainScript };
+    static const ruvia::redis_script retain{ CollectorLinkRecord::retainScript };
     std::vector<std::string_view> args{ ttl };
     if (mode == LinkWrite::Retain) {
         args.push_back(workerInstanceId);

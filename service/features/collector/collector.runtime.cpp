@@ -31,8 +31,8 @@ CollectorWorker::CollectorWorker(ruvia::event_loop_ref loop, std::unique_ptr<ruv
            [this](std::string id, std::string reason) {
                sessions_.disconnected(std::move(id), std::move(reason));
            },
-           [this](LinkState state) {
-               snapshots_.update(std::move(state));
+           [this](const std::string& linkId) {
+               snapshots_.update(linkId);
            },
            [this](std::string link, std::string target, std::string id, std::function<void(bool)> completed) {
                targets_.request({ std::move(link), std::move(target) }, std::move(id), std::move(completed));
@@ -43,7 +43,7 @@ CollectorWorker::CollectorWorker(ruvia::event_loop_ref loop, std::unique_ptr<ruv
       targets_(redis_, identity_, scheduler_, scope_, [this](const ClientTargetKey& target, std::string_view id, std::string reason) {
           tcp_.revokeTarget(target, id, std::move(reason));
       }),
-      sessions_(redis_, uuidState_, identity_, workerInstanceId_, group_, consumer_, workerHandle_, scope_, scheduler_, tcp_, targets_), snapshots_(redis_, identity_, workerInstanceId_, scope_, sessions_) {}
+      sessions_(redis_, uuidState_, identity_, workerInstanceId_, group_, consumer_, workerHandle_, scope_, scheduler_, tcp_, targets_), snapshots_(redis_, identity_, workerInstanceId_, scope_, sessions_, tcp_) {}
 
 CollectorWorker::~CollectorWorker() {
     if (!stopping_) {

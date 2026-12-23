@@ -10,6 +10,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -34,7 +35,8 @@ class TcpTransport final {
     using ConnectedHandler = std::function<void(ProtocolConnectionInfo)>;
     using PacketHandler = std::function<void(IngressPacket)>;
     using DisconnectedHandler = std::function<void(std::string, std::string)>;
-    using StateHandler = std::function<void(LinkState)>;
+    // 同步通知变化的链路，调用方在组批时再取本 Worker 的当前状态。
+    using StateHandler = std::function<void(const std::string&)>;
     using WriteHandler = std::function<void(bool)>;
     using TargetClaimHandler =
         std::function<void(std::string, std::string, std::string, std::function<void(bool)>)>;
@@ -74,6 +76,8 @@ class TcpTransport final {
         auto connection = current->second;
         connection->send(std::move(bytes), std::move(onDone));
     }
+
+    [[nodiscard]] std::optional<LinkState> linkState(std::string_view linkId) const;
 
     [[nodiscard]] std::vector<std::string> connectionIds(std::string_view linkId) const;
 
@@ -587,8 +591,10 @@ class TcpTransport final {
         std::map<std::string, std::shared_ptr<ClientTarget>, std::less<>> clients;
         // 借用存活 Connection 的不可变 ID、地址；摘除连接前先删索引。
         std::map<std::string_view, std::string_view, std::less<>> endpoints;
+        std::string state;
+        std::string reason;
+        std::string error;
         std::int64_t lastActivityAtMs = 0;
-        TcpDeadlineCallbacks::Token activityUpdate = 0;
     };
 
     [[nodiscard]] ClientTarget* findClient(std::string_view linkId, std::string_view targetId) const;
