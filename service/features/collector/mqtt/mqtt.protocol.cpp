@@ -269,18 +269,24 @@ std::string_view mqttReportTopicDeviceCode(const MqttReportLayout& layout, std::
 // 按上报配置解码一条消息：拆分记录、提取设备编码、解析设备时间、映射枚举并转换类型。
 // boundDeviceCode 为 identitySource=bound 时的设备编码；记录无设备时间时使用 receivedAtMs，
 // 设备时间无效时 timeValid=false。载荷或字段选择器无效时抛出 std::invalid_argument。
-std::vector<MqttReportRecord> decodeMqttReport(const MqttReportLayout& layout, std::string_view topic, utils::PayloadMessage& payload, std::string_view boundDeviceCode, std::string_view timezone, std::int64_t receivedAtMs) {
+std::vector<MqttReportRecord> decodeMqttReport(const MqttReportLayout& layout, std::string_view topic, utils::PayloadMessage& payload, std::string_view boundDeviceCode, std::string_view timezone, std::int64_t receivedAtMs, bool preview) {
     std::vector<MqttReportRecord> result;
     const auto defaultCode = layout.identitySource == "topic" ? mqttReportTopicDeviceCode(layout, topic) : boundDeviceCode;
     payload.visitRecords(layout.format, layout.recordsPath, layout.recordDelimiter, layout.recordLength, layout.delimiter, [&](const utils::PayloadRecord& record) {
-        auto& decoded = result.emplace_back();
+        std::string deviceCode;
         if (layout.identitySource == "payload") {
             if (auto code = record.field(layout.deviceCodeField)) {
-                decoded.deviceCode = utils::payloadScalarText(std::move(*code));
+                deviceCode = utils::payloadScalarText(std::move(*code));
+            }
+            // 共享 Topic 先按记录归属筛选。其他设备的时间、枚举和点位无需转换。
+            if (!preview && deviceCode != boundDeviceCode) {
+                return;
             }
         } else {
-            decoded.deviceCode = defaultCode;
+            deviceCode = defaultCode;
         }
+        auto& decoded = result.emplace_back();
+        decoded.deviceCode = std::move(deviceCode);
         decoded.occurredAtMs = receivedAtMs;
         if (!layout.timeField.empty()) {
             if (const auto time = record.field(layout.timeField)) {
@@ -309,7 +315,7 @@ std::vector<MqttReportRecord> decodeMqttReport(const MqttReportLayout& layout, s
 
 std::vector<MqttReportRecord> decodeMqttPreview(const MqttReportLayout& layout, std::string_view topic, std::string_view input, std::string_view boundDeviceCode, std::string_view timezone, std::int64_t receivedAtMs) {
     utils::PayloadMessage payload(input);
-    return decodeMqttReport(layout, topic, payload, boundDeviceCode, timezone, receivedAtMs);
+    return decodeMqttReport(layout, topic, payload, boundDeviceCode, timezone, receivedAtMs, true);
 }
 
 } // namespace
@@ -1281,7 +1287,7 @@ auto Session::publish(Inbound& message, std::uint16_t id, std::vector<ProtocolAc
                 continue;
             }
             try {
-                for (const auto& record : decodeMqttReport(item.layout, message.topic, payload, item.identifier, item.device->timezone, message.time)) {
+                for (const auto& record : decodeMqttReport(item.layout, message.topic, payload, item.identifier, item.device->timezone, message.time, false)) {
                     publishRecord(item, record, message, id, actions);
                 }
             } catch (const std::invalid_argument&) { /* 无效业务负载不推进遥测，但仍确认 MQTT。 */

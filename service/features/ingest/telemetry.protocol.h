@@ -115,6 +115,13 @@ inline bool normalizePoint(Fields& point, const message::ParsedDeviceMessage& in
 }
 } // namespace detail
 
+// 直连轮询和 MQTT 由固定点位模型产生。时间、质量、类型可从信封和值推导，
+// 只有命中告警或对外投递时才需要展开。媒体、边缘回放和派生值保留完整语义。
+[[nodiscard]] inline bool plainReadings(const message::ParsedDeviceMessage& input) noexcept {
+    return input.eventKind == "sample" && input.derivedJson.empty() &&
+        (input.source == "query" || (input.source == "push" && input.protocol == "MQTT"));
+}
+
 // 采集结果中的动态值始终作为原始 JSON 保留，避免数值经 double 往返。
 inline void normalize(message::ParsedDeviceMessage& input) {
     const auto root = ruvia::json_value::parse(input.valuesJson);

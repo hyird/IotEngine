@@ -162,16 +162,17 @@ ruvia::task<void> consumePartitions(ruvia::web_worker_context& context, std::str
     const auto guard = identity.channels.name({ root, ":", group });
     const auto personal = guard + ':' + worker;
     WakeLatch wake(context.worker());
-    std::optional<Clock::time_point> deadline;
+    // A new claim supersedes the queue snapshot, not the shared watchdog:
+    // Redis can coalesce watchdog publications across many empty queues.
+    constexpr auto never = Clock::time_point::max();
+    auto watchdog = never;
+    auto queueDeadline = never;
     bool notified = true;
-    auto watcher = hub->watch({ personal, guard }, [&personal, &notified, &deadline, &wake](std::string_view source, std::string_view value) {
+    auto watcher = hub->watch({ personal, guard }, [&personal, &notified, &watchdog, &wake](std::string_view source, std::string_view value) {
         if (source == personal) {
             notified = true;
         } else if (const auto delay = ruvia::parse_integer<unsigned>(value); delay && *delay <= 30000) {
-            const auto next = Clock::now() + std::chrono::milliseconds(*delay);
-            if (!deadline || next < *deadline) {
-                deadline = next;
-            }
+            watchdog = std::min(watchdog, Clock::now() + std::chrono::milliseconds(*delay));
         }
         wake.notify();
     },
@@ -189,17 +190,20 @@ ruvia::task<void> consumePartitions(ruvia::web_worker_context& context, std::str
             continue;
         }
         ready.markReady();
-        if (!notified && (!deadline || *deadline > Clock::now())) {
+        const auto now = Clock::now();
+        const auto deadline = std::min(watchdog, queueDeadline);
+        if (!notified && deadline > now) {
             std::optional<std::chrono::milliseconds> timeout;
-            if (deadline) {
-                timeout = std::max(1ms, std::chrono::ceil<std::chrono::milliseconds>(*deadline - Clock::now()));
+            if (deadline != never) {
+                timeout = std::chrono::ceil<std::chrono::milliseconds>(deadline - now);
             }
             (void)co_await wake.wait({ .timeout_ = timeout, .stop_token_ = stop });
             continue;
         }
         notified = false;
-        if (deadline && *deadline <= Clock::now()) {
-            deadline.reset();
+        queueDeadline = never;
+        if (watchdog <= now) {
+            watchdog = never;
         }
         bool failed = false;
         try {
@@ -209,10 +213,7 @@ ruvia::task<void> consumePartitions(ruvia::web_worker_context& context, std::str
             auto reply = co_await redis.eval_script(partitionScript(), claimKeys, args);
             if (reply.is_integer()) {
                 if (reply.integer() > 0) {
-                    const auto next = Clock::now() + std::chrono::milliseconds(reply.integer());
-                    if (!deadline || next < *deadline) {
-                        deadline = next;
-                    }
+                    queueDeadline = Clock::now() + std::chrono::milliseconds(reply.integer());
                 }
             } else if (reply.is_array()) {
                 co_await processClaim(redis, keys, group, worker, std::move(reply), window, apply);

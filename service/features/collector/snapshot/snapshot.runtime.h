@@ -3,6 +3,7 @@
 #include <chrono>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <string>
@@ -46,7 +47,7 @@ class SnapshotManager final {
 
   private:
     ruvia::task<bool> refreshConfigState(bool readSnapshot);
-    ruvia::task<ownership::OwnedSnapshot> retainLinks();
+    ruvia::task<ownership::OwnedSnapshot> retainLinks(bool refresh);
     ruvia::task<void> renewWorkerState();
     [[nodiscard]] std::vector<message::StreamField> linkStateFields(const LinkState& state);
     ruvia::task<void> flushLinkStates(ruvia::lane_lease lease);
@@ -58,7 +59,7 @@ class SnapshotManager final {
     const std::string& workerInstanceId_;
     ruvia::task_group& scope_;
     SessionRuntime& sessions_;
-    RuntimeSnapshot desiredSnapshot_;
+    std::shared_ptr<const RuntimeSnapshot> desiredSnapshot_;
     std::string desiredConfigVersion_;
     std::string loadedConfigVersion_;
     std::string loadedSignature_;

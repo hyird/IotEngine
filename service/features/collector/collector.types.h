@@ -97,6 +97,8 @@ struct ProtocolAction {
     std::string reason;
     std::uint64_t deadlineToken = 0;
     std::chrono::milliseconds deadlineAfter{ 0 };
+    // 轮询相位在协议生成动作时已确定；应答超时则从实际发送后开始。
+    std::optional<std::chrono::steady_clock::time_point> pollAt;
     std::vector<std::uint8_t> bytes;
     std::uint64_t publicationToken = 0;
     message::ParsedDeviceMessage parsed;
@@ -283,7 +285,7 @@ struct LinkLease {
 };
 
 struct OwnedSnapshot {
-    RuntimeSnapshot snapshot;
+    std::shared_ptr<const RuntimeSnapshot> snapshot;
     std::optional<std::chrono::milliseconds> nextLeaseWait;
     bool ownershipChanged = false;
 };

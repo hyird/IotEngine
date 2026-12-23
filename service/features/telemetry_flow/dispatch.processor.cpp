@@ -156,7 +156,7 @@ ruvia::task<void> Dispatcher::consume(ruvia::web_worker_context& context, infra:
 }
 
 ruvia::task<std::string> Dispatcher::apply(ruvia::web_worker_context& context, std::span<const message::StreamMessage> messages, ruvia::stop_token stop) {
-    const auto batch = co_await processor_.apply(context, messages, timers);
+    auto batch = co_await processor_.apply(context, messages, timers);
     auto payload = publish(context, *endpoints_, batch);
     if (batch.observations.empty()) {
         co_return payload;
@@ -172,6 +172,14 @@ ruvia::task<std::string> Dispatcher::apply(ruvia::web_worker_context& context, s
     }
     const auto& targets = refreshed ? *refreshed : bindings_.devices;
     const auto& rules = *context.worker_state<alert::metadata::RuleCache>().rules;
+    // 历史和 Live View 已直接读取强类型值。两个需要完整信封的下游共用一次展开。
+    if (!rules.empty() || !targets.empty()) {
+        for (auto& input : batch.inputs) {
+            if (contract::plainReadings(input) && (rules.contains(input.deviceId) || targets.contains(input.deviceId))) {
+                contract::normalize(input);
+            }
+        }
+    }
     std::vector<const Input*> alerts;
     std::vector<const Input*> events;
     std::vector<const contract::Observation*> sync;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <charconv>
 #include <cmath>
@@ -78,6 +79,7 @@ class Session final : public ProtocolSession,
 
   private:
     struct DeviceQueues {
+        std::vector<std::array<std::uint8_t, 5>> pollRequests;
         std::deque<ProtocolCommand> highWrites;
         std::deque<ProtocolCommand> highReads;
         std::deque<ProtocolCommand> normalWrites;
@@ -157,7 +159,7 @@ class Session final : public ProtocolSession,
 
     void enqueuePollNow(const DeviceDefinition& device);
 
-    [[nodiscard]] std::vector<ProtocolCommand> pollCommands(const DeviceDefinition& device);
+    [[nodiscard]] static std::vector<std::array<std::uint8_t, 5>> pollRequests(const DeviceDefinition& device);
 
     void bindClientTarget() {
         for (const auto* device : devices_) {

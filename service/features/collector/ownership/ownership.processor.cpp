@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <utility>
 
 #include <ruvia/operation_options.h>
@@ -69,64 +70,111 @@ ruvia::task<void> releaseTarget(const ruvia::redis_executor& redis, std::string_
     }
 }
 
-ruvia::task<OwnedSnapshot> retain(const ruvia::redis_executor& redis, RuntimeSnapshot snapshot, std::string_view instanceId, std::map<std::string, LinkLease, std::less<>>& leases) {
-    bool ownershipChanged = false;
-    std::erase_if(leases, [&snapshot, &ownershipChanged](const auto& entry) {
-        const bool removed = std::none_of(snapshot.links.begin(), snapshot.links.end(), [&entry](const auto& link) {
-            return link.id == entry.first;
-        });
-        ownershipChanged = ownershipChanged || (removed && entry.second.owned);
-        return removed;
-    });
-    std::optional<std::chrono::steady_clock::time_point> nextAttempt;
-    for (const auto& link : snapshot.links) {
-        auto [current, inserted] = leases.try_emplace(link.id);
-        auto& state = current->second;
-        const auto began = std::chrono::steady_clock::now();
-        if (inserted || (state.nextAttempt && *state.nextAttempt <= began)) {
-            state.nextAttempt = began;
-            const auto lease = message::collector::linkOwnerKey(link.id);
-            const std::string_view keys[]{ lease };
-            const std::string_view args[]{ instanceId };
-            static const ruvia::redis_script script{ kRetainLinkOwnershipScript };
-            const auto reply = co_await redis.eval_script(script, keys, args);
-            if (reply.kind() != ruvia::redis_value::kind_type::array ||
-                reply.array().size() != 2 ||
-                reply.array()[0].kind() != ruvia::redis_value::kind_type::integer ||
-                reply.array()[1].kind() != ruvia::redis_value::kind_type::integer) {
-                infra::redis::throwReplyError("claim link ownership", reply);
-            }
-            const bool owned = reply.array()[0].integer() == 1;
-            ownershipChanged = ownershipChanged || state.owned != owned;
-            state.owned = owned;
-            const auto ttl = reply.array()[1].integer();
-            // A foreign permanent lease has no expiration to wake for. A key that
-            // vanished between GET and PTTL gets a bounded retry, never a busy loop.
-            if (!state.owned && ttl == -1) {
-                state.nextAttempt.reset();
-            } else {
-                const auto delay = ttl < 0 ? std::int64_t{ 250 }
-                    : state.owned          ? (std::max)(std::int64_t{ 1 }, ttl / 3)
-                                           : (std::max)(std::int64_t{ 1 }, ttl);
-                state.nextAttempt = began + std::chrono::milliseconds(delay);
-            }
+ruvia::task<OwnedSnapshot> retain(const ruvia::redis_executor& redis, std::shared_ptr<const RuntimeSnapshot> desired, std::string_view instanceId, std::map<std::string, LinkLease, std::less<>>& leases, std::shared_ptr<const RuntimeSnapshot> current) {
+    using namespace std::chrono;
+    using Clock = steady_clock;
+
+    struct Renewal {
+        std::string key;
+        LinkLease* lease;
+        LinkLease next;
+    };
+
+    bool changed = false;
+    std::optional<Clock::time_point> nextAttempt;
+    const auto consider = [&nextAttempt](const LinkLease& lease) {
+        if (lease.nextAttempt && (!nextAttempt || *lease.nextAttempt < *nextAttempt)) {
+            nextAttempt = lease.nextAttempt;
         }
-        if (state.nextAttempt && (!nextAttempt || *state.nextAttempt < *nextAttempt)) {
-            nextAttempt = state.nextAttempt;
+    };
+    const auto began = Clock::now();
+    std::vector<Renewal> due;
+    for (const auto& link : desired->links) {
+        auto [it, inserted] = leases.try_emplace(link.id);
+        auto& state = it->second;
+        if (inserted) {
+            // 失败时仍在到期集合中；没有期限仅表示外部永久持有。
+            state.nextAttempt = began;
+        }
+        if (state.nextAttempt && *state.nextAttempt <= began) {
+            due.push_back({ message::collector::linkOwnerKey(link.id), &state, {} });
+        } else {
+            consider(state);
         }
     }
-    std::erase_if(snapshot.links, [&leases](const auto& link) {
-        return !leases.at(link.id).owned;
-    });
-    std::erase_if(snapshot.devices, [&leases](const auto& device) {
-        const auto lease = leases.find(device.linkId);
-        return lease == leases.end() || !lease->second.owned;
-    });
+
+    static const ruvia::redis_script script{ kRetainLinkOwnershipScript };
+    const std::string_view args[]{ instanceId };
+    std::vector<std::string_view> keys;
+    constexpr std::size_t limit = 256;
+    keys.reserve((std::min)(limit, due.size()));
+    for (std::size_t offset = 0; offset < due.size(); offset += limit) {
+        const auto batch = std::span(due).subspan(offset, (std::min)(limit, due.size() - offset));
+        keys.clear();
+        for (const auto& renewal : batch) {
+            keys.push_back(renewal.key);
+        }
+        const auto reply = co_await redis.eval_script(script, keys, args);
+        if (!reply.is_array() || reply.array().size() != batch.size()) {
+            infra::redis::throwReplyError("claim link ownership", reply);
+        }
+        for (std::size_t i = 0; i < batch.size(); ++i) {
+            const auto& result = reply.array()[i];
+            if (!result.is_integer()) {
+                infra::redis::throwReplyError("claim link ownership", result);
+            }
+            auto& next = batch[i].next;
+            next.owned = result.integer() == 0;
+            const auto ttl = result.integer() - 3;
+            if (next.owned) {
+                next.nextAttempt = began + seconds(5);
+            } else if (ttl != -1) {
+                next.nextAttempt = ruvia::deadline_after(began, milliseconds(ttl < 0 ? 250 : (std::max)(std::int64_t{ 1 }, ttl)));
+            }
+        }
+    }
+
+    // 只有所有批次成功才推进本地所有权，避免失败重试漏掉前批的归属变化。
+    for (const auto& renewal : due) {
+        changed |= renewal.lease->owned != renewal.next.owned;
+        *renewal.lease = renewal.next;
+        consider(renewal.next);
+    }
+    if (leases.size() != desired->links.size()) {
+        std::erase_if(leases, [&](const auto& entry) {
+            if (desired->findLink(entry.first)) {
+                return false;
+            }
+            changed |= entry.second.owned;
+            return true;
+        });
+    }
+    if (!current || changed) {
+        if (std::ranges::all_of(leases, [](const auto& entry) {
+                return entry.second.owned;
+            })) {
+            current = std::move(desired);
+        } else {
+            RuntimeSnapshot selected;
+            for (const auto& link : desired->links) {
+                if (leases.at(link.id).owned) {
+                    selected.links.push_back(link);
+                }
+            }
+            for (const auto& device : desired->devices) {
+                const auto lease = leases.find(device.linkId);
+                if (lease != leases.end() && lease->second.owned) {
+                    selected.devices.push_back(device);
+                }
+            }
+            selected.realtimeDevices = desired->realtimeDevices;
+            current = makeRuntimeSnapshot(std::move(selected));
+        }
+    }
     const auto wait = nextAttempt
-        ? std::optional{ (std::max)(std::chrono::milliseconds(1), *ruvia::operation_deadline(*nextAttempt).remaining()) }
+        ? std::optional{ (std::max)(milliseconds(1), *ruvia::operation_deadline(*nextAttempt).remaining()) }
         : std::nullopt;
-    snapshot.buildIndexes();
-    co_return OwnedSnapshot{ std::move(snapshot), wait, ownershipChanged };
+    co_return OwnedSnapshot{ std::move(current), wait, changed };
 }
 
 } // namespace service::collector::ownership

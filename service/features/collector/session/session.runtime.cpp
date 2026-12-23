@@ -343,10 +343,16 @@ auto SessionRuntime::consumeIngress(IngressPacket packet) -> ruvia::task<void> {
         auto actions = engine_.consume(packet);
         const auto pendingDebug = debugPendingSends_.find(packet.connectionId);
         const bool pending = pendingDebug != debugPendingSends_.end() && pendingDebug->second.sessionEpoch == packet.sessionEpoch;
-        const auto inputAcquisition = pending ? pendingDebug->second.acquisitionId : service::infra::nextUuidV7(uuidState_);
+        std::string inputAcquisition;
+        if (pending) {
+            inputAcquisition = pendingDebug->second.acquisitionId;
+        }
         for (auto& action : actions) {
             if (action.kind == ProtocolActionKind::ObserveParsed || action.kind == ProtocolActionKind::PublishParsed) {
                 if (action.parsed.acquisitionId.empty()) {
+                    if (inputAcquisition.empty()) {
+                        inputAcquisition = service::infra::nextUuidV7(uuidState_);
+                    }
                     action.parsed.acquisitionId = inputAcquisition;
                 }
                 if (pending && action.parsed.acquisitionId == pendingDebug->second.acquisitionId) {
@@ -367,6 +373,9 @@ auto SessionRuntime::consumeIngress(IngressPacket packet) -> ruvia::task<void> {
                 // 调试记录也会挂起，不能让并发命令取走入站确认的前置写入。
                 if (mqttSession && !co_await checkpointMqtt(packet.connectionId, packet.sessionEpoch)) {
                     co_return;
+                }
+                if (inputAcquisition.empty()) {
+                    inputAcquisition = service::infra::nextUuidV7(uuidState_);
                 }
                 co_await captureDebug(packet.linkId, packet.connectionId, packet.sessionEpoch, packet.remoteAddress, "RX", packet.payload, packet.occurredAtMs, {}, false, packet.messageId, "received", {}, {}, {}, inputAcquisition);
             }
@@ -421,7 +430,9 @@ ruvia::task<void> SessionRuntime::applyActions(std::string connectionId, std::ui
     if (!independent) {
         co_await samples_.flushPolls(connectionId);
     }
-    for (auto& action : actions) {
+    std::size_t publishedEnd = 0;
+    for (std::size_t i = 0; i < actions.size(); ++i) {
+        auto& action = actions[i];
         if (action.connectionId.empty()) {
             action.connectionId = connectionId;
         }
@@ -471,6 +482,9 @@ ruvia::task<void> SessionRuntime::applyActions(std::string connectionId, std::ui
                 break;
             }
             case ProtocolActionKind::BindDevice:
+                if (const auto* bound = routes_.index().bindings(action.connectionId, sessionEpoch); bound && bound->contains(action.deviceId)) {
+                    break;
+                }
                 if (co_await routes_.bind(action, sessionEpoch)) {
                     packets_.deviceBound(action);
                 }
@@ -485,7 +499,7 @@ ruvia::task<void> SessionRuntime::applyActions(std::string connectionId, std::ui
                 for (std::size_t index = action.parsed.rawPacketIds.size(); index < action.parsed.rawPayloads.size(); ++index) {
                     action.parsed.rawPacketIds.push_back(service::infra::nextUuidV7(uuidState_));
                 }
-                if (!action.acquisitionSummary) {
+                if (!action.acquisitionSummary && engine_.snapshot()->isDebugLink(action.parsed.linkId)) {
                     std::size_t rawIndex = 0;
                     for (const auto& raw : action.parsed.rawPayloads) {
                         const auto& rawId = action.parsed.rawPacketIds[rawIndex++];
@@ -504,7 +518,28 @@ ruvia::task<void> SessionRuntime::applyActions(std::string connectionId, std::ui
                 if (independent && samples_.trySubmitPoll(action, sessionEpoch)) {
                     break;
                 }
-                co_await samples_.append(action.parsed, action.parsed.protocol == "MQTT" && action.publicationToken != 0);
+                if (i >= publishedEnd) {
+                    publishedEnd = i + 1;
+                    // 只合并同一批上报；控制、分片定时和调试写入都是屏障。
+                    // 提交成功后仍按动作顺序逐个推进协议确认和设备绑定。
+                    const bool mqtt = action.parsed.protocol == "MQTT";
+                    if (!debug && (mqtt || action.parsed.protocol == "SL651")) {
+                        for (; publishedEnd < actions.size(); ++publishedEnd) {
+                            auto& next = actions[publishedEnd];
+                            if (!next.commandId.empty() || next.responseSuccess || next.connectionId != connectionId) {
+                                break;
+                            }
+                            if ((mqtt && next.kind == ProtocolActionKind::BindDevice) || (!mqtt && next.kind == ProtocolActionKind::ObserveParsed)) {
+                                continue;
+                            }
+                            if (next.kind != ProtocolActionKind::PublishParsed || next.parsed.protocol != action.parsed.protocol || next.parsed.acquisitionId.empty() || next.parsed.rawPacketIds.size() != next.parsed.rawPayloads.size()) {
+                                break;
+                            }
+                            next.parsed.messageId = next.parsed.acquisitionId;
+                        }
+                    }
+                    co_await samples_.append(std::span(actions).subspan(i, publishedEnd - i));
+                }
                 if (connections_.session(action.connectionId) == sessionEpoch) {
                     co_await applyActions(action.connectionId, sessionEpoch, engine_.parsedPublished(action.connectionId, action.publicationToken), action.parsed.rawPacketIds.empty() ? std::string{} : action.parsed.rawPacketIds.front(), action.parsed.acquisitionId);
                 }
@@ -526,7 +561,7 @@ ruvia::task<void> SessionRuntime::applyActions(std::string connectionId, std::ui
                 break;
             }
             case ProtocolActionKind::ScheduleDeadline:
-                deadlines_.schedule(action.connectionId, action.deadlineToken, action.deadlineAfter);
+                deadlines_.schedule(action.connectionId, action.deadlineToken, action.pollAt ? *action.pollAt : ruvia::deadline_after(action.deadlineAfter));
                 break;
             case ProtocolActionKind::CancelDeadline:
                 deadlines_.cancel(action.connectionId, action.deadlineToken);

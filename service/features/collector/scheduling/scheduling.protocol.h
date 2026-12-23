@@ -39,7 +39,7 @@ namespace service::collector {
     const auto period = duration_cast<milliseconds>(std::clamp(interval, seconds(1), seconds(86400)));
     const auto epoch = floor<milliseconds>(now.time_since_epoch());
     const auto phase = milliseconds(stablePollHash(deviceId)) % period;
-    // 只取严格晚于当前时刻的相位，直接跨过已错过的轮次。向下取整使相对定时不会提前触发。
+    // 只取严格晚于当前时刻的相位，跳过错过的轮次。延迟以当前整毫秒为起点。
     auto delay = (phase - epoch % period) % period;
     if (delay <= milliseconds::zero()) {
         delay += period;
@@ -110,7 +110,8 @@ class PollSchedule {
         if (!actions.empty() && (actions.back().kind == ProtocolActionKind::CompleteCommand || actions.back().kind == ProtocolActionKind::FailCommand)) {
             --position;
         }
-        actions.insert(position, ProtocolAction{ .kind = ProtocolActionKind::ScheduleDeadline, .connectionId = connectionId, .deviceId = device.id, .deviceCode = device.code, .deadlineToken = token, .deadlineAfter = delay });
+        const auto deadline = ruvia::deadline_after(retry ? now : Clock::time_point(epoch), delay);
+        actions.insert(position, ProtocolAction{ .kind = ProtocolActionKind::ScheduleDeadline, .connectionId = connectionId, .deviceId = device.id, .deviceCode = device.code, .deadlineToken = token, .pollAt = deadline });
     }
 
   private:

@@ -127,13 +127,13 @@ void DeadlineScheduler::runExpired() {
 SessionDeadlines::SessionDeadlines(DeadlineScheduler& scheduler, IngressQueue& ingress, ProtocolDue protocolDue)
     : scheduler_(scheduler), ingress_(ingress), protocolDue_(std::move(protocolDue)) {}
 
-void SessionDeadlines::schedule(const std::string& connectionId, std::uint64_t token, std::chrono::milliseconds delay) {
+void SessionDeadlines::schedule(const std::string& connectionId, std::uint64_t token, DeadlineScheduler::Deadline deadline) {
     if (stopped_) {
         return;
     }
     const auto entry = protocol_.try_emplace({ connectionId, token }).first;
     scheduler_.cancel(entry->second);
-    entry->second = scheduler_.scheduleAfter(delay, [this, entry] {
+    entry->second = scheduler_.schedule(deadline, [this, entry] {
         ingress_.post(entry->first.first, deliverProtocol(entry->first, entry->second));
     });
 }

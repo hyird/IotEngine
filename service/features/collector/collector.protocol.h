@@ -62,14 +62,6 @@ class AcquisitionCycle final {
         response.acquisitionId = id_;
         response.parsed.acquisitionId = id_;
         response.parsed.messageId = id_;
-        if (!collected_) {
-            collected_ = response;
-            collected_->parsed.rawPayloads.clear();
-            collected_->parsed.rawPacketIds.clear();
-        }
-        auto& combined = collected_->parsed;
-        combined.rawPayloads.insert(combined.rawPayloads.end(), response.parsed.rawPayloads.begin(), response.parsed.rawPayloads.end());
-        combined.rawPacketIds.insert(combined.rawPacketIds.end(), response.parsed.rawPacketIds.begin(), response.parsed.rawPacketIds.end());
         const auto report = ruvia::parse_json<message::PointReport>(response.parsed.valuesJson);
         if (!report) {
             throw std::invalid_argument("invalid acquisition values");
@@ -78,6 +70,15 @@ class AcquisitionCycle final {
             values_.insert_or_assign(id, point);
             return true;
         });
+        if (!collected_) {
+            // 首帧已经包含整轮所需的身份和原文；后续只合并不同的物理报文。
+            collected_ = response;
+            collected_->parsed.valuesJson.clear();
+        } else {
+            auto& combined = collected_->parsed;
+            combined.rawPayloads.insert(combined.rawPayloads.end(), response.parsed.rawPayloads.begin(), response.parsed.rawPayloads.end());
+            combined.rawPacketIds.insert(combined.rawPacketIds.end(), response.parsed.rawPacketIds.begin(), response.parsed.rawPacketIds.end());
+        }
         response.kind = ProtocolActionKind::ObserveParsed;
         actions.push_back(std::move(response));
     }

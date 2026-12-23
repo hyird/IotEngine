@@ -187,7 +187,7 @@ void testPhasedClientPoll() {
         auto session = factory.createSession(config->links.front(), "connection", "target", config);
         auto actions = session->connected();
         const auto& phase = action(actions, ProtocolActionKind::ScheduleDeadline);
-        require(contains(actions, ProtocolActionKind::BindDevice) && !contains(actions, ProtocolActionKind::Send) && phase.deadlineAfter > 0ms && phase.deadlineAfter <= 1s, "industrial client did not spread its first request");
+        require(contains(actions, ProtocolActionKind::BindDevice) && !contains(actions, ProtocolActionKind::Send) && phase.pollAt && *phase.pollAt <= ruvia::deadline_after(1s), "industrial client did not spread its first request");
         const auto token = phase.deadlineToken;
         auto* deadlines = session->deadlineCapability();
         actions = deadlines->deadline(token);

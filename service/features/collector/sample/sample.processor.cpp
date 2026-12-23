@@ -79,8 +79,8 @@ struct CollectorSampleProcessor::Admission {
 CollectorSampleProcessor::CollectorSampleProcessor(ruvia::redis_executor redis, const common::WorkerIdentity& identity, ruvia::worker_ref worker, ruvia::task_group& scope, PollFailure pollFailure)
     : redis_(std::move(redis)), identity_(identity), worker_(std::move(worker)), scope_(scope), pollFailure_(std::move(pollFailure)) {}
 
-bool CollectorSampleProcessor::canAdmit(std::size_t bytes) {
-    if (collecting_ && bytes > kBatchBytes - collecting_->bytes) {
+bool CollectorSampleProcessor::canAdmit(std::size_t bytes, std::size_t count) {
+    if (collecting_ && (bytes > kBatchBytes - collecting_->bytes || count > kBatchSamples - collecting_->size)) {
         collecting_->flush.notify();
         collecting_.reset();
     }
@@ -94,8 +94,7 @@ void CollectorSampleProcessor::wakeNext() {
     }
 }
 
-void CollectorSampleProcessor::stage(Batch& batch, const message::ParsedDeviceMessage& sample, bool deduplicate, std::size_t bytes) {
-    batch.entries[batch.size++] = { &sample, deduplicate };
+void CollectorSampleProcessor::account(Batch& batch, std::size_t bytes) {
     batch.bytes += bytes;
     if (collecting_) {
         activeBytes_ += bytes;
@@ -119,7 +118,7 @@ bool CollectorSampleProcessor::trySubmitPoll(ProtocolAction& action, std::uint64
     }
     attachPlan(parsed);
     const auto bytes = journalBytes(parsed);
-    if (bytes >= kBatchBytes || !canAdmit(bytes) || (pending != pendingPolls_.end() && !collecting_)) {
+    if (bytes >= kBatchBytes || !canAdmit(bytes, 1) || (pending != pendingPolls_.end() && !collecting_)) {
         return false;
     }
     const auto batch = collecting_ ? collecting_ : std::make_shared<Batch>(worker_);
@@ -129,7 +128,8 @@ bool CollectorSampleProcessor::trySubmitPoll(ProtocolAction& action, std::uint64
     poll.epoch = sessionEpoch;
     poll.sample = std::move(parsed);
     const bool first = !collecting_;
-    stage(*batch, poll.sample, false, bytes);
+    batch->entries[batch->size++] = { &poll.sample, false };
+    account(*batch, bytes);
     if (first) {
         try {
             scope_.spawn(publish(batch));
@@ -161,7 +161,7 @@ ruvia::task<void> CollectorSampleProcessor::publish(std::shared_ptr<Batch> batch
     ++activeBatches_;
     activeBytes_ += batch->bytes;
     try {
-        if (batch->bytes < kBatchBytes) {
+        if (batch->size < kBatchSamples && batch->bytes < kBatchBytes) {
             collecting_ = batch;
             const auto status = co_await batch->flush.wait({ .timeout_ = kBatchDelay, .stop_token_ = scope_.token() });
             // 满批唤醒到恢复执行之间，后续样本可能已经打开了新批次。
@@ -229,39 +229,67 @@ void CollectorSampleProcessor::attachPlan(message::ParsedDeviceMessage& parsed) 
     }
 }
 
-ruvia::task<void> CollectorSampleProcessor::append(message::ParsedDeviceMessage& parsed, bool deduplicate) {
-    attachPlan(parsed);
-    if (pendingPolls_.contains(parsed.connectionId)) {
-        co_await flushPolls(parsed.connectionId);
+ruvia::task<void> CollectorSampleProcessor::append(std::span<ProtocolAction> actions) {
+    const auto& connection = actions.front().parsed.connectionId;
+    if (pendingPolls_.contains(connection)) {
+        co_await flushPolls(connection);
     }
-    const auto bytes = journalBytes(parsed);
-    if (scope_.stop_requested()) {
-        publicationStopped();
+    // 解析动作由调用方保活。先按字节和条数切段，每段只排队、等待一次。
+    for (auto& action : actions) {
+        if (action.kind == ProtocolActionKind::PublishParsed) {
+            attachPlan(action.parsed);
+        }
     }
-    if (blocked_.front() || !canAdmit(bytes)) {
-        Admission admission{ ruvia::worker_signal(worker_) };
-        blocked_.push_back(admission);
-        do {
-            co_await admission.ready.wait();
-        } while (!scope_.stop_requested() && !canAdmit(bytes));
-        (void)blocked_.remove(admission);
-        wakeNext();
+    while (!actions.empty()) {
+        std::size_t bytes = 0;
+        std::size_t count = 0;
+        std::size_t end = 0;
+        for (; end < actions.size(); ++end) {
+            const auto& action = actions[end];
+            if (action.kind != ProtocolActionKind::PublishParsed) {
+                continue;
+            }
+            const auto size = journalBytes(action.parsed);
+            if (count && (count == kBatchSamples || bytes >= kBatchBytes || size > kBatchBytes - bytes)) {
+                break;
+            }
+            ++count;
+            bytes += size;
+        }
         if (scope_.stop_requested()) {
             publicationStopped();
         }
-    }
+        if (blocked_.front() || !canAdmit(bytes, count)) {
+            Admission admission{ ruvia::worker_signal(worker_) };
+            blocked_.push_back(admission);
+            do {
+                co_await admission.ready.wait();
+            } while (!scope_.stop_requested() && !canAdmit(bytes, count));
+            (void)blocked_.remove(admission);
+            wakeNext();
+            if (scope_.stop_requested()) {
+                publicationStopped();
+            }
+        }
 
-    // 首个调用者负责限时和提交；其余调用者在原协程中持有各自的样本，直至同一结果返回。
-    const auto batch = collecting_ ? collecting_ : std::make_shared<Batch>(worker_);
-    const bool first = !collecting_;
-    stage(*batch, parsed, deduplicate, bytes);
-    if (first) {
-        co_await publish(batch);
-    } else {
-        co_await batch->completed.wait();
-    }
-    if (batch->failure) {
-        std::rethrow_exception(batch->failure);
+        const bool first = !collecting_;
+        const auto batch = first ? std::make_shared<Batch>(worker_) : collecting_;
+        for (const auto& action : actions.first(end)) {
+            if (action.kind == ProtocolActionKind::PublishParsed) {
+                const auto& parsed = action.parsed;
+                batch->entries[batch->size++] = { &parsed, parsed.protocol == "MQTT" && action.publicationToken != 0 };
+            }
+        }
+        account(*batch, bytes);
+        if (first) {
+            co_await publish(batch);
+        } else {
+            co_await batch->completed.wait();
+        }
+        if (batch->failure) {
+            std::rethrow_exception(batch->failure);
+        }
+        actions = actions.subspan(end);
     }
 }
 

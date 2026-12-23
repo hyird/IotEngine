@@ -86,7 +86,7 @@ class SessionDeadlines final {
 
     ~SessionDeadlines() { stop(); }
 
-    void schedule(const std::string& connectionId, std::uint64_t token, std::chrono::milliseconds delay);
+    void schedule(const std::string& connectionId, std::uint64_t token, DeadlineScheduler::Deadline deadline);
     void cancel(const std::string& connectionId, std::uint64_t token);
     void disconnect(std::string_view connectionId);
     void stop() noexcept;

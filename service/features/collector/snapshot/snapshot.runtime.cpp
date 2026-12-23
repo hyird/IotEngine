@@ -21,8 +21,8 @@ namespace service::collector {
 SnapshotManager::SnapshotManager(ruvia::redis_executor redis, common::UuidV7State& uuidState, const common::WorkerIdentity& identity, const std::string& workerInstanceId, ruvia::task_group& scope, SessionRuntime& sessions)
     : redis_(std::move(redis)), uuidState_(uuidState), identity_(identity), workerInstanceId_(workerInstanceId), scope_(scope), sessions_(sessions) {}
 
-ruvia::task<ownership::OwnedSnapshot> SnapshotManager::retainLinks() {
-    auto owned = co_await ownership::retain(redis_, desiredSnapshot_, identity_.instanceId, linkLeases_);
+ruvia::task<ownership::OwnedSnapshot> SnapshotManager::retainLinks(bool refresh) {
+    auto owned = co_await ownership::retain(redis_, desiredSnapshot_, identity_.instanceId, linkLeases_, refresh ? nullptr : sessions_.snapshot());
     nextOwnershipRefresh_ = owned.nextLeaseWait ? std::optional{ ruvia::deadline_after(*owned.nextLeaseWait) } : std::nullopt;
     co_return owned;
 }
@@ -30,10 +30,10 @@ ruvia::task<ownership::OwnedSnapshot> SnapshotManager::retainLinks() {
 ruvia::task<void> SnapshotManager::initialize() {
     loadedConfigVersion_ = co_await config::activeVersion(redis_);
     desiredConfigVersion_ = loadedConfigVersion_;
-    desiredSnapshot_ = co_await config::load(redis_, desiredConfigVersion_);
-    auto owned = co_await retainLinks();
-    loadedSignature_ = config::signature(owned.snapshot);
-    sessions_.initialize(std::make_shared<const RuntimeSnapshot>(std::move(owned.snapshot)));
+    desiredSnapshot_ = std::make_shared<const RuntimeSnapshot>(co_await config::load(redis_, desiredConfigVersion_));
+    auto owned = co_await retainLinks(true);
+    loadedSignature_ = config::signature(*owned.snapshot);
+    sessions_.initialize(std::move(owned.snapshot));
     co_await CollectorStateProcessor::publishWorker(redis_, identity_.index, workerInstanceId_, loadedConfigVersion_, identity_.instanceId);
     nextStateRefresh_ = ruvia::deadline_after(std::chrono::seconds(5));
     nextConfigRecovery_ = ruvia::deadline_after(kConfigRecoveryWindow);
@@ -85,27 +85,27 @@ ruvia::task<bool> SnapshotManager::refreshConfigState(bool readSnapshot) {
     if (readSnapshot) {
         auto version = co_await config::activeVersion(redis_);
         if (version != desiredConfigVersion_) {
-            desiredSnapshot_ = co_await config::load(redis_, version);
+            desiredSnapshot_ = std::make_shared<const RuntimeSnapshot>(co_await config::load(redis_, version));
             desiredConfigVersion_ = std::move(version);
         }
         linkLeases_.clear();
     }
-    auto owned = co_await retainLinks();
+    auto owned = co_await retainLinks(readSnapshot);
     if (!readSnapshot && !owned.ownershipChanged) {
         co_return false;
     }
-    auto signature = config::signature(owned.snapshot);
+    auto signature = config::signature(*owned.snapshot);
     const bool changed = desiredConfigVersion_ != loadedConfigVersion_ || signature != loadedSignature_;
     if (changed) {
         std::vector<std::string> removedLinks;
         const auto previous = sessions_.snapshot();
         for (const auto& link : previous->links) {
-            if (!owned.snapshot.findLink(link.id)) {
+            if (!owned.snapshot->findLink(link.id)) {
                 removedLinks.push_back(link.id);
             }
         }
         // 在让出执行权前同步切换协议、传输、派生计算和入站诊断的配置。
-        const auto plan = sessions_.reconcile(std::make_shared<const RuntimeSnapshot>(std::move(owned.snapshot)));
+        const auto plan = sessions_.reconcile(std::move(owned.snapshot));
         loadedSignature_ = std::move(signature);
         for (const auto& linkId : removedLinks) {
             dirtyLinkStates_.erase(linkId);

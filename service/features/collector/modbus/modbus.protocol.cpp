@@ -442,16 +442,19 @@ auto Session::enqueuePollNow(const DeviceDefinition& device) -> void {
         return;
     }
     queue.schedule.begin();
-    for (auto& command : pollCommands(device)) {
+    // 只缓存不可变的读范围。TCP 事务号在每轮入队时生成，配置切换时随会话重建。
+    if (queue.pollRequests.empty()) {
+        queue.pollRequests = pollRequests(device);
+    }
+    for (const auto& request : queue.pollRequests) {
         if (queue.size() >= kMaximumDeviceQueue) {
             break;
         }
-        queue.normalReads.push_back(std::move(command));
+        queue.normalReads.push_back({ .deviceId = device.id, .deviceCode = device.code, .kind = "poll", .payload = buildFrame(device, request), .highPriority = false, .timeout = std::chrono::seconds(3) });
     }
 }
 
-auto Session::pollCommands(const DeviceDefinition& device) -> std::vector<ProtocolCommand> {
-    std::vector<ProtocolCommand> commands;
+auto Session::pollRequests(const DeviceDefinition& device) -> std::vector<std::array<std::uint8_t, 5>> {
 
     struct ReadGroup {
         std::uint8_t function = 0;
@@ -502,42 +505,12 @@ auto Session::pollCommands(const DeviceDefinition& device) -> std::vector<Protoc
             groups.push_back({ static_cast<std::uint8_t>(function), address, quantity });
         }
     }
-    for (const auto& group : groups) {
-        const auto function = group.function;
-        const auto address = group.address;
-        const auto quantity = group.quantity;
-        std::vector<std::uint8_t> payload;
-        if (device.modbusMode == "RTU") {
-            payload = { device.slaveId,
-                        static_cast<std::uint8_t>(function),
-                        static_cast<std::uint8_t>(address >> 8U),
-                        static_cast<std::uint8_t>(address),
-                        static_cast<std::uint8_t>(quantity >> 8U),
-                        static_cast<std::uint8_t>(quantity) };
-            const auto crc = detail::crc16(payload);
-            payload.push_back(static_cast<std::uint8_t>(crc & 0xFFU));
-            payload.push_back(static_cast<std::uint8_t>(crc >> 8U));
-        } else {
-            auto transaction = nextTransactionId_++;
-            if (nextTransactionId_ == 0) {
-                nextTransactionId_ = 1;
-            }
-            payload = { static_cast<std::uint8_t>(transaction >> 8U),
-                        static_cast<std::uint8_t>(transaction),
-                        0,
-                        0,
-                        0,
-                        6,
-                        device.slaveId,
-                        static_cast<std::uint8_t>(function),
-                        static_cast<std::uint8_t>(address >> 8U),
-                        static_cast<std::uint8_t>(address),
-                        static_cast<std::uint8_t>(quantity >> 8U),
-                        static_cast<std::uint8_t>(quantity) };
-        }
-        commands.push_back({ .deviceId = device.id, .deviceCode = device.code, .kind = "poll", .payload = std::move(payload), .highPriority = false, .timeout = std::chrono::seconds(3) });
+    std::vector<std::array<std::uint8_t, 5>> requests;
+    requests.reserve(groups.size());
+    for (const auto& [function, address, quantity] : groups) {
+        requests.push_back({ function, static_cast<std::uint8_t>(address >> 8U), static_cast<std::uint8_t>(address), static_cast<std::uint8_t>(quantity >> 8U), static_cast<std::uint8_t>(quantity) });
     }
-    return commands;
+    return requests;
 }
 
 auto Session::bindRegistration(const DeviceDefinition& matched) -> void {

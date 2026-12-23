@@ -6,6 +6,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -37,17 +38,17 @@ class CollectorSampleProcessor final {
     [[nodiscard]] bool trySubmitPoll(ProtocolAction& action, std::uint64_t sessionEpoch);
     ruvia::task<void> flushPolls(std::optional<std::string_view> connectionId = std::nullopt);
 
-    // 在本 Worker 内合批，等到 Redis 确认才返回。
-    ruvia::task<void> append(message::ParsedDeviceMessage& parsed, bool deduplicate);
+    // 同一次协议解析的发布段，首项是 PublishParsed。非发布动作仍由会话按原顺序执行。
+    ruvia::task<void> append(std::span<ProtocolAction> actions);
 
   private:
     void attachPlan(message::ParsedDeviceMessage& parsed) const;
     struct Batch;
     struct Admission;
 
-    bool canAdmit(std::size_t bytes);
+    bool canAdmit(std::size_t bytes, std::size_t count);
     void wakeNext();
-    void stage(Batch& batch, const message::ParsedDeviceMessage& sample, bool deduplicate, std::size_t bytes);
+    void account(Batch& batch, std::size_t bytes);
     ruvia::task<void> publish(std::shared_ptr<Batch> batch);
 
     ruvia::redis_executor redis_;

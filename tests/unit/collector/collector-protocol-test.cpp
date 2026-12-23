@@ -1393,7 +1393,7 @@ void testModbus() {
         const auto scheduled = std::ranges::find_if(actions, [](const auto& action) {
             return action.kind == collector::ProtocolActionKind::ScheduleDeadline && action.commandId.empty() && action.deviceId == "modbus-device";
         });
-        require(cancelled && scheduled != actions.end() && scheduled->deadlineAfter.count() > 0 && scheduled->deadlineAfter <= std::chrono::seconds(1), "Modbus write readback did not switch polling to the next fast-read phase");
+        require(cancelled && scheduled != actions.end() && scheduled->pollAt && *scheduled->pollAt <= ruvia::deadline_after(std::chrono::seconds(1)), "Modbus write readback did not switch polling to the next fast-read phase");
         pollToken = scheduled->deadlineToken;
     };
 
@@ -1459,7 +1459,7 @@ void testModbus() {
     const auto nextPoll = std::ranges::find_if(actions, [](const auto& action) {
         return action.kind == collector::ProtocolActionKind::ScheduleDeadline && action.commandId.empty() && action.deviceId == "modbus-device";
     });
-    require(nextPoll != actions.end() && nextPoll->deadlineAfter.count() > 0 && nextPoll->deadlineAfter < std::chrono::milliseconds(1500), "Modbus poll escaped the fast-read cadence");
+    require(nextPoll != actions.end() && nextPoll->pollAt && *nextPoll->pollAt < ruvia::deadline_after(std::chrono::milliseconds(1500)), "Modbus poll escaped the fast-read cadence");
     const auto publication = std::ranges::find(actions, collector::ProtocolActionKind::PublishParsed, &collector::ProtocolAction::kind);
     require(publication != actions.end() && nextPoll < publication, "Modbus did not arm its poll timer before publishing");
 }
@@ -1890,7 +1890,7 @@ void testS7() {
         const auto scheduled = std::ranges::find_if(result, [](const auto& action) {
             return action.kind == collector::ProtocolActionKind::ScheduleDeadline && action.commandId.empty() && action.deviceId == "s7-device";
         });
-        require(cancelled && scheduled != result.end() && scheduled->deadlineAfter.count() > 0 && scheduled->deadlineAfter <= std::chrono::seconds(1), "S7 write readback did not switch polling to the next fast-read phase");
+        require(cancelled && scheduled != result.end() && scheduled->pollAt && *scheduled->pollAt <= ruvia::deadline_after(std::chrono::seconds(1)), "S7 write readback did not switch polling to the next fast-read phase");
         pollToken = scheduled->deadlineToken;
     };
 
@@ -2152,23 +2152,24 @@ void testSessionDeadlines() {
             events.push_back(id + std::to_string(token));
             if (events.size() == 1) {
                 // 同一协议回调可以重新设置自己的 token。
-                deadlines.schedule(id, token, std::chrono::milliseconds(0));
+                deadlines.schedule(id, token, std::chrono::steady_clock::now());
             }
             co_return;
         }
     );
-    deadlines.schedule("live", 1, std::chrono::hours(1));
-    deadlines.schedule("live", 1, std::chrono::milliseconds(0));
-    deadlines.schedule("closed", 2, std::chrono::milliseconds(0));
+    const auto overdue = std::chrono::steady_clock::now() - std::chrono::seconds(1);
+    deadlines.schedule("live", 1, ruvia::deadline_after(std::chrono::hours(1)));
+    deadlines.schedule("live", 1, overdue);
+    deadlines.schedule("closed", 2, overdue);
     deadlines.disconnect("closed");
-    deadlines.schedule("cancelled", 3, std::chrono::milliseconds(0));
+    deadlines.schedule("cancelled", 3, overdue);
     deadlines.cancel("cancelled", 3);
     fixture.io.run_for(std::chrono::milliseconds(100));
     require(std::ranges::count(events, "live1") == 2 && events.size() == 2, "cancel, disconnect or a reentrant deadline lost the current generation");
     require(fixture.scheduler.size() == 0, "consumed or replaced deadlines retained callbacks");
-    deadlines.schedule("live", 6, std::chrono::milliseconds(0));
+    deadlines.schedule("live", 6, overdue);
     deadlines.stop();
-    deadlines.schedule("late", 7, std::chrono::milliseconds(0));
+    deadlines.schedule("late", 7, overdue);
     require(fixture.scheduler.size() == 0, "stop retained pending work or admitted a late reschedule");
     fixture.stop();
 }
@@ -2220,7 +2221,7 @@ ruvia::task<void> verifyConnectionLanes(ruvia::event_loop_ref loop) {
                 const auto token = first(actions, collector::ProtocolActionKind::CancelDeadline).deadlineToken;
                 deadlines->cancel(packet.connectionId, token);
                 // 已到期并入队的旧回调不得拿走重用同一 token 的新定时器。
-                deadlines->schedule(packet.connectionId, token, std::chrono::hours(1));
+                deadlines->schedule(packet.connectionId, token, ruvia::deadline_after(std::chrono::hours(1)));
                 if (has(actions, collector::ProtocolActionKind::PublishParsed)) {
                     events.emplace_back("first-response");
                 }
@@ -2260,7 +2261,7 @@ ruvia::task<void> verifyConnectionLanes(ruvia::event_loop_ref loop) {
     const bool overflow = !queue.push(collector::IngressPacket{ .connectionId = info.connectionId });
     const bool other = queue.push(collector::IngressPacket{ .connectionId = "fast" });
     commands.spawn(queue.run(worker, info.connectionId, command()));
-    deadlines->schedule(info.connectionId, token, std::chrono::milliseconds(0));
+    deadlines->schedule(info.connectionId, token, std::chrono::steady_clock::now());
     (void)scheduler.scheduleAfter(std::chrono::milliseconds(0), [&] {
         timerFired.notify();
     });
@@ -3380,19 +3381,21 @@ void testPollStagger() {
     std::vector<collector::ProtocolAction> actions;
     schedule.begin(slot - 200ms);
     schedule.arm(device, "connection", 1, actions, std::nullopt, slot - 190ms);
-    require(actions.back().deadlineAfter == 1190ms, "immediate first read was followed by a burst or lost its absolute phase");
+    require(actions.back().pollAt == slot + 1s, "immediate first read was followed by a burst or lost its absolute phase");
     require(!schedule.missed(slot + 1999ms) && schedule.missed(slot + 2s), "stale timer was not retired at the next slot");
     schedule.begin(slot + 1s);
     schedule.arm(device, "connection", 2, actions, std::nullopt, slot + 1900ms);
-    require(actions.back().deadlineAfter == 100ms, "a slow but timely response lost the next poll");
+    require(actions.back().pollAt == slot + 2s, "a slow but timely response lost the next poll");
     schedule.arm(device, "connection", 3, actions, std::nullopt, slot + 5237ms);
-    require(actions.back().deadlineAfter == 763ms, "delayed completion caused catch-up sends");
+    require(actions.back().pollAt == slot + 6s, "delayed completion caused catch-up sends");
     device.readInterval = 300;
     require(schedule.openFastRead(5, slot + 6s), "readback did not open a fast-read window");
     schedule.arm(device, "connection", 4, actions, std::nullopt, slot + 6100ms);
-    require(actions.back().deadlineAfter == 900ms, "fast reads did not align to the device's one-second phase");
+    require(actions.back().pollAt == slot + 7s, "fast reads did not align to the device's one-second phase");
     schedule.arm(device, "connection", 5, actions, std::nullopt, slot + 11s);
-    require(actions.back().deadlineAfter == collector::staggeredPollDelay(device.id, 300s, slot + 11s), "expired fast reads did not return to the normal phase");
+    require(actions.back().pollAt == slot + 11s + collector::staggeredPollDelay(device.id, 300s, slot + 11s), "expired fast reads did not return to the normal phase");
+    schedule.arm(device, "connection", 6, actions, 125ms, slot + 11s + 400us);
+    require(actions.back().pollAt == slot + 11s + 125ms + 400us, "a protocol retry was rounded to an earlier polling phase");
 
     collector::FastReadWindow window;
     require(window.pollInterval(300, 2, now) == std::chrono::seconds(300), "closed fast-read window did not use readInterval");
@@ -3423,7 +3426,7 @@ void testPhasedClientPoll() {
         auto session = registry.require(protocol).createSession(config->links.front(), "c", "one", config);
         auto actions = session->connected();
         const auto& phase = first(actions, Kind::ScheduleDeadline);
-        require(!has(actions, Kind::Send) && phase.deadlineAfter > 0ms && phase.deadlineAfter <= 1s, "batch connect sent before its first phase");
+        require(!has(actions, Kind::Send) && phase.pollAt && *phase.pollAt <= ruvia::deadline_after(1s), "batch connect sent before its first phase");
         const auto token = phase.deadlineToken;
         auto* deadlines = session->deadlineCapability();
         actions = deadlines->deadline(token);

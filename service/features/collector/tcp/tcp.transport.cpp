@@ -319,6 +319,12 @@ void TcpTransport::publishActivity(const std::string& linkId, bool server) {
 }
 
 auto TcpTransport::addConnection(const LinkDefinition& link, std::string targetId, std::string id, std::string remote, asio::ip::tcp::socket socket) -> void {
+    // 小帧握手、轮询和协议确认不能等到对端延迟 ACK 才发出。
+    std::error_code optionError;
+    socket.set_option(asio::ip::tcp::no_delay(true), optionError);
+    if (optionError) {
+        LOG_WARN << "[Collector][TCP] TCP_NODELAY: " << optionError.message();
+    }
     const auto connectionId = id;
     const auto sessionEpoch = ++sessionEpoch_;
     connectionEpochs_[connectionId] = sessionEpoch;

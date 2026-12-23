@@ -328,6 +328,10 @@ try {
         }
         await command('init', 'ingest', prefix);
         assert.deepEqual(await redis.send('ZRANGE', [`${root}:idle`, '0', '-1']), ['a']);
+        // A watchdog claim without work must not move a behind a later waiter.
+        assert.equal(await read('b'), -1);
+        await redis.send('ZADD', [`${root}:idle`, '0', 'a', '1', 'b']);
+        assert.equal(await read('a'), -1);
 
         // A bad later partition must not commit an earlier row or its receipt.
         await redis.send('SET', [old, 'wrong-type']);
@@ -488,6 +492,26 @@ try {
             const summary = (await redis.send('XPENDING', [stream, 'ingest'])) as unknown[];
             assert.equal(Number(summary[0]), 0);
         }
+        // Put a's warm lane behind three stealable lanes (more than the
+        // one-partition reader's old lookahead). Simulate elapsed Redis time
+        // without a sleep. A busy reader should not flip all four caches,
+        // but its own hot tail cannot keep jumping ahead of b's older work.
+        const neighbors = ['64', '128', '192'].flatMap((slot) => [slot, '', 'normal', slot]);
+        await append(...neighbors);
+        await redis.send('ZADD', [ready, '0', '1', '0', '2', '0', '3']);
+        assert.equal(await ack('b', await claim('b')), 1);
+        await append(...neighbors, '0', '', 'normal', 'warm');
+        await redis.send('HSET', [`${current}:meta`, 'turn', '0']);
+        await redis.send('ZADD', [ready, '1', '1', '1', '2', '1', '3', '2', '0']);
+        const warm = await claim('a', 1, 1);
+        assert.deepEqual(warm[3].slice(0, 2), ['0', 0]);
+        await append('0', '', 'normal', 'hot');
+        assert.equal(await ack('a', warm), 1);
+        const overdue = await claim('a', 1, 1);
+        assert.deepEqual(overdue[3].slice(0, 2), ['1', 1]);
+        assert.equal(await ack('a', overdue), 1);
+        assert.equal(await ack('b', await claim('b', 2, 2)), 1);
+        assert.equal(await ack('a', await claim('a')), 1);
         assert.equal(await command('resize', '2', '1'), 3);
         assert.equal(await read('a'), -1);
         assert.equal(await redis.send('EXISTS', [current, sibling]), 0);
@@ -505,7 +529,15 @@ try {
     } finally {
         await subscriber.unsubscribe().catch(() => {});
         subscriber.close();
-        const streams = [old, `${root}:p:1:1`, current, sibling, `${root}:p:3:0`];
+        const streams = [
+            old,
+            `${root}:p:1:1`,
+            current,
+            sibling,
+            `${root}:p:2:2`,
+            `${root}:p:2:3`,
+            `${root}:p:3:0`,
+        ];
         await redis.send('DEL', [
             root,
             receipt,

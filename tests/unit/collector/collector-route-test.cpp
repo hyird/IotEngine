@@ -145,9 +145,9 @@ ruvia::task<void> verifySamplePublication(const ruvia::redis_executor& redis, co
     CollectorSampleProcessor collector(redis, identity, worker, scope, [&](const auto& input, std::uint64_t epoch, std::string_view) {
         failed.emplace_back(input.acquisitionId, epoch);
     });
-    service::message::ParsedDeviceMessage sample{ .acquisitionId = "replay", .messageId = "replay", .deviceId = "sensor", .protocol = "MQTT", .valuesJson = R"({"values":{}})" };
-    (void)co_await collector.append(sample, true);
-    (void)co_await collector.append(sample, true);
+    ProtocolAction sample{ .publicationToken = 1, .parsed = { .acquisitionId = "replay", .messageId = "replay", .deviceId = "sensor", .protocol = "MQTT", .valuesJson = R"({"values":{}})" } };
+    co_await collector.append({ &sample, 1 });
+    co_await collector.append({ &sample, 1 });
     require((co_await field(redis, service::message::telemetry::kJournal, "entries")) == "1", "replayed MQTT sample entered telemetry twice");
     const auto poll = [](std::string id) {
         ProtocolAction action;
@@ -186,7 +186,7 @@ ruvia::task<void> verifySamplePublication(const ruvia::redis_executor& redis, co
         next = poll("poll-" + std::to_string(++accepted));
     }
     const bool retained = next.parsed.acquisitionId == "poll-" + std::to_string(accepted);
-    (void)co_await collector.append(next.parsed, false);
+    co_await collector.append({ &next, 1 });
     require(!crossedEpoch && replacement.parsed.acquisitionId == "replacement", "an old poll window absorbed a new session epoch");
     require(accepted >= 2 && accepted < 1024 && retained, "poll window blocked the first successor, failed to apply backpressure or consumed a rejected sample");
 
@@ -208,6 +208,17 @@ ruvia::task<void> verifySamplePublication(const ruvia::redis_executor& redis, co
         require(record.find(service::infra::redis::packFields(marker)) != std::string_view::npos, "poll journal order changed across a batch boundary");
     }
 
+    // 一次解码跨过批次上限；绑定不生成样本，重复 QoS 投递不增加日志条数。
+    std::vector<ProtocolAction> reports;
+    for (unsigned index = 0; index < 257; ++index) {
+        auto& report = reports.emplace_back(sample);
+        report.parsed.messageId = report.parsed.acquisitionId = "report-" + std::to_string(index);
+        reports.push_back({ .kind = ProtocolActionKind::BindDevice });
+    }
+    co_await collector.append(reports);
+    co_await collector.append(reports);
+    require((co_await field(redis, kJournal, "entries")) == std::to_string(accepted + 260), "multi-device publication lost a tail, persisted a binding or duplicated a retry");
+
     (void)co_await command(redis, { "RENAME", kJournal, "saved-poll-journal" });
     (void)co_await redis.set(kJournal, "wrong-type");
     auto first = poll("failed-1");
@@ -220,7 +231,7 @@ ruvia::task<void> verifySamplePublication(const ruvia::redis_executor& redis, co
     const bool resumed = collector.trySubmitPoll(recovered, 8);
     co_await collector.flushPolls("gateway");
     co_await scope.join();
-    require(resumed && failed.size() == 2 && (co_await field(redis, kJournal, "entries")) == std::to_string(accepted + 4), "drain or publication failure stranded the replacement session");
+    require(resumed && failed.size() == 2 && (co_await field(redis, kJournal, "entries")) == std::to_string(accepted + 261), "drain or publication failure stranded the replacement session");
 }
 
 ruvia::task<void> verifyReadLease(const ruvia::redis_executor& redis, const ruvia::worker_ref& worker) {
@@ -629,41 +640,44 @@ ruvia::task<void> verifyOwnershipDeadlines(const ruvia::redis_executor& redis, c
     const auto foreignKey = service::message::collector::linkOwnerKey("ownership-foreign");
     (void)co_await command(redis, { "SET", foreignKey, "retiring-process", "PX", "1000" });
     std::map<std::string, ownership::LinkLease, std::less<>> leases;
-    const auto initial = co_await ownership::retain(redis, desired, kInstanceId, leases);
-    require(initial.snapshot.links.size() == 1 && initial.snapshot.devices.size() == 1 && initial.snapshot.devices.front().id == "owned-device" && initial.ownershipChanged, "link ownership did not filter the foreign link and its devices");
+    const auto snapshot = makeRuntimeSnapshot(std::move(desired));
+    const auto initial = co_await ownership::retain(redis, snapshot, kInstanceId, leases);
+    require(initial.snapshot->links.size() == 1 && initial.snapshot->devices.size() == 1 && initial.snapshot->devices.front().id == "owned-device" && initial.ownershipChanged, "link ownership did not filter the foreign link and its devices");
     require(initial.nextLeaseWait && initial.nextLeaseWait->count() > 0 && *initial.nextLeaseWait <= std::chrono::milliseconds(1000), "foreign link takeover was not scheduled at its actual Redis deadline");
     const auto foreignDeadline = leases.at("ownership-foreign").nextAttempt;
     (void)co_await command(redis, { "PEXPIRE", ownedKey, "9000" });
-    const auto unchanged = co_await ownership::retain(redis, desired, kInstanceId, leases);
+    const auto unchanged = co_await ownership::retain(redis, snapshot, kInstanceId, leases, initial.snapshot);
     require(!unchanged.ownershipChanged && leases.at("ownership-foreign").nextAttempt == foreignDeadline && integer(co_await command(redis, { "PTTL", ownedKey })) <= 9000, "a pre-deadline ownership check renewed or re-probed an unrelated link");
     (void)co_await ruvia::sleep_for(worker, *initial.nextLeaseWait + std::chrono::milliseconds(40));
-    const auto acquired = co_await ownership::retain(redis, desired, kInstanceId, leases);
-    require(acquired.snapshot.links.size() == 2 && acquired.snapshot.devices.size() == 2 && acquired.ownershipChanged && acquired.nextLeaseWait && *acquired.nextLeaseWait <= std::chrono::seconds(5), "the expired foreign process link was not acquired on its actual deadline");
+    const auto acquired = co_await ownership::retain(redis, snapshot, kInstanceId, leases, unchanged.snapshot);
+    require(acquired.snapshot->links.size() == 2 && acquired.snapshot->devices.size() == 2 && acquired.ownershipChanged && acquired.nextLeaseWait && *acquired.nextLeaseWait <= std::chrono::seconds(5), "the expired foreign process link was not acquired on its actual deadline");
     const auto newOwner = co_await command(redis, { "GET", foreignKey });
     require(newOwner.string() == kInstanceId, "takeover did not persist the new process owner");
-    const auto removed = co_await ownership::retain(redis, RuntimeSnapshot{}, kInstanceId, leases);
-    require(removed.snapshot.links.empty() && !removed.nextLeaseWait && leases.empty() && removed.ownershipChanged, "an empty configuration retained an ownership wake deadline");
+    const auto removed = co_await ownership::retain(redis, makeRuntimeSnapshot({}), kInstanceId, leases);
+    require(removed.snapshot->links.empty() && !removed.nextLeaseWait && leases.empty() && removed.ownershipChanged, "an empty configuration retained an ownership wake deadline");
     (void)co_await command(redis, { "DEL", ownedKey, foreignKey });
 
     RuntimeSnapshot persistent;
     persistent.links.push_back({ .id = "ownership-foreign", .protocol = "Modbus" });
     (void)co_await command(redis, { "SET", foreignKey, "permanent-owner" });
-    const auto permanent = co_await ownership::retain(redis, persistent, kInstanceId, leases);
-    require(permanent.snapshot.links.empty() && !permanent.nextLeaseWait, "a foreign non-expiring lease produced a negative or busy-loop deadline");
+    const auto permanent = co_await ownership::retain(redis, makeRuntimeSnapshot(persistent), kInstanceId, leases);
+    require(permanent.snapshot->links.empty() && !permanent.nextLeaseWait, "a foreign non-expiring lease produced a negative or busy-loop deadline");
     (void)co_await command(redis, { "DEL", foreignKey });
     leases.clear();
     (void)co_await command(redis, { "HSET", foreignKey, "invalid", "type" });
+    persistent.links.insert(persistent.links.begin(), LinkDefinition{ .id = "ownership-owned", .protocol = "Modbus" });
+    const auto retrySnapshot = makeRuntimeSnapshot(std::move(persistent));
     bool rejected = false;
     try {
-        (void)co_await ownership::retain(redis, persistent, kInstanceId, leases);
+        (void)co_await ownership::retain(redis, retrySnapshot, kInstanceId, leases);
     } catch (const std::exception&) {
         rejected = true;
     }
-    require(rejected, "an invalid ownership storage type was silently accepted");
+    require(rejected && integer(co_await command(redis, { "EXISTS", ownedKey })) == 0, "a bad lease key partially granted the batch");
     (void)co_await command(redis, { "DEL", foreignKey });
-    const auto retried = co_await ownership::retain(redis, persistent, kInstanceId, leases);
-    require(retried.snapshot.links.size() == 1 && retried.nextLeaseWait, "failed ownership acquisition poisoned the next recovery attempt");
-    (void)co_await command(redis, { "DEL", foreignKey });
+    const auto retried = co_await ownership::retain(redis, retrySnapshot, kInstanceId, leases);
+    require(retried.snapshot->links.size() == 2 && retried.nextLeaseWait, "failed ownership acquisition poisoned the next recovery attempt");
+    (void)co_await command(redis, { "DEL", ownedKey, foreignKey });
 }
 
 ruvia::task<void> subscribeSharedChannels(ruvia::redis_subscription& subscription, const std::array<std::string, 3>& channels) {

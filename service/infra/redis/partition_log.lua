@@ -150,9 +150,25 @@ if op == 'claim' then
         redis.call('HDEL',root,'previous','old_width')
         v, q = version, queue(version)
     end
-    local due = redis.call('ZRANGE',q,0,2*parallel,'WITHSCORES')
+    -- There is at most one member per partition (256 total). A short prefix
+    -- of other readers' young partitions can hide the entire local window.
+    local due = redis.call('ZRANGE',q,0,-1,'WITHSCORES')
     local budget, claimed, replay = 4194304, 0, false
     local result, token, deadline, overflow
+    -- Only look ahead when about to steal. Keep working locally if the
+    -- foreign work arrived during our last turn. Once it survives that
+    -- turn it wins in FIFO order, even against a continuously hot owner.
+    -- Never look past a due PEL or wait for a local partition to appear.
+    local turn
+    local function localTurn(first)
+        for j=first,#due,2 do
+            if tonumber(due[j+1]) > now then break end
+            local state = redis.call('HMGET',stream(v,due[j])..':meta','lease','owner','turn')
+            if state[1] then break end
+            if state[2] == worker then return tonumber(state[3]) or now end
+        end
+        return now
+    end
     for i=1,#due,2 do
         local p, score = due[i], tonumber(due[i+1])
         if score > now then
@@ -165,12 +181,18 @@ if op == 'claim' then
         end
         local key = stream(v,p)
         local meta = key..':meta'
-        local state = redis.call('HMGET',meta,'largest','lease','owner')
+        local state = redis.call('HMGET',meta,'largest','lease','owner','turn')
         local largest, pending, owner = tonumber(state[1]), state[2], state[3]
-        -- Preserve locality briefly, never indefinitely. Older work outranks
-        -- requeued hot partitions. An expired lease is immediately stealable.
-        if not pending and owner and owner ~= worker and score+affinity > now then
+        local foreign = not pending and owner and owner ~= worker
+        if not pending and owner == worker then
+            turn = turn or tonumber(state[4])
+        elseif foreign and score+affinity <= now then
+            turn = turn or localTurn(i+2)
+        end
+        if foreign and score+affinity > now then
             deadline = math.min(deadline or (score+affinity),score+affinity)
+        elseif foreign and score > turn and redis.call('PUBSUB','NUMSUB',guard..':'..owner)[2] > 0 then
+            overflow = true
         else
             -- A retry owns its original PEL alone, even if this reader has a
             -- smaller window. A poison partition cannot pin healthy siblings.
@@ -195,7 +217,7 @@ if op == 'claim' then
             end
             -- Retain exactly the IDs delivered by XREADGROUP. ACK needs neither
             -- another scan of the PEL nor a round trip carrying the IDs back.
-            redis.call('HSET',meta,'lease',token..':'..worker,'batch',cmsgpack.pack({ids,bytes}))
+            redis.call('HSET',meta,'lease',token..':'..worker,'turn',math.ceil(now),'batch',cmsgpack.pack({ids,bytes}))
             redis.call('ZADD',q,now+lease,p)
             replay = pending ~= false
             result[#result+1] = {p,(replay or owner ~= worker) and 1 or 0,rows}
@@ -205,7 +227,8 @@ if op == 'claim' then
         end
     end
     if not result then
-        redis.call('ZADD',idle,now,worker)
+        -- A watchdog or a lease timeout is not a new place in the wake queue.
+        redis.call('ZADD',idle,'NX',now,worker)
         return deadline and math.max(1,math.ceil(deadline-now)) or -1
     end
     redis.call('HINCRBY',root,replay and 'replays' or 'pending',claimed)
