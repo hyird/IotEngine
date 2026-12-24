@@ -96,10 +96,17 @@ let child: Subprocess<'ignore', 'pipe', 'pipe'> | undefined;
 let output: Promise<string> | undefined;
 let locked = false;
 try {
-    // Hold the first projection read. No second projection or traffic before readiness.
+    // The projection retains its link read lock while reading devices in the same
+    // snapshot. TimescaleDB's size checks can wait on either table independently.
     await coordinator`BEGIN`;
     locked = true;
-    await coordinator`LOCK TABLE link IN ACCESS EXCLUSIVE MODE`;
+    await coordinator`LOCK TABLE device IN ACCESS EXCLUSIVE MODE`;
+    const projections = () => coordinator`
+        SELECT d.pid FROM pg_locks d JOIN pg_locks l USING (pid, database, locktype, mode)
+        WHERE locktype='relation' AND mode='AccessShareLock'
+          AND l.relation='link'::regclass AND l.granted
+          AND d.relation='device'::regclass AND NOT d.granted
+          AND pg_backend_pid()=ANY(pg_blocking_pids(d.pid))`;
     child = Bun.spawn([executable], { cwd: fixtureDirectory, stdout: 'pipe', stderr: 'pipe' });
     output = Promise.all([
         new Response(child.stdout).text(),
@@ -108,12 +115,7 @@ try {
     const deadline = Date.now() + 20000;
     for (;;) {
         if (child.exitCode !== null) throw new Error(`startup process exited: ${await output}`);
-        const [waiting] = await coordinator`
-            SELECT count(*)::int AS count FROM pg_locks
-            WHERE locktype='relation' AND NOT granted AND relation='link'::regclass
-              AND database=(SELECT oid FROM pg_database WHERE datname=current_database())`;
-        assert(waiting.count <= 1, 'multiple Workers started a configuration projection');
-        if (waiting.count === 1) break;
+        if ((await projections()).length) break;
         assert(Date.now() < deadline, 'startup did not reach the configuration projection');
         await Bun.sleep(25);
     }
@@ -122,6 +124,7 @@ try {
     }).catch(() => undefined);
     assert.notEqual(premature?.status, 200, 'readers became ready before configuration projection');
     await premature?.body?.cancel();
+    assert.equal((await projections()).length, 1, 'expected exactly one startup projection');
     await coordinator`COMMIT`;
     locked = false;
     for (;;) {
