@@ -201,6 +201,9 @@ ruvia::task<void> OutboxProcessor::publish(ruvia::web_worker_context& context, B
         try {
             co_await publishEvent(context, row, published.claimId);
         } catch (const std::exception& error) {
+            if (!context.worker().accepting()) {
+                throw;
+            }
             failure.emplace(error.what());
         }
         const auto id = row.at("id").raw_text().value();
@@ -255,7 +258,7 @@ void OutboxProcessor::updateAgeAlert() {
 ruvia::task<std::optional<OutboxProcessor::Clock::time_point>> OutboxProcessor::checkOffline(ruvia::web_worker_context& context, ruvia::stop_token stop) {
     while (!stop.stop_requested()) {
         const auto deadline = co_await alert::OfflineMonitor::nextDeadline(context);
-        if (!deadline) {
+        if (!deadline || stop.stop_requested()) {
             co_return std::nullopt;
         }
         const auto delay = *deadline - message::utcNowMilliseconds();

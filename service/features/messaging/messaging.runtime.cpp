@@ -185,7 +185,10 @@ ruvia::task<void> OutboxRuntime::deliver(ruvia::web_worker_context& context, Sch
         Acknowledgements published;
         bool failed = false;
         for (;;) {
-            // 断线或停机后只结算已执行的动作，不再领取新批次。
+            // 只断开 LISTEN 时连接池仍可结算；Worker 关闭后由下次启动恢复未提交的动作。
+            if (!context.worker().accepting()) {
+                co_return;
+            }
             const bool admit = !failed && !stop.stop_requested();
             if (!admit && published.empty()) {
                 break;
@@ -212,6 +215,9 @@ ruvia::task<void> OutboxRuntime::deliver(ruvia::web_worker_context& context, Sch
                     schedule.sample();
                 }
             } catch (const std::exception& error) {
+                if (infra::workerCancelled(context, error)) {
+                    co_return;
+                }
                 observability_.incrementCounter("iot_engine_outbox_dispatch_failures_total");
                 LOG_ERROR << "outbox dispatch failed: " << error.what();
                 failed = true;
@@ -237,6 +243,9 @@ ruvia::task<void> OutboxRuntime::relay(ruvia::web_worker_context& context, Sched
         try {
             co_await refresh(context, changes);
         } catch (const std::exception& error) {
+            if (infra::workerCancelled(context, error)) {
+                co_return;
+            }
             LOG_WARN << "live change relay failed: " << error.what();
             for (const auto& [topic, ids] : changes.topics) {
                 schedule.changes.add(topic, ids ? message::live::joinIds(std::vector<std::string>(ids->begin(), ids->end())) : std::string{});
@@ -258,6 +267,9 @@ ruvia::task<void> OutboxRuntime::watchOffline(ruvia::web_worker_context& context
         try {
             deadline = co_await checkOffline(context, stop);
         } catch (const std::exception& error) {
+            if (infra::workerCancelled(context, error)) {
+                co_return;
+            }
             LOG_ERROR << "offline alert check failed: " << error.what();
             deadline = Clock::now() + kRetryDelay;
         }
@@ -274,6 +286,9 @@ ruvia::task<void> OutboxRuntime::maintain(ruvia::web_worker_context& context, Sc
                 co_await collectMetrics(context);
                 earliestSample = Clock::now() + std::chrono::milliseconds(250);
             } catch (const std::exception& error) {
+                if (infra::workerCancelled(context, error)) {
+                    co_return;
+                }
                 schedule.dirty = true;
                 observability_.incrementCounter("iot_engine_metrics_collection_failures_total");
                 LOG_ERROR << "metrics collection failed: " << error.what();
@@ -284,6 +299,9 @@ ruvia::task<void> OutboxRuntime::maintain(ruvia::web_worker_context& context, Sc
             try {
                 outboxCleanup = co_await cleanup(context);
             } catch (const std::exception& error) {
+                if (infra::workerCancelled(context, error)) {
+                    co_return;
+                }
                 observability_.incrementCounter("iot_engine_outbox_cleanup_failures_total");
                 LOG_ERROR << "outbox cleanup failed: " << error.what();
                 outboxCleanup = Clock::now() + std::chrono::seconds(1);

@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstddef>
+#include <exception>
 #include <functional>
 #include <future>
 #include <optional>
@@ -16,6 +17,12 @@
 #include <ruvia/web_worker.h>
 
 namespace service::infra {
+
+// 任务组停止不等于 Worker 停机。只有 Worker 已停准入且在途 I/O 确实被取消才算正常退出。
+[[nodiscard]] inline bool workerCancelled(const ruvia::web_worker_context& context, const std::exception& error) noexcept {
+    const auto* io = dynamic_cast<const std::system_error*>(&error);
+    return io && io->code() == std::errc::operation_canceled && !context.worker().accepting();
+}
 
 // Borrowed startup signal; the Worker callback owns its promise.
 class StartupSignal final {

@@ -5,6 +5,7 @@
 #include <exception>
 #include <functional>
 #include <iostream>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -634,12 +635,8 @@ ruvia::task<void> withRedis(ruvia::event_loop_ref loop, std::uint16_t port, ruvi
 
 // 单 Worker 上的归属方：测试决定何时提交、何时拒绝。
 struct Owner final {
-    explicit Owner(const ruvia::worker_ref& worker) : wake(worker) { buffer.open(wake, std::make_shared<service::telemetry::WriteDirectory>()); }
-
-    service::telemetry::Receipt submit() {
-        ParsedDeviceMessage sample;
-        sample.deviceId = kDevice;
-        return buffer.submit(std::span(&sample, 1));
+    explicit Owner(const ruvia::worker_ref& worker, std::shared_ptr<service::telemetry::WriteDirectory> directory = std::make_shared<service::telemetry::WriteDirectory>()) : wake(worker) {
+        buffer.open(wake, std::move(directory));
     }
 
     void settle(bool accepted) {
@@ -658,6 +655,13 @@ ruvia::task<void> count(std::size_t& confirmed) {
     co_return;
 }
 
+ruvia::task<void> submit(service::edge::gateway::CommitWindow& window, std::size_t& confirmed, std::string id = {}) {
+    std::optional<ParsedDeviceMessage> sample(std::in_place);
+    sample->deviceId = kDevice;
+    sample->acquisitionId = std::move(id);
+    co_await window.track(sample, count(confirmed));
+}
+
 // 回执经事件循环送达，让出一次即可观察结果。
 ruvia::task<void> drain(const ruvia::worker_ref& worker) {
     (void)co_await ruvia::sleep_for(worker, std::chrono::milliseconds(5));
@@ -669,11 +673,11 @@ ruvia::task<void> verifyCommitOrder(ruvia::event_loop_ref loop) {
     std::size_t confirmed = 0;
     std::size_t failures = 0;
     ruvia::task_group scope(worker);
-    service::edge::gateway::CommitWindow window(worker, scope, [&](std::string_view) {
+    service::edge::gateway::CommitWindow window(worker, scope, owner.buffer, [&](std::string_view) {
         ++failures;
     });
-    window.track(owner.submit(), count(confirmed));
-    window.track(owner.submit(), count(confirmed));
+    co_await submit(window, confirmed);
+    co_await submit(window, confirmed);
     co_await drain(worker);
     require(confirmed == 0 && failures == 0, "a sample was settled before its commit");
     owner.settle(true);
@@ -682,7 +686,8 @@ ruvia::task<void> verifyCommitOrder(ruvia::event_loop_ref loop) {
     owner.settle(false);
     co_await drain(worker);
     require(confirmed == 1 && failures == 1, "a rejected sample was confirmed or its failure was lost");
-    window.track({}, count(confirmed));
+    std::optional<ParsedDeviceMessage> empty;
+    co_await window.track(empty, count(confirmed));
     require(confirmed == 2, "a record without a sample was not confirmed immediately");
     scope.request_stop();
     co_await scope.join();
@@ -694,17 +699,69 @@ ruvia::task<void> verifyCommitFailureStopsSession(ruvia::event_loop_ref loop) {
     std::size_t confirmed = 0;
     std::size_t failures = 0;
     ruvia::task_group scope(worker);
-    service::edge::gateway::CommitWindow window(worker, scope, [&](std::string_view) {
+    service::edge::gateway::CommitWindow window(worker, scope, owner.buffer, [&](std::string_view) {
         ++failures;
         scope.request_stop();
     });
     for (int index = 0; index < 3; ++index) {
-        window.track(owner.submit(), count(confirmed));
+        co_await submit(window, confirmed);
     }
     owner.settle(false);
     owner.settle(true);
     co_await scope.join();
     require(confirmed == 0 && failures == 1, "samples were confirmed after an earlier commit failure");
+}
+
+ruvia::task<void> verifyHandoff(ruvia::event_loop_ref loop) {
+    const auto& worker = loop.worker();
+    auto directory = std::make_shared<service::telemetry::WriteDirectory>();
+    Owner previous(worker, directory);
+    Owner current(worker, directory);
+    require(previous.buffer.claim(std::string(kDevice)), "initial ownership failed");
+    ruvia::task_group scope(worker);
+    service::edge::gateway::CommitWindow window(worker, scope, current.buffer, [&](std::string_view) {
+        scope.request_stop();
+    });
+    std::size_t confirmed = 0;
+    co_await submit(window, confirmed, "first");
+    require(co_await previous.wake.wait({ .timeout_ = std::chrono::seconds(1) }) == ruvia::wait_status::value, "handoff did not reach the previous owner");
+    ruvia::task_group reader(worker);
+    reader.spawn(submit(window, confirmed, "second"));
+    require(current.buffer.backlog().samples == 0 && confirmed == 0, "handoff bypassed the old writer");
+    previous.buffer.retireReady([](const std::string&) {
+    });
+    co_await reader.join();
+    auto batch = current.buffer.take(2);
+    require(batch.size() == 2 && batch[0].sample.acquisitionId == "first" && batch[1].sample.acquisitionId == "second", "handoff reordered samples");
+    require(confirmed == 0, "handoff acknowledged before commit");
+    for (auto& delivery : batch) {
+        delivery.settle(true);
+    }
+    current.buffer.release();
+    co_await scope.join();
+    require(confirmed == 2, "handoff lost a confirmation");
+}
+
+ruvia::task<void> verifyCancelledHandoff(ruvia::event_loop_ref loop) {
+    const auto& worker = loop.worker();
+    auto directory = std::make_shared<service::telemetry::WriteDirectory>();
+    Owner previous(worker, directory);
+    Owner current(worker, directory);
+    require(previous.buffer.claim(std::string(kDevice)), "initial ownership failed");
+    ruvia::task_group scope(worker);
+    std::size_t confirmed = 0;
+    std::size_t failures = 0;
+    service::edge::gateway::CommitWindow window(worker, scope, current.buffer, [&](std::string_view) {
+        ++failures;
+    });
+    co_await submit(window, confirmed);
+    require(co_await previous.wake.wait({ .timeout_ = std::chrono::seconds(1) }) == ruvia::wait_status::value, "handoff did not start");
+    scope.request_stop();
+    previous.buffer.retireReady([](const std::string&) {
+    });
+    co_await scope.join();
+    require(!confirmed && !failures && !current.buffer.backlog().samples, "a cancelled connection submitted or acknowledged a sample");
+    require(previous.buffer.claim(std::string(kDevice)), "a cancelled connection took ownership");
 }
 
 ruvia::task<void> verifyBackpressure(ruvia::event_loop_ref loop) {
@@ -713,11 +770,11 @@ ruvia::task<void> verifyBackpressure(ruvia::event_loop_ref loop) {
     Owner owner(worker);
     std::size_t confirmed = 0;
     ruvia::task_group scope(worker);
-    CommitWindow window(worker, scope, [](std::string_view) {
+    CommitWindow window(worker, scope, owner.buffer, [](std::string_view) {
     });
     for (std::size_t index = 0; index < CommitWindow::kCapacity; ++index) {
         co_await window.available({});
-        window.track(owner.submit(), count(confirmed));
+        co_await submit(window, confirmed);
     }
     ruvia::task_group reader(worker);
     bool resumed = false;
@@ -732,7 +789,7 @@ ruvia::task<void> verifyBackpressure(ruvia::event_loop_ref loop) {
     co_await reader.join();
     require(resumed && confirmed == 1, "reading did not resume after a commit");
 
-    window.track(owner.submit(), count(confirmed));
+    co_await submit(window, confirmed);
     scope.request_stop();
     co_await window.available({});
     co_await scope.join();
@@ -751,6 +808,8 @@ int main() {
         testUploadAssembly();
         runOnWorker(verifyCommitOrder);
         runOnWorker(verifyCommitFailureStopsSession);
+        runOnWorker(verifyHandoff);
+        runOnWorker(verifyCancelledHandoff);
         runOnWorker(verifyBackpressure);
         if (std::string_view(IOT_TEST_REDIS_SERVER).empty()) {
             std::cerr << "edge telemetry test skipped: redis-server is not installed\n";

@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <functional>
+#include <optional>
 #include <string_view>
 
 #include <ruvia/stop_token.h>
@@ -21,21 +22,24 @@ class CommitWindow final {
     static constexpr std::size_t kCapacity = 256;
 
     // 任一样本提交失败时调用一次 failed，之后不再确认任何样本。
-    CommitWindow(const ruvia::worker_ref& worker, ruvia::task_group& scope, std::function<void(std::string_view)> failed);
+    CommitWindow(const ruvia::worker_ref& worker, ruvia::task_group& scope, telemetry::Buffer& buffer, std::function<void(std::string_view)> failed);
 
-    // 提交后才执行 confirm；提交失败或会话停止时直接丢弃它。
-    void track(telemetry::Receipt receipt, ruvia::task<void> confirm);
+    // 仅前一条样本仍在交接时暂停准入。提交后才执行 confirm，失败或会话停止时丢弃。
+    [[nodiscard]] ruvia::task<void> track(std::optional<message::ParsedDeviceMessage>& sample, ruvia::task<void> confirm);
 
     // 在途样本低于上限或 stop 请求后返回。
     [[nodiscard]] ruvia::task<void> available(ruvia::stop_token stop);
 
   private:
-    ruvia::task<void> settle(telemetry::Receipt receipt, ruvia::task<void> confirm);
+    ruvia::task<void> handoff(message::ParsedDeviceMessage sample);
+    ruvia::task<void> settle(ruvia::task<void> committed, ruvia::task<void> confirm);
 
     ruvia::task_group& scope_;
+    telemetry::Buffer& buffer_;
     const std::function<void(std::string_view)> failed_;
     infra::WakeLatch released_;
     std::size_t pending_{};
+    bool handingOff_{};
 };
 
 } // namespace service::edge::gateway

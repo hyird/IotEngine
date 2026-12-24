@@ -22,6 +22,7 @@
 #include "service/features/open_access/webhook.transport.h"
 #include "service/features/telemetry/latest/latest.processor.h"
 #include "service/infra/logging/log.h"
+#include "service/infra/worker/task_group.h"
 #include "service/infra/worker/uuid_v7.h"
 
 namespace service::access::delivery {
@@ -114,10 +115,11 @@ ruvia::task<void> dispatch(ruvia::web_worker_context& context, infra::WakeLatch&
                     (void)co_await wake.wait({ .timeout_ = std::chrono::ceil<std::chrono::milliseconds>(remaining), .stop_token_ = lifetime.token() });
                 }
             } catch (const std::exception& error) {
-                if (!stop.stop_requested()) {
-                    LOG_WARN << "open access delivery failed: " << error.what();
-                    failed = true;
+                if (infra::workerCancelled(context, error)) {
+                    break;
                 }
+                LOG_WARN << "open access delivery failed: " << error.what();
+                failed = !stop.stop_requested();
             }
             // 写入失败保留原结果和日志 ID；不重发已经收到成功回执的网络请求。
             if (failed) {
@@ -129,14 +131,18 @@ ruvia::task<void> dispatch(ruvia::web_worker_context& context, infra::WakeLatch&
     }
     sends.request_stop();
     co_await sends.join();
-    try {
-        collectCompleted(context, active, completed);
-        if (!completed.empty()) {
-            (void)co_await advance(context, active, completed, nullptr);
+    // LISTEN 断线仍可结算。Worker 停机时不再使用已取消的连接池，重启按原事件 ID 恢复。
+    if (context.worker().accepting()) {
+        try {
+            collectCompleted(context, active, completed);
+            if (!completed.empty()) {
+                (void)co_await advance(context, active, completed, nullptr);
+            }
+        } catch (const std::exception& error) {
+            if (!infra::workerCancelled(context, error)) {
+                LOG_WARN << "open access delivery settlement interrupted: " << error.what();
+            }
         }
-    } catch (const std::exception& error) {
-        // LISTEN 断开时连接池也可能不可用；未提交的目标随原事件 ID 在重新监听后恢复。
-        LOG_WARN << "open access delivery settlement interrupted: " << error.what();
     }
     if (failure) {
         std::rethrow_exception(failure);

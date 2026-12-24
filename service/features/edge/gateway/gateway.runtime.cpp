@@ -25,7 +25,7 @@ void GatewayRuntime::InFlight::clear() noexcept {
 
 GatewayRuntime::LiveSession::LiveSession(ruvia::upgraded_context& connection, ruvia::websocket& peer, GatewayProtocol::Session& state, const ConnectionIdentity& owner, ruvia::task_group& tasks)
     : context(connection), socket(peer), session(state), identity(owner), scope(tasks),
-      acquisition(owner.nodeId, owner.epoch), commits(connection.worker(), tasks, [this](std::string_view reason) {
+      acquisition(owner.nodeId, owner.epoch), commits(connection.worker(), tasks, connection.worker_state<telemetry::Buffer>(), [this](std::string_view reason) {
           if (running()) {
               LOG_ERROR << "edge telemetry commit failed: node=" << identity.nodeId << " error=" << reason;
           }
@@ -545,20 +545,9 @@ auto GatewayRuntime::handle(const std::shared_ptr<LiveSession>& live, const pb::
         acknowledge(*live, input);
         co_return;
     }
-    telemetry::Receipt receipt;
-    if (projected.sample) {
-        auto& buffer = c.worker_state<telemetry::Buffer>();
-        while (!buffer.claim(projected.sample->deviceId)) {
-            co_await buffer.waitForTurn(projected.sample->deviceId, live->scope.token());
-            if (!live->running()) {
-                co_return;
-            }
-        }
-        receipt = buffer.submit(std::span(&*projected.sample, 1));
-    }
     pb::Envelope reply;
     (void)GatewayProtocol::acknowledgePayload(session, input, reply, service::message::utcNowMilliseconds());
-    live->commits.track(std::move(receipt), confirm(live, std::move(projected.completedUpload), std::move(reply)));
+    co_await live->commits.track(projected.sample, confirm(live, std::move(projected.completedUpload), std::move(reply)));
 }
 
 auto GatewayRuntime::confirm(std::shared_ptr<LiveSession> live, std::string completedUpload, pb::Envelope reply) -> ruvia::task<void> {

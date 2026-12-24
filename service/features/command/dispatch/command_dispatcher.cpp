@@ -344,10 +344,16 @@ std::string_view CommandDispatcher::expiredState(bool claimPersisted) noexcept {
 ruvia::task<std::optional<std::chrono::milliseconds>> CommandDispatcher::dispatch(ruvia::web_worker_context& context, ruvia::stop_token stop) {
     const auto claim = claimCommandsQuery(db(context).repository<Operation>());
     const auto claimed = co_await claim.get_many<persistence::ClaimedCommand>();
+    if (stop.stop_requested()) {
+        co_return std::nullopt;
+    }
     if (!claimed.empty()) {
         const auto& identity = context.worker_state<std::optional<common::WorkerIdentity>>().value();
         auto& commands = *context.worker_state<std::shared_ptr<collector::Commands>>();
         const auto result = co_await detail::deliverClaimedCommands(redis(context), commands, identity.instanceId, claimed.rows());
+        if (!context.worker().accepting()) {
+            co_return std::nullopt;
+        }
         for (const auto node : result.wakeNodes) {
             edge::dispatch::notifyNode(context, node);
         }
@@ -362,14 +368,21 @@ ruvia::task<std::optional<std::chrono::milliseconds>> CommandDispatcher::dispatc
                 }
                 LOG_ERROR << "command dispatch settlement failed: " << error.what();
             }
-            (void)co_await ruvia::sleep_for(context.worker(), std::chrono::milliseconds(250), stop);
+            if (co_await ruvia::sleep_for(context.worker(), std::chrono::milliseconds(250), stop) != ruvia::sleep_status::elapsed) {
+                co_return std::nullopt;
+            }
         }
+    }
+    if (stop.stop_requested()) {
+        co_return std::nullopt;
     }
     auto delayQueryBuilder = dispatchDelayQuery(context);
     auto delay = co_await delayQueryBuilder.get_scalar<std::int64_t>();
-    if (delay && *delay <= 0) {
+    if (delay && *delay <= 0 && !stop.stop_requested()) {
         co_await expireOverdue(context);
-        delay = co_await delayQueryBuilder.get_scalar<std::int64_t>();
+        if (!stop.stop_requested()) {
+            delay = co_await delayQueryBuilder.get_scalar<std::int64_t>();
+        }
     }
     if (!delay) {
         co_return std::nullopt;
@@ -386,7 +399,8 @@ ruvia::task<void> CommandDispatcher::run(ruvia::web_worker_context& context, inf
 
     std::optional<std::chrono::steady_clock::time_point> dispatchAt;
     std::vector<message::CommandResult> results;
-    for (;;) {
+    // 组件单独停止时仍可排空回执；Worker 关闭后，已认领但未确认的命令由原截止时间收口。
+    while (!stop.stop_requested() || context.worker().accepting()) {
         if (results.empty()) {
             results = commands.takeResults();
         }
@@ -418,14 +432,17 @@ ruvia::task<void> CommandDispatcher::run(ruvia::web_worker_context& context, inf
             }
             continue;
         } catch (const std::exception& error) {
-            if (stop.stop_requested()) {
-                LOG_ERROR << "command shutdown settlement failed; unconfirmed claims will expire as UNKNOWN: " << error.what();
+            if (infra::workerCancelled(context, error)) {
                 break;
             }
             LOG_ERROR << "command processing failed: " << error.what();
+            if (stop.stop_requested()) {
+                break;
+            }
         }
-        (void)co_await ruvia::sleep_for(context.worker(), std::chrono::milliseconds(250), stop);
-        commands.notifyDispatch();
+        if (co_await ruvia::sleep_for(context.worker(), std::chrono::milliseconds(250), stop) == ruvia::sleep_status::elapsed) {
+            commands.notifyDispatch();
+        }
     }
     commands.unbindDispatch();
 }
