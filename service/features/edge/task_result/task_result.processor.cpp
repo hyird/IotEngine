@@ -22,6 +22,7 @@
 #include "service/common/command/command.port.h"
 #include "service/common/database/expression.h"
 #include "service/common/edge/edge.message.h"
+#include "service/common/edge/operations.port.h"
 #include "service/common/telemetry/parsed.message.h"
 #include "service/common/types/uuid.h"
 #include "service/common/vpn/vpn.message.h"
@@ -55,13 +56,6 @@ RUVIA_MODEL(
     RUVIA_REQUIRED_FIELD(downloadedBytes, std::uint64_t),
     RUVIA_REQUIRED_FIELD(totalBytes, std::uint64_t)
 );
-
-// A firmware task reached a terminal state: its image may expire in an hour.
-// The wakeup is recorded in this Worker's memory, so it cannot fail after the
-// commit; a restart recomputes every deadline anyway.
-void scheduleFirmwareCleanup(ruvia::upgraded_context& context) {
-    context.worker_state<gateway::FirmwareCleanupSignal>().request();
-}
 
 } // namespace
 
@@ -140,7 +134,7 @@ ruvia::task<void> TaskResultProjection::confirmFirmwareReboot(ruvia::upgraded_co
     auto recoveryBuilder = ruvia::db(context).template repository<service::edge_node::entities::EdgeFirmwareEntity>().update_builder("firmware");
     ruvia::pg_write_query_builder(recoveryBuilder.with("target", target).with("completed", completed.query()).set(service::edge_node::entities::EdgeFirmwareEntity::column<"version">().set(ruvia::db_expr::value(std::string_view(softwareVersion)).cast(ruvia::db_data_type::text)))).update_from_cte("completed").builder().where(service::edge_node::entities::EdgeFirmwareEntity::column<"id">("firmware").to_expr() == ruvia::db_expr::table_column("completed", "firmware_id"));
     if ((co_await recoveryBuilder.execute()).affected_rows() > 0) {
-        scheduleFirmwareCleanup(context);
+        context.worker_state<common::EdgeFirmwarePort>().scheduleFirmwareCleanup();
     }
 }
 
@@ -333,10 +327,8 @@ ruvia::task<void> TaskResultProjection::saveFirmwareResult(
     auto queryBuilder = ruvia::db(context).template repository<service::edge_node::entities::EdgeTaskEntity>().update_builder();
     queryBuilder.set(service::edge_node::entities::EdgeTaskEntity::column<"status">().set(std::string_view(status))).set(service::edge_node::entities::EdgeTaskEntity::column<"result">().set((ruvia::db_expr::value(std::string_view(json))).cast(ruvia::db_data_type::jsonb))).set(service::edge_node::entities::EdgeTaskEntity::column<"updated_at">().set_now()).set(service::edge_node::entities::EdgeTaskEntity::column<"completed_at">().set(ruvia::db_expr::case_when({ { (ruvia::db_expr::value(completed)).cast(ruvia::db_data_type::boolean), ruvia::db_expr::now() } }, ruvia::db_expr::null()))).where(ruvia::db_expr::column(service::edge_node::entities::EdgeTaskEntity::column<"id">().name()) == ruvia::db_expr::value(id).cast(ruvia::db_data_type::uuid)).and_where(ruvia::db_expr::column(service::edge_node::entities::EdgeTaskEntity::column<"node_id">().name()) == ruvia::db_expr::value(nodeId).cast(ruvia::db_data_type::uuid)).and_where(ruvia::db_expr::column(service::edge_node::entities::EdgeTaskEntity::column<"task_type">().name()) == ruvia::db_expr::value(std::string_view{ "firmware" })).and_where(service::edge_node::entities::EdgeTaskEntity::column<"status">().not_in({ "succeeded", "failed" }));
     const auto updated = co_await queryBuilder.execute();
-    if (updated.affected_rows() != 0) {
-        if (completed) {
-            scheduleFirmwareCleanup(context);
-        }
+    if (completed && updated.affected_rows() != 0) {
+        context.worker_state<common::EdgeFirmwarePort>().scheduleFirmwareCleanup();
     }
 }
 

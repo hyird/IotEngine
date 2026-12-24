@@ -26,6 +26,10 @@ class Directory;
 class SnapshotStore;
 } // namespace service::collector
 
+namespace service::edge::gateway {
+class FirmwareCleanupSignal;
+}
+
 namespace service::gb28181 {
 class Directory;
 }
@@ -49,6 +53,7 @@ struct WorkerLinks final {
     std::shared_ptr<collector::Directory> routes;
     std::shared_ptr<collector::SnapshotStore> snapshots;
     std::shared_ptr<collector::Commands> commands;
+    std::shared_ptr<edge::gateway::FirmwareCleanupSignal> firmware;
     std::shared_ptr<gb28181::Directory> gb;
     std::shared_ptr<std::vector<observability::RuntimeDiagnostics>> diagnostics;
 };

@@ -500,6 +500,7 @@ add_library(iot-engine-edge STATIC
     service/features/edge/control/control.processor.cpp
     service/features/edge/edge.protocol.cpp
     service/features/edge/gateway/commit_window.cpp
+    service/features/edge/gateway/firmware_cleanup.runtime.cpp
     service/features/edge/gateway/gateway.processor.cpp
     service/features/edge/gateway/gateway.protocol.cpp
     service/features/edge/gateway/gateway.runtime.cpp

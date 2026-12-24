@@ -1,20 +1,30 @@
 #include "service/features/edge/gateway/gateway.processor.h"
 
+#include <algorithm>
 #include <cstring>
 #include <fstream>
 #include <span>
+#include <stdexcept>
+#include <system_error>
 
+#include <ruvia/blocking_pool.h>
 #include <ruvia/crypto.h>
 #include <ruvia/db_installer.h>
+#include <ruvia/db_pg_query.h>
 #include <ruvia/db_pg_repository.h>
+#include <ruvia/db_query.h>
+#include <ruvia/db_repository.h>
 #include <ruvia/redis_executor.h>
+#include <ruvia/timeout_duration.h>
 
+#include "service/common/database/advisory_lock.h"
 #include "service/common/edge/edge.message.h"
 #include "service/common/live/live.message.h"
 #include "service/common/messaging/envelope.h"
 #include "service/common/types/uuid.h"
 #include "service/common/worker/identity.h"
 #include "service/features/edge/edge.config.h"
+#include "service/features/edge/gateway/gateway.entity.h"
 #include "service/features/edge/node_snapshot/node_snapshot.processor.h"
 #include "service/features/edge/projection/projection.processor.h"
 #include "service/features/edge/serial_debug/serial_debug.processor.h"
@@ -518,32 +528,104 @@ bool GatewayProcessor::managedFirmwareFile(const std::filesystem::path& path, co
         ruvia::uuid::try_parse(path.stem().string());
 }
 
-// Stored paths are resolved like the upload path that wrote them; an
-// unresolvable value is treated as unowned and never deleted.
-std::filesystem::path GatewayProcessor::storedFirmwarePath(const std::string& value) {
-    std::error_code error;
-    auto path = std::filesystem::absolute(std::filesystem::path(value), error);
-    if (error) {
-        return {};
+void FirmwareCleanup::schedule(std::chrono::milliseconds delay) {
+    if (!delay_ || delay < *delay_) {
+        delay_ = delay;
     }
-    return path.lexically_normal();
 }
 
-bool GatewayProcessor::firmwareDirectoryExists(const std::filesystem::path& directory) {
+bool FirmwareCleanup::expire(const std::string& storagePath, bool active, std::chrono::milliseconds age) {
     std::error_code error;
-    if (std::filesystem::exists(directory, error)) {
-        return true;
+    auto path = std::filesystem::absolute(std::filesystem::path(storagePath), error).lexically_normal();
+    if (error || !GatewayProcessor::managedFirmwareFile(path, directory_)) {
+        return false;
     }
-    if (error) {
-        throw std::filesystem::filesystem_error("inspect firmware directory", directory, error);
+    if (!active) {
+        if (age >= kFirmwareRetention && expired_.size() < kFirmwareCleanupBatch) {
+            expired_.push_back(std::move(path));
+            return true;
+        }
+        // 本批放不下的记录仍保护对应文件，提交后立即续批。
+        schedule(std::max(std::chrono::milliseconds::zero(), kFirmwareRetention - age));
     }
+    referenced_.insert(std::move(path));
     return false;
 }
 
-common::EdgeFirmwarePort firmwarePort() {
-    return common::EdgeFirmwarePort{
-        .scheduleFirmwareCleanup = &GatewayProcessor::requestFirmwareCleanup<ruvia::context>,
-    };
+std::optional<std::chrono::milliseconds> FirmwareCleanup::sweep() {
+    if (!std::filesystem::exists(directory_)) {
+        return delay_;
+    }
+    for (const auto& path : expired_) {
+        if (!referenced_.contains(path) && std::filesystem::is_regular_file(std::filesystem::symlink_status(path))) {
+            std::filesystem::remove(path);
+        }
+    }
+    if (delay_ == std::chrono::milliseconds::zero()) {
+        return delay_;
+    }
+    // 新上传使用独立 UUID。未登记的文件从最后写入算保留期，不碰暂存文件和链接。
+    const auto now = std::filesystem::file_time_type::clock::now();
+    std::size_t removed = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(directory_)) {
+        const auto& path = entry.path();
+        if (!GatewayProcessor::managedFirmwareFile(path, directory_) || referenced_.contains(path) ||
+            !std::filesystem::is_regular_file(entry.symlink_status())) {
+            continue;
+        }
+        const auto remaining = entry.last_write_time() + kFirmwareRetention - now;
+        if (remaining > decltype(remaining)::zero()) {
+            schedule(ruvia::ceil_milliseconds(remaining));
+        } else if (removed == kFirmwareCleanupBatch) {
+            return std::chrono::milliseconds::zero();
+        } else {
+            std::filesystem::remove(path);
+            ++removed;
+        }
+    }
+    return delay_;
+}
+
+ruvia::task<std::optional<std::chrono::milliseconds>> GatewayProcessor::cleanupFirmwares(
+    ruvia::web_worker_context& context,
+    const std::filesystem::path& directory
+) {
+    FirmwareCleanup cleanup(directory);
+    co_await db(context).in_transaction([&cleanup](ruvia::db_transaction& transaction) -> ruvia::task<void> {
+        // 上传和复用也在这把事务锁下登记任务，取锁后再读引用，不能使用锁前的快照。
+        co_await ruvia::pg_transaction(transaction).advisory_lock(message::lock::kFirmwareStorageClass, message::lock::kFirmwareStorageObject);
+        using Firmware = edge_node::entities::EdgeFirmwareEntity;
+        using Task = edge_node::entities::EdgeTaskEntity;
+        using Expr = ruvia::db_expr;
+        const auto id = Firmware::column<"id">("firmware").to_expr().cast(ruvia::db_data_type::text);
+        const auto active = ruvia::pg_expr::filter(Expr::count(Task::column<"id">("task").to_expr()), Task::column<"status">("task").not_in({ "succeeded", "failed" }));
+        const auto lastUse = (Expr::max)(Expr::coalesce({ Task::column<"completed_at">("task").to_expr(), Task::column<"updated_at">("task").to_expr(), Task::column<"created_at">("task").to_expr() }));
+        const auto age = epochMilliseconds(Expr::now() - Expr::greatest({ Firmware::column<"created_at">("firmware").to_expr(), lastUse }));
+        auto query = transaction.repository<Firmware>().query_builder("firmware");
+        query.select({ id.as("id"), Firmware::column<"storage_path">("firmware").select(), { "active_tasks", active }, { "age_ms", age } })
+            .join<Task>(ruvia::db_join_type::left, "task", (Task::column<"task_type">("task") == "firmware") && (ruvia::pg_expr::json_get_text(Task::column<"request">("task").to_expr(), "firmware_id") == id))
+            .group_by({ Firmware::column<"id">("firmware").to_expr() });
+        const auto rows = co_await query.get_many<persistence::FirmwareCleanupSchedule>();
+        std::vector<std::string_view> expired;
+        for (const auto& row : rows) {
+            if (cleanup.expire(row.get<"storage_path">(), row.get<"active_tasks">() != 0, std::chrono::milliseconds(row.get<"age_ms">()))) {
+                expired.push_back(row.get<"id">());
+            }
+        }
+        if (!expired.empty()) {
+            auto removal = transaction.repository<Firmware>().delete_builder();
+            removal.where(Firmware::column<"id">().in(expired));
+            (void)co_await removal.execute();
+        }
+    });
+    co_return (co_await ruvia::run_blocking_joined(
+                   context.worker(),
+                   [cleanup = std::move(cleanup)]() mutable {
+                       return cleanup.sweep();
+                   },
+                   { .stop_token_ = context.stop_token() }
+               ))
+        .take_value();
 }
 
 } // namespace service::edge::gateway

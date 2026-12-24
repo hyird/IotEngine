@@ -28,7 +28,7 @@
 #include "service/features/collector/state/state.processor.h"
 #include "service/features/command/command.runtime.h"
 #include "service/features/configuration/configuration.runtime.h"
-#include "service/features/edge/gateway/gateway.runtime.h"
+#include "service/features/edge/gateway/firmware_cleanup.runtime.h"
 #include "service/features/edge/session/session.runtime.h"
 #include "service/features/gb28181/gb28181.runtime.h"
 #include "service/features/ingest/ingest.processor.h"
@@ -129,7 +129,7 @@ struct WorkerComponents final {
     access::AccessDeliveryRuntime openDeliveries;
     telemetry::TelemetryRuntime telemetry{ diagnostics };
     edge::SessionDispatchRuntime sessionDispatcherRuntime;
-    edge::gateway::FirmwareCleanupRuntime firmwareCleanup;
+    std::optional<edge::gateway::FirmwareCleanupRuntime> firmwareCleanup;
     vpn::VpnHubRuntime vpnHubRuntime;
     std::optional<gb28181::GbProjectionRuntime> gbProjection;
     DeviceIntake intake;
@@ -139,9 +139,10 @@ struct WorkerComponents final {
         : diagnostics(links.diagnostics->at(index)),
           vpnHub(std::make_shared<vpn::VpnHubProcessor>(vpnConfig.hub, instanceId, channels, vpnConfig.enabled)),
           liveChanges(liveHub),
-          sessionDispatcherRuntime(index == 0), firmwareCleanup(edgeConfig.firmwareDirectory), vpnHubRuntime(*vpnHub), intake{ links, gbConfig, {} } {
+          sessionDispatcherRuntime(index == 0), vpnHubRuntime(*vpnHub), intake{ links, gbConfig, {} } {
         if (index == 0) {
             configReconciler.emplace();
+            firmwareCleanup.emplace(edgeConfig.firmwareDirectory, *links.firmware);
             gbProjection.emplace();
             outboxRuntime.emplace(diagnostics, process.database, [this, commands = links.commands](std::string_view name) {
                 namespace topic = message::live::topic;
@@ -198,6 +199,7 @@ void registerWorkerLifecycle(WorkerComponents& components, ruvia::web_worker_ref
     if (components.outboxRuntime) {
         lifecycle.addRuntime(notifications, *components.outboxRuntime, worker, { "live-queries" });
         lifecycle.addRuntime("config-reconciler", *components.configReconciler, worker, { notifications });
+        lifecycle.addRuntime("firmware-cleanup", *components.firmwareCleanup, worker, { notifications });
     }
     if (components.commandProcessing) {
         lifecycle.addRuntime("command-results", *components.commandProcessing, worker, { notifications });
@@ -205,7 +207,6 @@ void registerWorkerLifecycle(WorkerComponents& components, ruvia::web_worker_ref
     lifecycle.addRuntime("open-access-delivery", components.openDeliveries, worker, { "live-queries" });
     lifecycle.addRuntime("telemetry", components.telemetry, worker, { notifications, "open-access-delivery" });
     lifecycle.addRuntime("edge-dispatcher", components.sessionDispatcherRuntime, worker, { "live-queries", "telemetry" });
-    lifecycle.addRuntime("firmware-cleanup", components.firmwareCleanup, worker, { notifications });
     lifecycle.addRuntime("vpn", components.vpnHubRuntime, worker, { "live-queries" });
     std::vector<std::string> dependencies{ "telemetry" };
     if (components.gbProjection) {

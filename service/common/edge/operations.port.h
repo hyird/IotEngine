@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <string>
 #include <string_view>
 
@@ -37,10 +38,10 @@ struct EdgeTerminalPort final {
 };
 
 struct EdgeFirmwarePort final {
-    ruvia::task<void> (*scheduleFirmwareCleanup)(ruvia::context&){};
+    std::function<void()> scheduleFirmwareCleanup;
 
     [[nodiscard]] explicit operator bool() const noexcept {
-        return scheduleFirmwareCleanup;
+        return static_cast<bool>(scheduleFirmwareCleanup);
     }
 };
 

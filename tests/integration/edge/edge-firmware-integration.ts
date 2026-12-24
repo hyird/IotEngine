@@ -249,11 +249,6 @@ try {
     await until(async () => commands.length === 9, 'Firmware commands not delivered');
     socket.close();
     socket = undefined;
-    await db`UPDATE edge_firmware SET created_at=now()-interval '2 hours' WHERE created_by=${admin}`;
-    await db`UPDATE edge_task SET status='succeeded',completed_at=now()-interval '2 hours',updated_at=now()-interval '2 hours' WHERE node_id=${node}`;
-    await db`UPDATE edge_task SET completed_at=now() WHERE node_id=${node} AND request->>'firmware_id'=${recentRecord.id}`;
-    await db`UPDATE edge_task SET status='running',completed_at=NULL WHERE node_id=${node} AND request->>'firmware_id'=${activeRecord.id}`;
-    await db`UPDATE edge_firmware SET storage_path=${path.relative(path.dirname(directory), activeRecord.storage_path)} WHERE id=${activeRecord.id}`;
     const old = new Date(Date.now() - 7200000);
     const orphan = path.join(directory, `${crypto.randomUUID()}.bin`),
         fresh = path.join(directory, `${crypto.randomUUID()}.bin`);
@@ -269,23 +264,50 @@ try {
         activeRecord.storage_path,
     ])
         await utimes(file, old, old);
-    // 截止时间按事件重算，不周期扫描。直接改库/改 mtime 不产生事件，通过删除待处理注册节点
-    // 触发 EdgeFirmwarePort.scheduleFirmwareCleanup（等同上传或任务终态事件）。
+    // 直接改库/改 mtime 不触发回收，通过删除待处理注册节点唤醒唯一的回收者。
     const cleanupTrigger = crypto.randomUUID();
     const triggerImei = `99${String(Math.floor(Math.random() * 1e12)).padStart(12, '0')}9`;
     await db`INSERT INTO edge_node(id,platform_id,imei,enrollment_status) VALUES(${cleanupTrigger},${platform},${triggerImei},'pending')`;
-    const cleanupReply = await fetch(`${apiBase}/v1/edge-nodes/${cleanupTrigger}`, {
-        method: 'DELETE',
-        headers: authorization,
-        signal: AbortSignal.timeout(15000),
+    await db.begin(async (tx) => {
+        // 模拟正在登记的固件任务。回收者须在锁释放后读取引用，并保留刚提交的运行中任务。
+        await tx`SELECT pg_advisory_xact_lock(17011, 1)`;
+        await tx`UPDATE edge_firmware SET created_at=now()-interval '2 hours' WHERE id IN
+            (SELECT (request->>'firmware_id')::uuid FROM edge_task WHERE node_id=${node} AND task_type='firmware')`;
+        await tx`UPDATE edge_task SET status='succeeded',completed_at=now()-interval '2 hours',updated_at=now()-interval '2 hours' WHERE node_id=${node}`;
+        await tx`UPDATE edge_task SET completed_at=now() WHERE node_id=${node} AND request->>'firmware_id'=${recentRecord.id}`;
+        await tx`UPDATE edge_task SET status='running',completed_at=NULL WHERE node_id=${node} AND request->>'firmware_id'=${activeRecord.id}`;
+        await tx`UPDATE edge_firmware SET storage_path=${path.relative(path.dirname(directory), activeRecord.storage_path)} WHERE id=${activeRecord.id}`;
+        await tx`UPDATE edge_firmware SET storage_path=${activeRecord.storage_path} WHERE id=${missingRecord.id}`;
+        const cleanupReply = await fetch(`${apiBase}/v1/edge-nodes/${cleanupTrigger}`, {
+            method: 'DELETE',
+            headers: authorization,
+            signal: AbortSignal.timeout(15000),
+        });
+        assert.equal(cleanupReply.status, 200);
+        const result: unknown = await cleanupReply.json();
+        assert(result && typeof result === 'object' && 'code' in result);
+        assert.equal(result.code, 0);
+        await until(
+            async () =>
+                (
+                    await tx`SELECT 1 FROM pg_locks WHERE locktype='advisory' AND NOT granted
+                    AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
+                    AND classid=17011 AND objid=1 AND objsubid=2`
+                ).length > 0,
+            'Cleanup did not wait for the firmware registration lock',
+            5000
+        );
+        assert(await exists(stored[0].storage_path), 'Cleanup deleted a file before commit');
     });
-    assert.equal(cleanupReply.status, 200);
-    assert.equal(((await cleanupReply.json()) as { code: number }).code, 0);
     await until(
         async () => !(await exists(stored[0].storage_path)) && !(await exists(orphan)),
         'Expired firmware cleanup did not run'
     );
-    assert.equal((await db`SELECT 1 FROM edge_firmware WHERE id=${stored[0].id}`).length, 0);
+    assert.equal(
+        (await db`SELECT 1 FROM edge_firmware WHERE id IN (${stored[0].id}, ${missingRecord.id})`)
+            .length,
+        0
+    );
     assert(
         (await db`SELECT 1 FROM edge_task WHERE node_id=${node}`).length > 0,
         'Task history was deleted'
@@ -303,7 +325,7 @@ try {
     );
 } finally {
     socket?.close();
-    // 夹具目录与其他固件测试共享；上传恢复只在启动认领后执行一次，不会再替本测试清理遗留文件。
+    // 夹具目录与其他固件测试共享；上传恢复只在启动时执行一次。
     for (const file of planted)
         await unlink(file).catch((error) => {
             if (error.code !== 'ENOENT') throw error;

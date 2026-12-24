@@ -31,7 +31,7 @@
 #include "service/features/derived/derived.protocol.h"
 #include "service/features/edge/config_snapshot/config_snapshot.processor.h"
 #include "service/features/edge/control/control.processor.h"
-#include "service/features/edge/gateway/gateway.processor.h"
+#include "service/features/edge/gateway/firmware_cleanup.runtime.h"
 #include "service/features/edge/gateway/gateway.runtime.h"
 #include "service/features/edge/gateway/gateway.transport.h"
 #include "service/features/edge/serial_debug/serial_debug.processor.h"
@@ -58,6 +58,7 @@ WorkerLinks::WorkerLinks(std::size_t count, bool enableGb)
     : routes(std::make_shared<collector::Directory>(count)),
       snapshots(std::make_shared<collector::SnapshotStore>(count)),
       commands(std::make_shared<collector::Commands>(count)),
+      firmware(std::make_shared<edge::gateway::FirmwareCleanupSignal>()),
       gb(std::make_shared<gb28181::Directory>(enableGb)),
       diagnostics(std::make_shared<std::vector<observability::RuntimeDiagnostics>>(count)) {}
 
@@ -123,7 +124,11 @@ void installWorkerState(ruvia::application& app, const config::ProcessConfig& pr
         .use_worker_state<service::common::EdgeNodePort>(&service::edge::nodePort)
         .use_worker_state<service::common::EdgeSerialPort>(&service::edge::serial_debug::serialPort)
         .use_worker_state<service::common::EdgeTerminalPort>(&service::edge::terminal_state::terminalPort)
-        .use_worker_state<service::common::EdgeFirmwarePort>(&service::edge::gateway::firmwarePort)
+        .use_worker_state<common::EdgeFirmwarePort>([firmware = links.firmware] {
+            return common::EdgeFirmwarePort{ .scheduleFirmwareCleanup = [firmware] {
+                firmware->request();
+            } };
+        })
         .use_worker_state<service::common::VpnControlPort>(&service::vpn::controlPort)
         .use_worker_state<service::common::Gb28181ControlPort>(&service::gb28181::controlPort)
         .use_worker_state<ruvia::stop_token>()
@@ -150,7 +155,6 @@ void installWorkerState(ruvia::application& app, const config::ProcessConfig& pr
             };
         })
         .use_worker_state<service::edge::SessionDispatcher>()
-        .use_worker_state<service::edge::gateway::FirmwareCleanupSignal>()
         .use_worker_state<service::common::InternalMetricsConfig>([token = process.internalMetricsToken] {
             return service::common::InternalMetricsConfig{ .token = token };
         })

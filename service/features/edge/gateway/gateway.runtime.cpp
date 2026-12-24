@@ -11,14 +11,10 @@
 
 #include "service/common/messaging/envelope.h"
 #include "service/common/types/uuid.h"
-#include "service/common/worker/identity.h"
 #include "service/features/edge/gateway/gateway.processor.h"
 #include "service/features/edge/gateway/gateway.transport.h"
 #include "service/infra/logging/log.h"
-#include "service/infra/worker/task_group.h"
 #include "service/infra/worker/uuid_v7.h"
-#include "service/infra/worker/wake.h"
-#include "service/modules/edge_node/firmware/firmware.service.h"
 
 namespace service::edge::gateway {
 
@@ -609,83 +605,6 @@ auto GatewayRuntime::sendFirmwareChunk(
     auto reply = makeEnvelope(c, session);
     *reply.mutable_firmware_chunk() = std::move(chunk);
     GatewayProtocol::enqueue(session, reply);
-}
-
-FirmwareCleanupRuntime::FirmwareCleanupRuntime(std::filesystem::path directory)
-    : directory_(std::filesystem::absolute(std::move(directory)).lexically_normal()) {}
-
-FirmwareCleanupRuntime::~FirmwareCleanupRuntime() {
-    stop();
-}
-
-void FirmwareCleanupRuntime::start(const infra::WorkerLaunch& launch) {
-    tasks_.start(launch, [this](ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop, std::size_t) {
-        return run(context, ready, stop);
-    });
-}
-
-auto FirmwareCleanupRuntime::run(ruvia::web_worker_context& context, service::infra::StartupSignal& ready, ruvia::stop_token stop) -> ruvia::task<void> {
-    if (context.worker_state<std::optional<common::WorkerIdentity>>().value().index == 0) {
-        (void)co_await edge_node::FirmwareService::recoverUploads(context.worker(), directory_, stop);
-    }
-    auto& signal = context.worker_state<FirmwareCleanupSignal>();
-    infra::WakeLatch wake(context.worker());
-    signal.bind([&wake] {
-        wake.notify();
-    });
-    try {
-        ready.markReady();
-        ruvia::operation_deadline due;
-        bool recompute = true;
-        while (!stop.stop_requested()) {
-            if (signal.consume() || recompute) {
-                recompute = false;
-                bool scheduled = false;
-                try {
-                    const auto delay = co_await GatewayProcessor::nextFirmwareCleanupDelay(context, directory_);
-                    due = delay ? ruvia::operation_deadline(ruvia::deadline_after(*delay)) : ruvia::operation_deadline{};
-                    scheduled = true;
-                } catch (const std::exception& error) {
-                    LOG_ERROR << "firmware cleanup schedule failed: " << error.what();
-                }
-                if (!scheduled) {
-                    recompute = true;
-                    if (co_await ruvia::sleep_for(context.worker(), kRetry, stop) != ruvia::sleep_status::elapsed) {
-                        break;
-                    }
-                    continue;
-                }
-                if (signal.pending()) {
-                    continue;
-                }
-            }
-            const auto status = co_await wake.wait({ .timeout_ = due.timeout(), .stop_token_ = stop });
-            if (stop.stop_requested() || (status != ruvia::wait_status::value && status != ruvia::wait_status::timed_out)) {
-                break;
-            }
-            if (signal.pending() || !due.expired()) {
-                continue;
-            }
-            recompute = true;
-            bool backoff = true;
-            try {
-                const auto result = co_await GatewayProcessor::cleanupFirmwares(context, directory_);
-                // A claimed run that removed nothing means the deadline is not
-                // actually collectable yet; never spin on it.
-                backoff = !result.claimed || result.removedRecords + result.removedFiles == 0;
-            } catch (const std::exception& error) {
-                LOG_ERROR << "firmware cleanup failed: " << error.what();
-            }
-            if (backoff && co_await ruvia::sleep_for(context.worker(), kRetry, stop) != ruvia::sleep_status::elapsed) {
-                break;
-            }
-        }
-    } catch (const std::exception& error) {
-        LOG_ERROR << "firmware cleanup stopped: " << error.what();
-    } catch (...) {
-        LOG_ERROR << "firmware cleanup stopped: unknown error";
-    }
-    signal.bind({});
 }
 
 } // namespace service::edge::gateway

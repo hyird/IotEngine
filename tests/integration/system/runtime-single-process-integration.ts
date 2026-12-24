@@ -27,11 +27,14 @@ async function verifyReady() {
         assert.equal(state.workers[index].components.collector.state, 'ready');
         assert.equal(state.workers[index].components.telemetry.state, 'ready');
     }
-    assert.equal(
-        workerIds.filter((index) => state.workers[index].components.outbox).length,
-        1,
-        'only the LISTEN owner runs the outbox dispatcher'
-    );
+    for (const name of ['outbox', 'firmware-cleanup']) {
+        assert.equal(
+            workerIds.filter((index) => state.workers[index].components[name]?.state === 'ready')
+                .length,
+            1,
+            `expected a single ready ${name} owner`
+        );
+    }
     const metrics = await fetch(`${base}/internal/metrics`, { signal: AbortSignal.timeout(5000) });
     assert.equal(metrics.status, 200);
     const text = await metrics.text();

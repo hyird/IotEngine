@@ -247,7 +247,7 @@ ruvia::task<void> finishFirmwareUpload(
     }
     // 新文件落盘或固件任务提交后，回收截止时间可能变化；无论本次上传成败都通知重算。
     if (stored) {
-        co_await FirmwareService::scheduleFirmwareCleanup(c, "firmware-upload");
+        FirmwareService::scheduleFirmwareCleanup(c, "firmware-upload");
     }
     if (failure) {
         std::rethrow_exception(failure);
@@ -271,10 +271,9 @@ ruvia::task<std::size_t> FirmwareService::recoverUploads(ruvia::worker_ref worke
     throw std::runtime_error("firmware upload recovery interrupted");
 }
 
-ruvia::task<void> FirmwareService::scheduleFirmwareCleanup(service::middleware::RequestContext& c, std::string_view stage) {
+void FirmwareService::scheduleFirmwareCleanup(service::middleware::RequestContext& c, std::string_view stage) {
     try {
-        co_await service::common::requirePort<service::common::EdgeFirmwarePort>(c, "Edge operation port is not registered")
-            .scheduleFirmwareCleanup(service::common::connectionContext(c));
+        service::common::requirePort<service::common::EdgeFirmwarePort>(c, "Edge firmware port is not registered").scheduleFirmwareCleanup();
     } catch (const std::exception& error) {
         // 回收由下一次固件事件或进程重启时重算；调度失败不改变已完成的业务结果。
         LOG_WARN << "edge firmware cleanup schedule failed: stage=" << stage << " error=" << error.what();

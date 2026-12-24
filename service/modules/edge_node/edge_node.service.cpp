@@ -261,6 +261,8 @@ ruvia::task<void> EdgeNodeService::removeEnrollment(service::middleware::Request
         }
         service::common::fail(17008, "只能删除待处理的注册申请", 409);
     }
+    // 删除节点会级联删除 edge_task；提交后立即通知，不依赖 Redis 清理结果。
+    FirmwareService::scheduleFirmwareCleanup(c, "remove-enrollment");
     (void)co_await redis(c).del(
         service::message::edge::sessionKey(id),
         service::message::edge::egressKey(id),
@@ -268,8 +270,6 @@ ruvia::task<void> EdgeNodeService::removeEnrollment(service::middleware::Request
         service::message::edge::configRevisionKey(id),
         service::message::edge::ioStateKey(id)
     );
-    // 删除节点会级联删除 edge_task，固件可能失去引用；通知固件回收重算最近截止时间。
-    co_await FirmwareService::scheduleFirmwareCleanup(c, "remove-enrollment");
 }
 
 ruvia::task<void> EdgeNodeService::renameNode(service::middleware::RequestContext& c, std::string_view id, const NodeNameBody& body) {

@@ -21,7 +21,7 @@ class FirmwareService final {
 
     static ruvia::task<void> uploadFirmware(service::middleware::RequestContext& c, std::string_view nodeId, const FirmwareUploadBody& configuration);
 
-    static ruvia::task<void> scheduleFirmwareCleanup(service::middleware::RequestContext& c, std::string_view stage);
+    static void scheduleFirmwareCleanup(service::middleware::RequestContext& c, std::string_view stage);
 };
 
 } // namespace service::edge_node

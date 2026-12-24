@@ -2,9 +2,7 @@
 
 #include <chrono>
 #include <cstdint>
-#include <filesystem>
 #include <memory>
-#include <optional>
 #include <string>
 #include <string_view>
 
@@ -13,7 +11,6 @@
 #include <ruvia/stop_token.h>
 #include <ruvia/task.h>
 #include <ruvia/task_group.h>
-#include <ruvia/web_worker.h>
 #include <ruvia/websocket.h>
 #include <ruvia/worker_timer.h>
 
@@ -21,7 +18,6 @@
 #include "service/features/edge/gateway/commit_window.h"
 #include "service/features/edge/gateway/gateway.protocol.h"
 #include "service/features/edge/gateway/gateway.types.h"
-#include "service/infra/worker/task_group.h"
 
 namespace service::edge::gateway {
 
@@ -119,34 +115,6 @@ class GatewayRuntime final {
         GatewayProtocol::Session& session,
         const pb::FirmwareChunkRequest& request
     );
-};
-
-// Firmware storage cleanup driver, one instance per Worker. It sleeps
-// until the earliest deadline computed by GatewayProcessor (no deadline: until an
-// event), then performs the cleanup only if it wins the storage claim. The
-// driver, its wakeup source and the RPC handler all run on the owning Worker.
-class FirmwareCleanupRuntime final {
-  public:
-    explicit FirmwareCleanupRuntime(std::filesystem::path directory);
-
-    FirmwareCleanupRuntime(const FirmwareCleanupRuntime&) = delete;
-    FirmwareCleanupRuntime& operator=(const FirmwareCleanupRuntime&) = delete;
-
-    ~FirmwareCleanupRuntime();
-
-    void start(const infra::WorkerLaunch& launch);
-
-    void stop() noexcept { tasks_.stop(); }
-
-  private:
-    // Backoff after a lost claim, an empty claimed run or a failure, before the
-    // deadline is recomputed.
-    static constexpr auto kRetry = std::chrono::seconds(5);
-
-    ruvia::task<void> run(ruvia::web_worker_context& context, service::infra::StartupSignal& ready, ruvia::stop_token stop);
-
-    const std::filesystem::path directory_;
-    infra::WorkerTaskGroup<> tasks_;
 };
 
 } // namespace service::edge::gateway
