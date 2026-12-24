@@ -259,12 +259,11 @@ common::DerivedPointPort pointPort() {
 }
 
 namespace {
-template <ruvia::model_field_type Scalar>
-struct PointWire final : ruvia::model_base<PointWire<Scalar>, RUVIA_REQUIRED_FIELD(name, ruvia::model_string), RUVIA_REQUIRED_FIELD(value, Scalar, RUVIA_NULLABLE), RUVIA_REQUIRED_FIELD(value_text, ruvia::model_string), RUVIA_REQUIRED_FIELD(unit, ruvia::model_string), RUVIA_REQUIRED_FIELD(quality, ruvia::model_string), RUVIA_REQUIRED_FIELD(sample_time_ms, std::int64_t), RUVIA_REQUIRED_FIELD(derived, bool), RUVIA_REQUIRED_FIELD(visible, bool), RUVIA_OPTIONAL_FIELD(dataType, ruvia::model_string), RUVIA_OPTIONAL_FIELD(scalarType, std::uint64_t)> {};
 
 RUVIA_MODEL(WindowSample, RUVIA_REQUIRED_FIELD(sample_time_ms, std::int64_t), RUVIA_REQUIRED_FIELD(value, double));
 RUVIA_MODEL(WindowWire, RUVIA_REQUIRED_FIELD(unit, ruvia::model_string), RUVIA_REQUIRED_FIELD(overflowUntil, std::int64_t), RUVIA_REQUIRED_FIELD(samples, ruvia::model_array<WindowSample>));
-RUVIA_MODEL(StateWire, RUVIA_REQUIRED_FIELD(latest, ruvia::model_map<ruvia::json_value>), RUVIA_REQUIRED_FIELD(windows, ruvia::model_map<WindowWire>));
+RUVIA_MODEL(StoredSample, RUVIA_REQUIRED_FIELD(value, ruvia::json_value, RUVIA_NULLABLE), RUVIA_REQUIRED_FIELD(unit, ruvia::model_string), RUVIA_REQUIRED_FIELD(quality, ruvia::model_string), RUVIA_REQUIRED_FIELD(sample_time_ms, std::int64_t), RUVIA_OPTIONAL_FIELD(scalarType, std::uint64_t));
+RUVIA_MODEL(StateWire, RUVIA_REQUIRED_FIELD(latest, ruvia::model_map<StoredSample>), RUVIA_REQUIRED_FIELD(windows, ruvia::model_map<WindowWire>));
 
 // 采集值和旧检查点都可能缺少元数据；新检查点的写入字段仍然必填。
 // value 保留原始 token，scalarType 用于还原数值的符号和浮点类型。
@@ -272,43 +271,22 @@ RUVIA_MODEL(SampleRecord, RUVIA_OPTIONAL_FIELD(value, ruvia::json_value, RUVIA_N
 RUVIA_MODEL(WindowRecord, RUVIA_OPTIONAL_FIELD(unit, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(overflowUntil, std::int64_t, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(samples, ruvia::model_array<ruvia::json_value>, RUVIA_NULLABLE));
 RUVIA_MODEL(StateRecordView, RUVIA_OPTIONAL_FIELD(latest, ruvia::json_object, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(windows, ruvia::json_object, RUVIA_NULLABLE));
 
-template <typename Scalar>
-PointWire<Scalar> pointWire(const common::DerivedPoint& definition, const Sample& sample, Scalar value) {
-    PointWire<Scalar> point;
-    point.template set<"name">(definition.name);
-    point.template set<"value_text">(ruvia::to_json(value));
-    point.template set<"value">(std::move(value));
-    point.template set<"unit">(sample.unit);
-    point.template set<"quality">(sample.quality);
-    point.template set<"sample_time_ms">(sample.at);
-    point.template set<"derived">(true);
-    point.template set<"visible">(definition.visible);
-    if (!definition.id.empty()) {
-        point.template set<"dataType">(derivedDataType(definition));
-    }
-    return point;
-}
-
-ruvia::json_value encodePoint(const common::DerivedPoint& definition, const Sample& sample, bool checkpoint) {
+ruvia::json_value scalarToken(const Sample& sample) {
     if (sample.scalar) {
-        return std::visit([&](auto number) {
-            auto point = pointWire(definition, sample, number);
-            if (checkpoint) {
-                point.template set<"scalarType">(static_cast<std::uint64_t>(sample.scalar->index()));
-            }
-            return ruvia::json_value(point);
+        return std::visit([](auto number) {
+            return ruvia::json_value::parse(ruvia::to_json(number)).value();
         },
                           *sample.scalar);
     }
-    if (sample.value) {
-        return ruvia::json_value(pointWire(definition, sample, *sample.value));
-    }
-    return ruvia::json_value(pointWire(definition, sample, ruvia::json_value{}));
+    return sample.value ? ruvia::json_value::parse(ruvia::to_json(*sample.value)).value() : ruvia::json_value{};
 }
 } // namespace
 
-ruvia::json_value Calculation::pointValue(const common::DerivedPoint& definition, const Sample& sample) {
-    return encodePoint(definition, sample, false);
+message::ReportedPoint Calculation::pointValue(const common::DerivedPoint& definition, const Sample& sample) {
+    message::ReportedPoint point;
+    auto value = scalarToken(sample);
+    point.set<"name">(definition.name).set<"value_text">(value.view()).set<"value">(std::move(value)).set<"unit">(sample.unit).set<"quality">(sample.quality).set<"sample_time_ms">(sample.at).set<"derived">(true).set<"visible">(definition.visible).set<"dataType">(derivedDataType(definition));
+    return point;
 }
 
 std::string StateCodec::encode(const State& state) {
@@ -317,9 +295,12 @@ std::string StateCodec::encode(const State& state) {
     auto& windows = result.ensure<"windows">();
     latest.reserve(state.latest.size());
     windows.reserve(state.windows.size());
-    const common::DerivedPoint definition;
     for (const auto& [id, sample] : state.latest) {
-        latest.insert_or_assign(id, encodePoint(definition, sample, true));
+        auto& point = latest.insert_or_assign(id);
+        point.set<"value">(scalarToken(sample)).set<"unit">(sample.unit).set<"quality">(sample.quality).set<"sample_time_ms">(sample.at);
+        if (sample.scalar) {
+            point.set<"scalarType">(static_cast<std::uint64_t>(sample.scalar->index()));
+        }
     }
     for (const auto& [id, window] : state.windows) {
         auto& encoded = windows.insert_or_assign(id);
@@ -333,18 +314,18 @@ std::string StateCodec::encode(const State& state) {
     return ruvia::to_json(result);
 }
 
-Sample StateCodec::sample(const ruvia::json_value& value, std::int64_t timestamp) {
+namespace {
+Sample readSample(const auto& point, std::int64_t timestamp, std::optional<std::int64_t> type) {
+    const std::optional<ruvia::json_value>& raw = point.template get<"value">();
     Sample result;
-    const auto record = common::derivedRecord<SampleRecord>(value);
-    result.at = record.get<"sample_time_ms">().value_or(timestamp);
-    if (const auto& raw = record.get<"value">()) {
+    result.at = timestamp;
+    if (raw) {
         if (const auto boolean = raw->get<bool>()) {
             result.value = *boolean ? 1 : 0;
             result.scalar = *boolean;
         } else if (const auto number = raw->get<double>(); number && std::isfinite(*number)) {
             result.value = *number;
             result.scalar = *number;
-            const auto& type = record.get<"scalarType">();
             if (type != 3) {
                 if (const auto integer = raw->get<std::int64_t>(); integer && type != 2) {
                     result.scalar = *integer;
@@ -354,15 +335,25 @@ Sample StateCodec::sample(const ruvia::json_value& value, std::int64_t timestamp
             }
         }
     }
-    if (const auto& unit = record.get<"unit">()) {
+    if (const auto& unit = point.template optional<"unit">()) {
         result.unit = unit->view();
     }
-    if (const auto& quality = record.get<"quality">()) {
+    if (const auto& quality = point.template optional<"quality">()) {
         result.quality = quality->view();
     } else if (result.value) {
         result.quality = "good";
     }
     return result;
+}
+
+Sample legacySample(const ruvia::json_value& value) {
+    const auto record = common::derivedRecord<SampleRecord>(value);
+    return readSample(record, record.get<"sample_time_ms">().value_or(0), record.get<"scalarType">());
+}
+} // namespace
+
+Sample StateCodec::sample(const message::ReportedPoint& point, std::int64_t timestamp) {
+    return readSample(point, point.get<"sample_time_ms">().value_or(timestamp), {});
 }
 
 State StateCodec::decode(std::string_view wire) {
@@ -382,7 +373,8 @@ State StateCodec::decode(std::string_view wire) {
     // 当前检查点直接按写入模型读取；窗口中的数值无需再为每个样本建立 JSON 文档。
     if (const auto current = ruvia::parse_json<StateWire>(wire)) {
         for (const auto& entry : current->get<"latest">()) {
-            state.latest.emplace(entry.key_.view(), StateCodec::sample(entry.value_, 0));
+            const auto& point = entry.value_;
+            state.latest.emplace(entry.key_.view(), readSample(point, point.get<"sample_time_ms">(), point.get<"scalarType">()));
         }
         for (const auto& entry : current->get<"windows">()) {
             auto& window = state.windows[std::string(entry.key_.view())];
@@ -402,7 +394,7 @@ State StateCodec::decode(std::string_view wire) {
     const auto record = common::derivedRecord<StateRecordView>(*parsedValue);
     if (const auto& latest = record.get<"latest">()) {
         (void)latest->for_each_field([&](std::string_view id, const ruvia::json_value& raw) {
-            state.latest[std::string(id)] = StateCodec::sample(raw, 0);
+            state.latest[std::string(id)] = legacySample(raw);
             return true;
         });
     }
@@ -418,7 +410,7 @@ State StateCodec::decode(std::string_view wire) {
             }
             if (const auto& samples = stored.get<"samples">()) {
                 for (const auto& point : *samples) {
-                    const auto parsed = StateCodec::sample(point, 0);
+                    const auto parsed = legacySample(point);
                     restoreSample(window, parsed.at, parsed.value);
                 }
             }

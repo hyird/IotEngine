@@ -34,6 +34,7 @@
 #include "service/utils/hex.h"
 
 #include "tests/fixtures/redis/redis_server.fixture.h"
+#include "tests/fixtures/telemetry/report.fixture.h"
 
 namespace {
 
@@ -202,7 +203,7 @@ void testRawAcquisitionProtocols() {
     };
     const auto check = [&](std::string_view value) {
         const auto decoded = Raw::decode(record, device);
-        require(decoded.valuesJson.find("\"value\":" + std::string(value)) != std::string::npos, "edge request address/config did not decode the business response");
+        require(ruvia::to_json(*decoded.report).find("\"value\":" + std::string(value)) != std::string::npos, "edge request address/config did not decode the business response");
     };
     const auto reject = [&] {
         bool rejected = false;
@@ -435,7 +436,7 @@ void testExternalIoUnits() {
             R"({"storagePolicy":"report","points":[{"id":"00000000-0000-4000-8000-000000000001","kind":"AI","unit":")" + std::string(unit) + "\"}]}"
         };
         acquisition::SampleDecoder decoder(std::move(configuration), {});
-        return decoder.decode(kNode, kReceivedAt, telemetry).value().valuesJson;
+        return ruvia::to_json(*decoder.decode(kNode, kReceivedAt, telemetry).value().report);
     };
     const auto milliamps = decode("mA");
     require(milliamps.find("\"value\":12.345") != std::string::npos && milliamps.find("\"unit\":\"mA\"") != std::string::npos, "mA sample was changed during decoding");
@@ -458,8 +459,8 @@ void testRawFrameIdentity() {
     const std::string frame("\x7e\x7e\x00\xff", 4);
     legacy.add_raw_payloads(frame);
     legacy.add_raw_packet_ids(std::string(16, '\x05'));
-    require(decode(legacy).rawPayloads == Frames{ bytes(frame) }, "legacy record did not preserve the exact response");
-    require(decode(legacy).derivedJson.empty(), "values computed on the node were scheduled for platform derivation");
+    require(test::samePackets(decode(legacy).rawPayloads, Frames{ bytes(frame) }), "legacy record did not preserve the exact response");
+    require(!decode(legacy).plan, "values computed on the node were scheduled for platform derivation");
     legacy.clear_raw_packet_ids();
     legacy.add_raw_payloads(std::string("\x01\x02", 2));
     const auto first = decode(legacy);
@@ -468,8 +469,8 @@ void testRawFrameIdentity() {
 
     const auto telemetry = s7Record();
     const auto sample = decode(telemetry);
-    require(sample.rawPayloads == Frames{ bytes(telemetry.raw_requests(0)), bytes(telemetry.raw_payloads(0)) } && sample.rawPacketIds.size() == 2 && sample.rawPacketIds[0] == sample.rawPacketIds[1] + ":request", "paired original requests and responses were not retained");
-    require(sample.valuesJson.find("4660") != std::string::npos && !sample.derivedJson.empty(), "raw acquisition was not decoded with its derived plan");
+    require(test::samePackets(sample.rawPayloads, Frames{ bytes(telemetry.raw_requests(0)), bytes(telemetry.raw_payloads(0)) }) && sample.rawPacketIds.size() == 2 && sample.rawPacketIds[0] == sample.rawPacketIds[1] + ":request", "paired original requests and responses were not retained");
+    require(ruvia::to_json(*sample.report).find("4660") != std::string::npos && sample.plan, "raw acquisition was not decoded with its derived plan");
     require(sample.connectionId == kNode && sample.linkId == kLink && sample.deviceCode == "PCS7" && sample.protocol == "S7" && sample.source == "edge" && sample.deduplicate && sample.onlineWindowMs == 60000, "sample lost its device identity");
 }
 
@@ -499,7 +500,7 @@ void testStaleConfigurationIsHistoryOnly() {
     changed.replace(changed.find("p * 2"), 5, "p * 3");
     node.adopt(s7Configuration(changed), node.changes());
     const auto stale = node.decode(kReceivedAt, telemetry).value();
-    require(stale.historyOnly && stale.derivedJson == live.derivedJson && stale.valuesJson == live.valuesJson && !stale.derivedJson.empty(), "a sample from an older configuration lost its own derived plan");
+    require(stale.historyOnly && stale.plan == live.plan && ruvia::to_json(*stale.report) == ruvia::to_json(*live.report) && stale.plan, "a sample from an older configuration lost its own derived plan");
 
     // 设备已从当前配置移除，历史仍按原配置补全。
     node.adopt(ConfigSnapshotCodec::configuration({}, {}, {}), node.changes());

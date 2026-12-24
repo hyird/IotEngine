@@ -29,6 +29,8 @@
 #include "service/features/live/live.runtime.h"
 #include "service/features/messaging/messaging.runtime.h"
 #include "service/features/open_access/access.runtime.h"
+#include "service/features/telemetry/latest/latest.processor.h"
+#include "service/features/telemetry_flow/fanout.processor.h"
 #include "service/features/telemetry_flow/telemetry.runtime.h"
 #include "service/features/vpn/vpn.processor.h"
 #include "service/features/vpn/vpn.runtime.h"
@@ -121,7 +123,7 @@ void prepareServiceWorkers(const ServiceWorkers& owners, std::span<const ruvia::
     endpoints->reserve(workers.size());
     for (std::size_t i = 0; i < workers.size(); ++i) {
         const auto& hub = owners[i]->liveHub;
-        endpoints->push_back({ workers[i], hub, hub->trackSubscribers({ message::live::channel(channels, message::live::topic::kDeviceRealtime), message::live::channel(channels, message::live::topic::kDeviceHistory) }) });
+        endpoints->push_back({ workers[i], hub, hub->trackSubscribers(message::live::channel(channels, message::live::topic::kDeviceRealtime)), hub->trackSubscribers(message::live::channel(channels, message::live::topic::kDeviceHistory)) });
     }
     for (const auto& owner : owners) {
         owner->telemetry.bind(endpoints);
@@ -134,6 +136,7 @@ void prepareServiceWorkers(const ServiceWorkers& owners, std::span<const ruvia::
             auto submitted = workers[index].submit(
                 [worker = workers[index],
                  owner = owners[index],
+                 interests = endpoints->at(index).devices,
                  identity = common::WorkerIdentity{ instanceId, index, workers.size(), channels },
                  directory,
                  router](ruvia::web_worker_context& context) -> ruvia::task<void> {
@@ -144,6 +147,7 @@ void prepareServiceWorkers(const ServiceWorkers& owners, std::span<const ruvia::
                     context.worker_state<ruvia::web_worker_ref>() = worker;
                     context.worker_state<std::optional<service::common::WorkerIdentity>>().emplace(identity);
                     context.worker_state<std::shared_ptr<service::common::LivePort>>() = owner->liveHub;
+                    context.worker_state<telemetry::latest::LiveView>().setInterests(interests);
                     context.worker_state<std::shared_ptr<service::auth::AuthSessionCache>>() = owner->authSessionCache;
                     context.worker_state<std::shared_ptr<service::vpn::VpnHubProcessor>>() = owner->vpnHub;
                     context.worker_state<std::shared_ptr<const service::telemetry::Router>>() = router;

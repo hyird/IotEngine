@@ -61,7 +61,7 @@ void testDerivedOutputWireContract() {
     point->set_quality("good");
     point->mutable_value()->set_kind(pb::VALUE_UNSIGNED);
     point->mutable_value()->set_unsigned_value(18446744073709549568ULL);
-    const auto wireJson = service::edge::protocol::TelemetryValues::telemetryJson(record);
+    const auto wireJson = ruvia::to_json(*service::edge::protocol::TelemetryValues::telemetry(record));
     require(wireJson.find("\"value\":18446744073709549568") != std::string::npos && wireJson.find("\"value_text\":\"18446744073709549568\"") != std::string::npos, "edge uint64 derived output must retain exact JSON and latest text");
 }
 

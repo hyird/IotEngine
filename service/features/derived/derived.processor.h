@@ -31,7 +31,7 @@ class Checkpoint final {
     [[nodiscard]] const persistence::Trigger& trigger() const { return trigger_.value(); }
 
   private:
-    std::shared_ptr<const DeviceCalculation> program_;
+    message::CalculationPlan program_;
     std::optional<persistence::Trigger> trigger_;
     State state_;
     std::optional<std::int64_t> due_;
@@ -40,7 +40,7 @@ class Checkpoint final {
 class DerivedPointProcessor final {
   public:
     // 只投影按依赖排序的强类型定义和不透明标识，不携带协议连接配置；没有派生点时返回空。
-    [[nodiscard]] static std::string project(std::string_view deviceId, std::string_view configuration, std::span<const std::string_view> sources = {}, std::string_view snapshotDigest = {});
+    [[nodiscard]] static message::CalculationPlan project(std::string_view deviceId, std::string_view configuration, std::span<const std::string_view> sources = {}, std::string_view snapshotDigest = {});
     [[nodiscard]] static std::string identity(std::string_view deviceId, std::string_view configuration, std::span<const std::string_view> sources = {}, std::string_view snapshotDigest = {});
 };
 } // namespace service::derived

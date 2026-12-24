@@ -65,7 +65,6 @@
 #include "service/features/collector/ownership/ownership.runtime.h"
 #include "service/features/collector/packet/packet.processor.h"
 #include "service/features/collector/s7/s7.protocol.h"
-#include "service/features/collector/sample/sample.types.h"
 #include "service/features/collector/scheduling/scheduling.protocol.h"
 #include "service/features/collector/scheduling/scheduling.runtime.h"
 #include "service/features/collector/session/session.runtime.h"
@@ -75,6 +74,7 @@
 #include "service/features/collector/state/state.processor.h"
 #include "service/features/collector/tcp/tcp.transport.h"
 #include "service/features/command/dispatch/command_dispatcher.h"
+#include "service/features/command/dispatch/command_dispatcher.internal.h"
 #include "service/features/command/result/result_projector.h"
 #include "service/features/configuration/configuration.processor.h"
 #include "service/features/edge/edge.protocol.h"
@@ -95,6 +95,8 @@
 #include "tests/fixtures/redis/redis_server.fixture.h"
 
 namespace collector = service::collector;
+
+#include "tests/fixtures/telemetry/report.fixture.h"
 
 namespace {
 inline const service::message::RedisChannelScope kChannels{ 0 };
@@ -912,8 +914,8 @@ void testSl651() {
     const auto actions = engine.consume(packet);
     require(has(actions, collector::ProtocolActionKind::BindDevice), "SL651 did not bind device code");
     const auto& parsed = first(actions, collector::ProtocolActionKind::PublishParsed).parsed;
-    require(parsed.rawPayloads == std::vector<std::vector<std::uint8_t>>{ frame }, "SL651 raw frame was not preserved as a one-item array");
-    require(parsed.valuesJson.find("12.34") != std::string::npos, "SL651 BCD element was not parsed");
+    require(test::samePackets(parsed.rawPayloads, std::vector<std::vector<std::uint8_t>>{ frame }), "SL651 raw frame was not preserved as a one-item array");
+    require(ruvia::to_json(*parsed.report).find("12.34") != std::string::npos, "SL651 BCD element was not parsed");
     require(parsed.observedAtMs == 1704135845000, "SL651 device-local report time was not converted from UTC+8 to UTC");
     const auto acknowledgements = engine.parsedPublished(
         "sl-connection",
@@ -925,7 +927,7 @@ void testSl651() {
     const auto responseActions = engine.consume(packet);
     const auto& responseParsed =
         first(responseActions, collector::ProtocolActionKind::PublishParsed).parsed;
-    require(responseParsed.valuesJson.find("response-value") != std::string::npos && responseParsed.valuesJson.find("request-value") == std::string::npos, "SL651 upstream response did not use responseElements");
+    require(ruvia::to_json(*responseParsed.report).find("response-value") != std::string::npos && ruvia::to_json(*responseParsed.report).find("request-value") == std::string::npos, "SL651 upstream response did not use responseElements");
 
     auto commandFrame = slFrame(0x4C, { 0, 0, 0x24, 1, 2, 3, 4, 5 });
     // Downlink direction occupies the high nibble of the length field; refresh the CRC.
@@ -1006,9 +1008,9 @@ void testSl651ElementOrder() {
                  "\"velocity\":{\"name\":\"Velocity\",\"value\":\"000.125\"",
                  "\"water\":{\"name\":\"Water\",\"value\":\"00000.587\"",
                  "\"flow\":{\"name\":\"Flow\",\"value\":\"0000000.000\"" }) {
-            require(parsed.valuesJson.find(expected) != std::string::npos, "SL651 real report lost an element with reordered configuration");
+            require(ruvia::to_json(*parsed.report).find(expected) != std::string::npos, "SL651 real report lost an element with reordered configuration");
         }
-        require(parsed.rawPayloads == std::vector<std::vector<std::uint8_t>>{ frame }, "SL651 real report raw payload changed");
+        require(test::samePackets(parsed.rawPayloads, std::vector<std::vector<std::uint8_t>>{ frame }), "SL651 real report raw payload changed");
     } while (std::next_permutation(device.elements.begin(), device.elements.end(), [](const auto& left, const auto& right) {
         return left.id < right.id;
     }));
@@ -1022,7 +1024,7 @@ void testSl651ElementOrder() {
     const auto heartbeatActions = heartbeatEngine.consume({ .messageId = "heartbeat-ingress", .linkId = "sl-link", .connectionId = "heartbeat-connection", .occurredAtMs = 1789364770343, .payload = heartbeat });
     require(has(heartbeatActions, collector::ProtocolActionKind::BindDevice), "SL651 heartbeat did not bind the device");
     const auto& activity = first(heartbeatActions, collector::ProtocolActionKind::PublishParsed).parsed;
-    require(activity.valuesJson.find("\"values\":{}") != std::string::npos, "SL651 heartbeat fabricated element values");
+    require(ruvia::to_json(*activity.report).find("\"values\":{}") != std::string::npos, "SL651 heartbeat fabricated element values");
     require(activity.observedAtMs == 1789364770000 && activity.onlineWindowMs > 0, "SL651 heartbeat lost its online activity timing");
 }
 
@@ -1070,7 +1072,7 @@ void testSl651AllEncodingsAndFunctionCodes() {
         packet.payload = slFrame(static_cast<std::uint8_t>(function), { 0, 1, 0x24, 1, 2, 3, 4, 5, 0x39, 0x08, static_cast<std::uint8_t>(function) });
         const auto actions = engine.consume(packet);
         const auto& parsed = first(actions, collector::ProtocolActionKind::PublishParsed).parsed;
-        require(parsed.valuesJson.find("fc-" + code) != std::string::npos, "SL651 configured function code was not routed");
+        require(ruvia::to_json(*parsed.report).find("fc-" + code) != std::string::npos, "SL651 configured function code was not routed");
     }
 }
 
@@ -1114,11 +1116,11 @@ void testSl651MultiPacketImages() {
     packet.payload = thirdFrame;
     actions = engine.consume(packet);
     const auto& parsed = first(actions, collector::ProtocolActionKind::PublishParsed).parsed;
-    require(parsed.valuesJson.find("data:image/jpeg;base64,/9j/2Q==") != std::string::npos, "SL651 multi-packet image was not assembled and encoded");
-    require(parsed.valuesJson.find("\"type\":\"JPEG\"") != std::string::npos, "SL651 image storage omitted the JPEG type");
-    require(parsed.valuesJson.find("\"is_multi_packet\":true") != std::string::npos && parsed.valuesJson.find("\"total_packets\":3") != std::string::npos, "SL651 image storage omitted multi-packet metadata");
+    require(ruvia::to_json(*parsed.report).find("data:image/jpeg;base64,/9j/2Q==") != std::string::npos, "SL651 multi-packet image was not assembled and encoded");
+    require(ruvia::to_json(*parsed.report).find("\"type\":\"JPEG\"") != std::string::npos, "SL651 image storage omitted the JPEG type");
+    require(ruvia::to_json(*parsed.report).find("\"is_multi_packet\":true") != std::string::npos && ruvia::to_json(*parsed.report).find("\"total_packets\":3") != std::string::npos, "SL651 image storage omitted multi-packet metadata");
     const std::vector<std::vector<std::uint8_t>> expectedRaw{ firstFrame, secondFrame, thirdFrame };
-    require(parsed.rawPayloads == expectedRaw, "SL651 multi-packet raw frames were not stored in sequence order");
+    require(test::samePackets(parsed.rawPayloads, expectedRaw), "SL651 multi-packet raw frames were not stored in sequence order");
     const auto imageId = parsed.acquisitionId;
     (void)engine.disconnected("sl-image-connection", "remote_closed");
     (void)engine.connected({ .connectionId = "sl-image-connection", .linkId = "sl-image-link", .sessionEpoch = 2 });
@@ -1148,7 +1150,7 @@ void testSl651MultiPacketImages() {
     actions = engine.consume(packet);
     const auto& replacement = first(actions, collector::ProtocolActionKind::PublishParsed).parsed;
     const std::vector<std::vector<std::uint8_t>> replacementRaw{ newFirst, newLast };
-    require(replacement.rawPayloads == replacementRaw, "the replaced SL651 image leaked old raw packets into storage");
+    require(test::samePackets(replacement.rawPayloads, replacementRaw), "the replaced SL651 image leaked old raw packets into storage");
 }
 
 void testSl651CommunicationModes() {
@@ -1204,7 +1206,7 @@ void testSl651CommunicationModes() {
             if (action.kind != collector::ProtocolActionKind::PublishParsed) {
                 continue;
             }
-            require(action.parsed.valuesJson.find(published == 0 ? "12.34" : "56.78") != std::string::npos, "custom guide matched bytes inside another element");
+            require(ruvia::to_json(*action.parsed.report).find(published == 0 ? "12.34" : "56.78") != std::string::npos, "custom guide matched bytes inside another element");
             const auto confirmations = engine.parsedPublished("modes", action.publicationToken);
             require(has(confirmations, collector::ProtocolActionKind::Send) == (std::string_view(mode) == "M2"), "concatenated reports lost an independent publication confirmation");
             ++published;
@@ -1339,13 +1341,13 @@ void testSl651FixedPosition() {
     binaryValue->set_element_id("image");
     binaryValue->set_encoding("JPEG");
     binaryValue->set_encoded_value(std::string("\xFF\xD8\xFF\xD9", 4));
-    require(EdgeTelemetryProjection::telemetryJson(binaryRecord).find("data:image/jpeg;base64,/9j/2Q==") != std::string::npos, "edge SL651 binary image was not restored");
+    require(ruvia::to_json(*EdgeTelemetryProjection::telemetry(binaryRecord)).find("data:image/jpeg;base64,/9j/2Q==") != std::string::npos, "edge SL651 binary image was not restored");
     binaryValue->set_encoding("HEX");
-    require(EdgeTelemetryProjection::telemetryJson(binaryRecord).find("FFD8FFD9") != std::string::npos, "edge SL651 binary hex was not restored");
+    require(ruvia::to_json(*EdgeTelemetryProjection::telemetry(binaryRecord)).find("FFD8FFD9") != std::string::npos, "edge SL651 binary hex was not restored");
     binaryValue->set_encoded_value(std::string(8193, 'x'));
     bool oversizedRejected = false;
     try {
-        (void)EdgeTelemetryProjection::telemetryJson(binaryRecord);
+        (void)EdgeTelemetryProjection::telemetry(binaryRecord);
     } catch (const std::runtime_error&) {
         oversizedRejected = true;
     }
@@ -1373,17 +1375,17 @@ void testSl651FixedPosition() {
     collector::IngressPacket packet{ .messageId = "fixed-report", .linkId = "fixed", .connectionId = "fixed", .occurredAtMs = 1000 };
     packet.payload = slFrame(0x32, { 0, 1, 0x24, 1, 2, 3, 4, 5, 0x12, 0x34 });
     auto actions = engine.consume(packet);
-    auto values = first(actions, collector::ProtocolActionKind::PublishParsed).parsed.valuesJson;
+    auto values = ruvia::to_json(*first(actions, collector::ProtocolActionKind::PublishParsed).parsed.report);
     require(values.find("12.34") != std::string::npos && values.find("0001") != std::string::npos && values.find("Outside") == std::string::npos, "SL651 fixed positions or bounds were not respected");
     packet.payload = slMultiFrame(0x32, 2, 1, { 0, 2, 0x24, 1, 2, 3, 4, 5, 0x56 });
     (void)engine.consume(packet);
     packet.payload = slMultiFrame(0x32, 2, 2, { 0x78 });
     actions = engine.consume(packet);
-    values = first(actions, collector::ProtocolActionKind::PublishParsed).parsed.valuesJson;
+    values = ruvia::to_json(*first(actions, collector::ProtocolActionKind::PublishParsed).parsed.report);
     require(values.find("56.78") != std::string::npos, "SL651 fixed offset was applied before reassembly");
     packet.payload = slFrame(0x33, { 0, 3, 0x24, 1, 2, 3, 4, 5, 0x12, 0x34, 0xAB, 0x12, 0x56, 0x78 });
     actions = engine.consume(packet);
-    values = first(actions, collector::ProtocolActionKind::PublishParsed).parsed.valuesJson;
+    values = ruvia::to_json(*first(actions, collector::ProtocolActionKind::PublishParsed).parsed.report);
     require(values.find("12.34") != std::string::npos && values.find("56.78") != std::string::npos, "SL651 mixed fixed prefix and guided elements were not decoded");
     actions = engine.execute("fixed", { .id = "fixed-command", .deviceId = "fixed", .deviceCode = "0000000001", .kind = "command", .elements = { { .elementId = "write", .value = "12.34" } } });
     const auto& bytes = first(actions, collector::ProtocolActionKind::Send).bytes;
@@ -1441,7 +1443,7 @@ void testModbus() {
     packet.payload = modbusReadResponse(1);
     actions = engine.consume(packet);
     require(has(actions, collector::ProtocolActionKind::PublishParsed), "Modbus response was not parsed");
-    require(first(actions, collector::ProtocolActionKind::PublishParsed).parsed.rawPayloads == std::vector<std::vector<std::uint8_t>>{ packet.payload }, "Modbus history did not retain its exact response as an array");
+    require(test::samePackets(first(actions, collector::ProtocolActionKind::PublishParsed).parsed.rawPayloads, std::vector<std::vector<std::uint8_t>>{ packet.payload }), "Modbus history did not retain its exact response as an array");
     require(has(actions, collector::ProtocolActionKind::CompleteCommand), "Modbus read did not complete");
 
     actions = engine.execute("modbus-connection", { .id = "invalid-write", .deviceId = "modbus-device", .deviceCode = "MODBUS-1", .kind = "write", .payload = modbusWrite(2) });
@@ -1507,23 +1509,23 @@ void testAcquisitionCycle() {
     collector::AcquisitionCycle cycle;
     std::vector<collector::ProtocolAction> actions;
     collector::ProtocolAction response;
-    response.parsed.rawPayloads = { { 1, 2 } };
+    response.parsed.rawPayloads = { std::make_shared<const service::message::PacketBytes>(service::message::PacketBytes{ 1, 2 }) };
     response.parsed.rawPacketIds = { "ingress-1:frame:0" };
-    response.parsed.valuesJson = R"({"values":{"a":{"value":1},"a\"b":{"value":1.00e-4,"unit":"m\\s"},"latest":{"value":0}}})";
+    response.parsed.report = test::report(R"({"values":{"a":{"value":1},"a\"b":{"value":1.00e-4,"unit":"m\\s"},"latest":{"value":0}}})");
     (void)cycle.id("test-connection");
     cycle.observe(response, actions);
     const auto firstId = actions.back().parsed.rawPacketIds.front();
     require(actions.back().kind == collector::ProtocolActionKind::ObserveParsed, "partial cycle published a history record");
-    response.parsed.rawPayloads = { { 3, 4 } };
+    response.parsed.rawPayloads = { std::make_shared<const service::message::PacketBytes>(service::message::PacketBytes{ 3, 4 }) };
     response.parsed.rawPacketIds = { "ingress-2:frame:1" };
-    response.parsed.valuesJson = R"({"values":{"b":{"value":2},"latest":{"value":null}}})";
+    response.parsed.report = test::report(R"({"values":{"b":{"value":2},"latest":{"value":null}}})");
     (void)cycle.id("test-connection");
     cycle.observe(response, actions);
     const auto secondId = actions.back().parsed.rawPacketIds.front();
     cycle.finish(actions);
     const auto& record = first(actions, collector::ProtocolActionKind::PublishParsed);
-    require(record.kind == collector::ProtocolActionKind::PublishParsed && record.parsed.rawPayloads == std::vector<std::vector<std::uint8_t>>{ { 1, 2 }, { 3, 4 } } && record.parsed.rawPacketIds == std::vector<std::string>{ firstId, secondId } && firstId != secondId, "cycle lost response ordering or physical packet identity");
-    const auto summary = ruvia::json_value::parse(record.parsed.valuesJson).value();
+    require(record.kind == collector::ProtocolActionKind::PublishParsed && test::samePackets(record.parsed.rawPayloads, std::vector<std::vector<std::uint8_t>>{ { 1, 2 }, { 3, 4 } }) && record.parsed.rawPacketIds == std::vector<std::string>{ firstId, secondId } && firstId != secondId, "cycle lost response ordering or physical packet identity");
+    const auto summary = ruvia::json_value(*record.parsed.report);
     const auto points = summary.get<ruvia::model_map<ruvia::json_value>>("values").take_value();
     require(points && points->size() == 4 && points->at("a").view() == R"({"value":1})" && points->at("b").view() == R"({"value":2})", "cycle did not merge all parsed points");
     require(points->at("a\"b").view() == R"({"value":1.00e-4,"unit":"m\\s"})" && points->at("latest").view() == R"({"value":null})", "cycle changed a point token or lost the latest value");
@@ -1600,7 +1602,7 @@ void testModbusTypesAndPriority() {
     packet.occurredAtMs = 5000;
     packet.payload = modbusReadResponse(10, 1, { 0x01 });
     actions = engine.consume(packet);
-    require(first(actions, collector::ProtocolActionKind::PublishParsed).parsed.valuesJson.find("\"value\":1") != std::string::npos, "Modbus coil response was not parsed bitwise");
+    require(ruvia::to_json(*first(actions, collector::ProtocolActionKind::PublishParsed).parsed.report).find("\"value\":1") != std::string::npos, "Modbus coil response was not parsed bitwise");
     require(first(actions, collector::ProtocolActionKind::Send).bytes == modbusWrite(12), "Modbus high-priority write did not jump ahead of a normal read");
     packet.payload = modbusWrite(12);
     actions = engine.consume(packet);
@@ -1918,7 +1920,7 @@ void testS7() {
     packet.payload = s7ReadResponseForRequest(immediatePoll);
     actions = engine.consume(packet);
     require(has(actions, collector::ProtocolActionKind::PublishParsed), "S7 immediate poll response was not parsed");
-    require(first(actions, collector::ProtocolActionKind::PublishParsed).parsed.rawPayloads == std::vector<std::vector<std::uint8_t>>{ packet.payload }, "S7 multi-element history did not retain its exact response as an array");
+    require(test::samePackets(first(actions, collector::ProtocolActionKind::PublishParsed).parsed.rawPayloads, std::vector<std::vector<std::uint8_t>>{ packet.payload }), "S7 multi-element history did not retain its exact response as an array");
     require(first(actions, collector::ProtocolActionKind::Send).bytes == expectedDisconnect, "S7 did not send the iot-manager ISO-DR packet after polling");
     auto pollToken = first(actions, collector::ProtocolActionKind::ScheduleDeadline).deadlineToken;
     // 写命令回读后快读窗口打开：已排定的常规轮询被取消，并按 commandFastReadInterval 重新排定。
@@ -1940,9 +1942,9 @@ void testS7() {
     packet.payload = s7ReadResponse(1);
     actions = engine.consume(packet);
     require(has(actions, collector::ProtocolActionKind::PublishParsed), "S7 response was not parsed");
-    require(first(actions, collector::ProtocolActionKind::PublishParsed).parsed.rawPayloads == std::vector<std::vector<std::uint8_t>>{ packet.payload }, "S7 history retained a response from another acquisition");
+    require(test::samePackets(first(actions, collector::ProtocolActionKind::PublishParsed).parsed.rawPayloads, std::vector<std::vector<std::uint8_t>>{ packet.payload }), "S7 history retained a response from another acquisition");
     require(has(actions, collector::ProtocolActionKind::CompleteCommand), "S7 read did not complete");
-    require(first(actions, collector::ProtocolActionKind::PublishParsed).parsed.valuesJson.find("4660") != std::string::npos, "S7 DB value was not decoded");
+    require(ruvia::to_json(*first(actions, collector::ProtocolActionKind::PublishParsed).parsed.report).find("4660") != std::string::npos, "S7 DB value was not decoded");
     require(first(actions, collector::ProtocolActionKind::Send).bytes == expectedDisconnect, "S7 read did not close only the PLC session");
 
     actions = engine.execute("s7-connection", { .id = "s7-write", .deviceId = "s7-device", .deviceCode = "S7-1", .kind = "write", .payload = s7WriteRequest(77), .readbackPayload = s7ReadRequest(78), .expectedReadbackData = { 0x12, 0x34 } });
@@ -2147,12 +2149,11 @@ void testProtocolJsonEscaping() {
     device.elements.push_back({ .id = "point", .name = std::string("A\x01\tB") + static_cast<char>(0xC0) + "\"", .unit = "\x1f", .dataType = "UINT16", .byteOrder = "BIG_ENDIAN", .registerType = "HOLDING_REGISTER", .address = 0, .quantity = 1 });
     const std::array<std::uint8_t, 12> request{ 0, 1, 0, 0, 0, 6, 1, 3, 0, 0, 0, 1 };
     const std::array<std::uint8_t, 11> response{ 0, 1, 0, 0, 0, 5, 1, 3, 2, 0x12, 0x34 };
-    const auto json = collector::modbus::Session::decodeRead(device, request, response);
-    const auto report = ruvia::json_value::parse(json).value();
-    const auto points = report.get<ruvia::model_map<collector::SamplePoint>>("values").take_value();
-    require(points && points->contains("point"), "Modbus values JSON is invalid");
-    const auto& point = points->at("point");
-    require(point.get<"name">().view() == "A\x01\tB\uFFFD\"" && point.get<"unit">().view() == "\x1f", "Modbus must preserve control characters and replace invalid UTF-8");
+    const auto decoded = collector::modbus::Session::decodeRead(device, request, response);
+    // 仅调试输出需要整报 JSON。控制字符转义和非法 UTF-8 替换都发生在这个边界。
+    const auto report = test::report(ruvia::to_json(*decoded));
+    const auto& point = report->get<"values">().at("point");
+    require(point.get<"name">()->view() == "A\x01\tB\uFFFD\"" && point.get<"unit">()->view() == "\x1f", "Modbus must preserve control characters and replace invalid UTF-8");
 }
 
 struct CollectorTestWorker {
@@ -2215,8 +2216,9 @@ void testSessionDeadlines() {
     const auto deferIdle = router.pollGate("00000000-0000-7000-8000-000000000001");
     busy->open(worker, wake);
     service::message::ParsedDeviceMessage sample;
-    sample.valuesJson.resize(service::telemetry::Inbox::kPollBytes * 3 / 4);
-    require(busy->push(sample, {}), "could not enqueue the in-flight poll");
+    sample.rawPayloads.push_back(std::make_shared<const service::message::PacketBytes>(service::telemetry::Inbox::kPollBytes * 3 / 4));
+    sample.deviceId = "00000000-0000-7000-8000-000000000002";
+    require(router.offer({ &sample, 1 }) == 0, "could not enqueue the in-flight poll");
     deadlines.schedule("live", 2, overdue, deferBusy);
     deadlines.schedule("live", 3, overdue);
     deadlines.schedule("live", 4, overdue, deferIdle);
@@ -4214,6 +4216,73 @@ void testAtomicPendingCommandDispatch() {
     });
 }
 
+void testClaimedCommandDispatch() {
+    runRedisTest([](const ruvia::redis_executor& redis) -> ruvia::task<void> {
+        constexpr std::string_view exhausted = "test:dispatch:ambiguous";
+        constexpr std::string_view stream = "test:dispatch:collector";
+        constexpr std::string_view edge = "test:dispatch:edge";
+        constexpr std::string_view full = "test:dispatch:full";
+        // The first XADD can consume the last possible ID. The next one fails inside the
+        // same script, after Redis has already applied (and cannot roll back) the first.
+        (void)co_await redisCommand(redis, { "XADD", exhausted, "18446744073709551615-18446744073709551614", "id", "seed" });
+        (void)co_await redisCommand(redis, { "XADD", stream, "1-0", "id", "seed" });
+        (void)co_await redisCommand(redis, { "RPUSH", edge, "seed" });
+        (void)co_await redisCommand(redis, { "RPUSH", full, "seed" });
+
+        std::vector<service::command::persistence::ClaimedCommand> claimed;
+        const auto add = [&](std::string_view id, std::string_view queue, std::int32_t maximum, std::string_view payload, std::string_view node = {}) {
+            claimed.emplace_back().set<"id">(id).set<"queue_key">(queue).set<"queue_kind">(node.empty() ? "stream" : "list").set<"max_length">(maximum).set<"payload">(payload).set<"node_id">(node);
+        };
+        add("ambiguous-first", exhausted, 3, R"(["id","first"])");
+        add("collector-first", stream, 2, R"(["id","first"])");
+        add("edge-first", edge, 3, R"(["410042"])", "node-a");
+        add("bad-fields", stream, 2, R"(["unpaired"])");
+        add("bad-hex", edge, 3, R"(["ZZ"])", "node-a");
+        add("ambiguous-second", exhausted, 3, R"(["id","second"])");
+        add("collector-overflow", stream, 2, R"(["id","overflow"])");
+        add("edge-second", edge, 3, R"(["43"])", "node-a");
+        add("edge-overflow", edge, 3, R"(["44"])", "node-a");
+        add("collector-second", stream, 4, R"(["id","second","extra","field"])");
+        add("wrong-type", stream, 4, R"(["45"])", "node-b");
+        add("collector-third", stream, 5, R"(["id","third"])");
+        add("collector-lower-limit", stream, 4, R"(["id","late"])");
+        add("edge-third", edge, 5, R"(["46"])", "node-a");
+        add("full-node", full, 1, R"(["47"])", "node-c");
+
+        const auto result = co_await service::command::detail::deliverClaimedCommands(redis, kChannels, claimed);
+        constexpr std::string_view expected[]{
+            "UNKNOWN",
+            "AWAITING_RESULT",
+            "AWAITING_RESULT",
+            "UNKNOWN",
+            "UNKNOWN",
+            "UNKNOWN",
+            "REJECTED",
+            "AWAITING_RESULT",
+            "REJECTED",
+            "AWAITING_RESULT",
+            "UNKNOWN",
+            "AWAITING_RESULT",
+            "REJECTED",
+            "AWAITING_RESULT",
+            "REJECTED"
+        };
+        require(result.outcomes.size() == std::size(expected), "claimed commands lost a settlement");
+        for (std::size_t index = 0; index < result.outcomes.size(); ++index) {
+            const auto& outcome = result.outcomes[index];
+            require(outcome.id == claimed[index].get<"id">() && outcome.status == expected[index], "batch outcome was applied to the wrong command");
+            require((outcome.failure == "queue_capacity_exceeded") == (outcome.status == "REJECTED") && outcome.failure.empty() == (outcome.status == "AWAITING_RESULT"), "a failed enqueue was confused with a confirmed capacity rejection");
+        }
+        require(result.wakeNodes.size() == 1 && result.wakeNodes.front() == "node-a", "a node was woken twice or without an accepted command");
+        const auto ambiguous = co_await redisCommand(redis, { "XRANGE", exhausted, "-", "+" });
+        require(ambiguous.array().size() == 2 && ambiguous.array()[1].array()[1].array()[1].string() == "first", "ambiguous batch lost the already-applied prefix");
+        const auto ordered = co_await redisCommand(redis, { "XRANGE", stream, "-", "+" });
+        require(ordered.array().size() == 4 && ordered.array()[0].array()[1].array()[1].string() == "seed" && ordered.array()[1].array()[1].array()[1].string() == "first" && ordered.array()[2].array()[1].array()[1].string() == "second" && ordered.array()[2].array()[1].array().size() == 4 && ordered.array()[2].array()[1].array()[3].string() == "field" && ordered.array()[3].array()[1].array()[1].string() == "third", "a queue limit change reordered or trimmed collector commands");
+        const auto binary = co_await redisCommand(redis, { "LRANGE", edge, "0", "-1" });
+        require(binary.array().size() == 4 && binary.array()[0].string() == "seed" && binary.array()[1].string() == std::string_view("A\0B", 3) && binary.array()[2].string() == "C" && binary.array()[3].string() == "F", "edge commands were corrupted or partially admitted out of order");
+    });
+}
+
 void testCollectorUuidOwnership() {
     service::common::UuidV7State firstWorker;
     service::common::UuidV7State secondWorker;
@@ -4326,6 +4395,7 @@ int main() {
         run("decimal signs", testDecimalSigns);
         run("command value decimal parsing", testCommandValueDecimalParsing);
         run("atomic pending command dispatch", testAtomicPendingCommandDispatch);
+        run("claimed command dispatch", testClaimedCommandDispatch);
         run("packet log", testPacketLog);
         std::cout << "collector protocol tests passed\n";
         return EXIT_SUCCESS;

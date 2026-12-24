@@ -21,7 +21,6 @@
 #include "service/features/collector/modbus/modbus.protocol.h"
 #include "service/features/collector/s7/s7.protocol.h"
 #include "service/features/collector/sl651/sl651.protocol.h"
-#include "service/features/edge/acquisition/acquisition.types.h"
 
 namespace service::edge::acquisition {
 namespace {
@@ -38,27 +37,17 @@ std::uint16_t le16(std::span<const std::uint8_t> wire, std::size_t offset) {
     return static_cast<std::uint16_t>((wire[offset + 1] << 8U) | wire[offset]);
 }
 
-RUVIA_MODEL(
-    AcquisitionPoint,
-    RUVIA_REQUIRED_FIELD(name, ruvia::model_string),
-    RUVIA_REQUIRED_FIELD(unit, ruvia::model_string),
-    RUVIA_REQUIRED_FIELD(value, ruvia::json_value, RUVIA_NULLABLE)
-);
+// 不同分片顺序重放时也必须得到同一布局。
+using OrderedPoints = std::map<std::string, message::ReportedPoint>;
 
-// Modbus emits a numeric function_code, SL651 emits text. The journal takes it from the record.
-RUVIA_MODEL(DecodedPoints, RUVIA_REQUIRED_FIELD(values, ruvia::model_map<ruvia::json_value>));
-
-// Replays compare the journaled valuesJson byte-for-byte, including point order.
-using OrderedPoints = std::map<std::string, ruvia::json_value>;
-
-ruvia::json_value decodedPoint(const collector::ElementDefinition& point, std::string value) {
+message::ReportedPoint decodedPoint(const collector::ElementDefinition& point, std::string value) {
     auto scalar = ruvia::json_value::parse(std::move(value));
     if (!scalar) {
         throw std::invalid_argument("invalid decoded acquisition value");
     }
-    AcquisitionPoint decoded;
+    message::ReportedPoint decoded;
     decoded.set<"name">(point.name).set<"unit">(point.unit).set<"value">(std::move(*scalar));
-    return ruvia::json_value(decoded);
+    return decoded;
 }
 
 std::span<const std::uint8_t> meterFrame(std::span<const std::uint8_t> frame) {
@@ -263,14 +252,9 @@ message::ParsedDeviceMessage RawAcquisition::decode(const pb::TelemetryRecord& r
     message::ParsedDeviceMessage result;
     result.observedAtMs = record.observed_at_ms();
     OrderedPoints values;
-    const auto merge = [&](std::string_view json) {
-        auto decoded = ruvia::parse_json<DecodedPoints>(json);
-        if (!decoded) {
-            throw std::invalid_argument("invalid decoded acquisition values");
-        }
-        auto points = std::move(*decoded).take<"values">();
-        for (auto& [id, value] : points) {
-            values.insert_or_assign(std::string(id.view()), std::move(value));
+    const auto merge = [&](const message::ReportPtr& report) {
+        for (const auto& [id, value] : report->get<"values">()) {
+            values.insert_or_assign(std::string(id.view()), value.clone());
         }
     };
     if (device.protocol == "SL651") {
@@ -299,7 +283,7 @@ message::ParsedDeviceMessage RawAcquisition::decode(const pb::TelemetryRecord& r
             input.bytes = response;
             for (const auto& action : session.consume(input)) {
                 if (action.kind == collector::ProtocolActionKind::PublishParsed) {
-                    merge(action.parsed.valuesJson);
+                    merge(action.parsed.report);
                     result.observedAtMs = action.parsed.observedAtMs;
                     complete = true;
                 }
@@ -359,14 +343,14 @@ message::ParsedDeviceMessage RawAcquisition::decode(const pb::TelemetryRecord& r
             }
         }
     }
-    AcquisitionValues document;
-    document.set<"function_code">(record.function_code()).set<"direction">("UP");
-    auto& points = document.ensure<"values">();
+    auto document = message::makeReport(record.function_code());
+    document->set<"direction">("UP");
+    auto& points = document->ensure<"values">();
     points.reserve(values.size());
     for (auto& [id, value] : values) {
         points.insert_or_assign(id, std::move(value));
     }
-    result.valuesJson = ruvia::to_json(document);
+    result.report = std::move(document);
     return result;
 }
 

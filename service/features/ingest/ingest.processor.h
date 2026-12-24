@@ -65,6 +65,7 @@ class Inbox final : public std::enable_shared_from_this<Inbox> {
 
     struct Backlog final {
         std::size_t samples{};
+        std::size_t bytes{};
         // 从信箱由空变为非空开始计时，取走部分积压不重开窗口。
         std::chrono::steady_clock::time_point since{};
     };
@@ -80,16 +81,13 @@ class Inbox final : public std::enable_shared_from_this<Inbox> {
 
     [[nodiscard]] std::uint64_t deferred() const noexcept { return deferred_.load(std::memory_order_relaxed); }
 
-    // 拒绝时样本保持不动。
-    [[nodiscard]] bool push(message::ParsedDeviceMessage& sample, std::shared_ptr<Commit> commit);
-
     // 以下只在归属 Worker 上调用。wake 须在 close 之前保持有效；close 拒绝剩余样本。
     void open(ruvia::worker_ref worker, infra::WakeLatch& wake);
     void close() noexcept;
     // 积压达到 count 时再次唤醒，用于攒批。
-    void demand(std::size_t count);
+    void demand(std::size_t count, std::size_t bytes = kCapacity);
     [[nodiscard]] Backlog backlog() const;
-    [[nodiscard]] std::vector<Delivery> take(std::size_t limit);
+    [[nodiscard]] std::vector<Delivery> take(std::size_t limit, std::size_t byteLimit = kCapacity);
 
     // 归属方串行处理，整批处理结束后一次释放已取出的额度。
     void release() noexcept;
@@ -99,12 +97,22 @@ class Inbox final : public std::enable_shared_from_this<Inbox> {
     [[nodiscard]] std::uint64_t rejected() const noexcept { return rejected_.load(std::memory_order_relaxed); }
 
   private:
+    friend class Router;
+
+    struct Input {
+        message::ParsedDeviceMessage& sample;
+        std::size_t bytes;
+    };
+
+    // 同一来源的一组样本一次入箱。返回未移动的尾部条数。
+    [[nodiscard]] std::size_t push(std::span<const Input> inputs, const std::shared_ptr<Commit>& commit);
     void wake(const ruvia::worker_ref& worker);
 
     mutable std::mutex mutex_;
     std::deque<Delivery> items_;
     ruvia::worker_ref worker_;
     std::size_t demand_{ 1 };
+    std::size_t byteDemand_{ kCapacity };
     std::chrono::steady_clock::time_point since_{};
     // 额度只在 mutex_ 内变更；轮询调度和停机排空只需在锁外读取总量。
     std::atomic<std::size_t> bytes_{};
@@ -146,8 +154,8 @@ class Router final {
         };
     }
 
-    // 轮询：投递即返回。积压超限或停机时返回 false，由调用方丢弃并计数。
-    [[nodiscard]] bool offer(message::ParsedDeviceMessage& sample) const;
+    // 轮询：投递即返回未入箱条数，调用方丢弃并计数。
+    [[nodiscard]] std::size_t offer(std::span<message::ParsedDeviceMessage> samples) const;
 
     // 推送：按调用顺序同步入箱，回执在事务提交后完成。
     [[nodiscard]] Receipt submit(const ruvia::worker_ref& origin, std::span<message::ParsedDeviceMessage> samples) const;
@@ -156,6 +164,7 @@ class Router final {
     [[nodiscard]] bool drain(std::chrono::milliseconds limit) const;
 
   private:
+    [[nodiscard]] std::size_t transfer(std::span<message::ParsedDeviceMessage> samples, const std::shared_ptr<Commit>& commit) const;
     std::vector<std::shared_ptr<Inbox>> owners_;
 };
 

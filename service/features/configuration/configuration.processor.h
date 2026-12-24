@@ -8,6 +8,7 @@
 #include <limits>
 #include <map>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -292,10 +293,12 @@ class ConfigurationProcessor final {
 
     // 重建运行配置投影；投影总是取自当前库状态，重复处理同一批变更结果不变。
     template <typename Context>
-    static ruvia::task<bool> applyRuntimeChanges(Context& context, const std::vector<service::message::StreamMessage>& messages) {
-        const bool changed = std::ranges::any_of(messages, [](const auto& message) {
-            const auto aggregate = message.get("aggregate");
-            return aggregate == "link" || aggregate == "device" || aggregate == "protocol";
+    static ruvia::task<bool> applyRuntimeChanges(Context& context, std::span<const infra::redis::StreamBatch> batches) {
+        const bool changed = std::ranges::any_of(batches, [](const auto& batch) {
+            return std::ranges::any_of(batch.messages, [](const auto& message) {
+                const auto aggregate = message.get("aggregate");
+                return aggregate == "link" || aggregate == "device" || aggregate == "protocol";
+            });
         });
         if (changed) {
             (void)co_await project(context, true);

@@ -340,7 +340,9 @@ auto SessionRuntime::consumeIngress(IngressPacket packet) -> ruvia::task<void> {
             const bool completeFrame = std::any_of(actions.begin(), actions.end(), [&](const auto& action) {
                 return (action.kind == ProtocolActionKind::PublishParsed ||
                         action.kind == ProtocolActionKind::ObserveParsed) &&
-                    std::find(action.parsed.rawPayloads.begin(), action.parsed.rawPayloads.end(), packet.payload) != action.parsed.rawPayloads.end();
+                    std::ranges::any_of(action.parsed.rawPayloads, [&](const auto& raw) {
+                           return *raw == packet.payload;
+                       });
             });
             if (!completeFrame) {
                 // 调试记录也会挂起，不能让并发命令取走入站确认的前置写入。
@@ -394,6 +396,8 @@ ruvia::task<void> SessionRuntime::applyActions(std::string connectionId, std::ui
     }
     const auto* network = connections_.network(connectionId);
     const bool debug = network && engine_.snapshot()->isDebugLink(network->linkId);
+    std::vector<message::ParsedDeviceMessage> batch;
+    Publication pending;
     for (auto& action : actions) {
         if (action.connectionId.empty()) {
             action.connectionId = connectionId;
@@ -453,7 +457,9 @@ ruvia::task<void> SessionRuntime::applyActions(std::string connectionId, std::ui
                 break;
             case ProtocolActionKind::ObserveParsed:
             case ProtocolActionKind::DiscardCollection:
-            case ProtocolActionKind::PublishParsed:
+            case ProtocolActionKind::PublishParsed: {
+                auto& sample = action.parsed;
+                const auto& scope = sample.packetScope;
                 if (action.parsed.acquisitionId.empty()) {
                     action.parsed.acquisitionId = action.commandId.empty() ? service::infra::nextUuidV7(uuidState_) : action.commandId;
                 }
@@ -462,22 +468,42 @@ ruvia::task<void> SessionRuntime::applyActions(std::string connectionId, std::ui
                     action.parsed.rawPacketIds.push_back(service::infra::nextUuidV7(uuidState_));
                 }
                 if (!action.acquisitionSummary && engine_.snapshot()->isDebugLink(action.parsed.linkId)) {
+                    const bool restricted = scope && scope->devices.size() != 1;
+                    if (restricted && batch.empty()) {
+                        // 整包原文只记一次到链路，设备调试只展示自己的解析结果。
+                        co_await captureDebug(sample.linkId, action.connectionId, sessionEpoch, "", "RX", *sample.rawPayloads.front(), sample.occurredAtMs, {}, false, {}, "transport_only", {}, nullptr, {}, service::infra::nextUuidV7(uuidState_));
+                    }
                     std::size_t rawIndex = 0;
                     for (const auto& raw : action.parsed.rawPayloads) {
                         const auto& rawId = action.parsed.rawPacketIds[rawIndex++];
-                        co_await captureDebug(action.parsed.linkId, action.connectionId, sessionEpoch, "", "RX", raw, action.parsed.occurredAtMs, action.parsed.deviceId, false, rawId, action.kind == ProtocolActionKind::DiscardCollection ? "acquisition_partial" : action.kind == ProtocolActionKind::PublishParsed ? "acquisition_success"
-                                                                                                                                                                                                                                                                                                                        : "received",
+                        co_await captureDebug(action.parsed.linkId, action.connectionId, sessionEpoch, "", "RX", restricted ? std::span<const std::uint8_t>{} : std::span<const std::uint8_t>(*raw), action.parsed.occurredAtMs, action.parsed.deviceId, restricted, rawId, action.kind == ProtocolActionKind::DiscardCollection ? "acquisition_partial" : action.kind == ProtocolActionKind::PublishParsed ? "acquisition_success"
+                                                                                                                                                                                                                                                                                                                                                                                                            : "received",
                                               action.reason,
-                                              (rawIndex != action.parsed.rawPayloads.size()) ? std::string_view{} : std::string_view(action.parsed.valuesJson),
+                                              rawIndex == action.parsed.rawPayloads.size() ? action.parsed.report.get() : nullptr,
                                               action.replyToPacketId,
                                               action.acquisitionId.empty() ? action.parsed.acquisitionId : action.acquisitionId);
                     }
                 }
                 if (action.kind == ProtocolActionKind::PublishParsed) {
-                    packets_.parsed(action.parsed, sessionEpoch);
-                    publish(connectionId, sessionEpoch, action);
+                    packets_.parsed(sample, sessionEpoch);
+                    const auto count = scope ? scope->records : 1;
+                    if (action.publicationToken) {
+                        pending.confirmations.reserve(count);
+                        pending.confirmations.push_back({ action.publicationToken, sample.rawPacketIds.empty() ? std::string{} : sample.rawPacketIds.front(), sample.acquisitionId });
+                    }
+                    if (count == 1) {
+                        publish(connectionId, sessionEpoch, { &sample, 1 }, std::exchange(pending, {}));
+                    } else {
+                        batch.reserve(count);
+                        batch.push_back(std::move(sample));
+                        if (batch.size() == count) {
+                            publish(connectionId, sessionEpoch, batch, std::exchange(pending, {}));
+                            batch.clear();
+                        }
+                    }
                 }
                 break;
+            }
             case ProtocolActionKind::CompleteCommand: {
                 co_await CollectorPacketProcessor::completeAcquisition(redis_, identity_.channels, action);
                 co_await finishDebugResponse(action.connectionId, sessionEpoch, true, {}, action.commandId);
@@ -508,14 +534,13 @@ ruvia::task<void> SessionRuntime::applyActions(std::string connectionId, std::ui
     }
 }
 
-void SessionRuntime::publish(const std::string& connectionId, std::uint64_t sessionEpoch, ProtocolAction& action) {
-    auto& sample = action.parsed;
-    if (action.publicationToken == 0) {
-        samples_.offer(sample, sessionEpoch);
+void SessionRuntime::publish(const std::string& connectionId, std::uint64_t sessionEpoch, std::span<message::ParsedDeviceMessage> samples, Publication publication) {
+    if (publication.confirmations.empty()) {
+        samples_.offer(samples, sessionEpoch);
         return;
     }
-    Publication publication{ .receipt = {}, .sessionEpoch = sessionEpoch, .token = action.publicationToken, .packetId = sample.rawPacketIds.empty() ? std::string{} : sample.rawPacketIds.front(), .acquisitionId = sample.acquisitionId };
-    publication.receipt = samples_.submit(sample, sessionEpoch);
+    publication.sessionEpoch = sessionEpoch;
+    publication.receipt = samples_.submit(samples, sessionEpoch);
     const auto [queue, idle] = publications_.try_emplace(connectionId);
     queue->second.push_back(std::move(publication));
     if (idle) {
@@ -571,12 +596,14 @@ ruvia::task<void> SessionRuntime::acknowledge(std::string connectionId, std::vec
             if (publication.sessionEpoch != epoch) {
                 continue;
             }
-            for (auto& action : engine_.parsedPublished(connectionId, publication.token)) {
-                if (action.acquisitionId.empty()) {
-                    action.acquisitionId = publication.acquisitionId;
+            for (const auto& confirmation : publication.confirmations) {
+                for (auto& action : engine_.parsedPublished(connectionId, confirmation.token)) {
+                    if (action.acquisitionId.empty()) {
+                        action.acquisitionId = confirmation.acquisitionId;
+                    }
+                    action.replyToPacketId = confirmation.packetId;
+                    actions.push_back(std::move(action));
                 }
-                action.replyToPacketId = publication.packetId;
-                actions.push_back(std::move(action));
             }
         }
         co_await applyActions(connectionId, epoch, std::move(actions));
@@ -586,7 +613,7 @@ ruvia::task<void> SessionRuntime::acknowledge(std::string connectionId, std::vec
     }
 }
 
-ruvia::task<void> SessionRuntime::captureDebug(std::string_view linkId, std::string_view connectionId, std::uint64_t sessionEpoch, std::string_view address, std::string_view direction, std::span<const std::uint8_t> bytes, std::int64_t timestamp, std::string_view knownDevice, bool deviceOnly, std::string_view eventId, std::string_view status, std::string_view reason, std::string_view parsedJson, std::string_view replyToPacketId, std::string_view acquisitionId) {
+ruvia::task<void> SessionRuntime::captureDebug(std::string_view linkId, std::string_view connectionId, std::uint64_t sessionEpoch, std::string_view address, std::string_view direction, std::span<const std::uint8_t> bytes, std::int64_t timestamp, std::string_view knownDevice, bool deviceOnly, std::string_view eventId, std::string_view status, std::string_view reason, const message::PointReport* report, std::string_view replyToPacketId, std::string_view acquisitionId) {
     // 只有链路或其设备开启调试时才做设备归属与存储；其余报文不进入调试路径。
     const auto snapshot = engine_.snapshot();
     if (!snapshot->isDebugLink(linkId)) {
@@ -601,8 +628,8 @@ ruvia::task<void> SessionRuntime::captureDebug(std::string_view linkId, std::str
     const auto peerAddress = !address.empty() ? std::string(address) : connection ? connection->remoteAddress
                                                                                   : std::string{};
     const auto& routes = routes_.index();
-    const auto* selected = current ? engine_.identifyDebugDevice(*snapshot, { .linkId = linkId, .targetId = connection ? std::string_view(connection->targetId) : std::string_view{}, .direction = direction, .knownDevice = knownDevice, .deviceOnly = deviceOnly, .bytes = bytes, .boundDevices = routes.bindings(connectionId, sessionEpoch) }) : nullptr;
-    co_await CollectorPacketProcessor::recordDebugPacket(redis_, identity_.channels, uuidState_, *link, selected, direction, peerAddress, bytes, timestamp, deviceOnly, eventId, status, reason, parsedJson, replyToPacketId, acquisitionId);
+    const auto* selected = current && !(link->protocol == "MQTT" && direction == "RX" && knownDevice.empty()) ? engine_.identifyDebugDevice(*snapshot, { .linkId = linkId, .targetId = connection ? std::string_view(connection->targetId) : std::string_view{}, .direction = direction, .knownDevice = knownDevice, .deviceOnly = deviceOnly, .bytes = bytes, .boundDevices = routes.bindings(connectionId, sessionEpoch) }) : nullptr;
+    co_await CollectorPacketProcessor::recordDebugPacket(redis_, identity_.channels, uuidState_, *link, selected, direction, peerAddress, bytes, timestamp, deviceOnly, eventId, status, reason, report, replyToPacketId, acquisitionId);
 }
 
 ruvia::task<void> SessionRuntime::finishDebugResponse(std::string_view connectionId, std::uint64_t sessionEpoch, bool success, std::string_view reason, std::string_view commandId) {

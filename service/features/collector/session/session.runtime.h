@@ -59,13 +59,17 @@ class SessionRuntime final {
     ruvia::task<void> releaseRoutes() { return routes_.releaseAll(); }
 
   private:
-    // 已交给归属 Worker、提交后才能向设备确认的一条上报。
-    struct Publication final {
-        telemetry::Receipt receipt;
-        std::uint64_t sessionEpoch{};
+    struct Confirmation final {
         std::uint64_t token{};
         std::string packetId;
         std::string acquisitionId;
+    };
+
+    // 一份物理上报一个回执；须等所有归属方提交，再按记录顺序推进协议状态。
+    struct Publication final {
+        telemetry::Receipt receipt;
+        std::uint64_t sessionEpoch{};
+        std::vector<Confirmation> confirmations;
     };
 
     static ProtocolSessionFactoryRegistry protocols();
@@ -75,11 +79,11 @@ class SessionRuntime final {
     ruvia::task<void> consumeIngress(IngressPacket packet);
     ruvia::task<void> sendDirect(std::string connectionId, std::uint64_t sessionEpoch, std::vector<std::uint8_t> bytes, std::string commandId, std::string acquisitionId, std::string replyToPacketId);
     ruvia::task<void> completeDirectEgress(bool success, EgressLogContext egressLog);
-    ruvia::task<void> captureDebug(std::string_view linkId, std::string_view connectionId, std::uint64_t sessionEpoch, std::string_view address, std::string_view direction, std::span<const std::uint8_t> bytes, std::int64_t timestamp, std::string_view knownDevice = {}, bool deviceOnly = false, std::string_view eventId = {}, std::string_view status = {}, std::string_view reason = {}, std::string_view parsedJson = {}, std::string_view replyToPacketId = {}, std::string_view acquisitionId = {});
+    ruvia::task<void> captureDebug(std::string_view linkId, std::string_view connectionId, std::uint64_t sessionEpoch, std::string_view address, std::string_view direction, std::span<const std::uint8_t> bytes, std::int64_t timestamp, std::string_view knownDevice = {}, bool deviceOnly = false, std::string_view eventId = {}, std::string_view status = {}, std::string_view reason = {}, const message::PointReport* report = nullptr, std::string_view replyToPacketId = {}, std::string_view acquisitionId = {});
     ruvia::task<void> finishDebugResponse(std::string_view connectionId, std::uint64_t sessionEpoch, bool success, std::string_view reason = {}, std::string_view commandId = {});
     ruvia::task<bool> checkpointMqtt(const std::string& connectionId, std::uint64_t sessionEpoch);
     ruvia::task<void> applyActions(std::string connectionId, std::uint64_t sessionEpoch, std::vector<ProtocolAction> actions);
-    void publish(const std::string& connectionId, std::uint64_t sessionEpoch, ProtocolAction& action);
+    void publish(const std::string& connectionId, std::uint64_t sessionEpoch, std::span<message::ParsedDeviceMessage> samples, Publication publication);
     ruvia::task<void> awaitCommits(std::string connectionId);
     ruvia::task<void> acknowledge(std::string connectionId, std::vector<Publication> committed);
     ruvia::task<void> finishCommand(std::string_view commandId, bool success, std::string_view reason);

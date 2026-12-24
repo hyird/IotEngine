@@ -218,7 +218,7 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
         std::vector<std::uint8_t> expected;
         Phase phase = Phase::Write;
         std::optional<std::chrono::steady_clock::time_point> totalDeadline;
-        std::vector<std::vector<std::uint8_t>> rawFrames;
+        message::RawPayloads rawFrames;
         std::vector<std::string> rawPacketIds;
     };
 
@@ -416,7 +416,7 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
             pending_.reset();
             return;
         }
-        operation.rawFrames.emplace_back(frame.begin(), frame.end());
+        operation.rawFrames.push_back(std::make_shared<const message::PacketBytes>(frame.begin(), frame.end()));
         operation.rawPacketIds.push_back(std::string(input.messageId) + ":frame:" + std::to_string(nextPacket_++));
         if (!reply.nextRequest.empty()) {
             send(std::move(reply.nextRequest), actions);
@@ -458,13 +458,12 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
         message.source = "query";
         message.rawPayloads = std::move(operation.rawFrames);
         message.rawPacketIds = std::move(operation.rawPacketIds);
-        SampleValues report;
-        report.set<"functionCode">("POLL");
-        SamplePoint& sample = report.ensure<"values">().insert_or_assign(element.id);
+        auto report = message::makeReport("POLL");
+        message::ReportedPoint& sample = report->ensure<"values">().insert_or_assign(element.id);
         sample.set<"name">(element.name);
         sample.set<"unit">(element.unit);
         sample.set<"value">(ruvia::json_value::parse(state.exchange.decode(element, data)).value());
-        message.valuesJson = ruvia::to_json(report);
+        message.report = std::move(report);
         return { .kind = ProtocolActionKind::PublishParsed, .connectionId = connectionId_, .deviceId = device.id, .deviceCode = device.code, .parsed = std::move(message), .responseSuccess = true };
     }
 

@@ -13,7 +13,7 @@
 
 - **C++20 工具链**：Linux 使用 LLVM/Clang musl 工具链（`x64-linux-musl`），Windows 使用 Visual Studio 2026 MSVC（`x64-windows-static`）；Windows 原生客户端使用 Visual Studio 2022 C++ 工具链与 Windows SDK（见 [clients/windows/README.md](clients/windows/README.md)）。
 - **构建与前端工具**：CMake `>= 3.28`（运行 CTest 集成测试夹具需 `>= 3.29`）、Ninja（Linux）、Git、已 bootstrap 的 vcpkg（环境变量 `VCPKG_ROOT` 指向其根目录）、`mise` 与 Bun `1.4.4`。
-- **运行依赖**：PostgreSQL / TimescaleDB、Redis。
+- **运行依赖**：PostgreSQL / TimescaleDB、Redis 6.2 或更高版本（开放接入批量投递使用 `ZMSCORE`）。
 
 ## 快速开始
 

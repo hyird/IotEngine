@@ -75,7 +75,7 @@ ruvia::task<void> storeDebugPacket(ruvia::upgraded_context& c, std::string_view 
         co_await packet_log::DebugPacketProcessor::finishAcquisition(redis(c), c.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, acquisitionId, packet.acquisition_state());
         co_return;
     }
-    std::string parsedJson;
+    message::ReportPtr parsed;
     if (packet.has_parsed_value()) {
         if (packet.direction() != "RX" || packet.parsed_value().ByteSizeLong() > 12288 || deviceId.empty()) {
             co_return;
@@ -87,10 +87,10 @@ ruvia::task<void> storeDebugPacket(ruvia::upgraded_context& c, std::string_view 
             co_return;
         }
         decoded.set_protocol(pb::PROTOCOL_SL651); // Allows existing binary-value formatting; no wire decoding.
-        parsedJson = protocol::TelemetryValues::telemetryJson(decoded);
+        parsed = protocol::TelemetryValues::telemetry(decoded);
     }
     const auto nodeName = link->is_null<"node_name">() ? std::string_view{} : std::string_view(link->get<"node_name">());
-    co_await packet_log::DebugPacketProcessor::recordPacket(redis(c), c.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, c.worker_state<service::common::UuidV7State>(), linkId, deviceId, packet.direction(), "edge", packet.client_address(), std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(packet.payload().data()), packet.payload().size()), packet.observed_at_ms(), captureLink, captureDevice, std::string(nodeId) + ":" + service::common::uuidText(packet.packet_id()), packet.status(), packet.reason(), parsedJson, packet.reply_to_packet_id().size() == 16 ? std::string(nodeId) + ":" + service::common::uuidText(packet.reply_to_packet_id()) : std::string{}, packet.has_parsed_value(), packet.payload_offset(), acquisitionId, nodeId, nodeName);
+    co_await packet_log::DebugPacketProcessor::recordPacket(redis(c), c.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, c.worker_state<service::common::UuidV7State>(), linkId, deviceId, packet.direction(), "edge", packet.client_address(), std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(packet.payload().data()), packet.payload().size()), packet.observed_at_ms(), captureLink, captureDevice, std::string(nodeId) + ":" + service::common::uuidText(packet.packet_id()), packet.status(), packet.reason(), parsed.get(), packet.reply_to_packet_id().size() == 16 ? std::string(nodeId) + ":" + service::common::uuidText(packet.reply_to_packet_id()) : std::string{}, packet.has_parsed_value(), packet.payload_offset(), acquisitionId, nodeId, nodeName);
 }
 
 ruvia::task<void> saveLogResult(ruvia::upgraded_context& c, std::string_view nodeId, const pb::LogResult& result) {

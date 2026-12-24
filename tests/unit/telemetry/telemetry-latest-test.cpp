@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <exception>
 #include <iostream>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -16,6 +17,7 @@
 #include "service/common/telemetry/parsed.message.h"
 #include "service/features/telemetry/latest/latest.processor.h"
 #include "service/features/telemetry/state/state.processor.h"
+#include "service/features/telemetry_flow/fanout.processor.h"
 #include "service/infra/redis/commands.h"
 
 #include "tests/fixtures/redis/redis_server.fixture.h"
@@ -136,7 +138,7 @@ void verifyLiveView() {
         report(decode, "a", 150, R"({"values":{"sum":{"value":null,"quality":"missing","derived":true}}})", 160, true),
         report(decode, "unknown", 500, R"({"values":{}})")
     };
-    view.update(batch);
+    view.update(batch, view.generation());
     const auto current = view.cached("a");
     require(display(*first, "wide") == "18446744073709551615" && display(*current, "wide") == "123" && !current->find("removed"), "delta overwrote a reader's snapshot or resurrected a deleted point");
     require(display(*current, "sum") == "18446744073709549568" && current->find("sum")->dataType() == "UINT64", "same-time derived update lost ordering or precision");
@@ -144,7 +146,7 @@ void verifyLiveView() {
     require(view.expire(300).empty() && view.nextDeadline() == 340, "previous deadline expired a renewed subscription");
     require(view.expire(340) == std::vector<std::string>{ "a" } && view.expire(341).empty() && !view.cached("a")->online(340) && display(*view.cached("a"), "wide") == "123", "expiry was duplicated or cleared the last reading");
     const latest::LiveDelta activity[]{ report(decode, "a", 400, R"({"values":{}})") };
-    view.update(activity);
+    view.update(activity, view.generation());
     require(view.nextDeadline() == 600 && view.cached("a")->online(450), "empty activity failed to rearm online status");
     const auto started = view.generation();
     const std::vector<std::string> changed{ "a" };
@@ -157,7 +159,7 @@ void verifyLiveView() {
         report(decode, "a", 510, R"({"values":{"wide":{"value":0.10000000149011612},"removed":{"value":8}}})", 510),
         report(decode, "a", 509, R"({"values":{"wide":{"value":8},"sum":{"value":999}}})", 511)
     };
-    view.update(pending);
+    view.update(pending, recovering);
     const auto rebuilt = view.restore(row, &state, recovering, 550);
     require(display(*rebuilt, "wide") == "0.10000000149011612" && display(*rebuilt, "sum") == "999" && !rebuilt->find("removed") && view.nextDeadline() == 710, "racing partial deltas were lost or restored points outside the checkpoint directory");
     view.invalidate();
@@ -171,6 +173,70 @@ void verifyLiveView() {
     require(!view.cached("a") && !view.subscribed("a"), "last reader did not release its device");
     page.reset();
     require(!view.subscribed("b"), "stream closure retained its scope");
+}
+
+void verifyLiveInterests() {
+    auto hub = std::make_shared<service::live::LiveHub>();
+    hub->configureChannels("auth");
+    const service::telemetry::LiveEndpoint endpoint{ {}, hub, hub->trackSubscribers("realtime"), hub->trackSubscribers("history") };
+    latest::LiveView view;
+    view.setInterests(endpoint.devices);
+    test::Decoder decode;
+    service::telemetry::Changes batch{
+        { report(decode, "a", 100, R"({"values":{"x":{"value":1}}})"),
+          report(decode, "b", 101, R"({"values":{"x":{"value":2}}})"),
+          report(decode, "a", 102, R"({"values":{"x":{"value":3}}})") },
+        "a,b",
+        "b"
+    };
+    auto history = hub->subscribe({ "history" }, {}, {}, {}, {});
+    const auto onlyHistory = endpoint.audience(batch);
+    require(onlyHistory.history && !onlyHistory.realtime && !onlyHistory.generation, "history reader requested realtime frames");
+    require(endpoint.audience({ {}, "*", {} }).empty(), "realtime-only commit woke history reader");
+    auto realtime = hub->subscribe({ "realtime" }, {}, "user", "session", {});
+    const auto both = endpoint.audience(batch);
+    require(both.realtime && both.history && !both.generation, "SSE before visible-device registration lost a topic or requested frames");
+    history.reset();
+    require(endpoint.audience(batch).realtime && endpoint.audience({ {}, {}, "*" }).empty(), "realtime-only reader requested history");
+    auto page = view.subscribe();
+    auto detail = view.subscribe();
+    const std::string_view a[]{ "a" };
+    const std::string_view all[]{ "a", "b" };
+    const std::string_view unrelated[]{ "c" };
+    page->updateVisible(unrelated);
+    const auto none = endpoint.devices->filterDeltas(batch.deltas);
+    require(none && none->empty() && endpoint.audience(batch).realtime, "unrelated frames should be dropped without suppressing SSE IDs");
+    page->updateVisible(a);
+    detail->updateVisible(a);
+    const auto initial = endpoint.audience(batch);
+    const auto selected = endpoint.devices->filterDeltas(batch.deltas);
+    require(initial.generation && selected && selected->size() == 2 && selected->front().frame == batch.deltas.front().frame && selected->back().frame == batch.deltas.back().frame, "selection lost report order or included an unrelated device");
+    view.update(*selected, initial.generation);
+    const auto row = directory("a", "Modbus", R"({"registers":[{"id":"x"}]})");
+    require(display(*view.restore(row, nullptr, initial.generation, 150), "x") == "3", "selection lost a concurrent delta before the first snapshot");
+    page->updateVisible(all);
+    require(!endpoint.devices->filterDeltas(batch.deltas), "a fully visible batch was not shared");
+    const std::vector<std::string> checked{ "a" };
+    page->updateVisible({}, &checked);
+    require(!endpoint.devices->filterDeltas(batch.deltas), "partial revocation dropped a shared interest");
+    detail.reset();
+    const auto remaining = endpoint.devices->filterDeltas(batch.deltas);
+    require(remaining && remaining->size() == 1 && remaining->front().frame == batch.deltas[1].frame, "last release kept stale frames or lost unrelated visibility");
+    page->updateVisible(a);
+    view.update(*selected, initial.generation);
+    require(display(*view.restore(row, nullptr, view.generation(), 150), "x") == "-", "queued frames crossed a subscription lifetime");
+    const auto queued = endpoint.audience(batch);
+    view.invalidate();
+    view.update(*selected, queued.generation);
+    require(display(*view.restore(row, nullptr, view.generation(), 150), "x") == "-", "reconnect allowed stale frames to refill a discarded snapshot");
+    view.update(*selected, endpoint.audience(batch).generation);
+    require(display(*view.cached("a"), "x") == "3", "invalidation dropped the active device subscription");
+    page.reset();
+    require(!endpoint.audience(batch).generation && endpoint.audience(batch).realtime, "unregistered realtime reader lost its ID notifications");
+    hub->dispatch("auth", "session:session");
+    require(realtime->revoked() && !endpoint.wanted(), "revoked connection kept a telemetry interest");
+    realtime.reset();
+    require(!endpoint.wanted(), "revoked subscriber released a topic twice");
 }
 
 void verifyProtocols() {
@@ -213,6 +279,7 @@ ruvia::task<void> run(ruvia::event_loop_ref loop, std::uint16_t port) {
 int main() {
     try {
         verifyLiveView();
+        verifyLiveInterests();
         verifyProtocols();
         if (std::string_view(IOT_TEST_REDIS_SERVER).empty()) {
             std::cout << "Live View tests passed; Redis script test skipped: redis-server is not installed\n";

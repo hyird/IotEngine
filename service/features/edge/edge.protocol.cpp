@@ -8,27 +8,6 @@
 namespace service::edge::protocol {
 namespace {
 
-RUVIA_MODEL(
-    ProjectedPoint,
-    RUVIA_REQUIRED_FIELD(name, ruvia::model_string),
-    RUVIA_REQUIRED_FIELD(value, ruvia::json_value, RUVIA_NULLABLE),
-    RUVIA_REQUIRED_FIELD(dataType, ruvia::model_string),
-    RUVIA_REQUIRED_FIELD(unit, ruvia::model_string),
-    RUVIA_OPTIONAL_FIELD(derived, bool),
-    RUVIA_OPTIONAL_FIELD(visible, bool),
-    RUVIA_OPTIONAL_FIELD(value_text, ruvia::model_string),
-    RUVIA_OPTIONAL_FIELD(quality, ruvia::model_string),
-    RUVIA_OPTIONAL_FIELD(sample_time_ms, std::int64_t)
-);
-
-RUVIA_MODEL(
-    ProjectedTelemetry,
-    RUVIA_REQUIRED_FIELD(function_code, ruvia::model_string),
-    RUVIA_REQUIRED_FIELD(function_name, ruvia::model_string),
-    RUVIA_REQUIRED_FIELD(direction, ruvia::model_string),
-    RUVIA_REQUIRED_FIELD(values, ruvia::model_map<ProjectedPoint>)
-);
-
 // The meter sends fixed-point text. Preserve its scale and all significant digits.
 ruvia::json_value decimalValue(std::string_view text) {
     if (text.size() > 32 || text.find_first_not_of("-0123456789.") != std::string_view::npos) {
@@ -158,16 +137,16 @@ auto TelemetryValues::scalarText(const pb::ScalarValue& value) -> std::string {
     }
 }
 
-auto TelemetryValues::commandReadbackJson(const pb::CommandResult& result, bool externalIo) -> std::string {
+auto TelemetryValues::commandReadback(const pb::CommandResult& result, bool externalIo) -> message::ReportPtr {
     if (result.actual_values().empty()) {
         return {};
     }
-    return telemetryJson(externalIo ? pb::PROTOCOL_EXTERNAL_IO : pb::PROTOCOL_UNSPECIFIED, "READBACK", "command readback", "UP", result.actual_values(), true);
+    return project(externalIo ? pb::PROTOCOL_EXTERNAL_IO : pb::PROTOCOL_UNSPECIFIED, "READBACK", "command readback", "UP", result.actual_values(), true);
 }
 
-auto TelemetryValues::telemetryJson(pb::Protocol protocol, std::string_view functionCode, std::string_view functionName, std::string_view direction, const google::protobuf::RepeatedPtrField<pb::TelemetryValue>& values, bool readback) -> std::string {
-    ProjectedTelemetry telemetry;
-    auto& points = telemetry.ensure<"values">();
+auto TelemetryValues::project(pb::Protocol protocol, std::string_view functionCode, std::string_view functionName, std::string_view direction, const google::protobuf::RepeatedPtrField<pb::TelemetryValue>& values, bool readback) -> message::ReportPtr {
+    auto telemetry = message::makeReport(functionCode);
+    auto& points = telemetry->ensure<"values">();
     points.reserve(values.size());
     for (const auto& item : values) {
         if (readback && (item.element_id().empty() || !item.has_value() || item.value().value_case() == pb::ScalarValue::VALUE_NOT_SET)) {
@@ -195,8 +174,8 @@ auto TelemetryValues::telemetryJson(pb::Protocol protocol, std::string_view func
     if (readback && points.empty()) {
         return {};
     }
-    telemetry.set<"function_code">(functionCode).set<"function_name">(functionName).set<"direction">(direction);
-    return ruvia::to_json(telemetry);
+    telemetry->set<"function_name">(functionName).set<"direction">(direction);
+    return telemetry;
 }
 
 } // namespace service::edge::protocol

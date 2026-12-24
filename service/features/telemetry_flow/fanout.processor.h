@@ -3,6 +3,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <set>
@@ -21,16 +22,7 @@
 
 namespace service::telemetry {
 
-// 启动前发布一次。只有目标 Worker 能访问自己的 hub 和 LiveView；读者计数只用于决定是否投递。
-struct LiveEndpoint final {
-    ruvia::web_worker_ref worker;
-    std::weak_ptr<live::LiveHub> hub;
-    std::shared_ptr<const std::atomic_size_t> readers;
-};
-
-using LiveEndpoints = std::vector<LiveEndpoint>;
-
-// 一个事务提交后读者需要的内容，同进程各 Worker 共享同一份。设备 ID 以逗号分隔。
+// 一个事务提交后读者需要的内容。设备 ID 以逗号分隔。
 struct Changes final {
     // 空串表示未变化，星号表示该主题全部设备。
     static constexpr std::string_view kEverything = "*";
@@ -38,6 +30,31 @@ struct Changes final {
     std::string realtime;
     std::string history;
 };
+
+// SSE 的 ID 通知和快照的帧增量相互独立。只有目标 Worker 能访问自己的 hub 和 LiveView。
+struct LiveEndpoint final {
+    ruvia::web_worker_ref worker;
+    std::weak_ptr<live::LiveHub> hub;
+    std::shared_ptr<const std::atomic_size_t> realtime;
+    std::shared_ptr<const std::atomic_size_t> history;
+    std::shared_ptr<latest::DeviceInterests> devices = std::make_shared<latest::DeviceInterests>();
+
+    [[nodiscard]] bool wanted() const { return realtime->load() || history->load() || devices->generation(); }
+
+    struct Audience final {
+        bool realtime;
+        bool history;
+        std::uint64_t generation;
+
+        [[nodiscard]] bool empty() const { return !realtime && !history && !generation; }
+    };
+
+    [[nodiscard]] Audience audience(const Changes& changes) const {
+        return { !changes.realtime.empty() && realtime->load(), !changes.history.empty() && history->load(), changes.deltas.empty() ? 0 : devices->generation() };
+    }
+};
+
+using LiveEndpoints = std::vector<LiveEndpoint>;
 
 // 把已提交的变化送给读者：同进程直接投递增量；其他实例有读者时才经 Redis 通知，由对方重新读库。
 class Fanout final {

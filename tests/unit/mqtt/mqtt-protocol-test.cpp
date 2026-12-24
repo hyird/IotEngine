@@ -111,7 +111,7 @@ void testFramingAndRouting() {
         actions.insert(actions.end(), next.begin(), next.end());
     }
     require(actions.size() == 2 && actions.front().kind == ProtocolActionKind::PublishParsed && actions.front().deviceId == "1", "shared topic routing failed");
-    require(actions.front().parsed.valuesJson.find("23.5") != std::string::npos, "mapped value lost");
+    require(ruvia::to_json(*actions.front().parsed.report).find("23.5") != std::string::npos, "mapped value lost");
     require(fixture.receive(publication("devices", R"({"deviceCode":"1","temperature":23.5})", 1, 7, true)).empty(), "pending QoS1 duplicate was published");
     const auto ack = fixture.session->parsedPublished(actions.front().publicationToken);
     require(ack.size() == 1 && ack.front().bytes == mqtt::Bytes({ 0x40, 2, 0, 7 }), "PUBACK before/after publication incorrect");
@@ -167,7 +167,7 @@ void testPersistentSession() {
     const auto reused = next.receive(incoming);
     require(reused.size() == 2 && reused.front().parsed.acquisitionId != original.front().parsed.acquisitionId, "new publication reusing a packet ID was suppressed");
     const auto release = next.receive({ 0x62, 2, 0, 7 });
-    require(release.size() == 2 && release.front().parsed.valuesJson.find("10") != std::string::npos, "restart lost the QoS 2 payload");
+    require(release.size() == 2 && ruvia::to_json(*release.front().parsed.report).find("10") != std::string::npos, "restart lost the QoS 2 payload");
 
     Fixture lost;
     require(!dynamic_cast<mqtt::Session&>(*lost.session).restore(journal), "unexpected owner mismatch");
@@ -264,6 +264,10 @@ void testBatchPathsAndRetries() {
     const auto actions = fixture.session->consume(input);
     require(actions.size() == 4 && actions[0].deviceId == "0" && actions[2].deviceId == "1", "nested batch route failed");
     require(actions[0].parsed.acquisitionId != actions[2].parsed.acquisitionId, "batch records share a history identity");
+    const auto& scope = actions[0].parsed.packetScope;
+    require(scope && scope == actions[2].parsed.packetScope && scope->devices.size() == 2 && actions[0].parsed.rawPayloads.front() == actions[2].parsed.rawPayloads.front(), "one PUBLISH did not share its bytes and full device scope");
+    const auto unknown = fixture.receive(publication("devices", R"({"payload":{"devices":[{"meta":{"code":"0"},"metrics":{"temperature":20}},{"meta":{"code":"unknown"},"metrics":{"temperature":21}}]}})", 0));
+    require(unknown.size() == 2 && unknown.front().parsed.packetScope && unknown.front().parsed.packetScope->devices.empty(), "an unmapped device was exposed in a shared payload");
     require(fixture.session->parsedPublished(actions[0].publicationToken).empty(), "batch acknowledged before all devices were published");
     const auto ack = fixture.session->parsedPublished(actions[2].publicationToken);
     require(ack.front().bytes == mqtt::Bytes({ 0x40, 2, 0, 7 }), "batch did not acknowledge after publication");
@@ -336,7 +340,7 @@ void testTextAndBinaryCommands() {
         fixture.start();
         const auto payload = binary ? std::string("0\0\0\0\0\1", 6) : "0,256;unknown,100";
         const auto actions = fixture.receive(publication("devices/0", payload, 0));
-        require(actions.size() == 2 && actions.front().kind == ProtocolActionKind::PublishParsed && actions.front().parsed.valuesJson.find("256") != std::string::npos, "configured text/binary report failed");
+        require(actions.size() == 2 && actions.front().kind == ProtocolActionKind::PublishParsed && ruvia::to_json(*actions.front().parsed.report).find("256") != std::string::npos, "configured text/binary report failed");
         const auto command = dynamic_cast<CommandCapabilitySession*>(fixture.session.get())->execute({ .id = "encoded-command", .deviceId = "0", .elements = { { "temperature", "15" } } });
         require(command.front().kind == ProtocolActionKind::Send, "configured text/binary command rejected");
         const auto expected = binary ? std::string("0\0\0\0\x0f\0", 6) : "0,15";
@@ -413,7 +417,7 @@ void testNamedTemplates() {
     configureNamed(fixture, templateJson);
     fixture.start();
     const auto report = fixture.receive(publication("devices/0", R"({"report":{"code":"device\"\\code","temperature":7,"enabled":true,"label":"x","mode":"ON","other":1}})", 0));
-    require(report.front().kind == ProtocolActionKind::PublishParsed && report.front().parsed.valuesJson.find("7") != std::string::npos, "named command changed canonical report mapping");
+    require(report.front().kind == ProtocolActionKind::PublishParsed && ruvia::to_json(*report.front().parsed.report).find("7") != std::string::npos, "named command changed canonical report mapping");
     const std::string label = "quote\" slash\\ line\nnext";
     const auto command = fixture.execute({ .id = "named", .deviceId = "0", .elements = { { "temperature", "15" }, { "enabled", "1" }, { "label", label }, { "mode", "1" } } });
     const auto payload = publishedPayload(command);
@@ -666,9 +670,9 @@ void testMultipleReports() {
     const auto subscribed = fixture.receive({ 0x90, 4, 0, 1, 1, 1 });
     require(subscribed.front().kind == ProtocolActionKind::CancelDeadline, "multiple report SUBACK rejected");
     const auto temperature = fixture.receive(publication("devices/0/temperature", R"({"value":25,"enabled":false})", 0));
-    require(temperature.size() == 2 && temperature.front().parsed.valuesJson.find("25") != std::string::npos && temperature.front().parsed.valuesJson.find("enabled") == std::string::npos, "first report used another message mapping");
+    require(temperature.size() == 2 && ruvia::to_json(*temperature.front().parsed.report).find("25") != std::string::npos && ruvia::to_json(*temperature.front().parsed.report).find("enabled") == std::string::npos, "first report used another message mapping");
     const auto state = fixture.receive(publication("devices/0/state", R"({"enabled":true,"value":100})", 0));
-    require(state.size() == 2 && state.front().parsed.valuesJson.find("true") != std::string::npos && state.front().parsed.valuesJson.find("temperature") == std::string::npos, "second report used another message mapping");
+    require(state.size() == 2 && ruvia::to_json(*state.front().parsed.report).find("true") != std::string::npos && ruvia::to_json(*state.front().parsed.report).find("temperature") == std::string::npos, "second report used another message mapping");
     auto config = ruvia::parse_json<JsonFields>(device.calculationConfig).value();
     auto reports = config.at("reports").get<ruvia::model_array<service::common::MqttReport>>().value();
     reports.back().ensure<"pointFields">().front().set<"pointId">("unknown");

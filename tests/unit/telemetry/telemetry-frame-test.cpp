@@ -67,7 +67,7 @@ void testLayoutIdentity() {
     const auto first = decode(base);
     require(ruvia::uuid::try_parse(first->layout->id).has_value(), "layout identity cannot be stored as a UUID");
     auto next = base;
-    next.valuesJson = R"({"function_code":"3","values":{"a":{"value":"x","name":"流量","unit":"m3"},"b":{"value":null}}})";
+    next.report = test::report(R"({"function_code":"3","values":{"a":{"value":"x","name":"流量","unit":"m3"},"b":{"value":null}}})");
     require(decode(next)->layout == first->layout, "a value change produced another layout");
     std::vector<telemetry::LayoutPtr> otherDevice;
     require(telemetry::decodeFrame(base, decode.layouts, otherDevice)->layout == first->layout, "devices with equal content do not share a layout");
@@ -86,7 +86,7 @@ void testLayoutIdentity() {
              R"({"function_code":"3","values":{"a":{"value":1,"name":"流量","unit":"m3","type":"JPEG"},"b":{"value":true}}})",
              R"({"function_code":"4","values":{"a":{"value":1,"name":"流量","unit":"m3"},"b":{"value":true}}})" }) {
         variants.push_back(base);
-        variants.back().valuesJson = values;
+        variants.back().report = test::report(values);
     }
     variants.push_back(base);
     variants.back().source = "derived";

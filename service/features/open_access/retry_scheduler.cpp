@@ -1,7 +1,9 @@
 #include "service/features/open_access/retry_scheduler.h"
 
+#include <array>
 #include <cstddef>
 #include <exception>
+#include <span>
 #include <string_view>
 #include <vector>
 
@@ -53,13 +55,29 @@ ruvia::task<void> DeliveryRetryScheduler::runDue(ruvia::web_worker_context& cont
             targetIds.push_back(record.targetId);
         }
         const auto catalog = co_await loadCatalog(context, deviceIds, targetIds);
-        co_await runBatch(context.worker(), claim.records.size(), stop, [&](std::size_t index, ruvia::stop_token token) -> ruvia::task<void> {
+        std::array<RetryTarget, kTargetConcurrency> targets;
+        auto batch = std::span(targets).first(claim.records.size());
+        for (std::size_t index = 0; index < batch.size(); ++index) {
+            batch[index].target = currentTarget(catalog, claim.records[index]);
+        }
+        co_await prepareRetries(context, claim, batch);
+        co_await runBatch(context.worker(), batch.size(), stop, [&](std::size_t index, ruvia::stop_token token) -> ruvia::task<void> {
+            auto& item = batch[index];
+            if (item.error || !item.target) {
+                co_return;
+            }
             const auto& record = claim.records[index];
-            const auto* target = currentTarget(catalog, record);
-            if (co_await prepareRetry(context, record, claim.token, target != nullptr)) {
-                co_await targets_.attempt(context, *target, record.delivery, token, claim.token, record.attempts);
+            try {
+                co_await targets_.attempt(context, *item.target, record.delivery, token, claim.token, record.attempts);
+            } catch (...) {
+                item.error = std::current_exception();
             }
         });
+        for (const auto& item : batch) {
+            if (item.error) {
+                std::rethrow_exception(item.error);
+            }
+        }
         // 一轮只取一批，让新事件和投递结果也有消费机会。
         deadline_ = std::chrono::steady_clock::now();
     } catch (const std::exception&) {

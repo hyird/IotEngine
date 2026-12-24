@@ -14,9 +14,12 @@ export type HistoryFrame = {
 export async function historyFrames(db: Bun.SQL, device: string): Promise<HistoryFrame[]> {
     const rows =
         await db`SELECT frame.id,(extract(epoch FROM frame.report_time)*1000)::float8 AS at,frame.backfill,
-            frame.readings,frame.raw_payloads,layout.protocol,layout.source,layout.model_id,
+            frame.readings,coalesce(telemetry_packet_hex(frame.raw_packets),frame.raw_payloads,
+                CASE WHEN packet.id IS NOT NULL THEN jsonb_build_array(upper(encode(packet.payload,'hex'))) END
+            ) AS raw_payloads,layout.protocol,layout.source,layout.model_id,
             layout.function_code,layout.points
         FROM telemetry_frame frame JOIN telemetry_layout layout ON layout.id=frame.layout_id
+        LEFT JOIN telemetry_packet packet ON packet.id=frame.packet_id
         WHERE frame.device_id=${device} ORDER BY frame.report_time,frame.id`;
     return rows.map(
         (row: {

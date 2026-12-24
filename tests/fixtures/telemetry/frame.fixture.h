@@ -9,6 +9,8 @@
 #include "service/common/telemetry/parsed.message.h"
 #include "service/features/telemetry/frame/frame.processor.h"
 
+#include "tests/fixtures/telemetry/report.fixture.h"
+
 namespace test {
 
 inline service::message::ParsedDeviceMessage sample(std::string id, std::int64_t at, std::string values) {
@@ -19,7 +21,7 @@ inline service::message::ParsedDeviceMessage sample(std::string id, std::int64_t
     result.protocol = "Modbus";
     result.observedAtMs = at;
     result.occurredAtMs = at;
-    result.valuesJson = std::move(values);
+    result.report = report(values);
     return result;
 }
 

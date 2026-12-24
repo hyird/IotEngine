@@ -6,9 +6,7 @@
 
 namespace service::collector::modbus {
 
-RUVIA_MODEL(ModbusValues, RUVIA_REQUIRED_FIELD_NAME("function_code", functionCode, std::uint8_t), RUVIA_REQUIRED_FIELD(values, ruvia::model_map<SamplePoint>));
-
-auto Session::decodeRead(const DeviceDefinition& device, std::span<const std::uint8_t> requestWire, std::span<const std::uint8_t> responseWire) -> std::string {
+auto Session::decodeRead(const DeviceDefinition& device, std::span<const std::uint8_t> requestWire, std::span<const std::uint8_t> responseWire) -> message::ReportPtr {
     const bool tcp = device.modbusMode == "TCP";
     const auto request = requestDescriptor(requestWire, tcp);
     if (!request || requestWire.size() != (tcp ? 12U : 8U) ||
@@ -33,7 +31,7 @@ auto Session::decodeRead(const DeviceDefinition& device, std::span<const std::ui
     ResponseFrame frame;
     frame.functionCode = request->functionCode;
     frame.data.assign(responseWire.begin() + offset + 2, responseWire.end() - (tcp ? 0 : 2));
-    return valuesJson(device, frame, *request);
+    return decodeValues(device, frame, *request);
 }
 
 Session::Session(LinkDefinition link, std::string connectionId, std::string targetId, std::shared_ptr<const RuntimeSnapshot> snapshot, std::vector<const DeviceDefinition*> devices)
@@ -917,9 +915,9 @@ auto Session::parsedAction(const ProtocolInput& input, const DeviceDefinition& d
     message.onlineWindowMs =
         std::clamp<std::int64_t>(device.onlineTimeout, 1, 86400) * 1000;
     message.source = "query";
-    message.rawPayloads = { frame.raw };
+    message.rawPayloads = { std::make_shared<const message::PacketBytes>(frame.raw) };
     message.rawPacketIds = { std::string(input.messageId) + ":frame:" + std::to_string(nextPacketSequence_++) };
-    message.valuesJson = valuesJson(device, frame, request);
+    message.report = decodeValues(device, frame, request);
     return { .kind = ProtocolActionKind::PublishParsed,
              .connectionId = connectionId_,
              .deviceId = device.id,
@@ -927,10 +925,10 @@ auto Session::parsedAction(const ProtocolInput& input, const DeviceDefinition& d
              .parsed = std::move(message) };
 }
 
-auto Session::valuesJson(const DeviceDefinition& device, const ResponseFrame& frame, const RequestDescriptor& request) -> std::string {
-    ModbusValues report;
-    report.set<"functionCode">(frame.functionCode);
-    auto& values = report.ensure<"values">();
+auto Session::decodeValues(const DeviceDefinition& device, const ResponseFrame& frame, const RequestDescriptor& request) -> message::ReportPtr {
+    auto report = std::make_shared<message::PointReport>();
+    report->set<"function_code">(ruvia::json_value::parse(std::to_string(frame.functionCode)).value());
+    auto& values = report->ensure<"values">();
     const auto data = frame.data.empty() ? std::span<const std::uint8_t>{}
                                          : std::span<const std::uint8_t>(frame.data).subspan(1);
     constexpr std::array<std::string_view, 5> kRegisterTypes{ "", "COIL", "DISCRETE_INPUT", "HOLDING_REGISTER", "INPUT_REGISTER" };
@@ -967,7 +965,7 @@ auto Session::valuesJson(const DeviceDefinition& device, const ResponseFrame& fr
             .set<"value">(ruvia::json_value::parse(std::move(*numeric)).value())
             .set<"unit">(element.unit);
     }
-    return ruvia::to_json(report);
+    return report;
 }
 
 } // namespace service::collector::modbus

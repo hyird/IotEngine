@@ -33,18 +33,41 @@ return previous or ''
 )lua";
 
 // 原事件可能在结果落地后、ACK 前重放。已持久排期的目标只由认领者发送；缺失条目的
-// 孤立分数不能当成排期成功。KEYS：进度、排期；ARGV：条目前缀、事件前缀、目标列表。
+// 孤立分数不能当成排期成功。KEYS：排期、各事件进度；ARGV：条目前缀、每事件的
+// (事件前缀、目标数、目标列表)。逐事件返回局部下标或错误；损坏的进度只阻塞该设备。
 inline constexpr std::string_view kInitialTargetsScript = R"lua(
-local indexes = {}
-for i = 3, #ARGV do
-  local target = ARGV[i]
-  local id = ARGV[2] .. target
-  if redis.call('HEXISTS', KEYS[1], target) == 0 and
-      (not redis.call('ZSCORE', KEYS[2], id) or redis.call('HGET', ARGV[1] .. id, 'target_id') ~= target) then
-    indexes[#indexes + 1] = i - 3
+local function pending(progress, prefix, first, count)
+  local done = redis.call('HMGET', progress, unpack(ARGV, first, first + count - 1))
+  local ids, indexes = {}, {}
+  for i = 1, count do
+    if not done[i] then
+      ids[#ids + 1] = prefix .. ARGV[first + i - 1]
+      indexes[#indexes + 1] = i - 1
+    end
   end
+  if #ids == 0 then return indexes end
+  local scores = redis.call('ZMSCORE', KEYS[1], unpack(ids))
+  local targets = {}
+  for i, id in ipairs(ids) do
+    local index = indexes[i]
+    if not scores[i] or redis.call('HGET', ARGV[1] .. id, 'target_id') ~= ARGV[first + index] then
+      targets[#targets + 1] = index
+    end
+  end
+  return targets
 end
-return indexes
+local result, offset = {}, 2
+for i = 2, #KEYS do
+  local count = tonumber(ARGV[offset + 1])
+  if not count or count < 1 or count ~= math.floor(count) or offset + count + 1 > #ARGV then
+    return redis.error_reply('invalid initial target batch')
+  end
+  local ok, value = pcall(pending, KEYS[i], ARGV[offset], offset + 2, count)
+  result[i - 1] = ok and value or (type(value) == 'table' and value.err or tostring(value))
+  offset = offset + count + 2
+end
+if offset ~= #ARGV + 1 then return redis.error_reply('invalid initial target batch') end
+return result
 )lua";
 
 // 一次写入投递结果及其后继状态（成功进度或重试），调用方收到成功答复后才可 ACK 原事件。
@@ -78,16 +101,18 @@ if not success or token ~= '' then
   now = clock[1] * 1000 + math.floor(clock[2] / 1000)
 end
 local lease = redis.call('ZSCORE', KEYS[4], id)
-local attempts = 1
+local attempts, owner = 1, nil
 if token ~= '' then
-  if not lease or tonumber(lease) <= now or redis.call('HGET', KEYS[5], 'claim_token') ~= token then return false end
-  local previous = redis.call('HGET', KEYS[5], 'attempts')
-  if not positive(previous) then return redis.error_reply('invalid retry attempts') end
-  attempts = tonumber(previous) + 1
+  if not lease or tonumber(lease) <= now then return false end
+  owner = redis.call('HMGET', KEYS[5], 'claim_token', 'attempts', 'target_kind', 'access_key_id')
+  if owner[1] ~= token then return false end
+  if not positive(owner[2]) then return redis.error_reply('invalid retry attempts') end
+  attempts = tonumber(owner[2]) + 1
 elseif hasEntry then
   if lease then return false end
   -- 恢复旧写入曾留下的孤立 Hash，不能将它视为已成功排期。
-  if redis.call('HGET', KEYS[5], 'target_id') ~= target or redis.call('HGET', KEYS[5], 'event_id') ~= ARGV[8] then
+  local orphan = redis.call('HMGET', KEYS[5], 'target_id', 'event_id')
+  if orphan[1] ~= target or orphan[2] ~= ARGV[8] then
     return redis.error_reply('invalid orphan retry')
   end
 end
@@ -98,8 +123,7 @@ if fields.target_id ~= target or (fields.target_kind ~= 'webhook' and fields.tar
     or not fields.device_code or not fields.request_payload or id ~= fields.event_type .. ':' .. ARGV[8] .. ':' .. target then
   return redis.error_reply('invalid delivery fields')
 end
-if token ~= '' and (redis.call('HGET', KEYS[5], 'target_kind') ~= fields.target_kind or
-    redis.call('HGET', KEYS[5], 'access_key_id') ~= fields.access_key_id) then
+if owner and (owner[3] ~= fields.target_kind or owner[4] ~= fields.access_key_id) then
   return redis.error_reply('invalid delivery retry owner')
 end
 local changesQueue = not success or lease or hasEntry
@@ -158,34 +182,58 @@ for _, id in ipairs(due) do
   end
 end
 local before = redis.call('ZRANGE', KEYS[1], 0, 0, 'WITHSCORES')[2]
-for _, id in ipairs(expired) do redis.call('ZREM', KEYS[1], id) end
+if #expired > 0 then redis.call('ZREM', KEYS[1], unpack(expired)) end
+local leases = {}
 for _, entry in ipairs(claimed) do
   redis.call('HSET', ARGV[3] .. entry[1], 'claim_token', ARGV[4])
-  redis.call('ZADD', KEYS[1], now + lease, entry[1])
+  leases[#leases + 1] = now + lease
+  leases[#leases + 1] = entry[1]
 end
+if #leases > 0 then redis.call('ZADD', KEYS[1], unpack(leases)) end
 local after = redis.call('ZRANGE', KEYS[1], 0, 0, 'WITHSCORES')[2]
 if before ~= after then redis.call('PUBLISH', KEYS[2], after or '') end
 return {claimed, after and math.max(0, tonumber(after) - now) or false}
 )lua";
 
 // 查库期间可能已过租约。仅当前认领者可发送或清理已完成、已撤权的任务。
-// KEYS：排期、条目、进度、截止通知频道；ARGV：重试 ID、认领令牌、目标、是否仍授权。
+// KEYS：排期、截止通知频道、各项的 (条目、进度)；ARGV：认领令牌、各项的 (重试 ID、目标、是否仍授权)。
 inline constexpr std::string_view kPrepareRetryScript = R"lua(
-if #KEYS ~= 4 or #ARGV ~= 4 or ARGV[1] == '' or ARGV[2] == '' or ARGV[3] == ''
-    or (ARGV[4] ~= '1' and ARGV[4] ~= '0') then return redis.error_reply('invalid retry arguments') end
-local lease = redis.call('ZSCORE', KEYS[1], ARGV[1])
-local token = redis.call('HGET', KEYS[2], 'claim_token')
-local completed = redis.call('HEXISTS', KEYS[3], ARGV[3])
+local count = (#KEYS - 2) / 2
+if count < 1 or count > 100 or count ~= math.floor(count) or #ARGV ~= 1 + 3 * count or ARGV[1] == '' then
+  return redis.error_reply('invalid retry arguments')
+end
+local ids = {}
+for i = 1, count do
+  local id, target, allowed = ARGV[3*i - 1], ARGV[3*i], ARGV[3*i + 1]
+  if id == '' or target == '' or (allowed ~= '1' and allowed ~= '0') then
+    return redis.error_reply('invalid retry arguments')
+  end
+  ids[i] = id
+end
 local clock = redis.call('TIME')
 local now = clock[1] * 1000 + math.floor(clock[2] / 1000)
-if not lease or tonumber(lease) <= now or token ~= ARGV[2] then return 0 end
-if ARGV[4] == '1' and completed == 0 then return 1 end
-local before = redis.call('ZRANGE', KEYS[1], 0, 0, 'WITHSCORES')[2]
-redis.call('DEL', KEYS[2])
-redis.call('ZREM', KEYS[1], ARGV[1])
-local after = redis.call('ZRANGE', KEYS[1], 0, 0, 'WITHSCORES')[2]
-if before ~= after then redis.call('PUBLISH', KEYS[4], after or '') end
-return 0
+local leases = redis.call('ZMSCORE', KEYS[1], unpack(ids))
+local result, entries, removed = {}, {}, {}
+local function prepare(i)
+  local entry, progress = KEYS[2*i + 1], KEYS[2*i + 2]
+  if not leases[i] or tonumber(leases[i]) <= now or redis.call('HGET', entry, 'claim_token') ~= ARGV[1] then return 0 end
+  if ARGV[3*i + 1] == '1' and redis.call('HEXISTS', progress, ARGV[3*i]) == 0 then return 1 end
+  entries[#entries + 1] = entry
+  removed[#removed + 1] = ids[i]
+  return 0
+end
+for i = 1, count do
+  local ok, value = pcall(prepare, i)
+  result[i] = ok and value or (type(value) == 'table' and value.err or tostring(value))
+end
+if #removed > 0 then
+  local before = redis.call('ZRANGE', KEYS[1], 0, 0, 'WITHSCORES')[2]
+  redis.call('DEL', unpack(entries))
+  redis.call('ZREM', KEYS[1], unpack(removed))
+  local after = redis.call('ZRANGE', KEYS[1], 0, 0, 'WITHSCORES')[2]
+  if before ~= after then redis.call('PUBLISH', KEYS[2], after or '') end
+end
+return result
 )lua";
 
 } // namespace service::access::persistence

@@ -187,7 +187,7 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
         std::uint8_t qos;
         bool released = false;
         std::size_t sequence = 0;
-        Bytes frame;
+        message::RawPacket frame;
         std::string topic, payload, messageId;
         std::int64_t time;
     };

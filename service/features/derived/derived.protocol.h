@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "service/common/telemetry/derived_point.h"
+#include "service/common/telemetry/parsed.message.h"
 #include "service/utils/expression.h"
 
 namespace service::derived {
@@ -279,11 +280,7 @@ class Calculation final {
         return deadline;
     }
 
-    static ruvia::json_value pointValue(const common::DerivedPoint& definition, const Sample& sample);
-
-    static std::string pointJson(const common::DerivedPoint& definition, const Sample& sample) {
-        return pointValue(definition, sample).take_string();
-    }
+    static message::ReportedPoint pointValue(const common::DerivedPoint& definition, const Sample& sample);
 
   private:
     struct Program {
@@ -299,7 +296,7 @@ class Calculation final {
 // 实时设备状态和历史重放检查点使用相同的编码。
 struct StateCodec final {
     static std::string encode(const State& state);
-    static Sample sample(const ruvia::json_value& value, std::int64_t timestamp);
+    static Sample sample(const message::ReportedPoint& point, std::int64_t timestamp);
     static State decode(std::string_view wire);
 };
 

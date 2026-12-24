@@ -22,10 +22,12 @@ void require(bool value, const char* reason) {
     }
 }
 
+#include "tests/fixtures/telemetry/report.fixture.h"
+
 namespace {
 using Input = service::message::ParsedDeviceMessage;
 
-Input sample(std::string id, std::int64_t at, std::string values, std::string plan) {
+Input sample(std::string id, std::int64_t at, std::string values, service::message::CalculationPlan plan) {
     Input input;
     input.messageId = input.acquisitionId = std::move(id);
     input.deviceId = "device";
@@ -37,18 +39,16 @@ Input sample(std::string id, std::int64_t at, std::string values, std::string pl
     input.sessionEpoch = 7;
     input.storagePolicy = "change";
     input.storageIntervalSeconds = 60;
-    input.rawPayloads = { { 1, 2 } };
+    input.rawPayloads = { std::make_shared<const service::message::PacketBytes>(service::message::PacketBytes{ 1, 2 }) };
     input.observedAtMs = at;
     input.occurredAtMs = at + 100;
-    input.valuesJson = std::move(values);
-    input.derivedJson = std::move(plan);
+    input.report = test::report(values);
+    input.plan = std::move(plan);
     return input;
 }
 
 ruvia::json_value output(const Input& input, std::string_view id) {
-    const auto root = ruvia::json_value::parse(input.valuesJson).value();
-    const auto points = root.get<ruvia::json_value>("values").take_value().value();
-    return points.get<ruvia::json_value>(id).take_value().value().clone();
+    return ruvia::json_value(input.report->get<"values">().at(id));
 }
 
 std::optional<double> number(const Input& input, std::string_view id) {
@@ -64,15 +64,15 @@ std::string quality(const Input& input, std::string_view id) {
 void testWorkerCheckpoint() {
     constexpr auto config = R"({"connection":{"password":"secret"},"registers":[{"id":"a","address":123}],"derivedPoints":[{"id":"avg","kind":"average","sourceAlias":"x","windowSeconds":2,"maxAgeSeconds":3,"custom":"secret","inputs":[{"alias":"x","pointId":"a","vendor":"secret"}]},{"id":"two","kind":"expression","expression":"v*2","inputs":[{"alias":"v","pointId":"avg"}],"maxAgeSeconds":3}]})";
     const auto plan = DerivedPointProcessor::project("device", config);
-    require(!plan.empty() && plan.find("secret") == std::string::npos && plan.find("registers") == std::string::npos, "the plan leaked device or vendor configuration");
-    require(DerivedPointProcessor::project("device", R"({"derivedPoints":[],"password":"secret"})").empty(), "empty definitions generated a plan");
+    require(plan && plan->configuration.find("secret") == std::string::npos && plan->configuration.find("registers") == std::string::npos, "the plan leaked device or vendor configuration");
+    require(!DerivedPointProcessor::project("device", R"({"derivedPoints":[],"password":"secret"})"), "empty definitions generated a plan");
     Checkpoint checkpoint;
     require(!checkpoint.active() && checkpoint.encode() == "{}", "an unused checkpoint is not empty");
     auto first = sample("a", 1000, R"({"function_code":"read","values":{"a":{"value":12},"counter":{"value":18446744073709551615}}})", plan);
     require(!checkpoint.advance(first) && first.source == "push", "single-source output was not kept in its acquisition");
     const auto doubled = output(first, "two");
     require(doubled.get<double>("value").take_value() == 24 && doubled.get<std::int64_t>("sample_time_ms").take_value() == 1000, "same-frame expression lost its value or event time");
-    require(first.valuesJson.find("18446744073709551615") != std::string::npos && first.valuesJson.find("\"function_code\":\"read\"") != std::string::npos && first.rawPayloads.size() == 1, "same-frame projection changed the raw observation");
+    require(ruvia::to_json(*first.report).find("18446744073709551615") != std::string::npos && ruvia::to_json(*first.report).find("\"function_code\":\"read\"") != std::string::npos && first.rawPayloads.size() == 1, "same-frame projection changed the raw observation");
     require(checkpoint.active() && checkpoint.deadline() == 3000, "first window deadline did not follow event time");
     auto next = sample("b", 2000, R"({"values":{"a":{"value":16}}})", plan);
     require(!checkpoint.advance(next) && number(next, "avg") == 14, "incremental average discarded the previous frame");
@@ -91,7 +91,7 @@ void testWorkerCheckpoint() {
     require(restored.active() && restored.deadline() == 3000 && restored.encode() == persisted, "a restored checkpoint differs from the stored one");
     const auto slid = restored.expire();
     require(slid && number(*slid, "avg") == 16 && number(*slid, "two") == 32 && restored.deadline() == 4000, "restart lost samples or failed to propagate window expiration");
-    require(slid->source == "derived" && slid->rawPayloads.empty() && slid->derivedJson.empty() && slid->observedAtMs == 3000 && slid->occurredAtMs == 3000, "a calculated sample carries raw data or the wrong time");
+    require(slid->source == "derived" && slid->rawPayloads.empty() && !slid->plan && slid->observedAtMs == 3000 && slid->occurredAtMs == 3000, "a calculated sample carries raw data or the wrong time");
     require(slid->deviceId == "device" && slid->linkId == "link" && slid->modelId == "model" && slid->connectionId == "gateway" && slid->sessionEpoch == 7 && slid->storagePolicy == "change" && slid->storageIntervalSeconds == 60, "a calculated sample lost the routing or retention of its trigger");
     require(restore().expire()->acquisitionId == slid->acquisitionId, "retrying an expiry after a failed commit changed its identity");
     const auto empty = restored.expire();
@@ -114,7 +114,7 @@ void testWorkerCheckpoint() {
 
 void testWorkerMultiSource(std::string_view config, std::span<const std::string_view> sources) {
     const auto plan = DerivedPointProcessor::project("device", config, sources, "snapshot");
-    require(!plan.empty(), "snapshot projection is empty");
+    require(plan != nullptr, "snapshot projection is empty");
     const auto observation = [&plan](std::string id, std::int64_t at, std::string values) {
         auto input = sample(std::move(id), at, std::move(values), plan);
         input.configurationDigest = "snapshot";
@@ -122,10 +122,10 @@ void testWorkerMultiSource(std::string_view config, std::span<const std::string_
         return input;
     };
     auto raw = observation("a", 1000, R"({"values":{"register":{"value":12}}})");
-    const auto wire = raw.valuesJson;
+    const auto wire = raw.report;
     Checkpoint checkpoint;
     const auto converted = checkpoint.advance(raw);
-    require(converted && converted->source == "derived" && converted->modelId.empty() && raw.valuesJson == wire && converted->rawPayloads.empty() && converted->derivedJson.empty(), "multi-source results contaminated the raw frame or copied packet data");
+    require(converted && converted->source == "derived" && converted->modelId.empty() && raw.report == wire && converted->rawPayloads.empty() && !converted->plan, "multi-source results contaminated the raw frame or copied packet data");
     Checkpoint resumed;
     resumed.restore(checkpoint.encode());
     auto readback = sample("a1", 1500, R"({"function_code":"READBACK","values":{"switch":{"value":true}}})", {});
@@ -135,7 +135,7 @@ void testWorkerMultiSource(std::string_view config, std::span<const std::string_
     auto retry = io;
     const auto combined = checkpoint.advance(io);
     const auto retried = resumed.advance(retry);
-    require(combined && retried && combined->acquisitionId == retried->acquisitionId && combined->acquisitionId != converted->acquisitionId && combined->valuesJson == retried->valuesJson, "retry changed the independent output identity or value");
+    require(combined && retried && combined->acquisitionId == retried->acquisitionId && combined->acquisitionId != converted->acquisitionId && ruvia::to_json(*combined->report) == ruvia::to_json(*retried->report), "retry changed the independent output identity or value");
     require(number(*combined, "combined") == 26 && checkpoint.deadline() == 6000, "cross-source input did not use the restored dependency");
     const auto due = checkpoint.expire();
     require(due && due->modelId.empty() && quality(*due, "combined") == "stale" && !number(*due, "combined"), "stale cross-source value remained live");
@@ -284,11 +284,11 @@ int main() {
         require(values.at("derived").value == 2500 && values.at("derived").unit == "kPa", "default unit");
         values = expression.advance(state, { { "mode", { 1, "", 2000, "good" } } }, 2000);
         require(values.at("derived").value == 2.5 && values.at("derived").unit == "MPa", "unit-only dependency must recompute value and unit atomically");
-        require(Calculation::pointJson(point, values.at("derived")).find("\"unit\":\"MPa\"") != std::string::npos, "result must retain unit");
+        require(ruvia::to_json(Calculation::pointValue(point, values.at("derived"))).find("\"unit\":\"MPa\"") != std::string::npos, "result must retain unit");
         require(expression.advance(state, { { "mode", { 0, "", 1000, "good" } } }, 2000).empty(), "late input must not regress result");
         values = expression.advance(state, {}, 6000);
         require(!values.at("derived").value && values.at("derived").unit.empty() && values.at("derived").quality == "stale", "stale unit must not be guessed");
-        const auto stale = Calculation::pointValue(point, values.at("derived"));
+        const ruvia::json_value stale(Calculation::pointValue(point, values.at("derived")));
         const auto staleValue = stale.get<ruvia::json_value>("value").take_value();
         const auto staleText = stale.get<ruvia::model_string>("value_text").take_value();
         require(staleValue && staleValue->is_null() && staleText && staleText->view() == "null", "stale results must retain null and its display text");
@@ -378,7 +378,7 @@ int main() {
             downstream.inputs = { { "x", "typed" } };
             State exact;
             const auto outputs = Calculation({ typed, downstream }).advance(exact, { { "raw", { 1, "", 1, "good" } } }, 1);
-            const auto json = Calculation::pointJson(typed, outputs.at("typed"));
+            const auto json = ruvia::to_json(Calculation::pointValue(typed, outputs.at("typed")));
             require(json.find("\"value\":18446744073709549568") != std::string::npos, "UINT64 JSON must be exact integer text");
             const auto restoredExact = StateCodec::decode(StateCodec::encode(exact));
             require(std::get<std::uint64_t>(*restoredExact.latest.at("typed").scalar) == 18446744073709549568ULL, "checkpoint must preserve uint64 beyond INT64_MAX");

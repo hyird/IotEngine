@@ -57,7 +57,8 @@ class LiveHub final : public common::LivePort, public std::enable_shared_from_th
     // Local commits have already updated the Worker's snapshot. Notify SSE
     // without running the remote-invalidation watchers.
     void notifySubscribers(std::string_view channel, std::string_view payload);
-    [[nodiscard]] std::shared_ptr<const std::atomic_size_t> trackSubscribers(std::vector<std::string> channels);
+    // Register before accepting subscriptions. Other Workers read only the count.
+    [[nodiscard]] std::shared_ptr<const std::atomic_size_t> trackSubscribers(std::string channel);
 
     // Called whenever another tracked subscriber joins.
     void setReaderNotify(std::function<void()> callback) { onReader_ = std::move(callback); }
@@ -91,8 +92,7 @@ class LiveHub final : public common::LivePort, public std::enable_shared_from_th
     std::unordered_map<std::string, WireState, StringHash, std::equal_to<>> dynamicChannels_;
     std::function<void(std::string_view, std::string_view)> onAuthRevoke_;
     std::function<void()> onControlChanged_;
-    std::vector<std::string> trackedChannels_;
-    std::shared_ptr<std::atomic_size_t> readers_;
+    std::unordered_map<std::string, std::shared_ptr<std::atomic_size_t>> trackedChannels_;
     std::function<void()> onReader_;
     std::vector<std::weak_ptr<Subscriber>> subscribers_;
     std::vector<std::weak_ptr<ChannelWatcher>> watchers_;

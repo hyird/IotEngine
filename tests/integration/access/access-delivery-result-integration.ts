@@ -8,6 +8,7 @@ const subscriber = new Bun.RedisClient(redisUrl);
 const prefix = `iot:test:access-result:${crypto.randomUUID()}`;
 const stream = `${prefix}:results`;
 const progress = `${prefix}:progress`;
+const otherProgress = `${prefix}:other-progress`;
 const inputChannel = sharedChannel(redisUrl, `consumer:input:${stream}`);
 const deadlineChannel = sharedChannel(redisUrl, `${prefix}:deadline`);
 const schedule = `${prefix}:schedule`;
@@ -27,18 +28,21 @@ function script(name: string) {
     return match[1];
 }
 const initialScript = script('kInitialTargetsScript');
-const initialTargets = () =>
+const initialBatch = (...events: { progress: string; id: string; targets: string[] }[]) =>
     redis.send('EVAL', [
         initialScript,
-        '2',
-        progress,
+        String(events.length + 1),
         schedule,
+        ...events.map((row) => row.progress),
         entryPrefix,
-        `${eventType}:${event}:`,
-        'webhook-1',
-        'mqtt-1',
-        'mqtt-2',
-    ]);
+        ...events.flatMap(({ id, targets }) => [
+            `${eventType}:${id}:`,
+            String(targets.length),
+            ...targets,
+        ]),
+    ]) as Promise<(number[] | string)[]>;
+const original = { progress, id: event, targets: ['webhook-1', 'mqtt-1', 'mqtt-2'] };
+const initialTargets = async () => (await initialBatch(original))[0];
 const resultScript = script('kDeliveryResultScript');
 const claimScript = script('kClaimRetryScript');
 const prepareScript = script('kPrepareRetryScript');
@@ -97,19 +101,22 @@ const claim = (token: string) =>
         entryPrefix,
         token,
     ]) as Promise<[[string, string[]][], number | null]>;
-const prepare = (target: string, token: string, authorized: boolean) =>
+const prepareBatch = (token: string, ...targets: [string, boolean][]) =>
     redis.send('EVAL', [
         prepareScript,
-        '4',
+        String(2 + targets.length * 2),
         schedule,
-        entry(target),
-        progress,
         deadlineChannel,
-        retryId(target),
+        ...targets.flatMap(([target]) => [entry(target), progress]),
         token,
-        target,
-        authorized ? '1' : '0',
-    ]);
+        ...targets.flatMap(([target, authorized]) => [
+            retryId(target),
+            target,
+            authorized ? '1' : '0',
+        ]),
+    ]) as Promise<(number | string)[]>;
+const prepare = async (target: string, token: string, authorized: boolean) =>
+    (await prepareBatch(token, [target, authorized]))[0];
 const deadline = (target: string) => redis.send('ZSCORE', [schedule, retryId(target)]);
 const due = (target: string) => redis.send('ZADD', [schedule, '0', retryId(target)]);
 async function drainNotices() {
@@ -173,6 +180,21 @@ try {
     assert.equal(await deadline(target), firstDeadline);
     assert.equal(await redis.send('HGET', [progress, target]), null);
     assert.equal(await redis.send('HGET', [entry(target), 'attempts']), '1');
+
+    // Overlapping subscribers, different progress, and an orphan score. The
+    // middle event has no pending target but must keep its slot in the reply.
+    const other = { progress: otherProgress, id: crypto.randomUUID(), targets: ['mqtt-2', target] };
+    await redis.send('HSET', [otherProgress, 'mqtt-2', '1']);
+    await due('mqtt-2');
+    assert.deepEqual(
+        await initialBatch(other, { ...original, targets: ['webhook-1', target] }, original),
+        [[1], [], [2]]
+    );
+    await redis.send('SET', [otherProgress, 'wrong-type']);
+    const [broken, healthy] = await initialBatch(other, original);
+    assert.match(String(broken), /WRONGTYPE/);
+    assert.deepEqual(healthy, [2], 'a corrupt device blocked another device in the same round');
+    await redis.send('ZREM', [schedule, retryId('mqtt-2')]);
 
     // A later task must not wake all workers when the nearest deadline is unchanged.
     const later = String(await publish('mqtt-2', false, '', '180000'));
@@ -250,6 +272,36 @@ try {
     assert.equal(await redis.send('EXISTS', [entry(target)]), 0);
     assert.deepEqual(await initialTargets(), [2]);
     assert.deepEqual(await drainNotices(), []);
+
+    // One claim contains an active, revoked, completed and re-owned target.
+    // Only the revoked/completed entries may be deleted by this claimant.
+    for (const id of ['webhook-2', 'mqtt-2', 'webhook-3', 'mqtt-3']) {
+        await publish(id, false);
+        await due(id);
+    }
+    await claim('batch');
+    await redis.send('HSET', [progress, 'webhook-3', '1']);
+    await redis.send('HSET', [entry('mqtt-3'), 'claim_token', 'new-owner']);
+    assert.deepEqual(
+        await prepareBatch(
+            'batch',
+            ['webhook-2', true],
+            ['mqtt-2', false],
+            ['webhook-3', true],
+            ['mqtt-3', false]
+        ),
+        [1, 0, 0, 0]
+    );
+    assert.equal(await redis.send('EXISTS', [entry('mqtt-2'), entry('webhook-3')]), 0);
+    assert.equal(await deadline('mqtt-2'), null);
+    assert.equal(await deadline('webhook-3'), null);
+    assert.notEqual(await deadline('webhook-2'), null);
+    assert.notEqual(await deadline('mqtt-3'), null);
+    assert.equal(await prepare('mqtt-3', 'new-owner', true), 1);
+    await redis.send('SET', [entry('mqtt-3'), 'wrong-type']);
+    const [badLease, active] = await prepareBatch('batch', ['mqtt-3', true], ['webhook-2', true]);
+    assert.match(String(badLease), /WRONGTYPE/);
+    assert.equal(active, 1, 'a corrupt claim blocked the other lease holder');
     console.log(
         'PASS atomic delivery results, retry deadlines, lease takeover and stale-owner fencing'
     );
@@ -257,10 +309,14 @@ try {
     await redis.send('DEL', [
         stream,
         progress,
+        otherProgress,
         schedule,
         entry('mqtt-1'),
         entry('mqtt-2'),
+        entry('mqtt-3'),
         entry('webhook-1'),
+        entry('webhook-2'),
+        entry('webhook-3'),
     ]);
     await subscriber.unsubscribe().catch(() => {});
     subscriber.close();

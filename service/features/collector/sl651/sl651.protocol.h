@@ -278,7 +278,7 @@ class Session final : public ProtocolSession,
         std::uint16_t totalPackets = 0;
         std::uint16_t sequence = 0;
         std::vector<std::uint8_t> body;
-        std::vector<std::vector<std::uint8_t>> rawFrames;
+        message::RawPayloads rawFrames;
         std::vector<std::string> rawPacketIds;
     };
 
@@ -297,7 +297,7 @@ class Session final : public ProtocolSession,
     struct MultiPacket {
         std::uint16_t total = 0;
         std::map<std::uint16_t, std::vector<std::uint8_t>> bodies;
-        std::map<std::uint16_t, std::vector<std::uint8_t>> rawFrames;
+        std::map<std::uint16_t, message::RawPacket> rawFrames;
         std::map<std::uint16_t, std::string> rawPacketIds;
         std::uint64_t deadlineToken = 0;
         std::chrono::steady_clock::time_point totalDeadline{};
@@ -343,7 +343,7 @@ class Session final : public ProtocolSession,
 
     [[nodiscard]] ProtocolAction parsedAction(const ProtocolInput& input, const DeviceDefinition& device, const ParsedFrame& frame) const;
 
-    [[nodiscard]] std::string valuesJson(const DeviceDefinition& device, const ParsedFrame& frame) const;
+    [[nodiscard]] message::ReportPtr decodeValues(const DeviceDefinition& device, const ParsedFrame& frame) const;
 
     static std::string normalizeCode(std::string_view code) {
         return code.size() >= 10 ? std::string(code.substr(code.size() - 10))

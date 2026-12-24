@@ -19,6 +19,8 @@
 #include "service/features/ingest/ingest.processor.h"
 #include "service/infra/worker/wake.h"
 
+#include "tests/fixtures/telemetry/report.fixture.h"
+
 namespace {
 using service::message::ParsedDeviceMessage;
 using service::telemetry::Inbox;
@@ -39,7 +41,7 @@ ParsedDeviceMessage sample(std::string_view device, std::string id) {
     result.deviceId = device;
     result.protocol = "Modbus";
     result.observedAtMs = result.occurredAtMs = 1000;
-    result.valuesJson = R"({"values":{"a":{"value":12}}})";
+    result.report = test::report(R"({"values":{"a":{"value":12}}})");
     return result;
 }
 
@@ -64,25 +66,23 @@ ruvia::task<void> run(ruvia::worker_ref worker) {
     // 一台设备的派生配置无效，不影响其他设备，也不影响它自己的原始样本。
     samples.reload(configured());
     auto poll = sample(kDevice, "poll");
-    samples.offer(poll, 7);
+    samples.offer({ &poll, 1 }, 7);
     auto invalid = sample(kBroken, "invalid");
-    samples.offer(invalid, 7);
+    samples.offer({ &invalid, 1 }, 7);
     samples.reload({});
     auto plain = sample(kDevice, "plain");
-    samples.offer(plain, 8);
+    samples.offer({ &plain, 1 }, 8);
     auto push = sample(kDevice, "push");
-    const auto receipt = samples.submit(push, 8);
+    const auto receipt = samples.submit({ &push, 1 }, 8);
     {
         auto received = inbox->take(10);
         require(received.size() == 4 && received[0].sample.acquisitionId == "poll" && received[1].sample.acquisitionId == "invalid" && received[2].sample.acquisitionId == "plain" && received[3].sample.acquisitionId == "push", "samples did not reach their owner in order");
         auto& calculated = received[0].sample;
         service::derived::Checkpoint checkpoint;
         (void)checkpoint.advance(calculated);
-        const auto report = ruvia::json_value::parse(calculated.valuesJson).value();
-        const auto values = report.get<ruvia::json_value>("values").take_value().value();
-        const auto calculation = values.get<ruvia::json_value>("double").take_value().value().clone();
-        require(calculation.get<double>("value").take_value() == 24, "a poll reached its owner without a usable calculation plan");
-        require(received[1].sample.derivedJson.empty() && received[2].sample.derivedJson.empty(), "an invalid or removed calculation plan was attached");
+        const auto& calculation = calculated.report->get<"values">().at("double");
+        require(calculation.get<"value">()->get<double>() == 24, "a poll reached its owner without a usable calculation plan");
+        require(!received[1].sample.plan && !received[2].sample.plan, "an invalid or removed calculation plan was attached");
         require(calculated.sessionEpoch == 7 && received[3].sample.sessionEpoch == 8, "a sample lost its session");
         require(!calculated.deduplicate && !received[0].awaited() && received[3].sample.deduplicate && received[3].awaited(), "polls and acknowledged reports were not distinguished");
         require(!receipt.ready(), "a report was acknowledged before its commit");
@@ -92,11 +92,11 @@ ruvia::task<void> run(ruvia::worker_ref worker) {
 
     inbox->close();
     auto dropped = sample(kDevice, "dropped");
-    samples.offer(dropped, 8);
+    samples.offer({ &dropped, 1 }, 8);
     auto refused = sample(kDevice, "refused");
     bool rejected = false;
     try {
-        co_await samples.submit(refused, 8).wait();
+        co_await samples.submit({ &refused, 1 }, 8).wait();
     } catch (const std::runtime_error&) {
         rejected = true;
     }

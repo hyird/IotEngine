@@ -25,7 +25,6 @@
 #include "service/features/collector/collector.config.h"
 #include "service/features/collector/collector.types.h"
 #include "service/features/collector/mqtt/mqtt.types.h"
-#include "service/features/collector/sample/sample.types.h"
 #include "service/utils/crypto.h"
 #include "service/utils/json.h"
 #include "service/utils/payload.h"
@@ -62,20 +61,19 @@ class AcquisitionCycle final {
         response.acquisitionId = id_;
         response.parsed.acquisitionId = id_;
         response.parsed.messageId = id_;
-        const auto report = ruvia::parse_json<message::PointReport>(response.parsed.valuesJson);
-        if (!report) {
-            throw std::invalid_argument("invalid acquisition values");
-        }
-        (void)report->get<"values">().for_each_field([&](std::string_view id, const ruvia::json_value& point) {
-            values_.insert_or_assign(id, point);
-            return true;
-        });
         if (!collected_) {
-            // 首帧已经包含整轮所需的身份和原文；后续只合并不同的物理报文。
+            // 原报留给调试，只有多响应轮次才需要合并点位。
             collected_ = response;
-            collected_->parsed.valuesJson.clear();
         } else {
             auto& combined = collected_->parsed;
+            if (!summary_) {
+                summary_ = message::makeReport("POLL");
+                summary_->set<"values">(combined.report->get<"values">().clone());
+            }
+            auto& values = summary_->ensure<"values">();
+            for (const auto& [id, point] : response.parsed.report->get<"values">()) {
+                values.insert_or_assign(id.view(), point.clone());
+            }
             combined.rawPayloads.insert(combined.rawPayloads.end(), response.parsed.rawPayloads.begin(), response.parsed.rawPayloads.end());
             combined.rawPacketIds.insert(combined.rawPacketIds.end(), response.parsed.rawPacketIds.begin(), response.parsed.rawPacketIds.end());
         }
@@ -91,9 +89,14 @@ class AcquisitionCycle final {
             result.kind = failed_ ? ProtocolActionKind::DiscardCollection : ProtocolActionKind::PublishParsed;
             result.acquisitionSummary = true;
             result.reason = failed_ ? "acquisition_cycle_incomplete" : "";
-            AcquisitionSummary summary;
-            summary.set<"functionCode">("POLL").set<"values">(std::move(values_));
-            result.parsed.valuesJson = ruvia::to_json(summary);
+            if (summary_) {
+                result.parsed.report = std::move(summary_);
+            } else {
+                // 单响应也用轮询布局；原协议功能码只用于单包调试。
+                auto report = message::makeReport("POLL");
+                report->set<"values">(result.parsed.report->get<"values">().clone());
+                result.parsed.report = std::move(report);
+            }
             actions.push_back(std::move(result));
         }
         if (started_ || collected_) {
@@ -110,7 +113,7 @@ class AcquisitionCycle final {
     std::string id_;
     std::uint64_t generation_ = 0;
     std::optional<ProtocolAction> collected_;
-    ruvia::model_map<ruvia::json_value> values_;
+    std::shared_ptr<message::PointReport> summary_;
     bool failed_ = false;
     bool started_ = false;
 };

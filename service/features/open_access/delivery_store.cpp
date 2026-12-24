@@ -1,7 +1,9 @@
 #include "service/features/open_access/delivery_store.h"
 
 #include <algorithm>
+#include <array>
 #include <stdexcept>
+#include <utility>
 
 #include <ruvia/model_json.h>
 #include <ruvia/redis_executor.h>
@@ -12,6 +14,7 @@
 #include "service/common/messaging/redis_scope.h"
 #include "service/common/types/uuid.h"
 #include "service/common/worker/identity.h"
+#include "service/features/open_access/device_event_queue.h"
 #include "service/features/open_access/mqtt.transport.h"
 #include "service/infra/redis/commands.h"
 #include "service/infra/worker/uuid_v7.h"
@@ -30,43 +33,110 @@ std::string deliveryLogText(std::string_view text, std::size_t maxBytes) {
     return cleaned;
 }
 
-} // namespace
-
-ruvia::task<std::vector<const Target*>> initialTargets(ruvia::web_worker_context& context, const Delivery& delivery, std::span<const std::shared_ptr<const Target>> candidates) {
-    const auto progress = deliveryProgressKey(delivery.eventType, delivery.id);
-    const auto prefix = DeliveryRetryRecord::retryId(delivery.eventType, delivery.id, {});
-    const std::string_view keys[]{ progress, DeliveryRetryRecord::kScheduleKey };
-    std::vector<std::string_view> args;
-    args.reserve(candidates.size() + 2);
-    args.push_back(DeliveryRetryRecord::kEntryPrefix);
-    args.push_back(prefix);
-    for (const auto& target : candidates) {
-        args.push_back(target->id);
+// 批内错误使用文本槽，避免客户端把嵌套的 RESP 错误当成整批执行失败。
+[[noreturn]] void slotError(std::string_view operation, const ruvia::redis_value& slot) {
+    if (slot.is_string()) {
+        throw ruvia::redis_error(ruvia::backend_error_code::command_failed, std::string(operation) + ": " + std::string(slot.string()));
     }
-    static const ruvia::redis_script script(persistence::kInitialTargetsScript);
-    const auto reply = co_await ruvia::redis(context).eval_script(script, keys, args);
-    if (reply.kind() != ruvia::redis_value::kind_type::array) {
-        infra::redis::throwReplyError("read initial delivery targets", reply);
-    }
-    std::vector<const Target*> targets;
-    targets.reserve(reply.array().size());
-    for (const auto& index : reply.array()) {
-        if (index.kind() != ruvia::redis_value::kind_type::integer || index.integer() < 0 || static_cast<std::size_t>(index.integer()) >= candidates.size()) {
-            infra::redis::throwReplyError("read initial delivery target index", reply);
-        }
-        targets.push_back(candidates[static_cast<std::size_t>(index.integer())].get());
-    }
-    co_return targets;
+    infra::redis::throwReplyError(operation, slot);
 }
 
-ruvia::task<void> enqueueResult(
+} // namespace
+
+ruvia::task<void> initialTargets(ruvia::web_worker_context& context, std::span<InitialDelivery> events) {
+    // 候选来自 UUID 列。按设备分片，限制一次 Lua 调用的参数大小和阻塞 Redis 的时间。
+    constexpr std::size_t limit = 128;
+
+    struct Slot final {
+        InitialDelivery* event;
+        std::string progress;
+        std::string prefix;
+        std::string count;
+    };
+
+    std::array<Slot, DeviceEventQueue::kConcurrency> slots;
+    std::size_t size = 0;
+    std::size_t capacity = 1;
+    for (auto& event : events) {
+        if (event.candidates.empty()) {
+            continue;
+        }
+        const auto& delivery = event.delivery;
+        slots[size++] = { &event, deliveryProgressKey(delivery.eventType, delivery.id), DeliveryRetryRecord::retryId(delivery.eventType, delivery.id, {}), {} };
+        capacity += 2 + std::min(limit, event.candidates.size());
+    }
+    if (size == 0) {
+        co_return;
+    }
+
+    std::array<std::string_view, 1 + DeviceEventQueue::kConcurrency> keys{ DeliveryRetryRecord::kScheduleKey };
+    std::vector<std::string_view> args;
+    args.reserve(capacity);
+    args.push_back(DeliveryRetryRecord::kEntryPrefix);
+    static const ruvia::redis_script script(persistence::kInitialTargetsScript);
+    while (size != 0) {
+        args.resize(1);
+        for (std::size_t i = 0; i < size; ++i) {
+            auto& slot = slots[i];
+            const auto candidates = slot.event->candidates;
+            const auto count = std::min(limit, candidates.size());
+            slot.count = std::to_string(count);
+            keys[i + 1] = slot.progress;
+            args.insert(args.end(), { slot.prefix, slot.count });
+            for (const auto& target : candidates.first(count)) {
+                args.push_back(target->id);
+            }
+        }
+        const auto reply = co_await ruvia::redis(context).eval_script(script, std::span(keys).first(size + 1), args);
+        if (!reply.is_array() || reply.array().size() != size) {
+            infra::redis::throwReplyError("read initial delivery targets", reply);
+        }
+        std::size_t remaining = 0;
+        for (std::size_t i = 0; i < size; ++i) {
+            auto& event = *slots[i].event;
+            const auto& row = reply.array()[i];
+            try {
+                if (!row.is_array()) {
+                    slotError("read initial delivery targets", row);
+                }
+                const auto count = std::min(limit, event.candidates.size());
+                if (event.targets.empty()) {
+                    event.targets.reserve(row.array().size());
+                }
+                for (const auto& index : row.array()) {
+                    if (!index.is_integer() || index.integer() < 0 || static_cast<std::size_t>(index.integer()) >= count) {
+                        infra::redis::throwReplyError("read initial delivery target index", index);
+                    }
+                    event.targets.push_back(event.candidates[static_cast<std::size_t>(index.integer())].get());
+                }
+                event.candidates = event.candidates.subspan(count);
+                if (!event.candidates.empty()) {
+                    if (remaining != i) {
+                        slots[remaining] = std::move(slots[i]);
+                    }
+                    ++remaining;
+                }
+            } catch (...) {
+                event.error = std::current_exception();
+            }
+        }
+        size = remaining;
+    }
+}
+
+DeliveryResults::DeliveryResults(const message::RedisChannelScope& scope)
+    : stream_(message::access::stream::deliveryResult()),
+      inputChannel_(message::consumer::inputChannel(scope, stream_)),
+      retryChannel_(message::access::retryDeadlineChannel(scope)) {}
+
+ruvia::task<void> DeliveryResults::enqueue(
     ruvia::web_worker_context& context,
     const Target& target,
     const Delivery& delivery,
     const DeliveryResponse& response,
     std::string_view claimToken,
     std::int64_t previousAttempts
-) {
+) const {
     const bool success = response.error.empty();
     const auto error = deliveryLogText(response.error, 1000);
     const auto status = success ? std::string_view{ "success" } : std::string_view{ "failed" };
@@ -82,24 +152,20 @@ ruvia::task<void> enqueueResult(
         payload.set<"error">(error);
     }
     const auto responseJson = ruvia::to_json(payload);
-    const auto& identity = context.worker_state<std::optional<common::WorkerIdentity>>().value();
-    const auto resultStream = service::message::access::stream::deliveryResult();
     const auto progressKey = deliveryProgressKey(delivery.eventType, delivery.id);
-    const auto resultInputChannel = service::message::consumer::inputChannel(identity.channels, resultStream);
-    const auto retryChannel = message::access::retryDeadlineChannel(identity.channels);
     const auto retryId = DeliveryRetryRecord::retryId(delivery.eventType, delivery.id, target.id);
     const auto entryKey = DeliveryRetryRecord::entryKey(retryId);
     const auto delay = std::to_string(retryDelay(previousAttempts + 1).count());
     const std::string_view keys[]{
-        resultStream,
+        stream_,
         progressKey,
-        resultInputChannel,
+        inputChannel_,
         DeliveryRetryRecord::kScheduleKey,
         entryKey,
-        retryChannel
+        retryChannel_
     };
-    const auto ttlSeconds = std::to_string(kDeliveryProgressTtlSeconds);
-    const auto targetUrl = target.mqtt ? target.url + "/" + MqttPublisher::topic(delivery.deviceId) : target.url;
+    static const auto ttlSeconds = std::to_string(kDeliveryProgressTtlSeconds);
+    const auto mqttUrl = target.mqtt ? target.url + "/" + MqttPublisher::topic(delivery.deviceId) : std::string{};
     const auto httpStatus = std::to_string(response.status);
     const auto completedAt = std::to_string(service::message::utcNowMilliseconds());
     const std::string_view arguments[]{
@@ -125,7 +191,7 @@ ruvia::task<void> enqueueResult(
         "status",
         status,
         "target",
-        targetUrl,
+        target.mqtt ? mqttUrl : target.url,
         "http_status",
         httpStatus,
         "device_id",
@@ -167,8 +233,7 @@ ruvia::task<RetryClaim> claimRetries(ruvia::web_worker_context& context) {
     const std::string_view arguments[]{ leaseText, limitText, DeliveryRetryRecord::kEntryPrefix, claim.token };
     static const ruvia::redis_script script(persistence::kClaimRetryScript);
     const auto reply = co_await ruvia::redis(context).eval_script(script, keys, arguments);
-    if (reply.kind() != ruvia::redis_value::kind_type::array || reply.array().size() != 2 ||
-        reply.array()[0].kind() != ruvia::redis_value::kind_type::array) {
+    if (!reply.is_array() || reply.array().size() != 2 || !reply.array()[0].is_array() || reply.array()[0].array().size() > kTargetConcurrency) {
         infra::redis::throwReplyError("claim delivery retries", reply);
     }
     claim.records.reserve(reply.array()[0].array().size());
@@ -188,19 +253,38 @@ ruvia::task<RetryClaim> claimRetries(ruvia::web_worker_context& context) {
     co_return claim;
 }
 
-ruvia::task<bool> prepareRetry(ruvia::web_worker_context& context, const DeliveryRetryRecord& record, std::string_view token, bool authorized) {
+ruvia::task<void> prepareRetries(ruvia::web_worker_context& context, const RetryClaim& claim, std::span<RetryTarget> targets) {
     const auto& identity = context.worker_state<std::optional<common::WorkerIdentity>>().value();
     const auto channel = message::access::retryDeadlineChannel(identity.channels);
-    const auto entryKey = DeliveryRetryRecord::entryKey(record.id);
-    const auto progress = deliveryProgressKey(record.delivery.eventType, record.delivery.id);
-    const std::string_view keys[]{ DeliveryRetryRecord::kScheduleKey, entryKey, progress, channel };
-    const std::string_view arguments[]{ record.id, token, record.targetId, authorized ? "1" : "0" };
-    static const ruvia::redis_script script(persistence::kPrepareRetryScript);
-    const auto reply = co_await ruvia::redis(context).eval_script(script, keys, arguments);
-    if (reply.kind() != ruvia::redis_value::kind_type::integer) {
-        infra::redis::throwReplyError("prepare delivery retry", reply);
+    std::array<std::string, kTargetConcurrency * 2> storage;
+    std::array<std::string_view, 2 + kTargetConcurrency * 2> keys{ DeliveryRetryRecord::kScheduleKey, channel };
+    std::array<std::string_view, 1 + kTargetConcurrency * 3> arguments{ claim.token };
+    for (std::size_t i = 0; i < targets.size(); ++i) {
+        const auto& record = claim.records[i];
+        keys[2 + 2 * i] = storage[2 * i] = DeliveryRetryRecord::entryKey(record.id);
+        keys[3 + 2 * i] = storage[2 * i + 1] = deliveryProgressKey(record.delivery.eventType, record.delivery.id);
+        arguments[1 + 3 * i] = record.id;
+        arguments[2 + 3 * i] = record.targetId;
+        arguments[3 + 3 * i] = targets[i].target ? "1" : "0";
     }
-    co_return reply.integer() == 1;
+    static const ruvia::redis_script script(persistence::kPrepareRetryScript);
+    const auto reply = co_await ruvia::redis(context).eval_script(script, std::span(keys).first(2 + targets.size() * 2), std::span(arguments).first(1 + targets.size() * 3));
+    if (!reply.is_array() || reply.array().size() != targets.size()) {
+        infra::redis::throwReplyError("prepare delivery retries", reply);
+    }
+    for (std::size_t i = 0; i < targets.size(); ++i) {
+        const auto& status = reply.array()[i];
+        try {
+            if (!status.is_integer() || (status.integer() != 0 && status.integer() != 1)) {
+                slotError("prepare delivery retry", status);
+            }
+            if (status.integer() == 0) {
+                targets[i].target = nullptr;
+            }
+        } catch (...) {
+            targets[i].error = std::current_exception();
+        }
+    }
 }
 
 } // namespace service::access::delivery

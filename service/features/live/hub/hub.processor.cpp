@@ -81,12 +81,17 @@ struct LiveHub::Subscriber final : Subscription {
     bool overflowed{};
     bool scopeChanged{};
     bool isRevoked{};
-    std::shared_ptr<std::atomic_size_t> readers;
+    std::vector<std::shared_ptr<std::atomic_size_t>> readers;
+
+    void untrack() noexcept {
+        for (const auto& count : readers) {
+            --*count;
+        }
+        readers.clear();
+    }
 
     ~Subscriber() override {
-        if (readers) {
-            --*readers;
-        }
+        untrack();
         if (const auto owner = hub.lock()) {
             removeExpired(owner->subscribers_);
         }
@@ -103,6 +108,9 @@ struct LiveHub::Subscriber final : Subscription {
     }
 
     void acceptMessage(std::string_view channel, std::string_view payload) {
+        if (isRevoked) {
+            return;
+        }
         if (sessionChannel && channel == *sessionChannel) {
             scopeChanged = true;
         } else if (std::ranges::find(channels, channel) == channels.end()) {
@@ -197,23 +205,25 @@ std::shared_ptr<common::LivePort::Subscription> LiveHub::subscribe(
     subscriber->userId = std::move(userId);
     subscriber->sessionId = std::move(sessionId);
     subscriber->wake = std::move(wake);
-    if (readers_ && std::ranges::any_of(trackedChannels_, [&subscriber](const auto& channel) {
-            return std::ranges::find(subscriber->channels, channel) != subscriber->channels.end();
-        })) {
-        subscriber->readers = readers_;
-        ++*readers_;
-        if (onReader_) {
-            onReader_();
+    for (const auto& [channel, count] : trackedChannels_) {
+        if (std::ranges::find(subscriber->channels, channel) != subscriber->channels.end()) {
+            subscriber->readers.push_back(count);
+            ++*count;
         }
     }
     subscribers_.push_back(subscriber);
+    if (!subscriber->readers.empty() && onReader_) {
+        onReader_();
+    }
     return subscriber;
 }
 
-std::shared_ptr<const std::atomic_size_t> LiveHub::trackSubscribers(std::vector<std::string> channels) {
-    trackedChannels_ = std::move(channels);
-    readers_ = std::make_shared<std::atomic_size_t>(0);
-    return readers_;
+std::shared_ptr<const std::atomic_size_t> LiveHub::trackSubscribers(std::string channel) {
+    auto& count = trackedChannels_[std::move(channel)];
+    if (!count) {
+        count = std::make_shared<std::atomic_size_t>(0);
+    }
+    return count;
 }
 
 void LiveHub::configureChannels(std::string authRevoke, const std::vector<std::string>& staticChannels) {
@@ -371,6 +381,8 @@ void LiveHub::dispatch(std::string_view channel, std::string_view payload) {
                 subscriber.markOverflow();
             } else {
                 subscriber.isRevoked = true;
+                subscriber.untrack();
+                subscriber.queue.clear();
                 subscriber.notify();
             }
         });

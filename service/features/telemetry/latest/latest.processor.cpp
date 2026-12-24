@@ -1,6 +1,8 @@
 #include "service/features/telemetry/latest/latest.processor.h"
 
 #include <algorithm>
+#include <iterator>
+#include <mutex>
 #include <stdexcept>
 
 #include <ruvia/db_installer.h>
@@ -224,6 +226,20 @@ void selectDirectories(ruvia::db_query_builder<Device>& query, const std::vector
 }
 } // namespace
 
+std::optional<std::vector<LiveDelta>> DeviceInterests::filterDeltas(std::span<const LiveDelta> deltas) const {
+    std::shared_lock lock(mutex_);
+    const auto matches = [this](const LiveDelta& delta) {
+        return devices_.contains(delta.frame->deviceId);
+    };
+    const auto firstMiss = std::ranges::find_if_not(deltas, matches);
+    if (firstMiss == deltas.end()) {
+        return std::nullopt;
+    }
+    std::vector<LiveDelta> selected(deltas.begin(), firstMiss);
+    std::copy_if(firstMiss + 1, deltas.end(), std::back_inserter(selected), matches);
+    return selected;
+}
+
 class LiveView::Subscription final : public common::LiveSubscription {
   public:
     explicit Subscription(LiveView& view) : view_(view) {}
@@ -236,7 +252,7 @@ class LiveView::Subscription final : public common::LiveSubscription {
 
     void updateVisible(std::span<const std::string_view> visible, const std::vector<std::string>* checked) override {
         // 最常见的遥测增量不改变授权集合，不重建整个连接的设备索引。
-        if (!checked || visible.size() != checked->size()) {
+        if (!ids_.empty() && (!checked || visible.size() != checked->size())) {
             const std::set<std::string_view> keep(visible.begin(), visible.end());
             if (checked) {
                 for (const auto& id : *checked) {
@@ -245,43 +261,66 @@ class LiveView::Subscription final : public common::LiveSubscription {
                     }
                 }
             } else {
-                std::erase_if(ids_, [&](const auto& id) {
+                for (auto it = ids_.begin(); it != ids_.end();) {
+                    const auto id = *it;
                     if (keep.contains(id)) {
-                        return false;
+                        ++it;
+                    } else {
+                        it = ids_.erase(it);
+                        view_.release(id);
                     }
-                    view_.release(id);
-                    return true;
-                });
+                }
             }
         }
         for (const auto id : visible) {
             if (!ids_.contains(id)) {
-                ids_.emplace(id);
-                view_.retain(id);
+                ids_.insert(view_.retain(id));
             }
         }
     }
 
   private:
     LiveView& view_;
-    std::set<std::string, std::less<>> ids_;
+    // 借用本 Worker 的稳定槽位键，每个订阅持有的引用在 release 前始终有效。
+    std::set<std::string_view> ids_;
 };
 
 std::unique_ptr<common::LiveSubscription> LiveView::subscribe() {
     return std::make_unique<Subscription>(*this);
 }
 
-void LiveView::retain(std::string_view id) {
-    auto [it, inserted] = slots_.try_emplace(std::string(id));
-    ++it->second.subscribers;
-    if (inserted) {
-        it->second.invalidated = ++generation_;
+std::string_view LiveView::retain(std::string_view id) {
+    auto it = slots_.lower_bound(id);
+    if (it != slots_.end() && it->first == id) {
+        ++it->second.subscribers;
+        return it->first;
     }
+    it = slots_.try_emplace(it, std::string(id));
+    it->second.subscribers = 1;
+    it->second.invalidated = ++generation_;
+    if (interests_) {
+        {
+            std::unique_lock lock(interests_->mutex_);
+            interests_->devices_.insert(it->first);
+            interests_->generation_.store(generation_);
+        }
+        if (slots_.size() == 1 && wake_) {
+            wake_();
+        }
+    }
+    return it->first;
 }
 
 void LiveView::release(std::string_view id) {
     const auto it = slots_.find(id);
     if (--it->second.subscribers == 0) {
+        if (interests_) {
+            std::unique_lock lock(interests_->mutex_);
+            interests_->devices_.erase(it->first);
+            if (interests_->devices_.empty()) {
+                interests_->generation_.store(0);
+            }
+        }
         schedule(it, 0);
         slots_.erase(it);
     }
@@ -325,6 +364,9 @@ std::vector<std::string> LiveView::expire(std::int64_t nowMs) {
 
 void LiveView::invalidate(std::span<const std::string> ids) {
     const auto generation = ++generation_;
+    if (interests_ && !slots_.empty()) {
+        interests_->generation_.store(generation);
+    }
     const auto discard = [&](Slots::iterator it) {
         schedule(it, 0);
         it->second.current.reset();
@@ -344,16 +386,16 @@ void LiveView::invalidate(std::span<const std::string> ids) {
     }
 }
 
-void LiveView::update(std::span<const LiveDelta> deltas) {
+void LiveView::update(std::span<const LiveDelta> deltas, std::uint64_t generation) {
     if (slots_.empty()) {
         return;
     }
     for (const auto& delta : deltas) {
-        const auto& layout = delta.frame->layout->points;
         const auto it = slots_.find(delta.frame->deviceId);
-        if (it == slots_.end()) {
+        if (it == slots_.end() || generation < it->second.invalidated) {
             continue;
         }
+        const auto& layout = delta.frame->layout->points;
         auto& current = it->second.current;
         if (!current) {
             // 先注册再查库，查询期间不能丢掉增量。每个点只保留一个获胜版本，

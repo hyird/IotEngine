@@ -16,6 +16,7 @@
 #include <ruvia/binary_text_encoding.h>
 
 #include "service/common/edge/edge.message.h"
+#include "service/common/telemetry/parsed.message.h"
 #include "service/common/types/uuid.h"
 #include "service/utils/number.h"
 
@@ -37,16 +38,16 @@ class TelemetryValues final {
 
     static std::string scalarText(const pb::ScalarValue& value);
 
-    static std::string telemetryJson(const pb::TelemetryRecord& record) {
-        return telemetryJson(record.protocol(), record.function_code(), record.function_name(), record.direction(), record.values(), false);
+    static message::ReportPtr telemetry(const pb::TelemetryRecord& record) {
+        return project(record.protocol(), record.function_code(), record.function_name(), record.direction(), record.values(), false);
     }
 
     // A command outcome may contain actual readings even when the write failed or
     // mismatched. Missing scalars are not readings and must not erase latest values.
-    static std::string commandReadbackJson(const pb::CommandResult& result, bool externalIo);
+    static message::ReportPtr commandReadback(const pb::CommandResult& result, bool externalIo);
 
   private:
-    static std::string telemetryJson(pb::Protocol protocol, std::string_view functionCode, std::string_view functionName, std::string_view direction, const google::protobuf::RepeatedPtrField<pb::TelemetryValue>& values, bool readback);
+    static message::ReportPtr project(pb::Protocol protocol, std::string_view functionCode, std::string_view functionName, std::string_view direction, const google::protobuf::RepeatedPtrField<pb::TelemetryValue>& values, bool readback);
 };
 
 inline constexpr bool supportsProtocolVersion(std::uint32_t version) noexcept {

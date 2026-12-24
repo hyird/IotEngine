@@ -71,7 +71,7 @@ class CollectorPacketProcessor final {
 
     static ruvia::task<void> completeAcquisition(const ruvia::redis_executor& redis, const message::RedisChannelScope& scope, const ProtocolAction& action);
 
-    static ruvia::task<void> recordDebugPacket(const ruvia::redis_executor& redis, const message::RedisChannelScope& scope, service::common::UuidV7State& uuidState, const LinkDefinition& link, const DeviceDefinition* device, std::string_view direction, std::string_view address, std::span<const std::uint8_t> bytes, std::int64_t timestamp, bool deviceOnly, std::string_view eventId, std::string_view status, std::string_view reason, std::string_view parsedJson, std::string_view replyToPacketId, std::string_view acquisitionId);
+    static ruvia::task<void> recordDebugPacket(const ruvia::redis_executor& redis, const message::RedisChannelScope& scope, service::common::UuidV7State& uuidState, const LinkDefinition& link, const DeviceDefinition* device, std::string_view direction, std::string_view address, std::span<const std::uint8_t> bytes, std::int64_t timestamp, bool deviceOnly, std::string_view eventId, std::string_view status, std::string_view reason, const message::PointReport* report, std::string_view replyToPacketId, std::string_view acquisitionId);
 
   private:
     [[nodiscard]] service::packet_log::Context ingressLogContext(const IngressPacket& packet, std::string_view deviceCodes = {}) const noexcept;

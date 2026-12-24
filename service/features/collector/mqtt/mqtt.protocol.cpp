@@ -269,17 +269,22 @@ std::string_view mqttReportTopicDeviceCode(const MqttReportLayout& layout, std::
 // 按上报配置解码一条消息：拆分记录、提取设备编码、解析设备时间、映射枚举并转换类型。
 // boundDeviceCode 为 identitySource=bound 时的设备编码；记录无设备时间时使用 receivedAtMs，
 // 设备时间无效时 timeValid=false。载荷或字段选择器无效时抛出 std::invalid_argument。
-std::vector<MqttReportRecord> decodeMqttReport(const MqttReportLayout& layout, std::string_view topic, utils::PayloadMessage& payload, std::string_view boundDeviceCode, std::string_view timezone, std::int64_t receivedAtMs, bool preview) {
+std::vector<MqttReportRecord> decodeMqttReport(const MqttReportLayout& layout, std::string_view topic, utils::PayloadMessage& payload, std::string_view boundDeviceCode, std::string_view timezone, std::int64_t receivedAtMs, std::vector<bool>* covered) {
     std::vector<MqttReportRecord> result;
     const auto defaultCode = layout.identitySource == "topic" ? mqttReportTopicDeviceCode(layout, topic) : boundDeviceCode;
+    std::size_t ordinal = 0;
     payload.visitRecords(layout.format, layout.recordsPath, layout.recordDelimiter, layout.recordLength, layout.delimiter, [&](const utils::PayloadRecord& record) {
+        ++ordinal;
+        if (covered && covered->size() < ordinal) {
+            covered->push_back(false);
+        }
         std::string deviceCode;
         if (layout.identitySource == "payload") {
             if (auto code = record.field(layout.deviceCodeField)) {
                 deviceCode = utils::payloadScalarText(std::move(*code));
             }
             // 共享 Topic 先按记录归属筛选。其他设备的时间、枚举和点位无需转换。
-            if (!preview && deviceCode != boundDeviceCode) {
+            if (covered && deviceCode != boundDeviceCode) {
                 return;
             }
         } else {
@@ -309,13 +314,18 @@ std::vector<MqttReportRecord> decodeMqttReport(const MqttReportLayout& layout, s
             }
             decoded.values.push_back(value ? utils::convertPayloadValue(std::move(*value), point.dataType) : std::nullopt);
         }
+        if (covered && decoded.timeValid && decoded.deviceCode == boundDeviceCode && std::ranges::any_of(decoded.values, [](const auto& value) {
+                return value.has_value();
+            })) {
+            (*covered)[ordinal - 1] = true;
+        }
     });
     return result;
 }
 
 std::vector<MqttReportRecord> decodeMqttPreview(const MqttReportLayout& layout, std::string_view topic, std::string_view input, std::string_view boundDeviceCode, std::string_view timezone, std::int64_t receivedAtMs) {
     utils::PayloadMessage payload(input);
-    return decodeMqttReport(layout, topic, payload, boundDeviceCode, timezone, receivedAtMs, true);
+    return decodeMqttReport(layout, topic, payload, boundDeviceCode, timezone, receivedAtMs, nullptr);
 }
 
 } // namespace
@@ -702,7 +712,7 @@ Session::Inbound Session::decodePublish(std::uint8_t header, std::span<const std
     const auto offset = 2 + length;
     id = qos ? readId(body.subspan(offset)) : 0;
     const auto payload = body.subspan(offset + (qos ? 2 : 0));
-    return { .qos = qos, .frame = frame, .topic = std::move(topic), .payload = std::string(reinterpret_cast<const char*>(payload.data()), payload.size()), .messageId = std::string(input.messageId), .time = input.receivedAtMs };
+    return { .qos = qos, .frame = std::make_shared<const Bytes>(frame), .topic = std::move(topic), .payload = std::string(reinterpret_cast<const char*>(payload.data()), payload.size()), .messageId = std::string(input.messageId), .time = input.receivedAtMs };
 }
 
 auto Session::connected() -> std::vector<ProtocolAction> {
@@ -1173,9 +1183,9 @@ auto Session::receive(std::uint8_t header, std::span<const std::uint8_t> body, c
         if (inbound_.size() >= kMaxInflight) {
             throw std::invalid_argument("MQTT inflight limit exceeded");
         }
-        std::size_t pendingBytes = message.frame.size();
+        std::size_t pendingBytes = message.frame->size();
         for (const auto& [pendingId, pending] : inbound_) {
-            pendingBytes += pending.frame.size();
+            pendingBytes += pending.frame->size();
         }
         if (pendingBytes > 16 * kMaxPacket) {
             throw std::invalid_argument("MQTT pending receive bytes exceeded");
@@ -1272,7 +1282,7 @@ auto Session::publish(Inbound& message, std::uint16_t id, std::vector<ProtocolAc
     utils::PayloadMessage payload(message.payload);
     std::vector<CommandResult> results;
     // 保留消息不能作为新指令的执行回执；关联设备 Topic 与原指令字段。
-    if (!(message.frame.front() & 1)) {
+    if (!(message.frame->front() & 1)) {
         for (const auto& [packetId, command] : outbound_) {
             if (!command.response || command.reply != ReplyState::Waiting || command.response->topic != message.topic) {
                 continue;
@@ -1300,6 +1310,10 @@ auto Session::publish(Inbound& message, std::uint16_t id, std::vector<ProtocolAc
     }
     // 同一 PUBLISH 可以既是设备回执又包含多条遥测。即使 QoS 0，命令结果也必须等全部记录提交。
     auto* batch = id || !results.empty() ? &batches_.emplace_back(PublicationBatch{ id, std::move(results) }) : nullptr;
+    const auto firstAction = actions.size();
+    std::vector<bool> covered;
+    const MqttReportLayout* shape = nullptr;
+    bool unambiguous = true;
     for (const auto& subscription : subscriptions_) {
         message.sequence = 0;
         for (const auto& item : subscription.reports) {
@@ -1310,13 +1324,45 @@ auto Session::publish(Inbound& message, std::uint16_t id, std::vector<ProtocolAc
             if (item.layout.identitySource == "topic" && mqttReportTopicDeviceCode(item.layout, message.topic) != item.identifier) {
                 continue;
             }
+            // 不同的记录边界或身份字段不能按相同下标合并授权范围。
+            const auto& layout = item.layout;
+            if (!shape) {
+                shape = &layout;
+            } else if (shape->format != layout.format || shape->recordsPath != layout.recordsPath || shape->recordDelimiter != layout.recordDelimiter || shape->recordLength != layout.recordLength || shape->delimiter != layout.delimiter || shape->identitySource != layout.identitySource || shape->deviceCodeField != layout.deviceCodeField) {
+                unambiguous = false;
+            }
             try {
-                for (const auto& record : decodeMqttReport(item.layout, message.topic, payload, item.identifier, item.device->timezone, message.time, false)) {
+                for (const auto& record : decodeMqttReport(item.layout, message.topic, payload, item.identifier, item.device->timezone, message.time, &covered)) {
                     publishRecord(item, record, message, batch, actions);
                 }
-            } catch (const std::invalid_argument&) { /* 无效业务负载不推进遥测，但仍确认 MQTT。 */
+            } catch (const std::invalid_argument&) {
+                // 仍完成握手，其他有效点值可入库，但原文不能导出。
+                unambiguous = false;
             }
         }
+    }
+    const auto published = std::span(actions).subspan(firstAction);
+    const bool complete = unambiguous && std::ranges::find(covered, false) == covered.end();
+    // 未识别的记录不能借同包中另一台设备的权限对外返回。
+    if (!published.empty() && (published.size() > 2 || !complete)) {
+        auto scope = std::make_shared<message::PacketScope>();
+        std::set<std::string_view> devices;
+        for (auto& action : published) {
+            if (action.kind == ProtocolActionKind::PublishParsed) {
+                ++scope->records;
+                action.parsed.packetScope = scope;
+                devices.insert(action.deviceId);
+            }
+        }
+        auto key = utils::sha256Hex(std::string_view(reinterpret_cast<const char*>(message.frame->data()), message.frame->size()));
+        if (complete) {
+            for (const auto device : devices) {
+                scope->devices.emplace_back(device);
+                key.push_back(':');
+                key.append(device);
+            }
+        }
+        scope->id = acquisitionIdentity(key, 0);
     }
     if (!batch) {
         return;
@@ -1337,14 +1383,14 @@ auto Session::publishRecord(const Report& item, const service::common::MqttRepor
     if (record.deviceCode != item.identifier || !record.timeValid) {
         return;
     }
-    SampleValues report;
-    auto& values = report.ensure<"values">();
+    auto report = message::makeReport("PUBLISH");
+    auto& values = report->ensure<"values">();
     for (std::size_t index = 0; index < item.layout.points.size(); ++index) {
         const auto& value = record.values[index];
         if (!value) {
             continue;
         }
-        if ((actions.size() / 2 + 1) * message.frame.size() > 16 * kMaxPacket) {
+        if ((actions.size() / 2 + 1) * message.frame->size() > 16 * kMaxPacket) {
             throw std::length_error("MQTT batch exceeds receive budget");
         }
         const auto& point = item.layout.points[index];
@@ -1356,9 +1402,8 @@ auto Session::publishRecord(const Report& item, const service::common::MqttRepor
     if (values.empty()) {
         return;
     }
-    report.set<"functionCode">("PUBLISH");
     ProtocolAction action{ .kind = ProtocolActionKind::PublishParsed, .connectionId = connectionId_, .deviceId = item.device->id, .deviceCode = item.device->code, .publicationToken = batch ? ++publicationId_ : 0 };
-    action.parsed = { .causationId = message.messageId, .linkId = linkId_, .deviceId = item.device->id, .modelId = item.device->modelId, .deviceCode = item.device->code, .protocol = "MQTT", .connectionId = connectionId_, .occurredAtMs = message.time, .observedAtMs = record.occurredAtMs, .storagePolicy = item.device->storagePolicy, .storageIntervalSeconds = item.device->storageIntervalSeconds, .onlineWindowMs = item.device->onlineTimeout * 1000, .valuesJson = ruvia::to_json(report), .rawPayloads = { message.frame } };
+    action.parsed = { .causationId = message.messageId, .linkId = linkId_, .deviceId = item.device->id, .modelId = item.device->modelId, .deviceCode = item.device->code, .protocol = "MQTT", .connectionId = connectionId_, .occurredAtMs = message.time, .observedAtMs = record.occurredAtMs, .storagePolicy = item.device->storagePolicy, .storageIntervalSeconds = item.device->storageIntervalSeconds, .onlineWindowMs = item.device->onlineTimeout * 1000, .report = std::move(report), .rawPayloads = { message.frame } };
     // A TCP read can contain multiple PUBLISH packets. Preserve the original input
     // identity and distinguish packet, device and batch record across a reconnect.
     action.parsed.acquisitionId = batch && batch->id ? acquisitionIdentity(message.messageId + ":" + std::to_string(batch->id) + ":" + item.device->id, ++message.sequence)

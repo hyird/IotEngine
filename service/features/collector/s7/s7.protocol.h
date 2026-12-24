@@ -181,7 +181,7 @@ class Session final : public ProtocolSession,
                       public DeadlineCapabilitySession {
   public:
     // 使用业务请求中的地址与引用号解析响应，无须重放 COTP/Setup 握手。
-    static std::string decodeRead(const DeviceDefinition& device, std::span<const std::uint8_t> requestWire, std::span<const std::uint8_t> responseWire);
+    static message::ReportPtr decodeRead(const DeviceDefinition& device, std::span<const std::uint8_t> requestWire, std::span<const std::uint8_t> responseWire);
 
     Session(LinkDefinition link, std::string connectionId, std::string targetId, std::shared_ptr<const RuntimeSnapshot> snapshot, std::vector<const DeviceDefinition*> devices);
 
@@ -357,8 +357,8 @@ class Session final : public ProtocolSession,
     [[nodiscard]] ProtocolAction
     parsedAction(const ProtocolInput& input, const DeviceDefinition& device, const std::vector<std::uint8_t>& frame, const std::vector<std::vector<std::uint8_t>>& payloads, const RequestDescriptor& request, std::string_view causationId) const;
 
-    [[nodiscard]] static std::string
-    valuesJson(const DeviceDefinition& device, const std::vector<std::vector<std::uint8_t>>& payloads, const RequestDescriptor& request, bool edgeValues = false);
+    [[nodiscard]] static message::ReportPtr
+    decodeValues(const DeviceDefinition& device, const std::vector<std::vector<std::uint8_t>>& payloads, const RequestDescriptor& request, bool edgeValues = false);
 
     [[nodiscard]] static bool matchesArea(const ElementDefinition& element, const ReadItem& item) noexcept {
         const auto expectedArea = detail::areaCode(element.area);

@@ -69,11 +69,11 @@ class SampleDecoder final {
     struct Compiled final {
         std::optional<collector::DeviceDefinition> definition;
         std::optional<ExternalIo> externalIo;
-        std::optional<std::string> derivedJson;
+        std::optional<message::CalculationPlan> plan;
     };
 
     [[nodiscard]] ExternalIo compileExternalIo(const std::string& deviceId, const DeviceProfile& profile) const;
-    [[nodiscard]] static std::string externalIoValues(const ExternalIo& io, const pb::TelemetryRecord& record);
+    [[nodiscard]] static message::ReportPtr externalIoValues(const ExternalIo& io, const pb::TelemetryRecord& record);
 
     NodeConfiguration configuration_;
     std::string digest_;

@@ -50,7 +50,7 @@ ruvia::task<void> consume(ruvia::web_worker_context& context, infra::StartupSign
     bool retryChanged = false;
     co_await infra::withConsumerNotifications(redis, identity.channels, context.worker(), hub, streams, kGroup, stop, [&](infra::WakeLatch& notifications) -> ruvia::task<void> {
         OutboundTransport transport(context.worker(), allowPrivateOutbound);
-        delivery::TargetDelivery targets(transport);
+        delivery::TargetDelivery targets(transport, identity.channels);
         delivery::EventDeliveryDispatcher events(targets);
         delivery::DeliveryRetryScheduler retries(targets);
         co_await session::ensure(context);

@@ -8,6 +8,8 @@
 #include "service/features/collector/fins/fins.protocol.h"
 #include "service/features/collector/mc/mc.protocol.h"
 
+#include "tests/fixtures/telemetry/report.fixture.h"
+
 namespace {
 void require(bool condition, const char* message) {
     if (!condition) {
@@ -213,7 +215,7 @@ void testMcSession() {
     actions = receive(*session, std::span(response).first(4));
     require(actions.empty(), "MC published a partial frame");
     actions = receive(*session, std::span(response).subspan(4));
-    require(action(actions, ProtocolActionKind::PublishParsed).parsed.valuesJson.find("4660") != std::string::npos, "MC session value decode failed");
+    require(ruvia::to_json(*action(actions, ProtocolActionKind::PublishParsed).parsed.report).find("4660") != std::string::npos, "MC session value decode failed");
     auto* commands = dynamic_cast<CommandCapabilitySession*>(session.get());
     actions = commands->execute({ .id = "write", .deviceId = "device", .elements = { { "point", "12" } } });
     const auto& write = action(actions, ProtocolActionKind::Send).bytes;
@@ -228,7 +230,7 @@ void testMcSession() {
     actions = receive(*session, readback);
     require(action(actions, ProtocolActionKind::CompleteCommand).commandId == "write", "MC readback did not complete write");
     const auto& parsed = action(actions, ProtocolActionKind::PublishParsed).parsed;
-    require(parsed.rawPayloads == std::vector{ ack, readback } && parsed.rawPacketIds.size() == 2 && parsed.rawPacketIds[0] != parsed.rawPacketIds[1], "MC lost write acknowledgement or readback identity");
+    require(test::samePackets(parsed.rawPayloads, std::vector{ ack, readback }) && parsed.rawPacketIds.size() == 2 && parsed.rawPacketIds[0] != parsed.rawPacketIds[1], "MC lost write acknowledgement or readback identity");
     const auto token = action(actions, ProtocolActionKind::ScheduleDeadline).deadlineToken;
     auto* deadlines = dynamic_cast<DeadlineCapabilitySession*>(session.get());
     actions = deadlines->deadline(token);
@@ -257,7 +259,7 @@ void testPollingReceiveWindow() {
     tail.insert(tail.end(), { 0xab, 0, 0xab, 0 });
     actions = receive(*session, tail);
     const auto& parsed = action(actions, ProtocolActionKind::PublishParsed).parsed;
-    require(parsed.rawPayloads.size() == 1 && parsed.rawPayloads.front() == response, "polling included registration or heartbeat in raw frame");
+    require(parsed.rawPayloads.size() == 1 && *parsed.rawPayloads.front() == response, "polling included registration or heartbeat in raw frame");
 
     actions = session->commandCapability()->execute({ .id = "write", .deviceId = "device", .elements = { { "point", "4660" } } });
     require(contains(actions, ProtocolActionKind::Send), "polling did not issue write");
@@ -279,7 +281,7 @@ void testFinsSession() {
     require(request[20] == 20 && request[23] == 10, "FINS session ignored negotiated nodes");
     const std::vector<std::uint8_t> response{ 'F', 'I', 'N', 'S', 0, 0, 0, 24, 0, 0, 0, 2, 0, 0, 0, 0, 0xc0, 0, 2, 0, 10, 0, 0, 20, 0, request[25], 1, 1, 0, 0, 0x12, 0x34 };
     actions = receive(*session, response);
-    require(action(actions, ProtocolActionKind::PublishParsed).parsed.valuesJson.find("4660") != std::string::npos, "FINS session did not publish words");
+    require(ruvia::to_json(*action(actions, ProtocolActionKind::PublishParsed).parsed.report).find("4660") != std::string::npos, "FINS session did not publish words");
     auto* commands = dynamic_cast<CommandCapabilitySession*>(session.get());
     actions = commands->execute({ .id = "fins-write-lost-ack", .deviceId = "device", .elements = { { "point", "12" } } });
     const auto writeDeadline = action(actions, ProtocolActionKind::ScheduleDeadline).deadlineToken;
@@ -368,7 +370,7 @@ void testDlt645Session() {
     const auto lastFrame = dlt645::FrameCodec::frame("000000000001", 0x92, lastData);
     actions = receive(*session, lastFrame);
     const auto& published = action(actions, ProtocolActionKind::PublishParsed).parsed;
-    require(published.valuesJson.find("123456.78") != std::string::npos && published.rawPayloads == std::vector{ firstFrame, lastFrame }, "645 segmented value or raw frame boundaries lost");
+    require(ruvia::to_json(*published.report).find("123456.78") != std::string::npos && test::samePackets(published.rawPayloads, std::vector{ firstFrame, lastFrame }), "645 segmented value or raw frame boundaries lost");
 
     auto overflow = dlt645::SessionFactory{}.createSession(config->links[0], "connection", "target", config);
     (void)overflow->connected();

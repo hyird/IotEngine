@@ -31,7 +31,7 @@ void testBooleanProjection() {
     auto* relay = record.add_values();
     relay->set_element_id("relay");
     *relay->mutable_value() = value;
-    const auto projected = ruvia::json_value::parse(TelemetryValues::telemetryJson(record));
+    const auto projected = ruvia::json_value::parse(ruvia::to_json(*TelemetryValues::telemetry(record)));
     require(projected && projected->visit_pointer("/values/relay/value", [](const ruvia::json_value& reading) {
         require(reading.get<int>() == 0, "edge BOOL JSON is not projected as 0");
     }),
@@ -46,7 +46,7 @@ void testTelemetryDataType() {
     item->set_element_id("temperature");
     item->mutable_value()->set_kind(pb::VALUE_DOUBLE);
     item->mutable_value()->set_double_value(21.5);
-    const auto projected = ruvia::json_value::parse(TelemetryValues::telemetryJson(record));
+    const auto projected = ruvia::json_value::parse(ruvia::to_json(*TelemetryValues::telemetry(record)));
     require(projected && projected->visit_pointer("/values/temperature", [](const ruvia::json_value& point) {
         const auto type = point.get<ruvia::model_string>("dataType").take_value();
         require(type && type->view() == "DOUBLE", "edge telemetry does not retain point data types");
@@ -66,7 +66,7 @@ void testDerivedScalarTokens() {
     auto* invalid = record.add_values();
     invalid->set_element_id("invalid");
     invalid->mutable_value()->set_double_value(std::numeric_limits<double>::infinity());
-    const auto projected = ruvia::json_value::parse(TelemetryValues::telemetryJson(record));
+    const auto projected = ruvia::json_value::parse(ruvia::to_json(*TelemetryValues::telemetry(record)));
     require(projected && projected->visit_pointer("/values/point\"\\\n", [](const ruvia::json_value& reading) {
         const auto value = reading.get<ruvia::model_string>("value").take_value();
         const auto token = reading.get<ruvia::model_string>("value_text").take_value();
@@ -89,7 +89,7 @@ void testDecimalTokens() {
     point->set_element_id("meter");
     point->set_derived(true);
     point->mutable_value()->set_decimal_value("-1234567890123456789.000");
-    const auto projected = ruvia::json_value::parse(TelemetryValues::telemetryJson(record));
+    const auto projected = ruvia::json_value::parse(ruvia::to_json(*TelemetryValues::telemetry(record)));
     require(projected && projected->visit_pointer("/values/meter/value", [](const ruvia::json_value& reading) {
         require(reading.is_number() && reading.view() == "-1234567890123456789.000", "meter decimal lost precision or scale");
     }),
@@ -97,7 +97,7 @@ void testDecimalTokens() {
     for (const auto invalid : { "01", "1.", "1e2", " 1", "0,null", "123456789012345678901234567890123" }) {
         point->mutable_value()->set_decimal_value(invalid);
         try {
-            (void)TelemetryValues::telemetryJson(record);
+            (void)TelemetryValues::telemetry(record);
         } catch (const std::invalid_argument&) {
             continue;
         }
@@ -107,11 +107,11 @@ void testDecimalTokens() {
 
 void testCommandReadbackProjection() {
     pb::CommandResult result;
-    require(TelemetryValues::commandReadbackJson(result, false).empty(), "a command without readings must not publish telemetry");
+    require(!TelemetryValues::commandReadback(result, false), "a command without readings must not publish telemetry");
     auto* missing = result.add_actual_values();
     missing->set_element_id("missing");
     missing->mutable_value();
-    require(TelemetryValues::commandReadbackJson(result, false).empty(), "an absent scalar must not erase an existing point");
+    require(!TelemetryValues::commandReadback(result, false), "an absent scalar must not erase an existing point");
     auto* actual = result.add_actual_values();
     actual->set_element_id("relay");
     actual->set_name("Relay");
@@ -119,16 +119,16 @@ void testCommandReadbackProjection() {
     actual->mutable_value()->set_bool_value(false);
     for (const auto state : { pb::COMMAND_STATE_SUCCEEDED, pb::COMMAND_STATE_READBACK_MISMATCH, pb::COMMAND_STATE_FAILED, pb::COMMAND_STATE_TIMED_OUT }) {
         result.set_state(state);
-        const auto json = TelemetryValues::commandReadbackJson(result, false);
+        const auto json = ruvia::to_json(*TelemetryValues::commandReadback(result, false));
         require(json == "{\"function_code\":\"READBACK\",\"function_name\":\"command readback\",\"direction\":\"UP\",\"values\":{\"relay\":{\"name\":\"Relay\",\"value\":false,\"dataType\":\"BOOL\",\"unit\":\"\"}}}", "command state must not suppress or replace actual readback");
     }
-    require(TelemetryValues::commandReadbackJson(result, true).find("\"value\":false") != std::string::npos, "external IO readback must retain boolean type");
+    require(ruvia::to_json(*TelemetryValues::commandReadback(result, true)).find("\"value\":false") != std::string::npos, "external IO readback must retain boolean type");
     actual->mutable_value()->set_kind(pb::VALUE_DECIMAL);
     actual->mutable_value()->set_decimal_value("12345678901234.56");
-    require(TelemetryValues::commandReadbackJson(result, false).find("\"value\":12345678901234.56") != std::string::npos, "command readback must preserve precise decimals");
+    require(ruvia::to_json(*TelemetryValues::commandReadback(result, false)).find("\"value\":12345678901234.56") != std::string::npos, "command readback must preserve precise decimals");
     actual->mutable_value()->set_kind(pb::VALUE_DOUBLE);
     actual->mutable_value()->set_double_value(1.2345678901234567);
-    require(TelemetryValues::commandReadbackJson(result, false).find("\"value\":1.2345678901234567") != std::string::npos, "command readback must retain round-trip double precision");
+    require(ruvia::to_json(*TelemetryValues::commandReadback(result, false)).find("\"value\":1.2345678901234567") != std::string::npos, "command readback must retain round-trip double precision");
 }
 
 // Heartbeat payload encodings accepted by EdgeNode configuration.

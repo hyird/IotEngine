@@ -54,7 +54,8 @@ class Owner final {
     ruvia::task<Batch> collect(infra::WakeLatch& wake, ruvia::stop_token stop);
     // 停机且数据库不可用时返回 false，剩余样本一律拒绝。
     ruvia::task<bool> process(ruvia::web_worker_context& context, Batch batch, ruvia::stop_token stop);
-    ruvia::task<void> commit(ruvia::web_worker_context& context, Batch& batch, bool checkHistory);
+    ruvia::task<void> commit(ruvia::db_executor database, Batch& batch, Effects& effects, bool checkHistory);
+    void committed(ruvia::web_worker_context& context, Batch& batch, Effects& effects);
     ruvia::task<void> reload(ruvia::db_executor database);
     ruvia::task<void> claim(ruvia::db_executor database, LayoutCache& layouts, const Batch& batch, std::int64_t now);
     // 到期设备中派生定义仍有效的。

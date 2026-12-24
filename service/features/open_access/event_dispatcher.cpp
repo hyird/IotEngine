@@ -1,11 +1,10 @@
 #include "service/features/open_access/event_dispatcher.h"
 
-#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <exception>
 #include <optional>
-#include <stdexcept>
+#include <span>
 #include <utility>
 
 #include <ruvia/redis_executor.h>
@@ -43,24 +42,56 @@ ruvia::task<void> EventDeliveryDispatcher::dispatch(ruvia::web_worker_context& c
         if (heads.empty()) {
             break;
         }
-        std::array<std::exception_ptr, DeviceEventQueue::kConcurrency> errors{};
-        co_await runBatch(context.worker(), heads.size(), stop, [&](std::size_t index, ruvia::stop_token token) -> ruvia::task<void> {
-            try {
-                co_await deliver(context, *heads[index], catalog, realtime, token);
-                if (token.stop_requested()) {
-                    throw std::runtime_error("open access delivery cancelled");
-                }
-            } catch (...) {
-                errors[index] = std::current_exception();
+        std::array<InitialDelivery, DeviceEventQueue::kConcurrency> plans;
+        auto round = std::span(plans).first(heads.size());
+        for (std::size_t index = 0; index < heads.size(); ++index) {
+            const auto& message = *heads[index];
+            const auto device = catalog.find(message.get("device_id"));
+            if (device == catalog.end()) {
+                continue;
             }
+            const auto found = device->second.targets.find(message.get("event_type"));
+            if (found == device->second.targets.end()) {
+                continue;
+            }
+            try {
+                round[index].delivery = buildDelivery(context, message, device->second, realtime);
+                round[index].candidates = found->second;
+            } catch (...) {
+                round[index].error = std::current_exception();
+            }
+        }
+        try {
+            co_await initialTargets(context, round);
+        } catch (...) {
+            // 整次查询失败也不回滚已取得完整进度的设备，或阻塞没有订阅的设备。
+            for (auto& plan : round) {
+                if (!plan.candidates.empty() && !plan.error) {
+                    plan.error = std::current_exception();
+                }
+            }
+        }
+        if (stop.stop_requested()) {
+            break;
+        }
+        std::array<InitialDelivery*, DeviceEventQueue::kConcurrency> active;
+        std::size_t count = 0;
+        for (auto& plan : round) {
+            if (!plan.error && !plan.targets.empty()) {
+                active[count++] = &plan;
+            }
+        }
+        co_await runBatch(context.worker(), count, stop, [&](std::size_t index, ruvia::stop_token token) {
+            return targets_.deliver(context, *active[index], token);
         });
         for (std::size_t index = 0; index < heads.size(); ++index) {
             auto& event = *heads[index];
-            queues.finish(event, !errors[index]);
-            if (!errors[index]) {
+            const auto& error = round[index].error;
+            queues.finish(event, !error);
+            if (!error) {
                 completed.push_back(std::move(event));
             } else if (!firstError) {
-                firstError = errors[index];
+                firstError = error;
             }
         }
     }
@@ -68,25 +99,6 @@ ruvia::task<void> EventDeliveryDispatcher::dispatch(ruvia::web_worker_context& c
     co_await infra::redis::acknowledgeAndDeleteMany(ruvia::redis(context), identity.channels, stream, group, completed);
     if (firstError) {
         std::rethrow_exception(firstError);
-    }
-}
-
-ruvia::task<void> EventDeliveryDispatcher::deliver(ruvia::web_worker_context& context, const message::StreamMessage& message, const Catalog& catalog, const RealtimeBatch& realtime, ruvia::stop_token stop) {
-    const auto device = catalog.find(message.get("device_id"));
-    if (device == catalog.end()) {
-        co_return;
-    }
-    const auto found = device->second.targets.find(message.get("event_type"));
-    if (found == device->second.targets.end()) {
-        co_return;
-    }
-    const auto delivery = buildDelivery(context, message, device->second, realtime);
-    const auto targets = co_await initialTargets(context, delivery, found->second);
-    for (std::size_t offset = 0; offset < targets.size() && !stop.stop_requested(); offset += kTargetConcurrency) {
-        const auto count = std::min(kTargetConcurrency, targets.size() - offset);
-        co_await runBatch(context.worker(), count, stop, [&](std::size_t index, ruvia::stop_token token) {
-            return targets_.attempt(context, *targets[offset + index], delivery, token);
-        });
     }
 }
 

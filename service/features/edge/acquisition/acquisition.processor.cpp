@@ -188,7 +188,7 @@ SampleDecoder::ExternalIo SampleDecoder::compileExternalIo(const std::string& de
     return result;
 }
 
-std::string SampleDecoder::externalIoValues(const ExternalIo& io, const pb::TelemetryRecord& record) {
+message::ReportPtr SampleDecoder::externalIoValues(const ExternalIo& io, const pb::TelemetryRecord& record) {
     if (record.values_size() > 15 || record.raw_requests_size() || record.raw_payloads_size() || record.derived_update() || record.model_id().size() != 16 || record.observed_at_ms() <= 0) {
         throw std::runtime_error("invalid external IO telemetry");
     }
@@ -228,7 +228,7 @@ std::string SampleDecoder::externalIoValues(const ExternalIo& io, const pb::Tele
         point.set_name(config.name());
         point.set_hidden(config.hidden());
     }
-    return protocol::TelemetryValues::telemetryJson(verified);
+    return protocol::TelemetryValues::telemetry(verified);
 }
 
 std::optional<message::ParsedDeviceMessage> SampleDecoder::decode(std::string_view nodeId, std::int64_t receivedAtMs, const pb::TelemetryRecord& record) {
@@ -271,7 +271,7 @@ std::optional<message::ParsedDeviceMessage> SampleDecoder::decode(std::string_vi
     }
     try {
         if (externalIo) {
-            parsed.valuesJson = externalIoValues(*compiled.externalIo, record);
+            parsed.report = externalIoValues(*compiled.externalIo, record);
             parsed.storagePolicy = compiled.externalIo->storagePolicy;
             parsed.storageIntervalSeconds = compiled.externalIo->storageIntervalSeconds;
         } else if (record.raw_requests_size() != 0) {
@@ -280,10 +280,10 @@ std::optional<message::ParsedDeviceMessage> SampleDecoder::decode(std::string_vi
                 throw std::runtime_error("edge acquisition endpoint mismatch");
             }
             auto decoded = RawAcquisition::decode(record, *compiled.definition);
-            parsed.valuesJson = std::move(decoded.valuesJson);
+            parsed.report = std::move(decoded.report);
             parsed.observedAtMs = decoded.observedAtMs;
         } else {
-            parsed.valuesJson = protocol::TelemetryValues::telemetryJson(record);
+            parsed.report = protocol::TelemetryValues::telemetry(record);
         }
     } catch (const std::invalid_argument& error) {
         throw InvalidTelemetry(error.what());
@@ -292,13 +292,13 @@ std::optional<message::ParsedDeviceMessage> SampleDecoder::decode(std::string_vi
     }
     // 原始采集的派生值由平台计算；旧固件已在节点上算好。
     if (externalIo || record.raw_requests_size() != 0) {
-        if (!compiled.derivedJson) {
+        if (!compiled.plan) {
             const auto calculation = configuration_.calculations.find(deviceId);
-            compiled.derivedJson = calculation == configuration_.calculations.end()
-                ? std::string{}
+            compiled.plan = calculation == configuration_.calculations.end()
+                ? message::CalculationPlan{}
                 : service::derived::DerivedPointProcessor::project(deviceId, calculation->second.config, calculation->second.sourceViews(), digest_);
         }
-        parsed.derivedJson = *compiled.derivedJson;
+        parsed.plan = *compiled.plan;
     }
     if (record.raw_packet_ids_size() != 0 && record.raw_packet_ids_size() != record.raw_payloads_size()) {
         throw InvalidTelemetry("original packet ID count mismatch");
@@ -316,11 +316,11 @@ std::optional<message::ParsedDeviceMessage> SampleDecoder::decode(std::string_vi
         }
         if (record.raw_requests_size() && !record.raw_requests(index).empty()) {
             const auto& request = record.raw_requests(index);
-            parsed.rawPayloads.emplace_back(request.begin(), request.end());
+            parsed.rawPayloads.push_back(std::make_shared<const message::PacketBytes>(request.begin(), request.end()));
             parsed.rawPacketIds.push_back(packetId + ":request");
         }
         const auto& response = record.raw_payloads(index);
-        parsed.rawPayloads.emplace_back(response.begin(), response.end());
+        parsed.rawPayloads.push_back(std::make_shared<const message::PacketBytes>(response.begin(), response.end()));
         parsed.rawPacketIds.push_back(std::move(packetId));
     }
     parsed.deviceId = std::move(deviceId);

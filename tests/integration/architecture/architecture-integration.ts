@@ -517,12 +517,14 @@ try {
                 capacityQueue,
                 inputChannel,
                 'list',
-                '1',
-                '1',
+                '2',
+                '3',
                 '1',
                 'first',
+                'second',
+                'overflow',
             ]),
-            1
+            2
         );
         assert.equal(
             await redis.send('EVAL', [
@@ -534,11 +536,14 @@ try {
                 '1',
                 '1',
                 '1',
-                'second',
+                'refused',
             ]),
             0
         );
-        assert.deepEqual(await redis.send('LRANGE', [capacityQueue, '0', '-1']), ['first']);
+        assert.deepEqual(await redis.send('LRANGE', [capacityQueue, '0', '-1']), [
+            'first',
+            'second',
+        ]);
         assert.deepEqual(await receivedInputs(), [], 'List appends do not publish consumer input');
         await redis.send('DEL', [capacityQueue]);
         assert.equal(
@@ -549,13 +554,17 @@ try {
                 inputChannel,
                 'stream',
                 '2',
-                '2',
+                '3',
+                '1',
                 '2',
                 'command',
                 'first',
                 '2',
                 'command',
                 'second',
+                '2',
+                'command',
+                'overflow',
             ]),
             2
         );
@@ -567,6 +576,7 @@ try {
                 inputChannel,
                 'stream',
                 '2',
+                '1',
                 '1',
                 '2',
                 'command',

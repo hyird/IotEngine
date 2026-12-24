@@ -81,7 +81,6 @@ ruvia::task<DeviceStates> loadStates(ruvia::db_executor database, LayoutCache& l
 namespace persistence {
 
 RUVIA_MODEL(SourceFrame, RUVIA_REQUIRED_FIELD(layout, ruvia::model_string), RUVIA_REQUIRED_FIELD(id, ruvia::model_string), RUVIA_REQUIRED_FIELD(at, std::int64_t), RUVIA_REQUIRED_FIELD(received, std::int64_t), RUVIA_REQUIRED_FIELD(readings, ruvia::model_array<ruvia::json_value>), RUVIA_OPTIONAL_FIELD(points, ruvia::model_array<std::uint32_t>), RUVIA_OPTIONAL_FIELD(quality, message::telemetry::QualityMap));
-RUVIA_MODEL(OwnerEpoch, RUVIA_REQUIRED_FIELD(id, ruvia::uuid), RUVIA_REQUIRED_FIELD(epoch, std::int64_t));
 RUVIA_MODEL(ReplayWindow, RUVIA_OPTIONAL_FIELD(at, std::int64_t), RUVIA_OPTIONAL_FIELD(after, std::int64_t), RUVIA_OPTIONAL_FIELD(ids, ruvia::model_array<ruvia::uuid>));
 RUVIA_MODEL(SnapshotRow, RUVIA_REQUIRED_FIELD(device_id, ruvia::uuid), RUVIA_REQUIRED_FIELD(latest, ruvia::model_array<SourceFrame>), RUVIA_REQUIRED_FIELD(anchors, ruvia::model_map<std::int64_t>), RUVIA_REQUIRED_FIELD(recent, ReplayWindow), RUVIA_REQUIRED_FIELD(last_report_at_ms, std::int64_t), RUVIA_REQUIRED_FIELD(online_until_ms, std::int64_t), RUVIA_REQUIRED_FIELD(derived, ruvia::json_value), RUVIA_OPTIONAL_FIELD(derived_due_ms, std::int64_t), RUVIA_OPTIONAL_FIELD(sync_sources, ruvia::json_value));
 

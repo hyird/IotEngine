@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <exception>
+#include <span>
 #include <stdexcept>
 #include <utility>
 
@@ -31,11 +32,17 @@ void notify(live::LiveHub& hub, const message::RedisChannelScope& scope, std::st
     }
 }
 
-void deliver(ruvia::web_worker_context& context, live::LiveHub& hub, const Changes& changes) {
+void deliver(ruvia::web_worker_context& context, live::LiveHub& hub, LiveEndpoint::Audience audience, const Changes& changes, std::span<const latest::LiveDelta> deltas) {
+    if (audience.generation && !deltas.empty()) {
+        context.worker_state<latest::LiveView>().update(deltas, audience.generation);
+    }
     const auto& scope = context.worker_state<std::optional<common::WorkerIdentity>>().value().channels;
-    context.worker_state<latest::LiveView>().update(changes.deltas);
-    notify(hub, scope, topic::kDeviceRealtime, changes.realtime);
-    notify(hub, scope, topic::kDeviceHistory, changes.history);
+    if (audience.realtime) {
+        notify(hub, scope, topic::kDeviceRealtime, changes.realtime);
+    }
+    if (audience.history) {
+        notify(hub, scope, topic::kDeviceHistory, changes.history);
+    }
 }
 
 void invalidate(latest::LiveView& view, std::string_view payload) {
@@ -91,25 +98,42 @@ ruvia::task<std::optional<Clock::time_point>> connectionDeadline(const ruvia::re
 
 bool Fanout::wanted() const {
     return remoteReaders_ > Clock::now() || std::ranges::any_of(*endpoints_, [](const auto& endpoint) {
-               return endpoint.readers->load() != 0;
+               return endpoint.wanted();
            });
 }
 
 void Fanout::publish(ruvia::web_worker_context& context, const std::shared_ptr<const Changes>& changes) {
     bool accepted = true;
+    std::shared_ptr<const Changes> ids;
     for (const auto& endpoint : *endpoints_) {
-        if (!endpoint.readers->load()) {
+        const auto audience = endpoint.audience(*changes);
+        if (audience.empty()) {
             continue;
         }
         if (endpoint.worker.is_current()) {
             if (const auto hub = endpoint.hub.lock()) {
-                deliver(context, *hub, *changes);
+                deliver(context, *hub, audience, *changes, changes->deltas);
             }
             continue;
         }
-        const auto posted = endpoint.worker.post([changes, target = endpoint.hub](ruvia::web_worker_context& peer) -> ruvia::task<void> {
+        // 不能让仅需 ID 的投递通过原批次间接持有所有帧。分离一次，供所有裁剪过的目标共享。
+        std::optional<std::vector<latest::LiveDelta>> selected;
+        if (!changes->deltas.empty()) {
+            if (audience.generation) {
+                selected = endpoint.devices->filterDeltas(changes->deltas);
+            } else {
+                selected.emplace();
+            }
+            if (selected && selected->empty() && !audience.realtime && !audience.history) {
+                continue;
+            }
+            if (selected && !ids) {
+                ids = std::make_shared<Changes>(Changes{ {}, changes->realtime, changes->history });
+            }
+        }
+        const auto posted = endpoint.worker.post([batch = selected ? ids : changes, selected = std::move(selected), audience, target = endpoint.hub](ruvia::web_worker_context& peer) -> ruvia::task<void> {
             if (const auto hub = target.lock()) {
-                deliver(peer, *hub, *changes);
+                deliver(peer, *hub, audience, *batch, selected ? *selected : batch->deltas);
             }
             co_return;
         });
@@ -154,7 +178,7 @@ ruvia::task<void> Fanout::exchange(const ruvia::redis_executor& redis, const com
             throw;
         }
     }
-    if (!endpoints_->at(owner.index).readers->load()) {
+    if (!endpoints_->at(owner.index).wanted()) {
         // 下一位读者到来时立即声明。
         announcement_ = {};
     } else if (Clock::now() >= announcement_) {

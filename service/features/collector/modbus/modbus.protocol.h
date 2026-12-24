@@ -49,7 +49,7 @@ class Session final : public ProtocolSession,
                       public DeadlineCapabilitySession {
   public:
     // 解码已完成的业务交换，不创建连接、调度或握手状态。
-    static std::string decodeRead(const DeviceDefinition& device, std::span<const std::uint8_t> requestWire, std::span<const std::uint8_t> responseWire);
+    static message::ReportPtr decodeRead(const DeviceDefinition& device, std::span<const std::uint8_t> requestWire, std::span<const std::uint8_t> responseWire);
 
     Session(LinkDefinition link, std::string connectionId, std::string targetId, std::shared_ptr<const RuntimeSnapshot> snapshot, std::vector<const DeviceDefinition*> devices);
 
@@ -215,7 +215,7 @@ class Session final : public ProtocolSession,
 
     [[nodiscard]] ProtocolAction parsedAction(const ProtocolInput& input, const DeviceDefinition& device, const ResponseFrame& frame, const RequestDescriptor& request, std::string_view causationId) const;
 
-    [[nodiscard]] static std::string valuesJson(const DeviceDefinition& device, const ResponseFrame& frame, const RequestDescriptor& request);
+    [[nodiscard]] static message::ReportPtr decodeValues(const DeviceDefinition& device, const ResponseFrame& frame, const RequestDescriptor& request);
 
     static constexpr std::size_t kMaximumReceiveBuffer = 64 * 1024;
     static constexpr std::size_t kMaximumDeviceQueue = 256;

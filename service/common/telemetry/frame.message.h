@@ -42,11 +42,18 @@ class Frame final {
     std::int64_t receivedAt{};
     std::shared_ptr<const FrameLayout> layout;
 
+    void reserve(std::size_t count) { offsets_.reserve(count); }
+
     // 按布局顺序追加一个 JSON 值。只保存原文，数值字面量不经浮点转换。
     void append(std::string_view token) {
-        values_.push_back(offsets_.empty() ? '[' : ',');
+        if (offsets_.empty()) {
+            values_.push_back('[');
+        } else {
+            values_.back() = ',';
+        }
         offsets_.push_back(static_cast<std::uint32_t>(values_.size()));
         values_.append(token);
+        values_.push_back(']');
     }
 
     void setQuality(std::size_t ordinal, std::string_view quality) {
@@ -57,7 +64,7 @@ class Frame final {
 
     [[nodiscard]] std::string_view value(std::size_t ordinal) const {
         const auto begin = offsets_.at(ordinal);
-        const auto end = ordinal + 1 < offsets_.size() ? offsets_[ordinal + 1] - 1 : values_.size();
+        const auto end = ordinal + 1 < offsets_.size() ? offsets_[ordinal + 1] - 1 : values_.size() - 1;
         return std::string_view(values_).substr(begin, end - begin);
     }
 
@@ -69,7 +76,9 @@ class Frame final {
         return value(ordinal) == "null" ? "missing" : "good";
     }
 
-    [[nodiscard]] std::string valuesJson() const { return offsets_.empty() ? "[]" : values_ + ']'; }
+    [[nodiscard]] std::string_view valuesJson() const& noexcept { return offsets_.empty() ? std::string_view("[]") : std::string_view(values_); }
+
+    std::string_view valuesJson() const&& = delete;
 
     [[nodiscard]] QualityMap qualityMap() const {
         QualityMap result;

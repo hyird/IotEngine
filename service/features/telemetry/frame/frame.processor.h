@@ -1,10 +1,12 @@
 #pragma once
 
+#include <cstddef>
 #include <memory>
 #include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <ruvia/db_executor.h>
@@ -16,6 +18,7 @@
 
 #include "service/common/telemetry/frame.message.h"
 #include "service/common/telemetry/parsed.message.h"
+#include "service/features/telemetry/frame/frame.entity.h"
 #include "service/modules/device/device.tables.entity.h"
 
 namespace service::telemetry {
@@ -54,7 +57,6 @@ class LayoutCache final {
 
 namespace persistence {
 
-RUVIA_MODEL(FrameRow, RUVIA_REQUIRED_FIELD(device_id, ruvia::uuid), RUVIA_REQUIRED_FIELD(observed, std::int64_t), RUVIA_REQUIRED_FIELD(id, ruvia::uuid), RUVIA_REQUIRED_FIELD(layout_id, ruvia::uuid), RUVIA_REQUIRED_FIELD(received, std::int64_t), RUVIA_REQUIRED_FIELD(backfill, bool), RUVIA_REQUIRED_FIELD(replayable, bool), RUVIA_REQUIRED_FIELD(readings, ruvia::json_value), RUVIA_OPTIONAL_FIELD(quality, message::telemetry::QualityMap), RUVIA_OPTIONAL_FIELD(raw_payloads, ruvia::model_array<ruvia::model_string>));
 RUVIA_MODEL(LayoutRow, RUVIA_REQUIRED_FIELD(id, ruvia::uuid), RUVIA_REQUIRED_FIELD(protocol, ruvia::model_string), RUVIA_REQUIRED_FIELD(source, ruvia::model_string), RUVIA_OPTIONAL_FIELD(function_code, ruvia::model_string), RUVIA_OPTIONAL_FIELD(model_id, ruvia::uuid), RUVIA_REQUIRED_FIELD(points, message::telemetry::LayoutPoints));
 
 template <typename Rows>
@@ -78,22 +80,30 @@ class HistoryBatch final {
     enum class Kind { Ordinary,
                       Replayable,
                       Backfill };
-    void add(const Frame& frame, const std::vector<std::vector<std::uint8_t>>& rawPayloads, Kind kind);
+    void add(const Frame& frame, const message::ParsedDeviceMessage& input, Kind kind);
 
-    [[nodiscard]] std::size_t size() const noexcept { return frames_.size(); }
+    [[nodiscard]] std::size_t size() const noexcept { return count_; }
+
+    [[nodiscard]] bool hasSharedPackets() const noexcept { return !packets_.empty(); }
 
     // 新帧直接插入；重投时按历史主键保留首次写入的内容。
-    void append(const ruvia::db_executor& database, ruvia::db_pipeline& pipeline, bool replay) const;
+    void append(const ruvia::db_executor& database, ruvia::db_pipeline& pipeline, bool replay);
 
     void committed();
 
   private:
     void insertLayouts(ruvia::db_write_query_builder<device::entities::TelemetryLayoutEntity>& insert) const;
-    void insertFrames(ruvia::db_write_query_builder<device::entities::TelemetryFrameEntity>& insert) const;
 
     LayoutCache& layouts_;
     std::vector<LayoutPtr> newLayouts_;
-    ruvia::model_array<persistence::FrameRow> frames_;
+    std::size_t count_{};
+    persistence::Column devices_, observed_, ids_, layoutsIds_, received_, backfills_, replayable_, readings_, quality_, packetIds_;
+    persistence::Column firstParts_, lastParts_, offsets_;
+    std::int64_t parts_{};
+    std::vector<std::byte> raw_;
+    std::unordered_set<std::string> packets_;
+    persistence::Column sharedIds_, scopes_, positions_, lengths_;
+    std::vector<std::byte> shared_;
     bool backfillOnly_{ true };
 };
 

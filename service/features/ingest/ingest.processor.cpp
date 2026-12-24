@@ -24,24 +24,32 @@ namespace {
 
 // 样本在内存中的近似占用，只统计变长内容。
 std::size_t footprint(const message::ParsedDeviceMessage& sample) noexcept {
-    std::size_t bytes = 1024 + sample.valuesJson.size() + sample.derivedJson.size();
+    std::size_t bytes = 1024;
+    if (sample.report) {
+        for (const auto& [id, point] : sample.report->get<"values">()) {
+            bytes += sizeof(point) + id.view().size();
+            if (const auto& value = point.get<"value">()) {
+                bytes += value->view().size();
+            }
+            for (const auto* field : { &point.get<"name">(), &point.get<"unit">(), &point.get<"value_text">(), &point.get<"dataType">(), &point.get<"quality">() }) {
+                if (*field) {
+                    bytes += (*field)->view().size();
+                }
+            }
+        }
+    }
+    // 即使共享原文，最后一个持有它的信箱也必须有足够额度。
     for (const auto& payload : sample.rawPayloads) {
-        bytes += payload.size();
+        bytes += payload->size();
     }
     return bytes;
 }
 
-} // namespace
-
-void Delivery::settle(bool accepted) noexcept {
-    const auto commit = std::move(commit_);
-    if (!commit) {
-        return;
-    }
+void settleCommit(const std::shared_ptr<Commit>& commit, std::size_t count, bool accepted) noexcept {
     if (!accepted) {
         commit->rejected.store(true, std::memory_order_relaxed);
     }
-    if (commit->remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+    if (commit->remaining.fetch_sub(count, std::memory_order_acq_rel) == count) {
         (void)commit->origin.defer_completion([commit] {
             commit->finished = true;
             if (commit->waiter) {
@@ -51,34 +59,54 @@ void Delivery::settle(bool accepted) noexcept {
     }
 }
 
-bool Inbox::push(message::ParsedDeviceMessage& sample, std::shared_ptr<Commit> commit) {
-    const auto cost = footprint(sample);
+} // namespace
+
+void Delivery::settle(bool accepted) noexcept {
+    if (const auto commit = std::move(commit_)) {
+        settleCommit(commit, 1, accepted);
+    }
+}
+
+std::size_t Inbox::push(std::span<const Input> inputs, const std::shared_ptr<Commit>& commit) {
     const bool poll = !commit;
     ruvia::worker_ref worker;
+    std::size_t rejected = inputs.size();
     {
         const std::lock_guard lock(mutex_);
+        const auto before = items_.size();
         const auto used = bytes();
-        const auto free = kCapacity - used;
-        const auto pollRoom = kPollBytes - pollBytes_;
-        // 已由轮询用掉的预留空间不再重复扣减。
-        if (!worker_.valid() || cost > free || (poll ? cost > pollRoom : free - cost < (std::min)(kPollReserve, pollRoom))) {
-            rejected_.fetch_add(1, std::memory_order_relaxed);
-            return false;
+        auto free = kCapacity - used;
+        if (worker_.valid()) {
+            for (const auto& input : inputs) {
+                const auto room = kPollBytes - pollBytes_;
+                if (input.bytes > free || (poll ? input.bytes > room : free - input.bytes < (std::min)(kPollReserve, room))) {
+                    break;
+                }
+                items_.emplace_back(std::move(input.sample), commit, input.bytes);
+                free -= input.bytes;
+                if (poll) {
+                    pollBytes_ += input.bytes;
+                }
+                --rejected;
+            }
         }
-        items_.emplace_back(std::move(sample), std::move(commit), cost);
-        if (poll) {
-            pollBytes_ += cost;
+        if (rejected) {
+            rejected_.fetch_add(rejected, std::memory_order_relaxed);
         }
-        bytes_.store(used + cost, std::memory_order_relaxed);
-        if (items_.size() == 1) {
+        if (before == items_.size()) {
+            return rejected;
+        }
+        const auto after = kCapacity - free;
+        bytes_.store(after, std::memory_order_relaxed);
+        if (!before) {
             since_ = std::chrono::steady_clock::now();
-        } else if (items_.size() != demand_) {
-            return true;
+        } else if (!(before < demand_ && items_.size() >= demand_) && !(used - heldBytes_ < byteDemand_ && after - heldBytes_ >= byteDemand_)) {
+            return rejected;
         }
         worker = worker_;
     }
     wake(worker);
-    return true;
+    return rejected;
 }
 
 void Inbox::wake(const ruvia::worker_ref& worker) {
@@ -108,22 +136,28 @@ void Inbox::close() noexcept {
     }
 }
 
-void Inbox::demand(std::size_t count) {
+void Inbox::demand(std::size_t count, std::size_t bytes) {
     const std::lock_guard lock(mutex_);
     demand_ = count;
+    byteDemand_ = bytes;
 }
 
 Inbox::Backlog Inbox::backlog() const {
     const std::lock_guard lock(mutex_);
-    return { .samples = items_.size(), .since = since_ };
+    return { .samples = items_.size(), .bytes = bytes() - heldBytes_, .since = since_ };
 }
 
-std::vector<Delivery> Inbox::take(std::size_t limit) {
+std::vector<Delivery> Inbox::take(std::size_t limit, std::size_t byteLimit) {
     std::vector<Delivery> result;
     const std::lock_guard lock(mutex_);
     const auto count = (std::min)(limit, items_.size());
     result.reserve(count);
+    const auto start = heldBytes_;
     for (std::size_t index = 0; index < count; ++index) {
+        // 超大单条独占一批，不能永久堵住队首。
+        if (index && heldBytes_ - start + items_.front().bytes() > byteLimit) {
+            break;
+        }
         const auto& delivery = result.emplace_back(std::move(items_.front()));
         heldBytes_ += delivery.bytes();
         if (!delivery.awaited()) {
@@ -194,8 +228,28 @@ bool Router::drain(std::chrono::milliseconds limit) const {
     return true;
 }
 
-bool Router::offer(message::ParsedDeviceMessage& sample) const {
-    return owners_[ownerOf(sample.deviceId)]->push(sample, nullptr);
+std::size_t Router::transfer(std::span<message::ParsedDeviceMessage> samples, const std::shared_ptr<Commit>& commit) const {
+    if (samples.size() == 1) {
+        auto& sample = samples.front();
+        const Inbox::Input input{ sample, footprint(sample) };
+        return owners_[ownerOf(sample.deviceId)]->push({ &input, 1 }, commit);
+    }
+    // 先完成整批路由和计费；UUID 无效时尚未移动任何样本。
+    std::vector<std::vector<Inbox::Input>> groups(owners_.size());
+    for (auto& sample : samples) {
+        groups[ownerOf(sample.deviceId)].push_back({ sample, footprint(sample) });
+    }
+    std::size_t rejected = 0;
+    for (std::size_t i = 0; i < groups.size(); ++i) {
+        if (!groups[i].empty()) {
+            rejected += owners_[i]->push(groups[i], commit);
+        }
+    }
+    return rejected;
+}
+
+std::size_t Router::offer(std::span<message::ParsedDeviceMessage> samples) const {
+    return transfer(samples, nullptr);
 }
 
 Receipt Router::submit(const ruvia::worker_ref& origin, std::span<message::ParsedDeviceMessage> samples) const {
@@ -203,11 +257,9 @@ Receipt Router::submit(const ruvia::worker_ref& origin, std::span<message::Parse
         return {};
     }
     auto commit = std::make_shared<Commit>(origin, samples.size());
-    for (auto& sample : samples) {
-        if (!owners_[ownerOf(sample.deviceId)]->push(sample, commit)) {
-            // 已入箱的样本照常落库；来源重投时按标识去重。
-            Delivery({}, commit, 0).settle(false);
-        }
+    if (const auto rejected = transfer(samples, commit)) {
+        // 其余归属方照常提交；整批不确认，来源重投时按标识去重。
+        settleCommit(commit, rejected, false);
     }
     return Receipt(std::move(commit));
 }

@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include <ruvia/db_entity.h>
 
@@ -53,7 +54,17 @@ RUVIA_DB_ENTITY(
     RUVIA_DB_COLUMN(replayable, bool, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::boolean, .default_expression_ = ruvia::fixed_string{ "false" } }),
     RUVIA_DB_COLUMN(readings, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::jsonb }),
     RUVIA_DB_COLUMN(quality, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::jsonb, .nullable_ = true }),
-    RUVIA_DB_COLUMN(raw_payloads, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::jsonb, .nullable_ = true })
+    RUVIA_DB_COLUMN(raw_payloads, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::jsonb, .nullable_ = true }),
+    RUVIA_DB_COLUMN(raw_packets, std::vector<ruvia::model_bytes>, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::array, .nullable_ = true }),
+    RUVIA_DB_COLUMN(packet_id, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::uuid, .nullable_ = true })
+);
+
+RUVIA_DB_ENTITY(
+    TelemetryPacketEntity,
+    "telemetry_packet",
+    RUVIA_DB_COLUMN(id, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::uuid, .primary_key_ = true }),
+    RUVIA_DB_COLUMN(payload, ruvia::model_bytes, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::bytea }),
+    RUVIA_DB_COLUMN(device_ids, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::jsonb })
 );
 
 RUVIA_DB_ENTITY(

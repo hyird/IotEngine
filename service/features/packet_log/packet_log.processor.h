@@ -43,7 +43,7 @@ return 1
     }
 
     template <typename Redis>
-    static ruvia::task<void> recordPacket(const Redis& redis, const service::message::RedisChannelScope& scope, service::common::UuidV7State& uuidState, std::string_view linkId, std::string_view deviceId, std::string_view direction, std::string_view source, std::string_view address, std::span<const std::uint8_t> payload, std::int64_t time, bool captureLink, bool captureDevice, std::string_view eventId = {}, std::string_view status = {}, std::string_view reason = {}, std::string_view parsedJson = {}, std::string_view replyToPacketId = {}, bool updateOnly = false, std::size_t baseOffset = 0, std::string_view acquisitionId = {}, std::string_view edgeNodeId = {}, std::string_view edgeNodeName = {}) {
+    static ruvia::task<void> recordPacket(const Redis& redis, const service::message::RedisChannelScope& scope, service::common::UuidV7State& uuidState, std::string_view linkId, std::string_view deviceId, std::string_view direction, std::string_view source, std::string_view address, std::span<const std::uint8_t> payload, std::int64_t time, bool captureLink, bool captureDevice, std::string_view eventId = {}, std::string_view status = {}, std::string_view reason = {}, const message::PointReport* report = nullptr, std::string_view replyToPacketId = {}, bool updateOnly = false, std::size_t baseOffset = 0, std::string_view acquisitionId = {}, std::string_view edgeNodeId = {}, std::string_view edgeNodeName = {}) {
         if (acquisitionId.empty()) {
             throw std::invalid_argument("debug packet requires acquisition ID");
         }
@@ -205,16 +205,15 @@ return changed and 1 or 0
         const std::vector<std::string_view> keys(storage.begin(), storage.end());
         // Preserve decimal and 64-bit numeric text while merging per-response values in Redis.
         std::vector<std::string> parsedFields;
-        if (!parsedJson.empty()) {
-            const auto report = ruvia::parse_json<message::PointReport>(parsedJson);
-            if (!report) {
-                throw std::invalid_argument("invalid debug parsed values");
+        std::string parsedJson;
+        if (report) {
+            parsedJson = ruvia::to_json(*report);
+            const auto& values = report->get<"values">();
+            parsedFields.reserve(values.size() * 2);
+            for (const auto& [name, point] : values) {
+                parsedFields.push_back(std::string(message::packet_log::kParsedValuePrefix).append(name.view()));
+                parsedFields.push_back(ruvia::to_json(point));
             }
-            (void)report->get<"values">().for_each_field([&](std::string_view name, const ruvia::json_value& value) {
-                parsedFields.push_back(std::string(message::packet_log::kParsedValuePrefix).append(name));
-                parsedFields.emplace_back(value.view());
-                return true;
-            });
         }
         const auto identity = eventId.empty() ? service::infra::nextUuidV7(uuidState) : std::string(eventId);
         static const ruvia::redis_script script{ kScript };

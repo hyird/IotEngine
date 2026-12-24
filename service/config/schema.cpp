@@ -20,6 +20,7 @@
 #include "service/config/migrations/0001_initial/sync.h"
 #include "service/config/migrations/0001_initial/telemetry.h"
 #include "service/config/migrations/0001_initial/vpn.h"
+#include "service/config/migrations/0002_binary_packets.h"
 
 namespace service::config {
 
@@ -55,6 +56,9 @@ ruvia::db_migration initialMigration() {
 
 } // namespace
 
-const std::vector<ruvia::db_migration> kSchemaMigrations{ initialMigration() };
+const std::vector<ruvia::db_migration> kSchemaMigrations{
+    initialMigration(),
+    ruvia::db_migration({ .id_ = "0002_binary_packets", .sql_ = std::string(migrations::kBinaryPackets) })
+};
 
 } // namespace service::config

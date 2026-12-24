@@ -13,35 +13,39 @@ CollectorSampleProcessor::CollectorSampleProcessor(const telemetry::Router& rout
     : router_(router), worker_(std::move(worker)) {}
 
 void CollectorSampleProcessor::reload(const RuntimeSnapshot& snapshot) {
-    plans_.clear();
+    decltype(plans_) plans;
     for (const auto& device : snapshot.devices) {
         if (device.calculationConfig.empty()) {
             continue;
         }
         try {
             auto plan = derived::DerivedPointProcessor::project(device.id, device.calculationConfig);
-            if (!plan.empty()) {
-                plans_.insert_or_assign(device.id, std::move(plan));
+            if (plan) {
+                plans.emplace(device.id, std::move(plan));
             }
         } catch (const std::exception& error) {
             LOG_WARN << "[Collector] derived_config_invalid: device_id=" << device.id << " " << error.what();
         }
     }
+    plans_ = std::move(plans);
 }
 
 void CollectorSampleProcessor::complete(message::ParsedDeviceMessage& sample, std::uint64_t sessionEpoch) const {
     sample.sessionEpoch = sessionEpoch;
     if (const auto plan = plans_.find(sample.deviceId); plan != plans_.end()) {
-        sample.derivedJson = plan->second;
+        sample.plan = plan->second;
     }
 }
 
-void CollectorSampleProcessor::offer(message::ParsedDeviceMessage& sample, std::uint64_t sessionEpoch) {
-    complete(sample, sessionEpoch);
-    if (router_.offer(sample)) {
+void CollectorSampleProcessor::offer(std::span<message::ParsedDeviceMessage> samples, std::uint64_t sessionEpoch) {
+    for (auto& sample : samples) {
+        complete(sample, sessionEpoch);
+    }
+    const auto rejected = router_.offer(samples);
+    if (!rejected) {
         return;
     }
-    ++dropped_;
+    dropped_ += rejected;
     if (const auto now = std::chrono::steady_clock::now(); now >= nextReport_) {
         LOG_WARN << "[Collector] telemetry_backlog: dropped_polls=" << dropped_;
         dropped_ = 0;
@@ -49,11 +53,12 @@ void CollectorSampleProcessor::offer(message::ParsedDeviceMessage& sample, std::
     }
 }
 
-telemetry::Receipt CollectorSampleProcessor::submit(message::ParsedDeviceMessage& sample, std::uint64_t sessionEpoch) {
-    complete(sample, sessionEpoch);
-    // 设备未收到确认时会重发同一条上报。
-    sample.deduplicate = true;
-    return router_.submit(worker_, std::span(&sample, 1));
+telemetry::Receipt CollectorSampleProcessor::submit(std::span<message::ParsedDeviceMessage> samples, std::uint64_t sessionEpoch) {
+    for (auto& sample : samples) {
+        complete(sample, sessionEpoch);
+        sample.deduplicate = true;
+    }
+    return router_.submit(worker_, samples);
 }
 
 } // namespace service::collector

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -9,9 +10,11 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <shared_mutex>
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -40,10 +43,29 @@ struct LiveDelta final {
     std::int64_t onlineUntilMs{};
 };
 
+// 每个 Worker 只发布一份独立的设备索引，首位读者加入和末位离开时增删键。
+// 归属 Worker 按批读取；不访问目标 Worker 的 LiveView 或连接。
+class DeviceInterests final {
+  public:
+    // 0 表示没有设备读者。投递后由目标 Worker 按设备校验失效代次。
+    [[nodiscard]] std::uint64_t generation() const noexcept { return generation_.load(); }
+
+    // 全部命中时直接共享原批次，只有部分命中时才复制对应的帧引用。
+    [[nodiscard]] std::optional<std::vector<LiveDelta>> filterDeltas(std::span<const LiveDelta> deltas) const;
+
+  private:
+    friend class LiveView;
+    std::atomic_uint64_t generation_{};
+    mutable std::shared_mutex mutex_;
+    std::unordered_set<std::string> devices_;
+};
+
 // 每个 Service Worker 只保存有读者的设备。跨挂起点只交付不可变快照；变更时按需写时复制。
 class LiveView final {
   public:
     using Snapshot = std::shared_ptr<const message::telemetry::LiveDevice>;
+
+    void setInterests(std::shared_ptr<DeviceInterests> interests) { interests_ = std::move(interests); }
 
     void setWake(std::function<void()> wake) { wake_ = std::move(wake); }
 
@@ -54,7 +76,7 @@ class LiveView final {
     [[nodiscard]] std::vector<std::string> expire(std::int64_t nowMs);
 
     void invalidate(std::span<const std::string> ids = {});
-    void update(std::span<const LiveDelta> deltas);
+    void update(std::span<const LiveDelta> deltas, std::uint64_t generation);
     [[nodiscard]] Snapshot cached(std::string_view id) const;
 
     [[nodiscard]] std::uint64_t generation() const { return generation_; }
@@ -81,10 +103,11 @@ class LiveView final {
     };
 
     using Slots = std::map<std::string, Slot, std::less<>>;
-    void retain(std::string_view id);
+    [[nodiscard]] std::string_view retain(std::string_view id);
     void release(std::string_view id);
     void schedule(Slots::iterator it, std::int64_t deadline);
 
+    std::shared_ptr<DeviceInterests> interests_;
     Slots slots_;
     // ID 借用 slots_ 中的键；最后一位读者离开时先删除截止项，再释放 ID。
     std::set<std::pair<std::int64_t, std::string_view>> deadlines_;

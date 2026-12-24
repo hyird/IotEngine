@@ -6,7 +6,7 @@
 
 namespace service::collector::s7 {
 
-auto Session::decodeRead(const DeviceDefinition& device, std::span<const std::uint8_t> requestWire, std::span<const std::uint8_t> responseWire) -> std::string {
+auto Session::decodeRead(const DeviceDefinition& device, std::span<const std::uint8_t> requestWire, std::span<const std::uint8_t> responseWire) -> message::ReportPtr {
     const auto request = requestDescriptor(requestWire);
     if (!request || request->functionCode != kReadFunction || request->items.empty() ||
         detail::be16(requestWire, 2) != requestWire.size() ||
@@ -33,7 +33,7 @@ auto Session::decodeRead(const DeviceDefinition& device, std::span<const std::ui
             throw std::invalid_argument("S7 acquisition length mismatch");
         }
     }
-    return valuesJson(device, *payloads, *request, true);
+    return decodeValues(device, *payloads, *request, true);
 }
 
 Session::Session(LinkDefinition link, std::string connectionId, std::string targetId, std::shared_ptr<const RuntimeSnapshot> snapshot, std::vector<const DeviceDefinition*> devices)
@@ -1315,9 +1315,9 @@ auto Session::parsedAction(const ProtocolInput& input, const DeviceDefinition& d
     message.onlineWindowMs =
         std::clamp<std::int64_t>(device.onlineTimeout, 1, 86400) * 1000;
     message.source = "query";
-    message.rawPayloads = { frame };
+    message.rawPayloads = { std::make_shared<const message::PacketBytes>(frame) };
     message.rawPacketIds = { std::string(input.messageId) + ":frame:" + std::to_string(nextPacketSequence_++) };
-    message.valuesJson = valuesJson(device, payloads, request);
+    message.report = decodeValues(device, payloads, request);
     return { .kind = ProtocolActionKind::PublishParsed,
              .connectionId = connectionId_,
              .deviceId = device.id,
@@ -1325,10 +1325,9 @@ auto Session::parsedAction(const ProtocolInput& input, const DeviceDefinition& d
              .parsed = std::move(message) };
 }
 
-auto Session::valuesJson(const DeviceDefinition& device, const std::vector<std::vector<std::uint8_t>>& payloads, const RequestDescriptor& request, bool edgeValues) -> std::string {
-    SampleValues report;
-    report.set<"functionCode">("READ_VAR");
-    auto& values = report.ensure<"values">();
+auto Session::decodeValues(const DeviceDefinition& device, const std::vector<std::vector<std::uint8_t>>& payloads, const RequestDescriptor& request, bool edgeValues) -> message::ReportPtr {
+    auto report = message::makeReport("READ_VAR");
+    auto& values = report->ensure<"values">();
     for (std::size_t itemIndex = 0;
          itemIndex < request.items.size() && itemIndex < payloads.size();
          ++itemIndex) {
@@ -1381,7 +1380,6 @@ auto Session::valuesJson(const DeviceDefinition& device, const std::vector<std::
                 .set<"unit">(element.unit);
         }
     }
-    return ruvia::to_json(report);
+    return report;
 }
-
 } // namespace service::collector::s7

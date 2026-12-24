@@ -1,13 +1,11 @@
 #include "service/features/telemetry/frame/frame.processor.h"
 
 #include <algorithm>
-#include <array>
+#include <charconv>
 #include <cstddef>
 #include <optional>
 #include <stdexcept>
 #include <utility>
-
-#include <ruvia/binary_text_encoding.h>
 
 #include "service/modules/device/device.tables.entity.h"
 #include "service/modules/device/history/history.service.h"
@@ -19,12 +17,11 @@ namespace {
 using message::telemetry::kMediaType;
 using message::telemetry::LayoutPoint;
 using LayoutEntity = device::entities::TelemetryLayoutEntity;
-using FrameEntity = device::entities::TelemetryFrameEntity;
 using Expr = ruvia::db_expr;
 using Type = ruvia::db_data_type;
 
-RUVIA_MODEL(ReportedPoint, RUVIA_OPTIONAL_FIELD(value, ruvia::json_value, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(type, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(name, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(unit, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(dataType, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(visible, bool, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(quality, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(derived, bool));
-RUVIA_MODEL(Report, RUVIA_REQUIRED_FIELD(values, ruvia::model_map<ReportedPoint>), RUVIA_OPTIONAL_FIELD(function_code, ruvia::json_value, RUVIA_NULLABLE));
+using message::ReportedPoint;
+using Report = message::PointReport;
 
 std::string_view text(const auto& field, std::string_view fallback = {}) {
     return field ? field->view() : fallback;
@@ -146,11 +143,7 @@ ruvia::task<void> LayoutCache::load(ruvia::db_executor database, std::span<const
 }
 
 FramePtr decodeFrame(const message::ParsedDeviceMessage& input, LayoutCache& layouts, std::vector<LayoutPtr>& known) {
-    const auto parsed = ruvia::parse_json<Report>(input.valuesJson);
-    if (!parsed) {
-        throw std::runtime_error("telemetry report is not an object with values");
-    }
-    const auto& report = *parsed;
+    const auto& report = *input.report;
     auto function = functionCode(report);
     auto hit = std::ranges::find_if(known, [&](const LayoutPtr& layout) {
         return matches(*layout, input, function, report);
@@ -169,6 +162,7 @@ FramePtr decodeFrame(const message::ParsedDeviceMessage& input, LayoutCache& lay
     frame->at = input.observedAtMs;
     frame->receivedAt = input.occurredAtMs;
     frame->layout = *hit;
+    frame->reserve(report.get<"values">().size());
     std::size_t ordinal = 0;
     for (const auto& [key, sample] : report.get<"values">()) {
         const auto& value = sample.get<"value">();
@@ -191,20 +185,80 @@ void HistoryBatch::require(const LayoutPtr& layout) {
     }
 }
 
-void HistoryBatch::add(const Frame& frame, const std::vector<std::vector<std::uint8_t>>& rawPayloads, Kind kind) {
-    backfillOnly_ &= kind == Kind::Backfill;
-    auto& row = frames_.emplace_back();
-    row.set<"device_id">(ruvia::uuid{ frame.deviceId }).set<"observed">(frame.at).set<"id">(ruvia::uuid{ frame.id }).set<"layout_id">(ruvia::uuid{ frame.layout->id }).set<"received">(frame.receivedAt).set<"backfill">(kind == Kind::Backfill).set<"replayable">(kind == Kind::Replayable).set<"readings">(ruvia::json_value::parse(frame.valuesJson()).value());
-    if (auto quality = frame.qualityMap(); !quality.empty()) {
-        row.set<"quality">(std::move(quality));
+void persistence::Column::separate() {
+    if (data_.size() > 1) {
+        data_.push_back(',');
     }
-    if (!rawPayloads.empty()) {
-        auto& encoded = row.ensure<"raw_payloads">();
-        encoded.reserve(rawPayloads.size());
-        for (const auto& payload : rawPayloads) {
-            encoded.emplace_back(ruvia::encode_upper_hex(std::as_bytes(std::span(payload))));
+}
+
+void persistence::Column::number(std::int64_t value) {
+    separate();
+    char digits[21];
+    const auto end = std::to_chars(digits, digits + sizeof(digits), value).ptr;
+    data_.append(digits, end);
+}
+
+void persistence::Column::null() {
+    separate();
+    data_ += "NULL";
+}
+
+void persistence::Column::text(std::string_view value) {
+    separate();
+    data_.push_back('"');
+    for (auto pos = value.find_first_of("\\\""); pos != std::string_view::npos; pos = value.find_first_of("\\\"")) {
+        data_.append(value.substr(0, pos));
+        data_.push_back('\\');
+        data_.push_back(value[pos]);
+        value.remove_prefix(pos + 1);
+    }
+    data_.append(value);
+    data_.push_back('"');
+}
+
+std::string persistence::Column::finish() {
+    data_.push_back('}');
+    return std::move(data_);
+}
+
+void HistoryBatch::add(const Frame& frame, const message::ParsedDeviceMessage& input, Kind kind) {
+    ++count_;
+    backfillOnly_ &= kind == Kind::Backfill;
+    devices_.text(frame.deviceId);
+    observed_.number(frame.at);
+    ids_.text(frame.id);
+    layoutsIds_.text(frame.layout->id);
+    received_.number(frame.receivedAt);
+    backfills_.number(kind == Kind::Backfill);
+    replayable_.number(kind == Kind::Replayable);
+    readings_.text(frame.valuesJson());
+    if (const auto quality = frame.qualityMap(); !quality.empty()) {
+        quality_.text(ruvia::to_json(quality));
+    } else {
+        quality_.null();
+    }
+
+    firstParts_.number(parts_ + 1);
+    if (const auto& packet = input.packetScope) {
+        packetIds_.text(packet->id);
+        if (packets_.insert(packet->id).second) {
+            const auto bytes = std::as_bytes(std::span(*input.rawPayloads.front()));
+            sharedIds_.text(packet->id);
+            scopes_.text(ruvia::to_json(packet->devices));
+            positions_.number(static_cast<std::int64_t>(shared_.size()) + 1);
+            lengths_.number(static_cast<std::int64_t>(bytes.size()));
+            shared_.insert(shared_.end(), bytes.begin(), bytes.end());
+        }
+    } else {
+        packetIds_.null();
+        for (const auto& payload : input.rawPayloads) {
+            offsets_.number(static_cast<std::int64_t>(raw_.size()) + 1);
+            const auto bytes = std::as_bytes(std::span(*payload));
+            raw_.insert(raw_.end(), bytes.begin(), bytes.end());
+            ++parts_;
         }
     }
+    lastParts_.number(parts_);
 }
 
 void HistoryBatch::insertLayouts(ruvia::db_write_query_builder<LayoutEntity>& insert) const {
@@ -227,27 +281,20 @@ void HistoryBatch::insertLayouts(ruvia::db_write_query_builder<LayoutEntity>& in
     insert.insert_from({ "id", "protocol", "source", "function_code", "model_id", "points" }, source.query()).on_conflict({ .do_nothing_ = true });
 }
 
-void HistoryBatch::insertFrames(ruvia::db_write_query_builder<FrameEntity>& insert) const {
-    const ruvia::pg_source_column columns[]{ { "device_id", { Type::uuid } }, { "observed", { Type::big_int } }, { "id", { Type::uuid } }, { "layout_id", { Type::uuid } }, { "received", { Type::big_int } }, { "backfill", { Type::boolean } }, { "replayable", { Type::boolean } }, { "readings", { Type::jsonb } }, { "quality", { Type::jsonb } }, { "raw_payloads", { Type::jsonb } } };
-    ruvia::pg_query source;
-    source.select({ Expr::column("device_id"), persistence::timestamp(Expr::column("observed")), Expr::column("id"), Expr::column("layout_id"), persistence::timestamp(Expr::column("received")), Expr::column("backfill"), Expr::column("replayable"), Expr::column("readings"), Expr::column("quality"), Expr::column("raw_payloads") }).from_function(persistence::records(frames_), "batch", { .columns_ = columns });
-    insert.insert_from({ "device_id", "report_time", "id", "layout_id", "received_at", "backfill", "replayable", "readings", "quality", "raw_payloads" }, source.query());
-}
-
-void HistoryBatch::append(const ruvia::db_executor& database, ruvia::db_pipeline& pipeline, bool replay) const {
+void HistoryBatch::append(const ruvia::db_executor& database, ruvia::db_pipeline& pipeline, bool replay) {
     if (!newLayouts_.empty()) {
         auto insert = database.repository<LayoutEntity>().insert_builder();
         insertLayouts(insert);
         pipeline.execute(insert.query());
     }
-    if (!frames_.empty()) {
-        auto insert = database.repository<FrameEntity>().insert_builder();
-        insertFrames(insert);
-        if (replay || backfillOnly_) {
-            const std::array<ruvia::borrowed_text, 3> key{ "device_id", "report_time", "id" };
-            insert.on_conflict({ .conflict_target_ = key, .do_nothing_ = true });
-        }
-        pipeline.execute(insert.query());
+    if (count_) {
+        offsets_.number(static_cast<std::int64_t>(raw_.size()) + 1);
+        const std::string_view statement = replay || backfillOnly_ ? std::string_view(persistence::kReplayFrames) : persistence::kInsertFrames;
+        pipeline.execute(statement, devices_.finish(), observed_.finish(), ids_.finish(), layoutsIds_.finish(), received_.finish(), backfills_.finish(), replayable_.finish(), readings_.finish(), quality_.finish(), packetIds_.finish(), firstParts_.finish(), lastParts_.finish(), offsets_.finish(), std::move(raw_));
+    }
+    // 同一份原文可能被多个归属方引用。最后才争用唯一索引，不让其他事务等整批写入。
+    if (hasSharedPackets()) {
+        pipeline.execute(persistence::kInsertPackets, sharedIds_.finish(), scopes_.finish(), positions_.finish(), lengths_.finish(), std::move(shared_));
     }
 }
 

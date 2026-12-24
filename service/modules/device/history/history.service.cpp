@@ -1,6 +1,7 @@
 #include "service/modules/device/history/history.service.h"
 
 #include <algorithm>
+#include <array>
 #include <map>
 #include <memory>
 #include <stdexcept>
@@ -17,6 +18,7 @@
 #include "service/common/http/http.h"
 #include "service/modules/device/device.entity.h"
 #include "service/modules/device_access/device_access.service.h"
+#include "service/modules/device_access/device_scope_query.service.h"
 
 namespace service::device {
 
@@ -81,7 +83,35 @@ ruvia::db_query cursorQuery(const HistoryRange& range, const HistoryCursor& curs
     return result;
 }
 
-void selectRecords(ruvia::db_query_builder<Frame>& query, const HistoryRange& range, const HistoryWindow& window) {
+// 原文只对整包设备均可见的管理端用户开放；归属不明、设备已删除或被撤权均不返回。
+Expr rawPackets(const DeviceActor& reader) {
+    using Packet = entities::TelemetryPacketEntity;
+    const auto devices = Packet::column<"device_ids">("packet").to_expr();
+    const auto deviceId = Expr::table_column("member", "id").cast(Type::uuid);
+    const std::array<ruvia::pg_source_column, 1> columns{ { { .name_ = "id" } } };
+    ruvia::pg_query denied;
+    denied.select(deviceId)
+        .from_function(Expr::call("jsonb_array_elements_text", { devices }), "member", { .columns_ = columns })
+        .where(!Expr::binary(deviceId, ruvia::db_binary_operator::in, Expr::subquery(DeviceScopeQuery::visibleIds(reader))).is_true());
+    ruvia::db_query shared;
+    const auto hex = Expr::call("upper", { Expr::call("encode", { Packet::column<"payload">("packet").to_expr(), sql::text("hex") }) });
+    shared.select(ruvia::pg_expr::jsonb_build_array({ hex }))
+        .from(Packet::table_name(), "packet")
+        .where(Packet::column<"id">("packet").to_expr() == Frame::column<"packet_id">("f").to_expr())
+        .and_where(Expr::call("jsonb_array_length", { devices }) > 0)
+        .and_where(!ruvia::db_predicate::exists(denied.query()));
+    auto legacy = Frame::column<"raw_payloads">("f").to_expr();
+    if (!reader.superadmin) {
+        // 旧版的 MQTT 历史行没有整包归属信息。
+        ruvia::db_query scoped;
+        scoped.select(legacy).from(Layout::table_name(), "legacy_layout").where(Layout::column<"id">("legacy_layout").to_expr() == Frame::column<"layout_id">("f").to_expr()).and_where(Layout::column<"protocol">("legacy_layout") != "MQTT");
+        legacy = Expr::subquery(scoped);
+    }
+    const auto packets = Expr::call("telemetry_packet_hex", { Frame::column<"raw_packets">("f").to_expr() });
+    return Expr::coalesce({ packets.cast(Type::text), Expr::subquery(shared).cast(Type::text), legacy.cast(Type::text), sql::text("[]") });
+}
+
+void selectRecords(ruvia::db_query_builder<Frame>& query, const HistoryRange& range, const HistoryWindow& window, const DeviceActor* reader) {
     const auto time = Frame::column<"report_time">("f").to_expr();
     const auto id = Frame::column<"id">("f").to_expr();
     const auto milliseconds = [](const Expr& value) {
@@ -93,7 +123,7 @@ void selectRecords(ruvia::db_query_builder<Frame>& query, const HistoryRange& ra
         Expr::call("to_char", { ruvia::pg_expr::at_time_zone(time, "UTC"), sql::text(R"(YYYY-MM-DD"T"HH24:MI:SS.US"Z")") })
     );
     const auto direction = window.ascending ? ruvia::order_direction::asc : ruvia::order_direction::desc;
-    query.select({ { "id", id.cast(Type::text) }, { "at", milliseconds(time) }, { "received", milliseconds(Frame::column<"received_at">("f").to_expr()) }, { "report_time", wireTime }, { "layout_id", Frame::column<"layout_id">("f").to_expr().cast(Type::text) }, { "readings", Frame::column<"readings">("f").to_expr().cast(Type::text) }, { "quality", Frame::column<"quality">("f").to_expr().cast(Type::text) }, { "raw_payloads", Expr::coalesce({ Frame::column<"raw_payloads">("f").to_expr().cast(Type::text), sql::text("[]") }) } })
+    query.select({ { "id", id.cast(Type::text) }, { "at", milliseconds(time) }, { "received", milliseconds(Frame::column<"received_at">("f").to_expr()) }, { "report_time", wireTime }, { "layout_id", Frame::column<"layout_id">("f").to_expr().cast(Type::text) }, { "readings", Frame::column<"readings">("f").to_expr().cast(Type::text) }, { "quality", Frame::column<"quality">("f").to_expr().cast(Type::text) }, { "raw_payloads", reader ? rawPackets(*reader) : sql::text("[]") } })
         .where(inRange(range))
         .order_by(time, direction)
         .add_order_by(id, direction)
@@ -125,7 +155,7 @@ void append(ruvia::model_boxed_array<HistoryRecordDto>& list, const HistoryRecor
     }
 }
 
-ruvia::task<HistoryPageDto> readPage(ruvia::db_executor database, HistoryRange range, const DeviceHistoryQuery& body) {
+ruvia::task<HistoryPageDto> readPage(ruvia::db_executor database, HistoryRange range, const DeviceHistoryQuery& body, const DeviceActor& reader) {
     const auto page = service::common::normalizePage(*body.get<"page">(), *body.get<"pageSize">());
     HistoryWindow window{ .limit = page.pageSize, .offset = page.offset, .after = {} };
     if (const auto& cursorTime = body.get<"cursorReportTime">()) {
@@ -140,7 +170,7 @@ ruvia::task<HistoryPageDto> readPage(ruvia::db_executor database, HistoryRange r
     const auto total = co_await DeviceHistoryService::count(database, range);
     HistoryPageDto result;
     auto& list = result.ensure<"list">();
-    for (const auto& record : co_await DeviceHistoryService::records(database, range, window)) {
+    for (const auto& record : co_await DeviceHistoryService::records(database, range, window, &reader)) {
         append(list, record);
     }
     result.set<"total">(total).set<"page">(page.page).set<"pageSize">(page.pageSize).set<"totalPages">((total + page.pageSize - 1) / page.pageSize);
@@ -148,7 +178,7 @@ ruvia::task<HistoryPageDto> readPage(ruvia::db_executor database, HistoryRange r
 }
 
 // 不分页时整个范围即唯一一页，按时间升序返回。先限量计数，超限时不读取点值。
-ruvia::task<HistoryPageDto> readRange(ruvia::db_executor database, HistoryRange range) {
+ruvia::task<HistoryPageDto> readRange(ruvia::db_executor database, HistoryRange range, const DeviceActor& reader) {
     const auto total = co_await DeviceHistoryService::count(database, range, kHistoryRangeRecordLimit + 1);
     if (total > kHistoryRangeRecordLimit) {
         service::common::fail(18002, "所选时间范围内历史记录超过 " + std::to_string(kHistoryRangeRecordLimit) + " 条，请缩小时间范围", 400);
@@ -160,7 +190,7 @@ ruvia::task<HistoryPageDto> readRange(ruvia::db_executor database, HistoryRange 
     HistoryWindow window{ .ascending = true, .limit = kRangeChunk, .after = {} };
     bool more = total > 0;
     while (more) {
-        auto records = co_await DeviceHistoryService::records(database, range, window);
+        auto records = co_await DeviceHistoryService::records(database, range, window, &reader);
         for (const auto& record : records) {
             append(list, record);
         }
@@ -198,9 +228,9 @@ ruvia::task<std::vector<FrameLayout>> DeviceHistoryService::layouts(ruvia::db_ex
     co_return result;
 }
 
-ruvia::task<std::vector<HistoryRecord>> DeviceHistoryService::records(ruvia::db_executor database, HistoryRange range, HistoryWindow window) {
+ruvia::task<std::vector<HistoryRecord>> DeviceHistoryService::records(ruvia::db_executor database, HistoryRange range, HistoryWindow window, const DeviceActor* reader) {
     auto query = database.repository<Frame>().query_builder("f");
-    selectRecords(query, range, window);
+    selectRecords(query, range, window, reader);
     auto rows = co_await query.get_many<entities::HistoryFrameRow>();
     std::vector<std::string_view> ids;
     for (const auto& row : rows) {
@@ -236,9 +266,10 @@ ruvia::task<std::vector<HistoryRecord>> DeviceHistoryService::records(ruvia::db_
 
 ruvia::task<HistoryPageDto> DeviceHistoryService::list(service::middleware::RequestContext& c, std::string_view id, const DeviceHistoryQuery& body) {
     co_await DeviceAccessService::require(c, id, DeviceAccessLevel::view);
+    const auto reader = co_await DeviceAccessService::actor(c);
     const HistoryRange range{ id, body.get<"startTime">().view(), body.get<"endTime">().view() };
     try {
-        co_return co_await (body.get<"page">() ? readPage(db(c), range, body) : readRange(db(c), range));
+        co_return co_await (body.get<"page">() ? readPage(db(c), range, body, reader) : readRange(db(c), range, reader));
     } catch (const ruvia::db_error& error) {
         const auto state = error.sqlstate();
         if (state == "22007" || state == "22008" || state == "22009") {

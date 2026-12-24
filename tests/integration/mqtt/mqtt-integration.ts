@@ -39,6 +39,7 @@ const devices: string[] = [];
 const clients = new Set<Bun.Socket<{ buffer: Buffer; subscribed: boolean }>>();
 // 设备上报时间早于接收时间，派生值不得因此被误判为来自未来。
 const time = Date.now() - 5000;
+let originalPublish = '';
 
 function packet(header: number, body: Buffer) {
     const length: number[] = [];
@@ -96,6 +97,7 @@ function telemetry(socket: Bun.Socket<{ buffer: Buffer; subscribed: boolean }>) 
             Buffer.from(JSON.stringify(payload)),
         ])
     );
+    originalPublish = frame.toString('hex').toUpperCase();
     socket.write(frame.subarray(0, 3));
     socket.write(frame.subarray(3));
     socket.write(
@@ -714,8 +716,30 @@ try {
         true,
         'derived points remain readable'
     );
-    published = true;
-    for (const socket of clients) telemetry(socket);
+    // 阻塞共享原文写入：不能先暴露任何设备的半条历史，也不能提前确认整包。
+    const holder = await db.reserve();
+    try {
+        await holder`BEGIN`;
+        await holder`LOCK TABLE telemetry_packet IN SHARE MODE`;
+        published = true;
+        for (const socket of clients) telemetry(socket);
+        await until(
+            async () =>
+                (
+                    await holder`SELECT 1 FROM pg_locks WHERE relation='telemetry_packet'::regclass
+                    AND pg_backend_pid()=ANY(pg_blocking_pids(pid))`
+                ).length > 0,
+            'shared MQTT packet did not reach storage'
+        );
+        assert.equal(acknowledgements, 0, 'MQTT was acknowledged before storing the shared packet');
+        for (const id of devices) {
+            assert.deepEqual(await historyFrames(db, id), [], 'shared packet was not atomic');
+        }
+    } finally {
+        await holder`ROLLBACK`;
+        holder.release();
+    }
+    await until(() => acknowledgements >= 2, 'MQTT did not resume after storing the shared packet');
     for (const [index, id] of devices.entries()) {
         const reported = async (key: string) =>
             (await historyFrames(db, id)).find((frame) => key in frame.values);
@@ -735,6 +759,11 @@ try {
             ),
         'second MQTT report did not use its own mapping'
     );
+    const [shared] = await db`SELECT count(DISTINCT f.device_id)::int AS devices,
+        count(DISTINCT f.packet_id)::int AS packets, bool_and(f.raw_packets IS NULL AND f.raw_payloads IS NULL) AS normalized
+        FROM telemetry_frame f JOIN telemetry_packet p ON p.id=f.packet_id
+        WHERE p.payload=decode(${originalPublish}, 'hex')`;
+    assert.deepEqual([shared.devices, shared.packets, shared.normalized], [2, 1, true]);
     const statePreview = await ok('POST', '/v1/protocols/preview-mqtt', {
         config,
         topic: 'factory/state',
@@ -839,6 +868,23 @@ try {
     const sharePath = `/v1/devices/${devices[0]}/shares`;
     const share = { subject_type: 'user', subject_id: viewer };
     await ok('PUT', sharePath, { shares: [{ ...share, access_level: 'view' }] });
+    const from = encodeURIComponent(new Date(time - 1).toISOString());
+    const to = encodeURIComponent(new Date(time + 1).toISOString());
+    const historyPath = `/v1/devices/${devices[0]}/history?startTime=${from}&endTime=${to}`;
+    const raw = async (actor: string) => {
+        const history: { list: { values: Record<string, unknown>; rawPayloadHex: string[] }[] } =
+            await ok('GET', historyPath, undefined, actor);
+        const row = history.list.find((record) => point in record.values);
+        assert(row, 'device values disappeared when filtering a shared MQTT packet');
+        return row.rawPayloadHex;
+    };
+    assert.deepEqual(await raw(admin), [originalPublish]);
+    assert.deepEqual(await raw(viewer), [], 'partial grant exposed a second device');
+    const peerShare = `/v1/devices/${devices[1]}/shares`;
+    await ok('PUT', peerShare, { shares: [{ ...share, access_level: 'view' }] });
+    assert.deepEqual(await raw(viewer), [originalPublish]);
+    await ok('PUT', peerShare, { shares: [] });
+    assert.deepEqual(await raw(viewer), [], 'revocation retained shared packet access');
     const viewPoints = await modbusPoints(viewer);
     assert(
         !viewPoints.some((element) => element.id === requestPoint),

@@ -162,12 +162,12 @@ ruvia::task<void> CollectorPacketProcessor::completeAcquisition(const ruvia::red
     }
 }
 
-ruvia::task<void> CollectorPacketProcessor::recordDebugPacket(const ruvia::redis_executor& redis, const message::RedisChannelScope& scope, service::common::UuidV7State& uuidState, const LinkDefinition& link, const DeviceDefinition* device, std::string_view direction, std::string_view address, std::span<const std::uint8_t> bytes, std::int64_t timestamp, bool deviceOnly, std::string_view eventId, std::string_view status, std::string_view reason, std::string_view parsedJson, std::string_view replyToPacketId, std::string_view acquisitionId) {
+ruvia::task<void> CollectorPacketProcessor::recordDebugPacket(const ruvia::redis_executor& redis, const message::RedisChannelScope& scope, service::common::UuidV7State& uuidState, const LinkDefinition& link, const DeviceDefinition* device, std::string_view direction, std::string_view address, std::span<const std::uint8_t> bytes, std::int64_t timestamp, bool deviceOnly, std::string_view eventId, std::string_view status, std::string_view reason, const message::PointReport* report, std::string_view replyToPacketId, std::string_view acquisitionId) {
     if (!link.debugEnabled && !(device && device->debugEnabled)) {
         co_return;
     }
     try {
-        co_await packet_log::DebugPacketProcessor::recordPacket(redis, scope, uuidState, link.id, device ? std::string_view(device->id) : std::string_view{}, direction, "collector", address, bytes, timestamp, link.debugEnabled && !deviceOnly, device && device->debugEnabled, eventId, status, reason, parsedJson, replyToPacketId, false, 0, acquisitionId);
+        co_await packet_log::DebugPacketProcessor::recordPacket(redis, scope, uuidState, link.id, device ? std::string_view(device->id) : std::string_view{}, direction, "collector", address, bytes, timestamp, link.debugEnabled && !deviceOnly, device && device->debugEnabled, eventId, status, reason, report, replyToPacketId, false, 0, acquisitionId);
     } catch (const std::exception& error) {
         LOG_WARN << "[Collector] debug_packet_failed: " << error.what();
     }

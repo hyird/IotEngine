@@ -499,12 +499,12 @@ ruvia::task<std::optional<message::ParsedDeviceMessage>> TaskResultProjection::s
     }
     const auto modelId = operation->is_null<"model_id">() ? std::string_view{} : std::string_view(operation->get<"model_id">());
     const std::string_view modelPolicy = operation->get<"storage_policy">();
-    auto readback = protocol::TelemetryValues::commandReadbackJson(verified, commandProtocol == "ExternalIO");
+    auto readback = protocol::TelemetryValues::commandReadback(verified, commandProtocol == "ExternalIO");
     if (commandProtocol == "ExternalIO" && (modelId.empty() || (modelPolicy != "report" && modelPolicy != "change"))) {
-        readback.clear();
+        readback.reset();
     }
     std::optional<message::ParsedDeviceMessage> sample;
-    if (!readback.empty()) {
+    if (readback) {
         auto& parsed = sample.emplace();
         parsed.messageId = service::common::uuidText(readbackIdBytes);
         parsed.acquisitionId = parsed.messageId;
@@ -523,7 +523,7 @@ ruvia::task<std::optional<message::ParsedDeviceMessage>> TaskResultProjection::s
         parsed.storageIntervalSeconds = commandProtocol == "ExternalIO" ? ConfigSnapshotCodec::storageIntervalSeconds(operation->get<"storage_interval">()) : device.storageIntervalSeconds;
         parsed.onlineWindowMs = device.onlineWindowMs;
         parsed.source = "edge";
-        parsed.valuesJson = std::move(readback);
+        parsed.report = std::move(readback);
     }
     std::vector<message::StreamField> fields{
         { "message_id", service::infra::nextUuidV7(context.template worker_state<service::common::UuidV7State>()) },

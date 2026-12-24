@@ -21,6 +21,7 @@ const user = crypto.randomUUID();
 const role = crypto.randomUUID();
 const name = `delivery_${crypto.randomUUID()}`;
 const device = crypto.randomUUID(),
+    peer = crypto.randomUUID(),
     link = crypto.randomUUID(),
     model = crypto.randomUUID();
 const readPoint = crypto.randomUUID(),
@@ -191,7 +192,7 @@ async function request(
     return body.data;
 }
 const stream = 'iot:channel:open-access:event';
-function eventFields(event: string, eventId: string) {
+function eventFields(event: string, eventId: string, deviceId: string = device) {
     return [
         'event_id',
         eventId,
@@ -200,9 +201,9 @@ function eventFields(event: string, eventId: string) {
         'event_type',
         event,
         'device_id',
-        device,
+        deviceId,
         'device_code',
-        'D001',
+        deviceId === peer ? 'D002' : 'D001',
         'occurred_at_ms',
         String(Date.now()),
         'data_json',
@@ -242,25 +243,31 @@ async function assertRetrySettled(event: string, id: string, target: string) {
 async function publishOrderedPair() {
     const alert = crypto.randomUUID();
     const command = crypto.randomUUID();
+    const other = crypto.randomUUID();
     const first = eventFields('device.alert.triggered', alert);
+    const concurrent = eventFields('device.alert.triggered', other, peer);
     const second = eventFields('device.command.updated', command);
     const retry = `device.alert.triggered:${alert}:${webhook}`;
     retries.add(retry);
     failingWebhook = alert;
-    // Commit both entries before waking consumers, so one Worker takes a single
-    // device lane. A stored HTTP retry must not hold the following command.
+    // One worker receives two device heads and a same-device successor. The
+    // second head has already completed HTTP, but still needs its MQTT copy.
     await redis.send('EVAL', [
-        `local split = tonumber(ARGV[1]) + 1
-         local first = redis.call('XADD', KEYS[1], '*', unpack(ARGV, 2, split))
-         local second = redis.call('XADD', KEYS[1], '*', unpack(ARGV, split + 1))
-         redis.call('PUBLISH', KEYS[2], first)
-         redis.call('PUBLISH', KEYS[2], second)
-         return second`,
-        '2',
+        `redis.call('HSET', KEYS[3], ARGV[1], '1')
+         redis.call('EXPIRE', KEYS[3], 60)
+         local width = tonumber(ARGV[2])
+         for offset = 3, #ARGV, width do
+           local id = redis.call('XADD', KEYS[1], '*', unpack(ARGV, offset, offset + width - 1))
+           redis.call('PUBLISH', KEYS[2], id)
+         end`,
+        '3',
         stream,
         sharedChannel(redisUrl, `consumer:input:${stream}`),
+        `iot:open-access:delivery-progress:device.alert.triggered:${other}`,
+        webhook,
         String(first.length),
         ...first,
+        ...concurrent,
         ...second,
     ]);
     await until(
@@ -276,6 +283,11 @@ async function publishOrderedPair() {
     assert.notEqual(await redis.send('ZSCORE', [retrySchedule, retry]), null);
     failingWebhook = '';
     await assertRetrySettled('device.alert.triggered', alert, webhook);
+    await assertRetrySettled('device.alert.triggered', other, destination);
+    assert(
+        !webhookBodies.some((body) => body.deliveryId === other),
+        'peer replayed completed HTTP'
+    );
     const copies = webhookBodies.filter((body) => body.deliveryId === alert);
     assert(copies.length >= 2, 'HTTP 503 was not retried');
     for (const copy of copies) assert.deepEqual(copy, copies[0], 'retry changed the payload');
@@ -426,7 +438,9 @@ try {
     await until(() => subscribed, 'MQTT subscriber did not connect');
     await db`INSERT INTO protocol_config(id,name,protocol,config,created_by) VALUES(${model},${name},'Modbus','{"registers":[],"storagePolicy":"report"}'::jsonb,${admin})`;
     await db`INSERT INTO link(id,name,protocol,endpoint,created_by,execution,status) VALUES(${link},${name},'Modbus','{"transport":"tcp","mode":"TCP Server","ip":"0.0.0.0","port":55199,"targets":[]}'::jsonb,${admin},'collector','disabled')`;
-    await db`INSERT INTO device(id,name,link_id,protocol_config_id,protocol_params,created_by) VALUES(${device},${name},${link},${model},'{"device_code":"D001","slave_id":1,"modbus_mode":"TCP"}'::jsonb,${admin})`;
+    await db`INSERT INTO device(id,name,link_id,protocol_config_id,protocol_params,created_by) VALUES
+        (${device},${name},${link},${model},'{"device_code":"D001","slave_id":1,"modbus_mode":"TCP"}'::jsonb,${admin}),
+        (${peer},${`${name}_peer`},${link},${model},'{"device_code":"D002","slave_id":2,"modbus_mode":"TCP"}'::jsonb,${admin})`;
     const modelConfig = {
         storagePolicy: 'report',
         readInterval: 10,
@@ -481,7 +495,7 @@ try {
         await request('POST', '/v1/open-access/keys', {
             name,
             scopes: ['device:realtime', 'device:command', 'alert:read'],
-            deviceIds: [device],
+            deviceIds: [device, peer],
         })
     ).id;
     const config = {
@@ -883,7 +897,7 @@ try {
         await db`DELETE FROM open_access_key_device WHERE access_key_id=${key}`;
         await db`UPDATE open_access_key SET deleted_at=NOW() WHERE id=${key}`;
     }
-    await db`UPDATE device SET deleted_at=NOW() WHERE id=${device}`;
+    await db`UPDATE device SET deleted_at=NOW() WHERE id IN (${device}, ${peer})`;
     await db`UPDATE link SET status='disabled',deleted_at=NOW() WHERE id=${link}`;
     await db`UPDATE protocol_config SET deleted_at=NOW() WHERE id=${model}`;
     await db`DELETE FROM sys_resource_grant WHERE subject_type='user' AND subject_id=${user}`;

@@ -41,7 +41,7 @@ ruvia::task<void> ConfigReconciliationRuntime::run(ruvia::web_worker_context& co
                     ? std::optional(ruvia::deadline_after(std::chrono::milliseconds(*cleanupAt - message::utcNowMilliseconds())))
                     : std::nullopt;
                 const auto replaying = recovering;
-                auto batches = co_await infra::redis::consumeGroup(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, streams, kGroup, consumer, recovering, notifications, stop, wakeAt, kBatchSize);
+                auto batches = co_await infra::redis::consumeGroup(redis, identity.channels, streams, kGroup, consumer, recovering, notifications, stop, wakeAt, kBatchSize);
                 if (batches.empty()) {
                     continue;
                 }
@@ -53,7 +53,7 @@ ruvia::task<void> ConfigReconciliationRuntime::run(ruvia::web_worker_context& co
                     messageCount += batch.messages.size();
                 }
                 while (!replaying && messageCount < kCoalesceLimit && !stop.stop_requested()) {
-                    auto next = co_await infra::redis::consumeGroup(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, streams, kGroup, consumer, recovering, notifications, stop, std::chrono::steady_clock::now(), std::min(kBatchSize, kCoalesceLimit - messageCount), std::chrono::minutes(1), true);
+                    auto next = co_await infra::redis::consumeGroup(redis, identity.channels, streams, kGroup, consumer, recovering, notifications, stop, std::chrono::steady_clock::now(), std::min(kBatchSize, kCoalesceLimit - messageCount), std::chrono::minutes(1), true);
                     if (next.empty()) {
                         break;
                     }
@@ -62,16 +62,11 @@ ruvia::task<void> ConfigReconciliationRuntime::run(ruvia::web_worker_context& co
                         batches.push_back(std::move(batch));
                     }
                 }
-                std::vector<message::StreamMessage> received;
-                received.reserve(messageCount);
-                for (const auto& batch : batches) {
-                    received.insert(received.end(), batch.messages.begin(), batch.messages.end());
-                }
-                if (co_await ConfigurationProcessor::applyRuntimeChanges(context, received)) {
+                if (co_await ConfigurationProcessor::applyRuntimeChanges(context, batches)) {
                     cleanupAt = co_await ConfigurationProcessor::retireSnapshots(context);
                 }
                 for (const auto& batch : batches) {
-                    co_await infra::redis::acknowledgeAndDeleteMany(redis, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, batch.stream, kGroup, batch.messages);
+                    co_await infra::redis::acknowledgeAndDeleteMany(redis, identity.channels, batch.stream, kGroup, batch.messages);
                 }
             } catch (const std::exception& error) {
                 if (stop.stop_requested()) {

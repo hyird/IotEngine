@@ -37,6 +37,7 @@ RUVIA_MODEL(HistoryKey, RUVIA_REQUIRED_FIELD(slot, std::int64_t), RUVIA_REQUIRED
 // 积压达到 kFlushSize 立即提交；磁盘较慢时单个事务最多带走 kBatchLimit 条。
 constexpr std::size_t kFlushSize = 256;
 constexpr std::size_t kBatchLimit = 1024;
+constexpr std::size_t kBatchBytes = 8U * 1024 * 1024;
 // 推送有在途窗口，等待回执不阻塞接收。与轮询一起攒批，避免每次推送都提前刷盘。
 constexpr auto kLinger = 20ms;
 constexpr auto kRetryDelay = 100ms;
@@ -82,9 +83,34 @@ struct Owner::Effects final {
     std::vector<std::string> realtime;
     std::vector<std::string> historic;
     access::event::ReportBatch events;
-    ruvia::model_array<persistence::OwnerEpoch> owners;
+    persistence::Column devices;
+    persistence::Column epochs;
     std::vector<const Frame*> updated;
     std::vector<sync::SynchronizationProcessor::Update> sources;
+
+    // 一次 flush 是一个隐式事务。先按设备顺序锁住代次，最后才让回执可见。
+    ruvia::task<void> persist(ruvia::db_executor database, bool replay) {
+        auto pipeline = database.pipeline();
+        pipeline.query(persistence::kGuard, devices.finish(), epochs.finish());
+        if (snapshots.size()) {
+            snapshots.append(database, pipeline);
+        }
+        alerts.append(database, pipeline);
+        if (!events.empty()) {
+            events.append(database, pipeline);
+        }
+        // 共享报文的唯一索引和 NOTIFY 都会让其他归属方等待本事务结束。
+        // 先释放锁，再等同一批 WAL 落盘；回执仍在屏障之后。
+        const bool separateFlush = history.hasSharedPackets() || !alerts.empty() || !events.empty();
+        if (separateFlush) {
+            pipeline.query(infra::database::kDeferFlush);
+        }
+        history.append(database, pipeline, replay);
+        (void)co_await pipeline.flush();
+        if (separateFlush) {
+            co_await infra::database::flushCommitted(database);
+        }
+    }
 
     // 普通批次不查历史。窗口外重投撞主键时，整批已回滚，按原键一次查齐已存样本。
     // 只跳过这些样本的计算，仍随本批核对归属、落盘并确认。
@@ -164,7 +190,7 @@ ruvia::task<void> Owner::consume(ruvia::web_worker_context& context, infra::Star
     }
 
     inbox_->open(context.worker(), wake);
-    inbox_->demand(kFlushSize);
+    inbox_->demand(kFlushSize, kBatchBytes);
 
     struct Closing final {
         Inbox& inbox;
@@ -198,7 +224,7 @@ ruvia::task<Owner::Batch> Owner::collect(infra::WakeLatch& wake, ruvia::stop_tok
         if (backlog.samples) {
             // 上一批等待落盘期间已在攒批，不从取到执行权时重新计时。
             deadline = backlog.since + kLinger;
-            if (backlog.samples >= kFlushSize || now >= *deadline) {
+            if (backlog.samples >= kFlushSize || backlog.bytes >= kBatchBytes || now >= *deadline) {
                 break;
             }
         }
@@ -212,7 +238,7 @@ ruvia::task<Owner::Batch> Owner::collect(infra::WakeLatch& wake, ruvia::stop_tok
         const auto timeout = deadline ? std::optional(std::chrono::ceil<std::chrono::milliseconds>(*deadline - now)) : std::nullopt;
         (void)co_await wake.wait({ .timeout_ = timeout, .stop_token_ = stop });
     }
-    auto deliveries = inbox_->take(kBatchLimit);
+    auto deliveries = inbox_->take(kBatchLimit, kBatchBytes);
     auto expired = deadlines_.take(message::utcNowMilliseconds(), kFlushSize);
     Batch batch;
     batch.reserve(deliveries.size() + expired.size());
@@ -246,11 +272,12 @@ ruvia::task<bool> Owner::process(ruvia::web_worker_context& context, Batch batch
         auto& current = pending.back();
         std::string failure;
         bool unavailable = false;
+        const auto started = Clock::now();
+        Effects effects(context.worker_state<LayoutCache>(), context.worker_state<common::UuidV7State>());
+        bool durable = false;
         try {
-            co_await commit(context, current, checkHistory);
-            pending.pop_back();
-            delay = kRetryDelay;
-            continue;
+            co_await commit(ruvia::db(context), current, effects, checkHistory);
+            durable = true;
         } catch (const ruvia::db_error& error) {
             if (!checkHistory && error.sqlstate() == "23505") {
                 discard(current);
@@ -261,6 +288,16 @@ ruvia::task<bool> Owner::process(ruvia::web_worker_context& context, Batch batch
             unavailable = !invalidData(error);
         } catch (const std::exception& error) {
             failure = error.what();
+        }
+        // 通知或调度错误不能触发对已落盘业务的重放。
+        if (durable) {
+            if (!current.empty()) {
+                committed(context, current, effects);
+                diagnostics_.incrementCounter("iot_engine_telemetry_commit_microseconds_total", static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - started).count()));
+            }
+            pending.pop_back();
+            delay = kRetryDelay;
+            continue;
         }
         // 内存状态可能已推进到未提交的样本，重试时从库恢复。
         discard(current);
@@ -295,16 +332,13 @@ ruvia::task<bool> Owner::process(ruvia::web_worker_context& context, Batch batch
     co_return true;
 }
 
-ruvia::task<void> Owner::commit(ruvia::web_worker_context& context, Batch& batch, bool checkHistory) {
-    const auto started = Clock::now();
+ruvia::task<void> Owner::commit(ruvia::db_executor database, Batch& batch, Effects& effects, bool checkHistory) {
     const auto now = message::utcNowMilliseconds();
-    const auto database = ruvia::db(context);
-    auto& layouts = context.worker_state<LayoutCache>();
     for (const auto& id : std::exchange(evictions_, {})) {
         states_.erase(id);
     }
     co_await reload(database);
-    co_await claim(database, layouts, batch, now);
+    co_await claim(database, effects.layouts, batch, now);
     const auto configured = co_await expiring(database, batch, now);
 
     // 先摘掉失去归属的工作，不能让同批其他设备的重试再次认领它。
@@ -325,38 +359,21 @@ ruvia::task<void> Owner::commit(ruvia::web_worker_context& context, Batch& batch
         co_return;
     }
 
-    Effects effects(layouts, context.worker_state<common::UuidV7State>());
     if (checkHistory) {
         co_await effects.findPersisted(database, batch);
     }
-    effects.owners.reserve(batch.size());
     for (auto& work : batch) {
         auto& state = states_.at(work.deviceId);
         work.epoch = state.epoch;
-        effects.owners.emplace_back().set<"id">(ruvia::uuid{ work.deviceId }).set<"epoch">(state.epoch);
+        effects.devices.text(work.deviceId);
+        effects.epochs.number(state.epoch);
         apply(work, state, configured.contains(work.deviceId), now, effects);
     }
-    // 一个隐式事务。先核对并锁住代次，任何一台设备被接管都回滚整批，再按原代次恢复。
-    auto guard = database.repository<device::entities::TelemetryStateEntity>().query_builder();
-    guard.from_nothing().select(ruvia::db_expr::call("guard_telemetry", { ruvia::db_expr::value(ruvia::to_json(effects.owners)).cast(ruvia::db_data_type::jsonb) }), "guard");
-    const bool notifies = !effects.alerts.empty() || !effects.events.empty();
-    auto pipeline = database.pipeline();
-    pipeline.query(guard.query());
-    effects.history.append(database, pipeline, checkHistory);
-    if (effects.snapshots.size()) {
-        effects.snapshots.append(database, pipeline);
-    }
-    effects.alerts.append(database, pipeline);
-    if (!effects.events.empty()) {
-        effects.events.append(database, pipeline);
-    }
-    if (notifies) {
-        pipeline.query(infra::database::kDeferFlush);
-    }
-    (void)co_await pipeline.flush();
-    if (notifies) {
-        co_await infra::database::flushCommitted(database);
-    }
+    co_await effects.persist(database, checkHistory);
+}
+
+void Owner::committed(ruvia::web_worker_context& context, Batch& batch, Effects& effects) {
+    const auto now = message::utcNowMilliseconds();
     effects.history.committed();
     for (const auto id : effects.saved) {
         states_.find(id)->second.saveAt = nextSnapshot(id, now);
@@ -378,7 +395,6 @@ ruvia::task<void> Owner::commit(ruvia::web_worker_context& context, Batch& batch
     diagnostics_.incrementCounter("iot_engine_telemetry_frames_total", effects.history.size());
     diagnostics_.incrementCounter("iot_engine_telemetry_snapshots_total", effects.snapshots.size());
     diagnostics_.incrementCounter("iot_engine_telemetry_commits_total");
-    diagnostics_.incrementCounter("iot_engine_telemetry_commit_microseconds_total", static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - started).count()));
     diagnostics_.setGauge("iot_engine_telemetry_devices", static_cast<std::int64_t>(states_.size()));
 }
 
@@ -502,7 +518,7 @@ void Owner::apply(Work& work, DeviceState& state, bool configured, std::int64_t 
             for (const auto* input : { &std::as_const(sample), calculated ? &*calculated : nullptr }) {
                 if (const auto frame = input ? decodeFrame(*input, effects.layouts, state.layouts) : nullptr; frame && frame->size()) {
                     effects.history.require(frame->layout);
-                    effects.history.add(*frame, input->rawPayloads, HistoryBatch::Kind::Backfill);
+                    effects.history.add(*frame, *input, HistoryBatch::Kind::Backfill);
                 }
             }
             continue;
@@ -561,7 +577,7 @@ bool Owner::observe(const std::string& deviceId, DeviceState& state, Sample& sam
         effects.history.require(frame->layout);
         if (retained) {
             const bool replayable = input->deduplicate && !late && input->source != "derived";
-            effects.history.add(*frame, input->rawPayloads, replayable ? HistoryBatch::Kind::Replayable : HistoryBatch::Kind::Ordinary);
+            effects.history.add(*frame, *input, replayable ? HistoryBatch::Kind::Replayable : HistoryBatch::Kind::Ordinary);
         }
         if (!late) {
             effects.updated.push_back(frame.get());

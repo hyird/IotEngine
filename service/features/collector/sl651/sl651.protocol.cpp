@@ -7,9 +7,6 @@
 
 namespace service::collector::sl651 {
 
-RUVIA_MODEL(Sl651Point, RUVIA_REQUIRED_FIELD(name, ruvia::model_string), RUVIA_REQUIRED_FIELD(value, ruvia::model_string), RUVIA_REQUIRED_FIELD(unit, ruvia::model_string), RUVIA_REQUIRED_FIELD(type, ruvia::model_string));
-RUVIA_MODEL(Sl651Values, RUVIA_REQUIRED_FIELD_NAME("function_code", functionCode, ruvia::model_string), RUVIA_REQUIRED_FIELD(direction, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("is_multi_packet", isMultiPacket, bool), RUVIA_OPTIONAL_FIELD_NAME("total_packets", totalPackets, std::uint16_t), RUVIA_REQUIRED_FIELD(values, ruvia::model_map<Sl651Point>));
-
 Session::Session(LinkDefinition link, std::string connectionId, std::shared_ptr<const RuntimeSnapshot> snapshot, std::vector<const DeviceDefinition*> devices)
     : link_(std::move(link)), connectionId_(std::move(connectionId)),
       snapshot_(std::move(snapshot)), devices_(std::move(devices)) {
@@ -527,7 +524,6 @@ auto Session::consumeFrame(const ProtocolInput& input, std::vector<std::uint8_t>
                              .connectionId = connectionId_,
                              .deviceId = device->second->id,
                              .deviceCode = device->second->code };
-    received.parsed.valuesJson.clear();
     received.parsed.linkId = link_.id;
     received.parsed.acquisitionId = parsed->acquisitionId;
     received.parsed.deviceId = device->second->id;
@@ -620,7 +616,7 @@ auto Session::parseFrame(std::vector<std::uint8_t> frame) const -> std::optional
         actualBodyLength -= 3;
     }
     parsed.body.assign(frame.begin() + static_cast<std::ptrdiff_t>(bodyOffset), frame.begin() + static_cast<std::ptrdiff_t>(bodyOffset + actualBodyLength));
-    parsed.rawFrames.push_back(std::move(frame));
+    parsed.rawFrames.push_back(std::make_shared<const message::PacketBytes>(std::move(frame)));
     return parsed;
 }
 
@@ -654,7 +650,6 @@ auto Session::consumeMulti(const ProtocolInput& input, const DeviceDefinition& d
                              .deviceId = device.id,
                              .deviceCode = device.code };
     received.parsed.acquisitionId = frame.acquisitionId;
-    received.parsed.valuesJson.clear();
     received.parsed.linkId = link_.id;
     received.parsed.deviceId = device.id;
     received.parsed.occurredAtMs = input.receivedAtMs;
@@ -747,7 +742,7 @@ auto Session::parsedAction(const ProtocolInput& input, const DeviceDefinition& d
     message.source = "push";
     message.rawPayloads = frame.rawFrames;
     message.rawPacketIds = frame.rawPacketIds;
-    message.valuesJson = valuesJson(device, frame);
+    message.report = decodeValues(device, frame);
     return { .kind = ProtocolActionKind::PublishParsed,
              .connectionId = connectionId_,
              .deviceId = device.id,
@@ -756,7 +751,7 @@ auto Session::parsedAction(const ProtocolInput& input, const DeviceDefinition& d
              .acquisitionId = frame.totalPackets ? frame.acquisitionId : std::string{} };
 }
 
-auto Session::valuesJson(const DeviceDefinition& device, const ParsedFrame& frame) const -> std::string {
+auto Session::decodeValues(const DeviceDefinition& device, const ParsedFrame& frame) const -> message::ReportPtr {
     const auto functionCode = detail::hexByte(frame.functionCode);
     const auto downFunction =
         std::any_of(device.elements.begin(), device.elements.end(), [&](const auto& element) {
@@ -767,12 +762,12 @@ auto Session::valuesJson(const DeviceDefinition& device, const ParsedFrame& fram
             return element.functionCode == functionCode && element.responseElement;
         });
     const auto useResponseElements = frame.upstream && downFunction && hasResponseElements;
-    Sl651Values report;
-    report.set<"functionCode">(functionCode).set<"direction">(frame.upstream ? "UP" : "DOWN");
+    auto report = message::makeReport(functionCode);
+    report->set<"direction">(frame.upstream ? "UP" : "DOWN");
     if (frame.totalPackets > 0) {
-        report.set<"isMultiPacket">(true).set<"totalPackets">(frame.totalPackets);
+        report->set<"is_multi_packet">(true).set<"total_packets">(frame.totalPackets);
     }
-    auto& values = report.ensure<"values">();
+    auto& values = report->ensure<"values">();
     // 从流水号、发报时间之后逐项读取；未知数值要素也按数据定义跳过。
     // 配置只决定名称和解释方式，不能把载荷内部的字节当成引导符。
     std::map<std::string, std::pair<std::size_t, std::size_t>, std::less<>> fields;
@@ -857,11 +852,11 @@ auto Session::valuesJson(const DeviceDefinition& device, const ParsedFrame& fram
         }
         values.insert_or_assign(element.id)
             .set<"name">(element.name)
-            .set<"value">(detail::elementValue(std::span<const std::uint8_t>(frame.body).subspan(valueOffset, length), element))
+            .set<"value">(message::stringToken(detail::elementValue(std::span<const std::uint8_t>(frame.body).subspan(valueOffset, length), element)))
             .set<"unit">(element.unit)
             .set<"type">(element.encoding);
     }
-    return ruvia::to_json(report);
+    return report;
 }
 
 auto Session::guideBytesFor(const ElementDefinition& element) const -> const std::vector<std::uint8_t>& {

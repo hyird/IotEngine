@@ -115,6 +115,7 @@ try {
         timestamp: 'timestamp',
         date: 'date',
         bytea: 'bytea',
+        _bytea: 'array',
     };
     for await (const file of new Bun.Glob('service/**/*.entity.h').scan('.')) {
         const source = stripCppComments(await Bun.file(file).text());
@@ -150,6 +151,8 @@ try {
                     /\.data_type_\s*=\s*ruvia::db_data_type::(\w+)/.exec(options)?.[1] ??
                     inferredTypes[valueType];
                 const databaseType = databaseTypes[actual.udt_name];
+                if (actual.udt_name === '_bytea' && valueType !== 'std::vector<ruvia::model_bytes>')
+                    issue('bytea[] requires binary elements');
                 if (databaseType && entityType !== databaseType)
                     issue(
                         `data type differs: database=${databaseType}, entity=${entityType ?? valueType}`

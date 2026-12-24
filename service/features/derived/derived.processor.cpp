@@ -14,11 +14,10 @@ namespace service::derived {
 namespace {
 using Input = message::ParsedDeviceMessage;
 using Samples = std::map<std::string, Sample>;
-using Fields = ruvia::model_map<ruvia::json_value>;
+using message::DeviceCalculation;
 using Trigger = persistence::Trigger;
 RUVIA_MODEL(Plan, RUVIA_REQUIRED_FIELD(key, ruvia::model_string), RUVIA_REQUIRED_FIELD(separate, bool), RUVIA_REQUIRED_FIELD(derivedPoints, ruvia::model_array<common::DerivedPointConfig>));
 RUVIA_MODEL(PlanHeader, RUVIA_REQUIRED_FIELD(key, ruvia::model_string), RUVIA_REQUIRED_FIELD(separate, bool));
-RUVIA_MODEL(DerivedReport, RUVIA_REQUIRED_FIELD(values, Fields));
 
 std::string derivedMessageId(std::string_view input, std::string_view stateKey) {
     const auto hash = utils::sha256Hex(std::string(input) + ':' + std::string(stateKey));
@@ -38,7 +37,7 @@ std::vector<ruvia::json_value> sourceValues(std::span<const std::string_view> so
     return result;
 }
 
-DeviceCalculation compile(std::string_view configuration, std::string key, bool separate, std::vector<common::DerivedPoint> definitions) {
+message::CalculationPlan compile(std::string configuration, std::string key, bool separate, std::vector<common::DerivedPoint> definitions) {
     std::set<std::string, std::less<>> inputs;
     for (const auto& definition : definitions) {
         for (const auto& [alias, id] : definition.inputs) {
@@ -48,47 +47,31 @@ DeviceCalculation compile(std::string_view configuration, std::string key, bool 
     for (const auto& definition : definitions) {
         inputs.erase(definition.id);
     }
-    return { std::string(configuration), std::move(key), Calculation(std::move(definitions)), std::move(inputs), separate };
+    return std::make_shared<const DeviceCalculation>(std::move(configuration), std::move(key), Calculation(std::move(definitions)), std::move(inputs), separate);
 }
 
-std::shared_ptr<const DeviceCalculation> loadPlan(std::string_view wire) {
+message::CalculationPlan loadPlan(std::string_view wire) {
     const auto value = ruvia::json_value::parse(wire).value();
     const auto header = value.get<PlanHeader>().value();
     auto definitions = pointPort().decode(value);
     if (definitions.empty()) {
         throw std::invalid_argument("empty derived plan");
     }
-    return std::make_shared<const DeviceCalculation>(compile(wire, std::string(header.get<"key">().view()), header.get<"separate">(), std::move(definitions)));
+    return compile(std::string(wire), std::string(header.get<"key">().view()), header.get<"separate">(), std::move(definitions));
 }
 
-Samples inputSamples(const DeviceCalculation& device, const Input& input, Fields* envelope = nullptr, Fields* points = nullptr) {
-    const auto root = ruvia::json_value::parse(input.valuesJson).value();
-    const auto report = root.get<message::PointReport>().value();
-    if (envelope) {
-        (void)root.for_each_field([&](std::string_view key, const ruvia::json_value& value) {
-            if (key != "values") {
-                envelope->insert_or_assign(key, value);
-            }
-            return true;
-        });
-    }
+Samples inputSamples(const DeviceCalculation& device, const Input& input) {
     Samples incoming;
     const auto at = message::effectiveObservedAt(input.observedAtMs, input.occurredAtMs);
-    (void)report.get<"values">().for_each_field([&](std::string_view id, const ruvia::json_value& wire) {
-        if (device.inputIds.contains(id)) {
-            auto sample = StateCodec::sample(wire, at);
-            sample.at = at;
-            incoming.emplace(id, std::move(sample));
+    for (const auto& [id, point] : input.report->get<"values">()) {
+        if (device.inputIds.contains(id.view())) {
+            incoming.emplace(id.view(), StateCodec::sample(point, at));
         }
-        if (points) {
-            points->insert_or_assign(id, wire);
-        }
-        return true;
-    });
+    }
     return incoming;
 }
 
-void addPoints(Fields& fields, const DeviceCalculation& device, const Samples& values) {
+void addPoints(message::ReportedPoints& fields, const DeviceCalculation& device, const Samples& values) {
     fields.reserve(fields.size() + device.calculation.definitions().size());
     for (const auto& definition : device.calculation.definitions()) {
         if (const auto output = values.find(definition.id); output != values.end()) {
@@ -98,9 +81,9 @@ void addPoints(Fields& fields, const DeviceCalculation& device, const Samples& v
 }
 
 void setOutputs(Input& output, const DeviceCalculation& device, const Samples& values) {
-    DerivedReport report;
-    addPoints(report.ensure<"values">(), device, values);
-    output.valuesJson = ruvia::to_json(report);
+    auto report = std::make_shared<message::PointReport>();
+    addPoints(report->ensure<"values">(), device, values);
+    output.report = std::move(report);
 }
 
 Input derivedMessage(const DeviceCalculation& device, const Input& input, const Samples& outputs, std::int64_t at) {
@@ -147,7 +130,7 @@ std::string DerivedPointProcessor::identity(std::string_view deviceId, std::stri
     return utils::sha256Hex(key);
 }
 
-std::string DerivedPointProcessor::project(std::string_view deviceId, std::string_view configuration, std::span<const std::string_view> sources, std::string_view snapshotDigest) {
+message::CalculationPlan DerivedPointProcessor::project(std::string_view deviceId, std::string_view configuration, std::span<const std::string_view> sources, std::string_view snapshotDigest) {
     const auto parsed = ruvia::json_value::parse(configuration);
     if (!parsed || !parsed->is_object()) {
         return {};
@@ -175,13 +158,16 @@ std::string DerivedPointProcessor::project(std::string_view deviceId, std::strin
     }
     // Parsing as DerivedPointConfig strips vendor fields even inside inputs and rules.
     Plan plan;
-    plan.set<"key">(identity(deviceId, configuration, sources, snapshotDigest)).set<"separate">(!sources.empty() || !snapshotDigest.empty());
+    auto key = identity(deviceId, configuration, sources, snapshotDigest);
+    const bool separate = !sources.empty() || !snapshotDigest.empty();
+    plan.set<"key">(key).set<"separate">(separate);
     auto& ordered = plan.ensure<"derivedPoints">();
     ordered.reserve(byId.size());
-    for (const auto& point : orderDerivedPoints(*parsed, documents)) {
+    auto definitions = orderDerivedPoints(*parsed, documents);
+    for (const auto& point : definitions) {
         ordered.push_back(std::move(byId.at(point.id)));
     }
-    return ruvia::to_json(plan);
+    return compile(ruvia::to_json(plan), std::move(key), separate, std::move(definitions));
 }
 
 void Checkpoint::restore(std::string_view json) {
@@ -237,32 +223,29 @@ std::optional<Input> Checkpoint::expire() {
 }
 
 std::optional<Input> Checkpoint::advance(Input& input) {
-    if (input.source == "derived" || (!program_ && input.derivedJson.empty())) {
+    if (input.source == "derived" || (!program_ && !input.plan)) {
         return std::nullopt;
     }
     // 没有要素的 SL651 报文只表示设备活动，不移动窗口。
-    if (input.protocol == "SL651") {
-        const auto report = ruvia::parse_json<DerivedReport>(input.valuesJson).value();
-        if (report.get<"values">().empty()) {
-            return std::nullopt;
-        }
+    if (input.protocol == "SL651" && input.report->get<"values">().empty()) {
+        return std::nullopt;
     }
-    if (input.derivedJson.empty()) {
+    if (!input.plan) {
         // Edge 命令回读只带标量，不代表采集计划已撤销；携带配置的样本才能停用派生。
         if (input.source != "edge" || !input.configurationDigest.empty()) {
             *this = {};
         }
         return std::nullopt;
     }
-    // 计划文本包含配置标识，任何配置变化都会重新开窗。
-    if (!program_ || program_->configuration != input.derivedJson) {
-        *this = {};
-        program_ = loadPlan(input.derivedJson);
+    // 重连或从检查点恢复时对象地址会变化，配置身份不变就保留窗口。
+    if (program_ != input.plan) {
+        if (program_ && program_->stateKey != input.plan->stateKey) {
+            *this = {};
+        }
+        program_ = input.plan;
     }
     const auto& device = *program_;
-    Fields envelope;
-    Fields points;
-    const auto incoming = device.multipleSources ? inputSamples(device, input) : inputSamples(device, input, &envelope, &points);
+    const auto incoming = inputSamples(device, input);
     auto at = message::effectiveObservedAt(input.observedAtMs, input.occurredAtMs);
     if (trigger_) {
         at = (std::max)(at, trigger_->get<"at">());
@@ -276,9 +259,9 @@ std::optional<Input> Checkpoint::advance(Input& input) {
         }
         return std::nullopt;
     }
-    addPoints(points, device, state_.latest);
-    envelope.insert_or_assign("values", ruvia::json_value::parse(ruvia::to_json(points)).value());
-    input.valuesJson = ruvia::to_json(envelope);
+    auto report = std::make_shared<message::PointReport>(input.report->clone());
+    addPoints(report->ensure<"values">(), device, state_.latest);
+    input.report = std::move(report);
     return std::nullopt;
 }
 
