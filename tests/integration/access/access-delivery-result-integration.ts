@@ -1,324 +1,193 @@
 import assert from 'node:assert/strict';
-import { sharedChannel } from '../../fixtures/redis/redis_channel.fixture';
+import { createHmac } from 'node:crypto';
+import { apiBase, databaseUrl } from '../../fixtures/integration/architecture-fixture';
+import {
+    ADMIN_USER_ID,
+    issueAccessToken,
+    until,
+} from '../../fixtures/integration/integration-helpers-fixture';
 
-const redisUrl = Bun.env.ARCHITECTURE_REDIS_URL;
-assert(redisUrl, 'ARCHITECTURE_REDIS_URL must point to a disposable Redis fixture');
-const redis = new Bun.RedisClient(redisUrl);
-const subscriber = new Bun.RedisClient(redisUrl);
-const prefix = `iot:test:access-result:${crypto.randomUUID()}`;
-const stream = `${prefix}:results`;
-const progress = `${prefix}:progress`;
-const otherProgress = `${prefix}:other-progress`;
-const inputChannel = sharedChannel(redisUrl, `consumer:input:${stream}`);
-const deadlineChannel = sharedChannel(redisUrl, `${prefix}:deadline`);
-const schedule = `${prefix}:schedule`;
-const entryPrefix = `${prefix}:entry:`;
-const eventType = 'device.data.reported';
-const event = crypto.randomUUID();
-const retryId = (target: string) => `${eventType}:${event}:${target}`;
-const entry = (target: string) => entryPrefix + retryId(target);
-const deadlines: string[] = [];
-const barrierChannel = `${prefix}:barrier`;
-const notices: { payload: string; channel: string }[] = [];
-let barrier: (() => void) | undefined;
-const source = await Bun.file('service/features/open_access/access.entity.h').text();
-function script(name: string) {
-    const match = source.match(new RegExp(`\\b${name}\\s*=\\s*R"lua\\(([\\s\\S]*?)\\)lua"`));
-    assert(match, `missing production Lua constant: ${name}`);
-    return match[1];
+const db = new Bun.SQL(databaseUrl);
+const tag = `dispatch_${crypto.randomUUID()}`;
+const protocol = crypto.randomUUID(),
+    link = crypto.randomUUID(),
+    device = crypto.randomUUID(),
+    peer = crypto.randomUUID();
+const first = crypto.randomUUID(),
+    next = crypto.randomUUID(),
+    other = crypto.randomUUID(),
+    independent = crypto.randomUUID();
+const expired = crypto.randomUUID();
+const secret = crypto.randomUUID();
+const slow = Promise.withResolvers<void>();
+const arrivals: { id: string; path: string; body: string; signature: string | null }[] = [];
+let failing = true;
+const receiver = Bun.serve({
+    hostname: '127.0.0.1',
+    port: 0,
+    async fetch(request) {
+        const path = new URL(request.url).pathname;
+        const body = await request.text();
+        const id = request.headers.get('X-IOT-Delivery') ?? '';
+        arrivals.push({ id, path, body, signature: request.headers.get('X-IOT-Signature') });
+        if (id === first && path === '/slow') await slow.promise;
+        if (id === first && path === '/retry' && failing)
+            return new Response('failure\0preview', { status: 503 });
+        return new Response('accepted');
+    },
+});
+let key = '';
+async function create(path: string, fields: object) {
+    const response = await fetch(`${apiBase}/v1/open-access/${path}`, {
+        method: 'POST',
+        headers: {
+            Authorization: `Bearer ${await issueAccessToken(db)}`,
+            'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(fields),
+        signal: AbortSignal.timeout(10000),
+    });
+    const result = await response.json();
+    assert.equal(result.code, 0, `failed to create ${path}`);
+    return result.data.id as string;
 }
-const initialScript = script('kInitialTargetsScript');
-const initialBatch = (...events: { progress: string; id: string; targets: string[] }[]) =>
-    redis.send('EVAL', [
-        initialScript,
-        String(events.length + 1),
-        schedule,
-        ...events.map((row) => row.progress),
-        entryPrefix,
-        ...events.flatMap(({ id, targets }) => [
-            `${eventType}:${id}:`,
-            String(targets.length),
-            ...targets,
-        ]),
-    ]) as Promise<(number[] | string)[]>;
-const original = { progress, id: event, targets: ['webhook-1', 'mqtt-1', 'mqtt-2'] };
-const initialTargets = async () => (await initialBatch(original))[0];
-const resultScript = script('kDeliveryResultScript');
-const claimScript = script('kClaimRetryScript');
-const prepareScript = script('kPrepareRetryScript');
-const publish = (
-    target: string,
-    completed: boolean,
-    token = '',
-    delay = '60000',
-    kind = target.startsWith('mqtt-') ? 'mqtt' : 'webhook'
-) =>
-    redis.send('EVAL', [
-        resultScript,
-        '6',
-        stream,
-        progress,
-        inputChannel,
-        schedule,
-        entry(target),
-        deadlineChannel,
-        target,
-        '100000',
-        '600',
-        completed ? '1' : '0',
-        retryId(target),
-        token,
-        delay,
-        event,
-        new Date().toISOString(),
-        'target',
-        target,
-        'target_id',
-        target,
-        'target_kind',
-        kind,
-        'event_type',
-        eventType,
-        'access_key_id',
-        'key',
-        'device_id',
-        'device',
-        'device_code',
-        'code',
-        'request_payload',
-        '{}',
-        'status',
-        completed ? 'success' : 'failed',
-    ]);
-const claim = (token: string) =>
-    redis.send('EVAL', [
-        claimScript,
-        '2',
-        schedule,
-        deadlineChannel,
-        '120000',
-        '4',
-        entryPrefix,
-        token,
-    ]) as Promise<[[string, string[]][], number | null]>;
-const prepareBatch = (token: string, ...targets: [string, boolean][]) =>
-    redis.send('EVAL', [
-        prepareScript,
-        String(2 + targets.length * 2),
-        schedule,
-        deadlineChannel,
-        ...targets.flatMap(([target]) => [entry(target), progress]),
-        token,
-        ...targets.flatMap(([target, authorized]) => [
-            retryId(target),
-            target,
-            authorized ? '1' : '0',
-        ]),
-    ]) as Promise<(number | string)[]>;
-const prepare = async (target: string, token: string, authorized: boolean) =>
-    (await prepareBatch(token, [target, authorized]))[0];
-const deadline = (target: string) => redis.send('ZSCORE', [schedule, retryId(target)]);
-const due = (target: string) => redis.send('ZADD', [schedule, '0', retryId(target)]);
-async function drainNotices() {
-    const ready = Promise.withResolvers<void>();
-    barrier = ready.resolve;
-    await redis.send('PUBLISH', [barrierChannel, '']);
-    await ready.promise;
-    barrier = undefined;
-    return notices.splice(0);
+async function published(id: string) {
+    const [event] = await db`SELECT published_at FROM outbox_event WHERE id=${id}`;
+    return !!event?.published_at;
 }
-
 try {
-    await subscriber.subscribe(inputChannel, (payload, channel) =>
-        notices.push({ payload, channel })
+    await db`INSERT INTO protocol_config(id,name,protocol,config,created_by)
+        VALUES(${protocol},${tag},'Modbus','{"registers":[],"storagePolicy":"report"}'::jsonb,${ADMIN_USER_ID})`;
+    await db`INSERT INTO link(id,name,protocol,endpoint,created_by,execution,status)
+        VALUES(${link},${tag},'Modbus','{"transport":"tcp","mode":"TCP Server","ip":"0.0.0.0","port":55291}'::jsonb,${ADMIN_USER_ID},'collector','disabled')`;
+    await db`INSERT INTO device(id,name,link_id,protocol_config_id,protocol_params,created_by) VALUES
+        (${device},${tag},${link},${protocol},'{"device_code":"D001","slave_id":1,"modbus_mode":"TCP"}'::jsonb,${ADMIN_USER_ID}),
+        (${peer},${`${tag}_peer`},${link},${protocol},'{"device_code":"D002","slave_id":2,"modbus_mode":"TCP"}'::jsonb,${ADMIN_USER_ID})`;
+    key = await create('keys', {
+        name: tag,
+        scopes: ['device:command'],
+        deviceIds: [device, peer],
+    });
+    const hook = (name: string) =>
+        create('webhooks', {
+            accessKeyId: key,
+            name,
+            url: `http://127.0.0.1:${receiver.port}/${name}`,
+            secret,
+            eventTypes: ['device.command.updated'],
+            timeoutSeconds: 20,
+        });
+    const slowTarget = await hook('slow');
+    const retry = await hook('retry');
+    const command = JSON.stringify({
+        device_code: 'D001',
+        data: { commandId: 'C1', status: 'SUCCEEDED' },
+    });
+    await db`INSERT INTO outbox_event(id,event_type,aggregate_type,aggregate_id,action,schema_version,payload,occurred_at)
+        VALUES(${first},'device.command.updated','command',${device},'updated',2,${command}::text::jsonb,now()),
+              (${next},'device.command.updated','command',${device},'updated',2,${command}::text::jsonb,now()+interval '1 millisecond'),
+              (${other},'device.command.updated','command',${peer},'updated',2,${command}::text::jsonb,now())`;
+    await until(
+        () => arrivals.some((a) => a.id === first && a.path === '/slow'),
+        'slow request never started'
     );
-    await subscriber.subscribe(barrierChannel, () => barrier?.());
-    await subscriber.subscribe(deadlineChannel, (payload) => deadlines.push(payload));
-
-    // Redis Lua errors do not roll back prior commands. A malformed queue may not
-    // append a result or leave an orphan that an event redelivery would ACK.
-    for (const key of [schedule, entry('mqtt-1'), progress, stream]) {
-        await redis.send('SET', [key, 'wrong-type']);
-        await assert.rejects(publish('mqtt-1', false), /unexpected delivery key type/);
-        assert.equal(await redis.send('GET', [key]), 'wrong-type');
-        await redis.send('DEL', [key]);
+    await db`INSERT INTO outbox_event(id,event_type,aggregate_type,aggregate_id,action,schema_version)
+        VALUES(${independent},'config.changed','test',${device},'test',1)`;
+    await until(() => published(independent), 'a webhook blocked the business Outbox', 5000);
+    await until(() => published(other), 'one slow device blocked another device', 5000);
+    assert.equal(
+        await published(first),
+        false,
+        'the parent was acknowledged with a target still in flight'
+    );
+    assert(!arrivals.some((a) => a.id === next), 'a later event overtook an unsettled head');
+    await until(
+        async () => {
+            const [row] =
+                await db`SELECT p.attempts, p.body, p.expires_at = min(l.created_at) + interval '168 hours' AS fixed,
+              p.retry_at = max(l.created_at) + interval '2 seconds' AS doubled, count(*)::int AS logs
+            FROM open_delivery_progress p JOIN open_access_log l ON l.target_id=p.target_id
+                AND l.request_payload->>'deliveryId'=p.event_id::text
+            WHERE p.event_id=${first} AND p.target_id=${retry} AND l.status='failed' AND l.http_status=503
+            GROUP BY p.event_id, p.target_id`;
+            if (!row || row.attempts < 2) return false;
+            assert.equal(
+                row.logs,
+                row.attempts,
+                'failed attempt and retry state did not commit together'
+            );
+            assert.equal(row.fixed, true, 'a later retry extended the original deadline');
+            if (row.attempts === 2) assert.equal(row.doubled, true);
+            assert.equal(
+                row.body,
+                arrivals.find((a) => a.id === first && a.path === '/retry')?.body
+            );
+            return true;
+        },
+        'fast failure was not committed or retried while its sibling was blocked',
+        8000
+    );
+    failing = false;
+    slow.resolve();
+    await until(() => published(next), 'durable retry did not release the device');
+    assert(await published(first));
+    await until(
+        async () =>
+            (
+                await db`SELECT 1 FROM open_delivery_progress p JOIN open_access_log l ON l.target_id=p.target_id
+        WHERE p.event_id=${first} AND p.target_id=${retry} AND p.retry_at IS NULL AND p.body IS NULL
+        AND l.request_payload->>'deliveryId'=${first} AND l.status='success'`
+            ).length === 1,
+        'successful retry did not finish and discard the saved body'
+    );
+    const copies = arrivals.filter((a) => a.id === first);
+    assert.equal(copies.filter((a) => a.path === '/slow').length, 1);
+    assert(copies.length >= 4);
+    for (const copy of copies) {
+        assert.equal(copy.body, copies[0].body, 'retry changed the exact signed bytes');
         assert.equal(
-            Number(await redis.send('EXISTS', [stream, progress, entry('mqtt-1'), schedule])),
-            0
+            copy.signature,
+            `sha256=${createHmac('sha256', secret).update(copy.body).digest('hex')}`
         );
+        const payload = JSON.parse(copy.body);
+        assert.equal(payload.deliveryId, first);
+        assert.equal(payload.data.command.id, 'C1');
+        assert.equal(payload.data.command.status, 'SUCCEEDED');
     }
-    await assert.rejects(publish('mqtt-1', false, '', '-1'), /invalid delivery arguments/);
-    await assert.rejects(publish('mqtt-1', false, '', '1', 'unknown'), /invalid delivery fields/);
-    assert.deepEqual(await drainNotices(), []);
-    assert.deepEqual(deadlines, []);
-    assert.deepEqual(await initialTargets(), [0, 1, 2]);
-    const first = String(await publish('webhook-1', true));
-    assert.deepEqual(await drainNotices(), [{ payload: first, channel: inputChannel }]);
-    assert.equal(await redis.send('HGET', [progress, 'webhook-1']), '1');
-    assert(Number(await redis.send('TTL', [progress])) > 0);
-    assert.equal(await publish('webhook-1', true), null);
-    assert.deepEqual(
-        await drainNotices(),
-        [],
-        'completed targets must not append or publish twice'
+    // Expiry and retention use distinct clocks: pruning the parent must not silently discard a pending retry.
+    await db.begin(async (tx) => {
+        await tx`INSERT INTO outbox_event(id,event_type,aggregate_type,aggregate_id,action,schema_version,payload,published_at)
+            VALUES(${expired},'device.command.updated','command',${device},'updated',2,${command}::text::jsonb,now()-interval '2 days')`;
+        await tx`INSERT INTO open_delivery_progress(event_id,target_id,access_key_id,kind,attempts,retry_at,expires_at,body)
+            VALUES(${expired},${slowTarget},${key},'webhook',2,now()-interval '1 second',now()-interval '1 second',${copies[0].body})`;
+        await tx`SELECT prune_outbox(1)`;
+        assert.equal((await tx`SELECT 1 FROM outbox_event WHERE id=${expired}`).length, 1);
+        await tx`SELECT pg_notify('iot_changed','outbox')`;
+    });
+    await until(
+        async () =>
+            (
+                await db`SELECT 1 FROM open_delivery_progress WHERE event_id=${expired}
+        AND retry_at IS NULL AND expires_at IS NULL AND body IS NULL`
+            ).length === 1,
+        'expired retry not retired'
     );
-    assert.equal(Number(await redis.send('XLEN', [stream])), 1);
-
-    assert.deepEqual(await initialTargets(), [1, 2]);
-    const target = 'mqtt-1';
-    const failed = String(await publish(target, false));
-    const firstDeadline = await deadline(target);
-    assert(firstDeadline);
-    assert.deepEqual(await drainNotices(), [{ payload: failed, channel: inputChannel }]);
-    assert.deepEqual(deadlines.splice(0), [String(firstDeadline)]);
-    assert.deepEqual(
-        await initialTargets(),
-        [2],
-        'replayed events must not bypass pending retries'
-    );
-    assert.equal(await publish(target, false, '', '1'), null);
-    assert.equal(await deadline(target), firstDeadline);
-    assert.equal(await redis.send('HGET', [progress, target]), null);
-    assert.equal(await redis.send('HGET', [entry(target), 'attempts']), '1');
-
-    // Overlapping subscribers, different progress, and an orphan score. The
-    // middle event has no pending target but must keep its slot in the reply.
-    const other = { progress: otherProgress, id: crypto.randomUUID(), targets: ['mqtt-2', target] };
-    await redis.send('HSET', [otherProgress, 'mqtt-2', '1']);
-    await due('mqtt-2');
-    assert.deepEqual(
-        await initialBatch(other, { ...original, targets: ['webhook-1', target] }, original),
-        [[1], [], [2]]
-    );
-    await redis.send('SET', [otherProgress, 'wrong-type']);
-    const [broken, healthy] = await initialBatch(other, original);
-    assert.match(String(broken), /WRONGTYPE/);
-    assert.deepEqual(healthy, [2], 'a corrupt device blocked another device in the same round');
-    await redis.send('ZREM', [schedule, retryId('mqtt-2')]);
-
-    // A later task must not wake all workers when the nearest deadline is unchanged.
-    const later = String(await publish('mqtt-2', false, '', '180000'));
-    assert.deepEqual(await drainNotices(), [{ payload: later, channel: inputChannel }]);
-    assert.deepEqual(deadlines, []);
-    await due('mqtt-2');
-    await claim('revoked');
-    assert.equal(await prepare('mqtt-2', 'revoked', false), 0);
-    assert.equal(await deadline('mqtt-2'), null);
-    assert.equal(await redis.send('EXISTS', [entry('mqtt-2')]), 0);
-    assert.deepEqual(await drainNotices(), []);
-    assert.deepEqual(deadlines.splice(0), [String(firstDeadline)]);
-
-    // Even a bad *later* entry in the claim batch must not lease an earlier one.
-    await due(target);
-    await redis.send('SET', [entry('mqtt-2'), 'wrong-type']);
-    await due('mqtt-2');
-    await assert.rejects(claim('aborted'), /WRONGTYPE/);
-    assert.equal(await deadline(target), 0);
-    assert.equal(await redis.send('HGET', [entry(target), 'claim_token']), null);
-    await redis.send('DEL', [entry('mqtt-2')]);
-    const [claimed, next] = await claim('owner');
-    assert.deepEqual(
-        claimed.map(([id]) => id),
-        [retryId(target)]
-    );
-    assert.equal(next, 120000);
-    assert.equal(await deadline('mqtt-2'), null, 'expired hash should be pruned');
-    assert.equal(await prepare(target, 'owner', true), 1);
-    await assert.rejects(
-        publish(target, true, 'owner', '1', 'webhook'),
-        /invalid delivery retry owner/
-    );
-    assert.equal(await redis.send('HGET', [progress, target]), null);
-    assert.deepEqual((await claim('contender'))[0], []);
-    assert.deepEqual(await drainNotices(), []);
-    assert.deepEqual(deadlines.splice(0), [String(await deadline(target))]);
-
-    // Move the lease into the past and let another worker take it. A late
-    // success, failure or cancellation may not settle the replacement claim.
-    await due(target);
-    assert.equal(await publish(target, true, 'owner'), null);
-    assert.equal(await prepare(target, 'owner', false), 0);
-    assert.equal((await claim('successor'))[0][0][0], retryId(target));
-    const lease = await deadline(target);
-    assert.equal(await publish(target, true, 'owner'), null);
-    assert.equal(await publish(target, false, 'owner'), null);
-    assert.equal(await prepare(target, 'owner', false), 0);
-    assert.equal(await deadline(target), lease);
-    assert.equal(await redis.send('HGET', [progress, target]), null);
-    assert.equal(await prepare(target, 'successor', true), 1);
-    assert.deepEqual(await drainNotices(), []);
-    assert.deepEqual(deadlines.splice(0), [String(lease)]);
-
-    await redis.send('PEXPIRE', [entry(target), '300000']);
-    const retried = String(await publish(target, false, 'successor', '2000'));
-    const rescheduled = await deadline(target);
-    assert(Number(rescheduled) < Number(lease));
-    assert.equal(await redis.send('HGET', [entry(target), 'attempts']), '2');
-    const ttl = Number(await redis.send('PTTL', [entry(target)]));
-    assert(ttl > 0 && ttl <= 300000, 'retry must not extend the original retention period');
-    assert.equal(await publish(target, true, 'successor'), null);
-    assert.deepEqual(await drainNotices(), [{ payload: retried, channel: inputChannel }]);
-    assert.deepEqual(deadlines.splice(0), [String(rescheduled)]);
-
-    await due(target);
-    await claim('last');
-    const lastLease = await deadline(target);
-    const retry = String(await publish(target, true, 'last'));
-    assert.deepEqual(await drainNotices(), [{ payload: retry, channel: inputChannel }]);
-    assert.deepEqual(deadlines.splice(0), [String(lastLease), '']);
-    assert.equal(await redis.send('HGET', [progress, target]), '1');
-    assert.equal(await publish(target, true), null);
-    assert.equal(await deadline(target), null);
-    assert.equal(await redis.send('EXISTS', [entry(target)]), 0);
-    assert.deepEqual(await initialTargets(), [2]);
-    assert.deepEqual(await drainNotices(), []);
-
-    // One claim contains an active, revoked, completed and re-owned target.
-    // Only the revoked/completed entries may be deleted by this claimant.
-    for (const id of ['webhook-2', 'mqtt-2', 'webhook-3', 'mqtt-3']) {
-        await publish(id, false);
-        await due(id);
-    }
-    await claim('batch');
-    await redis.send('HSET', [progress, 'webhook-3', '1']);
-    await redis.send('HSET', [entry('mqtt-3'), 'claim_token', 'new-owner']);
-    assert.deepEqual(
-        await prepareBatch(
-            'batch',
-            ['webhook-2', true],
-            ['mqtt-2', false],
-            ['webhook-3', true],
-            ['mqtt-3', false]
-        ),
-        [1, 0, 0, 0]
-    );
-    assert.equal(await redis.send('EXISTS', [entry('mqtt-2'), entry('webhook-3')]), 0);
-    assert.equal(await deadline('mqtt-2'), null);
-    assert.equal(await deadline('webhook-3'), null);
-    assert.notEqual(await deadline('webhook-2'), null);
-    assert.notEqual(await deadline('mqtt-3'), null);
-    assert.equal(await prepare('mqtt-3', 'new-owner', true), 1);
-    await redis.send('SET', [entry('mqtt-3'), 'wrong-type']);
-    const [badLease, active] = await prepareBatch('batch', ['mqtt-3', true], ['webhook-2', true]);
-    assert.match(String(badLease), /WRONGTYPE/);
-    assert.equal(active, 1, 'a corrupt claim blocked the other lease holder');
+    assert(!arrivals.some((a) => a.id === expired), 'an expired retry was sent');
     console.log(
-        'PASS atomic delivery results, retry deadlines, lease takeover and stale-owner fencing'
+        'PASS ordered device heads, independent network progress, exact signed retries, retention and expiry'
     );
 } finally {
-    await redis.send('DEL', [
-        stream,
-        progress,
-        otherProgress,
-        schedule,
-        entry('mqtt-1'),
-        entry('mqtt-2'),
-        entry('mqtt-3'),
-        entry('webhook-1'),
-        entry('webhook-2'),
-        entry('webhook-3'),
-    ]);
-    await subscriber.unsubscribe().catch(() => {});
-    subscriber.close();
-    redis.close();
+    slow.resolve();
+    receiver.stop(true);
+    await db`DELETE FROM outbox_event WHERE id IN (${first},${next},${other},${independent},${expired})`;
+    if (key) {
+        await db`DELETE FROM open_access_log WHERE access_key_id=${key}`;
+        await db`UPDATE open_delivery_target SET deleted_at=now() WHERE access_key_id=${key}`;
+        await db`DELETE FROM open_access_key_device WHERE access_key_id=${key}`;
+        await db`UPDATE open_access_key SET deleted_at=now() WHERE id=${key}`;
+    }
+    await db`UPDATE device SET deleted_at=now() WHERE id IN (${device},${peer})`;
+    await db`UPDATE link SET deleted_at=now() WHERE id=${link}`;
+    await db`UPDATE protocol_config SET deleted_at=now() WHERE id=${protocol}`;
+    await db.close();
 }

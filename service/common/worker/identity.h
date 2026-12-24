@@ -13,7 +13,6 @@ struct WorkerIdentity final {
     const std::size_t index;
     const std::size_t count;
     const service::message::RedisChannelScope channels;
-    const std::size_t collectorCount{};
 };
 
 } // namespace service::common

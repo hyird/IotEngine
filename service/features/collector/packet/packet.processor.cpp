@@ -245,7 +245,7 @@ service::packet_log::Context CollectorPacketProcessor::parsedLogContext(const me
     context.deviceId = parsed.deviceId;
     context.deviceCode = parsed.deviceCode;
     context.connectionId = parsed.connectionId;
-    context.messageId = parsed.messageId;
+    context.messageId = parsed.acquisitionId;
     context.causationId = parsed.causationId;
     context.sessionEpoch = sessionEpoch;
     if (const auto* network = connections_.network(parsed.connectionId); network && network->sessionEpoch == sessionEpoch) {

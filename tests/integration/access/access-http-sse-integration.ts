@@ -21,7 +21,6 @@ let model = '',
     device = '',
     key = '',
     webhook = '';
-const token = (userId) => signAccessToken(userId);
 async function request(
     method: string,
     path: string,
@@ -31,7 +30,7 @@ async function request(
     raw = false
 ) {
     const headers = new Headers({ 'Content-Type': 'application/json', Accept: 'application/json' });
-    if (actor) headers.set('Authorization', `Bearer ${token(actor)}`);
+    if (actor) headers.set('Authorization', `Bearer ${signAccessToken(actor)}`);
     const response = await fetch(apiBase + path, {
         method,
         headers,
@@ -88,7 +87,7 @@ async function publicStream(accessKey: string, accept = 'text/event-stream') {
         const decoder = new TextDecoder();
         let pending = '';
         for (;;) {
-            const part = await reader.read();
+            const part: Bun.ReadableStreamDefaultReadResult<Uint8Array> = await reader.read();
             assert(!part.done, 'public SSE ended before initial data');
             pending += decoder.decode(part.value, { stream: true });
             pending = pending.replaceAll('\r\n', '\n');
@@ -251,19 +250,37 @@ try {
     assert.equal((await keys()).find((row: { id: string }) => row.id === key).lastUsedAt, null);
     const readLogs = () => request('GET', `/v1/open-access/logs?accessKeyId=${key}&pageSize=10`);
     assert.equal((await readLogs()).total, 0);
-    assert.equal((await publicList(created.accessKey)).data.list[0].id, device);
-    // 后台消费异步落库；仅测试等待提交，产品不轮询 HTTP 或数据库。
-    const deadline = Date.now() + 10000;
-    while (true) {
-        const [usage] = await db`SELECT last_used_at FROM open_access_key WHERE id=${key}`;
-        const [logged] =
-            await db`SELECT count(*)::int AS n FROM open_access_log WHERE access_key_id=${key}`;
-        if (usage?.last_used_at && logged.n > 0) break;
-        assert(Date.now() < deadline, 'access usage and log were not persisted');
-        await Bun.sleep(25);
-    }
+    const readers = await Promise.all(
+        Array.from({ length: 12 }, () => publicList(created.accessKey))
+    );
+    for (const reader of readers) assert.equal(reader.data.list[0].id, device);
+    const [logged] =
+        await db`SELECT count(*)::int AS n, count(DISTINCT id)::int AS ids FROM open_access_log
+        WHERE access_key_id=${key} AND direction='pull' AND action='device-list' AND status='success'
+        AND http_method='GET' AND http_status=200 AND response_payload#>>'{list,0,id}'=${device}`;
+    assert.equal(logged.n, readers.length, 'concurrent reads lost or duplicated audit entries');
+    assert.equal(logged.ids, readers.length);
     assert((await keys()).find((row: { id: string }) => row.id === key).lastUsedAt);
-    assert((await readLogs()).total >= 1);
+    assert.equal((await readLogs()).total, readers.length);
+
+    // This short-lived constraint affects only the disposable key. A failed
+    // audit must not turn an accepted request into an API failure.
+    assert.match(key, /^[0-9a-f-]{36}$/);
+    const constraint = `reject_audit_${key.replaceAll('-', '')}`;
+    await db.unsafe(`ALTER TABLE open_access_log ADD CONSTRAINT ${constraint}
+        CHECK (direction <> 'pull' OR access_key_id <> '${key}'::uuid) NOT VALID`);
+    try {
+        assert.equal((await publicList(created.accessKey)).data.list[0].id, device);
+        assert.equal((await readLogs()).total, readers.length);
+    } finally {
+        await db.unsafe(`ALTER TABLE open_access_log DROP CONSTRAINT ${constraint}`);
+    }
+    await publicList(created.accessKey);
+    assert.equal(
+        (await readLogs()).total,
+        readers.length + 1,
+        'audit did not recover after a failed write'
+    );
     const rotated = await request('POST', `/v1/open-access/keys/${key}/rotate`);
     assert.notEqual(rotated.accessKey, created.accessKey);
     await publicList(created.accessKey, 401);

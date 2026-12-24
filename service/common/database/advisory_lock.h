@@ -4,7 +4,7 @@
 
 namespace service::message::lock {
 
-// PostgreSQL advisory lock identities shared by every Service Worker and process.
+// PostgreSQL advisory lock identities shared by all Workers.
 // Values are runtime contracts: changing one breaks mutual exclusion during upgrades.
 // Default VPN network row: Hub key initialization and default network provisioning.
 inline constexpr std::int64_t kVpnDefaultNetwork{ 5282804697543808073 };
@@ -20,11 +20,10 @@ inline constexpr std::int32_t kFirmwareStorageObject{ 1 };
 // Seeds for hashtextextended(<resource>, seed), which derives per-resource lock keys.
 inline constexpr std::int64_t kVpnEdgeConfigSeed{ 5282804697543808072 };
 inline constexpr std::int64_t kAcquisitionConfiguration{ 5282804697543808077 };
-inline constexpr std::int64_t kGb28181OwnerSeed{ 28181 };
 inline constexpr std::int64_t kCommandIdempotencySeed{ 0 };
 // 数据同步规则写入（名称唯一与成环校验串行化）。
 inline constexpr std::int64_t kDataSyncRuleWrite{ 734625 };
-// 节点卡片部分排序的槽位置换，在所有 Service Worker / 实例间串行化。
+// 节点卡片部分排序的槽位置换，在所有 Worker 间串行化。
 inline constexpr std::int64_t kEdgeNodeOrder{ 734627 };
 // 首次启动时串联初始化内置超级管理员账号与默认网络归属。
 inline constexpr std::int64_t kAdminBootstrap{ 5282804697543808079 };

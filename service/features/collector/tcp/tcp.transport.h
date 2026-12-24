@@ -35,7 +35,7 @@ class TcpTransport final {
     using ConnectedHandler = std::function<void(ProtocolConnectionInfo)>;
     using PacketHandler = std::function<void(IngressPacket)>;
     using DisconnectedHandler = std::function<void(std::string, std::string)>;
-    // 同步通知变化的链路，调用方在组批时再取本 Worker 的当前状态。
+    // 在所属 Worker 上合并同一链路的变化，回调中读取当前状态。
     using StateHandler = std::function<void(const std::string&)>;
     using WriteHandler = std::function<void(bool)>;
 
@@ -444,13 +444,21 @@ class TcpTransport final {
     };
 
     void startServer(const LinkDefinition& link, LinkRuntime& runtime);
+    [[nodiscard]] bool ownsTarget(std::string_view link, const LinkTargetDefinition& target) const noexcept;
     void startDefinition(const LinkDefinition& link);
     void startClient(const LinkDefinition& link, LinkRuntime& runtime, const LinkTargetDefinition& target);
     void reconcileClientTargets(const LinkDefinition& link, LinkRuntime& runtime, const std::set<ClientTargetKey>& restartClientTargets);
     void addConnection(std::string linkId, std::string targetId, std::string id, std::string remote, asio::ip::tcp::socket socket);
     void receive(const ProtocolConnectionInfo& info, std::vector<std::uint8_t> bytes);
     void removeConnection(const ProtocolConnectionInfo& info, std::string_view reason);
-    void publish(const std::string& linkId, std::string state, std::string_view reason = {}, std::string_view error = {});
+    void publish(const std::string& linkId, std::string state, std::string_view reason = {}, std::string_view error = {}, bool disconnected = false);
+
+    struct PendingStates {
+        TcpDeadlineCallbacks::Token token{};
+        std::set<std::string, std::less<>> links;
+    };
+
+    void queueState(PendingStates& pending, const std::string& linkId, std::chrono::milliseconds delay);
     void stopLink(LinkRuntime& runtime);
     void stopTransports() noexcept;
 
@@ -463,6 +471,8 @@ class TcpTransport final {
     PacketHandler onPacket_;
     DisconnectedHandler onDisconnected_;
     StateHandler onState_;
+    PendingStates changed_;
+    PendingStates activity_;
     std::map<std::string, LinkRuntime, std::less<>> links_;
     std::map<std::string, std::shared_ptr<Connection>, std::less<>> connections_;
     std::uint64_t sessionEpoch_ = 0;

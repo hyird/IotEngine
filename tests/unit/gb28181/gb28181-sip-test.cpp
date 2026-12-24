@@ -8,7 +8,6 @@
 #include <functional>
 #include <iomanip>
 #include <iostream>
-#include <limits>
 #include <memory>
 #include <mutex>
 #include <openssl/evp.h>
@@ -29,10 +28,10 @@
 #include "service/common/types/timestamp.h"
 #include "service/common/types/uuid.h"
 #include "service/features/gb28181/device/device.protocol.h"
+#include "service/features/gb28181/directory.h"
 #include "service/features/gb28181/media/media.transport.h"
 #include "service/features/gb28181/sip/sip.protocol.h"
 #include "service/features/gb28181/sip/sip.transport.h"
-#include "service/infra/worker/uuid_v7.h"
 
 #include "tests/fixtures/network/port_reservation.fixture.h"
 
@@ -432,10 +431,16 @@ void verifySipDeadlines(service::common::UuidV7State& uuidState, SipConfig sip, 
         });
         registerDevice(restarted, 2, "00000002");
         registerDevice(replaced, 1);
-        onSipWorker(loop, [&] {
-            server->invalidateDevice(replaced);
+        const auto displaced = onSipWorker(loop, [&] {
+            const auto generation = devices.findRouteSnapshot(replaced)->sessionGeneration;
+            server->invalidateDevice(replaced, generation);
+            return generation;
         });
         registerDevice(replaced, 2, "00000002");
+        onSipWorker(loop, [&] {
+            server->invalidateDevice(replaced, displaced);
+            require(devices.findRouteSnapshot(replaced)->online, "a delayed handoff disconnected a new registration");
+        });
         registerDevice(refreshed, 1);
         const auto keepalive = exchangeUdp(client, endpoint, sipKeepalive(port, refreshed));
         require(keepalive.starts_with("SIP/2.0 200 OK"), "expiry test keepalive was not acknowledged");
@@ -466,14 +471,38 @@ void verifyDualUdpWorkerOwnership(const SipConfig& baseSip, const MediaConfig& m
     sip.transport = "udp";
     sip.port = reserveLocalPort();
     sip.registrationTimeoutSeconds = 30;
-    DeviceRegistry firstDevices;
-    DeviceRegistry secondDevices;
+    service::gb28181::Directory directory(true);
+    const std::string moved = "34020000001320000098";
+    std::mutex mutex;
+    std::condition_variable handoff;
+    bool displaced = false;
+    const auto observe = [&](std::size_t index) {
+        return [&, index](const Device& device, DeviceChange change) {
+            const service::gb28181::Owner owner{ index, device.sessionGeneration };
+            if (change == DeviceChange::Registration) {
+                directory.registerDevice(device.id, owner);
+            } else if (!device.online) {
+                directory.disconnect(device.id, owner);
+                if (device.id == moved && index == 0) {
+                    const std::lock_guard lock(mutex);
+                    displaced = true;
+                    handoff.notify_one();
+                }
+            }
+        };
+    };
+    DeviceRegistry firstDevices(observe(0));
+    DeviceRegistry secondDevices(observe(1));
     service::common::UuidV7State firstIds, secondIds;
     std::shared_ptr<SipServer> first;
     std::shared_ptr<SipServer> second;
     try {
-        first = std::make_shared<SipServer>(firstIds, sip, media, firstDevices, zlm, dualPool.loop(0), SipServer::ViewerCountObserver{}, 0);
-        second = std::make_shared<SipServer>(secondIds, sip, media, secondDevices, zlm, dualPool.loop(1), SipServer::ViewerCountObserver{}, 1);
+        const auto firstLoop = dualPool.loop(0);
+        const auto secondLoop = dualPool.loop(1);
+        first = std::make_shared<SipServer>(firstIds, sip, media, firstDevices, zlm, dualPool.loop(0), SipServer::ViewerCountObserver{}, 0, directory.replay);
+        second = std::make_shared<SipServer>(secondIds, sip, media, secondDevices, zlm, dualPool.loop(1), SipServer::ViewerCountObserver{}, 1, directory.replay);
+        directory.attach(0, firstLoop.worker(), std::make_shared<service::gb28181::Controls>(), first, {});
+        directory.attach(1, secondLoop.worker(), std::make_shared<service::gb28181::Controls>(), second, {});
         const auto wrongWorkerRejected = onSipWorker(dualPool.loop(1), [&] {
             try {
                 first->start();
@@ -517,20 +546,14 @@ void verifyDualUdpWorkerOwnership(const SipConfig& baseSip, const MediaConfig& m
             );
             require(registration.starts_with("SIP/2.0 200 OK"), "dual UDP worker REGISTER was rejected");
 
-            std::size_t owner = std::numeric_limits<std::size_t>::max();
-            const auto ownerDeadline =
-                std::chrono::steady_clock::now() + std::chrono::seconds(2);
-            while (std::chrono::steady_clock::now() < ownerDeadline) {
-                const bool inFirst = firstDevices.findDevice(deviceId).has_value();
-                const bool inSecond = secondDevices.findDevice(deviceId).has_value();
-                if (inFirst || inSecond) {
-                    require(!(inFirst && inSecond), "dual UDP worker REGISTER was accepted by two owners");
-                    owner = inFirst ? 0 : 1;
-                    break;
-                }
-                std::this_thread::sleep_for(std::chrono::milliseconds(5));
-            }
-            require(owner != std::numeric_limits<std::size_t>::max(), "dual UDP worker REGISTER owner was not observed");
+            const bool inFirst = onSipWorker(dualPool.loop(0), [&] {
+                return firstDevices.findDevice(deviceId).has_value();
+            });
+            const bool inSecond = onSipWorker(dualPool.loop(1), [&] {
+                return secondDevices.findDevice(deviceId).has_value();
+            });
+            require(inFirst != inSecond, "dual UDP worker REGISTER must have exactly one owner");
+            const std::size_t owner = inFirst ? 0 : 1;
             if (owner == 0) {
                 ++firstFlowCount;
             } else {
@@ -551,10 +574,12 @@ void verifyDualUdpWorkerOwnership(const SipConfig& baseSip, const MediaConfig& m
             );
             require(keepaliveAck.has_value(), "dual UDP worker Keepalive was not acknowledged");
 
-            const bool inFirstAfterKeepalive =
-                firstDevices.findDevice(deviceId).has_value();
-            const bool inSecondAfterKeepalive =
-                secondDevices.findDevice(deviceId).has_value();
+            const bool inFirstAfterKeepalive = onSipWorker(dualPool.loop(0), [&] {
+                return firstDevices.findDevice(deviceId).has_value();
+            });
+            const bool inSecondAfterKeepalive = onSipWorker(dualPool.loop(1), [&] {
+                return secondDevices.findDevice(deviceId).has_value();
+            });
             require(!(inFirstAfterKeepalive && inSecondAfterKeepalive) && ((owner == 0 && inFirstAfterKeepalive) || (owner == 1 && inSecondAfterKeepalive)), "dual UDP worker Keepalive changed its owning worker");
 
             const auto catalog = catalogMessage("2", deviceId);
@@ -570,8 +595,12 @@ void verifyDualUdpWorkerOwnership(const SipConfig& baseSip, const MediaConfig& m
             );
             require(catalogAck.has_value(), "dual UDP worker Catalog was not acknowledged");
 
-            const auto firstAfterCatalog = firstDevices.findDevice(deviceId);
-            const auto secondAfterCatalog = secondDevices.findDevice(deviceId);
+            const auto firstAfterCatalog = onSipWorker(dualPool.loop(0), [&] {
+                return firstDevices.findDevice(deviceId);
+            });
+            const auto secondAfterCatalog = onSipWorker(dualPool.loop(1), [&] {
+                return secondDevices.findDevice(deviceId);
+            });
             require(!(firstAfterCatalog.has_value() && secondAfterCatalog.has_value()), "dual UDP worker Catalog was accepted by two owners");
             const auto& ownedDevice = owner == 0 ? firstAfterCatalog
                                                  : secondAfterCatalog;
@@ -580,12 +609,49 @@ void verifyDualUdpWorkerOwnership(const SipConfig& baseSip, const MediaConfig& m
         std::cout << "dual UDP worker flow distribution: worker0=" << firstFlowCount
                   << ", worker1=" << secondFlowCount << '\n';
 
+        // Use separate destination ports for the handoff so its two flows
+        // reach different Workers regardless of SO_REUSEPORT distribution.
+        second->stop();
+        directory.detach(1);
+        sip.port = reserveLocalPort();
+        second = std::make_shared<SipServer>(secondIds, sip, media, secondDevices, zlm, dualPool.loop(1), SipServer::ViewerCountObserver{}, 1, directory.replay);
+        directory.attach(1, secondLoop.worker(), std::make_shared<service::gb28181::Controls>(), second, {});
+        second->start();
+        const asio::ip::udp::endpoint nextEndpoint(asio::ip::address_v4::loopback(), sip.port);
+        asio::io_context clientContext;
+        asio::ip::udp::socket original(clientContext, asio::ip::udp::endpoint(asio::ip::udp::v4(), 0));
+        asio::ip::udp::socket replacement(clientContext, asio::ip::udp::endpoint(asio::ip::udp::v4(), 0));
+        original.non_blocking(true);
+        replacement.non_blocking(true);
+        const auto port = original.local_endpoint().port();
+        const auto nextPort = replacement.local_endpoint().port();
+        const auto nonce = challengeNonce(exchangeUdp(original, serverEndpoint, sipRegister(port, 301, {}, moved)));
+        require(!nonce.empty(), "missing original REGISTER challenge");
+        require(exchangeUdp(original, serverEndpoint, sipRegister(port, 302, nonce, moved)).starts_with("SIP/2.0 200"), "first Worker rejected authenticated REGISTER");
+        const auto replay = exchangeUdp(replacement, nextEndpoint, sipRegister(nextPort, 303, nonce, moved));
+        require(replay.starts_with("SIP/2.0 401"), "second Worker accepted a replay of the first Worker's REGISTER");
+        const auto nextNonce = challengeNonce(replay);
+        require(exchangeUdp(replacement, nextEndpoint, sipRegister(nextPort, 304, nextNonce, moved)).starts_with("SIP/2.0 200"), "authenticated handoff was not accepted");
+        {
+            std::unique_lock lock(mutex);
+            require(handoff.wait_for(lock, std::chrono::seconds(2), [&] {
+                return displaced;
+            }),
+                    "second Worker did not retire the displaced transport");
+        }
+        require(!onSipWorker(dualPool.loop(0), [&] {
+            return first->queryCatalog(moved);
+        }),
+                "displaced SIP Worker could send commands");
+        require(onSipWorker(dualPool.loop(1), [&] {
+                    return second->queryCatalog(moved);
+                }),
+                "new SIP Worker lost the handoff");
+
         dualPool.request_stop();
         dualPool.join();
         for (const auto* registry : { &firstDevices, &secondDevices }) {
-            for (const auto& device : registry->listDevices()) {
-                require(!device.online, "worker shutdown left a SIP registration online");
-            }
+            require(registry->onlineDeviceIds().empty(), "worker shutdown left a SIP registration online");
         }
     } catch (...) {
         if (first) {
@@ -1097,7 +1163,7 @@ int main() {
         observed.updateCatalog("device", {});
         observed.markOffline("device");
         require(changes == std::vector<DeviceChange>{
-                               DeviceChange::Status,
+                               DeviceChange::Registration,
                                DeviceChange::Catalog,
                                DeviceChange::Status,
                            },
@@ -1164,7 +1230,8 @@ int main() {
         );
         server->setStreamClosedHandler(
             [&closedStreams, &closedStreamsMutex, &closedStreamsChanged](
-                const std::string& streamId
+                const std::string& streamId,
+                std::uint64_t
             ) {
                 std::lock_guard lock(closedStreamsMutex);
                 closedStreams.push_back(streamId);
@@ -1429,7 +1496,7 @@ int main() {
             auto joined = server->startPreview("34020000001320000001", "34020000001320000001");
             if (joined) {
                 server->setPreviewClosedHandler(
-                    [weak = std::weak_ptr(server), first = sharedPreview->sessionId, second = joined->sessionId, renewed](const std::string& id) {
+                    [weak = std::weak_ptr(server), first = sharedPreview->sessionId, second = joined->sessionId, renewed](const std::string& id, std::uint64_t) {
                         if (const auto owner = weak.lock(); owner && id == first) {
                             owner->setPreviewClosedHandler({});
                             *renewed = owner->renewPreview(second);

@@ -312,6 +312,7 @@ iot_engine_configure_target(iot-engine-schema)
 add_library(iot-engine-core STATIC
     service/assembly/component_lifecycle.cpp
     service/features/alert/alert.processor.cpp
+    service/features/collector/collector.processor.cpp
     service/features/configuration/configuration.processor.cpp
     service/features/configuration/configuration.runtime.cpp
     service/features/derived/derived.processor.cpp
@@ -330,20 +331,16 @@ add_library(iot-engine-core STATIC
     service/features/open_access/access_control.cpp
     service/features/open_access/delivery_catalog.cpp
     service/features/open_access/delivery_payload.cpp
-    service/features/open_access/delivery_results.cpp
     service/features/open_access/delivery_store.cpp
     service/features/open_access/event_dispatcher.cpp
     service/features/open_access/event_publisher.cpp
     service/features/open_access/mqtt.transport.cpp
-    service/features/open_access/retry_scheduler.cpp
-    service/features/open_access/target_delivery.cpp
     service/features/open_access/webhook.transport.cpp
     service/features/packet_log/expiry/expiry.processor.cpp
     service/features/packet_log/packet_log.transport.cpp
     service/features/telemetry/frame/frame.processor.cpp
     service/features/telemetry/latest/latest.processor.cpp
     service/features/telemetry/state/state.processor.cpp
-    service/infra/redis/consumer_notifications.cpp
     service/middleware/live/live.collection.cpp
     service/middleware/live/live.stream.cpp
     service/middleware/live/live.subscription.cpp
@@ -468,9 +465,9 @@ else()
 endif()
 
 add_library(iot-engine-collector STATIC
-    service/features/collector/collector.processor.cpp
     service/features/collector/collector.runtime.cpp
     service/features/collector/command/command.processor.cpp
+    service/features/collector/command/inbox.cpp
     service/features/collector/connection/connection_registry.cpp
     service/features/collector/connection/route_registry.cpp
     service/features/collector/engine/engine.protocol.cpp
@@ -484,8 +481,6 @@ add_library(iot-engine-collector STATIC
     service/features/collector/scheduling/scheduling.runtime.cpp
     service/features/collector/session/session.runtime.cpp
     service/features/collector/sl651/sl651.protocol.cpp
-    service/features/collector/snapshot/snapshot.protocol.cpp
-    service/features/collector/snapshot/snapshot.runtime.cpp
     service/features/collector/state/state.processor.cpp
     service/features/collector/tcp/tcp.transport.cpp)
 target_link_libraries(iot-engine-collector PUBLIC iot-engine-core)
@@ -544,17 +539,13 @@ endif()
 add_library(iot-engine-gb28181 STATIC
     service/features/gb28181/control/command_dispatcher.cpp
     service/features/gb28181/control/control_port.cpp
-    service/features/gb28181/control/control_stream.cpp
     service/features/gb28181/device/device.protocol.cpp
+    service/features/gb28181/directory.cpp
     service/features/gb28181/gb28181.runtime.cpp
     service/features/gb28181/media/media.runtime.cpp
     service/features/gb28181/media/media.transport.cpp
-    service/features/gb28181/ownership/owner_expiry.cpp
-    service/features/gb28181/ownership/owner_lease.cpp
-    service/features/gb28181/projection/config_projection.cpp
     service/features/gb28181/projection/device_projection.cpp
     service/features/gb28181/projection/projection_queue.cpp
-    service/features/gb28181/projection/projection_stream.cpp
     service/features/gb28181/query/status_query.cpp
     service/features/gb28181/sip/sip.protocol.cpp
     service/features/gb28181/sip/sip.transport.cpp)
@@ -589,8 +580,7 @@ endif()
 
 add_library(iot-engine-main OBJECT
     service/server.cpp
-    service/assembly/collector_workers.cpp
-    service/assembly/service_workers.cpp
+    service/assembly/workers.cpp
     service/assembly/worker_ports.cpp)
 # Give each self-registering controller its own translation unit: instantiating
 # all routes alongside the Worker runtimes exhausts MSVC's code-generation heap.
@@ -643,7 +633,7 @@ iot_engine_add_test(request-validation LARGE
 
 iot_engine_add_test(industrial-protocol
     SOURCES tests/unit/protocol/industrial-protocol-test.cpp
-    LIBRARIES ruvia::web OpenSSL::Crypto)
+    LIBRARIES iot-engine-core)
 
 iot_engine_add_test(mqtt-protocol
     SOURCES tests/unit/mqtt/mqtt-protocol-test.cpp
@@ -710,10 +700,10 @@ iot_engine_add_test(telemetry-state LARGE
     SOURCES tests/unit/telemetry/telemetry-state-test.cpp
     LIBRARIES iot-engine-core)
 
-iot_engine_add_test(telemetry-router
-    SOURCES tests/unit/telemetry/telemetry-router-test.cpp
+iot_engine_add_test(telemetry-buffer
+    SOURCES tests/unit/telemetry/telemetry-buffer-test.cpp
     LIBRARIES iot-engine-core)
-set_tests_properties(telemetry-router PROPERTIES TIMEOUT 30)
+set_tests_properties(telemetry-buffer PROPERTIES TIMEOUT 30)
 
 iot_engine_add_test(vpn-cidr
     SOURCES tests/unit/vpn/vpn-cidr-test.cpp
@@ -765,11 +755,17 @@ set_tests_properties(collector-sample PROPERTIES TIMEOUT 30)
 iot_engine_add_test(collector-route LARGE
     SOURCES tests/unit/collector/collector-route-test.cpp
     LIBRARIES iot-engine-collector
+    MSVC_DEFINITIONS NOMINMAX WIN32_LEAN_AND_MEAN)
+set_tests_properties(collector-route PROPERTIES TIMEOUT 60)
+
+iot_engine_add_test(mqtt-session LARGE
+    SOURCES tests/unit/mqtt/mqtt-session-test.cpp
+    LIBRARIES iot-engine-collector
     DEFINITIONS
         "IOT_TEST_REDIS_SERVER=\"${REDIS_SERVER_EXECUTABLE}\""
         "IOT_TEST_BUILD_DIRECTORY=\"${CMAKE_CURRENT_BINARY_DIR}\""
     MSVC_DEFINITIONS NOMINMAX WIN32_LEAN_AND_MEAN)
-set_tests_properties(collector-route PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+set_tests_properties(mqtt-session PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
 
 iot_engine_add_test(telemetry-latest LARGE
     SOURCES tests/unit/telemetry/telemetry-latest-test.cpp
@@ -800,7 +796,7 @@ set_tests_properties(component-lifecycle PROPERTIES TIMEOUT 20)
 
 iot_engine_add_test(protocol-task
     SOURCES tests/unit/collector/protocol-task-test.cpp
-    LIBRARIES ruvia::db)
+    LIBRARIES iot-engine-runtime)
 
 iot_engine_add_test(worker-isolation
     SOURCES tests/unit/architecture/worker-isolation-test.cpp
@@ -924,10 +920,7 @@ foreach(test_path
         edge/standalone-io-integration
         edge/edge-io-management-integration
         firmware/firmware-http-integration
-        gb28181/gb-control-claim-integration
         gb28181/gb28181-disabled-health-integration
-        gb28181/gb-owner-lease-integration
-        gb28181/gb-projection-publish-integration
         protocol/industrial-edge-integration
         protocol/industrial-protocol-integration
         link/link-edge-debug-integration
@@ -973,14 +966,14 @@ endif()
 iot_engine_add_integration_fixture(gb28181 GB28181)
 iot_engine_add_integration(gb28181/gb28181-worker-integration FIXTURE gb28181)
 
-iot_engine_add_integration_fixture(local-workers SETTINGS COLLECTOR_WORKERS=2)
+iot_engine_add_integration_fixture(local-workers)
 iot_engine_add_integration(live/live-query-workers-integration FIXTURE local-workers)
 iot_engine_add_integration(system/config-notification-integration FIXTURE local-workers)
 
 iot_engine_add_integration_fixture(upload-startup SEED_UPLOADS)
 iot_engine_add_integration(firmware/upload-startup-recovery-integration FIXTURE upload-startup)
 
-iot_engine_add_integration_fixture(single-process MANAGED GB28181 SETTINGS VPN_HUB_ENABLED=true)
+iot_engine_add_integration_fixture(single-process MANAGED GB28181 SETTINGS VPN_HUB_ENABLED=true DB_POOL_SIZE_PER_WORKER=3)
 iot_engine_add_integration(system/runtime-single-process-integration FIXTURE single-process)
 
 iot_engine_add_integration_fixture(storage-policy MANAGED)
@@ -992,7 +985,7 @@ iot_engine_add_integration(firmware/upload-recovery-integration
 # The race test holds a link table lock and inspects the server-wide Redis
 # client inventory. Prior API work or parallel clients would invalidate that
 # controlled window, so use a fresh fixture and serialize the test.
-iot_engine_add_integration_fixture(link-sse PER_TEST SETTINGS COLLECTOR_WORKERS=2)
+iot_engine_add_integration_fixture(link-sse PER_TEST)
 iot_engine_add_integration(link/link-http-sse-integration FIXTURE link-sse RUN_SERIAL)
 
 # These tests inspect and disconnect Redis Pub/Sub clients by ID.  A private

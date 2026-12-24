@@ -29,7 +29,7 @@ using Input = service::message::ParsedDeviceMessage;
 
 Input sample(std::string id, std::int64_t at, std::string values, service::message::CalculationPlan plan) {
     Input input;
-    input.messageId = input.acquisitionId = std::move(id);
+    input.acquisitionId = std::move(id);
     input.deviceId = "device";
     input.linkId = "link";
     input.modelId = "model";

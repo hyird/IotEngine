@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { apiBase, fixtureDirectory } from '../../fixtures/integration/architecture-fixture';
+
 // The upload-startup fixture seeds these files before iot-engine starts.
 const directory = join(fixtureDirectory, 'firmware');
 const end = Date.now() + 15000;
@@ -18,5 +19,5 @@ assert.equal(
 );
 assert.equal((await Bun.file(join(directory, 'unrelated.upload')).text()).trim(), 'unrelated');
 console.log(
-    'PASS actual Service Worker startup reclaims abandoned upload and preserves registered and unrelated files'
+    'PASS Worker startup reclaims abandoned upload and preserves registered and unrelated files'
 );

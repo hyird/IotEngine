@@ -1,48 +1,28 @@
 import assert from 'node:assert/strict';
-import { databaseUrl, redisUrl } from '../../fixtures/integration/architecture-fixture';
+import { databaseUrl } from '../../fixtures/integration/architecture-fixture';
+import {
+    assertTwoWorkers,
+    collectorPeers,
+} from '../../fixtures/integration/collector-links.fixture';
 import { ADMIN_USER_ID, until } from '../../fixtures/integration/integration-helpers-fixture';
 
 const db = new Bun.SQL(databaseUrl);
-const redis = new Bun.RedisClient(redisUrl);
-const active = 'iot:config:runtime:active-version';
 const link = crypto.randomUUID();
-const collectors = (await redis.send('KEYS', ['iot:runtime:collector:*'])) as string[];
-assert(collectors.length >= 2, 'local-workers requires multiple Collector Workers');
-assert.equal(new Set(collectors.map((key) => key.slice(0, key.lastIndexOf(':')))).size, 1);
-
-async function applied(version: string) {
-    const versions = await Promise.all(
-        collectors.map((key) => redis.send('HGET', [key, 'version']))
-    );
-    return versions.every((value) => value === version);
-}
-
-async function waitForLink(name: string | null) {
-    let version = '';
-    await until(
-        async () => {
-            version = (await redis.get(active)) ?? '';
-            if (!version) return false;
-            const key = `iot:config:runtime:${version}:link:${link}`;
-            return (await redis.send('HGET', [key, 'name'])) === name && (await applied(version));
-        },
-        `not all Collectors applied the projected link ${name ?? 'deletion'}`
-    );
-    return version;
-}
+const first = collectorPeers();
+const latest = collectorPeers();
 
 try {
+    await assertTwoWorkers();
     await db`INSERT INTO link(id,name,protocol,endpoint,status,execution,created_by)
-        VALUES(${link},${link},'Modbus','{"transport":"tcp","mode":"TCP Server","ip":"0.0.0.0","port":59887,"targets":[]}'::jsonb,'disabled','collector',${ADMIN_USER_ID})`;
-    const first = await waitForLink(link);
-    console.log(`PASS committed link reached ${collectors.length} Collector Workers`);
+        VALUES(${link},${link},'Modbus',${first.endpoint}::jsonb,'enabled','collector',${ADMIN_USER_ID})`;
+    await until(first.connected, 'not every committed target got one TCP connection');
+    console.log('PASS committed link reached all TCP targets');
 
     // Block the device read after the projector has taken its repeatable-read
     // snapshot. A second commit must survive completion of that older read.
-    const latest = `${link}-latest`;
     await db.begin(async (tx) => {
         await tx`LOCK TABLE device IN ACCESS EXCLUSIVE MODE`;
-        await db`UPDATE link SET name=${link + '-intermediate'} WHERE id=${link}`;
+        await db`UPDATE link SET status='disabled' WHERE id=${link}`;
         await until(async () => {
             const [row] = await tx`SELECT EXISTS (
                 SELECT 1 FROM pg_locks
@@ -51,45 +31,42 @@ try {
             ) AS waiting`;
             return row.waiting;
         }, 'runtime projection did not reach the device read');
-        await db`UPDATE link SET name=${latest} WHERE id=${link}`;
+        assert(first.connected(), 'an incomplete snapshot retired live connections');
+        await db`UPDATE link SET endpoint=${latest.endpoint}::jsonb,status='enabled' WHERE id=${link}`;
     });
-    const current = await waitForLink(latest);
-    assert.notEqual(current, first);
-    console.log('PASS a change during projection reached every Collector Worker');
-
-    // Point at an intact version without publishing. Only re-confirmation of
-    // each Collector subscription can repair the missed notification.
-    const clients = String(await redis.send('CLIENT', ['LIST', 'TYPE', 'PUBSUB']));
-    const fixtureDb = String(Number(new URL(redisUrl).pathname.slice(1) || 0));
-    const subscribers = clients
-        .trim()
-        .split('\n')
-        .map((line) =>
-            Object.fromEntries(
-                line
-                    .trim()
-                    .split(' ')
-                    .map((field) => field.split('='))
-            )
-        )
-        .filter((client) => client.db === fixtureDb && client.psub === '0');
-    assert.equal(
-        subscribers.length,
-        collectors.length,
-        'expected one Pub/Sub client per Collector'
+    await until(
+        () => first.disconnected() && latest.connected(),
+        'a commit during projection left targets on an old configuration'
     );
-    await redis.set(active, first);
-    for (const { id } of subscribers) {
-        assert.equal(Number(await redis.send('CLIENT', ['KILL', 'ID', id])), 1);
-    }
-    await until(() => applied(first), 'reconnected Collectors did not reload the snapshot', 5000);
-    console.log('PASS reconnect reloads the active version without a notification');
+    console.log('PASS all TCP connections moved to the latest configuration');
+
+    // Commit silently, then drop LISTEN. Recovery must not depend on a race
+    // between the commit and subscription, or on a new notification.
+    await db.begin(async (tx) => {
+        await tx`ALTER TABLE link DISABLE TRIGGER live`;
+        await tx`UPDATE link SET endpoint=${first.endpoint}::jsonb WHERE id=${link}`;
+        await tx`ALTER TABLE link ENABLE TRIGGER live`;
+    });
+    const stopped = await db`SELECT pg_terminate_backend(pid, 3000) AS stopped
+        FROM pg_stat_activity WHERE datname=current_database() AND usename=current_user
+          AND application_name='iot-outbox-listener'`;
+    assert.equal(stopped.length, 1, 'expected one configuration listener');
+    assert.equal(stopped[0].stopped, true);
+    await until(
+        () => latest.disconnected() && first.connected(),
+        'LISTEN reconnect did not recover a missed configuration update'
+    );
+    console.log('PASS reconnect reapplies configuration without a notification');
 } finally {
     try {
         await db`DELETE FROM link WHERE id=${link}`;
-        await waitForLink(null);
+        await until(
+            () => first.disconnected() && latest.disconnected(),
+            'deleted link retained TCP connections'
+        );
     } finally {
-        redis.close();
+        first.stop();
+        latest.stop();
         await db.close();
     }
 }

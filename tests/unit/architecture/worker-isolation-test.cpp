@@ -16,7 +16,7 @@ void require(bool condition, const char* reason) {
     }
 }
 
-// Sessions and wake channels isolate logical databases and distinct resources.
+// Directed channels isolate logical databases and distinct resources.
 void verifyDirectedAddresses() {
     const service::message::RedisChannelScope scope(3);
     const service::message::RedisChannelScope otherScope(4);
@@ -28,10 +28,8 @@ void verifyDirectedAddresses() {
             service::message::terminal::terminalEventTopic(scope, "node", "session-a") !=
                 service::message::terminal::terminalAckTopic(scope, "node", "session-a") &&
             service::message::serial_debug::eventTopic(scope, "node", "session-a") !=
-                service::message::serial_debug::eventTopic(otherScope, "node", "session-a") &&
-            service::message::wake::channel(scope, service::message::wake::kFreshness) !=
-                service::message::wake::channel(otherScope, service::message::wake::kFreshness),
-        "directed operation or wake channels overlap"
+                service::message::serial_debug::eventTopic(otherScope, "node", "session-a"),
+        "directed operation channels overlap"
     );
 }
 

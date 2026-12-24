@@ -35,24 +35,18 @@
 #include <ruvia/worker_pool.h>
 #include <ruvia/worker_signal.h>
 
-#include "service/common/access/access.message.h"
-#include "service/common/collector/collector.message.h"
 #include "service/common/collector/protocol_task.h"
 #include "service/common/command/command.message.h"
-#include "service/common/configuration/configuration.message.h"
-#include "service/common/edge/edge.message.h"
 #include "service/common/live/live.message.h"
 #include "service/common/messaging/envelope.h"
 #include "service/common/messaging/redis_scope.h"
-#include "service/common/messaging/stream.h"
-#include "service/common/observability/observability.message.h"
 #include "service/common/telemetry/parsed.message.h"
 #include "service/common/telemetry/telemetry.message.h"
 #include "service/common/types/uuid.h"
 #include "service/common/worker/identity.h"
 #include "service/features/collector/collector.processor.h"
 #include "service/features/collector/collector.protocol.h"
-#include "service/features/collector/command/command.processor.h"
+#include "service/features/collector/command/inbox.h"
 #include "service/features/collector/connection/connection_registry.h"
 #include "service/features/collector/connection/route_registry.h"
 #include "service/features/collector/dlt645/dlt645.protocol.h"
@@ -67,25 +61,18 @@
 #include "service/features/collector/scheduling/scheduling.runtime.h"
 #include "service/features/collector/session/session.runtime.h"
 #include "service/features/collector/sl651/sl651.protocol.h"
-#include "service/features/collector/snapshot/snapshot.protocol.h"
-#include "service/features/collector/state/state.entity.h"
 #include "service/features/collector/state/state.processor.h"
 #include "service/features/collector/tcp/tcp.transport.h"
 #include "service/features/command/dispatch/command_dispatcher.h"
 #include "service/features/command/dispatch/command_dispatcher.internal.h"
 #include "service/features/command/result/result_projector.h"
-#include "service/features/configuration/configuration.processor.h"
 #include "service/features/derived/derived.processor.h"
 #include "service/features/edge/edge.protocol.h"
-#include "service/features/edge/session/session.processor.h"
-#include "service/features/edge/stream.protocol.h"
+#include "service/features/edge/session/session.entity.h"
 #include "service/features/ingest/ingest.processor.h"
-#include "service/features/messaging/messaging.transport.h"
 #include "service/features/packet_log/packet_log.transport.h"
 #include "service/features/telemetry/latest/latest.processor.h"
 #include "service/infra/logging/log.h"
-#include "service/infra/redis/commands.h"
-#include "service/infra/redis/streams.h"
 #include "service/infra/worker/uuid_v7.h"
 #include "service/infra/worker/wake.h"
 #include "service/utils/hex.h"
@@ -111,11 +98,6 @@ ruvia::task<ruvia::redis_value> redisCommand(
     std::initializer_list<std::string_view> arguments
 ) {
     return redis.command(std::span(arguments.begin(), arguments.size()));
-}
-
-std::int64_t redisInteger(const ruvia::redis_value& reply) {
-    require(reply.kind() == ruvia::redis_value::kind_type::integer, "Redis integer reply expected");
-    return reply.integer();
 }
 
 ruvia::task<void> subscribeConfirmed(ruvia::redis_subscription& subscription, std::string_view channel) {
@@ -626,11 +608,11 @@ void testCommandOutcomeDomain() {
         { "Modbus", "write_ack_missing:modbus_readback_timeout", "modbus_readback_timeout" },
     };
     for (const auto& failure : failures) {
-        require(service::command::ResultProjector::collectorState(false, failure.lostAck) == "UNKNOWN" && !service::collector::retryableFailure(failure.lostAck), failure.protocol.data());
-        require(service::command::ResultProjector::collectorState(false, failure.readbackFailure) == "UNKNOWN" && !service::collector::retryableFailure(failure.readbackFailure), failure.protocol.data());
+        require(service::command::ResultProjector::collectorState(false, failure.lostAck) == "UNKNOWN", failure.protocol.data());
+        require(service::command::ResultProjector::collectorState(false, failure.readbackFailure) == "UNKNOWN", failure.protocol.data());
     }
     require(service::command::ResultProjector::collectorState(false, "s7_readback_mismatch") == "READBACK_MISMATCH", "a confirmed readback mismatch lost its distinct result state");
-    require(service::command::ResultProjector::collectorState(false, "engine_device_offline") == "REJECTED" && service::command::ResultProjector::collectorState(false, "dispatch_deadline_expired") == "REJECTED" && !service::collector::retryableFailure("dispatch_deadline_expired") && service::command::CommandDispatcher::expiredState(false) == "REJECTED" && service::command::CommandDispatcher::expiredState(true) == "UNKNOWN", "definitely unsent and ambiguous command outcomes were conflated");
+    require(service::command::ResultProjector::collectorState(false, "engine_device_offline") == "REJECTED" && service::command::ResultProjector::collectorState(false, "dispatch_deadline_expired") == "REJECTED" && service::command::CommandDispatcher::expiredState(false) == "REJECTED" && service::command::CommandDispatcher::expiredState(true) == "UNKNOWN", "definitely unsent and ambiguous command outcomes were conflated");
     require(service::command::ResultProjector::kAcceptingStatuses == std::array<std::string_view, 2>{ "DISPATCHING", "AWAITING_RESULT" }, "late command results may overwrite a terminal status");
 }
 
@@ -719,19 +701,19 @@ void testProtocolDebugAttribution() {
     require(engine.identifyDebugDevice(snapshot, packet) == &snapshot.devices[1], "TCP debug packet was attributed to the wrong unit");
     packet.bytes = std::span(response).first(3);
     require(!engine.identifyDebugDevice(snapshot, packet), "ambiguous TCP fragment was assigned a device");
-    runRedisTest([&](const ruvia::redis_executor& redis) -> ruvia::task<void> {
-        service::common::UuidV7State uuid;
+    {
         const service::common::WorkerIdentity identity{ "instance", 0, 1, kChannels };
-        const std::string worker = "debug-worker";
+        collector::Directory directory(1);
         collector::ConnectionRegistry connections;
         const collector::ProtocolConnectionInfo info{ .connectionId = "debug", .linkId = "link", .targetId = "target", .sessionEpoch = 1 };
         connections.opened(info);
         require(connections.activate(info), "debug connection did not activate");
-        collector::RouteRegistry routes(redis, uuid, identity, worker, connections, [](std::string_view, std::string) {
+        directory.registerWorker(0, {}, [](std::string_view) {
             throw std::runtime_error("unexpected debug route closure");
         });
+        collector::RouteRegistry routes(directory, identity, connections);
         const collector::ProtocolAction action{ .kind = collector::ProtocolActionKind::BindDevice, .connectionId = info.connectionId, .deviceId = "first", .deviceCode = "UNIT-A" };
-        require(co_await routes.bind(action, info.sessionEpoch), "debug device registration failed");
+        require(routes.bind(action, info.sessionEpoch), "debug device registration failed");
         auto boundPacket = packet;
         boundPacket.boundDevices = routes.index().bindings(info.connectionId, info.sessionEpoch);
         require(engine.identifyDebugDevice(snapshot, boundPacket) == &snapshot.devices[0], "debug fragment ignored the connection's bound device");
@@ -739,7 +721,7 @@ void testProtocolDebugAttribution() {
         require(!engine.identifyDebugDevice(snapshot, boundPacket), "debug packet escaped connection ownership");
         boundPacket.knownDevice = "second";
         require(engine.identifyDebugDevice(snapshot, boundPacket) == &snapshot.devices[1], "validated device identity was overridden by stale route hints");
-    });
+    }
     packet.bytes = response;
     packet.targetId = "another-target";
     require(!engine.identifyDebugDevice(snapshot, packet), "debug attribution escaped the client target");
@@ -785,7 +767,7 @@ void testProtocolCommandGrouping() {
     require(collector::command::groupElements(collector::kSl651Protocol, {}).empty(), "empty command created an empty task");
 }
 
-void testStationScopeAndInstanceIdentity() {
+void testStationScope() {
     collector::RuntimeSnapshot snapshot;
     for (const auto* link : { "station-link-a", "station-link-b" }) {
         snapshot.links.push_back({ .id = link, .mode = "TCP Server", .protocol = "SL651", .status = "enabled" });
@@ -821,7 +803,6 @@ void testStationScopeAndInstanceIdentity() {
         rejected = true;
     }
     require(rejected, "normalized station address alias was silently accepted");
-    require(service::message::commandStream(0, true, "instance-a") != service::message::commandStream(0, true, "instance-b"), "worker 0 aliases across instances");
     require(service::command::ResultProjector::collectorState(false, "response_timeout") == "UNKNOWN", "transport timeout was misrepresented as confirmed failure");
     require(service::command::ResultProjector::collectorState(false, "device_negative_ack: {\"code\":1}") == "FAILED", "explicit device rejection was not recorded as failure");
     require(service::message::command::terminalState("UNKNOWN") && !service::message::command::terminalState("AWAITING_RESULT"), "command wait completion semantics are incorrect");
@@ -891,7 +872,6 @@ void testSl651MinuteBoundary() {
         const auto frame = slFrame(0x32, { 0, serial, 0x26, 0x09, 0x17, 0x02, 0x10, second, 0xF1, 0xF1, 0, 0, 0, 0, 1, 0x49, 0xF0, 0xF0, 0x26, 0x09, 0x17, 0x02, 0x10, 0x39, 0x20, 0, 0, 0, value });
         const auto actions = session.consume({ .messageId = "packet", .receivedAtMs = received, .bytes = frame });
         auto parsed = first(actions, collector::ProtocolActionKind::PublishParsed).parsed;
-        parsed.messageId = parsed.acquisitionId;
         parsed.plan = plan;
         return parsed;
     };
@@ -1188,9 +1168,10 @@ void testSl651CommunicationModes() {
     previous.devices.push_back({ .id = "mode-version", .protocol = "SL651" });
     auto next = previous;
     next.devices.front().sl651ResponseMode = "M4";
-    require(collector::config::signature(previous) != collector::config::signature(next), "SL651 mode change did not invalidate runtime snapshot");
-    const auto restored = collector::config::SnapshotCodec::device({ { "protocol", "SL651" }, { "storage_policy", "report" }, { "sl651_response_mode", "M3" } });
-    require(restored.sl651ResponseMode == "M3", "SL651 mode was lost when loading Redis snapshot");
+    collector::SnapshotStore store(1);
+    store.publish(std::move(previous));
+    store.publish(std::move(next));
+    require(store.current()->findDevice("mode-version")->sl651ResponseMode == "M4", "SL651 mode change did not reach the published snapshot");
     const auto refreshCrc = [](std::vector<std::uint8_t> frame, std::uint8_t ending) {
         frame[frame.size() - 3] = ending;
         const auto checksum = crc16(std::span<const std::uint8_t>(frame).first(frame.size() - 2));
@@ -1218,7 +1199,6 @@ void testSl651CommunicationModes() {
         require(!has(actions, collector::ProtocolActionKind::Send), "SL651 acknowledged before durable publication");
         const auto publicationToken = first(actions, collector::ProtocolActionKind::PublishParsed).publicationToken;
         require(publicationToken != 0, "SL651 report has no publication token");
-        require(first(actions, collector::ProtocolActionKind::PublishParsed).parsed.messageId.empty(), "protocol parsing still allocates a runtime message UUID");
         require(engine.parsedPublished("modes", 0).empty(), "unknown publication token acknowledged a report");
         actions = engine.parsedPublished("modes", publicationToken);
         require(engine.parsedPublished("modes", publicationToken).empty(), "duplicate publication completion acknowledged a report twice");
@@ -1510,7 +1490,7 @@ void testModbus() {
     packet.payload = modbusReadResponse(6);
     actions = engine.consume(packet);
     const auto& lostAckResult = first(actions, collector::ProtocolActionKind::FailCommand);
-    require(lostAckResult.reason == "write_ack_missing" && service::command::ResultProjector::collectorState(false, lostAckResult.reason) == "UNKNOWN" && !service::collector::retryableFailure(lostAckResult.reason), "Modbus write with a missing ACK was marked successful or retried despite matching readback");
+    require(lostAckResult.reason == "write_ack_missing" && service::command::ResultProjector::collectorState(false, lostAckResult.reason) == "UNKNOWN", "Modbus write with a missing ACK was marked successful despite matching readback");
     rescheduledPoll(actions);
 
     actions = engine.execute("modbus-connection", { .id = "modbus-readback-timeout", .deviceId = "modbus-device", .deviceCode = "MODBUS-1", .kind = "write", .payload = modbusWrite(7), .readbackPayload = modbusRead(8), .expectedReadbackData = { 0x12, 0x34 } });
@@ -1519,7 +1499,7 @@ void testModbus() {
     const auto readbackDeadline = first(actions, collector::ProtocolActionKind::ScheduleDeadline).deadlineToken;
     actions = engine.deadline("modbus-connection", readbackDeadline);
     const auto& readbackFailure = first(actions, collector::ProtocolActionKind::FailCommand);
-    require(readbackFailure.reason == "modbus_readback_timeout" && service::command::ResultProjector::collectorState(false, readbackFailure.reason) == "UNKNOWN" && !service::collector::retryableFailure(readbackFailure.reason), "Modbus readback timeout after a confirmed write ACK was rejected or retried");
+    require(readbackFailure.reason == "modbus_readback_timeout" && service::command::ResultProjector::collectorState(false, readbackFailure.reason) == "UNKNOWN", "Modbus readback timeout after a confirmed write ACK was rejected");
 
     actions = engine.deadline("modbus-connection", pollToken);
     require(has(actions, collector::ProtocolActionKind::Send), "Modbus periodic poll was not generated by its session");
@@ -2040,7 +2020,7 @@ void testS7() {
     packet.payload = s7ReadResponse(2);
     actions = engine.consume(packet);
     const auto& lostAckResult = first(actions, collector::ProtocolActionKind::FailCommand);
-    require(lostAckResult.reason == "write_ack_missing" && service::command::ResultProjector::collectorState(false, lostAckResult.reason) == "UNKNOWN" && !service::collector::retryableFailure(lostAckResult.reason), "S7 write with a missing ACK was marked successful or retried despite matching readback");
+    require(lostAckResult.reason == "write_ack_missing" && service::command::ResultProjector::collectorState(false, lostAckResult.reason) == "UNKNOWN", "S7 write with a missing ACK was marked successful despite matching readback");
     rescheduledPoll(actions);
 
     actions = engine.execute("s7-connection", { .id = "s7-readback-timeout", .deviceId = "s7-device", .deviceCode = "S7-1", .kind = "write", .payload = s7WriteRequest(77), .readbackPayload = s7ReadRequest(78), .expectedReadbackData = { 0x12, 0x34 } });
@@ -2051,7 +2031,7 @@ void testS7() {
     const auto readbackDeadline = first(actions, collector::ProtocolActionKind::ScheduleDeadline).deadlineToken;
     actions = engine.deadline("s7-connection", readbackDeadline);
     const auto& readbackFailure = first(actions, collector::ProtocolActionKind::FailCommand);
-    require(readbackFailure.reason == "s7_readback_timeout" && service::command::ResultProjector::collectorState(false, readbackFailure.reason) == "UNKNOWN" && !service::collector::retryableFailure(readbackFailure.reason), "S7 readback timeout after a confirmed write ACK was rejected or retried");
+    require(readbackFailure.reason == "s7_readback_timeout" && service::command::ResultProjector::collectorState(false, readbackFailure.reason) == "UNKNOWN", "S7 readback timeout after a confirmed write ACK was rejected");
 
     actions = engine.deadline("s7-connection", pollToken);
     require(first(actions, collector::ProtocolActionKind::Send).bytes == expectedCotp, "S7 periodic poll did not open a fresh PLC session");
@@ -2238,29 +2218,27 @@ void testSessionDeadlines() {
     require(std::ranges::count(events, "live1") == 2 && events.size() == 2, "cancel, disconnect or a reentrant deadline lost the current generation");
     require(fixture.scheduler.size() == 0, "consumed or replaced deadlines retained callbacks");
 
-    // 目标信箱吃紧只影响新一轮采集；同一连接的应答超时和其他归属方的轮询仍正常触发。
+    // 本地积压使新一轮采集退让，但不能延后同一连接的应答超时。
     service::infra::WakeLatch wake(worker);
-    const auto busy = std::make_shared<service::telemetry::Inbox>();
-    const service::telemetry::Router router({ busy, std::make_shared<service::telemetry::Inbox>() });
-    const auto deferBusy = router.pollGate("00000000-0000-7000-8000-000000000002");
-    const auto deferIdle = router.pollGate("00000000-0000-7000-8000-000000000001");
-    busy->open(worker, wake);
+    service::telemetry::Buffer buffer;
+    buffer.open(wake, std::make_shared<service::telemetry::WriteDirectory>());
+    const auto defer = [&buffer] {
+        return buffer.deferPoll();
+    };
     service::message::ParsedDeviceMessage sample;
-    sample.rawPayloads.push_back(std::make_shared<const service::message::PacketBytes>(service::telemetry::Inbox::kPollBytes * 3 / 4));
-    sample.deviceId = "00000000-0000-7000-8000-000000000002";
-    require(router.offer({ &sample, 1 }) == 0, "could not enqueue the in-flight poll");
-    deadlines.schedule("live", 2, overdue, deferBusy);
+    sample.rawPayloads.assign(48, std::make_shared<const service::message::PacketBytes>(1024 * 1024));
+    require(buffer.offer({ &sample, 1 }) == 0, "could not enqueue the in-flight poll");
+    deadlines.schedule("live", 2, overdue, defer);
     deadlines.schedule("live", 3, overdue);
-    deadlines.schedule("live", 4, overdue, deferIdle);
-    deadlines.schedule("closed", 5, overdue, deferBusy);
+    deadlines.schedule("closed", 5, overdue, defer);
     fixture.io.run_for(std::chrono::milliseconds(100));
-    require(events.size() == 4 && events[2] == "live3" && events[3] == "live4" && busy->deferred() == 2, "backpressure delayed a timeout or unrelated poll");
+    require(events.size() == 3 && events.back() == "live3" && buffer.deferred() == 2, "backpressure delayed a timeout or allowed another poll");
     deadlines.disconnect("closed");
-    require(busy->take(1).size() == 1, "the in-flight poll did not reach its owner");
-    busy->release();
+    require(buffer.take(1).size() == 1, "the in-flight poll was lost");
+    buffer.release();
     fixture.io.run_for(std::chrono::milliseconds(1200));
-    require(events.size() == 5 && events.back() == "live2" && fixture.scheduler.size() == 0, "a deferred poll was lost, duplicated or delivered after disconnect");
-    busy->close();
+    require(events.size() == 4 && events.back() == "live2" && fixture.scheduler.size() == 0, "a deferred poll was lost, duplicated or delivered after disconnect");
+    buffer.close();
     deadlines.schedule("live", 6, overdue);
     deadlines.stop();
     deadlines.schedule("late", 7, overdue);
@@ -2375,7 +2353,7 @@ ruvia::task<void> verifyConnectionLanes(ruvia::event_loop_ref loop) {
     require(scheduler.size() == 1, "a stale callback consumed a replacement deadline");
 }
 
-// 一个 Worker 的真实会话、TCP 与归属信箱；归属方由用例扮演，可以任意推迟提交。
+// 一个 Worker 的真实会话、TCP 与本地缓冲；由用例决定何时提交。
 class SessionFixture final {
   public:
     SessionFixture(const ruvia::redis_executor& redis, ruvia::event_loop_ref loop)
@@ -2392,16 +2370,19 @@ class SessionFixture final {
                    closed.notify();
                },
                {}) {
-        inbox->open(worker_, wake);
-        sessions_.emplace(redis, std::make_shared<const service::telemetry::Router>(std::vector{ inbox }), uuid_, identity_, incarnation_, "group", "consumer", worker_, scheduler, tcp_);
+        buffer.open(wake, std::make_shared<service::telemetry::WriteDirectory>());
+        directory_.registerWorker(0, worker_, [this](std::string_view id) {
+            tcp_.close(id);
+        });
+        sessions_.emplace(redis, buffer, uuid_, identity_, directory_, commands_, worker_, scheduler, tcp_);
     }
 
     void start(collector::RuntimeSnapshot snapshot) { sessions_->initialize(collector::makeRuntimeSnapshot(std::move(snapshot))); }
 
     ruvia::task<void> waitForSamples(std::size_t count) {
-        inbox->demand(count);
+        buffer.demand(count);
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
-        while (inbox->backlog().samples < count && std::chrono::steady_clock::now() < deadline) {
+        while (buffer.backlog().samples < count && std::chrono::steady_clock::now() < deadline) {
             (void)co_await wake.wait({ .timeout_ = std::chrono::milliseconds(100) });
         }
     }
@@ -2410,8 +2391,8 @@ class SessionFixture final {
         tcp_.stop();
         sessions_->stop();
         co_await sessions_->join();
-        co_await sessions_->releaseRoutes();
-        inbox->close();
+        directory_.unregisterWorker(0);
+        buffer.close();
         scheduler.stop();
     }
 
@@ -2424,16 +2405,17 @@ class SessionFixture final {
     std::string closeReason;
     collector::DeadlineScheduler scheduler;
     service::infra::WakeLatch wake;
-    std::shared_ptr<service::telemetry::Inbox> inbox = std::make_shared<service::telemetry::Inbox>();
+    service::telemetry::Buffer buffer;
 
   private:
-    const std::string incarnation_ = "session-worker";
+    collector::Directory directory_{ 1 };
+    collector::Commands commands_{ 1 };
     service::common::UuidV7State uuid_;
     std::optional<collector::SessionRuntime> sessions_;
     collector::TcpTransport tcp_;
 };
 
-// 轮询不等待提交：归属方一直不取样本，后续设备仍须按时查询，连接保持。
+// 轮询不等待提交：即使样本积压，后续设备仍须按时查询，连接保持。
 ruvia::task<void> verifyPollAdvance(const ruvia::redis_executor& redis, ruvia::event_loop_ref loop) {
     using namespace std::chrono_literals;
     auto& io = ruvia::asio_context(loop);
@@ -2486,7 +2468,8 @@ ruvia::task<void> verifyPollAdvance(const ruvia::redis_executor& redis, ruvia::e
         co_await ready.wait();
     }
     co_await fixture.waitForSamples(2);
-    const auto samples = fixture.inbox->take(10);
+    const auto samples = fixture.buffer.take(10);
+    fixture.buffer.release();
     fixture.scheduler.cancel(timeout);
     const auto closeReason = fixture.closeReason;
     co_await fixture.stop();
@@ -2556,7 +2539,7 @@ ruvia::task<void> verifyCommitAcknowledgement(const ruvia::redis_executor& redis
         co_await send(2);
     }
     co_await fixture.waitForSamples(2);
-    auto samples = fixture.inbox->take(10);
+    auto samples = fixture.buffer.take(10);
     const bool received = samples.size() == 2 && samples[0].awaited() && samples[1].awaited() && samples[0].sample.deduplicate;
     const bool early = !ioError && peer.available(ioError) != 0;
     std::vector<int> acknowledged;
@@ -2565,12 +2548,14 @@ ruvia::task<void> verifyCommitAcknowledgement(const ruvia::redis_executor& redis
         // 后到的先提交，也要等先到的一起按序确认。
         samples[1].settle(true);
         samples[0].settle(true);
+        fixture.buffer.release();
         acknowledged.push_back(co_await acknowledgement());
         acknowledged.push_back(co_await acknowledgement());
         co_await send(3);
         co_await fixture.waitForSamples(1);
-        // 归属方丢弃样本，未结算即按拒绝。
-        rejectedSamples = fixture.inbox->take(10).size();
+        // 丢弃未结算的样本即按拒绝。
+        rejectedSamples = fixture.buffer.take(10).size();
+        fixture.buffer.release();
         co_await fixture.closed.wait();
         acknowledged.push_back(co_await acknowledgement());
     }
@@ -2655,38 +2640,38 @@ void testCollectorRuntime() {
         }
         const service::common::WorkerIdentity identity{ "instance", 3, 4, kChannels };
         {
-            service::common::UuidV7State uuid;
-            const std::string incarnation = "route-worker";
+            collector::Directory directory(4);
+            const auto port = directory.port();
             collector::ConnectionRegistry connections;
+            collector::RouteRegistry routes(directory, identity, connections);
+            const collector::ProtocolConnectionInfo old{ .connectionId = "old", .linkId = "link", .sessionEpoch = 11 };
             collector::ProtocolConnectionInfo info{ .connectionId = "new", .linkId = "link", .sessionEpoch = 12 };
-            collector::ProtocolAction action;
-            action.kind = collector::ProtocolActionKind::BindDevice;
-            action.deviceId = "route-device";
-            action.deviceCode = "ROUTE";
-            action.connectionId = "old";
-            (void)co_await collector::CollectorStateProcessor::bindRoute(redis, kChannels, action, 11, identity.index, incarnation, info.linkId, identity.instanceId);
-            action.connectionId = info.connectionId;
-            const auto key = service::message::collector::connectionKey(action.deviceId);
-            connections.opened(info);
-            require(connections.activate(info), "route registration session missing");
             std::string replaced;
-            collector::RouteRegistry routes(redis, uuid, identity, incarnation, connections, [&](std::string_view id, std::string) {
+            directory.registerWorker(identity.index, worker, [&](std::string_view id) {
                 replaced = id;
                 // 旧连接同步关闭期间，新连接也收到了 EOF。
-                connections.closed(info.connectionId);
+                (void)connections.closed(info.connectionId);
             });
-            require(!(co_await routes.bind(action, info.sessionEpoch)), "reentrant EOF reported a successful registration");
-            require(replaced == "old" && !routes.index().bindings(info.connectionId, info.sessionEpoch) && redisInteger(co_await redisCommand(redis, { "EXISTS", key })) == 0, "registering socket closed reentrantly but still advertised a route");
+            collector::ProtocolAction action{ .kind = collector::ProtocolActionKind::BindDevice, .connectionId = old.connectionId, .deviceId = "route-device", .deviceCode = "ROUTE" };
+            connections.opened(old);
+            require(connections.activate(old) && routes.bind(action, old.sessionEpoch), "initial registration failed");
+            action.connectionId = info.connectionId;
+            connections.opened(info);
+            require(connections.activate(info), "route registration session missing");
+            require(!routes.bind(action, info.sessionEpoch), "reentrant EOF reported a successful registration");
+            require(replaced == old.connectionId && !routes.index().bindings(info.connectionId, info.sessionEpoch) && !port.connected(action.deviceId), "registering socket closed reentrantly but still advertised a route");
             connections.retire(info.connectionId, info.sessionEpoch);
             ++info.sessionEpoch;
             connections.opened(info);
-            require(connections.activate(info), "replacement route session missing");
-            require(co_await routes.bind(action, info.sessionEpoch), "replacement registration failed");
-            require(co_await redis.hget(key, "session_epoch") == "13", "replacement route registered a stale epoch");
-            (void)co_await collector::CollectorStateProcessor::bindRoute(redis, kChannels, action, 14, identity.index, incarnation, info.linkId, identity.instanceId);
-            routes.stop();
-            co_await routes.releaseAll();
-            require(!routes.index().bindings(info.connectionId, info.sessionEpoch) && co_await redis.hget(key, "session_epoch") == "14", "shutdown cleanup erased the replacement route");
+            require(connections.activate(info) && routes.bind(action, info.sessionEpoch), "replacement registration failed");
+            const auto current = port.route(action.deviceId);
+            require(current && current->sessionEpoch == 13, "replacement route registered a stale epoch");
+            collector::RouteRegistry replacement(directory, identity, connections);
+            (void)connections.advance(info.connectionId, 14);
+            require(replacement.bind(action, 14), "replacement session could not claim its route");
+            routes.disconnect(info.connectionId, info.sessionEpoch);
+            const auto after = port.route(action.deviceId);
+            require(!routes.index().bindings(info.connectionId, info.sessionEpoch) && after && after->sessionEpoch == 14, "late disconnect erased the replacement route");
         }
     });
 }
@@ -2762,367 +2747,108 @@ void testRuntimeWritableContract() {
     device.elements.push_back({ .id = "runtime-config-element", .writable = false });
     readOnly.devices.push_back(device);
 
-    auto writable = readOnly;
-    writable.devices.front().elements.front().writable = true;
-    require(service::collector::config::signature(readOnly) != service::collector::config::signature(writable), "runtime signature ignored writable changes");
-
-    const auto expectSignatureChange = [&readOnly](std::string_view field, auto mutate) {
+    collector::SnapshotStore store(2);
+    store.publish(readOnly);
+    const auto original = store.current();
+    store.publish(readOnly);
+    require(store.current() == original, "unchanged configuration invalidated every session");
+    const auto expectChange = [&](std::string_view field, auto mutate) {
         auto changed = readOnly;
         mutate(changed.devices.front(), changed.devices.front().elements.front());
-        require(service::collector::config::signature(readOnly) != service::collector::config::signature(changed), std::string("runtime signature ignored ") + std::string(field));
+        store.publish(changed);
+        require(store.current()->devices == changed.devices, std::string("published configuration ignored ") + std::string(field));
+        store.publish(readOnly);
     };
-    expectSignatureChange("Modbus merge gap", [](auto& changed, auto&) {
-        changed.modbusMergeGap += 1;
+    expectChange("writable", [](auto&, auto& point) {
+        point.writable = true;
     });
-    expectSignatureChange("Modbus maximum quantity", [](auto& changed, auto&) {
-        changed.modbusMaxQuantity -= 1;
+    expectChange("Modbus merge gap", [](auto& changed, auto&) {
+        ++changed.modbusMergeGap;
     });
-    expectSignatureChange("storage policy", [](auto& changed, auto&) {
+    expectChange("Modbus maximum quantity", [](auto& changed, auto&) {
+        --changed.modbusMaxQuantity;
+    });
+    expectChange("storage policy", [](auto& changed, auto&) {
         changed.storagePolicy = "change";
     });
-    expectSignatureChange("command fast-read duration", [](auto& changed, auto&) {
-        changed.commandFastReadDuration += 1;
+    expectChange("command fast-read duration", [](auto& changed, auto&) {
+        ++changed.commandFastReadDuration;
     });
-    expectSignatureChange("command fast-read interval", [](auto& changed, auto&) {
-        changed.commandFastReadInterval += 1;
+    expectChange("command fast-read interval", [](auto& changed, auto&) {
+        ++changed.commandFastReadInterval;
     });
-    expectSignatureChange("storage interval", [](auto& changed, auto&) {
-        changed.storageIntervalSeconds += 1;
+    expectChange("storage interval", [](auto& changed, auto&) {
+        ++changed.storageIntervalSeconds;
     });
-    expectSignatureChange("element config key", [](auto&, auto& changed) {
-        changed.configKey = "element:replacement";
+    expectChange("element config key", [](auto&, auto& point) {
+        point.configKey = "element:replacement";
     });
-
-    const auto element = service::collector::config::SnapshotCodec::element(
-        { { "id", "runtime-config-element" }, { "writable", "1" } }
-    );
-    require(element.writable, "runtime did not deserialize writable state");
-    bool rejectedInvalidDecimals = false;
+    auto invalid = readOnly;
+    invalid.devices.front().storagePolicy = "invalid";
+    const auto before = store.current();
+    bool rejected = false;
     try {
-        (void)service::collector::config::SnapshotCodec::element(
-            { { "id", "runtime-config-element" }, { "decimals", "1x" } }
-        );
-    } catch (const std::runtime_error& error) {
-        rejectedInvalidDecimals =
-            std::string_view(error.what()).find("invalid runtime integer: decimals") !=
-            std::string_view::npos;
+        store.publish(std::move(invalid));
+    } catch (const std::invalid_argument&) {
+        rejected = true;
     }
-    require(rejectedInvalidDecimals, "runtime accepted an element decimals with trailing bytes");
-    bool rejectedOutOfRangeSlave = false;
-    try {
-        (void)service::collector::config::SnapshotCodec::device(
-            { { "id", "runtime-config-device" }, { "slave_id", "300" } }
-        );
-    } catch (const std::runtime_error& error) {
-        rejectedOutOfRangeSlave =
-            std::string_view(error.what()).find("invalid runtime integer range: slave_id") !=
-            std::string_view::npos;
-    }
-    require(rejectedOutOfRangeSlave, "runtime wrapped an out-of-range Modbus slave id");
-    bool rejectedInvalidWritable = false;
-    try {
-        (void)service::collector::config::SnapshotCodec::element(
-            { { "id", "runtime-config-element" }, { "writable", "2" } }
-        );
-    } catch (const std::runtime_error& error) {
-        rejectedInvalidWritable =
-            std::string_view(error.what()).find("invalid runtime boolean: writable") !=
-            std::string_view::npos;
-    }
-    require(rejectedInvalidWritable, "runtime accepted a non-boolean writable flag");
-    bool rejectedInvalidHeartbeat = false;
-    try {
-        (void)service::collector::config::SnapshotCodec::device(
-            { { "id", "runtime-config-device" }, { "heartbeat_hex", "0G" } }
-        );
-    } catch (const std::runtime_error& error) {
-        rejectedInvalidHeartbeat =
-            std::string_view(error.what()).find("invalid runtime hex: heartbeat_hex") !=
-            std::string_view::npos;
-    }
-    require(rejectedInvalidHeartbeat, "runtime silently dropped an invalid heartbeat HEX payload");
-}
-
-void testAtomicStreamFinalizationContract() {
-    runRedisTest([](const ruvia::redis_executor& redis) -> ruvia::task<void> {
-        const std::vector<service::message::StreamField> deadLetterFields{ { "source_entry_id", "10-0" } };
-        const std::vector<service::message::StreamField> resultFields{ { "command_id", "command-1" } };
-        // These are durable consumer inputs, not live notification streams.
-        const std::array publications{
-            service::messaging::stream::StreamPublication{ "dead-letter", deadLetterFields, 100 },
-            service::messaging::stream::StreamPublication{ "command-result", resultFields, 200 }
-        };
-        (void)co_await redisCommand(redis, { "XGROUP", "CREATE", "command-input", "collector-group", "0", "MKSTREAM" });
-        (void)co_await redisCommand(redis, { "XADD", "command-input", "10-0", "command_id", "command-1" });
-        const ruvia::redis_stream_read_view reads[]{ { .stream_ = "command-input", .id_ = ">" } };
-        (void)co_await redis.xread_group("collector-group", "collector-0", reads, { .count_ = 1 });
-        const auto pendingKey = service::message::consumer::deadlineKey("command-input", "collector-group");
-        const auto deadlineChannel = service::message::consumer::deadlineChannel(kChannels, "command-input", "collector-group");
-        const auto deadLetterChannel = service::message::consumer::inputChannel(kChannels, "dead-letter");
-        const auto resultChannel = service::message::consumer::inputChannel(kChannels, "command-result");
-        (void)co_await redisCommand(redis, { "ZADD", pendingKey, "9999999999999", "10-0" });
-        auto subscription = redis.subscription();
-        const std::string_view channels[]{ deadLetterChannel, resultChannel, deadlineChannel };
-        co_await subscription.subscribe(channels);
-        for (std::size_t index = 0; index < std::size(channels); ++index) {
-            const auto event = co_await subscription.read();
-            const auto* confirmation = event ? event->confirmation() : nullptr;
-            require(confirmation && confirmation->kind() == ruvia::redis_pubsub_confirmation_kind::subscribed, "finalization subscription was not confirmed before mutation");
-        }
-
-        require(!(co_await service::messaging::stream::publishAllAndAcknowledge(redis, kChannels, publications, "command-input", "collector-group", "foreign-consumer", "10-0")), "foreign consumer finalized another consumer's pending entry");
-        require(!(co_await redis.exists("dead-letter")) && !(co_await redis.exists("command-result")) && redisInteger(co_await redisCommand(redis, { "XLEN", "command-input" })) == 1, "ownership rejection wrote output or deleted the pending input");
-
-        // A later output with the wrong Redis type must fail before any output is written.
-        (void)co_await redis.set("command-result", "wrong-type");
-        bool rejected = false;
-        try {
-            (void)co_await service::messaging::stream::publishAllAndAcknowledge(
-                redis,
-                kChannels,
-                publications,
-                "command-input",
-                "collector-group",
-                "collector-0",
-                "10-0"
-            );
-        } catch (const std::exception&) {
-            rejected = true;
-        }
-        const auto wrongType = co_await redis.get("command-result");
-        const auto pendingAfterRejection = co_await redisCommand(redis, { "XPENDING", "command-input", "collector-group" });
-        require(rejected && !(co_await redis.exists("dead-letter")) && wrongType && *wrongType == "wrong-type" && redisInteger(pendingAfterRejection.array()[0]) == 1, "type preflight partially wrote outputs or acknowledged the input");
-        (void)co_await redis.del("command-result");
-
-        require(co_await service::messaging::stream::publishAllAndAcknowledge(redis, kChannels, publications, "command-input", "collector-group", "collector-0", "10-0"), "owned pending entry was not finalized");
-        const auto deadLetters = co_await redisCommand(redis, { "XRANGE", "dead-letter", "-", "+" });
-        const auto results = co_await redisCommand(redis, { "XRANGE", "command-result", "-", "+" });
-        const auto pendingAfterFinalization = co_await redisCommand(redis, { "XPENDING", "command-input", "collector-group" });
-        require(deadLetters.array().size() == 1 && results.array().size() == 1 && deadLetters.array()[0].array()[1].array()[0].string() == "source_entry_id" && deadLetters.array()[0].array()[1].array()[1].string() == "10-0" && results.array()[0].array()[1].array()[0].string() == "command_id" && results.array()[0].array()[1].array()[1].string() == "command-1" && redisInteger(co_await redisCommand(redis, { "XLEN", "command-input" })) == 0 && redisInteger(pendingAfterFinalization.array()[0]) == 0, "finalization did not persist both payloads and ACK/delete the input");
-        co_await expectPubSub(subscription, deadLetterChannel, deadLetters.array()[0].array()[0].string());
-        co_await expectPubSub(subscription, resultChannel, results.array()[0].array()[0].string());
-        co_await expectPubSub(subscription, deadlineChannel, "10-0");
-        require((co_await redisCommand(redis, { "ZSCORE", pendingKey, "10-0" })).kind() == ruvia::redis_value::kind_type::null, "finalization left a pending visibility deadline after ACK");
-        require(!(co_await service::messaging::stream::publishAllAndAcknowledge(redis, kChannels, publications, "command-input", "collector-group", "collector-0", "10-0")) && redisInteger(co_await redisCommand(redis, { "XLEN", "dead-letter" })) == 1 && redisInteger(co_await redisCommand(redis, { "XLEN", "command-result" })) == 1, "already finalized input produced duplicate output");
-        (void)co_await redis.publish(deadLetterChannel, "test:finalized");
-        co_await expectPubSub(subscription, deadLetterChannel, "test:finalized");
-    });
-}
-
-void testTransmissionReservation() {
-    runRedisTest([](const ruvia::redis_executor& redis) -> ruvia::task<void> {
-        using collector::CollectorCommandProcessor;
-        using collector::TransmissionReservation;
-        service::message::ProtocolTask task;
-        task.messageId = "command-a";
-        task.createdAtMs = 100000;
-        constexpr std::string_view key = "iot:v2:command:sent:command-a";
-        require(co_await CollectorCommandProcessor::reserveTransmission(redis, task, 160000) == TransmissionReservation::Expired && !(co_await redis.exists(key)), "expired command reserved transmission");
-        require(co_await CollectorCommandProcessor::reserveTransmission(redis, task, 159999) == TransmissionReservation::Reserved, "command just before its deadline was rejected");
-        const auto ttl = (co_await redis.pttl(key)).remaining();
-        require(co_await redis.get(key) == "1" && ttl && *ttl > std::chrono::hours(24) - std::chrono::seconds(5) && *ttl <= std::chrono::hours(24), "transmission reservation lost its marker or one-day retention");
-        (void)co_await redis.pexpire(key, std::chrono::minutes(1));
-        require(co_await CollectorCommandProcessor::reserveTransmission(redis, task, 159999) == TransmissionReservation::Duplicate, "duplicate transmission was accepted");
-        const auto duplicateTtl = (co_await redis.pttl(key)).remaining();
-        require(duplicateTtl && *duplicateTtl <= std::chrono::minutes(1), "duplicate transmission extended the reservation");
-
-        co_await redis.command<void>("ACL", "SETUSER", "default", "-set");
-        task.messageId = "command-b";
-        bool rejected = false;
-        try {
-            (void)co_await CollectorCommandProcessor::reserveTransmission(redis, task, 159999);
-        } catch (const ruvia::redis_error& error) {
-            rejected = error.code() == ruvia::backend_error_code::command_failed;
-        }
-        require(rejected && !(co_await redis.exists(service::message::collector::commandSentKey(task.messageId))), "Redis failure allowed transmission or was mistaken for a duplicate");
-    });
-}
-
-void testCollectorHeartbeatBatches() {
-    runRedisTest([](const ruvia::redis_executor& redis) -> ruvia::task<void> {
-        using collector::CollectorStateProcessor;
-        namespace keys = service::message::collector;
-        constexpr std::string_view instance = "instance";
-        const auto first = collector::CollectorLinkRecord::key("one", 3, instance);
-        const auto second = collector::CollectorLinkRecord::key("two", 3, instance);
-        (void)co_await redis.hset(first, "worker_instance_id", "a", "state", "connected");
-        (void)co_await redis.pexpire(first, std::chrono::seconds(2));
-        const std::array snapshots{
-            collector::CollectorLinkRecord::fromState({ .linkId = "one", .workerIndex = 3, .state = "replaced" }, instance),
-            collector::CollectorLinkRecord::fromState({ .linkId = "two", .workerIndex = 3, .state = "listening" }, instance)
-        };
-        co_await CollectorStateProcessor::writeLinkSnapshots(redis, snapshots, "a", collector::LinkWrite::Retain);
-        const auto ttl = (co_await redis.pttl(first)).remaining();
-        require(ttl && *ttl > std::chrono::seconds(10) && co_await redis.hget(first, "state") == "connected" && co_await redis.hget(second, "worker_instance_id") == "a" && co_await redis.hget(second, "state") == "listening", "batched heartbeat lost short owner identities or overwrote live link state");
-        (void)co_await redis.hset(first, "target:gone:state", "connected");
-        co_await CollectorStateProcessor::writeLinkSnapshots(redis, snapshots, "a", collector::LinkWrite::Publish);
-        require(co_await redis.hget(first, "state") == "replaced" && !(co_await redis.hget(first, "target:gone:state")) && co_await redis.hget(second, "state") == "listening", "link batch leaked removed targets or mixed links");
-        (void)co_await redis.hset(first, "target:active:last_activity_at_ms", "10", "target:quiet:last_activity_at_ms", "40");
-        const auto changedAt = co_await redis.hget(first, "updated_at_ms");
-        const std::array activity{
-            collector::CollectorLinkRecord::fromState({ .linkId = "one", .workerIndex = 3, .state = "stale", .targets = { { .id = "active", .lastActivityAtMs = 30 }, { .id = "quiet", .lastActivityAtMs = 20 }, { .id = "gone", .lastActivityAtMs = 30 } }, .lastActivityAtMs = 30 }, instance)
-        };
-        co_await CollectorStateProcessor::writeLinkSnapshots(redis, activity, "old", collector::LinkWrite::Retain);
-        require(co_await redis.hget(first, "last_activity_at_ms") == "0" && co_await redis.hget(first, "target:active:last_activity_at_ms") == "10", "foreign worker advanced link activity");
-        co_await CollectorStateProcessor::writeLinkSnapshots(redis, activity, "a", collector::LinkWrite::Retain);
-        require(co_await redis.hget(first, "last_activity_at_ms") == "30" && co_await redis.hget(first, "target:active:last_activity_at_ms") == "30" && co_await redis.hget(first, "target:quiet:last_activity_at_ms") == "40" && !(co_await redis.hget(first, "target:gone:last_activity_at_ms")), "heartbeat lost activity, moved it backwards or restored a removed target");
-        require(co_await redis.hget(first, "state") == "replaced" && co_await redis.hget(first, "updated_at_ms") == changedAt, "activity overwrote a state transition");
-
-        const auto route = keys::connectionKey("device");
-        (void)co_await redis.hset(route, "instance_id", instance, "worker_id", "3", "worker_instance_id", "a", "connection_id", "conn", "session_epoch", "7", "link_id", "one");
-        (void)co_await redis.pexpire(route, std::chrono::seconds(2));
-        const std::vector<std::tuple<std::string, std::string, std::uint64_t>> routes{
-            { "conn", "device", 7 },
-            { "conn", "device", 6 }
-        };
-        const auto renewed = co_await CollectorStateProcessor::renewRoutesBatch(redis, routes, 3, "a", instance);
-        const auto routeTtl = (co_await redis.pttl(route)).remaining();
-        require(renewed == std::vector<bool>{ true, false } && routeTtl && *routeTtl > std::chrono::seconds(10) && (co_await redis.zscore(keys::kConnectionDeadlinesKey, "device")).has_value(), "route renewal lost the deadline or confused current and stale epochs");
-
-        auto many = routes;
-        many.resize(256, { "conn", "absent", 7 });
-        many.emplace_back("conn", "device", 7);
-        const auto statuses = co_await CollectorStateProcessor::renewRoutesBatch(redis, many, 3, "a", instance);
-        require(statuses.size() == many.size() && statuses.front() && statuses.back() && std::count(statuses.begin(), statuses.end(), true) == 2, "route status order changed across renewal batches");
-
-        (void)co_await redis.pexpire(route, std::chrono::seconds(5));
-        const auto badKey = keys::connectionKey("bad");
-        (void)co_await redis.set(badKey, "not a route");
-        (void)co_await redis.pexpire(badKey, std::chrono::seconds(5));
-        auto invalid = routes;
-        invalid.emplace_back("conn", "bad", 7);
-        bool rejected = false;
-        try {
-            (void)co_await CollectorStateProcessor::renewRoutesBatch(redis, invalid, 3, "a", instance);
-        } catch (const ruvia::redis_error&) {
-            rejected = true;
-        }
-        const auto unchanged = (co_await redis.pttl(route)).remaining();
-        require(rejected && unchanged && *unchanged <= std::chrono::seconds(5), "malformed route partially extended its batch");
-    });
-}
-
-void testRuntimeProjectionRejectsRedisErrors() {
-    runRedisTest([](const ruvia::redis_executor& redis) -> ruvia::task<void> {
-        service::common::UuidV7State uuidState;
-        collector::RuntimeSnapshot snapshot;
-        const auto previous = co_await collector::config::project(redis, snapshot, uuidState);
-        snapshot.links.push_back({ .id = "new-link" });
-        for (const auto denied : { "-hset", "-set" }) {
-            co_await redis.command<void>("ACL", "SETUSER", "default", denied);
-            bool rejected = false;
-            try {
-                (void)co_await collector::config::project(redis, snapshot, uuidState);
-            } catch (const ruvia::redis_error& error) {
-                rejected = error.code() == ruvia::backend_error_code::command_failed;
-            }
-            co_await redis.command<void>("ACL", "SETUSER", "default", "+hset", "+set");
-            require(rejected && co_await collector::config::activeVersion(redis) == previous, "failed pipeline or active-version SET published a snapshot or reported success");
-        }
-    });
-}
-
-void testRuntimeProjectionRefreshesPreviousGrace() {
-    runRedisTest([](const ruvia::redis_executor& redis) -> ruvia::task<void> {
-        namespace config = collector::config;
-        namespace projection = service::message::projection;
-        service::common::UuidV7State uuidState;
-        collector::RuntimeSnapshot snapshot;
-        snapshot.links.push_back({ .id = "link", .targets = { { .id = "target", .port = 502 } } });
-        auto& device = snapshot.devices.emplace_back();
-        device.id = "device";
-        device.linkId = "link";
-        device.elements = { { .configKey = "point", .id = "point", .name = "first" }, { .configKey = "point", .id = "point", .name = "second" } };
-        snapshot.realtimeDevices.push_back({ .id = device.id, .points = { { "p1", "first", "V" }, { "p2", "second", "A" } } });
-        const auto previous = co_await collector::config::project(redis, snapshot, uuidState);
-        require(co_await collector::config::project(redis, snapshot, uuidState) == previous, "unchanged snapshot created a new version");
-        (void)co_await redis.zadd(projection::kRuntimeVersionsKey, 0, previous);
-        snapshot.links.front().name = "updated";
-        const auto current = co_await collector::config::project(redis, snapshot, uuidState);
-        const auto refreshed = co_await redis.zscore(projection::kRuntimeVersionsKey, previous);
-        require(current != previous && refreshed && *refreshed > 0 && co_await config::activeVersion(redis) == current, "runtime projection did not restart the previous snapshot grace window");
-        const auto loaded = co_await config::load(redis, previous, 0, 1);
-        require(loaded.links.size() == 1 && loaded.links.front().name.empty() && loaded.links.front().targets == snapshot.links.front().targets && loaded.devices == snapshot.devices, "previous snapshot lost its targets, devices or ordered element occurrences");
-        const auto pointsKey = projection::realtimeDevicePointsKey(previous, device.id);
-        const auto points = co_await redis.lrange(pointsKey, 0, -1);
-        require(points.size() == 2 && points[0] == service::message::realtime::encodePoint(snapshot.realtimeDevices.front().points[0]) && points[1] == service::message::realtime::encodePoint(snapshot.realtimeDevices.front().points[1]), "runtime projection reordered realtime points");
-        const auto expiry = service::infra::redis::deadlineScore(*refreshed) + config::kSnapshotGraceMilliseconds;
-        require(co_await config::eraseExpiredSnapshots(redis, expiry - 1) == expiry && co_await redis.exists(pointsKey), "previous snapshot disappeared before its grace deadline");
-        require(!(co_await config::eraseExpiredSnapshots(redis, expiry)), "an active-only projection scheduled another cleanup");
-        require(!(co_await redis.exists(pointsKey)) && !(co_await redis.exists(config::metadataKey(previous))) && !(co_await redis.zscore(projection::kRuntimeVersionsKey, previous)) && co_await redis.exists(config::metadataKey(current)), "snapshot cleanup removed the active version or left stale keys");
-        bool retired = false;
-        try {
-            (void)co_await config::load(redis, previous, 0, 1);
-        } catch (const std::runtime_error&) {
-            retired = true;
-        }
-        require(retired, "retired snapshot silently loaded as an empty configuration");
-        (void)co_await redis.hdel(config::elementKey(current, device.id, "point"), "1:name");
-        bool rejected = false;
-        try {
-            (void)co_await config::load(redis, current, 0, 1);
-        } catch (const std::runtime_error&) {
-            rejected = true;
-        }
-        require(rejected, "runtime snapshot accepted a missing field in an ordered element");
-    });
+    require(rejected && store.current() == before && !original->devices.front().elements.front().writable, "bad candidate replaced a working snapshot or mutated an active reader");
 }
 
 void testRuntimeClientAssignment() {
-    runRedisTest([](const ruvia::redis_executor& redis) -> ruvia::task<void> {
-        service::common::UuidV7State uuidState;
-        collector::RuntimeSnapshot source;
-        source.links.push_back({ .id = "client", .mode = "TCP Client" });
-        for (int i = 0; i < 64; ++i) {
-            const auto target = std::to_string(i);
-            source.links.front().targets.push_back({ .id = target, .port = 502, .status = "enabled" });
-            for (const auto suffix : { "-b", "-a" }) {
-                source.devices.push_back({ .id = target + suffix, .linkId = "client", .linkMode = "TCP Client", .targetId = target, .elements = { { .id = "value", .name = target } } });
-            }
+    CollectorTestWorker fixture;
+    asio::ip::tcp::acceptor endpoint(fixture.io, { asio::ip::address_v4::loopback(), 0 });
+    collector::RuntimeSnapshot source;
+    source.links.push_back({ .id = "client", .mode = "TCP Client", .protocol = "Modbus", .status = "enabled" });
+    for (int i = 0; i < 64; ++i) {
+        const auto target = std::to_string(i);
+        source.links.front().targets.push_back({ .id = target, .ip = "127.0.0.1", .port = endpoint.local_endpoint().port(), .status = "enabled" });
+        for (const auto suffix : { "-b", "-a" }) {
+            source.devices.push_back({ .id = target + suffix, .linkId = "client", .linkMode = "TCP Client", .targetId = target, .protocol = "Modbus", .elements = { { .id = "value", .name = target } } });
         }
-        source.links.push_back({ .id = "server", .mode = "TCP Server" });
-        source.devices.push_back({ .id = "passive", .linkId = "server", .linkMode = "TCP Server" });
-        const auto version = co_await collector::config::project(redis, source, uuidState);
-        std::set<std::string> owners;
-        for (std::size_t worker = 0; worker < 4; ++worker) {
-            const auto local = co_await collector::config::load(redis, version, worker, 4);
-            require(local.findLink("server") && local.findDevice("passive"), "passive devices no longer follow the accepting Worker");
-            const auto* client = local.findLink("client");
-            require(client && !client->targets.empty() && local.devices.size() == 2 * client->targets.size() + 1, "active gateway assignment lost devices or replicated unrelated models");
-            for (const auto& target : client->targets) {
-                require(owners.insert(target.id).second, "multiple Workers were assigned the same gateway");
-                const auto* first = local.findDevice(target.id + "-b");
-                const auto* second = local.findDevice(target.id + "-a");
-                require(first && second && first + 1 == second && first->elements.size() == 1 && first->elements.front().name == target.id, "target devices were separated, reordered or mapped to the wrong point");
-            }
+    }
+    source.links.push_back({ .id = "server", .mode = "TCP Server", .protocol = "Modbus" });
+    source.devices.push_back({ .id = "passive", .linkId = "server", .linkMode = "TCP Server" });
+    collector::SnapshotStore store(4);
+    store.publish(source);
+    const auto previous = store.current();
+    source.links.front().targets.resize(1);
+    source.devices.erase(source.devices.begin() + 2, source.devices.end() - 1);
+    store.publish(std::move(source));
+    const auto reduced = store.current();
+    const auto plan = collector::ProtocolEngine(sessionFactories()).planReconcile(*previous, *reduced);
+    std::set<std::string> owners;
+    std::size_t retained = 0;
+    service::common::UuidV7State uuid;
+    for (std::size_t i = 0; i < 4; ++i) {
+        const auto local = store.subscribe(i, {}, {});
+        require(local == reduced && local->findDevice("passive"), "passive device not available on accepting Worker");
+        collector::TcpTransport tcp(uuid, fixture.io, fixture.scheduler.borrowTcpDeadlines(), i, 4, {}, {}, {}, {});
+        tcp.reload(*previous);
+        const auto before = tcp.linkState("client");
+        require(before.has_value(), "active link missing");
+        for (const auto& target : before->targets) {
+            require(owners.insert(target.id).second, "multiple Workers opened the same gateway");
+            std::vector<std::string> devices;
+            previous->visitDevices("client", target.id, [&](const auto& device) {
+                require(device.elements.front().name == target.id, "wrong point directory");
+                devices.push_back(device.id);
+            });
+            require(devices == std::vector<std::string>{ target.id + "-b", target.id + "-a" }, "a gateway's devices were split or reordered");
         }
-        require(owners.size() == source.links.front().targets.size(), "a gateway was never assigned");
-
-        source.links.resize(1);
-        source.links.front().targets.resize(1);
-        source.devices.resize(2);
-        const auto reduced = co_await collector::config::project(redis, source, uuidState);
-        std::size_t assigned = 0;
-        for (std::size_t worker = 0; worker < 4; ++worker) {
-            const auto local = co_await collector::config::load(redis, reduced, worker, 4);
-            if (local.links.empty()) {
-                require(local.devices.empty(), "unassigned Worker retained the removed gateway's devices");
-            } else {
-                ++assigned;
-                require(local.links == source.links && local.devices.size() == 2, "a single gateway was split after reload");
-            }
-        }
-        require(assigned == 1, "a single gateway must have one initiator after reload");
-        const auto directory = std::string(service::message::projection::kRuntimeVersionPrefix) + reduced + ":devices";
-        (void)co_await redis.command<void>("LSET", directory, "2", "another-target");
-        bool rejected = false;
-        try {
-            (void)co_await collector::config::load(redis, reduced, 0, 1);
-        } catch (const std::runtime_error&) {
-            rejected = true;
-        }
-        require(rejected, "a corrupt directory bound a device to the wrong gateway");
-    });
+        tcp.reconcile(*local, plan);
+        const auto after = tcp.linkState("client");
+        require(after && std::ranges::all_of(after->targets, [](const auto& t) {
+                    return t.id == "0";
+                }),
+                "reload retained a removed target");
+        retained += after->targets.size();
+        tcp.stop();
+        store.unsubscribe(i);
+    }
+    require(owners.size() == 64 && retained == 1, "gateway initiators missing or duplicated after reload");
+    endpoint.close();
+    fixture.stop();
 }
 
 void testRuntimeElementOrderingContract() {
@@ -3159,32 +2885,6 @@ void testRuntimeElementOrderingContract() {
 }
 
 void testRealtimeProjectionContract() {
-    const auto scopedKeys = [](std::size_t worker, std::string_view instance) {
-        return std::vector<std::string>{
-            service::message::commandStream(worker, true, instance),
-            service::message::commandStream(worker, false, instance),
-            service::message::controlStream(worker, instance),
-            service::message::deadLetterStream(worker, instance),
-            service::message::worker_metrics::snapshotId(worker, instance),
-            service::edge::dispatch::stream(worker, instance)
-        };
-    };
-    const auto keys = scopedKeys(2, "process-a");
-    const std::vector<std::string> expected{
-        "iot:channel:command:worker:process-a:2:high",
-        "iot:channel:command:worker:process-a:2:normal",
-        "iot:channel:control:worker:process-a:2",
-        "iot:channel:dead-letter:worker:process-a:2",
-        "process-a:worker:2",
-        "iot:v2:edge:dispatch:process-a:2"
-    };
-    require(keys == expected, "explicit process identity changed persisted message keys");
-    const auto otherWorker = scopedKeys(3, "process-a");
-    const auto otherProcess = scopedKeys(2, "process-b");
-    for (std::size_t index = 0; index < keys.size(); ++index) {
-        require(keys[index] != otherWorker[index] && keys[index] != otherProcess[index], "message key collided across Worker or process identity");
-    }
-    require(service::message::wake::channel(service::message::RedisChannelScope(3), service::message::wake::kFreshness) == "iot:db:3:wake:freshness" && service::message::wake::channel(service::message::RedisChannelScope(3), service::message::wake::kFreshness) != service::message::wake::channel(service::message::RedisChannelScope(4), service::message::wake::kFreshness), "wake channel lost Redis DB isolation");
     collector::RuntimeSnapshot original;
     collector::RealtimeDeviceDefinition device;
     device.id = "019fd9f6-4bd5-7ec3-80ff-0ba381987024";
@@ -3193,17 +2893,15 @@ void testRealtimeProjectionContract() {
     device.points.push_back({ "AI1", "模拟量输入1", "mA" });
     original.realtimeDevices.push_back(device);
 
-    const auto packed = service::message::realtime::encodePoint(
-        original.realtimeDevices.front().points.front()
-    );
-    const auto decoded = service::message::realtime::decodePoint(packed);
-    require(decoded.has_value() && decoded->id == "AI1" && decoded->name == "模拟量输入1" && decoded->unit == "mA", "realtime point projection encoding changed");
-    require(!service::message::realtime::decodePoint("broken").has_value(), "malformed realtime point projection was accepted");
-    require(service::message::projection::realtimeDeviceKey("version-1", device.id) == "iot:config:runtime:version-1:realtime-device:" + device.id, "realtime device projection key changed");
-
-    auto renamed = original;
-    renamed.realtimeDevices.front().name = "远程IO-更新";
-    require(service::collector::config::signature(original) != service::collector::config::signature(renamed), "runtime signature ignored realtime metadata changes");
+    collector::SnapshotStore store(1);
+    store.publish(original);
+    const auto reader = store.realtimeDevice(device.id);
+    original.realtimeDevices.front().name = "远程IO-更新";
+    store.publish(std::move(original));
+    const auto updated = store.realtimeDevice(device.id);
+    require(reader && reader->name == device.name && reader->points == device.points && updated && updated->name == "远程IO-更新", "realtime directory mixed configuration generations");
+    store.publish({});
+    require(!store.realtimeDevice(device.id) && reader->points.front().unit == "mA", "retired realtime point disappeared from an active query or remained in new queries");
 }
 
 void testBooleanPointValueContract() {
@@ -3233,42 +2931,6 @@ void testEdgeSessionOwnership() {
     require(service::edge::session_state::value(22, 1, "01970000-1234-7000-8000-000000000124") != encoded, "edge sessions collide between process incarnations");
     require(!service::edge::session_state::parse("22").has_value(), "incomplete routing identity was accepted");
     require(!service::edge::session_state::parse("22|1|bad-instance").has_value(), "invalid owner instance was accepted");
-}
-
-void testEventPublicationNotifiesConsumers() {
-    runRedisTest([](const ruvia::redis_executor& redis) -> ruvia::task<void> {
-        const auto stream = service::message::access::stream::event();
-        const auto inputChannel = service::message::consumer::inputChannel(kChannels, stream);
-        auto input = redis.subscription();
-        co_await subscribeConfirmed(input, inputChannel);
-        const auto publish = [&redis](std::string_view payload) {
-            return service::message::access::stream::encodeEventPublication(kChannels, "event-atomic", "telemetry", "device-atomic", "CODE", 1234, payload, [&redis](const auto& keys, const auto& args) {
-                return redis.eval_script(service::messaging::stream::publishEventScript(), keys, args);
-            });
-        };
-        constexpr std::string_view data{ R"({"source":"telemetry","raw":"a\u0000b"})" };
-        const auto published = co_await publish(data);
-        require(published.is_string(), "event publication did not persist its entry");
-        const auto id = published.string();
-        co_await expectPubSub(input, inputChannel, id);
-        co_await service::infra::redis::ensureGroup(redis, stream, "event-delivery");
-        const ruvia::redis_stream_read_view reads[]{ { .stream_ = stream, .id_ = ">" } };
-        const auto batches = co_await redis.xread_group("event-delivery", "receiver", reads, { .count_ = 1 });
-        require(batches && batches->size() == 1 && batches->front().entries().size() == 1, "notified event was not readable by its consumer");
-        const auto& event = batches->front().entries().front();
-        const auto fieldValue = [&event](std::string_view name) -> std::string_view {
-            const auto fields = event.fields();
-            const auto match = std::ranges::find_if(fields, [name](const auto& field) {
-                return field.key() == name;
-            });
-            return match == fields.end() ? std::string_view{} : match->value();
-        };
-        require(event.id() == id && fieldValue("event_id") == "event-atomic" && fieldValue("device_id") == "device-atomic" && fieldValue("data_json") == data, "persisted event identity or JSON changed before delivery");
-        (void)co_await publish(data);
-        (void)co_await redis.publish(inputChannel, "event-barrier");
-        co_await expectPubSub(input, inputChannel, "event-barrier");
-        require(redisInteger(co_await redisCommand(redis, { "XLEN", stream })) == 1, "idempotent replay duplicated an event");
-    });
 }
 
 void testDecimalSigns() {
@@ -3373,10 +3035,9 @@ void testPacketLog() {
         packetLog::write(packetLog::Level::Info, "OTHER_WORKER", context);
     }).join();
 
-    runRedisTest([](const ruvia::redis_executor& redis) -> ruvia::task<void> {
+    {
         const service::common::WorkerIdentity identity{ "instance", 5, 6, kChannels };
-        service::common::UuidV7State uuid;
-        const std::string worker = "diagnostic-worker";
+        collector::Directory directory(6);
         collector::RuntimeSnapshot snapshot;
         snapshot.links.push_back({ .id = "diagnostic-link", .mode = "TCP Server", .protocol = "Modbus" });
         collector::ProtocolEngine engine(sessionFactories());
@@ -3385,15 +3046,16 @@ void testPacketLog() {
         collector::ProtocolConnectionInfo info{ .connectionId = "diagnostic-connection", .linkId = "diagnostic-link", .remoteAddress = "127.0.0.1:1502", .sessionEpoch = 19 };
         connections.opened(info);
         require(connections.activate(info), "diagnostic connection did not activate");
-        collector::RouteRegistry routes(redis, uuid, identity, worker, connections, [](std::string_view, std::string) {
+        directory.registerWorker(identity.index, {}, [](std::string_view) {
             throw std::runtime_error("diagnostic route unexpectedly closed the connection");
         });
+        collector::RouteRegistry routes(directory, identity, connections);
         collector::CollectorPacketProcessor packets(identity.index, engine, connections, routes.index());
         require(packets.captureBytes(), "collector packet service did not honor the active debug level");
         auto first = collector::ProtocolAction{ .kind = collector::ProtocolActionKind::BindDevice, .connectionId = info.connectionId, .deviceId = "device-a", .deviceCode = "UNIT-Z" };
         const collector::ProtocolAction second{ .kind = collector::ProtocolActionKind::BindDevice, .connectionId = info.connectionId, .deviceId = "device-b", .deviceCode = "UNIT-B" };
-        require(co_await routes.bind(second, info.sessionEpoch), "second diagnostic device failed to register");
-        require(co_await routes.bind(first, info.sessionEpoch), "first diagnostic device failed to register");
+        require(routes.bind(second, info.sessionEpoch), "second diagnostic device failed to register");
+        require(routes.bind(first, info.sessionEpoch), "first diagnostic device failed to register");
         collector::IngressPacket ingress{ .messageId = "diagnostic-packet", .linkId = info.linkId, .connectionId = info.connectionId, .remoteAddress = info.remoteAddress, .sessionEpoch = info.sessionEpoch, .payload = { 0xAB, 0xCD } };
         packets.ingressReceived(ingress);
         packets.ingressDropped(ingress);
@@ -3412,30 +3074,27 @@ void testPacketLog() {
         connections.opened(info);
         require(!routes.index().bindings(info.connectionId, ingress.sessionEpoch) && !routes.index().bindings(info.connectionId, info.sessionEpoch), "old bindings leaked across the session transition");
         first.deviceCode = "UNIT-NEW";
-        require(co_await routes.bind(first, info.sessionEpoch), "refreshed diagnostic route failed to bind");
+        require(routes.bind(first, info.sessionEpoch), "refreshed diagnostic route failed to bind");
         packets.deviceBound(first);
         const collector::ProtocolSessionRefresh refresh{ .connectionId = info.connectionId, .startedActions = { first }, .retiredEpoch = retiredEpoch, .sessionEpoch = info.sessionEpoch };
-        co_await routes.refresh(refresh);
-        require(!(co_await routes.bind(second, ingress.sessionEpoch)), "a late action registered an old device in the new session");
-        co_await routes.disconnect(info.connectionId, ingress.sessionEpoch);
+        routes.refresh(refresh);
+        require(!routes.bind(second, ingress.sessionEpoch), "a late action registered an old device in the new session");
+        routes.disconnect(info.connectionId, ingress.sessionEpoch);
         packets.ingressRejected(ingress);
         ingress.sessionEpoch = info.sessionEpoch;
         ingress.remoteAddress = info.remoteAddress;
         packets.ingressFailed(ingress, "diagnostic_error");
         packets.deadlineUnresolved(info.connectionId);
 
-        const auto key = service::message::collector::connectionKey(first.deviceId);
-        const auto removed = service::message::collector::connectionKey(second.deviceId);
-        require(redisInteger(co_await redisCommand(redis, { "EXISTS", removed })) == 0, "refresh did not release the removed ID");
-        (void)co_await redisCommand(redis, { "PEXPIRE", key, "2000" });
-        co_await routes.renew();
-        require(redisInteger(co_await redisCommand(redis, { "PTTL", key })) > 10000 && co_await redis.hget(key, "device_code") == first.deviceCode, "renewal lost the device ID or replaced the current code");
-        co_await routes.disconnect(info.connectionId, info.sessionEpoch);
-        require(redisInteger(co_await redisCommand(redis, { "EXISTS", key })) == 0 && !routes.index().bindings(info.connectionId, info.sessionEpoch), "disconnect did not remove the current device by ID");
+        const auto port = directory.port();
+        require(!port.connected(second.deviceId), "refresh did not release the removed ID");
+        require(port.connected(first.deviceId) && routes.index().deviceCodes(info.connectionId, info.sessionEpoch) == first.deviceCode, "refresh lost the current device ID or code");
+        routes.disconnect(info.connectionId, info.sessionEpoch);
+        require(!port.connected(first.deviceId) && !routes.index().bindings(info.connectionId, info.sessionEpoch), "disconnect did not remove the current device by ID");
         packetLog::shutdown();
         require(!packetLog::enabled(packetLog::Level::Error), "packet log stayed enabled after shutdown");
         require(!packets.captureBytes(), "collector diagnostics stayed enabled after logging shutdown");
-    });
+    }
 
     std::string content;
     std::size_t files = 0;
@@ -3511,7 +3170,10 @@ void testRuntimeReconcile() {
     debugUpdate.devices.front().debugEnabled = true;
     const auto debugPlan = collector::ProtocolEngine(sessionFactories()).planReconcile(previous, debugUpdate);
     require(debugPlan.affectedLinks.empty() && debugPlan.refreshClientSessions.empty() && debugPlan.restartLinks.empty() && debugPlan.restartClientTargets.empty(), "debug switches restarted live protocol sessions");
-    require(collector::config::signature(previous) != collector::config::signature(debugUpdate), "debug switches were omitted from configuration publication");
+    collector::SnapshotStore store(1);
+    store.publish(previous);
+    store.publish(debugUpdate);
+    require(store.current()->isDebugLink("client-link"), "debug switches were omitted from configuration publication");
 
     auto deviceUpdate = previous;
     deviceUpdate.devices.front().readInterval = 10;
@@ -3724,7 +3386,7 @@ void testTcpServerListenersAreWorkerLocal() {
 
     const auto firstState = firstWorker.linkState("server-link");
     const auto secondState = secondWorker.linkState("server-link");
-    require(firstState && secondState && firstState->workerIndex == 0 && secondState->workerIndex == 1 && firstState->state == "listening" && secondState->state == "listening", "both Collector Workers must establish local TCP listeners");
+    require(firstState && secondState && firstState->workerIndex == 0 && secondState->workerIndex == 1 && firstState->state == "listening" && secondState->state == "listening", "both Workers must establish local TCP listeners");
 
     std::vector<std::shared_ptr<asio::ip::tcp::socket>> clients;
     for (std::size_t index = 0; index < 8; ++index) {
@@ -3735,11 +3397,11 @@ void testTcpServerListenersAreWorkerLocal() {
         clients.push_back(std::move(client));
     }
     io.run_for(std::chrono::milliseconds(250));
-    require(!acceptedWorkers.empty(), "no Collector Worker accepted a connection on its local listener");
+    require(!acceptedWorkers.empty(), "no Worker accepted a connection on its local listener");
     require(std::ranges::all_of(acceptedWorkers, [](std::size_t worker) {
                 return worker == 0 || worker == 1;
             }),
-            "a TCP connection was handled by a foreign Collector Worker");
+            "a TCP connection was handled by a foreign Worker");
     for (const auto& client : clients) {
         std::error_code error;
         client->close(error);
@@ -3960,90 +3622,30 @@ void testTcpCloseDuringPendingWrite() {
     fixture.stop();
 }
 
-void testAtomicPendingCommandDispatch() {
-    service::message::ProtocolTask first;
-    first.messageId = "019f91c9-4087-7e6c-88c0-c431b0dc15d8";
-    first.deviceId = "019f91bf-6f83-7491-8a53-cd4fde034b72";
-    first.deviceCode = "D1";
-    first.protocol = "Modbus";
-    first.createdAtMs = 1000;
-    auto second = first;
-    second.messageId = "019f91c9-4087-7e6c-88c0-c431b0dc15d9";
-
-    std::vector<service::command::PendingDispatch> dispatches;
-    dispatches.push_back({ .task = first, .streamFields = { { "message_id", first.messageId }, { "device_id", first.deviceId } } });
-    dispatches.push_back({ .task = second, .streamFields = { { "message_id", second.messageId }, { "device_id", second.deviceId } } });
-
-    runRedisTest([&dispatches](const ruvia::redis_executor& redis) -> ruvia::task<void> {
-        constexpr std::string_view queue = "test:pending-command-queue";
-        (void)co_await redisCommand(redis, { "XADD", queue, "1-0", "message_id", "previously-accepted" });
-        require(!(co_await service::command::CommandDispatcher::enqueue(redis, kChannels, queue, service::command::PendingQueueKind::Stream, dispatches, 2)) && redisInteger(co_await redisCommand(redis, { "XLEN", queue })) == 1, "capacity rejection partially enqueued a command batch");
-        require(co_await service::command::CommandDispatcher::enqueue(redis, kChannels, queue, service::command::PendingQueueKind::Stream, dispatches, 3), "batch within capacity was rejected");
-        const auto accepted = co_await redisCommand(redis, { "XRANGE", queue, "-", "+" });
-        require(accepted.array().size() == 3 && accepted.array()[0].array()[0].string() == "1-0" && accepted.array()[0].array()[1].array()[1].string() == "previously-accepted" && accepted.array()[1].array()[1].array()[1].string() == dispatches[0].task.messageId && accepted.array()[2].array()[1].array()[1].string() == dispatches[1].task.messageId, "enqueue trimmed accepted commands or changed batch ordering");
-        require(!(co_await service::command::CommandDispatcher::enqueue(redis, kChannels, queue, service::command::PendingQueueKind::Stream, dispatches, 3)) && redisInteger(co_await redisCommand(redis, { "XLEN", queue })) == 3, "full queue accepted or trimmed another command batch");
-
-        constexpr std::string_view edgeQueue = "test:pending-edge-command-queue";
-        dispatches[0].listPayload.assign("\x01\0\x02", 3);
-        dispatches[1].listPayload.assign("\x03\0\x04", 3);
-        require(!(co_await service::command::CommandDispatcher::enqueue(redis, kChannels, edgeQueue, service::command::PendingQueueKind::List, dispatches, 1)) && redisInteger(co_await redisCommand(redis, { "LLEN", edgeQueue })) == 0, "edge capacity rejection partially enqueued a command batch");
-        require(co_await service::command::CommandDispatcher::enqueue(redis, kChannels, edgeQueue, service::command::PendingQueueKind::List, dispatches, 2), "edge command batch within capacity was rejected");
-        const auto edgeAccepted = co_await redisCommand(redis, { "LRANGE", edgeQueue, "0", "-1" });
-        require(edgeAccepted.array().size() == 2 && edgeAccepted.array()[0].string() == dispatches[0].listPayload && edgeAccepted.array()[1].string() == dispatches[1].listPayload, "edge command queue corrupted binary payloads or changed batch ordering");
-    });
-}
-
 void testClaimedCommandDispatch() {
     runRedisTest([](const ruvia::redis_executor& redis) -> ruvia::task<void> {
-        constexpr std::string_view exhausted = "test:dispatch:ambiguous";
-        constexpr std::string_view stream = "test:dispatch:collector";
         constexpr std::string_view edge = "test:dispatch:edge";
         constexpr std::string_view full = "test:dispatch:full";
-        // The first XADD can consume the last possible ID. The next one fails inside the
-        // same script, after Redis has already applied (and cannot roll back) the first.
-        (void)co_await redisCommand(redis, { "XADD", exhausted, "18446744073709551615-18446744073709551614", "id", "seed" });
-        (void)co_await redisCommand(redis, { "XADD", stream, "1-0", "id", "seed" });
+        constexpr std::string_view broken = "test:dispatch:broken";
         (void)co_await redisCommand(redis, { "RPUSH", edge, "seed" });
         (void)co_await redisCommand(redis, { "RPUSH", full, "seed" });
+        (void)co_await redisCommand(redis, { "SET", broken, "wrong type" });
 
         std::vector<service::command::persistence::ClaimedCommand> claimed;
-        const auto add = [&](std::string_view id, std::string_view queue, std::int32_t maximum, std::string_view payload, std::string_view node = {}) {
-            claimed.emplace_back().set<"id">(id).set<"queue_key">(queue).set<"queue_kind">(node.empty() ? "stream" : "list").set<"max_length">(maximum).set<"payload">(payload).set<"node_id">(node);
+        const auto add = [&](std::string_view id, std::string_view queue, std::int32_t maximum, std::string_view payload, std::string_view node) {
+            claimed.emplace_back().set<"id">(id).set<"queue_key">(queue).set<"queue_kind">("list").set<"max_length">(maximum).set<"payload">(payload).set<"node_id">(node);
         };
-        add("ambiguous-first", exhausted, 3, R"(["id","first"])");
-        add("collector-first", stream, 2, R"(["id","first"])");
         add("edge-first", edge, 3, R"(["410042"])", "node-a");
-        add("bad-fields", stream, 2, R"(["unpaired"])");
         add("bad-hex", edge, 3, R"(["ZZ"])", "node-a");
-        add("ambiguous-second", exhausted, 3, R"(["id","second"])");
-        add("collector-overflow", stream, 2, R"(["id","overflow"])");
         add("edge-second", edge, 3, R"(["43"])", "node-a");
         add("edge-overflow", edge, 3, R"(["44"])", "node-a");
-        add("collector-second", stream, 4, R"(["id","second","extra","field"])");
-        add("wrong-type", stream, 4, R"(["45"])", "node-b");
-        add("collector-third", stream, 5, R"(["id","third"])");
-        add("collector-lower-limit", stream, 4, R"(["id","late"])");
+        add("wrong-type", broken, 4, R"(["45"])", "node-b");
         add("edge-third", edge, 5, R"(["46"])", "node-a");
         add("full-node", full, 1, R"(["47"])", "node-c");
 
-        const auto result = co_await service::command::detail::deliverClaimedCommands(redis, kChannels, claimed);
-        constexpr std::string_view expected[]{
-            "UNKNOWN",
-            "AWAITING_RESULT",
-            "AWAITING_RESULT",
-            "UNKNOWN",
-            "UNKNOWN",
-            "UNKNOWN",
-            "REJECTED",
-            "AWAITING_RESULT",
-            "REJECTED",
-            "AWAITING_RESULT",
-            "UNKNOWN",
-            "AWAITING_RESULT",
-            "REJECTED",
-            "AWAITING_RESULT",
-            "REJECTED"
-        };
+        collector::Commands commands(1);
+        const auto result = co_await service::command::detail::deliverClaimedCommands(redis, commands, "instance", claimed);
+        constexpr std::string_view expected[]{ "AWAITING_RESULT", "UNKNOWN", "AWAITING_RESULT", "REJECTED", "UNKNOWN", "AWAITING_RESULT", "REJECTED" };
         require(result.outcomes.size() == std::size(expected), "claimed commands lost a settlement");
         for (std::size_t index = 0; index < result.outcomes.size(); ++index) {
             const auto& outcome = result.outcomes[index];
@@ -4051,10 +3653,6 @@ void testClaimedCommandDispatch() {
             require((outcome.failure == "queue_capacity_exceeded") == (outcome.status == "REJECTED") && outcome.failure.empty() == (outcome.status == "AWAITING_RESULT"), "a failed enqueue was confused with a confirmed capacity rejection");
         }
         require(result.wakeNodes.size() == 1 && result.wakeNodes.front() == "node-a", "a node was woken twice or without an accepted command");
-        const auto ambiguous = co_await redisCommand(redis, { "XRANGE", exhausted, "-", "+" });
-        require(ambiguous.array().size() == 2 && ambiguous.array()[1].array()[1].array()[1].string() == "first", "ambiguous batch lost the already-applied prefix");
-        const auto ordered = co_await redisCommand(redis, { "XRANGE", stream, "-", "+" });
-        require(ordered.array().size() == 4 && ordered.array()[0].array()[1].array()[1].string() == "seed" && ordered.array()[1].array()[1].array()[1].string() == "first" && ordered.array()[2].array()[1].array()[1].string() == "second" && ordered.array()[2].array()[1].array().size() == 4 && ordered.array()[2].array()[1].array()[3].string() == "field" && ordered.array()[3].array()[1].array()[1].string() == "third", "a queue limit change reordered or trimmed collector commands");
         const auto binary = co_await redisCommand(redis, { "LRANGE", edge, "0", "-1" });
         require(binary.array().size() == 4 && binary.array()[0].string() == "seed" && binary.array()[1].string() == std::string_view("A\0B", 3) && binary.array()[2].string() == "C" && binary.array()[3].string() == "F", "edge commands were corrupted or partially admitted out of order");
     });
@@ -4128,7 +3726,7 @@ int main() {
         run("TCP Client target reconcile", testTcpClientTargetReconcile);
         run("TCP Client pending connect", testTcpClientPendingConnect);
         run("TCP close during pending write", testTcpCloseDuringPendingWrite);
-        run("station scope and instance identity", testStationScopeAndInstanceIdentity);
+        run("station scope", testStationScope);
         run("sl651 observation replay", testSl651ObservationReplay);
         run("sl651 minute boundary", testSl651MinuteBoundary);
         run("sl651", testSl651);
@@ -4156,21 +3754,14 @@ int main() {
         run("collector connection generations", testConnectionGenerations);
         run("collector runtime", testCollectorRuntime);
         run("runtime writable contract", testRuntimeWritableContract);
-        run("atomic stream finalization contract", testAtomicStreamFinalizationContract);
-        run("command transmission reservation", testTransmissionReservation);
-        run("collector heartbeat batches", testCollectorHeartbeatBatches);
-        run("runtime projection Redis errors", testRuntimeProjectionRejectsRedisErrors);
-        run("runtime projection previous grace", testRuntimeProjectionRefreshesPreviousGrace);
         run("runtime client assignment", testRuntimeClientAssignment);
         run("runtime element ordering contract", testRuntimeElementOrderingContract);
         run("realtime projection contract", testRealtimeProjectionContract);
         run("BOOL point value contract", testBooleanPointValueContract);
         run("freshness deadline wait", testFreshnessDeadlineWait);
         run("edge session ownership", testEdgeSessionOwnership);
-        run("atomic event publication notifications", testEventPublicationNotifiesConsumers);
         run("decimal signs", testDecimalSigns);
         run("command value decimal parsing", testCommandValueDecimalParsing);
-        run("atomic pending command dispatch", testAtomicPendingCommandDispatch);
         run("claimed command dispatch", testClaimedCommandDispatch);
         run("packet log", testPacketLog);
         std::cout << "collector protocol tests passed\n";

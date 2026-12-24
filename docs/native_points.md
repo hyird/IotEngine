@@ -97,7 +97,7 @@ Modbus、S7、SL651、MC、FINS、DLT645、MQTT、外部 IO 沿用原有的分�
 |SL651 函数|Collector 仅在要素上保留 code/dir，Edge 单独带 name|共享模型同时保留函数 code/name/dir（包括空函数），并给要素保留所属函数；响应要素使用 `response:` 键，只有 DOWN 普通要素可写。`sl651/sl651.protocol.h` 的响应选择和完整函数控制依赖这些信息。|
 |SL651 位置与编码|相同值，排序后分发|保留 `GUIDE/0`、length/digits `0/0`、guide/encoding 和 response 标志；OFFSET 从包含流水号/时间的重组体零基偏移计算，不改 `edge.proto` 位置字段。|
 |元素与函数顺序|Collector 地址排序、Edge ID 排序；Redis Set 再按 ID 排序|按配置数组顺序保存；SL651 先按 funcs 顺序，再普通 elements、responseElements 各自顺序。工业轮询和 SL651 解码依次消费向量，完整函数元数据不能丢失；Modbus/S7 自己的采集分组仍按协议地址合并，不把展示顺序当作线协议读取地址。|
-|同 pointId 跨 SL651 函数|Edge 保留各函数项，Collector 同名 Hash 覆盖；命令首个 UP 项可能遮挡 DOWN|原生运行定义保留每个 occurrence，现有 element Hash 的字段按全局数组 ordinal 限定；读取只 HMGET 当前 ordinal 的字段，不扫描/复用其他函数。外部 pointId、`element:` / `response:` configKey 和 Redis key 字符串不变。|
+|同 pointId 跨 SL651 函数|Edge 保留各函数项，Collector 同名 Hash 覆盖；命令首个 UP 项可能遮挡 DOWN|原生运行定义按配置顺序保留每个 occurrence，不合并不同函数的同名点。外部 pointId 和 `element:` / `response:` configKey 不变。|
 |边缘命令准备|另有第三份 JSON 展开：S7 BOOL、SL651 length=1、DLT645 digits=0，可写文本和快读范围另行解释|在既有授权与已应用配置检查之后，直接复用同一 configuration 投影及快读参数，不让命令验证与实际下发定义分叉。|
 |读取/上报与快读|Collector 整数、Edge ceil；快读仅 Edge 钳制|API 本就要求整数读取间隔，缺省 300；共享投影不再 ceil 非法小数。快读统一保留原 Edge duration `[0,3600]`、interval `[1,3600]`，缺省 `60/1`；Collector 的 Modbus、S7、MC、FINS、DLT645 共用 `scheduling.protocol.h::FastReadWindow`（见下文“协议配置的基础设置”）。`io_interval_ms=0` 和已有兼容调度注释不变。|
 |在线超时与存储|重复解析；存储仅服务端使用|online_timeout 仍为整数、缺省 300，不做 ceil；storagePolicy 缺省 `report`，保持 `report/change`；storageIntervalSeconds 缺省 0（不限），只在平台入库生效，不向固件消息注入新字段。|
@@ -128,7 +128,7 @@ SL651 的普通要素和应答要素使用同一个 `position` 配置字段：`p
 
 ### 存储间隔
 
-存储间隔只影响 `telemetry_frame` 超表。一次采集一行，包含本次测点和原始报文。最新值、在线状态、派生值计算、告警与 SSE 仍处理每个有效实时样本。存储判定由设备归属的 Service Worker 完成：
+存储间隔只影响 `telemetry_frame` 超表。一次采集一行，包含本次测点和原始报文。最新值、在线状态、派生值计算、告警与 SSE 仍处理每个有效实时样本。存储判定由接入 Worker 上的 Collector 完成：
 
 - 存储流：同一设备的主协议样本、附加 ExternalIO 方案样本（按样本模型 ID 区分）与平台单独生成的派生值样本（`source=derived`）各自独立计数。附加 ExternalIO 使用方案自己的存储策略与存储间隔。`telemetry_state.anchors` 保存每个流最近一次落库的观测时间。
 - 候选：`report` 的每个样本；`change` 只有任一点位与前一观测不同的样本。候选在间隔为 0、该流尚无锚点，或观测时间不早于“锚点 + 间隔”时落库，并把锚点推进到该观测时间；`change` 必须同时满足“有变化”与“间隔已到”。
@@ -155,9 +155,9 @@ Live View 按 pointId 聚合，位置取首次出现，配置元数据按函数�
 
 Edge 配置 SHA 由投影统一后的默认值、按 link/id 排列的设备、按配置数组排列的函数/点位及跟随设备输出的元素共同决定。SHA 算法、Protobuf 字段号、确定性序列化和 revision 参与计算的规则不变。相同 revision 和相同投影的重放字节/SHA 必须一致；不同 revision 的 SHA 不能当作纯配置内容哈希比较。
 
-Collector 版本化 Redis 快照中，`:devices` 按原顺序保存设备 ID、主动连接链路 ID、目标 ID 三元组；被动接入的后两项为空。主动连接按链路和目标分配给单个 Collector，不在目录中固化 Worker 编号。`:elements` 保留原顺序，同一 element Hash 的字段带 occurrence ordinal 前缀（例如 `0:id`、`3:function_code`）。格式标识 `routed-device-model-occurrences-v2` 参与内容签名，启动时重建旧格式快照，相同内容后续去重。
+Collector 和实时查询共享进程内不可变配置。主动连接按链路和目标分配给单个 Collector，不在配置中固化 Worker 编号；每个目标按原顺序索引设备，保留函数和点位的全部 occurrence。相同内容不重新发布。
 
-升级先停旧进程。新进程在启动 Collector 前生成配置快照，全部写完才切换 active，失败时旧指针不变且 Collector 不启动。旧版本仅按宽限期清理，不作为读取回退来源。禁止新旧二进制混跑；回退时恢复配套程序、数据库和 Redis 备份。
+按[单进程升级](build.md#单进程升级)停旧进程。首次载入失败不启动 Collector；运行中只有完整候选成功后才切换，失败保留当前快照。
 
 证据边界：可复核来源为本仓库协议解码器、Protobuf、接口校验和行为测试；边缘固件源码不在本仓库，本文不宣称已完成固件侧源码核对或实机刷机验收，保留现有 `0.3.70` 线协议和兼容路径，不从仓库外未核实实现推断新能力。
 

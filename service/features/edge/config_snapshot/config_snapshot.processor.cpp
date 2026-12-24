@@ -12,12 +12,10 @@
 #include <ruvia/model_json.h>
 #include <ruvia/redis_executor.h>
 
-#include "service/common/database/expression.h"
 #include "service/common/edge/edge.message.h"
 #include "service/common/edge/snapshot.port.h"
 #include "service/common/http/http.h"
 #include "service/common/messaging/envelope.h"
-#include "service/common/worker/identity.h"
 #include "service/features/configuration/configuration.processor.h"
 #include "service/features/edge/config_snapshot/config_snapshot.protocol.h"
 #include "service/features/edge/config_snapshot/revision.processor.h"
@@ -394,12 +392,9 @@ ruvia::task<void> ConfigSnapshotPublisher::replaceQueue(Context& c, std::string_
         values.push_back(wire);
     }
     static const ruvia::redis_script script{ persistence::kReplaceQueueScript };
-    const auto reply = co_await redis(c).eval_script(script, keys, values);
-    if (reply.kind() != ruvia::redis_value::kind_type::integer) {
+    const auto reply = co_await dispatch::writeQueue(c, nodeId, redis(c).eval_script(script, keys, values));
+    if (!reply.is_integer()) {
         service::infra::redis::throwReplyError("replace edge configuration queue", reply);
-    }
-    if (reply.integer() > 0) {
-        co_await dispatch::notifyNode(redis(c), c.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, nodeId);
     }
 }
 

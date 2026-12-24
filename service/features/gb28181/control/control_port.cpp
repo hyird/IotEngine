@@ -9,7 +9,9 @@ common::Gb28181ControlPort controlPort() {
     return {
         .health = &StatusQuery::health,
         .devices = &StatusQuery::devices,
-        .streamResolve = &StatusQuery::resolveStream,
+        .mediaStarted = &StatusQuery::mediaStarted,
+        .sessionDevice = &StatusQuery::sessionDevice,
+        .streamDevice = &StatusQuery::streamDevice,
         .executeControl = &CommandDispatcher::execute,
     };
 }

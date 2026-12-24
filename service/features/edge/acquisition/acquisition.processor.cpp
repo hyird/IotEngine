@@ -243,7 +243,7 @@ std::optional<message::ParsedDeviceMessage> SampleDecoder::decode(std::string_vi
     const auto& profile = found->second;
     auto& compiled = devices_[deviceId];
     message::ParsedDeviceMessage parsed;
-    parsed.acquisitionId = parsed.messageId = parsed.causationId = service::common::uuidText(record.record_id());
+    parsed.acquisitionId = service::common::uuidText(record.record_id());
     parsed.deduplicate = true;
     parsed.configurationDigest = digest_;
     if (!record.model_id().empty()) {
@@ -303,25 +303,20 @@ std::optional<message::ParsedDeviceMessage> SampleDecoder::decode(std::string_vi
     if (record.raw_packet_ids_size() != 0 && record.raw_packet_ids_size() != record.raw_payloads_size()) {
         throw InvalidTelemetry("original packet ID count mismatch");
     }
-    for (int index = 0; index < record.raw_payloads_size(); ++index) {
-        std::string packetId(nodeId);
-        if (record.raw_packet_ids_size()) {
-            const auto& id = record.raw_packet_ids(index);
-            if (id.size() != 16) {
-                throw InvalidTelemetry("invalid original packet ID");
-            }
-            packetId += ':' + service::common::uuidText(id);
-        } else {
-            packetId += ":legacy-history:" + parsed.messageId + ':' + std::to_string(index);
+    // 原文按采集记录及帧顺序保存。节点提供的可选帧 ID 只需在线协议边界校验。
+    for (const auto& id : record.raw_packet_ids()) {
+        if (id.size() != 16) {
+            throw InvalidTelemetry("invalid original packet ID");
         }
+    }
+    parsed.rawPayloads.reserve(record.raw_payloads().size() + static_cast<std::size_t>(record.raw_requests_size()));
+    for (int index = 0; index < record.raw_payloads_size(); ++index) {
         if (record.raw_requests_size() && !record.raw_requests(index).empty()) {
             const auto& request = record.raw_requests(index);
             parsed.rawPayloads.push_back(std::make_shared<const message::PacketBytes>(request.begin(), request.end()));
-            parsed.rawPacketIds.push_back(packetId + ":request");
         }
         const auto& response = record.raw_payloads(index);
         parsed.rawPayloads.push_back(std::make_shared<const message::PacketBytes>(response.begin(), response.end()));
-        parsed.rawPacketIds.push_back(std::move(packetId));
     }
     parsed.deviceId = std::move(deviceId);
     return parsed;

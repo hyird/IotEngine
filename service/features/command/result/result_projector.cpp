@@ -5,15 +5,11 @@
 #include <cstdint>
 #include <map>
 #include <optional>
-#include <string>
 #include <utility>
 #include <vector>
 
-#include <ruvia/db_installer.h>
 #include <ruvia/db_pg_repository.h>
 #include <ruvia/db_repository.h>
-#include <ruvia/decimal_text.h>
-#include <ruvia/model_json.h>
 
 #include "service/common/command/command.message.h"
 #include "service/common/types/uuid.h"
@@ -23,48 +19,29 @@
 namespace service::command {
 namespace {
 
-std::string actualValuesJson(const message::StreamMessage& message) {
-    const auto reported = ruvia::parse_integer<std::size_t>(message.get("actual_value_count"));
-    const auto count = std::min(reported.value_or(0), service::message::command::kMaxActualValues);
-    ruvia::model_array<service::message::command::StoredActualValue> output;
-    output.reserve(count);
-    for (std::size_t index = 0; index < count; ++index) {
-        const auto prefix = "actual_value_" + std::to_string(index) + "_";
-        output.emplace_back()
-            .set<"elementId">(message.get(prefix + "element_id"))
-            .set<"name">(message.get(prefix + "name"))
-            .set<"kind">(message.get(prefix + "kind"))
-            .set<"value">(message.get(prefix + "value"))
-            .set<"unit">(message.get(prefix + "unit"));
-    }
-    return ruvia::to_json(output);
-}
-
 struct ProjectItem final {
     std::size_t first;
     std::string_view state;
-    const message::StreamMessage* confirmed{};
+    const message::CommandResult* confirmed{};
 };
 
-std::optional<ruvia::db_query> projectionInput(std::span<const message::StreamMessage> messages) {
+std::optional<ruvia::db_query> projectionInput(std::span<const message::CommandResult> messages) {
     using Type = ruvia::db_data_type;
     using Expr = ruvia::db_expr;
     // 按 UUID 而不是文本分组。错误设备的回执不能抢占正确设备的首条结果。
     std::map<std::pair<ruvia::uuid, ruvia::uuid>, ProjectItem> items;
     for (std::size_t index = 0; index < messages.size(); ++index) {
         const auto& message = messages[index];
-        const auto id = ruvia::uuid::try_parse(message.get("command_id"));
-        const auto deviceId = ruvia::uuid::try_parse(message.get("device_id"));
+        const auto id = ruvia::uuid::try_parse(message.commandId);
+        const auto deviceId = ruvia::uuid::try_parse(message.deviceId);
         if (!id || !deviceId) {
             continue;
         }
-        const auto explicitState = message.get("result_state");
-        const bool success = message.get("success") == "1";
-        const auto state = service::message::command::terminalState(explicitState)
-            ? explicitState
-            : ResultProjector::collectorState(success, message.get("reason"));
+        const auto state = service::message::command::terminalState(message.state)
+            ? std::string_view(message.state)
+            : ResultProjector::collectorState(message.success, message.reason);
         auto& item = items.try_emplace({ *id, *deviceId }, ProjectItem{ index, state }).first->second;
-        if (!item.confirmed && success && state == "SUCCEEDED") {
+        if (!item.confirmed && message.success && state == "SUCCEEDED") {
             item.confirmed = &message;
         }
     }
@@ -86,10 +63,10 @@ std::optional<ruvia::db_query> projectionInput(std::span<const message::StreamMe
             Expr::value(key.second).cast(Type::uuid),
             Expr::value(static_cast<std::int64_t>(item.first)).cast(Type::big_int),
             (first ? Expr::value(item.state) : Expr::null()).cast(Type::text),
-            (first ? Expr::value(first->get("reason")) : Expr::null()).cast(Type::text),
-            (first ? Expr::value(actualValuesJson(*first)) : Expr::null()).cast(Type::jsonb),
-            (confirmed ? Expr::value(confirmed->get("reason")) : Expr::null()).cast(Type::text),
-            (confirmed ? Expr::value(actualValuesJson(*confirmed)) : Expr::null()).cast(Type::jsonb),
+            (first ? Expr::value(first->reason) : Expr::null()).cast(Type::text),
+            (first ? Expr::value(first->actualValues) : Expr::null()).cast(Type::jsonb),
+            (confirmed ? Expr::value(confirmed->reason) : Expr::null()).cast(Type::text),
+            (confirmed ? Expr::value(confirmed->actualValues) : Expr::null()).cast(Type::jsonb),
         });
     }
     return incoming;
@@ -145,12 +122,12 @@ std::string_view ResultProjector::collectorState(bool success, std::string_view 
     return "UNKNOWN";
 }
 
-ruvia::task<void> ResultProjector::project(ruvia::web_worker_context& context, std::span<const message::StreamMessage> messages) {
+ruvia::task<void> ResultProjector::project(ruvia::db_executor database, common::UuidV7State& uuidState, std::span<const message::CommandResult> messages) {
     const auto incoming = projectionInput(messages);
     if (!incoming) {
         co_return;
     }
-    co_await db(context).in_transaction([&context, &incoming, messages](ruvia::db_transaction& transaction) -> ruvia::task<void> {
+    co_await database.in_transaction([&uuidState, &incoming, messages](ruvia::db_transaction& transaction) -> ruvia::task<void> {
         auto outcomeBuilder = resultUpdate(transaction, *incoming);
         auto updated = co_await outcomeBuilder.get_scalars<std::int64_t>();
         if (updated.empty()) {
@@ -161,9 +138,9 @@ ruvia::task<void> ResultProjector::project(ruvia::web_worker_context& context, s
         std::vector<std::string_view> ids;
         ids.reserve(updated.size());
         for (const auto index : updated) {
-            ids.push_back(messages[static_cast<std::size_t>(index)].get("command_id"));
+            ids.push_back(messages[static_cast<std::size_t>(index)].commandId);
         }
-        co_await appendUpdatedEvents(transaction, context.worker_state<common::UuidV7State>(), ids);
+        co_await appendUpdatedEvents(transaction, uuidState, ids);
     });
 }
 

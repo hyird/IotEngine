@@ -57,19 +57,6 @@ inline Bytes acknowledgement(std::uint8_t header, std::uint16_t id) {
     return packet(header, body);
 }
 
-// 日志按 Broker + Client ID 持久化，绑定和连接标识借用当前协议会话。
-struct SessionIdentity {
-    std::string_view brokerIdentity, binding, connectionId;
-};
-
-// Empty values delete fields. A fresh CONNACK replaces the entire previous generation.
-using SessionFields = std::map<std::string, std::string, std::less<>>;
-
-struct SessionChanges {
-    bool reset = false;
-    SessionFields fields;
-};
-
 class Session final : public ProtocolSession, public CommandCapabilitySession, public DeadlineCapabilitySession {
   public:
     Session(const LinkDefinition& link, std::string connectionId, std::string_view targetId, std::shared_ptr<const RuntimeSnapshot> snapshot, std::vector<const DeviceDefinition*> devices);
@@ -83,9 +70,15 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
     // A different target must retire the previous binding's broker session before it subscribes.
     [[nodiscard]] bool restore(SessionFields fields);
 
-    [[nodiscard]] SessionChanges takeChanges() { return std::exchange(changes_, {}); }
+    [[nodiscard]] SessionChanges takeChanges() {
+        if (!changes_.empty()) {
+            // 每次写入都续期。只有长时间没有流量时才需要保活回包单独续期。
+            refreshAt_ = std::chrono::steady_clock::now() + std::chrono::hours(24);
+        }
+        return std::exchange(changes_, {});
+    }
 
-    [[nodiscard]] bool hasChanges() const noexcept { return changes_.reset || !changes_.fields.empty(); }
+    [[nodiscard]] bool hasChanges() const noexcept { return !changes_.empty(); }
 
     std::vector<ProtocolAction> connected() override;
 
@@ -260,14 +253,7 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
     std::map<std::string, std::uint8_t> previousTopics_, subscribing_;
     std::set<std::uint16_t> recoveringCommands_;
 
-    struct Delivery {
-        std::string digest, seed;
-        std::int64_t time;
-        bool complete;
-    };
-
-    std::map<std::uint16_t, Delivery> deliveries_;
-    void rememberDelivery(std::uint16_t id, const Delivery& delivery);
+    std::map<std::uint16_t, SavedDelivery> deliveries_;
     std::shared_ptr<const RuntimeSnapshot> snapshot_;
     Connection connection_;
     std::vector<Subscription> subscriptions_;

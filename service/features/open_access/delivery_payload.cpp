@@ -1,6 +1,5 @@
 #include "service/features/open_access/delivery_payload.h"
 
-#include <cstdint>
 #include <optional>
 #include <stdexcept>
 #include <utility>
@@ -12,10 +11,7 @@
 #include "service/common/command/command.message.h"
 #include "service/common/telemetry/latest.message.h"
 #include "service/common/types/timestamp.h"
-#include "service/common/types/uuid.h"
 #include "service/features/telemetry/latest/latest.processor.h"
-#include "service/infra/worker/uuid_v7.h"
-#include "service/utils/number.h"
 
 namespace service::access::delivery {
 
@@ -154,49 +150,16 @@ ruvia::task<RealtimeBatch> loadRealtimeDataBatch(
     if (deviceIds.empty()) {
         co_return result;
     }
-    std::vector<std::string_view> ordered;
-    ordered.reserve(deviceIds.size());
-    for (const auto& deviceId : deviceIds) {
-        const auto found = catalog.find(deviceId);
-        if (found == catalog.end() || !found->second.targets.contains("device.data.reported")) {
-            continue;
-        }
-        ordered.push_back(deviceId);
-    }
-    if (ordered.empty()) {
-        co_return result;
-    }
-    const auto snapshots = co_await service::telemetry::latest::readLive(context, ordered);
-    result.reserve(ordered.size());
-    for (std::size_t index = 0; index < ordered.size(); ++index) {
-        const auto deviceId = ordered[index];
+    const auto snapshots = co_await service::telemetry::latest::readLive(context, deviceIds);
+    result.reserve(deviceIds.size());
+    for (std::size_t index = 0; index < deviceIds.size(); ++index) {
+        const auto deviceId = deviceIds[index];
         if (!snapshots[index]) {
             throw std::runtime_error("realtime delivery device missing");
         }
         result.emplace(deviceId, formatRealtimeData(deviceId, catalog.find(deviceId)->second, *snapshots[index]));
     }
     co_return result;
-}
-
-Delivery buildDelivery(
-    ruvia::web_worker_context& context,
-    const message::StreamMessage& message,
-    const DeviceCatalog& catalog,
-    const RealtimeBatch& realtime
-) {
-    Delivery delivery;
-    delivery.id = message.get("event_id").empty() ? service::infra::nextUuidV7(context.template worker_state<service::common::UuidV7State>())
-                                                  : std::string(message.get("event_id"));
-    delivery.eventType = std::string(message.get("event_type"));
-    delivery.deviceId = std::string(message.get("device_id"));
-    delivery.deviceCode = std::string(message.get("device_code"));
-    const auto occurredAt = service::utils::parseInt64(
-        std::optional<std::string_view>(message.get("occurred_at_ms"))
-    );
-    delivery.occurredAt = occurredAt ? service::common::utcTimestampFromMilliseconds(*occurredAt) : service::common::utcTimestampNow();
-
-    delivery.body = webhookEnvelope(delivery, catalog, message.get("data_json"), realtime);
-    return delivery;
 }
 
 } // namespace service::access::delivery

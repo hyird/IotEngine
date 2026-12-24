@@ -40,7 +40,7 @@ struct QuerySpec final {
 QuerySpec describe(AccessLiveQuery::View view) {
     using View = AccessLiveQuery::View;
     static constexpr std::array devices{ topic::kDevice };
-    // 开放点位取自已发布的目录，等待 active 切换后再读，不在配置事务刚提交时抢读旧版。
+    // 等待只读目录切换后再读，不在配置事务刚提交时抢读旧版。
     static constexpr std::array realtime{ topic::kDeviceRealtime, topic::kDeviceState, topic::kRuntimeConfig };
     static constexpr std::array history{ topic::kDeviceHistory };
     static constexpr std::array alerts{ topic::kAlert, topic::kDevice };

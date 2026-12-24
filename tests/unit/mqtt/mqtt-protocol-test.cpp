@@ -1,7 +1,5 @@
 #include <iostream>
 
-#include "service/common/collector/protocol_task.h"
-#include "service/common/messaging/stream.h"
 #include "service/features/collector/mqtt/mqtt.protocol.h"
 
 using namespace service::collector;
@@ -183,6 +181,45 @@ void testPersistentSession() {
     auto& reassigned = dynamic_cast<mqtt::Session&>(*replacement.session);
     require(reassigned.restore(journal) && reassigned.connected().front().bytes.at(9) == 2, "reassigned target inherited another link's offline queue");
     require(replacement.receive({ 0x20, 2, 0, 0 }).front().kind == ProtocolActionKind::Close && reassigned.takeChanges().reset, "retired session accepted traffic");
+}
+
+void testCheckpointBoundaries() {
+    Fixture fixture;
+    fixture.start();
+    auto& session = dynamic_cast<mqtt::Session&>(*fixture.session);
+    const auto initial = session.takeChanges();
+    require(initial.reset && !session.hasChanges(), "initial MQTT session not checkpointed");
+    (void)fixture.receive({ 0xd0, 0 });
+    (void)fixture.receive(publication("devices/0", R"({"temperature":1})", 0));
+    require(!session.hasChanges(), "ordinary keepalive or QoS 0 dirtied the journal");
+
+    auto input = publication("devices/0", R"({"temperature":11})", 1, 7);
+    const auto second = publication("devices/0", R"({"temperature":12})", 2, 8);
+    input.insert(input.end(), second.begin(), second.end());
+    const auto actions = fixture.receive(input);
+    require(actions.size() == 3 && actions.back().bytes == mqtt::acknowledgement(0x50, 8), "mixed PUBLISH did not defer PUBACK");
+    const auto pending = session.takeChanges();
+    require(!pending.reset && pending.fields.size() == 2 && pending.fields.contains("d7") && pending.fields.contains("r8"), "pre-publication checkpoint lost a delivery");
+    require(fixture.receive(publication("devices/0", R"({"temperature":11})", 1, 7, true)).empty(), "in-flight DUP was republished");
+    require(fixture.receive(publication("devices/0", R"({"temperature":12})", 2, 8, true)).front().bytes == mqtt::acknowledgement(0x50, 8), "DUP lost PUBREC");
+    const auto released = fixture.receive(mqtt::acknowledgement(0x62, 8));
+    require(!session.hasChanges(), "DUP or PUBREL rewrote the recovery record");
+    require(session.parsedPublished(released.front().publicationToken).empty() && !session.hasChanges(), "later QoS 2 commit overtook the first PUBACK");
+    const auto replies = session.parsedPublished(actions.front().publicationToken);
+    require(replies.size() == 2 && replies[0].bytes == mqtt::acknowledgement(0x40, 7) && replies[1].bytes == mqtt::acknowledgement(0x70, 8), "MQTT commits lost order");
+    const auto completed = session.takeChanges();
+    require(completed.fields.size() == 2 && completed.fields.at("r8").empty(), "QoS 2 cleanup did not join completed QoS 1");
+
+    auto journal = initial.fields;
+    journal["d7"] = completed.fields.at("d7");
+    Fixture resumed;
+    auto& restored = dynamic_cast<mqtt::Session&>(*resumed.session);
+    require(!restored.restore(std::move(journal)), "unexpected session retirement");
+    (void)restored.connected();
+    (void)resumed.receive({ 0x20, 2, 1, 0 });
+    (void)restored.takeChanges();
+    require(resumed.receive(publication("devices/0", R"({"temperature":11})", 1, 7, true)).front().bytes == mqtt::acknowledgement(0x40, 7), "lost PUBACK caused a second publication after reconnect");
+    require(resumed.receive(mqtt::acknowledgement(0x62, 8)).front().bytes == mqtt::acknowledgement(0x70, 8) && !restored.hasChanges(), "lost PUBCOMP dirtied the journal");
 }
 
 void testDataTimeSelection() {
@@ -493,21 +530,6 @@ void testMultipleMessagesAndRequiredPoints() {
         rejected = true;
     }
     require(rejected, "command preparation did not enforce required points");
-    service::message::ProtocolTask task;
-    task.messageId = "command";
-    task.groupKey = "device:0";
-    task.protocol = "MQTT";
-    task.transport = "RAW";
-    task.kind = "command";
-    task.linkId = "link";
-    task.deviceId = "0";
-    task.createdAtMs = 1;
-    task.elements = { { "enabled", "0" } };
-    task.mqttMessageId = "switch";
-    service::message::StreamMessage envelope;
-    envelope.fields = service::message::protocolTaskFields(task);
-    const auto restored = service::message::protocolTaskFrom(envelope);
-    require(restored.mqttMessageId == "switch" && restored.elements == task.elements, "Redis command contract lost message selection");
 }
 } // namespace
 
@@ -613,6 +635,9 @@ void testCommandReportCommit() {
         const auto brokerAck = [&] {
             require(fixture.receive({ 0x50, 2, 0, 2 }).front().bytes == mqtt::acknowledgement(0x62, 2), "outbound control not released");
             require(fixture.receive({ 0x70, 2, 0, 2 }).empty(), "broker acknowledgement completed the device command");
+            auto& session = dynamic_cast<mqtt::Session&>(*fixture.session);
+            require(session.takeChanges().fields.at("s2").empty(), "broker completion retained the outgoing handshake");
+            require(fixture.receive({ 0x70, 2, 0, 2 }).empty() && !session.hasChanges(), "duplicate PUBCOMP rewrote the command journal");
         };
         if (qos == 1) {
             brokerAck();
@@ -721,6 +746,7 @@ int main() {
         testFramingAndRouting();
         testQos2AndCommand();
         testPersistentSession();
+        testCheckpointBoundaries();
         testDataTimeSelection();
         testIsoReportTime();
         testFailuresAndKeepAlive();

@@ -14,7 +14,7 @@
 
 namespace service::edge::gateway {
 
-// 一个会话已投递、等待归属方提交的样本。会话因此能连续读取报文，不必逐条等待事务。
+// 会话按在途窗口连续读取报文，等待本地批次提交后再确认。
 // 只在会话所在 Worker 上使用，寿命须覆盖 scope 中的任务。
 class CommitWindow final {
   public:
@@ -28,8 +28,6 @@ class CommitWindow final {
 
     // 在途样本低于上限或 stop 请求后返回。
     [[nodiscard]] ruvia::task<void> available(ruvia::stop_token stop);
-
-    [[nodiscard]] std::size_t pending() const noexcept { return pending_; }
 
   private:
     ruvia::task<void> settle(telemetry::Receipt receipt, ruvia::task<void> confirm);

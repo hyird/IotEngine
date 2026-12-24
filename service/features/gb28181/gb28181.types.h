@@ -1,41 +1,20 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
-#include <optional>
-#include <string>
 #include <variant>
-#include <vector>
 
 #include "service/features/gb28181/device/device.types.h"
 #include "service/features/gb28181/media/media.types.h"
 
 namespace service::gb28181 {
 
-enum class ControlClaimResult : std::int64_t {
-    kExpired = -3,
-    kCancelled = -2,
-    kOwnerLost = -1,
-    kAlreadyClaimed = 0,
-    kClaimed = 1,
-};
+struct Owner final {
+    std::size_t collector;
+    std::uint64_t generation;
 
-struct ProjectionPublishResult final {
-    std::string order;
-    std::string current;
-};
-
-// An owner deadline claimed by one Service Worker.  The score is the claim's
-// processing deadline; completion removes the member only while it is unchanged.
-struct DueOwner final {
-    std::string member;
-    std::string score;
-};
-
-struct DueOwnerClaim final {
-    std::int64_t now{ 0 };
-    std::optional<std::int64_t> next;
-    std::vector<DueOwner> owners;
+    friend bool operator==(Owner, Owner) = default;
 };
 
 // Inclusive range of local projection sequences carried by one queued event.
@@ -47,15 +26,13 @@ struct ProjectionSequenceRange final {
 struct DeviceProjection final {
     device::Device device;
     device::DeviceChangeSet changes;
-    std::string ownerToken;
-    std::string projectionId;
+    Owner owner;
     ProjectionSequenceRange sequences;
 };
 
 struct StreamProjection final {
     media::StreamStatus stream;
-    std::string ownerToken;
-    std::string projectionId;
+    Owner owner;
     ProjectionSequenceRange sequences;
 };
 

@@ -1,11 +1,13 @@
 #include <iostream>
-#include <map>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <vector>
 
-#include "service/common/messaging/stream.h"
+#include "service/common/live/live.message.h"
+#include "service/features/collector/connection/route_registry.h"
 #include "service/features/collector/engine/engine.protocol.h"
-#include "service/features/collector/state/state.entity.h"
+#include "service/features/collector/state/state.processor.h"
 
 namespace {
 void require(bool condition, const char* message) {
@@ -14,13 +16,88 @@ void require(bool condition, const char* message) {
     }
 }
 
-// Redis HSET applies repeated field names in argument order.
-std::map<std::string, std::string> hash(const std::vector<service::message::StreamField>& fields) {
-    std::map<std::string, std::string> result;
-    for (const auto& field : fields) {
-        result.insert_or_assign(field.name, field.value);
+void verifyRouteLifetime() {
+    using namespace service::collector;
+    Directory directory(1);
+    const auto port = directory.port();
+    std::vector<std::string> changed;
+    directory.setNotify([&](std::string_view topic, std::string_view id) {
+        require(topic == service::message::live::topic::kDeviceState, "wrong device change topic");
+        changed.push_back(std::string(id) + (port.connected(id) ? "+" : "-"));
+    });
+    std::string closed;
+    directory.registerWorker(0, {}, [&](std::string_view id) {
+        closed = id;
+    });
+    const service::common::WorkerIdentity identity{ "process", 0, 1, service::message::RedisChannelScope{ 0 } };
+    ConnectionRegistry sockets;
+    RouteRegistry routes(directory, identity, sockets);
+    const ProtocolConnectionInfo first{ .connectionId = "first", .linkId = "link", .sessionEpoch = 42 };
+    sockets.opened(first);
+    require(sockets.activate(first), "could not start first session");
+    ProtocolAction retained{ .kind = ProtocolActionKind::BindDevice, .connectionId = first.connectionId, .deviceId = "a", .deviceCode = "A" };
+    const ProtocolAction removed{ .kind = ProtocolActionKind::BindDevice, .connectionId = first.connectionId, .deviceId = "b", .deviceCode = "B" };
+    require(routes.bind(retained, 42) && routes.bind(removed, 42), "initial bind failed");
+    const auto retired = sockets.advance(first.connectionId, 43);
+    routes.refresh({ .connectionId = first.connectionId, .startedActions = { retained }, .retiredEpoch = retired, .sessionEpoch = 43 });
+    retained.deviceCode = "new";
+    require(routes.bind(retained, 43) && !routes.bind(removed, 42), "refresh admitted a retired generation");
+    routes.disconnect(first.connectionId, 42);
+    const auto route = port.route("a");
+    require(route && route->sessionEpoch == 43 && !port.route("b") && closed.empty(), "refresh lost its socket or removed the wrong route");
+    require(routes.index().deviceCodes(first.connectionId, 43) == "new", "packet matching retained the old device code");
+    require(changed == std::vector<std::string>{ "a+", "b+", "b-" }, "session rotation caused a false disconnect or missed a removal");
+
+    const ProtocolConnectionInfo second{ .connectionId = "second", .linkId = "link", .sessionEpoch = 44 };
+    sockets.opened(second);
+    retained.connectionId = second.connectionId;
+    require(sockets.activate(second) && routes.bind(retained, 44) && closed == first.connectionId, "local re-registration did not close the old connection");
+    routes.disconnect(first.connectionId, 43);
+    require(port.connected("a"), "late EOF disconnected the replacement");
+    (void)sockets.closed(second.connectionId);
+    routes.offline(second.connectionId, 44);
+    require(!port.connected("a") && !routes.bind(retained, 44), "closed socket still accepted commands or registrations");
+    require(routes.index().deviceCodes(second.connectionId, 44) == "new", "EOF dropped the queued packet identity");
+    routes.disconnect(second.connectionId, 44);
+    require(!routes.index().bindings(second.connectionId, 44), "drained socket retained packet bindings");
+    require(changed == std::vector<std::string>{ "a+", "b+", "b-", "a+", "a-" }, "route changes were lost or published twice");
+}
+
+void verifyLinkAggregation() {
+    using namespace service::collector;
+    Directory directory(2);
+    const auto port = directory.port();
+    std::size_t changes{};
+    directory.setNotify([&](std::string_view topic, std::string_view id) {
+        require(topic == service::message::live::topic::kLink && id == "link", "link notification escaped its scope");
+        ++changes;
+    });
+    for (std::size_t index = 0; index < 2; ++index) {
+        directory.registerWorker(index, {}, [](std::string_view) {
+            throw std::runtime_error("link update closed a socket");
+        });
     }
-    return result;
+    LinkState first{ .linkId = "link", .workerIndex = 0, .state = "connected", .remoteEndpoints = { "[::1]:5000" }, .targets = { { .id = "one", .state = "connected", .lastActivityAtMs = 123 } }, .lastActivityAtMs = 123 };
+    LinkState second{ .linkId = "link", .workerIndex = 1, .state = "connected", .remoteEndpoints = { "127.0.0.1:502" }, .targets = { { .id = "two", .state = "connected", .lastActivityAtMs = 456 } }, .lastActivityAtMs = 456 };
+    directory.update(second);
+    directory.update(first);
+    directory.update(first);
+    const auto connected = port.link("link");
+    require(changes == 2 && connected.clients == std::vector<std::string>{ "[::1]:5000", "127.0.0.1:502" }, "duplicate state notification or wrong endpoint order");
+    require(connected.status.lastActivityAtMs == 456 && connected.targets.at("one").lastActivityAtMs == 123 && connected.targets.at("two").lastActivityAtMs == 456, "link aggregation mixed target activity");
+    const std::string binaryError("a\0b", 3);
+    directory.update({ .linkId = "link", .workerIndex = 1, .state = "error", .reason = "invalid_address", .targets = { { .id = "two", .state = "error", .error = binaryError } } });
+    const auto partial = port.link("link");
+    require(partial.status.state == "connected" && partial.status.reason.empty() && partial.clients == first.remoteEndpoints && partial.targets.at("two").error == binaryError, "target failure leaked into a healthy sibling or lost its error");
+    directory.update({ .linkId = "link", .workerIndex = 0, .state = "reconnecting", .reason = "connection_refused" });
+    const auto failed = port.link("link");
+    require(failed.status.state == "reconnecting" && failed.status.reason == "connection_refused" && failed.clients.empty() && !failed.targets.contains("one"), "failed snapshot retained obsolete clients or targets");
+    directory.eraseLink(0, "link");
+    require(port.link("link").status.state == "error", "removing a worker snapshot erased another worker");
+    directory.unregisterWorker(1);
+    directory.update(second);
+    const auto stopped = port.link("link");
+    require(stopped.status.state == "stopped" && stopped.targets.empty() && stopped.clients.empty(), "a late update revived a stopped Worker");
 }
 
 class TestProtocolSession final : public service::collector::ProtocolSession {
@@ -102,28 +179,8 @@ void verifyImmutableRuntimeSnapshotAndPrepareCommit() {
 
 int main() {
     try {
-        const service::collector::LinkState state{
-            .linkId = "link-a",
-            .workerIndex = 2,
-            .state = "connected",
-            .remoteEndpoints = { "[::1]:5000", "127.0.0.1:502" },
-            .targets = { { .id = "one", .state = "connected", .lastActivityAtMs = 123 },
-                         { .id = "two", .state = "error", .error = std::string("a\0b", 3) } },
-            .lastActivityAtMs = 123
-        };
-        const auto snapshot = service::collector::CollectorLinkRecord::fromState(state, "instance");
-        const auto stored = hash(snapshot.fields);
-        require(stored.at("connection_count") == "2" && stored.at("remote_endpoints") == "[::1]:5000,127.0.0.1:502", "link snapshot lost connected endpoints");
-        require(stored.at("target:one:last_activity_at_ms") == "123" && stored.at("target:two:error") == std::string("a\0b", 3), "link snapshot mixed target activity or lost binary error content");
-        const service::collector::CollectorWorkerRecord worker{ 3, "version-a", "applied", 1700000000000, "worker-incarnation-a" };
-        const auto workerHash = hash(worker.fields());
-        require(workerHash.size() == 5 && workerHash.at("worker_id") == "3" && workerHash.at("version") == "version-a" && workerHash.at("state") == "applied" && workerHash.at("applied_at_ms") == "1700000000000" && workerHash.at("worker_instance_id") == "worker-incarnation-a", "worker snapshot changed the stored field contract");
-        constexpr std::string_view instance = "01970000-1234-7000-8000-000000000123";
-        constexpr std::string_view restarted = "01970000-1234-7000-8000-000000000124";
-        require(service::collector::CollectorLinkRecord::key("link-a", 2, instance) != service::collector::CollectorLinkRecord::key("link-a", 3, instance), "link snapshots collide between workers");
-        require(service::collector::CollectorLinkRecord::key("link-a", 2, instance) == "iot:runtime:link:link-a:worker:01970000-1234-7000-8000-000000000123:2", "link snapshot persisted key changed");
-        require(service::collector::CollectorWorkerRecord::key(2, instance) == "iot:runtime:collector:01970000-1234-7000-8000-000000000123:2", "worker snapshot persisted key changed");
-        require(service::collector::CollectorLinkRecord::key("link-a", 2, instance) != service::collector::CollectorLinkRecord::key("link-a", 2, restarted) && service::collector::CollectorWorkerRecord::key(2, instance) != service::collector::CollectorWorkerRecord::key(2, restarted), "collector snapshots collide between process incarnations");
+        verifyRouteLifetime();
+        verifyLinkAggregation();
         verifyImmutableRuntimeSnapshotAndPrepareCommit();
         std::cout << "collector state mapping tests passed\n";
         return 0;

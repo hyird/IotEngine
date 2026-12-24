@@ -4,23 +4,17 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
-#include <stdexcept>
 #include <string>
-#include <utility>
 #include <vector>
 
 #include <ruvia/db_installer.h>
 #include <ruvia/db_pg_query.h>
 #include <ruvia/db_query.h>
 #include <ruvia/db_repository.h>
-#include <ruvia/redis_executor.h>
 
-#include "service/common/database/advisory_lock.h"
 #include "service/common/types/timestamp.h"
-#include "service/common/types/uuid.h"
+#include "service/features/gb28181/directory.h"
 #include "service/features/gb28181/gb28181.entity.h"
-#include "service/features/gb28181/gb28181.protocol.h"
-#include "service/infra/worker/uuid_v7.h"
 
 namespace service::gb28181 {
 
@@ -29,52 +23,6 @@ namespace {
 using Device = persistence::Gb28181DeviceEntity;
 using Channel = persistence::Gb28181ChannelEntity;
 using Stream = persistence::Gb28181StreamEntity;
-
-enum class ProjectionResult { Applied,
-                              AlreadyApplied,
-                              OwnerChanged };
-
-// Serialize admission and finalization, not the Redis wait between them.
-// A newer observation supersedes a pending ticket; the Stream PEL or the
-// owner deadline then retries the losing operation against fresh state.
-struct OwnerObservation {
-    std::string ticket;
-    bool matches{};
-};
-
-ruvia::task<OwnerObservation> observeOwner(ruvia::web_worker_context& context, std::string_view identity, bool online = false, std::string_view token = {}) {
-    using Fence = persistence::OwnerFenceEntity;
-    OwnerObservation observation{ service::infra::nextUuidV7(context.worker_state<common::UuidV7State>()) };
-    co_await ruvia::db(context).in_transaction([identity, &observation](ruvia::db_transaction& transaction) -> ruvia::task<void> {
-        co_await ruvia::pg_transaction(transaction).advisory_lock(identity, service::message::lock::kGb28181OwnerSeed);
-        Fence fence;
-        fence.set<"identity">(identity).set<"ticket">(observation.ticket);
-        (void)co_await transaction.repository<Fence>().upsert(fence, Fence::column_name<"identity">());
-    });
-    const auto owner = co_await ruvia::redis(context).get(control_protocol::stream::owner(identity));
-    observation.matches = owner ? !token.empty() && *owner == token : !online;
-    co_return observation;
-}
-
-ruvia::task<bool> consumeObservation(ruvia::db_transaction& transaction, std::string_view identity, const OwnerObservation& observation) {
-    using Fence = persistence::OwnerFenceEntity;
-    const auto result = co_await transaction.repository<Fence>().delete_by(Fence::column<"identity">() == identity && Fence::column<"ticket">() == std::string_view(observation.ticket));
-    if (!result.affected_rows()) {
-        throw std::runtime_error("GB28181 owner observation superseded");
-    }
-    co_return observation.matches;
-}
-
-ruvia::db_expr projectionCursor(
-    std::string_view streamMessageId
-) {
-    const auto messageId = ruvia::db_expr::value(streamMessageId);
-    const auto separator = ruvia::db_expr::value(std::string_view{ "-" });
-    const auto radix = (ruvia::db_expr::value(std::string_view{ "18446744073709551616" })).cast(ruvia::db_data_type::numeric);
-    const auto milliseconds = (ruvia::db_expr::call("split_part", { messageId, separator, (ruvia::db_expr::value(std::int64_t{ 1 })).cast(ruvia::db_data_type::integer) })).cast(ruvia::db_data_type::numeric);
-    const auto sequence = (ruvia::db_expr::call("split_part", { messageId, separator, (ruvia::db_expr::value(std::int64_t{ 2 })).cast(ruvia::db_data_type::integer) })).cast(ruvia::db_data_type::numeric);
-    return ((milliseconds * radix) + sequence);
-}
 
 ruvia::task<void> syncChannels(ruvia::db_transaction& transaction, const device::Device& device) {
     if (device.channels.empty()) {
@@ -158,192 +106,147 @@ ruvia::task<void> syncChannels(ruvia::db_transaction& transaction, const device:
     (void)co_await removalBuilder.execute();
 }
 
+// REGISTER does not hydrate metadata. Write only the fields actually changed
+// by this SIP registration so a fresh Collector cannot erase operator names.
+ruvia::task<void> applyDevice(ruvia::db_transaction& transaction, const device::Device& device, device::DeviceChangeSet changes) {
+    const auto lastSeen = service::common::utcTimestamp(device.lastSeen);
+
+    if (changes.contains(device::DeviceChange::Status) || changes.contains(device::DeviceChange::Catalog) ||
+        changes.contains(device::DeviceChange::DeviceName)) {
+
+        const std::array<std::string_view, 9> columns{ Device::column_name<"id">(), Device::column_name<"name">(), Device::column_name<"custom_name">(), Device::column_name<"manufacturer">(), Device::column_name<"remote_address">(), Device::column_name<"registration_source">(), Device::column_name<"online">(), Device::column_name<"last_seen_at">(), Device::column_name<"updated_at">() };
+        ruvia::db_values_builder values(columns);
+        values.row({
+            ruvia::db_expr::value(device.id),
+            ruvia::db_expr::value(device.name),
+            ruvia::db_expr::null_if(ruvia::db_expr::value(device.customName), ruvia::db_expr::value(std::string_view{})),
+            ruvia::db_expr::value(device.manufacturer),
+            ruvia::db_expr::value(device.remoteAddress),
+            ruvia::db_expr::value(device.registrationSource),
+            ruvia::db_expr::value(device.online),
+            (ruvia::db_expr::value(lastSeen)).cast(ruvia::db_data_type::timestamp_tz),
+            ruvia::db_expr::now(),
+        });
+
+        ruvia::db_conflict_options conflict;
+        std::vector<ruvia::db_assignment> updates;
+        updates.reserve(8);
+
+        const std::array<ruvia::borrowed_text, 1> conflictKeys{ Device::column_name<"id">() };
+        conflict.conflict_target_ = conflictKeys;
+        if (changes.contains(device::DeviceChange::Catalog)) {
+            updates.push_back(Device::column<"name">().set_excluded());
+            updates.push_back(Device::column<"manufacturer">().set_excluded());
+        }
+        if (changes.contains(device::DeviceChange::Status) || changes.contains(device::DeviceChange::Catalog)) {
+            updates.push_back(Device::column<"remote_address">().set_excluded());
+            updates.push_back(Device::column<"registration_source">().set_excluded());
+            updates.push_back(Device::column<"online">().set_excluded());
+            updates.push_back(Device::column<"last_seen_at">().set_excluded());
+        }
+        if (changes.contains(device::DeviceChange::DeviceName)) {
+            updates.push_back(Device::column<"custom_name">().set_excluded());
+        }
+        updates.push_back(Device::column<"updated_at">().set_now());
+
+        std::array<ruvia::borrowed_text, 8> updateColumns;
+        for (std::size_t index = 0; index < updates.size(); ++index) {
+            updateColumns[index] = updates[index].column_;
+        }
+        conflict.update_columns_ = std::span<const ruvia::borrowed_text>(updateColumns.data(), updates.size());
+        conflict.update_set_ = updates;
+        auto builder = transaction.repository<Device>().insert_builder();
+        builder.insert_from(columns, values.query()).on_conflict(conflict);
+        (void)co_await builder.execute();
+    }
+    if (changes.contains(device::DeviceChange::Catalog)) {
+        co_await syncChannels(transaction, device);
+    }
+    if (changes.contains(device::DeviceChange::ChannelName)) {
+        std::vector<ruvia::db_case_branch> branches;
+        std::vector<std::string_view> channelIds;
+        const auto idCol = Channel::column<"id">();
+        for (const auto& channel : device.channels) {
+            if (channel.customName.empty()) {
+                continue;
+            }
+            branches.push_back({ idCol == channel.id, ruvia::db_expr::value(channel.customName) });
+            channelIds.push_back(channel.id);
+        }
+        if (!branches.empty()) {
+            auto updateQueryBuilder = transaction.repository<Channel>().update_builder();
+            updateQueryBuilder.set(Channel::column<"custom_name">().set(ruvia::db_expr::case_when(branches)))
+                .set(Channel::column<"updated_at">().set_now())
+                .where(ruvia::db_expr::column(Channel::column_name<"device_id">()) == ruvia::db_expr::value(device.id))
+                .and_where(idCol.in(channelIds));
+            (void)co_await updateQueryBuilder.execute();
+        }
+    }
+}
+
+ruvia::task<void> applyStream(ruvia::db_transaction& transaction, const media::StreamStatus& stream) {
+    const std::array<std::string_view, 6> upsertColumns{ "app", "stream", "schema", "online", "reader_count", "updated_at" };
+    auto upsertBuilder = transaction.repository<Stream>().insert_builder();
+    ruvia::db_values_builder upsertValues(upsertColumns);
+    upsertValues.row({ ruvia::db_expr::value(stream.app), ruvia::db_expr::value(stream.stream), ruvia::db_expr::value(stream.schema), ruvia::db_expr::value(stream.online), ruvia::db_expr::value(stream.readerCount), ruvia::db_expr::now() });
+    ruvia::db_conflict_options conflict;
+
+    const std::array<ruvia::borrowed_text, 3> conflictKeys{ { "app", "stream", "schema" } };
+    conflict.conflict_target_ = conflictKeys;
+
+    const std::array<ruvia::db_assignment, 3> updates{ { Stream::column<"online">().set_excluded(), Stream::column<"reader_count">().set_excluded(), Stream::column<"updated_at">().set_now() } };
+    const std::array<ruvia::borrowed_text, 3> updatedColumns{ { "online", "reader_count", "updated_at" } };
+    conflict.update_columns_ = updatedColumns;
+    conflict.update_set_ = updates;
+
+    conflict.update_where_ = (ruvia::db_tuple({ Stream::column<"online">("gb28181_stream").to_expr(), Stream::column<"reader_count">("gb28181_stream").to_expr() })).is_distinct_from(ruvia::db_tuple({ Stream::column<"online">().excluded(), Stream::column<"reader_count">().excluded() }));
+    upsertBuilder.insert_from(upsertColumns, upsertValues.query()).on_conflict(conflict);
+    (void)co_await upsertBuilder.execute();
+}
+
+struct Superseded {};
+
 } // namespace
 
-ruvia::task<bool> DeviceProjector::applyDevice(
-    ruvia::web_worker_context& context,
-    const device::Device& device,
-    device::DeviceChangeSet changes,
-    std::string_view ownerToken,
-    std::string_view streamMessageId
-) {
-    const auto observed = co_await observeOwner(context, device.id, device.online, ownerToken);
-    const auto result = co_await ruvia::db(context).in_transaction([&device, &changes, &observed, streamMessageId](ruvia::db_transaction& transaction) -> ruvia::task<ProjectionResult> {
-        if (!co_await consumeObservation(transaction, device.id, observed)) {
-            co_return ProjectionResult::OwnerChanged;
-        }
-
-        auto cursorQueryBuilder = transaction.repository<Device>().query_builder();
-        cursorQueryBuilder.select({ { "projection_cursor", (ruvia::db_expr::column(Device::column_name<"projection_cursor">()) >= projectionCursor(streamMessageId)) } }).where((ruvia::db_expr::column(Device::column_name<"id">()) == ruvia::db_expr::value(device.id))).lock({ .mode_ = ruvia::db_row_lock::update });
-        if ((co_await cursorQueryBuilder.get_scalar<bool>()).value_or(false)) {
-            co_return ProjectionResult::AlreadyApplied;
-        }
-        const auto lastSeen = service::common::utcTimestamp(device.lastSeen);
-
-        if (changes.contains(device::DeviceChange::Status) || changes.contains(device::DeviceChange::Catalog) ||
-            changes.contains(device::DeviceChange::DeviceName)) {
-
-            const std::array<std::string_view, 9> columns{ Device::column_name<"id">(), Device::column_name<"name">(), Device::column_name<"custom_name">(), Device::column_name<"manufacturer">(), Device::column_name<"remote_address">(), Device::column_name<"registration_source">(), Device::column_name<"online">(), Device::column_name<"last_seen_at">(), Device::column_name<"updated_at">() };
-            ruvia::db_values_builder values(columns);
-            values.row({
-                ruvia::db_expr::value(device.id),
-                ruvia::db_expr::value(device.name),
-                ruvia::db_expr::null_if(ruvia::db_expr::value(device.customName), ruvia::db_expr::value(std::string_view{})),
-                ruvia::db_expr::value(device.manufacturer),
-                ruvia::db_expr::value(device.remoteAddress),
-                ruvia::db_expr::value(device.registrationSource),
-                ruvia::db_expr::value(device.online),
-                (ruvia::db_expr::value(lastSeen)).cast(ruvia::db_data_type::timestamp_tz),
-                ruvia::db_expr::now(),
-            });
-
-            ruvia::db_conflict_options conflict;
-            std::vector<ruvia::db_assignment> updates;
-            updates.reserve(8);
-
-            const std::array<ruvia::borrowed_text, 1> conflictKeys{ Device::column_name<"id">() };
-            conflict.conflict_target_ = conflictKeys;
-            if (changes.contains(device::DeviceChange::Catalog)) {
-                updates.push_back(Device::column<"name">().set_excluded());
-                updates.push_back(Device::column<"manufacturer">().set_excluded());
+ruvia::task<bool> DeviceProjector::apply(ruvia::web_worker_context& context, Directory& directory, const ProjectionEvent& event) {
+    if (!directory.current(event)) {
+        co_return false;
+    }
+    try {
+        co_await ruvia::db(context).in_transaction([&directory, &event](ruvia::db_transaction& transaction) -> ruvia::task<void> {
+            if (const auto* device = std::get_if<DeviceProjection>(&event)) {
+                co_await applyDevice(transaction, device->device, device->changes);
+            } else {
+                co_await applyStream(transaction, std::get<StreamProjection>(event).stream);
             }
-            if (changes.contains(device::DeviceChange::Status) || changes.contains(device::DeviceChange::Catalog)) {
-                updates.push_back(Device::column<"remote_address">().set_excluded());
-                updates.push_back(Device::column<"registration_source">().set_excluded());
-                updates.push_back(Device::column<"online">().set_excluded());
-                updates.push_back(Device::column<"last_seen_at">().set_excluded());
+            // A REGISTER may have replaced this endpoint during a row-lock
+            // wait. Roll back before committing any part of the old catalog.
+            if (!directory.current(event)) {
+                throw Superseded{};
             }
-            if (changes.contains(device::DeviceChange::DeviceName)) {
-                updates.push_back(Device::column<"custom_name">().set_excluded());
-            }
-            updates.push_back(Device::column<"updated_at">().set_now());
-
-            std::array<ruvia::borrowed_text, 8> updateColumns;
-            for (std::size_t index = 0; index < updates.size(); ++index) {
-                updateColumns[index] = updates[index].column_;
-            }
-            conflict.update_columns_ = std::span<const ruvia::borrowed_text>(updateColumns.data(), updates.size());
-            conflict.update_set_ = updates;
-            auto builder = transaction.repository<Device>().insert_builder();
-            builder.insert_from(columns, values.query()).on_conflict(conflict);
-            (void)co_await builder.execute();
-        }
-        if (changes.contains(device::DeviceChange::Catalog)) {
-            co_await syncChannels(transaction, device);
-        }
-        if (changes.contains(device::DeviceChange::ChannelName)) {
-            std::vector<ruvia::db_case_branch> branches;
-            std::vector<std::string_view> channelIds;
-            const auto idCol = Channel::column<"id">();
-            for (const auto& channel : device.channels) {
-                if (channel.customName.empty()) {
-                    continue;
-                }
-                branches.push_back({ idCol == channel.id, ruvia::db_expr::value(channel.customName) });
-                channelIds.push_back(channel.id);
-            }
-            if (!branches.empty()) {
-                auto updateQueryBuilder = transaction.repository<Channel>().update_builder();
-                updateQueryBuilder.set(Channel::column<"custom_name">().set(ruvia::db_expr::case_when(branches)))
-                    .set(Channel::column<"updated_at">().set_now())
-                    .where(ruvia::db_expr::column(Channel::column_name<"device_id">()) == ruvia::db_expr::value(device.id))
-                    .and_where(idCol.in(channelIds));
-                (void)co_await updateQueryBuilder.execute();
-            }
-        }
-
-        auto cursorUpdateBuilder = transaction.repository<Device>().update_builder();
-        cursorUpdateBuilder.set(Device::column<"projection_cursor">().set(projectionCursor(streamMessageId))).where((ruvia::db_expr::column(Device::column_name<"id">()) == ruvia::db_expr::value(device.id)));
-        (void)co_await cursorUpdateBuilder.execute();
-        co_return ProjectionResult::Applied;
-    });
-    co_return result != ProjectionResult::OwnerChanged;
+        });
+    } catch (const Superseded&) {
+        co_return false;
+    }
+    // A COMMIT response can itself be delayed past the next REGISTER.
+    if (!directory.current(event)) {
+        co_return false;
+    }
+    directory.committed(event);
+    co_return true;
 }
 
-ruvia::task<bool> DeviceProjector::applyStream(
-    ruvia::web_worker_context& context,
-    const media::StreamStatus& stream,
-    std::string_view ownerToken,
-    std::string_view streamMessageId
-) {
-    const auto identity = media::StreamStatus::identity(stream.app, stream.stream, stream.schema);
-    const auto observed = co_await observeOwner(context, identity, stream.online, ownerToken);
-    const auto result = co_await ruvia::db(context).in_transaction([&identity, &stream, &observed, streamMessageId](ruvia::db_transaction& transaction) -> ruvia::task<ProjectionResult> {
-        if (!co_await consumeObservation(transaction, identity, observed)) {
-            co_return ProjectionResult::OwnerChanged;
-        }
-
-        auto cursorQueryBuilder = transaction.repository<Stream>().query_builder();
-        cursorQueryBuilder.select({ { "projection_cursor", (ruvia::db_expr::column(Stream::column_name<"projection_cursor">()) >= projectionCursor(streamMessageId)) } }).where((ruvia::db_expr::column(Stream::column_name<"app">()) == ruvia::db_expr::value(stream.app))).and_where((ruvia::db_expr::column(Stream::column_name<"stream">()) == ruvia::db_expr::value(stream.stream))).and_where((ruvia::db_expr::column(Stream::column_name<"schema">()) == ruvia::db_expr::value(stream.schema))).lock({ .mode_ = ruvia::db_row_lock::update });
-        if ((co_await cursorQueryBuilder.get_scalar<bool>()).value_or(false)) {
-            co_return ProjectionResult::AlreadyApplied;
-        }
-
-        const std::array<std::string_view, 6> upsertColumns{ "app", "stream", "schema", "online", "reader_count", "updated_at" };
-        auto upsertBuilder = transaction.repository<Stream>().insert_builder();
-        ruvia::db_values_builder upsertValues(upsertColumns);
-        upsertValues.row({ ruvia::db_expr::value(stream.app), ruvia::db_expr::value(stream.stream), ruvia::db_expr::value(stream.schema), ruvia::db_expr::value(stream.online), ruvia::db_expr::value(stream.readerCount), ruvia::db_expr::now() });
-        ruvia::db_conflict_options conflict;
-
-        const std::array<ruvia::borrowed_text, 3> conflictKeys{ { "app", "stream", "schema" } };
-        conflict.conflict_target_ = conflictKeys;
-
-        const std::array<ruvia::db_assignment, 3> updates{ { Stream::column<"online">().set_excluded(), Stream::column<"reader_count">().set_excluded(), Stream::column<"updated_at">().set_now() } };
-        const std::array<ruvia::borrowed_text, 3> updatedColumns{ { "online", "reader_count", "updated_at" } };
-        conflict.update_columns_ = updatedColumns;
-        conflict.update_set_ = updates;
-
-        conflict.update_where_ = (ruvia::db_tuple({ Stream::column<"online">("gb28181_stream").to_expr(), Stream::column<"reader_count">("gb28181_stream").to_expr() })).is_distinct_from(ruvia::db_tuple({ Stream::column<"online">().excluded(), Stream::column<"reader_count">().excluded() }));
-        upsertBuilder.insert_from(upsertColumns, upsertValues.query()).on_conflict(conflict);
-        (void)co_await upsertBuilder.execute();
-
-        auto cursorUpdateBuilder = transaction.repository<Stream>().update_builder();
-        cursorUpdateBuilder.set(Stream::column<"projection_cursor">().set(projectionCursor(streamMessageId))).where((ruvia::db_expr::column(Stream::column_name<"app">()) == ruvia::db_expr::value(stream.app))).and_where((ruvia::db_expr::column(Stream::column_name<"stream">()) == ruvia::db_expr::value(stream.stream))).and_where((ruvia::db_expr::column(Stream::column_name<"schema">()) == ruvia::db_expr::value(stream.schema)));
-        (void)co_await cursorUpdateBuilder.execute();
-        co_return ProjectionResult::Applied;
-    });
-    co_return result != ProjectionResult::OwnerChanged;
-}
-
-ruvia::task<void> DeviceProjector::releaseUnownedDevice(ruvia::web_worker_context& context, std::string_view id) {
-    const auto observed = co_await observeOwner(context, id);
-    co_await ruvia::db(context).in_transaction([id, &observed](ruvia::db_transaction& transaction) -> ruvia::task<void> {
-        if (!co_await consumeObservation(transaction, id, observed)) {
-            co_return;
-        }
-
-        auto currentQueryBuilder = transaction.repository<Device>().query_builder();
-        currentQueryBuilder.select({ Device::column<"online">().select() }).where((ruvia::db_expr::column(Device::column_name<"id">()) == ruvia::db_expr::value(id))).lock({ .mode_ = ruvia::db_row_lock::update });
-        if (!(co_await currentQueryBuilder.get_scalar<bool>()).value_or(false)) {
-            co_return;
-        }
-
-        auto updateQueryBuilder = transaction.repository<Device>().update_builder();
-        updateQueryBuilder.set(Device::column<"online">().set(false)).set(Device::column<"updated_at">().set_now()).where((ruvia::db_expr::column(Device::column_name<"id">()) == ruvia::db_expr::value(id))).and_where((ruvia::db_expr::column(Device::column_name<"online">()) == ruvia::db_expr::value(true)));
-        (void)co_await updateQueryBuilder.execute();
-    });
-}
-
-ruvia::task<void> DeviceProjector::releaseUnownedStream(ruvia::web_worker_context& context, const media::StreamStatus& target) {
-    const auto& app = target.app;
-    const auto& stream = target.stream;
-    const auto& schema = target.schema;
-    const auto identity = media::StreamStatus::identity(app, stream, schema);
-    const auto observed = co_await observeOwner(context, identity);
-    co_await ruvia::db(context).in_transaction([&identity, &app, &stream, &schema, &observed](ruvia::db_transaction& transaction) -> ruvia::task<void> {
-        if (!co_await consumeObservation(transaction, identity, observed)) {
-            co_return;
-        }
-
-        auto currentQueryBuilder = transaction.repository<Stream>().query_builder();
-        currentQueryBuilder.select({ Stream::column<"online">().select() }).where((ruvia::db_expr::column(Stream::column_name<"app">()) == ruvia::db_expr::value(app))).and_where((ruvia::db_expr::column(Stream::column_name<"stream">()) == ruvia::db_expr::value(stream))).and_where((ruvia::db_expr::column(Stream::column_name<"schema">()) == ruvia::db_expr::value(schema))).lock({ .mode_ = ruvia::db_row_lock::update });
-        if (!(co_await currentQueryBuilder.get_scalar<bool>()).value_or(false)) {
-            co_return;
-        }
-
-        auto updateQueryBuilder = transaction.repository<Stream>().update_builder();
-        updateQueryBuilder.set(Stream::column<"online">().set(false)).set(Stream::column<"reader_count">().set(0)).set(Stream::column<"updated_at">().set_now()).where((ruvia::db_expr::column(Stream::column_name<"app">()) == ruvia::db_expr::value(app))).and_where((ruvia::db_expr::column(Stream::column_name<"stream">()) == ruvia::db_expr::value(stream))).and_where((ruvia::db_expr::column(Stream::column_name<"schema">()) == ruvia::db_expr::value(schema))).and_where((ruvia::db_expr::column(Stream::column_name<"online">()) == ruvia::db_expr::value(true)));
-        (void)co_await updateQueryBuilder.execute();
+ruvia::task<void> DeviceProjector::resetOnline(ruvia::web_worker_context& context) {
+    co_await ruvia::db(context).in_transaction([](ruvia::db_transaction& transaction) -> ruvia::task<void> {
+        auto devices = transaction.repository<Device>().update_builder();
+        devices.set(Device::column<"online">().set(false)).set(Device::column<"updated_at">().set_now()).where(Device::column<"online">().is_true());
+        (void)co_await devices.execute();
+        auto channels = transaction.repository<Channel>().update_builder();
+        channels.set(Channel::column<"online">().set(false)).set(Channel::column<"updated_at">().set_now()).where(Channel::column<"online">().is_true());
+        (void)co_await channels.execute();
+        auto streams = transaction.repository<Stream>().update_builder();
+        streams.set(Stream::column<"online">().set(false)).set(Stream::column<"reader_count">().set(0)).set(Stream::column<"updated_at">().set_now()).where(Stream::column<"online">().is_true() || Stream::column<"reader_count">() > 0);
+        (void)co_await streams.execute();
     });
 }
 

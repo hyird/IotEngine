@@ -885,7 +885,7 @@ try {
             )[0].count
         ),
         expiryTasks + 1,
-        'deadline expiry sends one effective disable across Service Workers'
+        'deadline expiry sends one effective disable across Workers'
     );
     assert.equal(
         (await db`SELECT status FROM vpn_peer WHERE id=${expiringPeer}`)[0].status,

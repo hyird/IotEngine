@@ -10,9 +10,11 @@
 #include <ruvia/db_repository.h>
 #include <ruvia/entity_interop.h>
 
+#include "service/common/collector/collector.port.h"
 #include "service/common/database/expression.h"
 #include "service/common/http/http.h"
 #include "service/common/types/uuid.h"
+#include "service/common/worker/port.h"
 #include "service/modules/device/device.tables.entity.h"
 #include "service/modules/edge_node/edge_node.tables.entity.h"
 #include "service/modules/link/link.entity.h"
@@ -94,15 +96,11 @@ ruvia::task<std::optional<service::auth::AclActor>> readScope(service::middlewar
     co_return co_await service::auth::ResourceAcl::loadActor(c, c.userId);
 }
 
-ruvia::task<void> fillMany(service::middleware::RequestContext& c, ruvia::model_boxed_array<LinkItemDto>& out, std::span<const entities::LinkDetails> rows) {
-    if (rows.empty()) {
-        co_return;
-    }
-    const auto runtimes = co_await LinkRuntimeService::load(c, rows);
+void fillMany(service::middleware::RequestContext& c, ruvia::model_boxed_array<LinkItemDto>& out, std::span<const entities::LinkDetails> rows) {
+    const auto& collector = common::requirePort<common::CollectorPort>(c, "Collector port is not registered");
     out.reserve(rows.size());
-    for (std::size_t rowIndex = 0; rowIndex < rows.size(); ++rowIndex) {
-        const auto& row = rows[rowIndex];
-        const auto& runtime = runtimes[rowIndex];
+    for (const auto& row : rows) {
+        const auto runtime = collector.link(row.get<"id">());
         auto& item = out.emplace_back(ruvia::from_entity<LinkItemDto>(row));
         item.set<"runtime">(LinkRuntimeService::describe(runtime));
         item.set<"endpointConfig">(LinkTargetService::readEndpoint(row, runtime));
@@ -151,8 +149,7 @@ ruvia::task<LinkPageDataDto> LinkQueryService::list(service::middleware::Request
     ruvia::model_boxed_array<LinkItemDto> links{};
     if (total > offset) {
         const auto rows = ruvia::decode_db_rows<entities::LinkDetails>(resultRows);
-        links.reserve(rows.size());
-        co_await fillMany(c, links, rows);
+        fillMany(c, links, rows);
     }
     LinkPageDataDto result{};
     result.set<"list">(std::move(links))
@@ -174,7 +171,7 @@ ruvia::task<ruvia::model_boxed_array<LinkItemDto>> LinkQueryService::listByIds(s
     applyFilters(query, filter, scope);
     query.and_where(entities::LinkEntity::column<"id">().in(values));
     const auto rows = co_await query.get_many<entities::LinkDetails>();
-    co_await fillMany(c, links, rows);
+    fillMany(c, links, rows);
     co_return links;
 }
 
@@ -199,7 +196,7 @@ ruvia::task<LinkItemDto> LinkQueryService::detail(service::middleware::RequestCo
         service::common::fail(kNotFoundErrorCode, "链路不存在", 404);
     }
     ruvia::model_boxed_array<LinkItemDto> items{};
-    co_await fillMany(c, items, std::span(&*row, 1));
+    fillMany(c, items, std::span(&*row, 1));
     if (!c.userId.empty()) {
         co_await requireLinkAccess(c, c.userId, id, row->get<"created_by">(), "read", row->get<"edge_node_id">());
     }

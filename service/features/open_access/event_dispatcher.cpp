@@ -1,104 +1,145 @@
 #include "service/features/open_access/event_dispatcher.h"
 
-#include <array>
-#include <cstddef>
+#include <chrono>
 #include <exception>
+#include <list>
+#include <memory>
 #include <optional>
-#include <span>
-#include <utility>
+#include <string_view>
 
-#include <ruvia/redis_executor.h>
+#include <ruvia/task_group.h>
+#include <ruvia/worker_timer.h>
 
-#include "service/common/access/access.message.h"
+#include "service/common/live/live.message.h"
+#include "service/common/live/live.port.h"
+#include "service/common/messaging/envelope.h"
+#include "service/common/types/uuid.h"
 #include "service/common/worker/identity.h"
-#include "service/features/open_access/delivery_batch.h"
-#include "service/features/open_access/delivery_catalog.h"
-#include "service/features/open_access/delivery_payload.h"
+#include "service/features/open_access/access_audit.h"
 #include "service/features/open_access/delivery_store.h"
-#include "service/features/open_access/device_event_queue.h"
-#include "service/features/open_access/target_delivery.h"
-#include "service/infra/redis/streams.h"
+#include "service/features/open_access/mqtt.transport.h"
+#include "service/features/open_access/outbound.transport.h"
+#include "service/features/open_access/webhook.transport.h"
+#include "service/features/telemetry/latest/latest.processor.h"
+#include "service/infra/logging/log.h"
+#include "service/infra/worker/uuid_v7.h"
 
 namespace service::access::delivery {
+namespace {
 
-ruvia::task<void> EventDeliveryDispatcher::dispatch(ruvia::web_worker_context& context, std::string_view stream, std::string_view group, std::vector<message::StreamMessage>& messages, ruvia::stop_token stop) {
-    DeviceEventQueue queues;
-    std::vector<message::StreamMessage> completed;
-    completed.reserve(messages.size());
-    for (auto& event : messages) {
-        if (message::supportedEvent(event.get("event_type"))) {
-            queues.push(event);
-        } else {
-            completed.push_back(std::move(event));
+ruvia::task<void> send(OutboundTransport& transport, Attempt& item, infra::WakeLatch& wake, ruvia::stop_token stop) {
+    const auto& target = item.target;
+    if (stop.stop_requested() || (target.expiresAtMs && target.expiresAtMs <= message::utcNowMilliseconds())) {
+        // 重新读库结算已过期的授权或重试，不记录未进行的网络请求。
+        item.completedAtMs = -1;
+    } else {
+        if (item.response.error.empty()) {
+            if (target.mqtt) {
+                MqttPublisher client(transport);
+                item.response = co_await client.publish(target, *item.event, stop);
+            } else {
+                WebhookClient client(transport);
+                item.response = co_await client.post(target, *item.event, stop);
+            }
+        }
+        item.completedAtMs = stop.stop_requested() && !item.response.error.empty() ? -1 : message::utcNowMilliseconds();
+    }
+    wake.notify();
+}
+
+// 子任务只在所属 Worker 写自己的槽位。提交中的一批和未完成的请求共用同一容量。
+void collectCompleted(ruvia::web_worker_context& context, std::list<Attempt>& active, std::list<Attempt>& completed) {
+    for (auto it = active.begin(); it != active.end();) {
+        auto current = it++;
+        if (current->completedAtMs < 0) {
+            active.erase(current);
+        } else if (current->completedAtMs > 0) {
+            current->logId = infra::nextUuidV7(context.worker_state<common::UuidV7State>());
+            completed.splice(completed.end(), active, current);
         }
     }
-    const auto devices = queues.devices();
-    const auto catalog = co_await loadCatalog(context, devices);
-    const auto realtimeDevices = queues.devices(true);
-    const auto realtime = co_await loadRealtimeDataBatch(context, realtimeDevices, catalog);
-    std::exception_ptr firstError;
-    while (!stop.stop_requested()) {
-        const auto heads = queues.heads();
-        if (heads.empty()) {
-            break;
+}
+
+} // namespace
+
+ruvia::task<void> dispatch(ruvia::web_worker_context& context, infra::WakeLatch& wake, ruvia::stop_token stop, std::function<void(std::uint64_t)> published) {
+    OutboundTransport transport(context.worker(), context.worker_state<AccessWorker>().allowPrivateOutbound);
+    // 仅保留已通过投递授权的实时设备。订阅变化时释放，后续按实际事件重新加入。
+    const auto subscription = context.worker_state<telemetry::latest::LiveView>().subscribe();
+    const auto& scope = context.worker_state<std::optional<common::WorkerIdentity>>().value().channels;
+    const auto watcher = context.worker_state<std::shared_ptr<common::LivePort>>()->watch(
+        { message::live::channel(scope, message::live::topic::kDeliveryTarget) },
+        [&subscription](std::string_view, std::string_view) {
+            subscription->updateVisible({});
+        },
+        [&subscription](bool) {
+            subscription->updateVisible({});
         }
-        std::array<InitialDelivery, DeviceEventQueue::kConcurrency> plans;
-        auto round = std::span(plans).first(heads.size());
-        for (std::size_t index = 0; index < heads.size(); ++index) {
-            const auto& message = *heads[index];
-            const auto device = catalog.find(message.get("device_id"));
-            if (device == catalog.end()) {
-                continue;
-            }
-            const auto found = device->second.targets.find(message.get("event_type"));
-            if (found == device->second.targets.end()) {
-                continue;
-            }
+    );
+    std::list<Attempt> active;
+    std::list<Attempt> completed;
+    ruvia::task_group sends(context.worker());
+    const ruvia::stop_group lifetime({ stop, sends.token() });
+    std::exception_ptr failure;
+    try {
+        while (!lifetime.token().stop_requested()) {
+            bool failed = false;
             try {
-                round[index].delivery = buildDelivery(context, message, device->second, realtime);
-                round[index].candidates = found->second;
-            } catch (...) {
-                round[index].error = std::current_exception();
-            }
-        }
-        try {
-            co_await initialTargets(context, round);
-        } catch (...) {
-            // 整次查询失败也不回滚已取得完整进度的设备，或阻塞没有订阅的设备。
-            for (auto& plan : round) {
-                if (!plan.candidates.empty() && !plan.error) {
-                    plan.error = std::current_exception();
+                collectCompleted(context, active, completed);
+                auto batch = co_await advance(context, active, completed, subscription.get());
+                if (batch.published) {
+                    published(batch.published);
+                }
+                if (stop.stop_requested()) {
+                    break;
+                }
+                if (batch.attempts.empty()) {
+                    if (!batch.published && !batch.retired) {
+                        (void)co_await wake.wait({ .timeout_ = batch.delay, .stop_token_ = lifetime.token() });
+                    }
+                    continue;
+                }
+                while (!batch.attempts.empty()) {
+                    auto item = batch.attempts.begin();
+                    sends.spawn(send(transport, *item, wake, lifetime.token()));
+                    active.splice(active.end(), batch.attempts, item);
+                }
+                // 同批快速回执一起结算，不在刚发出请求时就空查下一批。慢目标只等到本轮截止时间。
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(5);
+                while (!sends.empty() && !lifetime.token().stop_requested()) {
+                    const auto remaining = deadline - std::chrono::steady_clock::now();
+                    if (remaining <= std::chrono::steady_clock::duration::zero()) {
+                        break;
+                    }
+                    (void)co_await wake.wait({ .timeout_ = std::chrono::ceil<std::chrono::milliseconds>(remaining), .stop_token_ = lifetime.token() });
+                }
+            } catch (const std::exception& error) {
+                if (!stop.stop_requested()) {
+                    LOG_WARN << "open access delivery failed: " << error.what();
+                    failed = true;
                 }
             }
-        }
-        if (stop.stop_requested()) {
-            break;
-        }
-        std::array<InitialDelivery*, DeviceEventQueue::kConcurrency> active;
-        std::size_t count = 0;
-        for (auto& plan : round) {
-            if (!plan.error && !plan.targets.empty()) {
-                active[count++] = &plan;
+            // 写入失败保留原结果和日志 ID；不重发已经收到成功回执的网络请求。
+            if (failed) {
+                (void)co_await ruvia::sleep_for(context.worker(), std::chrono::milliseconds(250), lifetime.token());
             }
         }
-        co_await runBatch(context.worker(), count, stop, [&](std::size_t index, ruvia::stop_token token) {
-            return targets_.deliver(context, *active[index], token);
-        });
-        for (std::size_t index = 0; index < heads.size(); ++index) {
-            auto& event = *heads[index];
-            const auto& error = round[index].error;
-            queues.finish(event, !error);
-            if (!error) {
-                completed.push_back(std::move(event));
-            } else if (!firstError) {
-                firstError = error;
-            }
-        }
+    } catch (...) {
+        failure = std::current_exception();
     }
-    const auto& identity = context.worker_state<std::optional<common::WorkerIdentity>>().value();
-    co_await infra::redis::acknowledgeAndDeleteMany(ruvia::redis(context), identity.channels, stream, group, completed);
-    if (firstError) {
-        std::rethrow_exception(firstError);
+    sends.request_stop();
+    co_await sends.join();
+    try {
+        collectCompleted(context, active, completed);
+        if (!completed.empty()) {
+            (void)co_await advance(context, active, completed, nullptr);
+        }
+    } catch (const std::exception& error) {
+        // LISTEN 断开时连接池也可能不可用；未提交的目标随原事件 ID 在重新监听后恢复。
+        LOG_WARN << "open access delivery settlement interrupted: " << error.what();
+    }
+    if (failure) {
+        std::rethrow_exception(failure);
     }
 }
 

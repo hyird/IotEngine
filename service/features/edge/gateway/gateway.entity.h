@@ -16,6 +16,12 @@ RUVIA_DB_PROJECTION(FirmwareCleanupSchedule, RUVIA_DB_COLUMN(storage_path, std::
 
 namespace service::edge::gateway {
 
+// 已经发出的唤醒或心跳可能晚于换代。旧连接不能从新连接的队列取走任何内容。
+inline constexpr std::string_view kTakeQueuedScript = R"lua(
+if redis.call('GET',KEYS[1]) ~= ARGV[1] then return 0 end
+return redis.call('LPOP',KEYS[2])
+)lua";
+
 inline constexpr std::string_view kSaveLogResultScript = R"lua(
 redis.call('SET', KEYS[1], ARGV[1], 'EX', 60)
 if ARGV[2] == '1' then

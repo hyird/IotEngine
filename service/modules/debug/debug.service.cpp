@@ -8,7 +8,6 @@
 
 #include <ruvia/model_json.h>
 
-#include "service/common/collector/collector.message.h"
 #include "service/common/packet_log/packet_log.message.h"
 #include "service/infra/redis/commands.h"
 #include "service/modules/debug/debug.entity.h"
@@ -34,8 +33,8 @@ ruvia::task<ruvia::model_boxed_array<DebugAcquisitionDto>> packets(ruvia::redis_
     static const ruvia::redis_script readPackets{ entities::kReadDebugPacketsScript };
     const std::array<std::string_view, 1> keys{ indexKey };
     const std::array<std::string_view, 2> args{
-        service::message::collector::kDebugAcquisitionPrefix,
-        service::message::collector::kDebugPacketPrefix
+        message::packet_log::kAcquisitionPrefix,
+        message::packet_log::kPacketPrefix
     };
     auto reply = co_await redisExec.eval_script(readPackets, keys, args);
     if (reply.kind() != ruvia::redis_value::kind_type::array) {

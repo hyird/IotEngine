@@ -32,7 +32,8 @@ local now=tonumber(clock[1])*1000+math.floor(tonumber(clock[2])/1000)
 redis.call('HSET',KEYS[1],'state',ARGV[1],'finished_at_ms',now)
 return 1
 )lua";
-        const std::string key = std::string(DebugAcquisitionStorage::prefix) + std::string(acquisitionId);
+        std::string key(message::packet_log::kAcquisitionPrefix);
+        key.append(acquisitionId);
         const std::string_view keys[]{ key }, args[]{ state };
         static const ruvia::redis_script script{ kScript };
         const auto result = co_await redis.eval_script(script, keys, args);
@@ -54,12 +55,12 @@ return 1
         static constexpr std::string_view kScript = R"lua(
 local fields={}
 for i=1,#ARGV,2 do fields[ARGV[i]]=ARGV[i+1] end
-local prefix='iot:debug:v4:'
+local acquisitionPrefix,packetPrefix=fields.acquisition_prefix,fields.packet_prefix
+fields.acquisition_prefix,fields.packet_prefix=nil,nil
 local acquisition=fields.acquisition_id
 if not acquisition or acquisition=='' then return redis.error_reply('missing acquisition ID') end
-local packet=prefix..'packet:'..fields.event_id
-local round=fields.acquisition_prefix..acquisition
-fields.acquisition_prefix=nil
+local packet=packetPrefix..fields.event_id
+local round=acquisitionPrefix..acquisition
 local members=round..':packets'
 local hasPayload=fields.payload_hex and fields.payload_hex~=''
 local hasPacket=hasPayload or (fields.parsed_json and fields.parsed_json~='')
@@ -161,13 +162,13 @@ if hasPacket then
 end
 redis.call('PEXPIREAT',round,expires)
 local function retire(id)
-    local value=prefix..'acquisition:'..id
+    local value=acquisitionPrefix..id
     for _,name in ipairs({'link_index','device_index'}) do
         local index=redis.call('HGET',value,name)
         if index and redis.call('ZSCORE',index,id) then return end
     end
     for _,packetId in ipairs(redis.call('ZRANGE',value..':packets',0,-1)) do
-        redis.call('DEL',prefix..'packet:'..packetId)
+        redis.call('DEL',packetPrefix..packetId)
     end
     redis.call('SET',value..':retired','1','PX',86400000)
     redis.call('DEL',value..':packets',value)
@@ -236,7 +237,9 @@ return changed and 1 or 0
                                                                                                                         : "running";
             std::vector<std::string_view> args{
                 "acquisition_prefix",
-                DebugAcquisitionStorage::prefix,
+                message::packet_log::kAcquisitionPrefix,
+                "packet_prefix",
+                message::packet_log::kPacketPrefix,
                 columnName<DebugAcquisitionHash, "acquisition_id">(),
                 acquisitionId,
                 columnName<DebugPacketHash, "link_id">(),

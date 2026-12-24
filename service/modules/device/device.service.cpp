@@ -5,7 +5,6 @@
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
-#include <exception>
 #include <functional>
 #include <optional>
 #include <set>
@@ -30,10 +29,8 @@
 #include "service/common/edge/snapshot.port.h"
 #include "service/common/http/http.h"
 #include "service/common/telemetry/defaults.h"
-#include "service/common/telemetry/telemetry.port.h"
 #include "service/common/types/uuid.h"
 #include "service/common/worker/port.h"
-#include "service/infra/logging/log.h"
 #include "service/infra/worker/uuid_v7.h"
 #include "service/modules/device/device.entity.h"
 #include "service/modules/device/external_io/external_io.service.h"
@@ -723,12 +720,6 @@ ruvia::task<void> DeviceService::remove(service::middleware::RequestContext& c, 
         }
         co_return co_await service::common::stageEdgeSnapshot(c, transaction, edgeNodeId, c.userId);
     });
-    try {
-        co_await service::common::requirePort<service::common::TelemetryPort>(c, "Telemetry port is not registered")
-            .eraseDevice(service::common::connectionContext(c), id);
-    } catch (const std::exception& error) {
-        LOG_WARN << "device telemetry erase failed: device=" << id << " error=" << error.what();
-    }
     if (!snapshotEvent.empty()) {
         (void)co_await service::common::queueEdgeSnapshot(c, snapshotEvent);
     }

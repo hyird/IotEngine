@@ -1,17 +1,11 @@
 import assert from 'node:assert/strict';
-import { HttpRequestError } from '../../../web/lib/http';
 import { LiveSubscriptions } from '../../../web/lib/live_subscriptions';
 import { SseTransport } from '../../../web/lib/sse_transport';
-import {
-    apiBase,
-    collectorInstanceId,
-    databaseUrl,
-    redisUrl,
-} from '../../fixtures/integration/architecture-fixture';
+import { apiBase, databaseUrl, redisUrl } from '../../fixtures/integration/architecture-fixture';
 import {
     ADMIN_USER_ID,
     ensureAuthSession,
-    signAccessToken,
+    signAccessToken as token,
     until,
 } from '../../fixtures/integration/integration-helpers-fixture';
 import { openSnapshotSubscription } from '../../fixtures/live/sse-fixture';
@@ -38,8 +32,6 @@ const collectorLinks = [crypto.randomUUID(), crypto.randomUUID()]
 let actor = admin;
 let model = '';
 const streams: Awaited<ReturnType<typeof openSnapshotSubscription>>[] = [];
-
-const token = (userId) => signAccessToken(userId);
 
 async function request(method: string, path: string, body?: unknown, code = 0) {
     const response = await fetch(apiBase + path, {
@@ -229,9 +221,8 @@ try {
             (await db`SELECT id FROM link WHERE id=${expiring} AND NOT debug_enabled`).length === 1,
         'expired debug lease did not disable capture'
     );
-    // The disabled fixture link has no live socket or runtime writer.
-    const instance = await collectorInstanceId(redis);
-    const runtimeKey = `iot:runtime:link:${expiring}:worker:${instance}:0`;
+    // Interrupt only the first HTTP stream; the recovered connection must read a fresh page.
+    const disconnect = new AbortController();
     type LinkPage = { list: { id: string; name: string }[]; total: number };
     const attempts: number[] = [];
     const errors: Error[] = [];
@@ -243,7 +234,13 @@ try {
         session: () => session,
         refresh: async () => false,
         transport: new SseTransport({
-            fetch: ((url, init) => fetch(apiBase + String(url), init)) as typeof fetch,
+            fetch: ((url, init) => {
+                if (disconnect.signal.aborted) return fetch(apiBase + String(url), init);
+                const signals = init?.signal
+                    ? [init.signal, disconnect.signal]
+                    : [disconnect.signal];
+                return fetch(apiBase + String(url), { ...init, signal: AbortSignal.any(signals) });
+            }) as typeof fetch,
             retryDelay: (attempt) => {
                 attempts.push(attempt);
                 return resume.promise;
@@ -270,24 +267,20 @@ try {
     try {
         const initial = await page.first(signal);
         assert.equal(initial.list.find((row) => row.id === expiring)?.name, originalName);
-        await redis.send('SET', [runtimeKey, 'invalid']);
-        const response = await fetch(apiBase + '/v1/links?keyword=' + tag, {
-            headers: { Authorization: 'Bearer ' + token(admin) },
-            signal: AbortSignal.timeout(10000),
-        });
-        assert.equal(response.status, 503, 'Redis read failure reported a stopped link');
-        await response.body?.cancel();
-
-        await redis.send('PUBLISH', [linkTopic, expiring]);
+        disconnect.abort();
         signal.throwIfAborted();
         signal.addEventListener('abort', () => interrupted.reject(signal.reason), { once: true });
-        const failure = await interrupted.promise;
-        assert(failure instanceof HttpRequestError);
-        assert.equal(failure.status, 503);
-        assert.equal(failure.code, 10009);
-        await redis.send('DEL', [runtimeKey]);
+        await interrupted.promise;
         await db`UPDATE link SET name=${recoveredName} WHERE id=${expiring}`;
-        const recovery = page.first(signal);
+        const current = await request('GET', `/v1/links?keyword=${tag}`);
+        const row = current.list.find((item: { id: string }) => item.id === expiring);
+        assert.equal(row.runtime.state, 'stopped');
+        assert.equal(row.name, recoveredName);
+        const recovery = page
+            .filter((value) =>
+                value.list.some((item) => item.id === expiring && item.name === recoveredName)
+            )
+            .first(signal);
         resume.resolve();
         const restored = await recovery;
         assert.equal(restored.list.find((row) => row.id === expiring)?.name, recoveredName);
@@ -314,7 +307,6 @@ try {
     } finally {
         release();
         resume.resolve();
-        await redis.send('DEL', [runtimeKey]);
     }
     await db`DELETE FROM link WHERE id IN (${collectorLinks[0]},${collectorLinks[1]})`;
     console.log('PASS edge links precede manual links in HTTP and SSE across pagination');

@@ -112,7 +112,7 @@ class DebugService final {
     static ruvia::task<debug::EventResult> authenticateDebugConnection(debug::EventContext& c, const DebugAuthenticationBody& body);
 };
 
-// One edge debug WebSocket on its accepting Service Worker: request
+// One edge debug WebSocket on its accepting Worker: request
 // multiplexing, authorization re-checks, resource cleanup and directed waits
 // for the subscription topics its handlers return.
 class DebugConnection final {

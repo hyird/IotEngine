@@ -645,7 +645,7 @@ ZlmSdk::openRtpServer(const std::string& deviceId, const std::string& channelId,
     const auto [rtpPortStart, rtpPortEnd] = rtpPortRange(config_);
     const auto attempts = (rtpPortEnd - rtpPortStart) / 2U + 1U;
     // A stream gets an owner only while it is created by the SIP actor on
-    // the originating Collector Worker. An SDK call without that
+    // the originating Worker. An SDK call without that
     // scope remains unowned; it is never assigned from a device or stream ID.
     const auto owner = actorOwner_;
 

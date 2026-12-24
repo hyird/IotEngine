@@ -14,11 +14,13 @@ namespace service::common {
 struct Gb28181ControlPort final {
     ruvia::task<service::message::gb28181::Health> (*health)(ruvia::context&){};
     ruvia::task<service::message::gb28181::DeviceList> (*devices)(ruvia::context&){};
-    ruvia::task<service::message::gb28181::Action> (*streamResolve)(ruvia::context&, std::string_view){};
-    ruvia::task<std::string> (*executeControl)(ruvia::context&, std::string_view, const service::message::gb28181::ControlRequest&){};
+    bool (*mediaStarted)(ruvia::context&){};
+    std::string (*sessionDevice)(ruvia::context&, const std::string&){};
+    std::string (*streamDevice)(ruvia::context&, const std::string&){};
+    ruvia::task<service::message::gb28181::ControlResult> (*executeControl)(ruvia::context&, service::message::gb28181::ControlRequest){};
 
     [[nodiscard]] explicit operator bool() const noexcept {
-        return health && devices && streamResolve && executeControl;
+        return health && devices && mediaStarted && sessionDevice && streamDevice && executeControl;
     }
 };
 

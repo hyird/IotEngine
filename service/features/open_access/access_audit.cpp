@@ -2,100 +2,62 @@
 
 #include <array>
 #include <cstdint>
-#include <optional>
-#include <string>
-#include <string_view>
+#include <exception>
+#include <memory>
+#include <stdexcept>
+#include <utility>
 
 #include <ruvia/db_installer.h>
 #include <ruvia/db_pg_repository.h>
 #include <ruvia/db_repository.h>
-#include <ruvia/model_json.h>
-#include <ruvia/redis_executor.h>
+#include <ruvia/utf8.h>
 
+#include "service/common/database/expression.h"
 #include "service/common/messaging/envelope.h"
 #include "service/common/types/uuid.h"
-#include "service/common/worker/identity.h"
 #include "service/infra/logging/log.h"
-#include "service/infra/redis/streams.h"
 #include "service/infra/worker/uuid_v7.h"
 #include "service/modules/open_access/open_access.tables.entity.h"
-#include "service/utils/number.h"
 
 namespace service::access {
 
+struct AccessAuditor::Batch final {
+    explicit Batch(const ruvia::worker_ref& worker) : done(worker) {}
+
+    infra::WakeLatch done;
+    ruvia::db_query incoming;
+    std::size_t count{};
+    std::size_t bytes{};
+};
+
 ruvia::task<void> AccessAuditor::publish(ruvia::context& context, const message::access::AuditRequest& request) {
-    constexpr std::size_t kCapacity = 100000;
-    const auto& identity = context.worker_state<std::optional<common::WorkerIdentity>>().value();
-    std::vector<service::message::StreamField> fields;
-    fields.reserve(11);
-    fields.emplace_back("log_id", service::infra::nextUuidV7(context.worker_state<common::UuidV7State>()));
-    fields.emplace_back("access_key_id", std::string(request.accessKeyId));
-    fields.emplace_back("action", std::string(request.action));
-    fields.emplace_back("http_method", std::string(request.method));
-    fields.emplace_back("target", std::string(request.target));
-    fields.emplace_back("request_ip", std::string(request.requestIp));
-    fields.emplace_back("http_status", std::to_string(request.httpStatus));
-    fields.emplace_back("device_id", std::string(request.deviceId));
-    fields.emplace_back("request_payload", std::string(request.requestPayload));
-    fields.emplace_back("response_payload", std::string(request.responsePayload));
-    fields.emplace_back("used_at_ms", std::to_string(service::message::utcNowMilliseconds()));
-    (void)co_await service::infra::redis::appendStreamEntry(
-        ruvia::redis(context),
-        identity.channels,
-        service::message::access::stream::audit(),
-        fields,
-        kCapacity
-    );
+    namespace sql = common::database;
+    using Expr = ruvia::db_expr;
+    using Type = ruvia::db_data_type;
+    constexpr std::size_t kBatchBytes = 2 * 1024 * 1024;
+    constexpr std::size_t kBatchCount = 100;
+    auto* owner = context.worker_state<AccessWorker>().auditor;
+    const auto bytes = request.requestPayload.size() + request.responsePayload.size() + request.target.size() + request.requestIp.size();
+    if (!owner || owner->closing_ || owner->batches_.size() >= 8 || (owner->bytes_ && owner->bytes_ + bytes > 4 * kBatchBytes)) {
+        throw std::runtime_error("audit queue unavailable");
+    }
+    auto& batches = owner->batches_;
+    if (batches.empty() || batches.back()->count >= kBatchCount || batches.back()->bytes + bytes > kBatchBytes) {
+        batches.push_back(std::make_shared<Batch>(context.worker()));
+    }
+    auto batch = batches.back();
+    const auto logId = infra::nextUuidV7(context.worker_state<common::UuidV7State>());
+    batch->incoming.values({ sql::integer(static_cast<std::int64_t>(batch->count)), sql::uuid(logId), sql::uuid(request.accessKeyId), sql::text(request.action), sql::text(request.method), sql::text(ruvia::utf8_prefix(request.target, 255)), sql::text(ruvia::utf8_prefix(request.requestIp, 64)), sql::integer(request.httpStatus), sql::nullableUuid(request.deviceId), Expr::value(request.requestPayload).cast(Type::jsonb), Expr::value(request.responsePayload).cast(Type::jsonb), Expr::value(message::utcNowMilliseconds()).cast(Type::big_int) });
+    ++batch->count;
+    owner->bytes_ += bytes;
+    batch->bytes += bytes;
+    owner->wake_.notify();
+    // 一批的所有请求等待同一次提交。审计失败由后台统一记录，不改变已受理的命令。
+    (void)co_await batch->done.wait();
 }
 
-ruvia::task<void> AccessAuditor::persist(
-    ruvia::web_worker_context& context,
-    const std::vector<message::StreamMessage>& messages
-) {
+static auto auditWrite(ruvia::web_worker_context& context, const ruvia::db_query& incoming) {
     using Log = service::open_access::entities::OpenAccessLogEntity;
-    if (messages.empty()) {
-        co_return;
-    }
-    ruvia::db_query incoming;
-    std::size_t validCount = 0;
-    const auto boundText = [](std::string_view value, std::size_t limit) -> std::string_view {
-        return value.size() > limit ? value.substr(0, limit) : value;
-    };
-    const auto validJsonOrEmpty = [](std::string_view value) -> std::string_view {
-        if (value.empty()) {
-            return "{}";
-        }
-        return ruvia::json_value::parse(value).has_value() ? value : std::string_view{ "{}" };
-    };
-    for (std::size_t index = 0; index < messages.size(); ++index) {
-        const auto logId = messages[index].get("log_id");
-        const auto accessKeyId = messages[index].get("access_key_id");
-        if (!ruvia::uuid::try_parse(logId) || !ruvia::uuid::try_parse(accessKeyId)) {
-            LOG_WARN << "skipping malformed open access audit message id=" << messages[index].id;
-            continue;
-        }
-        auto deviceId = messages[index].get("device_id");
-        if (!deviceId.empty() && !ruvia::uuid::try_parse(deviceId)) {
-            deviceId = {};
-        }
-        const auto httpStatus = service::utils::parseInt64(
-            std::optional<std::string_view>(messages[index].get("http_status"))
-        );
-        const auto usedAt = service::utils::parseInt64(
-            std::optional<std::string_view>(messages[index].get("used_at_ms"))
-        );
-        const auto action = boundText(messages[index].get("action"), 64);
-        const auto httpMethod = boundText(messages[index].get("http_method"), 16);
-        const auto target = boundText(messages[index].get("target"), 255);
-        const auto requestIp = boundText(messages[index].get("request_ip"), 64);
-        const auto requestPayload = validJsonOrEmpty(messages[index].get("request_payload"));
-        const auto responsePayload = validJsonOrEmpty(messages[index].get("response_payload"));
-        incoming.values({ (ruvia::db_expr::value(static_cast<std::int64_t>(index))).cast(ruvia::db_data_type::big_int), (ruvia::db_expr::value(logId)).cast(ruvia::db_data_type::uuid), (ruvia::db_expr::value(accessKeyId)).cast(ruvia::db_data_type::uuid), (ruvia::db_expr::value(action)).cast(ruvia::db_data_type::text), (ruvia::db_expr::value(httpMethod)).cast(ruvia::db_data_type::text), (ruvia::db_expr::value(target)).cast(ruvia::db_data_type::text), (ruvia::db_expr::value(requestIp)).cast(ruvia::db_data_type::text), (ruvia::db_expr::value(httpStatus.value_or(0))).cast(ruvia::db_data_type::integer), (ruvia::db_expr::null_if(ruvia::db_expr::value(deviceId), ruvia::db_expr::value(""))).cast(ruvia::db_data_type::uuid), (ruvia::db_expr::value(requestPayload)).cast(ruvia::db_data_type::jsonb), (ruvia::db_expr::value(responsePayload)).cast(ruvia::db_data_type::jsonb), (ruvia::db_expr::value(usedAt.value_or(service::message::utcNowMilliseconds()))).cast(ruvia::db_data_type::big_int) });
-        ++validCount;
-    }
-    if (validCount == 0) {
-        co_return;
-    }
     ruvia::pg_query latestUsage;
     latestUsage
         .select({ ruvia::db_expr::table_column("incoming", "access_key_id"), ruvia::db_expr::table_column("incoming", "request_ip"), ruvia::db_expr::table_column("incoming", "used_at_ms") })
@@ -137,7 +99,30 @@ ruvia::task<void> AccessAuditor::persist(
     const std::array<ruvia::borrowed_text, 12> sourceColumns4{ { "sequence", "log_id", "access_key_id", "action", "http_method", "target", "request_ip", "http_status", "device_id", "request_payload", "response_payload", "used_at_ms" } };
     const std::array<ruvia::borrowed_text, 1> conflictColumns5{ { Log::column<"id">().name() } };
     ruvia::pg_write_query_builder(writeBuilder).with("incoming", incoming, { .columns_ = sourceColumns4 }).with("latest_usage", latestUsage.query(), { .materialization_ = ruvia::pg_materialization::materialized }).with("usage_updated", usageUpdated.query()).builder().insert_from(writeColumns, logRows).on_conflict({ .conflict_target_ = conflictColumns5, .do_nothing_ = true });
-    (void)co_await writeBuilder.execute();
+    return writeBuilder;
+}
+
+ruvia::task<void> AccessAuditor::run(ruvia::web_worker_context& context, ruvia::stop_token stop) {
+    for (;;) {
+        closing_ = stop.stop_requested();
+        if (batches_.empty()) {
+            if (closing_) {
+                co_return;
+            }
+            (void)co_await wake_.wait({ .stop_token_ = stop });
+            continue;
+        }
+        auto batch = std::move(batches_.front());
+        batches_.pop_front();
+        try {
+            const auto write = auditWrite(context, batch->incoming);
+            (void)co_await write.execute();
+        } catch (const std::exception& error) {
+            LOG_WARN << "open access audit failed for " << batch->count << " requests: " << error.what();
+        }
+        bytes_ -= batch->bytes;
+        batch->done.close();
+    }
 }
 
 } // namespace service::access

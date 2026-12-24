@@ -1,27 +1,21 @@
 #include "service/features/collector/collector.runtime.h"
 
-#include <cstdint>
-#include <stdexcept>
+#include <chrono>
+#include <exception>
+#include <string>
+#include <string_view>
 #include <utility>
 
 #include <ruvia/asio_bridge.h>
-#include <ruvia/operation_options.h>
-#include <ruvia/timeout_duration.h>
+#include <ruvia/task_group.h>
 
-#include "service/common/live/live.message.h"
-#include "service/infra/redis/streams.h"
-#include "service/infra/worker/uuid_v7.h"
+#include "service/infra/logging/log.h"
 
 namespace service::collector {
 
-CollectorWorker::CollectorWorker(ruvia::event_loop_ref loop, std::unique_ptr<ruvia::redis_client> redisClient, common::WorkerIdentity identity, std::shared_ptr<service::common::LivePort> hub, std::shared_ptr<const telemetry::Router> router)
-    : identity_(std::move(identity)), workerInstanceId_(service::infra::nextUuidV7(uuidState_)), consumer_("collector-" + std::to_string(identity_.index)),
-      control_{ message::controlStream(identity_.index, identity_.instanceId) },
-      high_{ message::commandStream(identity_.index, true, identity_.instanceId) },
-      normal_{ message::commandStream(identity_.index, false, identity_.instanceId) },
-      loop_(std::move(loop)), workerHandle_(loop_.worker()), redisClient_(std::move(redisClient)), redis_(redisClient_->executor().with_options({ .timeout_ = std::chrono::seconds(30) })),
-      hub_(std::move(hub)), workWake_(workerHandle_), scheduler_(loop_), scope_(workerHandle_),
-      tcp_(uuidState_, ruvia::asio_context(loop_), scheduler_.borrowTcpDeadlines(), identity_.index, identity_.count, [this](ProtocolConnectionInfo info) {
+CollectorWorker::CollectorWorker(ruvia::event_loop_ref loop, common::UuidV7State& uuidState, ruvia::redis_executor redis, const common::WorkerIdentity& identity, Directory& directory, Commands& commands, SnapshotStore& snapshots, telemetry::Buffer& buffer)
+    : identity_(identity), directory_(directory), commands_(commands), snapshots_(snapshots), worker_(loop.worker()), wake_(std::make_shared<infra::WakeLatch>(worker_)), scheduler_(loop),
+      tcp_(uuidState, ruvia::asio_context(loop), scheduler_.borrowTcpDeadlines(), identity_.index, identity_.count, [this](ProtocolConnectionInfo info) {
           sessions_.connected(std::move(info));
       },
            [this](IngressPacket packet) {
@@ -30,212 +24,67 @@ CollectorWorker::CollectorWorker(ruvia::event_loop_ref loop, std::unique_ptr<ruv
            [this](std::string id, std::string reason) {
                sessions_.disconnected(std::move(id), std::move(reason));
            },
-           [this](const std::string& linkId) {
-               snapshots_.update(linkId);
+           [this](const std::string& id) {
+               if (auto state = tcp_.linkState(id)) {
+                   directory_.update(std::move(*state));
+               }
            }),
-      sessions_(redis_, std::move(router), uuidState_, identity_, workerInstanceId_, group_, consumer_, workerHandle_, scheduler_, tcp_), snapshots_(redis_, identity_, workerInstanceId_, scope_, sessions_, tcp_) {}
+      sessions_(redis.with_options({ .timeout_ = std::chrono::seconds(30) }), buffer, uuidState, identity_, directory_, commands_, worker_, scheduler_, tcp_) {}
 
-CollectorWorker::~CollectorWorker() {
-    if (!stopping_) {
-        stop();
-    }
+void CollectorWorker::initialize() {
+    directory_.registerWorker(identity_.index, worker_, [this](std::string_view id) {
+        tcp_.close(id, "device_re_registered");
+    });
+    commands_.bind(identity_.index, worker_, wake_);
+    sessions_.initialize(snapshots_.subscribe(identity_.index, worker_, wake_));
 }
 
-ruvia::task<void> CollectorWorker::initialize() {
-    auto configChannel = message::live::channel(identity_.channels, message::live::topic::kRuntimeConfig);
-    std::vector<std::string> channels;
-    channels.reserve(4);
-    channels.push_back(configChannel);
-    for (const auto* input : { &high_, &normal_, &control_ }) {
-        co_await infra::redis::ensureGroup(redis_, input->stream, group_);
-        channels.emplace_back(message::consumer::inputChannel(identity_.channels, input->stream));
-    }
-    workWatcher_ = hub_->watch(
-        std::move(channels),
-        [this, configChannel = std::move(configChannel)](std::string_view channel, std::string_view) {
-            if (channel == configChannel) {
-                snapshots_.requestRecovery();
+ruvia::task<void> CollectorWorker::run(ruvia::stop_token stop) {
+    while (!stop.stop_requested()) {
+        const auto next = snapshots_.current();
+        if (next != sessions_.snapshot()) {
+            const auto plan = sessions_.reconcile(next);
+            for (const auto& id : plan.affectedLinks) {
+                if (!next->findLink(id)) {
+                    directory_.eraseLink(identity_.index, id);
+                }
             }
-            workWake_.notify();
-        },
-        [this](bool ready) {
-            if (ready) {
-                recoverInputs();
-                snapshots_.requestRecovery();
-                workWake_.notify();
-            }
+            co_await sessions_.refresh(plan);
         }
-    );
-    if (!workWatcher_->confirmed()) {
-        throw std::runtime_error("Collector subscriptions not confirmed at startup");
+        bool handled = false;
+        for (const bool high : { true, false }) {
+            auto tasks = commands_.take(identity_.index, high, 16);
+            if (tasks.empty()) {
+                continue;
+            }
+            handled = true;
+            ruvia::task_group batch(worker_);
+            for (auto& task : tasks) {
+                batch.spawn(sessions_.dispatch(std::move(task), high));
+            }
+            co_await batch.join();
+        }
+        if (!handled && co_await wake_->wait({ .stop_token_ = stop }) != ruvia::wait_status::value) {
+            break;
+        }
     }
-    co_await snapshots_.initialize();
-    scheduleTick();
-}
-
-void CollectorWorker::stop() noexcept {
-    stopping_ = true;
-    workWatcher_.reset();
-    scheduler_.cancel(tickToken_);
-    snapshots_.stop();
-    workWake_.close();
-    tcp_.stop();
-    sessions_.stop();
 }
 
 ruvia::task<void> CollectorWorker::shutdown() {
-    if (stopping_) {
-        co_return;
-    }
-    stop();
-    // TCP 关闭已将断开事件追加到各连接队尾，先排空它们再取消后台任务。
+    snapshots_.unsubscribe(identity_.index);
+    commands_.unbind(identity_.index);
+    directory_.unregisterWorker(identity_.index);
+    wake_->close();
+    tcp_.stop();
+    sessions_.stop();
     try {
         co_await sessions_.join();
+    } catch (const std::exception& error) {
+        LOG_ERROR << "[Collector] shutdown_sessions_failed: " << error.what();
     } catch (...) {
-        logShutdownFailure("sessions");
-    }
-    scope_.request_stop();
-    try {
-        co_await scope_.join();
-    } catch (...) {
-        logShutdownFailure("task_group");
-    }
-    co_await sessions_.releaseRoutes();
-    try {
-        co_await snapshots_.erase();
-    } catch (...) {
-        logShutdownFailure("snapshot_cleanup");
+        LOG_ERROR << "[Collector] shutdown_sessions_failed: unknown error";
     }
     scheduler_.stop();
-}
-
-void CollectorWorker::recoverInputs() noexcept {
-    for (auto* input : { &control_, &high_, &normal_ }) {
-        input->recovering = true;
-    }
-}
-
-auto CollectorWorker::scheduleTick(std::chrono::milliseconds delay) -> void {
-    if (stopping_) {
-        return;
-    }
-    tickToken_ = scheduler_.scheduleAfter(delay, [this] {
-        tickToken_ = 0;
-        if (!stopping_) {
-            scope_.spawn(tick());
-        }
-    });
-}
-
-auto CollectorWorker::recoverClaimedMessages(std::string_view error) -> void {
-    LOG_WARN << "[Collector] " << error;
-    // A successful XREADGROUP can assign messages to this consumer before a broken
-    // connection prevents the reply from reaching us. Every local stream must therefore
-    // drain its own PEL after either a blocking or non-blocking read fails.
-    recoverInputs();
-    snapshots_.requestRecovery();
-    scheduleTick(kFailureDelay);
-}
-
-auto CollectorWorker::tick() -> ruvia::task<void> {
-    try {
-        co_await snapshots_.refresh();
-        bool handled = co_await consumeControl();
-        handled = co_await consumeCommand(true) || handled;
-        handled = co_await consumeCommand(false) || handled;
-        if (stopping_) {
-            co_return;
-        }
-        if (handled) {
-            scheduleTick();
-        } else {
-            scope_.spawn(waitForWork());
-        }
-    } catch (const std::exception& error) {
-        // XREADGROUP assigns a whole batch to this worker before the individual messages
-        // are processed. If one item fails, the remaining items are already in the PEL and
-        // a subsequent `>` read cannot see them. Re-enter recovery for every local stream;
-        // each stream is partitioned by worker, so this only replays messages already owned
-        // by this worker and does not introduce cross-worker claiming or polling.
-        recoverClaimedMessages(error.what());
-    } catch (...) {
-        recoverClaimedMessages("unknown_collector_exception");
-    }
-}
-
-ruvia::task<bool> CollectorWorker::consumeCommand(bool high) {
-    auto& input = high ? high_ : normal_;
-    const auto messages = co_await readAvailable(input, kCommandConsumeBatch);
-    ruvia::task_group batch(workerHandle_);
-    for (const auto& message : messages) {
-        batch.spawn(sessions_.dispatch(input.stream, message, high));
-    }
-    co_await batch.join();
-    co_return !messages.empty();
-}
-
-ruvia::task<bool> CollectorWorker::consumeControl() {
-    const auto messages = co_await readAvailable(control_, 32);
-    for (const auto& message : messages) {
-        const auto connectionId = message.get("connection_id");
-        if (!connectionId.empty()) {
-            tcp_.close(connectionId, message.get("reason").empty() ? "device_re_registered" : std::string(message.get("reason")));
-        }
-        co_await infra::redis::acknowledgeAndDelete(redis_, identity_.channels, control_.stream, group_, message.id);
-    }
-    co_return !messages.empty();
-}
-
-auto CollectorWorker::waitForWork() -> ruvia::task<void> {
-    try {
-        while (!stopping_) {
-            const auto deadline = snapshots_.nextDeadline();
-            const auto remaining = *ruvia::operation_deadline(deadline).remaining();
-            const auto status = remaining <= std::chrono::milliseconds(0)
-                ? ruvia::wait_status::timed_out
-                : co_await workWake_.wait({ .timeout_ = remaining, .stop_token_ = scope_.token() });
-            if (stopping_) {
-                co_return;
-            }
-            if (status == ruvia::wait_status::value) {
-                scheduleTick();
-                co_return;
-            }
-            co_await snapshots_.refresh();
-        }
-    } catch (const std::exception& error) {
-        if (!stopping_) {
-            recoverClaimedMessages(error.what());
-        }
-    } catch (...) {
-        if (!stopping_) {
-            recoverClaimedMessages("unknown_wait_exception");
-        }
-    }
-}
-
-auto CollectorWorker::readAvailable(Input& input, std::size_t count) -> ruvia::task<std::vector<message::StreamMessage>> {
-    const ruvia::redis_stream_read_view reads[]{ { .stream_ = input.stream, .id_ = input.recovering ? "0" : ">" } };
-    auto batches = co_await redis_.xread_group(group_, consumer_, reads, { .count_ = count });
-    std::vector<message::StreamMessage> messages;
-    if (batches && !batches->empty()) {
-        auto entries = std::move(batches->front()).take_entries();
-        messages.reserve(entries.size());
-        for (auto& entry : entries) {
-            // Deleted pending entries still need their ID so the consumer can finalize them.
-            auto& item = messages.emplace_back();
-            item.id = std::move(entry).take_id();
-            auto fields = std::move(entry).take_fields();
-            item.fields.reserve(fields.size());
-            for (auto& field : fields) {
-                item.fields.push_back({ std::move(field).take_key(), std::move(field).take_value() });
-            }
-        }
-    }
-    if (messages.empty()) {
-        input.recovering = false;
-    }
-    co_return messages;
 }
 
 } // namespace service::collector

@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <exception>
 #include <filesystem>
@@ -17,6 +18,7 @@
 #include <ruvia/db_installer.h>
 #include <ruvia/db_migration.h>
 #include <ruvia/db_result.h>
+#include <ruvia/event_loop_ref.h>
 #include <ruvia/http_client_types.h>
 #include <ruvia/http_error.h>
 #include <ruvia/redis_executor.h>
@@ -78,9 +80,43 @@ struct DatabaseMigrationReport final {
     bool storagePolicyChanged{};
 };
 
+// 旧版已从 PG 确认的事件、审计和回执可能只剩 Redis 副本。持有进程锁时只读检查，
+// 不能清空旧库或把尚未投递的消息当成已经完成。新装和已升级的库不需要这个连接。
+ruvia::task<void> checkUpgradeQueues(ruvia::event_loop_ref loop, const ruvia::redis_config& config) {
+    ruvia::redis_client client(loop, config);
+    std::exception_ptr failure;
+    try {
+        co_await client.connect({ .timeout_ = std::chrono::seconds(5) });
+        const auto redis = client.executor();
+        auto batch = redis.pipeline();
+        batch.command("XLEN", "iot:channel:open-access:event")
+            .command("XLEN", "iot:channel:open-access:audit")
+            .command("XLEN", "iot:channel:open-access:delivery-result")
+            .command("ZCARD", "iot:open-access:retry:schedule")
+            .command("XLEN", "iot:v3:command-result")
+            .command("XLEN", "iot:gb28181:projection");
+        for (const auto& reply : co_await std::move(batch).exec()) {
+            if (!reply.is_integer()) {
+                throw std::runtime_error("cannot inspect legacy Redis queues before upgrade");
+            }
+            if (reply.integer() != 0) {
+                throw std::runtime_error("drain legacy Redis queues with the previous IotEngine version before upgrade");
+            }
+        }
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    co_await client.shutdown();
+    if (failure) {
+        std::rethrow_exception(failure);
+    }
+}
+
 ruvia::task<DatabaseMigrationReport> prepareDatabaseOnLoop(
     ruvia::db_client& client,
     const ruvia::db_migrator& migrator,
+    ruvia::event_loop_ref loop,
+    const ruvia::redis_config& redis,
     const service::config::DeviceDataStoragePolicy& storagePolicy,
     bool runAdminBootstrap,
     const std::string& initialAdminPassword
@@ -94,6 +130,11 @@ ruvia::task<DatabaseMigrationReport> prepareDatabaseOnLoop(
         const auto lock = co_await database.query("SELECT pg_try_advisory_lock($1::bigint) AS acquired", service::message::lock::kServiceInstance);
         if (!lock.front().at("acquired").as<bool>().value()) {
             throw std::runtime_error("another IotEngine instance is already running on this database");
+        }
+        // 0001 安装这张表，0008 在三项本地化迁移的最后删除它。失败重试仍须检查。
+        const auto legacy = co_await database.query("SELECT to_regclass('public.gb28181_owner_fence') IS NOT NULL AS upgrading");
+        if (legacy.front().at("upgrading").as<bool>().value()) {
+            co_await checkUpgradeQueues(loop, redis);
         }
         auto schema = co_await migrator.migrate(service::config::kSchemaMigrations);
         const bool storagePolicyChanged = co_await service::config::applyDeviceDataStoragePolicy(database, storagePolicy);
@@ -118,6 +159,7 @@ ruvia::task<DatabaseMigrationReport> prepareDatabaseOnLoop(
 
 ruvia::db_config prepareDatabase(
     ruvia::db_config db,
+    const ruvia::redis_config& redis,
     const ruvia::env& env,
     bool runAdminBootstrap,
     const std::optional<std::string>& configuredAdminPassword
@@ -132,6 +174,8 @@ ruvia::db_config prepareDatabase(
     auto preparation = prepareDatabaseOnLoop(
         client,
         migrator,
+        loops.loop(0),
+        redis,
         storagePolicy,
         runAdminBootstrap,
         initialAdminPassword
@@ -156,12 +200,15 @@ ruvia::db_config prepareDatabase(
 // The application hooks own this state together. The lifecycle borrows the
 // diagnostics and worker owners; destroy it first, after the stop hook runs.
 struct ApplicationComponents final {
+    ApplicationComponents(const service::config::WorkerBudget& workersBudget, service::gb28181::Config gb, const ruvia::redis_config& redis)
+        : budget(workersBudget), gb28181(std::move(gb)), links(budget.count, gb28181.enabled), channels(redis.database_) {}
+
     service::config::WorkerBudget budget;
     service::gb28181::Config gb28181;
-    ruvia::redis_config collectorRedis;
+    service::assembly::WorkerLinks links;
+    service::message::RedisChannelScope channels;
     std::string instanceId;
-    service::assembly::ServiceWorkers workers;
-    service::assembly::CollectorWorkers collectorWorkers;
+    service::assembly::Workers workers;
     service::observability::RuntimeDiagnostics observability;
     service::assembly::ComponentLifecycle lifecycle{ observability };
 };
@@ -191,29 +238,15 @@ ruvia::task<ruvia::http_response> handleError(
 void startApplication(ruvia::application& app, ApplicationComponents& components) {
     auto workers = app.worker_refs();
     if (workers.empty() || workers.size() != components.workers.size()) {
-        throw std::runtime_error("service worker ownership does not match configuration");
+        throw std::runtime_error("worker count does not match configuration");
     }
     for (std::size_t index = 0; index < workers.size(); ++index) {
-        service::assembly::registerServiceWorkerLifecycle(*components.workers[index], workers[index]);
+        service::assembly::registerWorkerLifecycle(*components.workers[index], workers[index]);
     }
 
     auto& supervisor = components.lifecycle;
-    const auto router = service::assembly::telemetryRouter(components.workers);
-    supervisor.add({ .name = "prepare-workers", .start = [workers = std::move(workers), router, &components] {
-                        service::assembly::prepareServiceWorkers(
-                            components.workers,
-                            workers,
-                            components.instanceId,
-                            service::message::RedisChannelScope{ components.collectorRedis.database_ },
-                            components.budget.collector,
-                            router
-                        );
-                    },
-                     // Preparation registers cancellation directly with each Web Worker.
-                     .stop = [] {
-                     } });
-
-    std::vector<std::string> dependencies{ "prepare-workers" };
+    service::assembly::prepareWorkers(components.workers, workers, components.instanceId, components.channels, components.links);
+    std::vector<std::string> dependencies;
     if (components.gb28181.enabled) {
         supervisor.add({ .name = "gb28181-sdk", .dependencies = dependencies, .start = [] {
                             if (!service::gb28181::media::sdkSupervisor().started()) {
@@ -225,35 +258,11 @@ void startApplication(ruvia::application& app, ApplicationComponents& components
                          } });
         dependencies.push_back("gb28181-sdk");
     }
-    // 采集端把样本交给 Service Worker 落库：后启动、先停止，停止时归属方仍能完成提交。
-    supervisor.add({ .name = "service-workers", .dependencies = std::move(dependencies), .start = [&components] {
-                        service::assembly::startServiceWorkers(components.workers);
+    supervisor.add({ .name = "workers", .dependencies = std::move(dependencies), .start = [&components] {
+                        service::assembly::startWorkers(components.workers);
                     },
                      .stop = [&components] {
-                         service::assembly::stopServiceWorkers(components.workers);
-                     } });
-    supervisor.add({ .name = "collector", .dependencies = { "service-workers" }, .start = [router, &components] {
-                        components.collectorWorkers.start(
-                            components.collectorRedis,
-                            components.budget.collector,
-                            components.gb28181,
-                            components.instanceId,
-                            router
-                        );
-                        try {
-                            service::assembly::setCollectorStatus(components.workers, service::observability::ComponentState::Ready);
-                        } catch (...) {
-                            // The supervisor cannot roll back a component until start returns.
-                            components.collectorWorkers.stop();
-                            throw;
-                        }
-                    },
-                     .stop = [router, &components] {
-                         components.collectorWorkers.stop();
-                         if (!router->drain(std::chrono::seconds(5))) {
-                             LOG_WARN << "telemetry still pending at shutdown was not committed";
-                         }
-                         service::assembly::setCollectorStatus(components.workers, service::observability::ComponentState::Stopped);
+                         service::assembly::stopWorkers(components.workers);
                      } });
     supervisor.start();
 }
@@ -278,7 +287,7 @@ void configureServer(
         app.set_callbacks(ruvia::http_server_callbacks{ .access_ = &logAccess });
     }
     app.use<service::middleware::ValidationErrorCodeMiddleware<service::common::kValidationErrorCode>>();
-    service::assembly::installWorkerState(app, process, edge);
+    service::assembly::installWorkerState(app, process, edge, components->links);
     app.use_worker_state<service::middleware::AuthPort>(&service::auth::AuthController::port)
         .install(ruvia::use_db(std::move(process.database)))
         .install(ruvia::use_redis(std::move(process.redis)));
@@ -308,7 +317,7 @@ void configureServer(
             .http_ = process.port,
         })
         .set_workers(ruvia::application_worker_config{
-            .worker_count_ = components->budget.service,
+            .worker_count_ = components->budget.count,
             .process_signal_handlers_ = ruvia::process_signal_handler_policy::install,
         })
         .set_server_config(ruvia::server_config{
@@ -346,6 +355,7 @@ int main(int argc, char* argv[]) {
 
         process.database = prepareDatabase(
             std::move(process.database),
+            process.redis,
             app.env(),
             !commandLine.migrateOnly,
             process.initialAdminPassword
@@ -370,27 +380,22 @@ int main(int argc, char* argv[]) {
             static_cast<unsigned>(std::max(1, gb28181.media.workerThreads))
         );
         std::cout << "worker budget: cpu=" << budget.cpu
-                  << ", service=" << budget.service
-                  << ", collector=" << budget.collector
+                  << ", workers=" << budget.count
                   << ", gb28181=" << budget.gb28181 << '\n';
         process.initialAdminPassword.reset();
-        // Both roles use one Pub/Sub mux, Service Workers use the configured
-        // command pool and Collectors use one command connection. Ruvia needs
-        // a positive blocking pool size but opens no socket until first use.
+        // 每个 Worker 复用一个订阅。阻塞池容量必须为正，未使用时不建连。
         process.redis.blocking_pool_size_per_worker_ = 1;
-        auto components = std::make_shared<ApplicationComponents>();
-        components->budget = budget;
-        components->gb28181 = std::move(gb28181);
-        components->collectorRedis = process.redis;
+        auto components = std::make_shared<ApplicationComponents>(budget, std::move(gb28181), process.redis);
         service::common::UuidV7State processUuid;
         components->instanceId = service::infra::nextUuidV7(processUuid);
-        components->workers = service::assembly::createServiceWorkers(
+        components->workers = service::assembly::createWorkers(
             process,
             budget,
             components->instanceId,
             edge,
             vpn,
             components->gb28181,
+            components->links,
             policy
         );
         configureServer(app, process, edge, components);

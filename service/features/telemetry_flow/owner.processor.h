@@ -27,13 +27,13 @@
 
 namespace service::telemetry {
 
-// 归属设备的唯一写入者：信箱 → 计算 → 一个事务 → 回执 → 扇出、事件与同步。
+// 在接入 Worker 上计算、提交并确认采集，提交成功后才发布变更。
 class Owner final {
   public:
-    Owner(std::shared_ptr<Inbox> inbox, Fanout& fanout, observability::RuntimeDiagnostics& diagnostics)
-        : inbox_(std::move(inbox)), fanout_(fanout), diagnostics_(diagnostics) {}
+    Owner(Fanout& fanout, observability::RuntimeDiagnostics& diagnostics)
+        : fanout_(fanout), diagnostics_(diagnostics) {}
 
-    // 提交样本，直到停机且信箱排空。
+    // 停机时排空本地缓冲，数据库不可用时拒绝剩余样本。
     ruvia::task<void> consume(ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop);
     // 从已提交的源值下发同步命令，慢或失败都不阻塞入库。
     ruvia::task<void> react(ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop);
@@ -66,7 +66,7 @@ class Owner final {
     void discard(const Batch& batch);
     void drop(Work& work, std::string_view reason);
 
-    std::shared_ptr<Inbox> inbox_;
+    Buffer* buffer_{};
     Fanout& fanout_;
     observability::RuntimeDiagnostics& diagnostics_;
     DeviceStates states_;

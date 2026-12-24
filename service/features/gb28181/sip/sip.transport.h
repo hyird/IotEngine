@@ -13,7 +13,6 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 
 #include <ruvia/event_loop_ref.h>
@@ -39,13 +38,13 @@ class SipServer : public std::enable_shared_from_this<SipServer> {
     using ViewerCountObserver =
         std::function<void(const std::string& streamId, unsigned int viewerCount)>;
 
-    SipServer(service::common::UuidV7State& uuidState, SipConfig sipConfig, MediaConfig mediaConfig, device::DeviceRegistry& deviceRegistry, std::shared_ptr<media::ZlmSdk> zlmSdk, ruvia::event_loop_ref ioLoop, ViewerCountObserver viewerCountObserver = {}, media::ZlmSdk::OwnerIndex owner = media::ZlmSdk::kUnassignedOwner);
+    SipServer(service::common::UuidV7State& uuidState, SipConfig sipConfig, MediaConfig mediaConfig, device::DeviceRegistry& deviceRegistry, std::shared_ptr<media::ZlmSdk> zlmSdk, ruvia::event_loop_ref ioLoop, ViewerCountObserver viewerCountObserver = {}, media::ZlmSdk::OwnerIndex owner = media::ZlmSdk::kUnassignedOwner, std::shared_ptr<DigestReplay> replay = std::make_shared<DigestReplay>(), std::function<bool()> admit = {});
     ~SipServer();
 
     void start();
     void stop();
 
-    // The Collector installs a local Redis projection barrier.  The handler
+    // The Collector installs a local projection barrier. The handler
     // is invoked on this SipServer's event_loop after the local registry event
     // has been emitted.  It must eventually call the supplied completion with
     // true only after that event and every preceding local projection are
@@ -57,21 +56,19 @@ class SipServer : public std::enable_shared_from_this<SipServer> {
     // The callback receives one public viewer session id for each session
     // removed from the local preview registry.  It runs on this event_loop.
     void setPreviewClosedHandler(
-        std::function<void(const std::string& sessionId)> handler
+        std::function<void(const std::string& sessionId, std::uint64_t generation)> handler
     );
     // The callback receives one stream id when its local preview session is
     // removed and the SDK RTP server is closed.  It runs on this event_loop;
     // releasing an individual viewer while other viewers remain does not
     // invoke it.
     void setStreamClosedHandler(
-        std::function<void(const std::string& streamId)> handler
+        std::function<void(const std::string& streamId, std::uint64_t generation)> handler
     );
 
-    // Invalidate only this Collector's local SIP ownership.  A UDP socket is
-    // shared by the local server, so invalidating a UDP session blocks its old
-    // endpoint until a fresh authenticated REGISTER; it never forwards the
-    // device to another Worker.
-    void invalidateDevice(const std::string& deviceId, std::string reason = {});
+    // Runs on the accepting Worker. Late handoff notifications may only
+    // invalidate the exact registration they displaced.
+    void invalidateDevice(const std::string& deviceId, std::uint64_t generation);
 
     bool queryCatalog(const std::string& deviceId);
     bool sendPtzControl(const std::string& deviceId, const std::string& channelId, const std::string& action, uint8_t speed);
@@ -118,7 +115,6 @@ class SipServer : public std::enable_shared_from_this<SipServer> {
         Registration,
         Invite,
         ViewerLease,
-        AuthNonce,
         TcpIdle,
         UdpRetry,
         TcpRetry,
@@ -140,6 +136,7 @@ class SipServer : public std::enable_shared_from_this<SipServer> {
         std::string deviceId;
         std::string channelId;
         std::string streamId;
+        std::uint64_t generation{};
         std::string callId;
         std::string fromTag;
         std::string toTag;
@@ -178,17 +175,17 @@ class SipServer : public std::enable_shared_from_this<SipServer> {
     SipUnsupportedRequestGuard unsupportedRequestGuard_;
     std::atomic_uint cseq_{ 1 };
     std::unordered_map<std::string, TcpConnectionPtr> tcpConnections_;
-    std::unordered_set<std::string> invalidatedDevices_;
     std::map<std::string, PreviewSession> previewSessions_;
     std::map<std::string, std::string> previewViewers_;
-    std::unordered_map<std::string, std::uint32_t> digestNonceCounts_;
+    std::shared_ptr<DigestReplay> replay_;
+    std::function<bool()> admit_;
     std::map<Deadline, ruvia::worker_timer_registration, DeadlineLess> deadlines_;
 
     void startInLoop();
     void stopInLoop();
     void notifyViewerCountChanged(const std::string& streamId, unsigned int viewerCount) const noexcept;
-    void notifyPreviewClosed(const std::string& sessionId) noexcept;
-    void notifyStreamClosed(const std::string& streamId) noexcept;
+    void notifyPreviewClosed(const std::string& sessionId, std::uint64_t generation) noexcept;
+    void notifyStreamClosed(const std::string& streamId, std::uint64_t generation) noexcept;
     void receiveUdp();
     void acceptTcp();
     void readTcp(const TcpConnectionPtr& connection);
@@ -214,8 +211,8 @@ class SipServer : public std::enable_shared_from_this<SipServer> {
     void closeDeviceTransport(const std::string& deviceId, const std::string& remoteAddress);
 
     std::function<void(std::function<void(bool)>)> acknowledgementHandler_;
-    std::function<void(const std::string& sessionId)> previewClosedHandler_;
-    std::function<void(const std::string& streamId)> streamClosedHandler_;
+    std::function<void(const std::string& sessionId, std::uint64_t)> previewClosedHandler_;
+    std::function<void(const std::string& streamId, std::uint64_t)> streamClosedHandler_;
 };
 
 } // namespace service::gb28181::sip

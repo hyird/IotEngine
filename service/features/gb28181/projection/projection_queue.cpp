@@ -7,9 +7,9 @@
 
 namespace service::gb28181 {
 
-void ProjectionQueue::pushDevice(const device::Device& device, device::DeviceChange change, std::string ownerToken, std::string projectionId) {
+void ProjectionQueue::pushDevice(const device::Device& device, device::DeviceChange change, Owner owner) {
     const auto sequence = ++sequence_;
-    auto key = aggregateKey("device", device.id, ownerToken);
+    auto key = aggregateKey("device", device.id, owner);
     if (const auto found = pending_.find(key); found != pending_.end()) {
         auto& queued = std::get<DeviceProjection>(*found->second);
         queued.device = device;
@@ -20,16 +20,15 @@ void ProjectionQueue::pushDevice(const device::Device& device, device::DeviceCha
     events_.push_back(DeviceProjection{
         .device = device,
         .changes = device::DeviceChangeSet(change),
-        .ownerToken = std::move(ownerToken),
-        .projectionId = std::move(projectionId),
+        .owner = owner,
         .sequences = { sequence, sequence },
     });
     pending_.emplace(std::move(key), std::prev(events_.end()));
 }
 
-void ProjectionQueue::pushStream(const media::StreamStatus& stream, std::string ownerToken, std::string projectionId) {
+void ProjectionQueue::pushStream(const media::StreamStatus& stream, Owner owner) {
     const auto sequence = ++sequence_;
-    auto key = aggregateKey("stream", media::StreamStatus::identity(stream.app, stream.stream, stream.schema), ownerToken);
+    auto key = aggregateKey("stream", media::StreamStatus::identity(stream.app, stream.stream, stream.schema), owner);
     if (const auto found = pending_.find(key); found != pending_.end()) {
         auto& queued = std::get<StreamProjection>(*found->second);
         queued.stream = stream;
@@ -38,8 +37,7 @@ void ProjectionQueue::pushStream(const media::StreamStatus& stream, std::string 
     }
     events_.push_back(StreamProjection{
         .stream = stream,
-        .ownerToken = std::move(ownerToken),
-        .projectionId = std::move(projectionId),
+        .owner = owner,
         .sequences = { sequence, sequence },
     });
     pending_.emplace(std::move(key), std::prev(events_.end()));
@@ -55,16 +53,6 @@ ProjectionEvent ProjectionQueue::pop() {
     unindex(event, events_.begin());
     events_.pop_front();
     return event;
-}
-
-void ProjectionQueue::retry(ProjectionEvent event) {
-    events_.push_front(std::move(event));
-    const auto front = events_.begin();
-    if (const auto* barrier = std::get_if<ProjectionBarrier>(&*front)) {
-        barrierAfters_.insert(barrier->after);
-    } else if (auto key = stateKey(*front)) {
-        pending_.try_emplace(std::move(*key), front);
-    }
 }
 
 bool ProjectionQueue::failedBetween(std::uint64_t after, std::uint64_t through) const {
@@ -99,21 +87,16 @@ std::vector<ProjectionBarrier> ProjectionQueue::clear() {
     return barriers;
 }
 
-std::string ProjectionQueue::aggregateKey(std::string_view kind, std::string_view aggregateId, std::string_view ownerToken) {
-    std::string key;
-    key.reserve(kind.size() + aggregateId.size() + ownerToken.size() + 2);
-    key.append(kind).push_back('\n');
-    key.append(aggregateId).push_back('\n');
-    key.append(ownerToken);
-    return key;
+std::string ProjectionQueue::aggregateKey(std::string_view kind, std::string_view aggregateId, Owner owner) {
+    return std::string(kind) + ':' + std::to_string(owner.collector) + ':' + std::to_string(owner.generation) + ':' + std::string(aggregateId);
 }
 
 std::optional<std::string> ProjectionQueue::stateKey(const ProjectionEvent& event) {
     if (const auto* device = std::get_if<DeviceProjection>(&event)) {
-        return aggregateKey("device", device->device.id, device->ownerToken);
+        return aggregateKey("device", device->device.id, device->owner);
     }
     if (const auto* stream = std::get_if<StreamProjection>(&event)) {
-        return aggregateKey("stream", media::StreamStatus::identity(stream->stream.app, stream->stream.stream, stream->stream.schema), stream->ownerToken);
+        return aggregateKey("stream", media::StreamStatus::identity(stream->stream.app, stream->stream.stream, stream->stream.schema), stream->owner);
     }
     return std::nullopt;
 }

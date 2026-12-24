@@ -1,5 +1,8 @@
 #include "service/features/collector/tcp/tcp.transport.h"
 
+#include <bit>
+#include <functional>
+
 #include "service/common/messaging/envelope.h"
 #include "service/infra/logging/log.h"
 
@@ -163,6 +166,12 @@ auto TcpTransport::startServer(const LinkDefinition& link, LinkRuntime& runtime)
     }
 }
 
+// 目标是主动连接的最小单位，同一网关下的设备共用一个 socket。
+bool TcpTransport::ownsTarget(std::string_view link, const LinkTargetDefinition& target) const noexcept {
+    const std::hash<std::string_view> hash;
+    return target.status == "enabled" && (workerCount_ == 1 || (hash(link) ^ std::rotl(hash(target.id), 1)) % workerCount_ == workerIndex_);
+}
+
 auto TcpTransport::startDefinition(const LinkDefinition& link) -> void {
     auto& runtime = links_.try_emplace(link.id).first->second;
     runtime.protocol = link.protocol;
@@ -173,7 +182,7 @@ auto TcpTransport::startDefinition(const LinkDefinition& link) -> void {
         startServer(link, runtime);
     } else if (runtime.client) {
         for (const auto& target : link.targets) {
-            if (target.status == "enabled") {
+            if (ownsTarget(link.id, target)) {
                 startClient(link, runtime, target);
             }
         }
@@ -197,7 +206,7 @@ void TcpTransport::reconcileClientTargets(const LinkDefinition& link, LinkRuntim
     std::map<std::string_view, const LinkTargetDefinition*, std::less<>> desired;
     if (link.status == "enabled") {
         for (const auto& target : link.targets) {
-            if (target.status == "enabled") {
+            if (ownsTarget(link.id, target)) {
                 desired.emplace(target.id, &target);
             }
         }
@@ -230,7 +239,7 @@ void TcpTransport::reconcileClientTargets(const LinkDefinition& link, LinkRuntim
     }
 }
 
-void TcpTransport::publish(const std::string& linkId, std::string state, std::string_view reason, std::string_view error) {
+void TcpTransport::publish(const std::string& linkId, std::string state, std::string_view reason, std::string_view error, bool disconnected) {
     if (stopped_) {
         return;
     }
@@ -247,9 +256,35 @@ void TcpTransport::publish(const std::string& linkId, std::string state, std::st
     runtime.state = std::move(state);
     runtime.reason = reason;
     runtime.error = error;
-    if (onState_) {
-        onState_(linkId);
+    if (!onState_) {
+        return;
     }
+    if (disconnected) {
+        // 断线同步发布最终活动时间，不把旧连接的积压变化留给重连。
+        for (auto* pending : { &changed_, &activity_ }) {
+            if (pending->links.erase(linkId) && pending->links.empty()) {
+                deadlines_.cancel(std::exchange(pending->token, 0));
+            }
+        }
+        onState_(linkId);
+    } else {
+        queueState(changed_, linkId, std::chrono::milliseconds(5));
+    }
+}
+
+void TcpTransport::queueState(PendingStates& pending, const std::string& linkId, std::chrono::milliseconds delay) {
+    if (!onState_ || !pending.links.insert(linkId).second || pending.token) {
+        return;
+    }
+    pending.token = deadlines_.scheduleAfter(delay, [this, &pending] {
+        pending.token = 0;
+        auto dirty = std::exchange(pending.links, {});
+        for (const auto& id : dirty) {
+            if (links_.contains(id)) {
+                onState_(id);
+            }
+        }
+    });
 }
 
 auto TcpTransport::linkState(std::string_view linkId) const -> std::optional<LinkState> {
@@ -301,6 +336,10 @@ void TcpTransport::receive(const ProtocolConnectionInfo& info, std::vector<std::
     if (runtime.client) {
         runtime.clients.at(info.targetId)->lastActivityAtMs = activity;
     }
+    // 报文只覆盖本地活动时间。已有状态变化会带出该时间，否则每个 Worker 合并一次。
+    if (!changed_.links.contains(info.linkId)) {
+        queueState(activity_, info.linkId, std::chrono::seconds(2));
+    }
     onPacket_({ .messageId = service::infra::nextUuidV7(uuidState_), .linkId = info.linkId, .connectionId = info.connectionId, .remoteAddress = info.remoteAddress, .sessionEpoch = info.sessionEpoch, .occurredAtMs = activity, .payload = std::move(bytes) });
 }
 
@@ -309,12 +348,23 @@ void TcpTransport::removeConnection(const ProtocolConnectionInfo& info, std::str
     runtime.endpoints.erase(info.connectionId);
     connections_.erase(info.connectionId);
     if (runtime.client) {
-        runtime.clients.at(info.targetId)->disconnected(info, reason);
+        const auto& client = runtime.clients.at(info.targetId);
+        // 配置撤销目标时，重配结束后一次发布最终集合，不发布尚未摘除的旧目标。
+        if (client->stopped) {
+            return;
+        }
+        client->disconnected(info, reason);
     }
-    publish(info.linkId, runtime.client ? "reconnecting" : "listening", reason);
+    publish(info.linkId, runtime.client ? "reconnecting" : "listening", reason, {}, true);
 }
 
 auto TcpTransport::stopTransports() noexcept -> void {
+    for (auto* pending : { &changed_, &activity_ }) {
+        if (pending->token) {
+            deadlines_.cancel(std::exchange(pending->token, 0));
+        }
+        pending->links.clear();
+    }
     for (auto& [id, runtime] : links_) {
         (void)id;
         stopLink(runtime);

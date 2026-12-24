@@ -25,6 +25,7 @@ struct ConnectionIdentity final {
     std::size_t workerIndex{};
     // 会话租约的内容，本会话有效期间与 Redis 中的值相同。
     std::string lease;
+    std::string sessionKey;
 };
 
 struct EgressQueues final {

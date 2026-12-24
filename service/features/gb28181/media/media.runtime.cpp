@@ -7,8 +7,7 @@ namespace service::gb28181::media {
 void StreamRegistry::updateStreamChanged(const std::string& app, const std::string& stream, const std::string& schema, bool online, int readerCount) {
     const auto key = keyFor(app, stream, schema);
     if (!online) {
-        readerCount = 0;
-        viewerCounts_.erase(stream);
+        // A schema going offline does not close the other viewer routes.
         StreamStatus offline;
         if (const auto existing = streams_.find(key); existing != streams_.end()) {
             offline = std::move(existing->second);
@@ -61,25 +60,25 @@ void StreamRegistry::updateViewerCount(const std::string& stream, int viewerCoun
     }
 }
 
-std::vector<StreamStatus> StreamRegistry::listStreams() const {
-    std::vector<StreamStatus> result;
-    result.reserve(streams_.size());
-    for (const auto& [_, status] : streams_) {
-        result.push_back(status);
+void StreamRegistry::closeStream(const std::string& stream) {
+    viewerCounts_.erase(stream);
+    for (auto it = streams_.begin(); it != streams_.end();) {
+        if (it->second.stream != stream) {
+            ++it;
+            continue;
+        }
+        auto offline = std::move(it->second);
+        it = streams_.erase(it);
+        offline.online = false;
+        offline.readerCount = 0;
+        if (observer_) {
+            observer_(offline);
+        }
     }
-    return result;
 }
 
 std::string StreamRegistry::keyFor(const std::string& app, const std::string& stream, const std::string& schema) {
     return app + "\n" + stream + "\n" + schema;
-}
-
-void StreamRegistry::replace(std::vector<StreamStatus> streams) {
-    streams_.clear();
-    viewerCounts_.clear();
-    for (auto& stream : streams) {
-        streams_.emplace(keyFor(stream.app, stream.stream, stream.schema), std::move(stream));
-    }
 }
 
 } // namespace service::gb28181::media

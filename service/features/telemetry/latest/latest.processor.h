@@ -1,6 +1,5 @@
 #pragma once
 
-#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -20,17 +19,13 @@
 
 #include <ruvia/context.h>
 #include <ruvia/db_executor.h>
-#include <ruvia/redis_executor.h>
+#include <ruvia/model_scalars.h>
 #include <ruvia/task.h>
 #include <ruvia/web_worker.h>
 
-#include "service/common/collector/collector.message.h"
-#include "service/common/live/live.message.h"
-#include "service/common/messaging/redis_scope.h"
 #include "service/common/telemetry/telemetry.port.h"
 #include "service/features/telemetry/latest/latest.entity.h"
 #include "service/features/telemetry/state/state.processor.h"
-#include "service/infra/redis/commands.h"
 
 namespace service::telemetry::latest {
 
@@ -40,6 +35,7 @@ struct LiveDelta final {
     // 派生样本不刷新活动时间，为 0。
     std::int64_t lastReportAtMs{};
     std::int64_t onlineUntilMs{};
+    std::optional<ruvia::uuid> reportId{};
 };
 
 // 每个 Worker 只发布一份独立的设备索引，首位读者加入和末位离开时增删键。
@@ -59,7 +55,7 @@ class DeviceInterests final {
     std::unordered_set<std::string> devices_;
 };
 
-// 每个 Service Worker 只保存有读者的设备。跨挂起点只交付不可变快照；变更时按需写时复制。
+// 每个 Worker 只保存有读者的设备。跨挂起点只交付不可变快照；变更时按需写时复制。
 class LiveView final {
   public:
     using Snapshot = std::shared_ptr<const message::telemetry::LiveDevice>;
@@ -76,6 +72,7 @@ class LiveView final {
 
     void invalidate(std::span<const std::string> ids = {});
     void update(std::span<const LiveDelta> deltas, std::uint64_t generation);
+    void requireReport(std::string_view id, const ruvia::uuid& reportId);
     [[nodiscard]] Snapshot cached(std::string_view id) const;
 
     [[nodiscard]] std::uint64_t generation() const { return generation_; }
@@ -96,6 +93,7 @@ class LiveView final {
     struct Slot {
         std::size_t subscribers{};
         std::uint64_t invalidated{};
+        std::optional<ruvia::uuid> reportId;
         std::shared_ptr<message::telemetry::LiveDevice> current;
         std::unique_ptr<Pending> pending;
         std::int64_t deadline{};
@@ -116,46 +114,6 @@ class LiveView final {
 
 ruvia::task<message::telemetry::LiveBatch> readLive(ruvia::web_worker_context& context, std::span<const std::string_view> ids);
 [[nodiscard]] common::TelemetryPort projectionPort();
-
-// 设备删除由数据库通知各视图；这里只清理命令路由与截止时间。
-inline ruvia::task<void> eraseDevice(ruvia::redis_executor redis, std::string_view deviceId) {
-    const auto connection = service::message::collector::connectionKey(deviceId);
-    const auto connectionDeadlines = persistence::DeviceConnectionDeadline::key();
-    const std::array<std::string_view, 2> keys{ connection, connectionDeadlines };
-    const std::array<std::string_view, 1> arguments{ deviceId };
-    static const ruvia::redis_script script{ persistence::DeviceConnectionDeadline::eraseScript };
-    const auto reply = co_await redis.eval_script(script, keys, arguments);
-    if (reply.kind() != ruvia::redis_value::kind_type::integer || reply.integer() != 1) {
-        service::infra::redis::throwReplyError("erase device connection deadline", reply);
-    }
-}
-
-template <typename Redis>
-ruvia::task<void> expireConnections(const Redis& redis, const service::message::RedisChannelScope& scope) {
-    const auto deadlines = persistence::DeviceConnectionDeadline::key();
-    const auto channel = service::message::live::channel(scope, service::message::live::topic::kDeviceState);
-    const std::array<std::string_view, 2> keys{
-        deadlines,
-        channel
-    };
-    const std::array<std::string_view, 1> arguments{
-        service::message::collector::kConnectionPrefix
-    };
-    static const ruvia::redis_script script{ persistence::DeviceConnectionDeadline::expireScript };
-    const auto reply = co_await redis.eval_script(script, keys, arguments);
-    if (reply.kind() != ruvia::redis_value::kind_type::integer || reply.integer() < 0) {
-        service::infra::redis::throwReplyError("expire device connection deadlines", reply);
-    }
-}
-
-template <typename Redis>
-ruvia::task<std::optional<std::int64_t>> nextDeadline(const Redis& redis) {
-    const auto entries = co_await redis.zrange_with_scores(service::message::collector::kConnectionDeadlinesKey, 0, 0);
-    if (entries.empty()) {
-        co_return std::nullopt;
-    }
-    co_return service::infra::redis::deadlineScore(entries.front().score());
-}
 
 [[nodiscard]] std::optional<std::chrono::milliseconds>
 deadlineWait(std::int64_t now, std::optional<std::int64_t> deadline);

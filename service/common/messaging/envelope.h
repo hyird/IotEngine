@@ -2,11 +2,8 @@
 
 #include <chrono>
 #include <cstdint>
-#include <string_view>
 
 namespace service::message {
-
-inline constexpr std::string_view kMessageSchemaVersion{ "2" };
 
 inline std::int64_t utcNowMilliseconds() noexcept {
     return std::chrono::duration_cast<std::chrono::milliseconds>(

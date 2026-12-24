@@ -1,32 +1,13 @@
 #pragma once
 
 #include <cstdint>
-#include <map>
-#include <optional>
 #include <string>
-#include <string_view>
 
 #include <ruvia/db_entity.h>
 
 #include "service/modules/link/link.tables.entity.h"
-#include "service/utils/number.h"
 
 namespace service::link::entities {
-
-// Collector 快照含 target:<UUID>:* 动态字段，固定字段 Redis ORM 无法直接映射。
-struct LinkRuntimeRecord {
-    std::map<std::string, std::string, std::less<>> fields;
-
-    [[nodiscard]] std::string text(std::string_view name, std::string_view fallback = {}) const {
-        const auto current = fields.find(name);
-        return current == fields.end() ? std::string(fallback) : current->second;
-    }
-
-    [[nodiscard]] std::int64_t integer(std::string_view name) const {
-        const auto value = text(name);
-        return service::utils::parseInt64(std::optional<std::string_view>{ value }).value_or(0);
-    }
-};
 
 RUVIA_DB_PROJECTION(LinkDetails, RUVIA_DB_COLUMN(id, std::string), RUVIA_DB_COLUMN(name, std::string), RUVIA_DB_COLUMN(protocol, std::string), RUVIA_DB_COLUMN(status, std::string), RUVIA_DB_COLUMN(created_by, std::string), RUVIA_DB_COLUMN(created_at, std::string), RUVIA_DB_COLUMN(updated_at, std::string), RUVIA_DB_COLUMN(execution, std::string), RUVIA_DB_COLUMN(edge_node_id, std::string), RUVIA_DB_COLUMN(debug_enabled, bool), RUVIA_DB_COLUMN(endpoint, std::string));
 
@@ -37,21 +18,5 @@ RUVIA_DB_PROJECTION(MqttClient, RUVIA_DB_COLUMN(host, std::string), RUVIA_DB_COL
 RUVIA_DB_PROJECTION(LinkPageCount, RUVIA_DB_COLUMN(total, std::int64_t));
 
 RUVIA_DB_PROJECTION(EndpointMatch, RUVIA_DB_COLUMN(id, std::string), RUVIA_DB_COLUMN(same_settings, bool), RUVIA_DB_COLUMN(protocol, std::string));
-
-// 每条链路只读当前进程的 Collector 槽位，结果按 Worker 序号排列。
-inline constexpr std::string_view kLinkRuntimeBatchScript = R"lua(
-local slots = tonumber(ARGV[1])
-local res = {}
-for i = 1, #KEYS do
-    local entries = {}
-    local prefix = KEYS[i] .. ARGV[2] .. ':'
-    for w = 0, slots - 1 do
-        local h = redis.call('HGETALL', prefix .. w)
-        if #h > 0 then entries[#entries + 1] = h end
-    end
-    res[i] = entries
-end
-return res
-)lua";
 
 } // namespace service::link::entities

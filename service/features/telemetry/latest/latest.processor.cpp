@@ -271,6 +271,10 @@ class LiveView::Subscription final : public common::LiveSubscription {
                 }
             }
         }
+        include(visible);
+    }
+
+    void include(std::span<const std::string_view> visible) override {
         for (const auto id : visible) {
             if (!ids_.contains(id)) {
                 ids_.insert(view_.retain(id));
@@ -365,6 +369,7 @@ void LiveView::invalidate(std::span<const std::string> ids) {
         schedule(it, 0);
         it->second.current.reset();
         it->second.pending.reset();
+        it->second.reportId.reset();
         it->second.invalidated = generation;
     };
     if (ids.empty()) {
@@ -388,6 +393,9 @@ void LiveView::update(std::span<const LiveDelta> deltas, std::uint64_t generatio
         const auto it = slots_.find(delta.frame->deviceId);
         if (it == slots_.end() || generation < it->second.invalidated) {
             continue;
+        }
+        if (delta.reportId) {
+            it->second.reportId = delta.reportId;
         }
         const auto& layout = delta.frame->layout->points;
         auto& current = it->second.current;
@@ -431,6 +439,14 @@ void LiveView::update(std::span<const LiveDelta> deltas, std::uint64_t generatio
                 write().points[index].reading = Reading{ delta.frame, ordinal };
             }
         }
+    }
+}
+
+void LiveView::requireReport(std::string_view id, const ruvia::uuid& reportId) {
+    // PG 可先于跨 Worker 增量看到事件。相同观测时间、迟到和派生数据都不能靠时间判新。
+    const auto it = slots_.find(id);
+    if (it != slots_.end() && it->second.current && it->second.reportId != reportId) {
+        invalidate(std::span(&it->first, 1));
     }
 }
 
@@ -535,10 +551,6 @@ std::unique_ptr<common::LiveSubscription> subscribe(ruvia::context& context) {
     return context.worker_state<LiveView>().subscribe();
 }
 
-ruvia::task<void> eraseLive(ruvia::context& context, std::string_view id) {
-    return eraseDevice(ruvia::redis(context), id);
-}
-
 } // namespace
 
 ruvia::task<LiveBatch> readLive(ruvia::web_worker_context& context, std::span<const std::string_view> ids) {
@@ -546,7 +558,7 @@ ruvia::task<LiveBatch> readLive(ruvia::web_worker_context& context, std::span<co
 }
 
 common::TelemetryPort projectionPort() {
-    return common::TelemetryPort{ .eraseDevice = &eraseLive, .readLive = &readRequest, .subscribe = &subscribe };
+    return common::TelemetryPort{ .readLive = &readRequest, .subscribe = &subscribe };
 }
 
 std::optional<std::chrono::milliseconds> deadlineWait(std::int64_t now, std::optional<std::int64_t> deadline) {

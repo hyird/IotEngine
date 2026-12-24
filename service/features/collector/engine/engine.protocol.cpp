@@ -81,62 +81,39 @@ bool ProtocolEngine::expectsResponse(std::string_view protocol, std::string_view
 
 RuntimeReconcilePlan
 ProtocolEngine::planReconcile(const RuntimeSnapshot& previous, const RuntimeSnapshot& next) const {
-    std::map<std::string, LinkDefinition, std::less<>> previousLinks;
-    std::map<std::string, LinkDefinition, std::less<>> nextLinks;
-    std::map<std::string, DeviceDefinition, std::less<>> previousDevices;
-    std::map<std::string, DeviceDefinition, std::less<>> nextDevices;
-
+    // 复用两版只读索引。只有切换调试标记时才需要排除该字段再比较。
+    const auto equivalent = [](const auto& before, const auto& after) {
+        if (before.debugEnabled == after.debugEnabled) {
+            return before == after;
+        }
+        auto adjusted = before;
+        adjusted.debugEnabled = after.debugEnabled;
+        return adjusted == after;
+    };
+    RuntimeReconcilePlan plan;
     for (const auto& link : previous.links) {
-        previousLinks.insert_or_assign(link.id, link);
-    }
-    for (auto& [id, link] : previousLinks) {
-        link.debugEnabled = false;
+        const auto* current = next.findLink(link.id);
+        if (!current || !equivalent(link, *current)) {
+            plan.affectedLinks.insert(link.id);
+        }
     }
     for (const auto& link : next.links) {
-        nextLinks.insert_or_assign(link.id, link);
-    }
-    for (auto& [id, link] : nextLinks) {
-        link.debugEnabled = false;
+        if (!previous.findLink(link.id)) {
+            plan.affectedLinks.insert(link.id);
+        }
     }
     for (const auto& device : previous.devices) {
-        previousDevices.insert_or_assign(device.id, device);
-    }
-    for (auto& [id, device] : previousDevices) {
-        device.debugEnabled = false;
-    }
-    for (const auto& device : next.devices) {
-        nextDevices.insert_or_assign(device.id, device);
-    }
-    for (auto& [id, device] : nextDevices) {
-        device.debugEnabled = false;
-    }
-
-    RuntimeReconcilePlan plan;
-    for (const auto& [id, link] : previousLinks) {
-        const auto current = nextLinks.find(id);
-        if (current == nextLinks.end() || current->second != link) {
-            plan.affectedLinks.insert(id);
-        }
-    }
-    for (const auto& [id, link] : nextLinks) {
-        const auto old = previousLinks.find(id);
-        if (old == previousLinks.end() || old->second != link) {
-            plan.affectedLinks.insert(id);
-        }
-    }
-
-    for (const auto& [id, device] : previousDevices) {
-        const auto current = nextDevices.find(id);
-        if (current == nextDevices.end() || current->second != device) {
-            addChangedDeviceTransport(plan, previousLinks, device);
-            if (current != nextDevices.end()) {
-                addChangedDeviceTransport(plan, nextLinks, current->second);
+        const auto* current = next.findDevice(device.id);
+        if (!current || !equivalent(device, *current)) {
+            addChangedDeviceTransport(plan, previous, device);
+            if (current) {
+                addChangedDeviceTransport(plan, next, *current);
             }
         }
     }
-    for (const auto& [id, device] : nextDevices) {
-        if (!previousDevices.contains(id)) {
-            addChangedDeviceTransport(plan, nextLinks, device);
+    for (const auto& device : next.devices) {
+        if (!previous.findDevice(device.id)) {
+            addChangedDeviceTransport(plan, next, device);
         }
     }
     for (auto current = plan.refreshClientSessions.begin();
@@ -298,17 +275,17 @@ bool ProtocolEngine::contains(std::string_view connectionId) const noexcept {
 }
 
 bool ProtocolEngine::targetAllowsSessionRefresh(const RuntimeSnapshot& snapshot, const ClientTargetKey& target) const {
-    return std::none_of(snapshot.devices.begin(), snapshot.devices.end(), [&target, this](const auto& device) {
-        return device.linkId == target.first &&
-            device.targetId == target.second &&
-            !registry_.require(device.protocol).canRefreshTransport(device);
+    bool allowed = true;
+    snapshot.visitDevices(target.first, target.second, [this, &allowed](const DeviceDefinition& device) {
+        allowed = allowed && registry_.require(device.protocol).canRefreshTransport(device);
     });
+    return allowed;
 }
 
-void ProtocolEngine::addChangedDeviceTransport(RuntimeReconcilePlan& plan, const std::map<std::string, LinkDefinition, std::less<>>& links, const DeviceDefinition& device) const {
+void ProtocolEngine::addChangedDeviceTransport(RuntimeReconcilePlan& plan, const RuntimeSnapshot& snapshot, const DeviceDefinition& device) const {
     plan.affectedLinks.insert(device.linkId);
-    const auto link = links.find(device.linkId);
-    if (link == links.end() || link->second.mode != "TCP Client" || device.targetId.empty()) {
+    const auto* link = snapshot.findLink(device.linkId);
+    if (!link || link->mode != "TCP Client" || device.targetId.empty()) {
         plan.restartLinks.insert(device.linkId);
         return;
     }
@@ -325,7 +302,7 @@ void ProtocolEngine::replaceSnapshot(std::shared_ptr<const RuntimeSnapshot> snap
     }
     for (const auto& link : snapshot->links) {
         const auto& factory = registry_.require(link.protocol);
-        factory.validateLink(link);
+        factory.definition().validateLink(link);
     }
     snapshot_ = std::move(snapshot);
 }

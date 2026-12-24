@@ -2,11 +2,9 @@
 
 #include <algorithm>
 #include <chrono>
-#include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <optional>
-#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -29,12 +27,9 @@
 #include <ruvia/timeout_duration.h>
 #include <ruvia/web_worker.h>
 
-#include "service/common/access/access.message.h"
 #include "service/common/edge/snapshot.port.h"
 #include "service/common/live/live.message.h"
 #include "service/common/messaging/envelope.h"
-#include "service/common/messaging/redis_scope.h"
-#include "service/common/messaging/stream.h"
 #include "service/common/observability/observability.message.h"
 #include "service/common/packet_log/packet_log.message.h"
 #include "service/common/types/uuid.h"
@@ -45,24 +40,20 @@
 #include "service/features/live/live.processor.h"
 #include "service/features/messaging/messaging.config.h"
 #include "service/features/messaging/messaging.entity.h"
-#include "service/features/messaging/messaging.transport.h"
 #include "service/features/messaging/outbox/outbox.entity.h"
 #include "service/features/observability/runtime_diagnostics.h"
 #include "service/features/open_access/access_control.h"
+#include "service/features/open_access/event_dispatcher.h"
 #include "service/features/packet_log/expiry/expiry.processor.h"
 #include "service/infra/logging/log.h"
-#include "service/infra/redis/commands.h"
-#include "service/infra/redis/streams.h"
 #include "service/infra/worker/uuid_v7.h"
 #include "service/modules/system/outbox/outbox.tables.entity.h"
 
 namespace service::messaging::outbox {
 namespace {
 using Outbox = service::system::entities::OutboxEventEntity;
-constexpr int kBatchEvents = 512;
 constexpr int kBatchActions = 100;
 constexpr int kBatchBytes = 4 * 1024 * 1024;
-constexpr auto kReportLease = std::chrono::seconds(5);
 constexpr auto kClaimLease = std::chrono::seconds(60);
 
 auto ownsClaim(std::string_view claimId) {
@@ -95,29 +86,6 @@ auto outboxMetricsQuery(ruvia::db_executor database) {
     auto query = database.repository<Outbox>().query_builder();
     query.from_nothing().select({ { "pending", count(pending) }, { "dead_lettered", count(Outbox::column<"dead_lettered_at">().is_not_null()) }, { "oldest_at_ms", Expr::coalesce({ epoch, Expr::value(0) }).cast(Type::big_int) } });
     return query;
-}
-
-// 视图借用本批已提交的查询结果，直到最后一个 Redis 管道返回。
-struct Report final {
-    std::string_view id;
-    std::string_view eventType;
-    std::string_view aggregateId;
-    std::string_view deviceCode;
-    std::string_view data;
-    std::int64_t occurredAt;
-    bool command;
-};
-
-// 入队和幂等标记由同一 Lua 完成。流满时不消费重试次数，原事件留在 Outbox。
-ruvia::task<std::vector<ruvia::redis_value>> publishReports(ruvia::web_worker_context& context, std::span<const Report> reports) {
-    const auto& scope = context.worker_state<std::optional<common::WorkerIdentity>>().value().channels;
-    const auto redis = ruvia::redis(context);
-    co_return co_await infra::redis::evalShaPipeline(redis, stream::publishEventScript(), "publish open-access events", reports.size(), [&](auto& pipeline, std::string_view script, std::size_t index) {
-        const auto& row = reports[index];
-        message::access::stream::encodeEventPublication(scope, row.id, row.eventType, row.aggregateId, row.deviceCode, row.occurredAt, row.data, [&](const auto& keys, const auto& args) {
-            pipeline.eval_sha(script, keys, args);
-        });
-    });
 }
 
 ruvia::task<void> publishEvent(ruvia::web_worker_context& context, ruvia::db_row row, std::string_view claimId) {
@@ -174,6 +142,18 @@ ruvia::task<void> publishEvent(ruvia::web_worker_context& context, ruvia::db_row
 
 } // namespace
 
+void OutboxProcessor::recordPublished(std::uint64_t count) {
+    observability_.incrementCounter("iot_engine_outbox_published_total", count);
+    observability_.setGauge("iot_engine_outbox_last_batch_size", static_cast<std::int64_t>(count));
+}
+
+ruvia::task<void> OutboxProcessor::deliverReports(ruvia::web_worker_context& context, infra::WakeLatch& wake, ruvia::stop_token stop, std::function<void()> changed) {
+    return access::delivery::dispatch(context, wake, stop, [this, changed = std::move(changed)](std::uint64_t count) {
+        recordPublished(count);
+        changed();
+    });
+}
+
 ruvia::task<OutboxProcessor::Batch> OutboxProcessor::advance(ruvia::web_worker_context& context, Lane lane, Acknowledgements previous, bool admit) {
     Batch batch{};
     if (admit) {
@@ -181,25 +161,21 @@ ruvia::task<OutboxProcessor::Batch> OutboxProcessor::advance(ruvia::web_worker_c
         observability_.incrementCounter("iot_engine_outbox_dispatch_checks_total");
     }
     const bool acknowledged = !previous.ids.empty();
-    for (auto* array : { &previous.ids, &previous.blocked }) {
-        if (array->empty()) {
-            array->push_back('{');
-        }
-        array->push_back('}');
+    if (!acknowledged) {
+        previous.ids.push_back('{');
     }
+    previous.ids.push_back('}');
     const auto claim = [](const std::string& id) {
         return id.empty() ? ruvia::db_value(nullptr) : ruvia::db_value(std::string_view(id));
     };
     const int limit = !admit ? 0 : lane == Lane::Vpn ? 1
-                                                     : kBatchEvents;
+                                                     : kBatchActions;
     // 从发出请求前计时。即便连接池或同步提交耗时过长，也不能在租约后开始外部动作。
     batch.started = Clock::now();
-    auto rows = co_await ruvia::db(context).query(kAdvanceOutbox, std::move(previous.ids), std::move(previous.blocked), claim(previous.claimId), lane == Lane::Vpn, limit, claim(batch.claimId), static_cast<int>(kReportLease.count()), static_cast<int>(kClaimLease.count()), kBatchBytes, kBatchActions);
+    auto rows = co_await ruvia::db(context).query(kAdvanceOutbox, std::move(previous.ids), claim(previous.claimId), lane == Lane::Vpn, limit, claim(batch.claimId), static_cast<int>(kClaimLease.count()), kBatchBytes);
     const auto first = rows.front();
     if (acknowledged) {
-        const auto count = first.at("acked").as<std::int64_t>().value();
-        observability_.incrementCounter("iot_engine_outbox_published_total", static_cast<std::uint64_t>(count));
-        observability_.setGauge("iot_engine_outbox_last_batch_size", count);
+        recordPublished(static_cast<std::uint64_t>(first.at("acked").as<std::int64_t>().value()));
     }
     if (!first.at("id").is_null()) {
         batch.rows.emplace(std::move(rows));
@@ -220,23 +196,7 @@ ruvia::task<void> OutboxProcessor::publish(ruvia::web_worker_context& context, B
         ids.push_back(ids.empty() ? '{' : ',');
         ids.append(id);
     };
-    std::vector<Report> reports;
     for (const auto row : rows) {
-        if (row.at("report").as<bool>().value()) {
-            if (reports.empty()) {
-                reports.reserve(rows.size());
-            }
-            reports.push_back({
-                .id = row.at("id").raw_text().value(),
-                .eventType = row.at("event_type").raw_text().value(),
-                .aggregateId = row.at("aggregate_id").raw_text().value(),
-                .deviceCode = row.at("device_code").raw_text().value_or(""),
-                .data = row.at("data").raw_text().value_or("{}"),
-                .occurredAt = row.at("occurred_at_ms").as<std::int64_t>().value(),
-                .command = row.at("aggregate_type").raw_text().value() == "command",
-            });
-            continue;
-        }
         if (stop.stop_requested() || Clock::now() >= batch.started + kClaimLease) {
             break;
         }
@@ -257,41 +217,6 @@ ruvia::task<void> OutboxProcessor::publish(ruvia::web_worker_context& context, B
             append(published.ids, id);
         }
     }
-
-    // TOAST 可能压缩了数据库中的载荷。按展开后的字节数再切分 Redis 管道，超大单条独占一批。
-    std::span<const Report> remaining(reports);
-    while (!remaining.empty() && !stop.stop_requested() && Clock::now() < batch.started + kReportLease) {
-        std::size_t count = 0;
-        std::size_t bytes = 0;
-        bool commands = false;
-        for (const auto& row : remaining) {
-            const auto size = row.data.size() + row.deviceCode.size() + row.aggregateId.size();
-            if (count && bytes + size > kBatchBytes) {
-                break;
-            }
-            ++count;
-            bytes += size;
-            commands |= row.command;
-        }
-        const auto part = remaining.first(count);
-        const auto replies = co_await publishReports(context, part);
-        if (commands) {
-            const auto& identity = context.worker_state<std::optional<common::WorkerIdentity>>().value();
-            co_await stream::publishWake(ruvia::redis(context), identity.channels, message::wake::kCommandDispatch);
-        }
-        for (std::size_t index = 0; index < count; ++index) {
-            const auto& reply = replies.at(index);
-            const auto id = part[index].id;
-            if (reply.is_string() || reply.is_null()) {
-                append(published.ids, id);
-            } else if (reply.is_integer() && reply.integer() == 0) {
-                append(published.blocked, id);
-            } else {
-                infra::redis::throwReplyError("publish open-access event", reply);
-            }
-        }
-        remaining = remaining.subspan(count);
-    }
 }
 
 ruvia::task<void> OutboxProcessor::refresh(ruvia::web_worker_context& context, const message::live::ChangeSet& changes) {
@@ -300,14 +225,10 @@ ruvia::task<void> OutboxProcessor::refresh(ruvia::web_worker_context& context, c
     for (const auto& [topic, ids] : changes.topics) {
         const auto changed = ids ? std::vector<std::string>(ids->begin(), ids->end()) : std::vector<std::string>{};
         co_await live::publish(redis, scope, topic, changed);
-        if (topic == message::live::topic::kEdgeIo) {
-            co_await stream::publishWake(redis, scope, message::wake::kEdgeIoDeadline);
-        }
     }
 }
 
 ruvia::task<void> OutboxProcessor::collectMetrics(ruvia::web_worker_context& context) {
-    const auto& identity = context.worker_state<std::optional<service::common::WorkerIdentity>>().value();
     const auto metricsBuilder = outboxMetricsQuery(ruvia::db(context));
     const auto rows = co_await metricsBuilder.get_many<persistence::OutboxMetrics>();
     {
@@ -324,45 +245,6 @@ ruvia::task<void> OutboxProcessor::collectMetrics(ruvia::web_worker_context& con
         updateAlert("outbox_dead_lettered", deadLettered, policy_.deadLetterAlertThreshold);
     }
     observability_.setGauge("iot_engine_outbox_retention_days", policy_.retentionDays);
-
-    struct StreamMetricSpec final {
-        std::string suffix;
-        std::string stream;
-        std::string_view group;
-    };
-
-    std::vector<StreamMetricSpec> streams;
-    streams.reserve(1 + collectorWorkerCount_);
-    streams.push_back({ "command_result", message::commandResultStream(), "iot-engine:command-result" });
-    for (std::size_t index = 0; index < collectorWorkerCount_; ++index) {
-        streams.push_back({ "dead_letter_" + std::to_string(index), message::deadLetterStream(index, identity.instanceId), {} });
-    }
-    // Dynamic XLEN/XPENDING slots have different reply shapes. A missing
-    // group must not suppress the other streams' metrics.
-    auto pipeline = ruvia::redis(context).pipeline();
-    for (const auto& spec : streams) {
-        pipeline.command("XLEN", spec.stream);
-        if (!spec.group.empty()) {
-            pipeline.command("XPENDING", spec.stream, spec.group);
-        }
-    }
-    const auto replies = co_await std::move(pipeline).exec();
-    std::size_t replyIndex = 0;
-    for (const auto& spec : streams) {
-        if (replyIndex < replies.size() && replies[replyIndex].is_integer()) {
-            observability_.setGauge("iot_engine_stream_" + spec.suffix + "_entries", replies[replyIndex].integer());
-        }
-        ++replyIndex;
-        if (!spec.group.empty()) {
-            if (replyIndex < replies.size()) {
-                const auto& pending = replies[replyIndex];
-                if (pending.is_array() && !pending.array().empty() && pending.array().front().is_integer()) {
-                    observability_.setGauge("iot_engine_stream_" + spec.suffix + "_pending", pending.array().front().integer());
-                }
-            }
-            ++replyIndex;
-        }
-    }
 
     co_await publishDiagnostics(context);
 }

@@ -1,32 +1,43 @@
 #pragma once
 
 #include <cstddef>
-#include <cstdint>
-#include <optional>
-#include <string>
+#include <functional>
+#include <memory>
+#include <mutex>
 #include <string_view>
+#include <utility>
+#include <vector>
 
-#include <ruvia/redis_executor.h>
-#include <ruvia/task.h>
+#include <ruvia/worker_ref.h>
 
-#include "service/common/types/uuid.h"
 #include "service/features/collector/collector.types.h"
+#include "service/infra/worker/wake.h"
 
-namespace service::collector::config {
+namespace service::collector {
 
-inline constexpr std::int64_t kSnapshotGraceMilliseconds = 120000;
+// 一个配置读取者发布完整版本。订阅与初读在同一临界区，不会漏掉启动中的变更。
+class SnapshotStore final {
+  public:
+    explicit SnapshotStore(std::size_t count) : readers_(count) {}
 
-std::string metadataKey(std::string_view version);
+    void setNotify(std::function<void()> notify) { notify_ = std::move(notify); }
 
-std::string elementKey(std::string_view version, std::string_view deviceId, std::string_view elementId);
+    void publish(RuntimeSnapshot snapshot);
+    [[nodiscard]] std::shared_ptr<const RuntimeSnapshot> current() const;
+    [[nodiscard]] std::shared_ptr<const RuntimeSnapshot> subscribe(std::size_t index, ruvia::worker_ref worker, std::weak_ptr<infra::WakeLatch> wake);
+    void unsubscribe(std::size_t index);
+    [[nodiscard]] std::shared_ptr<const RealtimeDeviceDefinition> realtimeDevice(std::string_view id) const;
 
-// 与发布串行执行；返回下次需要清理的时间，无旧版本时不设定时器。
-ruvia::task<std::optional<std::int64_t>> eraseExpiredSnapshots(const ruvia::redis_executor& redis, std::int64_t nowMilliseconds);
+  private:
+    struct Reader {
+        ruvia::worker_ref worker;
+        std::weak_ptr<infra::WakeLatch> wake;
+    };
 
-ruvia::task<std::string> project(const ruvia::redis_executor& redis, const RuntimeSnapshot& snapshot, service::common::UuidV7State& uuidState);
+    mutable std::mutex mutex_;
+    std::shared_ptr<const RuntimeSnapshot> current_;
+    std::vector<Reader> readers_;
+    std::function<void()> notify_;
+};
 
-ruvia::task<std::string> activeVersion(const ruvia::redis_executor& redis);
-
-ruvia::task<RuntimeSnapshot> load(const ruvia::redis_executor& redis, std::string version, std::size_t workerIndex, std::size_t workerCount);
-
-} // namespace service::collector::config
+} // namespace service::collector

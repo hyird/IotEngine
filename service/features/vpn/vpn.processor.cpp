@@ -28,7 +28,6 @@
 #include "service/features/vpn/wireguard/wireguard.transport.h"
 #include "service/infra/logging/log.h"
 #include "service/infra/redis/commands.h"
-#include "service/infra/redis/streams.h"
 #include "service/infra/worker/uuid_v7.h"
 #include "service/infra/worker/wake.h"
 

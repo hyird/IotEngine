@@ -2,7 +2,6 @@
 
 #include <cstdint>
 #include <map>
-#include <memory>
 #include <optional>
 #include <set>
 #include <string>
@@ -53,8 +52,6 @@ struct Target final {
 struct DeviceCatalog final {
     std::string name;
     std::string code;
-    // 同一授权批次的所有设备、事件共用一份只读目标与凭据。
-    std::map<std::string_view, std::vector<std::shared_ptr<const Target>>, std::less<>> targets;
 };
 
 using Catalog = std::map<std::string, DeviceCatalog, std::less<>>;

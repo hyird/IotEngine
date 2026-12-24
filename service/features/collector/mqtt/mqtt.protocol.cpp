@@ -16,7 +16,6 @@ using common::MqttReport;
 using common::MqttReportLayout;
 using common::MqttReportRecord;
 
-RUVIA_MODEL(SavedDelivery, RUVIA_REQUIRED_FIELD(digest, ruvia::model_string), RUVIA_REQUIRED_FIELD(seed, ruvia::model_string), RUVIA_REQUIRED_FIELD(time, std::int64_t), RUVIA_REQUIRED_FIELD(complete, bool));
 RUVIA_MODEL(SavedPublish, RUVIA_REQUIRED_FIELD(header, unsigned), RUVIA_REQUIRED_FIELD(body, ruvia::model_string), RUVIA_REQUIRED_FIELD(messageId, ruvia::model_string), RUVIA_REQUIRED_FIELD(time, std::int64_t));
 
 // 先按 reports 分流，points 留给对应的 Config / ReportDevice 强类型模型读取，
@@ -571,7 +570,6 @@ void Session::resume(bool present, std::vector<ProtocolAction>& actions) {
     }
     changes_.reset = !present;
     changes_.fields["binding"] = binding_;
-    refreshAt_ = std::chrono::steady_clock::now() + std::chrono::hours(24);
     std::size_t pendingBytes = 0;
     if (present) {
         for (const auto& [field, value] : restored_) {
@@ -598,7 +596,7 @@ void Session::resume(bool present, std::vector<ProtocolAction>& actions) {
                 if (!saved || saved->get<"digest">().view().size() != 64 || saved->get<"seed">().view().empty()) {
                     throw std::invalid_argument("invalid saved MQTT delivery");
                 }
-                deliveries_.emplace(*id, Delivery{ std::string(saved->get<"digest">().view()), std::string(saved->get<"seed">().view()), saved->get<"time">(), saved->get<"complete">() });
+                deliveries_.emplace(*id, std::move(*saved));
             } else if (field.front() == 'r') {
                 auto saved = ruvia::parse_json<SavedPublish>(value);
                 if (!saved || (saved->get<"header">() & ~9U) != 0x34 || saved->get<"messageId">().view().empty() || inbound_.size() >= kMaxInflight) {
@@ -634,7 +632,9 @@ void Session::resume(bool present, std::vector<ProtocolAction>& actions) {
                 word(removed, unsubscribeId_);
             }
             text(removed, topic);
-            changes_.fields["t:" + topic] = "0";
+            if (qos != 0) {
+                changes_.fields["t:" + topic] = "0";
+            }
         }
     }
     if (unsubscribeId_) {
@@ -653,7 +653,9 @@ void Session::resume(bool present, std::vector<ProtocolAction>& actions) {
         subscribing_.emplace(topic, qos);
         text(added, topic);
         added.push_back(static_cast<char>(qos));
-        changes_.fields["t:" + topic] = "0";
+        if (previous == previousTopics_.end() || previous->second != 0) {
+            changes_.fields["t:" + topic] = "0";
+        }
     }
     if (subscribeId_) {
         actions.push_back(send(packet(0x82, added)));
@@ -679,19 +681,13 @@ void Session::subscriptionsReady(std::vector<ProtocolAction>& actions) {
     actions.push_back(cancel(kHandshake));
 }
 
-void Session::rememberDelivery(std::uint16_t id, const Delivery& delivery) {
-    SavedDelivery saved;
-    saved.set<"digest">(delivery.digest).set<"seed">(delivery.seed).set<"time">(delivery.time).set<"complete">(delivery.complete);
-    changes_.fields["d" + std::to_string(id)] = ruvia::to_json(saved);
-}
-
 void Session::completeInbound(std::uint16_t id) {
     if (inbound_.at(id).qos == 2) {
         changes_.fields["r" + std::to_string(id)] = {};
     } else {
         auto& delivery = deliveries_.at(id);
-        delivery.complete = true;
-        rememberDelivery(id, delivery);
+        delivery.set<"complete">(true);
+        changes_.fields["d" + std::to_string(id)] = ruvia::to_json(delivery);
     }
     inbound_.erase(id);
 }
@@ -1157,7 +1153,6 @@ auto Session::receive(std::uint8_t header, std::span<const std::uint8_t> body, c
         }
         if (std::chrono::steady_clock::now() >= refreshAt_) {
             changes_.fields["binding"] = binding_;
-            refreshAt_ = std::chrono::steady_clock::now() + std::chrono::hours(24);
         }
         actions.push_back(cancel(kPing));
         actions.push_back(timer(kKeepAlive, keepAlive_ * 500));
@@ -1191,18 +1186,19 @@ auto Session::receive(std::uint8_t header, std::span<const std::uint8_t> body, c
             throw std::invalid_argument("MQTT pending receive bytes exceeded");
         }
         if (qos == 1) {
-            const auto digest = utils::sha256Hex(std::string_view(reinterpret_cast<const char*>(body.data()), body.size()));
-            auto& delivery = deliveries_[id];
-            if ((header & 8) && delivery.digest == digest) {
-                if (delivery.complete) {
+            auto digest = utils::sha256Hex(std::string_view(reinterpret_cast<const char*>(body.data()), body.size()));
+            auto [it, inserted] = deliveries_.try_emplace(id);
+            auto& delivery = it->second;
+            if (!inserted && (header & 8) && delivery.get<"digest">().view() == digest) {
+                if (delivery.get<"complete">()) {
                     actions.push_back(send(acknowledgement(0x40, id)));
                     return;
                 }
-                message.messageId = delivery.seed;
-                message.time = delivery.time;
+                message.messageId = delivery.get<"seed">().view();
+                message.time = delivery.get<"time">();
             } else {
-                delivery = { digest, message.messageId, message.time, false };
-                rememberDelivery(id, delivery);
+                delivery.set<"digest">(std::move(digest)).set<"seed">(message.messageId).set<"time">(message.time).set<"complete">(false);
+                changes_.fields["d" + std::to_string(id)] = ruvia::to_json(delivery);
             }
         } else {
             if (deliveries_.erase(id)) {
@@ -1261,7 +1257,7 @@ auto Session::receive(std::uint8_t header, std::span<const std::uint8_t> body, c
         return;
     }
     if ((type == 4 && found->second.qos == 1) || (type == 7 && found->second.qos == 2 && found->second.released)) {
-        if (type == 7) {
+        if (type == 7 && !found->second.brokerAcknowledged) {
             changes_.fields["s" + std::to_string(id)] = {};
         }
         found->second.brokerAcknowledged = true;

@@ -6,7 +6,6 @@
 #include <memory>
 #include <string>
 #include <string_view>
-#include <utility>
 #include <vector>
 
 #include <ruvia/model_json.h>
@@ -42,11 +41,11 @@ struct PacketScope final {
     ruvia::model_array<ruvia::model_string> devices;
 };
 
-// 计划由派生模块编译和解释，转交方只持不可变快照。
+// 派生模块编译和解释计划，同一配置的样本共用不可变快照。
 struct DeviceCalculation;
 using CalculationPlan = std::shared_ptr<const DeviceCalculation>;
 
-// 一次采集在进程内的完整结果，整体移交给设备归属 Worker，不再序列化。
+// 一次采集在进程内的完整结果。同一 PUBLISH 的多条记录共享原文和授权范围。
 struct ParsedDeviceMessage {
     std::string acquisitionId;
     // 只补历史，不影响实时态、告警、同步和存储锚点。
@@ -54,16 +53,15 @@ struct ParsedDeviceMessage {
     // 来源可能重投同一 acquisitionId；轮询每次都是新标识，无须去重。
     bool deduplicate = false;
     std::string configurationDigest;
-    // 原始帧身份独立于历史幂等 ID，按 rawPayloads 相同顺序排列。
+    // 直连协议调试和应答使用的原始帧标识，顺序与 rawPayloads 一致。
     std::vector<std::string> rawPacketIds;
-    std::string messageId;
     std::string causationId;
     std::string linkId;
     std::string deviceId;
     std::string modelId;
     std::string deviceCode;
     std::string protocol;
-    // 标记来源会话，重连不改变设备归属。
+    // 标记来源会话，重连不复用旧会话的确认。
     std::string connectionId;
     std::uint64_t sessionEpoch = 0;
     std::int64_t occurredAtMs = 0;

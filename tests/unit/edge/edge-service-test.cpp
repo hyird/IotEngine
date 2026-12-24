@@ -1,25 +1,149 @@
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <iostream>
+#include <iterator>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
+
+#include <ruvia/event_loop_ref.h>
+#include <ruvia/worker_pool.h>
 
 #include "service/common/edge/edge.message.h"
-#include "service/features/edge/gateway/gateway.entity.h"
 #include "service/features/edge/gateway/gateway.processor.h"
 #include "service/features/edge/gateway/gateway.protocol.h"
+#include "service/features/edge/session/session.processor.h"
 #include "service/modules/edge_node/debug/events.internal.h"
 #include "service/modules/edge_node/enrollment.internal.h"
 #include "service/modules/edge_node/logs/logs.service.h"
 
 #include "tests/fixtures/database/database.fixture.h"
 
+namespace {
+
+void testSessionDispatch() {
+    using namespace service::edge;
+    using service::infra::WakeLatch;
+    ruvia::worker_pool pool({ .loop_count_ = 2 });
+    pool.start();
+    const auto run = [&](std::size_t index, auto operation) {
+        pool.loop(index).submit(operation()).take_value().take_value();
+    };
+    SessionDirectory directory;
+    std::array<SessionDispatcher, 2> dispatchers;
+    std::array<std::shared_ptr<WakeLatch>, 2> signals;
+    std::array<unsigned, 300> deliveries{};
+    std::array<unsigned, 2> replacements{};
+    bool wrongWorker = false;
+    const auto callback = [&](std::size_t owner, std::size_t node) {
+        const auto loop = pool.loop(owner);
+        return SessionCallbacks{
+            .wake = [&, worker = loop.worker(), node] {
+                wrongWorker |= !worker.is_current();
+                ++deliveries[node];
+            },
+            .changed = {},
+            .replaced = [&, worker = loop.worker(), owner] {
+                if (!worker.is_current()) {
+                    throw std::runtime_error("edge replacement ran on the incoming worker");
+                }
+                ++replacements[owner];
+                signals[owner]->notify();
+            },
+        };
+    };
+    const auto drain = [&](std::size_t worker) -> ruvia::task<void> {
+        if (co_await signals[worker]->wait({ .timeout_ = std::chrono::seconds(2) }) != ruvia::wait_status::value) {
+            throw std::runtime_error("queued edge work did not wake the session owner");
+        }
+        dispatchers[worker].drain();
+    };
+    for (std::size_t owner = 0; owner < dispatchers.size(); ++owner) {
+        run(owner, [&]() -> ruvia::task<void> {
+            const auto loop = pool.loop(owner);
+            signals[owner] = std::make_shared<WakeLatch>(loop.worker());
+            dispatchers[owner].activate(directory, loop.worker(), signals[owner]);
+            co_return;
+        });
+    }
+    run(1, [&]() -> ruvia::task<void> {
+        for (std::size_t node = 0; node < deliveries.size(); ++node) {
+            if (dispatchers[1].tryRegisterSession(std::to_string(node), 1, callback(1, node), 0)) {
+                throw std::runtime_error("distinct edge sessions collided");
+            }
+        }
+        co_return;
+    });
+    run(0, [&]() -> ruvia::task<void> {
+        for (std::size_t i = 0; i < 1000; ++i) {
+            directory.notify(dispatchers[0], "0");
+        }
+        co_return;
+    });
+    pool.loop(1).submit(drain(1)).take_value().take_value();
+    if (deliveries[0] != 1 || std::ranges::count(deliveries, 0U) != std::ssize(deliveries) - 1) {
+        throw std::runtime_error("repeated wakes were lost, broadcast or not coalesced");
+    }
+    deliveries.fill(0);
+    run(0, [&]() -> ruvia::task<void> {
+        for (std::size_t node = 0; node < deliveries.size(); ++node) {
+            directory.notify(dispatchers[0], std::to_string(node));
+        }
+        co_return;
+    });
+    pool.loop(1).submit(drain(1)).take_value().take_value();
+    if (!std::ranges::all_of(deliveries, [](unsigned count) {
+            return count == 1;
+        })) {
+        throw std::runtime_error("edge wake overflow stranded real work");
+    }
+    run(0, [&]() -> ruvia::task<void> {
+        auto next = callback(0, 0);
+        const auto previous = dispatchers[0].tryRegisterSession("0", 2, std::move(next), 0);
+        if (previous != 1 || dispatchers[0].tryRegisterSession("0", 2, std::move(next), previous)) {
+            throw std::runtime_error("replacement lost its callback or bypassed the current epoch");
+        }
+        directory.notify(dispatchers[0], "0");
+        if (deliveries[0] != 2) {
+            throw std::runtime_error("worker-local edge wake was not direct");
+        }
+        co_return;
+    });
+    run(1, [&]() -> ruvia::task<void> {
+        if (co_await signals[1]->wait({ .timeout_ = std::chrono::seconds(2) }) != ruvia::wait_status::value || replacements[1] != 1) {
+            throw std::runtime_error("replaced edge connection kept accepting telemetry");
+        }
+        dispatchers[1].unregisterSession("0", 1);
+        directory.notify(dispatchers[1], "0");
+        co_return;
+    });
+    pool.loop(0).submit(drain(0)).take_value().take_value();
+    for (std::size_t owner = 0; owner < dispatchers.size(); ++owner) {
+        run(owner, [&]() -> ruvia::task<void> {
+            dispatchers[owner].clear();
+            signals[owner].reset();
+            co_return;
+        });
+    }
+    pool.request_stop();
+    pool.join();
+    if (deliveries[0] != 3 || wrongWorker || replacements[0] != 0) {
+        throw std::runtime_error("late edge close displaced the new session or ran a callback on a foreign worker");
+    }
+}
+
+} // namespace
+
 int main() {
     try {
+        testSessionDispatch();
         {
-            const service::edge::gateway::ConnectionIdentity session{ "node-1", 42, 3, {} };
+            const service::edge::gateway::ConnectionIdentity session{ "node-1", 42, 3, {}, {} };
             service::edge::pb::Envelope envelope;
             envelope.mutable_serial_debug_request();
             envelope.set_session_epoch(session.epoch);

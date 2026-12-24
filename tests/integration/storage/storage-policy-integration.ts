@@ -82,6 +82,9 @@ async function assertPolicy(enabled: boolean, chunkHours: number) {
             '0003_outbox_wake',
             '0004_single_process',
             '0005_local_reports',
+            '0006_local_delivery',
+            '0007_local_commands',
+            '0008_local_gb',
         ],
         'migration history must hold only schema migrations'
     );

@@ -4,8 +4,7 @@
 #include <array>
 #include <cstdint>
 #include <exception>
-#include <set>
-#include <stdexcept>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -14,14 +13,20 @@
 #include <ruvia/db_installer.h>
 #include <ruvia/db_pg_repository.h>
 #include <ruvia/db_repository.h>
+#include <ruvia/decimal_text.h>
 #include <ruvia/model_json.h>
+#include <ruvia/operation_options.h>
+#include <ruvia/worker_timer.h>
 
+#include "service/common/command/command.message.h"
 #include "service/common/types/uuid.h"
 #include "service/common/worker/identity.h"
 #include "service/features/command/command.entity.h"
 #include "service/features/command/command_events.h"
 #include "service/features/command/dispatch/command_dispatcher.internal.h"
+#include "service/features/command/result/result_projector.h"
 #include "service/features/edge/session/session.processor.h"
+#include "service/infra/logging/log.h"
 #include "service/infra/redis/commands.h"
 #include "service/modules/command/command.tables.entity.h"
 
@@ -71,6 +76,10 @@ auto claimCommandsQuery(ruvia::db_repository<Operation> operations) {
             Operation::column<"payload">("o").select(),
             Operation::column<"node_id">("o").select(),
             Operation::column<"max_length">("o").select(),
+            Operation::column<"device_id">("o").select(),
+            Operation::column<"device_code">("o").select(),
+            Operation::column<"protocol">("o").select(),
+            Operation::column<"elements">("o").select(),
         });
 
     auto result = operations.query_builder("claimed");
@@ -81,6 +90,10 @@ auto claimCommandsQuery(ruvia::db_repository<Operation> operations) {
                                                                                           { "payload", Operation::column<"payload">("claimed").to_expr().cast(Type::text) },
                                                                                           Operation::column<"node_id">("claimed").coalesce_text(),
                                                                                           Operation::column<"max_length">("claimed").select(),
+                                                                                          { "device_id", Operation::column<"device_id">("claimed").to_expr().cast(Type::text) },
+                                                                                          Operation::column<"device_code">("claimed").select(),
+                                                                                          Operation::column<"protocol">("claimed").select(),
+                                                                                          { "elements", Operation::column<"elements">("claimed").to_expr().cast(Type::text) },
                                                                                       })
         .order_by(Operation::column<"created_at">("claimed").asc())
         .add_order_by(Operation::column<"id">("claimed").asc());
@@ -100,18 +113,18 @@ auto outcomeOperationsUpdate(ruvia::db_repository<Operation> operations, const s
     const auto status = ruvia::db_expr::table_column("incoming", "status");
     const auto published = status == ruvia::db_expr::value("AWAITING_RESULT");
     const auto dispatching = Operation::column<"status">("o") == "DISPATCHING";
-    // Redis 入队与记录结果之间可能已有回执或超时。此时只补投递时间，不覆盖终态。
+    // 入队与记录结果之间可能已有回执或超时。此时只补投递时间，不覆盖终态。
     auto builder = operations.update_builder("o");
     builder.with("incoming", incoming, { .columns_ = columns })
         .set(Operation::column<"status">().set(ruvia::db_expr::case_when({ { dispatching, status } }, Operation::column<"status">("o").to_expr())))
         .set(Operation::column<"reason">().set(ruvia::db_expr::case_when({ { dispatching, ruvia::db_expr::table_column("incoming", "reason") } }, Operation::column<"reason">("o").to_expr())))
         .set(Operation::column<"completed_at">().set(ruvia::db_expr::case_when({ { published, Operation::column<"completed_at">("o").to_expr() } }, ruvia::db_expr::now())))
-        .set(Operation::column<"dispatched_at">().set(ruvia::db_expr::case_when({ { published, ruvia::db_expr::now() } }, Operation::column<"dispatched_at">("o").to_expr())));
+        .set(Operation::column<"dispatched_at">().set(ruvia::db_expr::case_when({ { published, ruvia::db_expr::coalesce({ Operation::column<"dispatched_at">("o").to_expr(), ruvia::db_expr::now() }) } }, Operation::column<"dispatched_at">("o").to_expr())));
     ruvia::pg_write_query_builder(builder)
         .update_from_cte("incoming")
         .builder()
         .where(Operation::column<"id">("o").to_expr() == ruvia::db_expr::table_column("incoming", "id"))
-        .and_where(dispatching || published);
+        .and_where(dispatching || (published && Operation::column<"dispatched_at">("o").is_null()));
     return builder;
 }
 
@@ -139,83 +152,44 @@ auto overdueOperationsUpdate(ruvia::db_transaction& expiry) {
     return builder;
 }
 
-enum class Admission { All,
-                       Prefix };
-
-struct QueueBatch final {
-    using Values = ruvia::model_array<ruvia::model_string>;
-
-    PendingQueueKind kind;
-    // 每条命令只需保存一个字段数或一个解码后的 List 值。预留后短字符串的地址也保持稳定。
-    std::vector<std::string> storage;
-    std::vector<Values> streams;
-    std::vector<std::string_view> arguments;
-
-    QueueBatch(PendingQueueKind queueKind, std::size_t size) : kind(queueKind) {
-        if (kind == PendingQueueKind::Stream) {
-            storage.reserve(size);
-        }
-        arguments.reserve(4 + size);
-        arguments.resize(4);
+void deliverLocal(collector::Commands& commands, std::string_view instanceId, const persistence::ClaimedCommand& row, DispatchOutcome& outcome) {
+    const auto worker = ruvia::parse_integer<std::size_t>(row.get<"queue_key">());
+    const auto delivery = ruvia::parse_json<persistence::LocalDelivery>(row.get<"payload">());
+    if (!worker || !delivery || delivery->get<"connectionId">().empty() || delivery->get<"sessionEpoch">() == 0) {
+        outcome.status = "REJECTED";
+        outcome.failure = "command_invalid";
+        return;
     }
-
-    void beginStream(std::size_t size) {
-        arguments.push_back(storage.emplace_back(std::to_string(size)));
+    if (delivery->get<"instanceId">().view() != instanceId) {
+        outcome.status = "REJECTED";
+        outcome.failure = "stale_session_epoch";
+        return;
     }
-
-    // 直接借用解析后的 Stream 字段，不还原只在提交时需要的 ProtocolTask。
-    std::string_view appendStored(std::string_view payload) {
-        auto values = ruvia::parse_json<Values>(payload);
-        if (!values) {
-            return "invalid command payload";
-        }
-        if (kind == PendingQueueKind::List) {
-            if (values->size() != 1) {
-                return "invalid command list payload";
-            }
-            auto wire = std::move((*values)[0]).take_string();
-            const auto size = ruvia::decode_hex(wire, std::as_writable_bytes(std::span(wire)));
-            if (!size || *size == 0) {
-                return "empty command payload";
-            }
-            wire.resize(*size);
-            arguments.push_back(storage.emplace_back(std::move(wire)));
-        } else {
-            if (values->empty()) {
-                return "empty command payload";
-            }
-            if (values->size() % 2 != 0) {
-                return "invalid command stream payload";
-            }
-            beginStream(values->size());
-            const auto& fields = streams.emplace_back(std::move(*values));
-            for (const auto& value : fields) {
-                arguments.push_back(value.view());
-            }
-        }
-        return {};
+    const auto elements = ruvia::parse_json<ruvia::model_array<message::command::StoredCommandElement>>(row.get<"elements">());
+    if (!elements || elements->empty()) {
+        outcome.status = "REJECTED";
+        outcome.failure = "command_invalid";
+        return;
     }
-
-    ruvia::task<std::size_t> enqueue(const ruvia::redis_executor& redis, const message::RedisChannelScope& scope, std::string_view key, std::size_t maxLength, std::size_t count, Admission admission) {
-        const auto capacity = std::to_string(maxLength);
-        const auto size = std::to_string(count);
-        const bool stream = kind == PendingQueueKind::Stream;
-        arguments[0] = stream ? "stream" : "list";
-        arguments[1] = capacity;
-        arguments[2] = size;
-        arguments[3] = admission == Admission::All ? std::string_view(size) : "1";
-        const auto inputChannel = stream ? message::consumer::inputChannel(scope, key) : std::string{};
-        const std::string_view keys[]{ key, inputChannel };
-        static const ruvia::redis_script script{ persistence::kPendingBatchDispatchScript };
-        const auto reply = co_await redis.eval_script(script, keys, arguments);
-        if (reply.kind() != ruvia::redis_value::kind_type::integer || reply.integer() < 0 ||
-            std::cmp_greater(reply.integer(), count) ||
-            (admission == Admission::All && reply.integer() != 0 && !std::cmp_equal(reply.integer(), count))) {
-            infra::redis::throwReplyError("dispatch pending command batch", reply);
-        }
-        co_return static_cast<std::size_t>(reply.integer());
+    message::ProtocolTask task;
+    task.messageId = outcome.id;
+    task.deviceId = row.get<"device_id">();
+    task.deviceCode = row.get<"device_code">();
+    task.protocol = row.get<"protocol">();
+    task.kind = "command";
+    task.connectionId = delivery->get<"connectionId">().view();
+    task.sessionEpoch = delivery->get<"sessionEpoch">();
+    task.createdAtMs = delivery->get<"createdAtMs">();
+    task.linkId = delivery->get<"linkId">().view();
+    task.transport = delivery->get<"transport">().view();
+    task.mqttMessageId = delivery->get<"mqttMessageId">().view();
+    task.elements.reserve(elements->size());
+    for (const auto& element : *elements) {
+        task.elements.emplace_back(element.get<"elementId">().view(), element.get<"value">().view());
     }
-};
+    outcome.failure = commands.enqueue(*worker, delivery->get<"high">(), std::move(task), static_cast<std::size_t>(row.get<"max_length">()));
+    outcome.status = outcome.failure.empty() ? "AWAITING_RESULT" : "REJECTED";
+}
 
 ruvia::task<void> persistDispatchOutcomes(ruvia::web_worker_context& context, const std::vector<DispatchOutcome>& outcomes) {
     std::vector<std::string_view> unpublishedOpIds;
@@ -272,60 +246,73 @@ auto dispatchDelayQuery(ruvia::web_worker_context& context) {
 
 } // namespace
 
-ruvia::task<detail::DispatchResult> detail::deliverClaimedCommands(const ruvia::redis_executor& redis, const message::RedisChannelScope& scope, std::span<const persistence::ClaimedCommand> claimed) {
+ruvia::task<detail::DispatchResult> detail::deliverClaimedCommands(const ruvia::redis_executor& redis, collector::Commands& commands, std::string_view instanceId, std::span<const persistence::ClaimedCommand> claimed) {
     DispatchResult result;
     result.outcomes.reserve(claimed.size());
-    // 只按物理队列归并，队列内保持认领顺序；限额或类型改变时必须截断，不能让后面的命令插队。
-    std::vector<std::pair<std::string_view, std::size_t>> order;
-    order.reserve(claimed.size());
+    std::vector<std::pair<std::string_view, std::size_t>> edge;
     for (const auto& row : claimed) {
-        order.emplace_back(row.get<"queue_key">(), result.outcomes.size());
-        result.outcomes.push_back({ .id = row.get<"id">() });
+        auto& outcome = result.outcomes.emplace_back(DispatchOutcome{ .id = row.get<"id">() });
+        if (row.get<"queue_kind">() == "local") {
+            deliverLocal(commands, instanceId, row, outcome);
+        } else {
+            edge.emplace_back(row.get<"queue_key">(), result.outcomes.size() - 1);
+        }
     }
-    std::ranges::sort(order);
+
+    // 同一节点按认领顺序写入，只发一个唤醒；限额变化时不能跨越边界合批。
+    std::ranges::sort(edge);
     constexpr std::size_t kMaxBatchBytes = 256 * 1024;
-    std::vector<std::size_t> valid;
-    valid.reserve(claimed.size());
-    for (std::size_t first = 0; first < order.size();) {
-        const auto [key, index] = order[first];
-        const auto& target = claimed[index];
-        const auto& kind = target.get<"queue_kind">();
-        const auto maximum = target.get<"max_length">();
+    for (std::size_t first = 0; first < edge.size();) {
+        const auto [key, index] = edge[first];
+        const auto maximum = claimed[index].get<"max_length">();
         std::size_t end = first + 1;
-        auto bytes = target.get<"payload">().size();
-        while (end < order.size() && order[end].first == key) {
-            const auto& row = claimed[order[end].second];
-            if (row.get<"queue_kind">() != kind || row.get<"max_length">() != maximum || bytes + row.get<"payload">().size() > kMaxBatchBytes) {
+        auto bytes = claimed[index].get<"payload">().size();
+        while (end < edge.size() && edge[end].first == key) {
+            const auto& row = claimed[edge[end].second];
+            bytes += row.get<"payload">().size();
+            if (row.get<"max_length">() != maximum || bytes > kMaxBatchBytes) {
                 break;
             }
-            bytes += row.get<"payload">().size();
             ++end;
         }
-
-        QueueBatch batch(kind == "list" ? PendingQueueKind::List : PendingQueueKind::Stream, end - first);
-        if (batch.kind == PendingQueueKind::List) {
-            batch.storage.reserve(end - first);
-        } else {
-            batch.streams.reserve(end - first);
-        }
-        valid.clear();
+        std::vector<std::string> storage;
+        storage.reserve(end - first);
+        std::vector<std::size_t> valid;
+        valid.reserve(end - first);
+        const auto capacity = std::to_string(maximum);
+        std::vector<std::string_view> args{ capacity };
+        args.reserve(end - first + 1);
         for (; first < end; ++first) {
-            const auto position = order[first].second;
-            const auto failure = batch.appendStored(claimed[position].get<"payload">());
-            if (failure.empty()) {
-                valid.push_back(position);
-            } else {
-                result.outcomes[position].failure = failure;
+            const auto position = edge[first].second;
+            auto values = ruvia::parse_json<ruvia::model_array<ruvia::model_string>>(claimed[position].get<"payload">());
+            if (!values || values->size() != 1) {
+                result.outcomes[position].failure = "invalid command list payload";
+                continue;
             }
+            auto wire = std::move((*values)[0]).take_string();
+            const auto size = ruvia::decode_hex(wire, std::as_writable_bytes(std::span(wire)));
+            if (!size || *size == 0) {
+                result.outcomes[position].failure = "invalid command payload";
+                continue;
+            }
+            wire.resize(*size);
+            args.push_back(storage.emplace_back(std::move(wire)));
+            valid.push_back(position);
         }
         if (valid.empty()) {
             continue;
         }
         std::size_t accepted;
         try {
-            accepted = co_await batch.enqueue(redis, scope, key, static_cast<std::size_t>(maximum), valid.size(), Admission::Prefix);
+            static const ruvia::redis_script script{ persistence::kEdgeCommandBatch };
+            const std::string_view keys[]{ key };
+            const auto reply = co_await redis.eval_script(script, keys, args);
+            if (reply.kind() != ruvia::redis_value::kind_type::integer || reply.integer() < 0 || std::cmp_greater(reply.integer(), valid.size())) {
+                infra::redis::throwReplyError("dispatch edge command batch", reply);
+            }
+            accepted = static_cast<std::size_t>(reply.integer());
         } catch (const std::exception& error) {
-            // 断线或脚本中途出错时，部分写入可能已生效。不能据此拒绝或重发任何一条。
+            // 断线后无法知道是否已写入，UNKNOWN 必须保留，绝不再次提交 List。
             for (const auto position : valid) {
                 result.outcomes[position].failure = error.what();
             }
@@ -341,7 +328,7 @@ ruvia::task<detail::DispatchResult> detail::deliverClaimedCommands(const ruvia::
             }
             outcome.status = "AWAITING_RESULT";
             const auto& node = claimed[position].get<"node_id">();
-            if (!node.empty() && std::ranges::find(result.wakeNodes, node) == result.wakeNodes.end()) {
+            if (std::ranges::find(result.wakeNodes, node) == result.wakeNodes.end()) {
                 result.wakeNodes.push_back(node);
             }
         }
@@ -353,47 +340,29 @@ std::string_view CommandDispatcher::expiredState(bool claimPersisted) noexcept {
     return claimPersisted ? "UNKNOWN" : "REJECTED";
 }
 
-ruvia::task<bool> CommandDispatcher::enqueue(const ruvia::redis_executor& redis, const message::RedisChannelScope& scope, std::string_view queueKey, PendingQueueKind kind, std::span<const PendingDispatch> dispatches, std::size_t maxLength) {
-    if (queueKey.empty() || dispatches.empty() || maxLength == 0) {
-        throw std::invalid_argument("pending command batch is incomplete");
-    }
-    std::set<std::string_view> commandIds;
-    QueueBatch batch(kind, dispatches.size());
-    for (const auto& dispatch : dispatches) {
-        if (dispatch.task.messageId.empty() ||
-            !commandIds.emplace(dispatch.task.messageId).second) {
-            throw std::invalid_argument("pending command identity is invalid");
-        }
-        if (kind == PendingQueueKind::Stream) {
-            if (dispatch.streamFields.empty()) {
-                throw std::invalid_argument("empty command payload");
-            }
-            batch.beginStream(dispatch.streamFields.size() * 2);
-            for (const auto& field : dispatch.streamFields) {
-                batch.arguments.push_back(field.name);
-                batch.arguments.push_back(field.value);
-            }
-        } else {
-            if (dispatch.listPayload.empty()) {
-                throw std::invalid_argument("empty command payload");
-            }
-            batch.arguments.push_back(dispatch.listPayload);
-        }
-    }
-    co_return (co_await batch.enqueue(redis, scope, queueKey, maxLength, dispatches.size(), Admission::All)) != 0;
-}
-
-// Claim is committed BEFORE touching the physical delivery path. A crashed or ambiguous
-// attempt is never replayed automatically: old EdgeNode cannot promise durable deduplication.
-ruvia::task<std::optional<std::chrono::milliseconds>> CommandDispatcher::dispatch(ruvia::web_worker_context& context) {
+// 先提交认领，再移交所有权。进程重启或提交响应不确定时，已认领命令只参与过期处理。
+ruvia::task<std::optional<std::chrono::milliseconds>> CommandDispatcher::dispatch(ruvia::web_worker_context& context, ruvia::stop_token stop) {
     const auto claim = claimCommandsQuery(db(context).repository<Operation>());
     const auto claimed = co_await claim.get_many<persistence::ClaimedCommand>();
     if (!claimed.empty()) {
-        const auto& scope = context.worker_state<std::optional<common::WorkerIdentity>>().value().channels;
-        const auto result = co_await detail::deliverClaimedCommands(redis(context), scope, claimed.rows());
-        co_await persistDispatchOutcomes(context, result.outcomes);
+        const auto& identity = context.worker_state<std::optional<common::WorkerIdentity>>().value();
+        auto& commands = *context.worker_state<std::shared_ptr<collector::Commands>>();
+        const auto result = co_await detail::deliverClaimedCommands(redis(context), commands, identity.instanceId, claimed.rows());
         for (const auto node : result.wakeNodes) {
-            co_await edge::dispatch::notifyNode(redis(context), scope, node);
+            edge::dispatch::notifyNode(context, node);
+        }
+        // 此后仅重试幂等的数据库结算，保留原条目和顺序，不能回到物理下发。
+        for (;;) {
+            try {
+                co_await persistDispatchOutcomes(context, result.outcomes);
+                break;
+            } catch (const std::exception& error) {
+                if (stop.stop_requested()) {
+                    throw;
+                }
+                LOG_ERROR << "command dispatch settlement failed: " << error.what();
+            }
+            (void)co_await ruvia::sleep_for(context.worker(), std::chrono::milliseconds(250), stop);
         }
     }
     auto delayQueryBuilder = dispatchDelayQuery(context);
@@ -406,6 +375,59 @@ ruvia::task<std::optional<std::chrono::milliseconds>> CommandDispatcher::dispatc
         co_return std::nullopt;
     }
     co_return std::chrono::milliseconds(std::max<std::int64_t>(25, *delay));
+}
+
+ruvia::task<void> CommandDispatcher::run(ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop) {
+    auto& commands = *context.worker_state<std::shared_ptr<collector::Commands>>();
+    auto& uuidState = context.worker_state<common::UuidV7State>();
+    const auto wake = std::make_shared<infra::WakeLatch>(context.worker());
+    commands.bindDispatch(context.worker(), wake);
+    ready.markReady();
+
+    std::optional<std::chrono::steady_clock::time_point> dispatchAt;
+    std::vector<message::CommandResult> results;
+    for (;;) {
+        if (results.empty()) {
+            results = commands.takeResults();
+        }
+        try {
+            const bool settling = !results.empty();
+            if (settling) {
+                // 结算失败时整批留在本 Worker，不能让后到的回执越过它。
+                co_await ResultProjector::project(ruvia::db(context), uuidState, results);
+                commands.settled(results);
+                results.clear();
+            }
+            if (stop.stop_requested()) {
+                if (settling) {
+                    continue;
+                }
+                break;
+            }
+            if (commands.takeDispatchRequest() || (dispatchAt && std::chrono::steady_clock::now() >= *dispatchAt)) {
+                const auto delay = co_await dispatch(context, stop);
+                dispatchAt = delay ? std::optional(ruvia::deadline_after(*delay)) : std::nullopt;
+                continue;
+            }
+            if (!settling) {
+                ruvia::operation_options wait{ .stop_token_ = stop };
+                if (dispatchAt) {
+                    wait.timeout_.emplace(*dispatchAt);
+                }
+                (void)co_await wake->wait(std::move(wait));
+            }
+            continue;
+        } catch (const std::exception& error) {
+            if (stop.stop_requested()) {
+                LOG_ERROR << "command shutdown settlement failed; unconfirmed claims will expire as UNKNOWN: " << error.what();
+                break;
+            }
+            LOG_ERROR << "command processing failed: " << error.what();
+        }
+        (void)co_await ruvia::sleep_for(context.worker(), std::chrono::milliseconds(250), stop);
+        commands.notifyDispatch();
+    }
+    commands.unbindDispatch();
 }
 
 } // namespace service::command

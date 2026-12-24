@@ -53,7 +53,9 @@ struct DeviceState final {
     // 只补历史的样本单独推进，不随快照保存。
     derived::Checkpoint backfill;
     std::vector<LayoutPtr> layouts;
-    std::int64_t saveAt{};
+
+    [[nodiscard]] bool snapshotDue(std::int64_t nowMs) const noexcept;
+    void snapshotSaved(std::string_view deviceId, std::int64_t nowMs);
 
     // 观测时间相同的上报以接收时间分先后；同毫秒到达时顺延接收时间，先后随历史一起保存。
     void sequence(message::ParsedDeviceMessage& sample) const noexcept;
@@ -63,6 +65,10 @@ struct DeviceState final {
 
     [[nodiscard]] bool processed(const ruvia::uuid& acquisitionId) const;
     void remember(Acquisition acquisition);
+
+  private:
+    std::int64_t saveAt_{};
+    std::size_t framesSinceSnapshot_{};
 };
 
 using DeviceStates = std::map<std::string, DeviceState, std::less<>>;
@@ -75,8 +81,9 @@ ruvia::task<DeviceStates> loadStates(ruvia::db_executor database, LayoutCache& l
 namespace persistence {
 
 RUVIA_MODEL(SourceFrame, RUVIA_REQUIRED_FIELD(layout, ruvia::model_string), RUVIA_REQUIRED_FIELD(id, ruvia::model_string), RUVIA_REQUIRED_FIELD(at, std::int64_t), RUVIA_REQUIRED_FIELD(received, std::int64_t), RUVIA_REQUIRED_FIELD(readings, ruvia::model_array<ruvia::json_value>), RUVIA_OPTIONAL_FIELD(points, ruvia::model_array<std::uint32_t>), RUVIA_OPTIONAL_FIELD(quality, message::telemetry::QualityMap));
-RUVIA_MODEL(ReplayWindow, RUVIA_OPTIONAL_FIELD(at, std::int64_t), RUVIA_OPTIONAL_FIELD(after, std::int64_t), RUVIA_OPTIONAL_FIELD(ids, ruvia::model_array<ruvia::uuid>));
-RUVIA_MODEL(SnapshotRow, RUVIA_REQUIRED_FIELD(device_id, ruvia::uuid), RUVIA_REQUIRED_FIELD(latest, ruvia::model_array<SourceFrame>), RUVIA_REQUIRED_FIELD(anchors, ruvia::model_map<std::int64_t>), RUVIA_REQUIRED_FIELD(recent, ReplayWindow), RUVIA_REQUIRED_FIELD(last_report_at_ms, std::int64_t), RUVIA_REQUIRED_FIELD(online_until_ms, std::int64_t), RUVIA_REQUIRED_FIELD(derived, ruvia::json_value), RUVIA_OPTIONAL_FIELD(derived_due_ms, std::int64_t), RUVIA_OPTIONAL_FIELD(sync_sources, ruvia::json_value));
+RUVIA_MODEL(ReplayWindow, RUVIA_OPTIONAL_FIELD(received, std::int64_t), RUVIA_OPTIONAL_FIELD(at, std::int64_t), RUVIA_OPTIONAL_FIELD(after, std::int64_t), RUVIA_OPTIONAL_FIELD(ids, ruvia::model_array<ruvia::uuid>));
+
+void restoreSource(DeviceState& state, std::string_view deviceId, const SourceFrame& source, const LayoutCache& layouts);
 
 } // namespace persistence
 
@@ -85,16 +92,20 @@ class SnapshotBatch final {
   public:
     void add(std::string_view deviceId, const DeviceState& state, std::optional<ruvia::json_value> sources);
 
-    [[nodiscard]] std::size_t size() const noexcept { return rows_.size(); }
+    [[nodiscard]] std::size_t size() const noexcept { return count_; }
 
-    void append(const ruvia::db_executor& database, ruvia::db_pipeline& pipeline) const;
+    [[nodiscard]] std::string finish();
+
+    void append(const ruvia::db_executor& database, ruvia::db_pipeline& pipeline);
 
   private:
-    ruvia::model_array<persistence::SnapshotRow> rows_;
+    std::string rows_{ "[" };
+    std::size_t count_{};
 };
 
-// 历史可推出的变化最多延迟这么久写入快照；按设备错开，避免同时落盘。
-inline constexpr std::int64_t kSnapshotIntervalMs = 10'000;
+// 普通设备按时间错峰，高频设备还按帧数限制两次快照之间的回放量。
+inline constexpr std::int64_t kSnapshotIntervalMs = 30'000;
+inline constexpr std::size_t kSnapshotFrameLimit = 256;
 [[nodiscard]] std::int64_t nextSnapshot(std::string_view deviceId, std::int64_t nowMs);
 
 } // namespace service::telemetry

@@ -2,23 +2,11 @@
 
 #include <algorithm>
 #include <stdexcept>
-#include <thread>
 #include <utility>
 
-#include <ruvia/model_scalars.h>
+#include <ruvia/worker_ref.h>
 
 namespace service::telemetry {
-
-// 计数由各归属 Worker 递减；其余成员只在发起 Worker 上访问。
-struct Commit final {
-    Commit(ruvia::worker_ref worker, std::size_t count) : origin(std::move(worker)), remaining(count) {}
-
-    const ruvia::worker_ref origin;
-    std::atomic<std::size_t> remaining;
-    std::atomic<bool> rejected{ false };
-    bool finished{};
-    infra::WakeLatch* waiter{};
-};
 
 namespace {
 
@@ -38,118 +26,209 @@ std::size_t footprint(const message::ParsedDeviceMessage& sample) noexcept {
             }
         }
     }
-    // 即使共享原文，最后一个持有它的信箱也必须有足够额度。
+    // 共享原文可能跨批次，最后一条样本也要有足够额度。
     for (const auto& payload : sample.rawPayloads) {
         bytes += payload->size();
     }
     return bytes;
 }
 
-void settleCommit(const std::shared_ptr<Commit>& commit, std::size_t count, bool accepted) noexcept {
-    if (!accepted) {
-        commit->rejected.store(true, std::memory_order_relaxed);
+} // namespace
+
+ruvia::task<void> Receipt::waitFor(std::shared_ptr<Pending> pending, ruvia::stop_token stop) {
+    if (!pending) {
+        co_return;
     }
-    if (commit->remaining.fetch_sub(count, std::memory_order_acq_rel) == count) {
-        (void)commit->origin.defer_completion([commit] {
-            commit->finished = true;
-            if (commit->waiter) {
-                commit->waiter->notify();
+    if (pending->remaining) {
+        infra::WakeLatch wake(ruvia::worker_ref::current());
+
+        struct Binding final {
+            Pending& pending;
+
+            ~Binding() { pending.waiter = nullptr; }
+        } binding{ *pending };
+
+        pending->waiter = &wake;
+        if (co_await wake.wait({ .stop_token_ = std::move(stop) }) != ruvia::wait_status::value && pending->remaining) {
+            throw std::runtime_error("telemetry commit wait was interrupted");
+        }
+    }
+    if (pending->rejected) {
+        throw std::runtime_error("telemetry samples were rejected");
+    }
+}
+
+void Delivery::settle(bool accepted) noexcept {
+    if (const auto pending = std::move(pending_)) {
+        pending->rejected |= !accepted;
+        if (--pending->remaining == 0 && pending->waiter) {
+            pending->waiter->notify();
+        }
+    }
+}
+
+void Buffer::open(infra::WakeLatch& wake, std::shared_ptr<WriteDirectory> directory) {
+    directory_ = std::move(directory);
+    submitted_ = 0;
+    wake_ = &wake;
+    retire_ = std::make_shared<WriteDirectory::Retire>([this](std::string device) {
+        // 此回调只在原 Worker 执行。封住后续准入，记下已接纳的最后一条。
+        owned_.erase(device);
+        retiring_.push_back({ std::move(device), submitted_ });
+        wake_->notify();
+    });
+}
+
+bool Buffer::claim(const std::string& device) {
+    if (owned_.contains(device)) {
+        return true;
+    }
+    if (!directory_) {
+        throw std::runtime_error("telemetry intake is closed");
+    }
+    const std::lock_guard lock(directory_->mutex_);
+    if (!directory_->entries_.try_emplace(device, ruvia::worker_ref::current(), retire_, std::vector<WriteDirectory::Waiter>{}).second) {
+        return false;
+    }
+    owned_.insert(device);
+    return true;
+}
+
+ruvia::task<void> Buffer::waitForTurn(const std::string& device, ruvia::stop_token stop) {
+    const auto worker = ruvia::worker_ref::current();
+    auto wake = std::make_shared<infra::WakeLatch>(worker);
+    ruvia::worker_ref previous;
+    std::weak_ptr<WriteDirectory::Retire> retire;
+    {
+        const std::lock_guard lock(directory_->mutex_);
+        const auto it = directory_->entries_.find(device);
+        if (it == directory_->entries_.end()) {
+            co_return;
+        }
+        auto& entry = it->second;
+        if (entry.waiting.empty()) {
+            previous = entry.worker;
+            retire = entry.retire;
+        } else {
+            // 旧连接可能在数据库恢复前反复断开；只保留仍在等待的会话。
+            std::erase_if(entry.waiting, [](const auto& waiter) {
+                return waiter.wake.expired();
+            });
+        }
+        entry.waiting.push_back({ worker, wake });
+    }
+    if (previous.valid() && !previous.defer_completion([retire, device] {
+            if (const auto release = retire.lock()) {
+                (*release)(device);
+            }
+        })) {
+        throw std::runtime_error("previous telemetry worker stopped");
+    }
+    if (co_await wake->wait({ .stop_token_ = std::move(stop) }) != ruvia::wait_status::value) {
+        throw std::runtime_error("telemetry handoff interrupted");
+    }
+}
+
+void Buffer::relinquish(const std::string& device) noexcept {
+    std::vector<WriteDirectory::Waiter> waiting;
+    {
+        const std::lock_guard lock(directory_->mutex_);
+        auto entry = directory_->entries_.extract(device);
+        waiting = std::move(entry.mapped().waiting);
+    }
+    for (const auto& waiter : waiting) {
+        (void)waiter.worker.defer_completion([wake = waiter.wake] {
+            if (const auto current = wake.lock()) {
+                current->notify();
             }
         });
     }
 }
 
-} // namespace
-
-void Delivery::settle(bool accepted) noexcept {
-    if (const auto commit = std::move(commit_)) {
-        settleCommit(commit, 1, accepted);
+void Buffer::retireReady(const std::function<void(const std::string&)>& forget) {
+    if (retiring_.empty() || heldBytes_) {
+        return;
+    }
+    const auto completed = submitted_ - items_.size();
+    while (!retiring_.empty() && retiring_.front().through <= completed) {
+        const auto& device = retiring_.front().device;
+        forget(device);
+        relinquish(device);
+        retiring_.pop_front();
     }
 }
 
-std::size_t Inbox::push(std::span<const Input> inputs, const std::shared_ptr<Commit>& commit) {
-    const bool poll = !commit;
-    ruvia::worker_ref worker;
-    std::size_t rejected = inputs.size();
-    {
-        const std::lock_guard lock(mutex_);
-        const auto before = items_.size();
-        const auto used = bytes();
-        auto free = kCapacity - used;
-        if (worker_.valid()) {
-            for (const auto& input : inputs) {
-                const auto room = kPollBytes - pollBytes_;
-                if (input.bytes > free || (poll ? input.bytes > room : free - input.bytes < (std::min)(kPollReserve, room))) {
-                    break;
-                }
-                items_.emplace_back(std::move(input.sample), commit, input.bytes);
-                free -= input.bytes;
-                if (poll) {
-                    pollBytes_ += input.bytes;
-                }
-                --rejected;
+Receipt Buffer::submit(std::span<message::ParsedDeviceMessage> samples) {
+    Receipt receipt;
+    if (!samples.empty()) {
+        receipt.pending_ = std::make_shared<Receipt::Pending>();
+        push(samples, receipt);
+    }
+    return receipt;
+}
+
+std::size_t Buffer::push(std::span<message::ParsedDeviceMessage> samples, const Receipt& receipt) {
+    const auto before = backlog();
+    const bool poll = !receipt.pending_;
+    if (wake_) {
+        for (auto& sample : samples) {
+            const auto size = footprint(sample);
+            const auto free = kCapacity - bytes_;
+            const auto room = kPollBytes - pollBytes_;
+            if (size > free || (poll ? size > room : free - size < (std::min)(kPollReserve, room))) {
+                break;
+            }
+            items_.emplace_back(std::move(sample), receipt, size);
+            bytes_ += size;
+            if (poll) {
+                pollBytes_ += size;
+            } else {
+                ++receipt.pending_->remaining;
             }
         }
-        if (rejected) {
-            rejected_.fetch_add(rejected, std::memory_order_relaxed);
-        }
-        if (before == items_.size()) {
-            return rejected;
-        }
-        const auto after = kCapacity - free;
-        bytes_.store(after, std::memory_order_relaxed);
-        if (!before) {
-            since_ = std::chrono::steady_clock::now();
-        } else if (!(before < demand_ && items_.size() >= demand_) && !(used - heldBytes_ < byteDemand_ && after - heldBytes_ >= byteDemand_)) {
-            return rejected;
-        }
-        worker = worker_;
     }
-    wake(worker);
+    const auto accepted = items_.size() - before.samples;
+    const auto rejected = samples.size() - accepted;
+    rejected_ += rejected;
+    if (!poll) {
+        receipt.pending_->rejected = rejected != 0;
+    }
+    if (accepted) {
+        submitted_ += accepted;
+        if (!before.samples) {
+            since_ = std::chrono::steady_clock::now();
+        }
+        // 唤醒可能立即取走并结算整批，先完成计费和回执初始化。
+        if (!before.samples || (before.samples < demand_ && items_.size() >= demand_) || (before.bytes < byteDemand_ && bytes_ - heldBytes_ >= byteDemand_)) {
+            wake_->notify();
+        }
+    }
     return rejected;
 }
 
-void Inbox::wake(const ruvia::worker_ref& worker) {
-    (void)worker.defer_completion([self = shared_from_this()] {
-        if (self->wake_) {
-            self->wake_->notify();
-        }
-    });
-}
-
-void Inbox::open(ruvia::worker_ref worker, infra::WakeLatch& wake) {
-    wake_ = &wake;
-    const std::lock_guard lock(mutex_);
-    worker_ = std::move(worker);
-}
-
-void Inbox::close() noexcept {
+void Buffer::close() noexcept {
     wake_ = nullptr;
-    // 结算会通知来源 Worker，放在锁外。
-    std::deque<Delivery> rejected;
-    {
-        const std::lock_guard lock(mutex_);
-        worker_ = {};
+    retire_.reset();
+    for (const auto& id : owned_) {
+        relinquish(id);
+    }
+    for (const auto& item : retiring_) {
+        relinquish(item.device);
+    }
+    owned_.clear();
+    retiring_.clear();
+    directory_.reset();
+    if (!items_.empty()) {
+        // 析构可能唤醒等待确认的会话；先把排队项和在途额度分开。
+        std::deque<Delivery> rejected;
         rejected.swap(items_);
         pollBytes_ = heldPollBytes_;
-        bytes_.store(heldBytes_, std::memory_order_relaxed);
+        bytes_ = heldBytes_;
     }
 }
 
-void Inbox::demand(std::size_t count, std::size_t bytes) {
-    const std::lock_guard lock(mutex_);
-    demand_ = count;
-    byteDemand_ = bytes;
-}
-
-Inbox::Backlog Inbox::backlog() const {
-    const std::lock_guard lock(mutex_);
-    return { .samples = items_.size(), .bytes = bytes() - heldBytes_, .since = since_ };
-}
-
-std::vector<Delivery> Inbox::take(std::size_t limit, std::size_t byteLimit) {
+std::vector<Delivery> Buffer::take(std::size_t limit, std::size_t byteLimit) {
     std::vector<Delivery> result;
-    const std::lock_guard lock(mutex_);
     const auto count = (std::min)(limit, items_.size());
     result.reserve(count);
     const auto start = heldBytes_;
@@ -168,100 +247,9 @@ std::vector<Delivery> Inbox::take(std::size_t limit, std::size_t byteLimit) {
     return result;
 }
 
-void Inbox::release() noexcept {
-    const std::lock_guard lock(mutex_);
+void Buffer::release() noexcept {
     pollBytes_ -= std::exchange(heldPollBytes_, 0);
-    bytes_.store(bytes() - std::exchange(heldBytes_, 0), std::memory_order_relaxed);
-}
-
-bool Receipt::ready() const noexcept {
-    return !commit_ || commit_->finished;
-}
-
-ruvia::task<void> Receipt::wait(ruvia::stop_token stop) const& {
-    const auto commit = commit_;
-    if (!commit) {
-        co_return;
-    }
-    infra::WakeLatch wake(commit->origin);
-
-    struct Binding final {
-        Commit& commit;
-
-        ~Binding() { commit.waiter = nullptr; }
-    } binding{ *commit };
-
-    commit->waiter = &wake;
-    while (!commit->finished) {
-        if (co_await wake.wait({ .stop_token_ = stop }) != ruvia::wait_status::value && !commit->finished) {
-            throw std::runtime_error("telemetry commit wait was interrupted");
-        }
-    }
-    if (commit->rejected.load(std::memory_order_relaxed)) {
-        throw std::runtime_error("telemetry owner rejected the samples");
-    }
-}
-
-std::size_t Router::ownerOf(std::string_view deviceId) const {
-    const auto id = ruvia::uuid::try_parse(deviceId);
-    if (!id) {
-        throw std::invalid_argument("telemetry device ID is not a UUID");
-    }
-    // UUID 末段是随机位，直接取模即可均分。
-    std::uint32_t low = 0;
-    for (const auto byte : std::span(id->bytes()).last(sizeof(low))) {
-        low = low << 8U | std::to_integer<std::uint32_t>(byte);
-    }
-    return low % owners_.size();
-}
-
-bool Router::drain(std::chrono::milliseconds limit) const {
-    const auto deadline = std::chrono::steady_clock::now() + limit;
-    while (std::ranges::any_of(owners_, [](const auto& inbox) {
-        return inbox->bytes() != 0;
-    })) {
-        if (std::chrono::steady_clock::now() >= deadline) {
-            return false;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    }
-    return true;
-}
-
-std::size_t Router::transfer(std::span<message::ParsedDeviceMessage> samples, const std::shared_ptr<Commit>& commit) const {
-    if (samples.size() == 1) {
-        auto& sample = samples.front();
-        const Inbox::Input input{ sample, footprint(sample) };
-        return owners_[ownerOf(sample.deviceId)]->push({ &input, 1 }, commit);
-    }
-    // 先完成整批路由和计费；UUID 无效时尚未移动任何样本。
-    std::vector<std::vector<Inbox::Input>> groups(owners_.size());
-    for (auto& sample : samples) {
-        groups[ownerOf(sample.deviceId)].push_back({ sample, footprint(sample) });
-    }
-    std::size_t rejected = 0;
-    for (std::size_t i = 0; i < groups.size(); ++i) {
-        if (!groups[i].empty()) {
-            rejected += owners_[i]->push(groups[i], commit);
-        }
-    }
-    return rejected;
-}
-
-std::size_t Router::offer(std::span<message::ParsedDeviceMessage> samples) const {
-    return transfer(samples, nullptr);
-}
-
-Receipt Router::submit(const ruvia::worker_ref& origin, std::span<message::ParsedDeviceMessage> samples) const {
-    if (samples.empty()) {
-        return {};
-    }
-    auto commit = std::make_shared<Commit>(origin, samples.size());
-    if (const auto rejected = transfer(samples, commit)) {
-        // 其余归属方照常提交；整批不确认，来源重投时按标识去重。
-        settleCommit(commit, rejected, false);
-    }
-    return Receipt(std::move(commit));
+    bytes_ -= std::exchange(heldBytes_, 0);
 }
 
 } // namespace service::telemetry

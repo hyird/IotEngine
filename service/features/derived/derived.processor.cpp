@@ -77,9 +77,7 @@ void setOutputs(Input& output, const DeviceCalculation& device, const Samples& v
 
 Input derivedMessage(const DeviceCalculation& device, const Input& input, const Samples& outputs, std::int64_t at) {
     Input result;
-    result.messageId = derivedMessageId(input.messageId, device.stateKey);
-    result.acquisitionId = result.messageId;
-    result.causationId = input.messageId;
+    result.acquisitionId = derivedMessageId(input.acquisitionId, device.stateKey);
     result.configurationDigest = input.configurationDigest;
     result.linkId = input.linkId;
     result.deviceId = input.deviceId;
@@ -100,7 +98,7 @@ Input derivedMessage(const DeviceCalculation& device, const Input& input, const 
 
 Trigger triggerFor(const Input& input, std::string_view key, std::int64_t at) {
     Trigger trigger;
-    trigger.set<"device">(input.deviceId).set<"link">(input.linkId).set<"model">(input.modelId).set<"code">(input.deviceCode).set<"protocol">(input.protocol).set<"connection">(input.connectionId).set<"session">(input.sessionEpoch).set<"policy">(input.storagePolicy).set<"interval">(input.storageIntervalSeconds).set<"onlineWindow">(input.onlineWindowMs).set<"digest">(input.configurationDigest).set<"key">(key).set<"record">(input.messageId).set<"at">(at);
+    trigger.set<"device">(input.deviceId).set<"link">(input.linkId).set<"model">(input.modelId).set<"code">(input.deviceCode).set<"protocol">(input.protocol).set<"connection">(input.connectionId).set<"session">(input.sessionEpoch).set<"policy">(input.storagePolicy).set<"interval">(input.storageIntervalSeconds).set<"onlineWindow">(input.onlineWindowMs).set<"digest">(input.configurationDigest).set<"key">(key).set<"record">(input.acquisitionId).set<"at">(at);
     return trigger;
 }
 } // namespace
@@ -127,8 +125,11 @@ message::CalculationPlan DerivedPointProcessor::project(std::string_view deviceI
     const auto documents = sourceValues(sources);
     std::map<std::string, common::DerivedPointConfig, std::less<>> byId;
     const auto collect = [&](const ruvia::json_value& document) {
-        auto fields = document.get<common::DerivedElements>().value();
-        if (auto points = std::move(fields).take<"derivedPoints">()) {
+        auto fields = document.get<common::DerivedElements>();
+        if (!fields) {
+            throw std::invalid_argument("malformed derived points");
+        }
+        if (auto points = std::move(*fields).take<"derivedPoints">()) {
             for (auto& point : *points) {
                 const auto& id = point.get<"id">();
                 if (!id || id->empty()) {
@@ -191,8 +192,8 @@ std::optional<Input> Checkpoint::expire() {
     }
     Input output;
     output.source = "derived";
-    output.causationId = derivedMessageId(trigger.get<"record">().view(), std::to_string(at));
-    output.acquisitionId = output.messageId = derivedMessageId(output.causationId, program_->stateKey);
+    const auto expiryId = derivedMessageId(trigger.get<"record">().view(), std::to_string(at));
+    output.acquisitionId = derivedMessageId(expiryId, program_->stateKey);
     output.deviceId = trigger.get<"device">().view();
     output.linkId = trigger.get<"link">().view();
     if (!program_->multipleSources) {

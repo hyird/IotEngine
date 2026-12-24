@@ -8,7 +8,7 @@
 #include <ruvia/redis_executor.h>
 #include <ruvia/task.h>
 
-#include "service/common/messaging/redis_scope.h"
+#include "service/features/collector/command/inbox.h"
 #include "service/features/command/command.entity.h"
 
 namespace service::command::detail {
@@ -25,6 +25,6 @@ struct DispatchResult final {
     std::vector<std::string_view> wakeNodes;
 };
 
-ruvia::task<DispatchResult> deliverClaimedCommands(const ruvia::redis_executor& redis, const message::RedisChannelScope& scope, std::span<const persistence::ClaimedCommand> claimed);
+ruvia::task<DispatchResult> deliverClaimedCommands(const ruvia::redis_executor& redis, collector::Commands& commands, std::string_view instanceId, std::span<const persistence::ClaimedCommand> claimed);
 
 } // namespace service::command::detail

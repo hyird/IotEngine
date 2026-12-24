@@ -63,7 +63,7 @@ struct MediaCapabilities {
     bool recording{ false };
 };
 
-// Media health published by the Collector that holds the SDK handle.
+// Read-only health snapshot of the process SDK.
 struct MediaStatus {
     bool started{ false };
     MediaServerPorts ports;

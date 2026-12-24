@@ -18,8 +18,7 @@
 
 namespace service::collector {
 
-// The registry is owned and accessed by one Collector Worker. It deliberately has no mutex and no
-// process-wide singleton; every Worker gets isolated protocol factory objects.
+// 接入 Worker 独占协议工厂和会话，不共享可变状态。
 class ProtocolSessionFactoryRegistry final {
   public:
     void add(std::unique_ptr<ProtocolSessionFactory> factory);
@@ -89,7 +88,7 @@ class ProtocolEngine final {
 
     [[nodiscard]] bool targetAllowsSessionRefresh(const RuntimeSnapshot& snapshot, const ClientTargetKey& target) const;
 
-    void addChangedDeviceTransport(RuntimeReconcilePlan& plan, const std::map<std::string, LinkDefinition, std::less<>>& links, const DeviceDefinition& device) const;
+    void addChangedDeviceTransport(RuntimeReconcilePlan& plan, const RuntimeSnapshot& snapshot, const DeviceDefinition& device) const;
 
     void replaceSnapshot(std::shared_ptr<const RuntimeSnapshot> snapshot);
 

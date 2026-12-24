@@ -13,10 +13,8 @@
 #include <utility>
 #include <vector>
 
-#include "service/common/messaging/stream.h"
 #include "service/features/collector/dlt645/dlt645.protocol.h"
 #include "service/features/collector/sl651/sl651.protocol.h"
-#include "service/features/collector/snapshot/snapshot.protocol.h"
 #include "service/features/configuration/configuration.protocol.h"
 #include "service/features/derived/derived.protocol.h"
 #include "service/features/edge/config_snapshot/config_snapshot.protocol.h"
@@ -986,104 +984,6 @@ void testRepeatedSl651CommandFrame() {
     // so it does not establish how firmware resolves repeated IDs across functions.
 }
 
-void testElementFieldRoundtrip() {
-    using service::collector::ElementDefinition;
-    ElementDefinition element;
-    element.configKey = "response:shared";
-    element.id = "shared";
-    element.name = "field name";
-    element.unit = "field unit";
-    element.dataType = "INT32";
-    element.byteOrder = "LITTLE_ENDIAN";
-    element.registerType = "HOLDING";
-    element.mqttField = "mqtt.field";
-    element.address = 101;
-    element.quantity = 2;
-    element.decimals = -1;
-    element.writable = true;
-    element.area = "DB";
-    element.dbNumber = 3;
-    element.start = 104;
-    element.startBit = 5;
-    element.size = 6;
-    element.functionCode = "4C";
-    element.direction = "DOWN";
-    element.guideHex = "3912";
-    element.positionMode = "OFFSET";
-    element.byteOffset = 108;
-    element.encoding = "BCD";
-    element.length = 9;
-    element.digits = 7;
-    element.responseElement = true;
-    const std::array<std::string_view, 26> names{
-        "config_key",
-        "id",
-        "name",
-        "unit",
-        "data_type",
-        "byte_order",
-        "register_type",
-        "mqtt_field",
-        "address",
-        "quantity",
-        "decimals",
-        "writable",
-        "area",
-        "db_number",
-        "start",
-        "start_bit",
-        "size",
-        "function_code",
-        "direction",
-        "guide_hex",
-        "position_mode",
-        "byte_offset",
-        "encoding",
-        "length",
-        "digits",
-        "response_element"
-    };
-    const std::array<std::string, 26> expected{
-        "response:shared",
-        "shared",
-        "field name",
-        "field unit",
-        "INT32",
-        "LITTLE_ENDIAN",
-        "HOLDING",
-        "mqtt.field",
-        "101",
-        "2",
-        "-1",
-        "1",
-        "DB",
-        "3",
-        "104",
-        "5",
-        "6",
-        "4C",
-        "DOWN",
-        "3912",
-        "OFFSET",
-        "108",
-        "BCD",
-        "9",
-        "7",
-        "1"
-    };
-    require(ElementDefinition::kFieldNames == names && element.fieldValues() == expected, "element snapshot field names and values are incomplete or misaligned");
-    std::vector<service::message::StreamField> fields;
-    for (std::size_t index = 0; index < names.size(); ++index) {
-        fields.push_back({ std::string(names[index]), expected[index] });
-    }
-    require(service::collector::config::SnapshotCodec::element(fields) == element, "element snapshot field mapping failed complete roundtrip");
-    element.configKey.clear();
-    require(element.fieldValues()[0] == element.id, "empty element configKey no longer serializes external ID");
-    element.writable = false;
-    element.responseElement = false;
-    require(element.fieldValues()[11] == "0" && element.fieldValues()[25] == "0", "element false flags did not serialize as zero");
-}
-
 } // namespace
 
 int main() {
@@ -1102,7 +1002,6 @@ int main() {
         testExplicitWireSettings(models);
         testRepeatedSl651Projection();
         testRepeatedSl651Commands();
-        testElementFieldRoundtrip();
         testRepeatedSl651CommandFrame();
         std::cout << "device model projection tests passed\n";
         return 0;

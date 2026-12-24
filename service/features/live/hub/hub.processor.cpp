@@ -404,4 +404,50 @@ void LiveHub::notifySubscribers(std::string_view channel, std::string_view paylo
     });
 }
 
+LocalChanges::LocalChanges(ruvia::worker_ref worker, const std::shared_ptr<LiveHub>& hub, const message::RedisChannelScope& scope)
+    : worker_(std::move(worker)), hub_(hub) {
+    namespace topic = message::live::topic;
+    for (const auto name : { topic::kDeviceState, topic::kLink, topic::kRuntimeConfig }) {
+        auto& channel = channels_[name];
+        channel.name = message::live::channel(scope, name);
+        channel.readers = hub->trackSubscribers(channel.name);
+    }
+}
+
+void LocalChanges::notify(std::string_view topic, std::string_view ids) {
+    const auto& channel = channels_.at(topic);
+    if (!channel.readers->load(std::memory_order_relaxed)) {
+        return;
+    }
+    {
+        const std::lock_guard lock(mutex_);
+        const bool idle = pending_.empty();
+        pending_.add(channel.name, ids);
+        if (!idle) {
+            return;
+        }
+    }
+    (void)worker_.defer_completion([self = shared_from_this()] {
+        message::live::ChangeSet changes;
+        {
+            const std::lock_guard lock(self->mutex_);
+            changes.topics.swap(self->pending_.topics);
+        }
+        if (const auto hub = self->hub_.lock()) {
+            for (const auto& [name, affected] : changes.topics) {
+                std::string payload;
+                if (affected) {
+                    for (const auto& id : *affected) {
+                        if (!payload.empty()) {
+                            payload += ',';
+                        }
+                        payload += id;
+                    }
+                }
+                hub->notifySubscribers(name, payload);
+            }
+        }
+    });
+}
+
 } // namespace service::live

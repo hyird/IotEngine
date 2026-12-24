@@ -2,20 +2,21 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import net from 'node:net';
 import { historyFrames } from '../../fixtures/database/telemetry_frame.fixture';
-import { apiBase, databaseUrl, redisUrl } from '../../fixtures/integration/architecture-fixture';
+import { apiBase, databaseUrl } from '../../fixtures/integration/architecture-fixture';
 import {
     ADMIN_USER_ID,
     ensureAuthSession,
     signAccessToken,
     until,
 } from '../../fixtures/integration/integration-helpers-fixture';
+import { openSnapshotSubscription } from '../../fixtures/live/sse-fixture';
 
 const db = new Bun.SQL(databaseUrl);
-const redis = new Bun.RedisClient(redisUrl);
 const admin = ADMIN_USER_ID;
 const viewer = crypto.randomUUID(),
     role = crypto.randomUUID();
-const token = (actor) => signAccessToken(actor, { username: actor === admin ? 'admin' : actor });
+const token = (actor: string) =>
+    signAccessToken(actor, { username: actor === admin ? 'admin' : actor });
 const point = crypto.randomUUID(),
     enabledPoint = crypto.randomUUID(),
     target = crypto.randomUUID(),
@@ -27,10 +28,11 @@ let link = '',
     acknowledgements = 0,
     commands = 0;
 const commandMessageId = crypto.randomUUID();
-let resultSubscriptions = 0;
+type Subscriber = { pending: Buffer; filters: Set<string>; receipts: Set<number> };
+let subscriber: Bun.Socket<Subscriber> | undefined;
 let pendingResult:
     | {
-          socket: Bun.Socket<Buffer>;
+          socket: Bun.Socket<Subscriber>;
           payload: Record<string, unknown>;
       }
     | undefined;
@@ -79,7 +81,7 @@ function readPackets(
     }
     return buffer;
 }
-function telemetry(socket: Bun.Socket<Buffer>) {
+function telemetry(socket: Bun.Socket<Subscriber>) {
     const payload = {
         devices: [
             { code: 'D001', metrics: { temperature: 256 }, time },
@@ -97,9 +99,10 @@ function telemetry(socket: Bun.Socket<Buffer>) {
     originalPublish = frame.toString('hex').toUpperCase();
     socket.write(frame.subarray(0, 3));
     socket.write(frame.subarray(3));
+    if (!socket.data.filters.has('factory/state')) return;
     socket.write(
         packet(
-            0x32,
+            0x34,
             Buffer.concat([
                 text('factory/state'),
                 Buffer.from([0, 8]),
@@ -108,16 +111,16 @@ function telemetry(socket: Bun.Socket<Buffer>) {
         )
     );
 }
-const broker = Bun.listen<Buffer>({
+const broker = Bun.listen<Subscriber>({
     hostname: '127.0.0.1',
     port: 0,
     socket: {
         open(socket) {
-            socket.data = Buffer.alloc(0);
+            socket.data = { pending: Buffer.alloc(0), filters: new Set(), receipts: new Set() };
         },
         data(socket, data) {
-            const buffer = Buffer.concat([socket.data, data]);
-            socket.data = readPackets(buffer, (header, body) => {
+            const buffer = Buffer.concat([socket.data.pending, data]);
+            socket.data.pending = readPackets(buffer, (header, body) => {
                 if (header === 0x10) {
                     assert.equal(body.subarray(2, 6).toString(), 'MQTT');
                     assert.equal(body[6], 4);
@@ -137,15 +140,25 @@ const broker = Bun.listen<Buffer>({
                                 'factory/D002/result',
                             ].includes(filter)
                         );
-                        if (filter.endsWith('/result')) ++resultSubscriptions;
-                        granted.push(1);
+                        socket.data.filters.add(filter);
+                        const qos = filter === 'factory/state' ? 2 : 1;
+                        assert.equal(body[offset + 2 + size], qos);
+                        granted.push(qos);
                         offset += 3 + size;
                     }
+                    subscriber = socket;
                     socket.write(packet(0x90, Buffer.from([body[0], body[1], ...granted])));
                     telemetry(socket);
-                } else if (header === 0x40) {
-                    assert([7, 8].includes(body.readUInt16BE()));
-                    ++acknowledgements;
+                } else if (header === 0x50) {
+                    assert.equal(body.readUInt16BE(), 8, 'unexpected PUBREC');
+                    socket.write(packet(0x62, body));
+                } else if (header === 0x40 || header === 0x70) {
+                    const id = body.readUInt16BE();
+                    assert.equal(header, id === 8 ? 0x70 : 0x40);
+                    if (id === 8) assert(socket.data.receipts.has(7), 'PUBCOMP overtook PUBACK');
+                    assert(!socket.data.receipts.has(id), `duplicate acknowledgement ${id}`);
+                    socket.data.receipts.add(id);
+                    if (id === 7 || id === 8) ++acknowledgements;
                 } else if (header === 0xc0) socket.write(Buffer.from([0xd0, 0]));
                 else if (header >> 4 === 3) {
                     const size = body.readUInt16BE(),
@@ -524,27 +537,6 @@ async function verifyOfflineQueue(
     }
 }
 
-async function reconnectFixtureSubscribers() {
-    const database = new URL(redisUrl).pathname.slice(1) || '0';
-    const listing = String(await redis.send('CLIENT', ['LIST', 'TYPE', 'PUBSUB']));
-    let disconnected = 0;
-    for (const line of listing.trim().split('\n')) {
-        const client = Object.fromEntries(
-            line
-                .trim()
-                .split(' ')
-                .map((field) => {
-                    const separator = field.indexOf('=');
-                    return [field.slice(0, separator), field.slice(separator + 1)];
-                })
-        );
-        if (client.db === database && Number(client.sub) > 0) {
-            disconnected += Number(await redis.send('CLIENT', ['KILL', 'ID', client.id]));
-        }
-    }
-    assert(disconnected > 0, 'fixture notification subscribers were not connected');
-}
-
 try {
     await ensureAuthSession(db, admin);
     const config = {
@@ -602,7 +594,7 @@ try {
                 id: crypto.randomUUID(),
                 name: '状态',
                 topic: 'factory/state',
-                qos: 1,
+                qos: 2,
                 identitySource: 'payload',
                 deviceCodeField: '/device',
                 timeSource: 'payload',
@@ -714,53 +706,109 @@ try {
         true,
         'derived points remain readable'
     );
-    // 阻塞共享原文写入：不能先暴露任何设备的半条历史，也不能提前确认整包。
-    const holder = await db.reserve();
-    try {
-        await holder`BEGIN`;
-        await holder`LOCK TABLE telemetry_packet IN SHARE MODE`;
-        await ok('PUT', `/v1/links/${link}`, batchLink.config);
-        await until(
-            async () =>
-                (
-                    await holder`SELECT 1 FROM pg_locks WHERE relation='telemetry_packet'::regclass
-                    AND pg_backend_pid()=ANY(pg_blocking_pids(pid))`
-                ).length > 0,
-            'shared MQTT packet did not reach storage'
+    const checkShared = async (frames: number) => {
+        const packets = await db`SELECT upper(encode(p.payload, 'hex')) AS payload, p.device_ids,
+            count(f.id)::int AS frames, count(DISTINCT f.device_id)::int AS devices,
+            bool_and(f.raw_packets IS NULL AND f.raw_payloads IS NULL) AS normalized
+            FROM telemetry_packet p LEFT JOIN telemetry_frame f ON f.packet_id=p.id
+            WHERE p.device_ids ?| ARRAY[${devices[0]},${devices[1]}]::text[]
+            GROUP BY p.id`;
+        assert.equal(packets.length, frames ? 1 : 0, 'unexpected shared MQTT packet count');
+        if (!frames) return;
+        const [shared] = packets;
+        assert.equal(shared.payload, originalPublish);
+        assert.deepEqual(new Set(shared.device_ids), new Set(devices));
+        assert.deepEqual(
+            [shared.frames, shared.devices, shared.normalized],
+            [frames, frames, true]
         );
-        assert.equal(acknowledgements, 0, 'MQTT was acknowledged before storing the shared packet');
-        for (const id of devices) {
-            assert.deepEqual(await historyFrames(db, id), [], 'shared packet was not atomic');
-        }
+    };
+
+    // 首次插帧触发约束错误，迫使同一 PUBLISH 分批重试。序列不随事务回滚。
+    const probe = `frame_retry_${devices[0].replaceAll('-', '')}`;
+    try {
+        await db.unsafe(`CREATE SEQUENCE ${probe}`);
+        await db.unsafe(`CREATE FUNCTION ${probe}() RETURNS trigger LANGUAGE plpgsql AS $$
+            DECLARE attempt bigint := nextval('${probe}');
+            BEGIN
+                IF NOT EXISTS (SELECT 1 FROM telemetry_packet WHERE id=NEW.packet_id) THEN
+                    RAISE EXCEPTION 'missing shared packet before frame';
+                END IF;
+                IF attempt = 1 THEN
+                    RAISE EXCEPTION 'injected frame rejection' USING ERRCODE = '23514';
+                END IF;
+                PERFORM pg_advisory_xact_lock(hashtextextended('${probe}', attempt));
+                RETURN NEW;
+            END $$`);
+        await db.unsafe(`CREATE TRIGGER ${probe} BEFORE INSERT ON telemetry_frame FOR EACH ROW
+            WHEN (NEW.packet_id IS NOT NULL AND NEW.device_id IN ('${devices[0]}','${devices[1]}'))
+            EXECUTE FUNCTION ${probe}()`);
+
+        await db.begin(async (tx) => {
+            const waiting = async () => {
+                const blocked = await tx`SELECT 1 FROM pg_locks WHERE locktype='advisory'
+                    AND NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid))`;
+                return blocked.length > 0;
+            };
+            await tx`SELECT pg_advisory_xact_lock(hashtextextended(${probe}, 3))`;
+            await tx`SAVEPOINT first_frame`;
+            await tx`SELECT pg_advisory_xact_lock(hashtextextended(${probe}, 2))`;
+            await ok('PUT', `/v1/links/${link}`, batchLink.config);
+
+            // 首批已回滚，重试尚未提交，不能留下游离原文或历史。
+            await until(waiting, 'MQTT did not retry the failed frame transaction');
+            assert.equal(acknowledgements, 0, 'MQTT acknowledged a rolled-back batch');
+            await checkShared(0);
+            for (const id of devices) {
+                assert.deepEqual(await historyFrames(db, id), [], 'rolled-back frame was visible');
+            }
+
+            // 只放行第一台设备。原文与首帧同时可见，授权仍覆盖整包，ACK 还要等另一台。
+            await tx`ROLLBACK TO SAVEPOINT first_frame`;
+            await until(waiting, 'second MQTT frame did not reach storage');
+            await checkShared(1);
+            assert.equal(acknowledgements, 0, 'MQTT acknowledged a partial PUBLISH');
+        });
+        await until(() => acknowledgements === 2, 'MQTT did not acknowledge both reports');
+        await checkShared(2);
     } finally {
-        await holder`ROLLBACK`;
-        holder.release();
+        await db.unsafe(`DROP TRIGGER IF EXISTS ${probe} ON telemetry_frame`);
+        await db.unsafe(`DROP FUNCTION IF EXISTS ${probe}()`);
+        await db.unsafe(`DROP SEQUENCE IF EXISTS ${probe}`);
     }
-    await until(() => acknowledgements >= 2, 'MQTT did not resume after storing the shared packet');
+
+    // 模拟 PUBACK 丢失：相同标识的 DUP 必须再次确认，但不能替换原文或重复写帧。
+    const committed = await Promise.all(devices.map((id) => historyFrames(db, id)));
+    const publishing = subscriber;
+    assert(publishing);
+    publishing.data.receipts.delete(7);
+    const duplicate = Buffer.from(originalPublish, 'hex');
+    duplicate[0] |= 0x08;
+    publishing.write(duplicate);
+    await until(() => publishing.data.receipts.has(7), 'missing PUBACK for MQTT redelivery');
+    await checkShared(2);
     for (const [index, id] of devices.entries()) {
-        const reported = async (key: string) =>
-            (await historyFrames(db, id)).find((frame) => key in frame.values);
-        await until(async () => !!(await reported(point)), 'MQTT batch did not reach both devices');
-        const native = await reported(point);
-        assert.equal(native?.protocol, 'MQTT');
-        assert.equal(native?.values[point], index === 0 ? 256 : 281);
-        assert.equal(native?.at, time);
-        // 派生值与原始样本在同一事务中可见。
-        const calculated = Number((await reported(derived))?.values[derived]);
-        assert(Math.abs(calculated - (index === 0 ? 24.6 : 27.1)) < 0.00001);
+        const frames = await historyFrames(db, id);
+        assert.deepEqual(frames, committed[index], 'MQTT redelivery changed committed history');
+        const reported = frames.filter((frame) => point in frame.values);
+        assert.equal(reported.length, 1, 'MQTT retry lost or duplicated a device report');
+        const [native] = reported;
+        assert.equal(native.protocol, 'MQTT');
+        assert.equal(native.values[point], index === 0 ? 256 : 281);
+        assert.equal(native.at, time);
+        assert.deepEqual(native.rawPayloads, [originalPublish]);
+        const calculated = frames.find((frame) => derived in frame.values);
+        assert(calculated);
+        assert(
+            Math.abs(Number(calculated.values[derived]) - (index === 0 ? 24.6 : 27.1)) < 0.00001
+        );
+        if (index === 0) {
+            assert(
+                frames.some((frame) => frame.values[enabledPoint] === true),
+                'second MQTT report did not use its own mapping'
+            );
+        }
     }
-    await until(
-        async () =>
-            (await historyFrames(db, devices[0])).some(
-                (frame) => frame.values[enabledPoint] === true
-            ),
-        'second MQTT report did not use its own mapping'
-    );
-    const [shared] = await db`SELECT count(DISTINCT f.device_id)::int AS devices,
-        count(DISTINCT f.packet_id)::int AS packets, bool_and(f.raw_packets IS NULL AND f.raw_payloads IS NULL) AS normalized
-        FROM telemetry_frame f JOIN telemetry_packet p ON p.id=f.packet_id
-        WHERE p.payload=decode(${originalPublish}, 'hex')`;
-    assert.deepEqual([shared.devices, shared.packets, shared.normalized], [2, 1, true]);
     const statePreview = await ok('POST', '/v1/protocols/preview-mqtt', {
         config,
         topic: 'factory/state',
@@ -769,9 +817,7 @@ try {
     });
     assert.equal(statePreview.records[0].points.length, 1);
     assert.equal(statePreview.records[0].points[0].id, enabledPoint);
-    const connectionKey = `iot:v3:device:connection:${devices[0]}`;
-    const previousConnection = await redis.send('HGET', [connectionKey, 'connection_id']);
-    const previousAcknowledgements = acknowledgements;
+    const previousConnection = subscriber;
     await ok('PUT', `/v1/protocols/${model}`, { config: { reports: [config.reports[0]] } });
     assert.equal(
         (await ok('GET', `/v1/protocols/${model}`)).config.reports.length,
@@ -796,14 +842,15 @@ try {
         [''],
         'legacy control remains selectable without a message ID'
     );
-    await until(async () => {
-        const connection = await redis.send('HGET', [connectionKey, 'connection_id']);
-        return (
-            !!connection &&
-            connection !== previousConnection &&
-            acknowledgements > previousAcknowledgements
-        );
-    }, 'device did not reconnect and acknowledge telemetry after report configuration changed');
+    await until(
+        async () =>
+            !!subscriber &&
+            subscriber !== previousConnection &&
+            subscriber.data.receipts.has(7) &&
+            (await card()).connected === true,
+        'device did not reconnect and acknowledge telemetry after report configuration changed'
+    );
+    assert.deepEqual(subscriber?.data.filters, new Set(['factory/telemetry']));
     const command = await ok('POST', `/v1/devices/${devices[0]}/commands`, {
         idempotency_key: crypto.randomUUID(),
         elements: [
@@ -847,12 +894,25 @@ try {
             { id: requestPoint, name: '请求编号', field: '', dataType: 'DOUBLE', writable: true },
         ],
     };
-    const reportConnection = await redis.send('HGET', [connectionKey, 'connection_id']);
+    const reportConnection = subscriber;
     await ok('PUT', `/v1/protocols/${model}`, { config: responseConfig });
-    await until(async () => {
-        const connection = await redis.send('HGET', [connectionKey, 'connection_id']);
-        return resultSubscriptions >= 2 && !!connection && connection !== reportConnection;
-    }, 'result subscriptions and device connection were not projected');
+    await until(
+        async () =>
+            !!subscriber &&
+            subscriber !== reportConnection &&
+            subscriber.data.receipts.has(8) &&
+            (await card()).connected === true,
+        'result subscriptions and device connection were not projected'
+    );
+    assert.deepEqual(
+        subscriber?.data.filters,
+        new Set([
+            'factory/telemetry',
+            'factory/state',
+            'factory/D001/result',
+            'factory/D002/result',
+        ])
+    );
     await until(
         async () =>
             (await card()).elements.some((element: { id: string }) => element.id === requestPoint),
@@ -915,14 +975,22 @@ try {
         });
     const status = async (id: string) =>
         (await db`SELECT status,reason FROM command_operation WHERE id=${id}`)[0];
-    const reply = (body: unknown, topic = 'factory/D001/result') => {
+    let replyId = 8;
+    const reply = async (body: unknown, topic = 'factory/D001/result') => {
         assert(pendingResult);
-        pendingResult.socket.write(
+        const { socket } = pendingResult;
+        const id = ++replyId;
+        socket.write(
             packet(
                 0x32,
-                Buffer.concat([text(topic), Buffer.from([0, 7]), Buffer.from(JSON.stringify(body))])
+                Buffer.concat([
+                    text(topic),
+                    Buffer.from([0, id]),
+                    Buffer.from(JSON.stringify(body)),
+                ])
             )
         );
+        await until(() => socket.data.receipts.has(id), `missing PUBACK for device reply ${id}`);
     };
     pendingResult = undefined;
     const confirmed = await submit();
@@ -939,15 +1007,14 @@ try {
     assert.equal(sent.channel, 2);
     assert.equal(sent.enabled, true);
     assert.deepEqual(sent.metadata, { type: 'water' });
-    reply({ ...sent, requestId: 1, body: { code: 0 } });
-    reply({ ...sent, body: { code: 0 } }, 'factory/D002/result');
-    await Bun.sleep(100);
+    await reply({ ...sent, requestId: 1, body: { code: 0 } });
+    await reply({ ...sent, body: { code: 0 } }, 'factory/D002/result');
     assert.notEqual(
         (await status(confirmed.command_ids[0])).status,
         'SUCCEEDED',
         'unmatched reply completed command'
     );
-    reply({ ...sent, body: { code: 0, response_hex: '0103020000B844' } });
+    await reply({ ...sent, body: { code: 0, response_hex: '0103020000B844' } });
     await until(
         async () => (await status(confirmed.command_ids[0])).status === 'SUCCEEDED',
         'device success was not persisted'
@@ -960,7 +1027,10 @@ try {
     const rejected = await submit();
     await until(async () => !!pendingResult, 'second control not published');
     assert.notEqual(pendingResult!.payload.requestId, sent.requestId, 'command ID reused');
-    reply({ ...pendingResult!.payload, body: { code: 1, msg: 'timeout', response_hex: null } });
+    await reply({
+        ...pendingResult!.payload,
+        body: { code: 1, msg: 'timeout', response_hex: null },
+    });
     await until(
         async () => (await status(rejected.command_ids[0])).status === 'FAILED',
         'device failure was not persisted'
@@ -973,32 +1043,36 @@ try {
         async () => (await status(expired.command_ids[0])).status === 'UNKNOWN',
         'missing result did not become unconfirmed'
     );
+    // 设备回执超时后不重发。迟到的 PUBLISH 仍完成协议握手，但已没有在途命令可关联。
+    await reply({ ...pendingResult!.payload, body: { code: 0 } });
     await Bun.sleep(1100);
     assert.equal(commands, beforeTimeout, 'control was automatically replayed');
-    // A lost notification is recovered by draining durable entries on reconnect.
-    await redis.send('XADD', [
-        'iot:v3:command-result',
-        '*',
-        'command_id',
-        expired.command_ids[0],
-        'device_id',
-        devices[0],
-        'device_code',
-        'D001',
-        'success',
-        '1',
-        'result_state',
-        'SUCCEEDED',
-        'message_id',
-        crypto.randomUUID(),
-        'reason',
-        'fixture_delayed_result',
-    ]);
-    await reconnectFixtureSubscribers();
-    await until(
-        async () => (await status(expired.command_ids[0])).status === 'SUCCEEDED',
-        'result with a missing wake notification was not consumed after reconnect'
+    // 观察端错过实时通知后重连，初始快照应包含已结算的真实结果。
+    const commandIds = [confirmed, rejected, expired].map((result) => result.command_ids[0]);
+    const events = await openSnapshotSubscription(
+        `/v1/devices/events?commandIds=${commandIds.join(',')}`,
+        token(admin)
     );
+    try {
+        let event = await events.next();
+        while (event.event !== 'commands' && event.event !== 'error') event = await events.next();
+        assert.equal(event.event, 'commands', event.data);
+        const snapshot = JSON.parse(event.data);
+        assert.equal(snapshot.code, 0);
+        assert.deepEqual(
+            snapshot.data.statuses.map((row: { command_id: string; status: string }) => [
+                row.command_id,
+                row.status,
+            ]),
+            [
+                [commandIds[0], 'SUCCEEDED'],
+                [commandIds[1], 'FAILED'],
+                [commandIds[2], 'UNKNOWN'],
+            ]
+        );
+    } finally {
+        await events.close();
+    }
     await ok('PUT', `/v1/protocols/${model}`, {
         config: { pointVisibility: { [point]: false } },
     });
@@ -1036,7 +1110,7 @@ try {
         'a point with no report field and no matching control is not exposed'
     );
     console.log(
-        `PASS MQTT integration: two devices, telemetry, legacy PUBACK, generic parameters, matched device success/failure, timeout without replay, missed result wake recovery`
+        `PASS MQTT integration: atomic shared packet and frame retries, QoS 1 redelivery, ordered PUBACK/PUBCOMP, generic parameters, matched device success/failure, timeout without replay, command snapshot recovery`
     );
     const brokerUrl = Bun.env.OPEN_MQTT_BROKER_URL ?? Bun.env.IOT_TEST_MQTT_URL;
     if (brokerUrl) await verifyOfflineQueue(brokerUrl, config);
@@ -1054,6 +1128,5 @@ try {
     if (model) await http('DELETE', `/v1/protocols/${model}`);
     if (legacyModel) await http('DELETE', `/v1/protocols/${legacyModel}`);
     broker.stop(true);
-    redis.close();
     await db.close();
 }

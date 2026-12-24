@@ -7,14 +7,12 @@
 #include <string>
 #include <string_view>
 #include <utility>
-#include <vector>
 
 #include "service/common/access/access.message.h"
 #include "service/common/access/webhook.headers.h"
 #include "service/common/types/timestamp.h"
 #include "service/features/open_access/delivery_payload.h"
 #include "service/features/open_access/delivery_store.h"
-#include "service/features/open_access/device_event_queue.h"
 #include "service/features/open_access/webhook.transport.h"
 #include "service/infra/security/password.h"
 #include "service/modules/open_access/key/key.service.h"
@@ -26,32 +24,6 @@ void require(bool condition, const char* message) {
     if (!condition) {
         throw std::runtime_error(message);
     }
-}
-
-void testOrderedDispatch() {
-    using service::message::StreamMessage;
-    std::vector<StreamMessage> messages{
-        { "1-0", { { "device_id", "a" }, { "event_type", "device.alert.triggered" } } },
-        { "2-0", { { "device_id", "b" }, { "event_type", "device.alert.triggered" } } },
-        { "3-0", { { "device_id", "a" }, { "event_type", "device.data.reported" } } },
-        { "4-0", { { "device_id", "b" }, { "event_type", "device.command.updated" } } }
-    };
-    service::access::delivery::DeviceEventQueue queue;
-    for (auto& message : messages) {
-        queue.push(message);
-    }
-    require(queue.devices(true) == std::vector<std::string_view>{ "a" }, "realtime event behind another event was not preloaded");
-    const auto first = queue.heads();
-    require(first.size() == 2, "same-device deliveries were started concurrently");
-    for (const auto* head : first) {
-        require(head->id == "1-0" || head->id == "2-0", "a later event overtook its predecessor");
-        // Device a failed before its result was committed. Device b has a durable retry.
-        queue.finish(*head, head->id == "2-0");
-    }
-    const auto next = queue.heads();
-    require(next.size() == 1 && next.front()->id == "4-0", "a blocked lane advanced or stopped an independent device");
-    queue.finish(*next.front(), true);
-    require(queue.heads().empty(), "a blocked event was released before stream recovery");
 }
 
 void testWebhookEnvelope() {
@@ -90,7 +62,6 @@ int main() {
         require(service::infra::comparePassword("password", legacy), "legacy PBKDF2 digest was rejected");
         require(!service::infra::comparePassword("wrong", legacy), "incorrect password was accepted");
         require(!service::infra::comparePassword("password", "pbkdf2_sha256$1$7Z$12"), "malformed legacy salt was accepted");
-        testOrderedDispatch();
         using service::access::delivery::retryDelay;
         require(retryDelay(1) == std::chrono::seconds(1) && retryDelay(2) == std::chrono::seconds(2) && retryDelay(11) == std::chrono::seconds(1024) && retryDelay(12) == std::chrono::minutes(30) && retryDelay(2147483647) == std::chrono::minutes(30), "delivery backoff did not double and saturate at 30 minutes");
         testWebhookEnvelope();
@@ -119,15 +90,6 @@ int main() {
         require(key.starts_with("ak_") && key.size() == 51, "AccessKey format contract changed");
         require(service::open_access::supportedScope("device:command") && !service::open_access::supportedScope("device:admin"), "scope allowlist contract changed");
         require(service::message::supportedEvent("device.data.reported") && !service::message::supportedEvent("device.deleted"), "event allowlist contract changed");
-        const auto dataPublication = service::message::access::stream::eventPublicationKey(
-            "019fd9f6-4be5-7272-a194-9e571bce848d",
-            "device.data.reported"
-        );
-        require(dataPublication == "iot:open-access:event:published:device.data.reported:"
-                                   "019fd9f6-4be5-7272-a194-9e571bce848d",
-                "open-access publication idempotency key changed");
-        require(dataPublication != service::message::access::stream::eventPublicationKey("019fd9f6-4be5-7272-a194-9e571bce848d", "device.command.updated"), "different event types incorrectly share an idempotency key");
-        require(service::message::access::stream::event() == "iot:channel:open-access:event" && service::message::access::stream::deliveryResult() == "iot:channel:open-access:delivery-result", "shared access streams changed");
         const auto encodedSession = service::message::access::session::encode(
             "019fd9f6-4be5-7272-a194-9e571bce848d",
             "production key",

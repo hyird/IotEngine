@@ -86,6 +86,8 @@ struct ProtocolDefinition {
     CommandTransport commandTransport;
     ResponseTracking responseTracking;
     PacketAttribution packetAttribution;
+
+    void validateLink(const LinkDefinition& link) const;
 };
 
 struct ProtocolAction {
@@ -140,10 +142,6 @@ struct ProtocolCommand {
     std::chrono::milliseconds timeout{ 3000 };
 };
 
-enum class TransmissionReservation { Expired,
-                                     Duplicate,
-                                     Reserved };
-
 struct EgressLogContext {
     std::string acquisitionId;
     std::string replyToPacketId;
@@ -172,6 +170,9 @@ struct RuntimeSnapshot {
     std::map<std::string, std::size_t, std::less<>> linkIndexes;
     std::map<std::string, std::size_t, std::less<>> deviceIndexes;
     std::map<std::string, std::size_t, std::less<>> realtimeDeviceIndexes;
+    using Targets = std::map<std::string, std::vector<std::size_t>, std::less<>>;
+    std::map<std::string, Targets, std::less<>> devicesByLink;
+    std::map<std::string, message::CalculationPlan, std::less<>> plans;
     std::set<std::string, std::less<>> debugLinks;
     std::size_t indexedLinkCount{ 0 };
     std::size_t indexedDeviceCount{ 0 };
@@ -181,6 +182,7 @@ struct RuntimeSnapshot {
         linkIndexes.clear();
         deviceIndexes.clear();
         realtimeDeviceIndexes.clear();
+        devicesByLink.clear();
         debugLinks.clear();
         for (std::size_t index = 0; index < links.size(); ++index) {
             const auto& link = links[index];
@@ -192,6 +194,7 @@ struct RuntimeSnapshot {
         for (std::size_t index = 0; index < devices.size(); ++index) {
             const auto& device = devices[index];
             deviceIndexes.insert_or_assign(device.id, index);
+            devicesByLink[device.linkId][device.targetId].push_back(index);
             if (device.debugEnabled) {
                 debugLinks.insert(device.linkId);
             }
@@ -202,6 +205,29 @@ struct RuntimeSnapshot {
         indexedLinkCount = links.size();
         indexedDeviceCount = devices.size();
         indexedRealtimeCount = realtimeDevices.size();
+    }
+
+    // 接入、重连、刷新均只访问本目标；下标在候选快照移动后仍有效。
+    template <typename Visit>
+    void visitDevices(std::string_view linkId, std::string_view target, Visit visit) const {
+        if (indexedDeviceCount != devices.size()) {
+            for (const auto& device : devices) {
+                if (device.linkId == linkId && (target.empty() || device.targetId == target)) {
+                    visit(device);
+                }
+            }
+            return;
+        }
+        const auto link = devicesByLink.find(linkId);
+        if (link == devicesByLink.end()) {
+            return;
+        }
+        const auto group = link->second.find(target);
+        if (group != link->second.end()) {
+            for (const auto index : group->second) {
+                visit(devices[index]);
+            }
+        }
     }
 
     [[nodiscard]] const LinkDefinition* findLink(std::string_view linkId) const noexcept {
@@ -270,12 +296,7 @@ struct RuntimeSnapshot {
     }
 };
 
-using RuntimeConfigSnapshot = RuntimeSnapshot;
-
-[[nodiscard]] inline std::shared_ptr<const RuntimeSnapshot> makeRuntimeSnapshot(RuntimeSnapshot snapshot) {
-    snapshot.buildIndexes();
-    return std::make_shared<const RuntimeSnapshot>(std::move(snapshot));
-}
+[[nodiscard]] std::shared_ptr<const RuntimeSnapshot> makeRuntimeSnapshot(RuntimeSnapshot snapshot);
 
 using ClientTargetKey = std::pair<std::string, std::string>;
 

@@ -5,7 +5,6 @@
 #include <exception>
 #include <functional>
 #include <iostream>
-#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -464,12 +463,22 @@ void testRawFrameIdentity() {
     legacy.clear_raw_packet_ids();
     legacy.add_raw_payloads(std::string("\x01\x02", 2));
     const auto first = decode(legacy);
-    require(first.rawPacketIds.size() == 2 && first.rawPacketIds[0] != first.rawPacketIds[1], "legacy record did not retain distinct original frame identities");
-    require(decode(legacy).rawPacketIds == first.rawPacketIds, "redelivery changed original frame identities");
+    require(test::samePackets(first.rawPayloads, Frames{ bytes(frame), { 1, 2 } }), "legacy frames lost their original order");
+    require(decode(legacy).acquisitionId == first.acquisitionId && first.acquisitionId == service::common::uuidText(legacy.record_id()), "redelivery changed the acquisition identity");
+    legacy.add_raw_packet_ids(std::string(16, '\x05'));
+    requireThrows<acquisition::InvalidTelemetry>([&] {
+        return decode(legacy);
+    },
+                                                 "missing frame ID accepted");
+    legacy.add_raw_packet_ids(std::string(15, '\x06'));
+    requireThrows<acquisition::InvalidTelemetry>([&] {
+        return decode(legacy);
+    },
+                                                 "malformed frame ID accepted");
 
     const auto telemetry = s7Record();
     const auto sample = decode(telemetry);
-    require(test::samePackets(sample.rawPayloads, Frames{ bytes(telemetry.raw_requests(0)), bytes(telemetry.raw_payloads(0)) }) && sample.rawPacketIds.size() == 2 && sample.rawPacketIds[0] == sample.rawPacketIds[1] + ":request", "paired original requests and responses were not retained");
+    require(test::samePackets(sample.rawPayloads, Frames{ bytes(telemetry.raw_requests(0)), bytes(telemetry.raw_payloads(0)) }), "paired original requests and responses were not retained");
     require(ruvia::to_json(*sample.report).find("4660") != std::string::npos && sample.plan, "raw acquisition was not decoded with its derived plan");
     require(sample.connectionId == kNode && sample.linkId == kLink && sample.deviceCode == "PCS7" && sample.protocol == "S7" && sample.source == "edge" && sample.deduplicate && sample.onlineWindowMs == 60000, "sample lost its device identity");
 }
@@ -625,27 +634,23 @@ ruvia::task<void> withRedis(ruvia::event_loop_ref loop, std::uint16_t port, ruvi
 
 // 单 Worker 上的归属方：测试决定何时提交、何时拒绝。
 struct Owner final {
-    explicit Owner(const ruvia::worker_ref& origin) : worker(origin), wake(origin) { inbox->open(origin, wake); }
-
-    ~Owner() { inbox->close(); }
+    explicit Owner(const ruvia::worker_ref& worker) : wake(worker) { buffer.open(wake, std::make_shared<service::telemetry::WriteDirectory>()); }
 
     service::telemetry::Receipt submit() {
         ParsedDeviceMessage sample;
         sample.deviceId = kDevice;
-        return router.submit(worker, std::span(&sample, 1));
+        return buffer.submit(std::span(&sample, 1));
     }
 
     void settle(bool accepted) {
-        for (auto& delivery : inbox->take(1)) {
+        for (auto& delivery : buffer.take(1)) {
             delivery.settle(accepted);
         }
-        inbox->release();
+        buffer.release();
     }
 
-    ruvia::worker_ref worker;
     service::infra::WakeLatch wake;
-    std::shared_ptr<service::telemetry::Inbox> inbox = std::make_shared<service::telemetry::Inbox>();
-    service::telemetry::Router router{ { inbox } };
+    service::telemetry::Buffer buffer;
 };
 
 ruvia::task<void> count(std::size_t& confirmed) {
@@ -670,13 +675,13 @@ ruvia::task<void> verifyCommitOrder(ruvia::event_loop_ref loop) {
     window.track(owner.submit(), count(confirmed));
     window.track(owner.submit(), count(confirmed));
     co_await drain(worker);
-    require(confirmed == 0 && window.pending() == 2, "a sample was confirmed before its commit");
+    require(confirmed == 0 && failures == 0, "a sample was settled before its commit");
     owner.settle(true);
     co_await drain(worker);
-    require(confirmed == 1 && window.pending() == 1, "a committed sample was not confirmed");
+    require(confirmed == 1 && failures == 0, "a committed sample was not confirmed");
     owner.settle(false);
     co_await drain(worker);
-    require(confirmed == 1 && failures == 1 && window.pending() == 0, "a rejected sample was confirmed or its session kept running");
+    require(confirmed == 1 && failures == 1, "a rejected sample was confirmed or its failure was lost");
     window.track({}, count(confirmed));
     require(confirmed == 2, "a record without a sample was not confirmed immediately");
     scope.request_stop();
@@ -699,7 +704,7 @@ ruvia::task<void> verifyCommitFailureStopsSession(ruvia::event_loop_ref loop) {
     owner.settle(false);
     owner.settle(true);
     co_await scope.join();
-    require(confirmed == 0 && failures == 1 && window.pending() == 0, "samples were confirmed after an earlier commit failure");
+    require(confirmed == 0 && failures == 1, "samples were confirmed after an earlier commit failure");
 }
 
 ruvia::task<void> verifyBackpressure(ruvia::event_loop_ref loop) {

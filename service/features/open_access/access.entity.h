@@ -1,20 +1,10 @@
 #pragma once
 
 #include <cstdint>
-#include <optional>
-#include <span>
-#include <stdexcept>
 #include <string>
 #include <string_view>
-#include <utility>
 
 #include <ruvia/db_entity.h>
-#include <ruvia/db_query.h>
-#include <ruvia/redis_executor.h>
-
-#include "service/common/access/access.message.h"
-#include "service/features/open_access/access.types.h"
-#include "service/utils/number.h"
 
 namespace service::access::persistence {
 
@@ -32,283 +22,155 @@ end
 return previous or ''
 )lua";
 
-// 原事件可能在结果落地后、ACK 前重放。已持久排期的目标只由认领者发送；缺失条目的
-// 孤立分数不能当成排期成功。KEYS：排期、各事件进度；ARGV：条目前缀、每事件的
-// (事件前缀、目标数、目标列表)。逐事件返回局部下标或错误；损坏的进度只阻塞该设备。
-inline constexpr std::string_view kInitialTargetsScript = R"lua(
-local function pending(progress, prefix, first, count)
-  local done = redis.call('HMGET', progress, unpack(ARGV, first, first + count - 1))
-  local ids, indexes = {}, {}
-  for i = 1, count do
-    if not done[i] then
-      ids[#ids + 1] = prefix .. ARGV[first + i - 1]
-      indexes[#indexes + 1] = i - 1
-    end
-  end
-  if #ids == 0 then return indexes end
-  local scores = redis.call('ZMSCORE', KEYS[1], unpack(ids))
-  local targets = {}
-  for i, id in ipairs(ids) do
-    local index = indexes[i]
-    if not scores[i] or redis.call('HGET', ARGV[1] .. id, 'target_id') ~= ARGV[first + index] then
-      targets[#targets + 1] = index
-    end
-  end
-  return targets
-end
-local result, offset = {}, 2
-for i = 2, #KEYS do
-  local count = tonumber(ARGV[offset + 1])
-  if not count or count < 1 or count ~= math.floor(count) or offset + count + 1 > #ARGV then
-    return redis.error_reply('invalid initial target batch')
-  end
-  local ok, value = pcall(pending, KEYS[i], ARGV[offset], offset + 2, count)
-  result[i - 1] = ok and value or (type(value) == 'table' and value.err or tostring(value))
-  offset = offset + count + 2
-end
-if offset ~= #ARGV + 1 then return redis.error_reply('invalid initial target batch') end
-return result
-)lua";
-
-// 一次写入投递结果及其后继状态（成功进度或重试），调用方收到成功答复后才可 ACK 原事件。
-// KEYS：结果流、进度 Hash、结果通知频道、排期 ZSet、重试 Hash、截止通知频道。
-// ARGV：目标、流容量、保留秒数、是否成功、重试 ID、认领令牌（首次为空）、退避毫秒、
-// 事件 ID、发生时间、结果字段对。重试复用原始快照和 TTL，不重复存储凭据。
-inline constexpr std::string_view kDeliveryResultScript = R"lua(
-local function check(key, expected)
-  local kind = redis.call('TYPE', key).ok
-  if kind ~= 'none' and kind ~= expected then error('unexpected delivery key type: expected ' .. expected) end
-  return kind == expected
-end
-local function positive(value)
-  return value and value:match('^[1-9]%d*$') and tonumber(value) <= 2147483647
-end
-if #KEYS ~= 6 or #ARGV < 11 or #ARGV % 2 ~= 1 or ARGV[1] == '' or not positive(ARGV[2])
-    or not positive(ARGV[3]) or (ARGV[4] ~= '0' and ARGV[4] ~= '1') or ARGV[5] == ''
-    or not positive(ARGV[7]) or ARGV[8] == '' then
-  return redis.error_reply('invalid delivery arguments')
-end
-check(KEYS[1], 'stream')
-check(KEYS[2], 'hash')
-check(KEYS[4], 'zset')
-local hasEntry = check(KEYS[5], 'hash')
-local target, id, token = ARGV[1], ARGV[5], ARGV[6]
-local success = ARGV[4] == '1'
-if redis.call('HEXISTS', KEYS[2], target) ~= 0 then return false end
-local now
-if not success or token ~= '' then
-  local clock = redis.call('TIME')
-  now = clock[1] * 1000 + math.floor(clock[2] / 1000)
-end
-local lease = redis.call('ZSCORE', KEYS[4], id)
-local attempts, owner = 1, nil
-if token ~= '' then
-  if not lease or tonumber(lease) <= now then return false end
-  owner = redis.call('HMGET', KEYS[5], 'claim_token', 'attempts', 'target_kind', 'access_key_id')
-  if owner[1] ~= token then return false end
-  if not positive(owner[2]) then return redis.error_reply('invalid retry attempts') end
-  attempts = tonumber(owner[2]) + 1
-elseif hasEntry then
-  if lease then return false end
-  -- 恢复旧写入曾留下的孤立 Hash，不能将它视为已成功排期。
-  local orphan = redis.call('HMGET', KEYS[5], 'target_id', 'event_id')
-  if orphan[1] ~= target or orphan[2] ~= ARGV[8] then
-    return redis.error_reply('invalid orphan retry')
-  end
-end
-local fields = {}
-for index = 10, #ARGV, 2 do fields[ARGV[index]] = ARGV[index + 1] end
-if fields.target_id ~= target or (fields.target_kind ~= 'webhook' and fields.target_kind ~= 'mqtt')
-    or not fields.event_type or not fields.access_key_id or fields.access_key_id == '' or not fields.device_id
-    or not fields.device_code or not fields.request_payload or id ~= fields.event_type .. ':' .. ARGV[8] .. ':' .. target then
-  return redis.error_reply('invalid delivery fields')
-end
-if owner and (owner[3] ~= fields.target_kind or owner[4] ~= fields.access_key_id) then
-  return redis.error_reply('invalid delivery retry owner')
-end
-local changesQueue = not success or lease or hasEntry
-local before = changesQueue and redis.call('ZRANGE', KEYS[4], 0, 0, 'WITHSCORES')[2]
-local result = redis.call('XADD', KEYS[1], 'MAXLEN', '~', ARGV[2], '*', unpack(ARGV, 10))
-if success then
-  redis.call('HSET', KEYS[2], target, '1')
-  redis.call('EXPIRE', KEYS[2], ARGV[3])
-  if changesQueue then
-    redis.call('DEL', KEYS[5])
-    redis.call('ZREM', KEYS[4], id)
-  end
-else
-  if token == '' then
-    local ttl = redis.call('PTTL', KEYS[5])
-    redis.call('HSET', KEYS[5], 'target_id', target, 'target_kind', fields.target_kind, 'access_key_id', fields.access_key_id,
-        'event_id', ARGV[8], 'event_type', fields.event_type, 'device_id', fields.device_id,
-        'device_code', fields.device_code, 'occurred_at', ARGV[9], 'body', fields.request_payload, 'attempts', attempts)
-    if ttl < 0 then redis.call('EXPIRE', KEYS[5], ARGV[3]) end
-  else
-    redis.call('HSET', KEYS[5], 'attempts', attempts)
-    redis.call('HDEL', KEYS[5], 'claim_token')
-  end
-  redis.call('ZADD', KEYS[4], now + tonumber(ARGV[7]), id)
-end
-if changesQueue then
-  local after = redis.call('ZRANGE', KEYS[4], 0, 0, 'WITHSCORES')[2]
-  if before ~= after then redis.call('PUBLISH', KEYS[6], after or '') end
-end
-redis.call('PUBLISH', KEYS[3], result)
-return result
-)lua";
-
 RUVIA_DB_PROJECTION(SessionSnapshot, RUVIA_DB_COLUMN(access_key_hash, std::string), RUVIA_DB_COLUMN(id, std::string), RUVIA_DB_COLUMN(name, std::string), RUVIA_DB_COLUMN(status, std::string), RUVIA_DB_COLUMN(expires_at_ms, std::string), RUVIA_DB_COLUMN(scopes, std::string), RUVIA_DB_COLUMN(device_ids, std::string));
 
-RUVIA_DB_PROJECTION(DeliveryTarget, RUVIA_DB_COLUMN(device_id, std::string), RUVIA_DB_COLUMN(device_name, std::string), RUVIA_DB_COLUMN(device_code, std::string), RUVIA_DB_COLUMN(id, std::string), RUVIA_DB_COLUMN(access_key_id, std::string), RUVIA_DB_COLUMN(kind, std::string), RUVIA_DB_COLUMN(url, std::string), RUVIA_DB_COLUMN(secret, std::string, ruvia::db_column_options{ .nullable_ = true }), RUVIA_DB_COLUMN(headers, std::string), RUVIA_DB_COLUMN(timeout_seconds, std::int64_t), RUVIA_DB_COLUMN(skip_tls_verify, bool), RUVIA_DB_COLUMN(expires_at_ms, std::int64_t, ruvia::db_column_options{ .nullable_ = true }), RUVIA_DB_COLUMN(event_types, std::string), RUVIA_DB_COLUMN(scopes, std::string), RUVIA_DB_COLUMN(username, std::string, ruvia::db_column_options{ .nullable_ = true }), RUVIA_DB_COLUMN(password, std::string, ruvia::db_column_options{ .nullable_ = true }));
+// 单一调度协程保留在途设备和重试事件；重启时从已提交进度继续，不需要租约。
+// Ruvia 构造器不能组合两个有界队首、每设备横向限量和同快照的撤权结算。
+inline constexpr std::string_view kDueDeliveries = R"sql(
+WITH pending AS MATERIALIZED (
+    SELECT id, aggregate_id, available_at, occurred_at
+      FROM outbox_event
+     WHERE aggregate_type IN ('telemetry','command','alert')
+       AND published_at IS NULL AND dead_lettered_at IS NULL
+       AND aggregate_id <> ALL($1::text[])
+     ORDER BY available_at, occurred_at, id
+     LIMIT CASE WHEN $3::int > 0 THEN 256 ELSE 0 END
+), heads AS (
+    SELECT DISTINCT ON (aggregate_id) id, available_at, occurred_at
+      FROM pending WHERE available_at <= now()
+     ORDER BY aggregate_id, available_at, occurred_at, id
+), retries AS MATERIALIZED (
+    SELECT event_id, target_id, access_key_id, kind, attempts, retry_at, expires_at, body
+      FROM open_delivery_progress
+     WHERE retry_at IS NOT NULL AND event_id <> ALL($2::uuid[])
+     ORDER BY retry_at, event_id, target_id LIMIT $4::int
+), due AS (
+    -- 先取每台设备的队首，再按空闲名额截断，避免反复为本轮发不出的设备查授权。
+    (SELECT id, NULL::uuid AS previous_target, NULL::uuid AS previous_key, NULL::varchar AS previous_kind,
+            0 AS attempts, available_at AS due_at, NULL::timestamptz AS expires_at, NULL::text AS body
+       FROM heads ORDER BY available_at, occurred_at, id LIMIT $3::int)
+    UNION ALL
+    SELECT event_id, target_id, access_key_id, kind, attempts, retry_at, expires_at, body
+      FROM retries WHERE retry_at <= now()
+), authorized AS MATERIALIZED (
+    SELECT d.*, e.event_type, e.aggregate_id AS device_id, e.occurred_at, e.payload, destination.*
+      FROM due d JOIN outbox_event e ON e.id = d.id
+      LEFT JOIN LATERAL (
+        SELECT t.id AS target_id, t.access_key_id, t.kind, t.url, t.headers, t.secret, t.username, t.password,
+               t.timeout_seconds, t.skip_tls_verify, k.expires_at AS key_expiry,
+               v.name AS device_name, v.protocol_params->>'device_code' AS current_code
+          FROM open_access_key_device b
+          JOIN device v ON v.id = b.device_id AND v.deleted_at IS NULL
+          JOIN open_access_key k ON k.id = b.access_key_id
+          JOIN open_delivery_target t ON t.access_key_id = k.id
+         WHERE b.device_id = e.aggregate_id::uuid
+           AND k.deleted_at IS NULL AND k.status = 'enabled' AND (k.expires_at IS NULL OR k.expires_at > now())
+           AND t.deleted_at IS NULL AND t.status = 'enabled' AND t.event_types ? e.event_type
+           AND k.scopes ? CASE e.event_type
+               WHEN 'device.alert.triggered' THEN 'alert:read' WHEN 'device.alert.resolved' THEN 'alert:read'
+               WHEN 'device.command.accepted' THEN 'device:command' WHEN 'device.command.updated' THEN 'device:command'
+               WHEN 'device.data.reported' THEN 'device:realtime' WHEN 'device.image.reported' THEN 'device:realtime' END
+           AND CASE WHEN d.attempts = 0 THEN
+               NOT EXISTS (SELECT FROM open_delivery_progress p WHERE p.event_id = d.id AND p.target_id = t.id)
+               ELSE d.expires_at > now() AND t.id = d.previous_target AND t.kind = d.previous_kind AND k.id = d.previous_key END
+         ORDER BY t.id LIMIT 4
+      ) destination ON true
+), published AS (
+    UPDATE outbox_event e SET published_at = now(), attempts = e.attempts + 1, last_error = NULL
+      FROM authorized a
+     WHERE a.attempts = 0 AND a.target_id IS NULL AND e.id = a.id
+       AND e.published_at IS NULL AND e.dead_lettered_at IS NULL
+    RETURNING e.id
+), retired AS (
+    UPDATE open_delivery_progress p SET retry_at = NULL, expires_at = NULL, body = NULL
+      FROM authorized a WHERE a.target_id IS NULL AND p.event_id = a.id AND p.target_id = a.previous_target
+    RETURNING p.event_id
+), candidates AS (
+    -- 先判断是否只剩一个首投目标，再按全局名额和字节截断；在途设备不参与首投选择。
+    (SELECT *, count(*) OVER (PARTITION BY id) = 1 AS last_target
+       FROM authorized WHERE target_id IS NOT NULL AND attempts = 0 ORDER BY due_at, id, target_id LIMIT $3)
+    UNION ALL
+    SELECT *, false FROM authorized WHERE target_id IS NOT NULL AND attempts > 0
+), sized AS (
+    SELECT *, coalesce(octet_length(body), octet_length(payload::text)) +
+           octet_length(url) + octet_length(headers::text) AS bytes FROM candidates
+), ranked AS (
+    SELECT *, sum(bytes) OVER (ORDER BY due_at, id, target_id) AS total FROM sized
+), batch AS (
+    SELECT id::text AS event_id, event_type, device_id, payload->>'device_code' AS device_code,
+           floor(extract(epoch FROM occurred_at) * 1000)::bigint AS occurred_at_ms,
+           CASE WHEN attempts = 0 THEN (payload->'data')::text ELSE body END AS data,
+           device_name, current_code, target_id::text, access_key_id::text, kind, url, headers::text,
+           secret, username, password, timeout_seconds, skip_tls_verify, attempts, due_at, last_target,
+           floor(extract(epoch FROM least(key_expiry, expires_at)) * 1000)::bigint AS expires_at_ms
+      FROM ranked WHERE total <= $5::bigint OR (total = bytes AND $6::boolean)
+)
+SELECT b.*, summary.* FROM (
+    SELECT (SELECT count(*) FROM published) AS published, (SELECT count(*) FROM retired) AS retired,
+           ceil(extract(epoch FROM least((SELECT min(available_at) FROM pending),
+                                         (SELECT min(retry_at) FROM retries)) - now()) * 1000)::bigint AS delay
+) summary LEFT JOIN batch b ON true ORDER BY b.due_at, b.event_id, b.target_id
+)sql";
 
-// 排期与租约统一使用 Redis 时钟。先读完整批次，避免较晚的错误类型导致前面的条目被部分认领。
-// KEYS：排期、截止通知频道；ARGV：租约毫秒、批量、条目前缀、本次令牌。返回认领项与最近等待毫秒。
-inline constexpr std::string_view kClaimRetryScript = R"lua(
-local lease, limit = tonumber(ARGV[1]), tonumber(ARGV[2])
-if #KEYS ~= 2 or #ARGV ~= 4 or not lease or lease < 1 or lease > 2147483647 or lease ~= math.floor(lease)
-    or not limit or limit < 1 or limit > 100 or limit ~= math.floor(limit) or ARGV[3] == '' or ARGV[4] == '' then
-  return redis.error_reply('invalid retry claim arguments')
-end
-local clock = redis.call('TIME')
-local now = clock[1] * 1000 + math.floor(clock[2] / 1000)
-local due = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', now, 'LIMIT', 0, limit)
-local claimed, expired = {}, {}
-for _, id in ipairs(due) do
-  local fields = redis.call('HGETALL', ARGV[3] .. id)
-  if #fields == 0 then
-    expired[#expired + 1] = id
-  else
-    claimed[#claimed + 1] = {id, fields}
-  end
-end
-local before = redis.call('ZRANGE', KEYS[1], 0, 0, 'WITHSCORES')[2]
-if #expired > 0 then redis.call('ZREM', KEYS[1], unpack(expired)) end
-local leases = {}
-for _, entry in ipairs(claimed) do
-  redis.call('HSET', ARGV[3] .. entry[1], 'claim_token', ARGV[4])
-  leases[#leases + 1] = now + lease
-  leases[#leases + 1] = entry[1]
-end
-if #leases > 0 then redis.call('ZADD', KEYS[1], unpack(leases)) end
-local after = redis.call('ZRANGE', KEYS[1], 0, 0, 'WITHSCORES')[2]
-if before ~= after then redis.call('PUBLISH', KEYS[2], after or '') end
-return {claimed, after and math.max(0, tonumber(after) - now) or false}
-)lua";
-
-// 查库期间可能已过租约。仅当前认领者可发送或清理已完成、已撤权的任务。
-// KEYS：排期、截止通知频道、各项的 (条目、进度)；ARGV：认领令牌、各项的 (重试 ID、目标、是否仍授权)。
-inline constexpr std::string_view kPrepareRetryScript = R"lua(
-local count = (#KEYS - 2) / 2
-if count < 1 or count > 100 or count ~= math.floor(count) or #ARGV ~= 1 + 3 * count or ARGV[1] == '' then
-  return redis.error_reply('invalid retry arguments')
-end
-local ids = {}
-for i = 1, count do
-  local id, target, allowed = ARGV[3*i - 1], ARGV[3*i], ARGV[3*i + 1]
-  if id == '' or target == '' or (allowed ~= '1' and allowed ~= '0') then
-    return redis.error_reply('invalid retry arguments')
-  end
-  ids[i] = id
-end
-local clock = redis.call('TIME')
-local now = clock[1] * 1000 + math.floor(clock[2] / 1000)
-local leases = redis.call('ZMSCORE', KEYS[1], unpack(ids))
-local result, entries, removed = {}, {}, {}
-local function prepare(i)
-  local entry, progress = KEYS[2*i + 1], KEYS[2*i + 2]
-  if not leases[i] or tonumber(leases[i]) <= now or redis.call('HGET', entry, 'claim_token') ~= ARGV[1] then return 0 end
-  if ARGV[3*i + 1] == '1' and redis.call('HEXISTS', progress, ARGV[3*i]) == 0 then return 1 end
-  entries[#entries + 1] = entry
-  removed[#removed + 1] = ids[i]
-  return 0
-end
-for i = 1, count do
-  local ok, value = pcall(prepare, i)
-  result[i] = ok and value or (type(value) == 'table' and value.err or tostring(value))
-end
-if #removed > 0 then
-  local before = redis.call('ZRANGE', KEYS[1], 0, 0, 'WITHSCORES')[2]
-  redis.call('DEL', unpack(entries))
-  redis.call('ZREM', KEYS[1], unpack(removed))
-  local after = redis.call('ZRANGE', KEYS[1], 0, 0, 'WITHSCORES')[2]
-  if before ~= after then redis.call('PUBLISH', KEYS[2], after or '') end
-end
-return result
-)lua";
+// 最后一个首投目标成功时，直接用父事件结算，不再写目标进度、重查授权。部分完成或失败
+// 才需要独立进度。只有本次推进的目标能写日志，提交回包丢失后可按原批重交。
+inline constexpr std::string_view kPersistDeliveries = R"sql(
+WITH incoming AS MATERIALIZED (
+    SELECT *, to_timestamp(completed_ms / 1000.0) AS completed,
+           CASE WHEN failed THEN to_timestamp(completed_ms / 1000.0) + delay_ms * interval '1 millisecond' END AS due
+      FROM json_to_recordset($1::json) AS r(
+        log_id uuid, event_id uuid, target_id uuid, access_key_id uuid, kind text, attempts int,
+        failed boolean, finish boolean, completed_ms bigint, delay_ms int, target text, http_status int,
+        message text, body text, response jsonb
+      )
+), finished AS (
+    UPDATE outbox_event e SET published_at = now(), attempts = e.attempts + 1, last_error = NULL
+      FROM incoming i
+     WHERE i.finish AND e.id = i.event_id AND e.published_at IS NULL AND e.dead_lettered_at IS NULL
+    RETURNING e.id AS event_id, i.target_id
+), progressed AS (
+    INSERT INTO open_delivery_progress AS p(event_id, target_id, access_key_id, kind, attempts, retry_at, expires_at, body)
+    SELECT event_id, target_id, access_key_id, kind, attempts, due,
+           CASE WHEN failed THEN completed + interval '168 hours' END,
+           CASE WHEN failed THEN body END
+      FROM incoming WHERE NOT finish
+    ON CONFLICT (event_id, target_id) DO UPDATE SET
+        attempts = excluded.attempts,
+        retry_at = CASE WHEN excluded.retry_at IS NOT NULL THEN least(excluded.retry_at, p.expires_at) END,
+        expires_at = CASE WHEN excluded.retry_at IS NOT NULL THEN p.expires_at END,
+        body = CASE WHEN excluded.retry_at IS NOT NULL THEN p.body END
+    WHERE p.retry_at IS NOT NULL AND p.attempts + 1 = excluded.attempts
+      AND p.access_key_id = excluded.access_key_id AND p.kind = excluded.kind
+    RETURNING event_id, target_id
+), logged AS (
+    INSERT INTO open_access_log(id, access_key_id, target_id, direction, action, event_type, status,
+                                http_method, target, http_status, device_id, device_code, message,
+                                request_payload, response_payload, created_at)
+    SELECT i.log_id, i.access_key_id, i.target_id, 'push', i.kind, e.event_type,
+           CASE WHEN i.failed THEN 'failed' ELSE 'success' END,
+           CASE WHEN i.kind = 'mqtt' THEN 'PUBLISH' ELSE 'POST' END,
+           i.target, nullif(i.http_status, 0), e.aggregate_id::uuid, nullif(e.payload->>'device_code', ''),
+           nullif(i.message, ''), i.body::jsonb, i.response, i.completed
+      FROM incoming i JOIN (SELECT * FROM finished UNION ALL SELECT * FROM progressed) applied USING (event_id, target_id)
+      JOIN outbox_event e ON e.id = i.event_id
+    RETURNING id, target_id, access_key_id, action, created_at, status, message, http_status
+), latest AS (
+    SELECT DISTINCT ON (target_id, access_key_id) *,
+           max(created_at) FILTER (WHERE status = 'success') OVER target AS succeeded,
+           max(created_at) FILTER (WHERE status = 'failed') OVER target AS failed
+      FROM logged WINDOW target AS (PARTITION BY target_id, access_key_id)
+     ORDER BY target_id, access_key_id, created_at DESC, id DESC
+), refreshed AS (
+    UPDATE open_delivery_target t
+       SET last_triggered_at = greatest(t.last_triggered_at, l.created_at),
+           last_success_at = greatest(t.last_success_at, l.succeeded),
+           last_failure_at = greatest(t.last_failure_at, l.failed),
+           last_error = CASE WHEN t.last_triggered_at > l.created_at THEN t.last_error ELSE l.message END,
+           last_http_status = CASE WHEN t.last_triggered_at > l.created_at THEN t.last_http_status ELSE l.http_status END,
+           updated_at = now()
+      FROM latest l WHERE t.id = l.target_id AND t.access_key_id = l.access_key_id AND t.kind = l.action AND t.deleted_at IS NULL
+)
+SELECT count(*) AS published FROM finished
+)sql";
 
 } // namespace service::access::persistence
-
-namespace service::access::delivery {
-
-// Existing Hash stores completed target IDs as dynamic fields, with value 1.
-// Ruvia Redis ORM cannot map this key format and dynamic fields; the result message
-// and progress must be written atomically by the same Lua operation.
-inline std::string deliveryProgressKey(std::string_view eventType, std::string_view eventId) {
-    return "iot:open-access:delivery-progress:" + std::string(eventType) + ":" + std::string(eventId);
-}
-
-// 投递重试条目：键与字段为固定契约，原子入队、认领与排期由 persistence 中的 Lua 维护。
-struct DeliveryRetryRecord final {
-    static constexpr std::string_view kScheduleKey{ "iot:open-access:retry:schedule" };
-    static constexpr std::string_view kEntryPrefix{ "iot:open-access:retry:entry:" };
-
-    std::string id;
-    std::string targetId;
-    std::string targetKind;
-    std::string accessKeyId;
-    std::int64_t attempts{ 0 };
-    Delivery delivery;
-
-    static std::string retryId(std::string_view eventType, std::string_view eventId, std::string_view targetId) {
-        return std::string(eventType) + ":" + std::string(eventId) + ":" + std::string(targetId);
-    }
-
-    static std::string entryKey(std::string_view id) { return std::string(kEntryPrefix) + std::string(id); }
-
-    static DeliveryRetryRecord decode(std::string id, const ruvia::redis_value& fields) {
-        if (fields.kind() != ruvia::redis_value::kind_type::array || fields.array().size() % 2 != 0) {
-            throw std::runtime_error("read delivery retry: expected field pairs");
-        }
-        DeliveryRetryRecord record;
-        record.id = std::move(id);
-        const auto& values = fields.array();
-        for (std::size_t index = 0; index < values.size(); index += 2) {
-            if (!values[index].is_string() ||
-                !values[index + 1].is_string()) {
-                throw std::runtime_error("read delivery retry: non-string field");
-            }
-            const auto name = values[index].string();
-            std::string value(values[index + 1].string());
-            if (name == "target_id") {
-                record.targetId = std::move(value);
-            } else if (name == "target_kind") {
-                record.targetKind = std::move(value);
-            } else if (name == "access_key_id") {
-                record.accessKeyId = std::move(value);
-            } else if (name == "attempts") {
-                record.attempts = service::utils::parseInt64(std::optional<std::string_view>(value)).value_or(0);
-            } else if (name == "event_id") {
-                record.delivery.id = std::move(value);
-            } else if (name == "event_type") {
-                record.delivery.eventType = std::move(value);
-            } else if (name == "device_id") {
-                record.delivery.deviceId = std::move(value);
-            } else if (name == "device_code") {
-                record.delivery.deviceCode = std::move(value);
-            } else if (name == "occurred_at") {
-                record.delivery.occurredAt = std::move(value);
-            } else if (name == "body") {
-                record.delivery.body = std::move(value);
-            }
-        }
-        if (record.targetId.empty() || (record.targetKind != "webhook" && record.targetKind != "mqtt") || record.accessKeyId.empty() ||
-            record.delivery.id.empty() || !message::supportedEvent(record.delivery.eventType) ||
-            record.id != retryId(record.delivery.eventType, record.delivery.id, record.targetId) ||
-            record.attempts <= 0 || record.attempts > 2147483647) {
-            throw std::runtime_error("read delivery retry: invalid target, event or attempts");
-        }
-        return record;
-    }
-};
-
-} // namespace service::access::delivery

@@ -24,7 +24,7 @@
 #include <ruvia/model_json.h>
 #include <ruvia/redis_executor.h>
 
-#include "service/common/collector/collector.message.h"
+#include "service/common/collector/collector.port.h"
 #include "service/common/database/expression.h"
 #include "service/common/edge/edge.message.h"
 #include "service/common/http/http.h"
@@ -34,7 +34,7 @@
 #include "service/common/telemetry/telemetry.port.h"
 #include "service/common/types/timestamp.h"
 #include "service/common/types/uuid.h"
-#include "service/common/worker/identity.h"
+#include "service/common/worker/port.h"
 #include "service/modules/device/device.entity.h"
 #include "service/modules/device/external_io/external_io.service.h"
 #include "service/modules/device_access/device_access.service.h"
@@ -306,16 +306,15 @@ DeviceItemDto deviceItem(const entities::DeviceDetails& row, const DeviceActor& 
 }
 
 template <typename Item>
-void applyRuntime(Item& item, const ruvia::redis_value& reply, const service::message::telemetry::LiveDevice* live, std::int64_t now) {
+void applyRuntime(Item& item, bool connected, const service::message::telemetry::LiveDevice* live, std::int64_t now) {
     if (live && live->lastReportAtMs > 0) {
         item.template set<"reportTime">(service::common::utcTimestampFromMilliseconds(live->lastReportAtMs));
     }
-    const bool connected = reply.is_string() && !reply.string().empty();
     item.template set<"connected">(connected);
     item.template set<"connectionState">(
         connected ? "connected" : "disconnected"
     );
-    // 连接租约和采集活跃度互不推断。到期后依然保留最近一次上报及其点值。
+    // 可路由状态与采集活跃度互不推断；断线不清除已提交的上报。
     const bool online = live && live->online(now);
     item.template set<"runtimeState">(online ? "online" : "offline");
     if (!online) {
@@ -409,10 +408,24 @@ void applyLatestElements(Item& item, const service::message::telemetry::LiveDevi
 
 template <typename Items>
 ruvia::task<void> fillLatest(service::middleware::RequestContext& c, Items& items, common::LiveSubscription* subscription, const std::vector<std::string>* checked) {
+    const auto edgeTcp = [](const auto& item) {
+        const auto& transport = item.template get<"edgeTransport">();
+        return item.template get<"edgeNodeId">() && transport && transport->view() == "tcp";
+    };
+    std::optional<ruvia::redis_pipeline> pipeline;
     std::vector<std::string_view> ids;
     ids.reserve(items.size());
     for (const auto& item : items) {
-        ids.push_back(item.template get<"id">()->view());
+        const auto id = item.template get<"id">()->view();
+        ids.push_back(id);
+        if (edgeTcp(item)) {
+            if (!pipeline) {
+                pipeline.emplace(redis(c).pipeline());
+            }
+            const auto node = item.template get<"edgeNodeId">()->view();
+            pipeline->exists(service::message::edge::sessionKey(node));
+            pipeline->hmget(service::message::edge::deviceStatusKey(node, id), "state", "reason", "client_count", "last_activity_at_ms");
+        }
     }
     if (subscription) {
         subscription->updateVisible(ids, checked);
@@ -420,36 +433,20 @@ ruvia::task<void> fillLatest(service::middleware::RequestContext& c, Items& item
     if (ids.empty()) {
         co_return;
     }
-    auto pipeline = redis(c).pipeline();
-    const auto& identity = c.worker_state<std::optional<service::common::WorkerIdentity>>().value();
-    const auto collectors = std::to_string(identity.collectorCount);
-    const std::array<std::string_view, 2> args{ identity.instanceId, collectors };
-
-    // 两次遍历同一组 DTO，流水线的回复与查询顺序一一对应，无需按 ID 建第二份索引。
-    const auto edgeTcp = [](const auto& item) {
-        const auto& transport = item.template get<"edgeTransport">();
-        return item.template get<"edgeNodeId">() && transport && transport->view() == "tcp";
-    };
-    for (const auto& item : items) {
-        const auto id = item.template get<"id">()->view();
-        const auto connection = service::message::collector::connectionKey(id);
-        const std::array<std::string_view, 1> keys{ connection };
-        pipeline.eval(entities::kDeviceConnectionStateScript, keys, args);
-        if (edgeTcp(item)) {
-            const auto node = item.template get<"edgeNodeId">()->view();
-            pipeline.exists(service::message::edge::sessionKey(node));
-            pipeline.hmget(service::message::edge::deviceStatusKey(node, id), "state", "reason", "client_count", "last_activity_at_ms");
-        }
+    std::vector<ruvia::redis_value> replies;
+    if (pipeline) {
+        replies = co_await std::move(*pipeline).exec();
     }
-    // 每台设备有一或三个异构连接回复。单个无效租约不影响遥测读取。
-    const auto replies = co_await std::move(pipeline).exec();
+    const auto& collector = common::requirePort<common::CollectorPort>(c, "Collector port is not registered");
     const auto snapshots = co_await common::requirePort<common::TelemetryPort>(c, "Telemetry port is not registered").readLive(c.connection(), ids);
     const auto now = service::message::utcNowMilliseconds();
     std::size_t index = 0;
     std::size_t row = 0;
     for (auto& item : items) {
-        const auto& live = snapshots[row++];
-        applyRuntime(item, replies[index++], live.get(), now);
+        const auto& live = snapshots[row];
+        const bool connected = !item.template get<"edgeNodeId">() && collector.connected(ids[row]);
+        ++row;
+        applyRuntime(item, connected, live.get(), now);
         if (live) {
             applyLatestElements(item, *live);
         }

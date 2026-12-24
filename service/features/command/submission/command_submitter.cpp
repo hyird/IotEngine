@@ -12,32 +12,27 @@
 #include <ruvia/context.h>
 #include <ruvia/db_pg_repository.h>
 #include <ruvia/db_repository.h>
-#include <ruvia/decimal_text.h>
 #include <ruvia/model_json.h>
 
-#include "service/common/collector/collector.message.h"
 #include "service/common/collector/protocol_task.h"
 #include "service/common/command/command.message.h"
 #include "service/common/database/advisory_lock.h"
 #include "service/common/edge/edge.message.h"
 #include "service/common/http/http.h"
 #include "service/common/messaging/envelope.h"
-#include "service/common/messaging/redis_scope.h"
-#include "service/common/messaging/stream.h"
 #include "service/features/collector/collector.config.h"
 #include "service/features/collector/collector.protocol.h"
 #include "service/features/collector/collector.types.h"
 #include "service/features/command/command.entity.h"
 #include "service/features/command/command_events.h"
+#include "service/features/command/result/result_projector.h"
 #include "service/features/configuration/configuration.processor.h"
 #include "service/features/edge/edge.protocol.h"
 #include "service/infra/redis/commands.h"
 #include "service/infra/worker/uuid_v7.h"
 #include "service/modules/command/command.tables.entity.h"
-#include "service/modules/device/device.entity.h"
 #include "service/modules/edge_node/edge_node.tables.entity.h"
 #include "service/modules/link/link.tables.entity.h"
-#include "service/utils/hex.h"
 
 namespace service::command {
 namespace {
@@ -45,9 +40,13 @@ namespace {
 using ElementPairs = ruvia::model_array<ruvia::model_array<ruvia::model_string>>;
 RUVIA_MODEL(MqttRequestPayload, RUVIA_REQUIRED_FIELD(elements, ElementPairs), RUVIA_REQUIRED_FIELD(mqttMessageId, ruvia::model_string));
 
+struct PendingDispatch {
+    message::ProtocolTask task;
+    std::string listPayload;
+};
+
 struct Prepared {
     std::string queue;
-    PendingQueueKind kind;
     std::vector<PendingDispatch> dispatches;
     std::size_t maximum;
     std::string nodeId;
@@ -74,29 +73,7 @@ void validateSubmission(const CommandSubmission& submission) {
     }
 }
 
-// 设备离线、租约失效或路由字段不完整时返回空。
-std::optional<DeviceRoute> deviceRoute(ruvia::redis_value reply) {
-    if (reply.is_null()) {
-        return std::nullopt;
-    }
-    if (!reply.is_array() || reply.array().size() != 4) {
-        infra::redis::throwReplyError("read device collector route", reply);
-    }
-    auto fields = std::move(reply).take_array();
-    const auto worker = ruvia::parse_integer<std::size_t>(fields[0].string());
-    const auto epoch = ruvia::parse_integer<std::uint64_t>(fields[3].string());
-    if (!worker || !epoch || *epoch == 0) {
-        return std::nullopt;
-    }
-    return DeviceRoute{
-        .workerIndex = *worker,
-        .instanceId = std::move(fields[1]).take_string(),
-        .connectionId = std::move(fields[2]).take_string(),
-        .sessionEpoch = *epoch
-    };
-}
-
-ruvia::task<std::vector<std::string>> appendPrepared(service::common::UuidV7State& uuidState, ruvia::db_transaction& transaction, const Prepared& prepared, std::string_view requestId, const CommandSubmission& submission) {
+ruvia::task<std::vector<std::string>> appendPrepared(service::common::UuidV7State& uuidState, ruvia::db_transaction& transaction, const Prepared& prepared, std::string_view requestId, const CommandSubmission& submission, std::string_view instanceId) {
     using Type = ruvia::db_data_type;
     using Operation = service::command::entities::CommandOperationEntity;
     using Device = service::device::entities::DeviceEntity;
@@ -104,7 +81,8 @@ ruvia::task<std::vector<std::string>> appendPrepared(service::common::UuidV7Stat
     if (prepared.dispatches.empty() || prepared.dispatches.size() > 256) {
         common::fail(service::common::kBadGatewayErrorCode, "Invalid prepared command batch", 502);
     }
-    const std::string_view kind = prepared.kind == PendingQueueKind::List ? "list" : "stream";
+    const bool local = prepared.nodeId.empty();
+    const std::string_view kind = local ? "local" : "list";
     std::vector<std::string> commandIds;
     commandIds.reserve(prepared.dispatches.size());
 
@@ -120,15 +98,22 @@ ruvia::task<std::vector<std::string>> appendPrepared(service::common::UuidV7Stat
         for (const auto& [elementId, value] : task.elements) {
             elements.emplace_back().set<"elementId">(elementId).set<"value">(value);
         }
-        ruvia::model_array<ruvia::model_string> payload;
-        if (prepared.kind == PendingQueueKind::List) {
-            payload.emplace_back(ruvia::encode_upper_hex(dispatch.listPayload));
+        std::string payload;
+        if (local) {
+            persistence::LocalDelivery delivery;
+            delivery.set<"instanceId">(instanceId)
+                .set<"connectionId">(task.connectionId)
+                .set<"sessionEpoch">(task.sessionEpoch)
+                .set<"linkId">(task.linkId)
+                .set<"transport">(task.transport)
+                .set<"mqttMessageId">(task.mqttMessageId)
+                .set<"createdAtMs">(task.createdAtMs)
+                .set<"high">(true);
+            payload = ruvia::to_json(delivery);
         } else {
-            payload.reserve(dispatch.streamFields.size() * 2);
-            for (const auto& field : dispatch.streamFields) {
-                payload.emplace_back(field.name);
-                payload.emplace_back(field.value);
-            }
+            ruvia::model_array<ruvia::model_string> values;
+            values.emplace_back(ruvia::encode_upper_hex(dispatch.listPayload));
+            payload = ruvia::to_json(values);
         }
 
         operationInput.values({
@@ -137,9 +122,9 @@ ruvia::task<std::vector<std::string>> appendPrepared(service::common::UuidV7Stat
             ruvia::db_expr::value(task.deviceCode),
             ruvia::db_expr::value(task.protocol),
             ruvia::db_expr::value(ruvia::to_json(elements)).cast(Type::jsonb),
-            ruvia::db_expr::value(ruvia::to_json(payload)).cast(Type::jsonb),
+            ruvia::db_expr::value(payload).cast(Type::jsonb),
             // Collector 与任务创建时间对齐，Edge 使用数据库事务时间。
-            prepared.kind == PendingQueueKind::Stream ? ruvia::db_expr::value(ruvia::utc_milliseconds{ std::chrono::milliseconds{ task.createdAtMs + message::kCommandLifetimeMs } }).cast(Type::timestamp_tz) : ruvia::db_expr::now() + ruvia::pg_expr::interval("1 minute"),
+            local ? ruvia::db_expr::value(ruvia::utc_milliseconds{ std::chrono::milliseconds{ task.createdAtMs + message::kCommandLifetimeMs } }).cast(Type::timestamp_tz) : ruvia::db_expr::now() + ruvia::pg_expr::interval("1 minute"),
         });
         commandIds.push_back(task.messageId);
     }
@@ -263,7 +248,6 @@ ruvia::task<Prepared> compileCollectorDevice(service::common::UuidV7State& uuidS
         PendingDispatch dispatch;
         auto& task = dispatch.task;
         task.messageId = service::infra::nextUuidV7(uuidState);
-        task.groupKey = "device:" + device->id;
         task.protocol = device->protocol;
         task.transport = definition.commandTransport == service::collector::CommandTransport::DeviceConfigured
             ? device->modbusMode
@@ -273,20 +257,16 @@ ruvia::task<Prepared> compileCollectorDevice(service::common::UuidV7State& uuidS
         task.linkId = device->linkId;
         task.deviceId = device->id;
         task.deviceCode = device->code;
-        task.responseTimeoutMs = 5000;
-        task.maxAttempts = 1;
         task.connectionId = route->connectionId;
         task.sessionEpoch = route->sessionEpoch;
         task.createdAtMs = message::utcNowMilliseconds();
         for (const auto& element : elements) {
             task.elements.emplace_back(element.elementId, element.value);
         }
-        dispatch.streamFields = message::protocolTaskFields(task);
         dispatches.push_back(std::move(dispatch));
     }
     co_return Prepared{
-        .queue = message::commandStream(route->workerIndex, true, route->instanceId),
-        .kind = PendingQueueKind::Stream,
+        .queue = std::to_string(route->workerIndex),
         .dispatches = std::move(dispatches),
         .maximum = 10000
     };
@@ -355,14 +335,11 @@ ruvia::task<Prepared> compileEdgeDevice(service::common::UuidV7State& uuidState,
         PendingDispatch dispatch;
         auto& task = dispatch.task;
         task.messageId = service::infra::nextUuidV7(uuidState);
-        task.groupKey = "device:" + device.id;
         task.protocol = "ExternalIO";
         task.transport = "EDGE";
         task.kind = "command";
         task.deviceId = device.id;
         task.deviceCode = device.code;
-        task.responseTimeoutMs = 5000;
-        task.maxAttempts = 1;
         task.createdAtMs = message::utcNowMilliseconds();
         task.elements.emplace_back(ioPoint->id, value);
         auto envelope = service::edge::protocol::outbound(service::infra::nextUuidV7(uuidState), task.createdAtMs, platformId, nodeId);
@@ -381,7 +358,7 @@ ruvia::task<Prepared> compileEdgeDevice(service::common::UuidV7State& uuidState,
         if (dispatch.listPayload.empty()) {
             service::common::fail(24006, "边缘命令编码失败", 500);
         }
-        Prepared batch{ .queue = service::message::edge::commandQueueKey(nodeId), .kind = PendingQueueKind::List, .dispatches = {}, .maximum = 1024, .nodeId = std::string(nodeId) };
+        Prepared batch{ .queue = service::message::edge::commandQueueKey(nodeId), .dispatches = {}, .maximum = 1024, .nodeId = std::string(nodeId) };
         batch.dispatches.push_back(std::move(dispatch));
         co_return batch;
     }
@@ -406,14 +383,11 @@ ruvia::task<Prepared> compileEdgeDevice(service::common::UuidV7State& uuidState,
         PendingDispatch dispatch;
         auto& task = dispatch.task;
         task.messageId = service::infra::nextUuidV7(uuidState);
-        task.groupKey = "device:" + device.id;
         task.protocol = device.protocol;
         task.transport = "EDGE";
         task.kind = "command";
         task.deviceId = device.id;
         task.deviceCode = device.code;
-        task.responseTimeoutMs = 5000;
-        task.maxAttempts = 1;
         task.createdAtMs = message::utcNowMilliseconds();
         for (const auto& element : elements) {
             task.elements.emplace_back(element.elementId, element.value);
@@ -447,7 +421,6 @@ ruvia::task<Prepared> compileEdgeDevice(service::common::UuidV7State& uuidState,
     }
     co_return Prepared{
         .queue = service::message::edge::commandQueueKey(nodeId),
-        .kind = PendingQueueKind::List,
         .dispatches = std::move(dispatches),
         .maximum = 1024,
         .nodeId = std::string(nodeId)
@@ -504,7 +477,7 @@ ruvia::task<message::command::SubmitResult> submitRequest(ruvia::context& contex
 } // namespace
 
 common::CommandDispatchPort dispatchPort() {
-    return { .submit = &submitRequest };
+    return { .submit = &submitRequest, .project = &ResultProjector::project };
 }
 
 ruvia::task<std::vector<CommandSubmitter::PrefetchedTarget>> CommandSubmitter::prefetchTargets(std::span<const std::string_view> deviceIds) const {
@@ -523,44 +496,30 @@ ruvia::task<std::vector<CommandSubmitter::PrefetchedTarget>> CommandSubmitter::p
 
     // 按 UUID 归并，保留 HTTP 传入的原始设备键。一个节点的多个设备共用一次会话检查。
     std::vector<PrefetchedTarget> targets(deviceIds.size());
-    std::vector<std::size_t> reads;
-    reads.reserve(deviceIds.size());
     std::map<std::string_view, std::size_t> sessions;
     std::size_t edge = 0;
     for (std::size_t i = 0; i < deviceIds.size(); ++i) {
+        auto& target = targets[i];
         if (edge < edges.size() && edges[edge][0].as<ruvia::uuid>().value() == ruvia::uuid(deviceIds[i])) {
-            auto& node = targets[i].edgeNodeId;
-            node = edges[edge++][1].as<std::string>().value();
-            if (!sessions.try_emplace(node, reads.size()).second) {
-                continue;
-            }
+            target.edgeNodeId = edges[edge++][1].as<std::string>().value();
+            sessions.try_emplace(target.edgeNodeId, 0);
+        } else {
+            target.collectorRoute = collector_.route(deviceIds[i]);
         }
-        reads.push_back(i);
     }
-
-    const auto collectors = sessions.size() == reads.size() ? std::string{} : std::to_string(identity_.value().collectorCount);
-    static const ruvia::redis_script script{ service::device::entities::kDeviceConnectionStateScript };
-    auto replies = co_await infra::redis::evalShaPipeline(redis_, script, "read command routes", reads.size(), [&](auto& batch, std::string_view sha, std::size_t slot) {
-        const auto index = reads[slot];
-        const auto& node = targets[index].edgeNodeId;
-        if (!node.empty()) {
+    if (!sessions.empty()) {
+        auto batch = redis_.pipeline();
+        std::size_t slot = 0;
+        for (auto& [node, offset] : sessions) {
+            offset = slot++;
             batch.get(message::edge::sessionKey(node));
-            return;
         }
-        const auto key = message::collector::connectionKey(deviceIds[index]);
-        const std::string_view keys[]{ key };
-        const std::string_view args[]{ identity_.value().instanceId, collectors, "command" };
-        batch.eval_sha(sha, keys, args);
-    });
-    for (std::size_t slot = 0; slot < reads.size(); ++slot) {
-        auto& target = targets[reads[slot]];
-        if (target.edgeNodeId.empty()) {
-            target.collectorRoute = deviceRoute(std::move(replies[slot]));
-        }
-    }
-    for (auto& target : targets) {
-        if (!target.edgeNodeId.empty()) {
-            target.edgeOnline = !replies[sessions.at(target.edgeNodeId)].is_null();
+        const auto replies = co_await std::move(batch).exec();
+        infra::redis::requirePipelineSuccess("read edge command routes", replies);
+        for (auto& target : targets) {
+            if (!target.edgeNodeId.empty()) {
+                target.edgeOnline = !replies[sessions.at(target.edgeNodeId)].is_null();
+            }
         }
     }
     co_return targets;
@@ -633,7 +592,7 @@ ruvia::task<std::vector<std::string>> CommandSubmitter::submitInTransaction(ruvi
     requestBuilder.insert_from(requestColumns, requestValues.query());
     (void)co_await requestBuilder.execute();
 
-    auto commandIds = co_await appendPrepared(uuidState_, transaction, prepared, requestId, submission);
+    auto commandIds = co_await appendPrepared(uuidState_, transaction, prepared, requestId, submission, identity_.value().instanceId);
     if (stop_.stop_requested()) {
         common::fail(service::common::kServiceUnavailableErrorCode, "Command submission cancelled", 503);
     }

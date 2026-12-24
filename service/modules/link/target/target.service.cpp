@@ -38,7 +38,7 @@ CollectorEndpoint parseCollectorEndpoint(std::string_view json) {
     return std::move(*endpoint);
 }
 
-LinkTargetDto maskedTarget(StoredTarget& stored, const entities::LinkRuntimeRecord& runtime) {
+LinkTargetDto maskedTarget(StoredTarget& stored, const common::CollectorLink& runtime) {
     LinkTargetDto target{};
     target.set<"runtime">(LinkRuntimeService::describe(runtime, stored.get<"id">().view()))
         .set<"id">(std::move(stored).take<"id">())
@@ -143,7 +143,7 @@ LinkTargetService::MqttClients LinkTargetService::validateConfiguration(
     return clients;
 }
 
-LinkEndpointDto LinkTargetService::readEndpoint(const entities::LinkDetails& row, const entities::LinkRuntimeRecord& runtime) {
+LinkEndpointDto LinkTargetService::readEndpoint(const entities::LinkDetails& row, const common::CollectorLink& runtime) {
     LinkEndpointDto endpoint{};
     auto& targets = endpoint.ensure<"targets">();
     if (row.get<"execution">() == "edge") {

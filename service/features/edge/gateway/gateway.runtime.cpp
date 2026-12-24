@@ -1,6 +1,5 @@
 #include "service/features/edge/gateway/gateway.runtime.h"
 
-#include <algorithm>
 #include <exception>
 #include <span>
 #include <stdexcept>
@@ -10,7 +9,6 @@
 #include <ruvia/timeout_duration.h>
 #include <ruvia/worker_timer.h>
 
-#include "service/common/edge/edge.message.h"
 #include "service/common/messaging/envelope.h"
 #include "service/common/types/uuid.h"
 #include "service/common/worker/identity.h"
@@ -150,7 +148,6 @@ auto GatewayRuntime::runConnection(ruvia::upgraded_context& c, ruvia::websocket&
         co_await socket.close({ .code_ = ruvia::websocket_close_status::internal_error, .reason_ = "database time sample unavailable" });
         co_return;
     }
-    co_await send(socket, ack);
     std::exception_ptr sessionFailure;
     // Egress must not wait for the node to speak first. This worker's own
     // dispatcher wakes only sessions accepted by this worker.
@@ -158,28 +155,27 @@ auto GatewayRuntime::runConnection(ruvia::upgraded_context& c, ruvia::websocket&
     auto live = std::make_shared<LiveSession>(c, socket, session, identity, scope);
     bool rejected = false;
     try {
+        co_await send(socket, ack);
         const std::weak_ptr<LiveSession> weak = live;
-        const GatewayProcessor::ConnectionRegistration registration(
-            c,
-            identity,
-            {
-                .wake = [weak] {
-                    if (const auto current = weak.lock()) {
-                        requestDrain(current);
-                    }
-                },
-                .changed = [weak](std::span<const std::string_view> ids) {
-                    if (const auto current = weak.lock()) {
-                        current->acquisition.invalidate(ids);
-                    }
-                },
-                .replaced = [weak] {
-                    if (const auto current = weak.lock()) {
-                        current->abort();
-                    }
-                },
-            }
-        );
+        GatewayProcessor::ConnectionRegistration registration(c, identity);
+        SessionCallbacks callbacks{
+            .wake = [weak] {
+                if (const auto current = weak.lock()) {
+                    requestDrain(current);
+                }
+            },
+            .changed = [weak](std::span<const std::string_view> ids) {
+                if (const auto current = weak.lock()) {
+                    current->acquisition.invalidate(ids);
+                }
+            },
+            .replaced = [weak] {
+                if (const auto current = weak.lock()) {
+                    current->abort();
+                }
+            },
+        };
+        co_await registration.bind(c, std::move(callbacks));
         scheduleRenewal(live);
         // Reliable per-node queues may already contain work from while the
         // node was offline; connection establishment is itself a wakeup.
@@ -479,10 +475,14 @@ auto GatewayRuntime::drainQueue(const std::shared_ptr<LiveSession>& live, std::s
             break;
         }
         if (!item->deliver) {
+            // 一个合并唤醒可能覆盖整条队列。无效前缀填满本批也不能阻塞后面的任务。
+            if (count + 1 == limit && sent == 0) {
+                requestDrain(live);
+            }
             continue;
         }
         if (!live->running()) {
-            co_await GatewayProcessor::returnUndelivered(c, key, *item);
+            co_await GatewayProcessor::returnUndelivered(c, live->identity.nodeId, key, *item);
             break;
         }
         // 节点收到新配置后会立即按它上报，先使会话缓存的当前配置过期。
@@ -504,7 +504,7 @@ auto GatewayRuntime::drainQueue(const std::shared_ptr<LiveSession>& live, std::s
             if (slot) {
                 slot->clear();
             }
-            co_await GatewayProcessor::returnUndelivered(c, key, *item);
+            co_await GatewayProcessor::returnUndelivered(c, live->identity.nodeId, key, *item);
             std::rethrow_exception(failure);
         }
         ++sent;
@@ -551,7 +551,14 @@ auto GatewayRuntime::handle(const std::shared_ptr<LiveSession>& live, const pb::
     }
     telemetry::Receipt receipt;
     if (projected.sample) {
-        receipt = c.worker_state<std::shared_ptr<const telemetry::Router>>()->submit(c.worker(), std::span(&*projected.sample, 1));
+        auto& buffer = c.worker_state<telemetry::Buffer>();
+        while (!buffer.claim(projected.sample->deviceId)) {
+            co_await buffer.waitForTurn(projected.sample->deviceId, live->scope.token());
+            if (!live->running()) {
+                co_return;
+            }
+        }
+        receipt = buffer.submit(std::span(&*projected.sample, 1));
     }
     pb::Envelope reply;
     (void)GatewayProtocol::acknowledgePayload(session, input, reply, service::message::utcNowMilliseconds());

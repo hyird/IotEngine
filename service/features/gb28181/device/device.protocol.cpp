@@ -22,8 +22,14 @@ void DeviceRegistry::upsertRegistration(const std::string& deviceId, const std::
     device.lastSeen = std::chrono::system_clock::now();
     if (newSession) {
         device.sessionGeneration = nextSessionGeneration_++;
+        // Operator metadata lives in PostgreSQL. A replacement cannot inherit
+        // a displaced Worker's edits that may still be waiting for commit.
+        device.customName.clear();
+        for (auto& channel : device.channels) {
+            channel.customName.clear();
+        }
     }
-    notify(device, DeviceChange::Status);
+    notify(device, newSession ? DeviceChange::Registration : DeviceChange::Status);
 }
 
 bool DeviceRegistry::updateKeepaliveAndNeedsCatalog(
@@ -71,11 +77,12 @@ void DeviceRegistry::updateCatalog(const std::string& deviceId, std::vector<Chan
     notify(device, DeviceChange::Catalog);
 }
 
-std::vector<Device> DeviceRegistry::listDevices() const {
-    std::vector<Device> result;
-    result.reserve(devices_.size());
-    for (const auto& [_, device] : devices_) {
-        result.push_back(device);
+std::vector<std::string> DeviceRegistry::onlineDeviceIds(std::string_view remoteAddress) const {
+    std::vector<std::string> result;
+    for (const auto& [id, device] : devices_) {
+        if (device.online && (remoteAddress.empty() || device.remoteAddress == remoteAddress)) {
+            result.push_back(id);
+        }
     }
     return result;
 }
@@ -99,6 +106,7 @@ DeviceRegistry::findRouteSnapshot(const std::string& deviceId, const std::string
     const auto& device = iter->second;
     DeviceRouteSnapshot snapshot;
     snapshot.online = device.online;
+    snapshot.sessionGeneration = device.sessionGeneration;
     snapshot.remoteAddress = device.remoteAddress;
     snapshot.hasChannels = !device.channels.empty();
     if (!channelId.empty()) {
@@ -149,13 +157,6 @@ bool DeviceRegistry::updateChannelName(const std::string& deviceId, const std::s
     channel->customName = std::move(customName);
     notify(device->second, DeviceChange::ChannelName);
     return true;
-}
-
-void DeviceRegistry::replace(std::vector<Device> devices) {
-    devices_.clear();
-    for (auto& device : devices) {
-        devices_.emplace(device.id, std::move(device));
-    }
 }
 
 void DeviceRegistry::notify(const Device& device, DeviceChange change) const {

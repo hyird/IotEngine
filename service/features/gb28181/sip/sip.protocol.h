@@ -3,6 +3,8 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -64,6 +66,21 @@ class DigestAuth {
     static std::string makeNonce(const std::string& secret);
     static std::optional<Proof>
     verifyRegister(const SipMessage& message, const std::string& realm, const std::string& password, const std::string& nonceSecret, int nonceTtlSeconds);
+};
+
+// A digest can arrive on any SO_REUSEPORT socket. Keep the highest nonce
+// count once per process, not once per listening socket.
+class DigestReplay final {
+  public:
+    enum class Decision { Accept,
+                          Replay,
+                          Full };
+    Decision check(const DigestAuth::Proof& proof, int ttlSeconds);
+
+  private:
+    std::mutex mutex_;
+    std::unordered_map<std::string, std::uint32_t> counts_;
+    std::deque<std::pair<std::chrono::steady_clock::time_point, std::string>> expirations_;
 };
 
 class SipUnsupportedRequestGuard final {

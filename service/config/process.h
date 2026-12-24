@@ -28,8 +28,7 @@ struct ProcessConfig final {
     ruvia::redis_config redis;
     std::string host{ "0.0.0.0" };
     std::uint16_t port{ 1102 };
-    std::optional<unsigned> serviceWorkers;
-    std::optional<unsigned> collectorWorkers;
+    std::optional<unsigned> workers;
     // 每个已提交响应记一行访问日志（方法、路径、状态、耗时）；集成测试夹具开启用于排查请求时序。
     bool accessLog{ false };
     std::vector<std::string> trustedProxies;
@@ -142,8 +141,13 @@ struct ProcessConfig final {
         config.redis.pool_size_per_worker_ = poolSize;
         config.host = std::string(env.get("HOST").value_or("0.0.0.0"));
         config.port = env.get<std::uint16_t>("PORT").value_or(1102);
-        config.serviceWorkers = env.get<unsigned>("SERVICE_WORKERS");
-        config.collectorWorkers = env.get<unsigned>("COLLECTOR_WORKERS");
+        if (env.get("SERVICE_WORKERS") || env.get("COLLECTOR_WORKERS")) {
+            throw std::invalid_argument("replace SERVICE_WORKERS and COLLECTOR_WORKERS with WORKERS");
+        }
+        config.workers = env.get<unsigned>("WORKERS");
+        if (config.workers && (*config.workers == 0 || *config.workers > 64)) {
+            throw std::invalid_argument("WORKERS must be between 1 and 64");
+        }
         config.accessLog = env.get<bool>("HTTP_ACCESS_LOG").value_or(false);
         config.trustedProxies = parseTrustedProxies(env.get("TRUSTED_PROXIES").value_or(""));
         config.allowPrivateOutbound = env.get<bool>("IOT_ALLOW_PRIVATE_OUTBOUND").value_or(false);
@@ -191,21 +195,13 @@ struct ProcessConfig final {
 struct WorkerBudget final {
     unsigned cpu{};
     unsigned gb28181{};
-    std::size_t service{};
-    std::size_t collector{};
+    std::size_t count{};
 
     static WorkerBudget resolve(const ProcessConfig& config, bool mediaEnabled, unsigned mediaThreads) {
-        const auto cpu = std::max(2U, std::thread::hardware_concurrency());
+        const auto cpu = std::max(1U, std::thread::hardware_concurrency());
         const auto reserved = mediaEnabled ? 2U * std::max(1U, mediaThreads) : 0U;
-        const auto business = std::max(2U, cpu > reserved ? cpu - reserved : 0U);
-        const auto count = [](std::optional<unsigned> configured, unsigned automatic, const char* name) {
-            const auto value = configured.value_or(automatic);
-            if (value == 0 || value > 64) {
-                throw std::invalid_argument(std::string(name) + " must be between 1 and 64");
-            }
-            return static_cast<std::size_t>(value);
-        };
-        return { cpu, reserved, count(config.serviceWorkers, (business + 1U) / 2U, "SERVICE_WORKERS"), count(config.collectorWorkers, business / 2U, "COLLECTOR_WORKERS") };
+        const auto available = cpu > reserved ? cpu - reserved : 1U;
+        return { cpu, reserved, config.workers.value_or(std::min(64U, available)) };
     }
 };
 

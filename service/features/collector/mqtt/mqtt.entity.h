@@ -22,20 +22,31 @@ return redis.call('HGETALL',KEYS[1])
 
 // 日志保留期长于 Broker 的七天离线窗口。在线连接复用保活回包续期。
 inline constexpr std::string_view kCommitSession = R"lua(
-if redis.call('HGET',KEYS[1],'connection')~=ARGV[1] then return redis.error_reply('stale MQTT connection') end
-if ARGV[3]=='clear' then return redis.call('UNLINK',KEYS[1]) end
-local binding=redis.call('HGET',KEYS[1],'binding')
-if binding and binding~=ARGV[2] then return redis.error_reply('MQTT client reassigned') end
-if ARGV[3]=='reset' then
- redis.call('UNLINK',KEYS[1])
- redis.call('HSET',KEYS[1],'connection',ARGV[1],'binding',ARGV[2])
-elseif not binding then return redis.error_reply('MQTT journal missing') end
-for i=4,#ARGV,2 do
- if ARGV[i+1]=='' then redis.call('HDEL',KEYS[1],ARGV[i])
- else redis.call('HSET',KEYS[1],ARGV[i],ARGV[i+1]) end
+local function commit(key, i, writes, last)
+ local connection,binding,mode=ARGV[i],ARGV[i+1],ARGV[i+2]
+ local old=redis.call('HMGET',key,'connection','binding')
+ if old[1]~=connection then return redis.error_reply('stale MQTT connection') end
+ if mode=='clear' then return redis.call('UNLINK',key) end
+ if old[2] and old[2]~=binding then return redis.error_reply('MQTT client reassigned') end
+ if mode=='reset' then
+  redis.call('UNLINK',key)
+  redis.call('HSET',key,'connection',connection,'binding',binding)
+ elseif not old[2] then return redis.error_reply('MQTT journal missing') end
+ -- Bound unpack's stack even for a full subscription refresh.
+ for p=i+5,writes,512 do redis.call('HSET',key,unpack(ARGV,p,math.min(p+511,writes))) end
+ for p=writes+1,last,512 do redis.call('HDEL',key,unpack(ARGV,p,math.min(p+511,last))) end
+ redis.call('EXPIRE',key,1209600)
+ return 1
 end
-redis.call('EXPIRE',KEYS[1],1209600)
-return 1
+local results,i={},1
+for n,key in ipairs(KEYS) do
+ local writes=i+4+tonumber(ARGV[i+3])
+ local last=writes+tonumber(ARGV[i+4])
+ local ok,result=pcall(commit,key,i,writes,last)
+ results[n]=ok and result or redis.error_reply(result)
+ i=last+1
+end
+return results
 )lua";
 
 } // namespace service::collector::mqtt

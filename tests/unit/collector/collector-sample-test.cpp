@@ -1,4 +1,3 @@
-#include <cstdint>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
@@ -23,10 +22,10 @@
 
 namespace {
 using service::message::ParsedDeviceMessage;
-using service::telemetry::Inbox;
 
 constexpr std::string_view kDevice = "00000000-0000-7000-8000-000000000001";
 constexpr std::string_view kBroken = "00000000-0000-7000-8000-000000000002";
+constexpr std::string_view kMalformed = "00000000-0000-7000-8000-000000000003";
 
 void require(bool value, std::string_view message) {
     if (!value) {
@@ -36,8 +35,7 @@ void require(bool value, std::string_view message) {
 
 ParsedDeviceMessage sample(std::string_view device, std::string id) {
     ParsedDeviceMessage result;
-    result.acquisitionId = id;
-    result.messageId = std::move(id);
+    result.acquisitionId = std::move(id);
     result.deviceId = device;
     result.protocol = "Modbus";
     result.observedAtMs = result.occurredAtMs = 1000;
@@ -50,6 +48,9 @@ service::collector::RuntimeSnapshot configured() {
     auto& broken = snapshot.devices.emplace_back();
     broken.id = kBroken;
     broken.calculationConfig = R"({"derivedPoints":[{"id":"x","kind":"expression","expression":"p","inputs":[{"alias":"p","pointId":"absent"}]}]})";
+    auto& malformed = snapshot.devices.emplace_back();
+    malformed.id = kMalformed;
+    malformed.calculationConfig = R"({"derivedPoints":[{"id":5}]})";
     auto& device = snapshot.devices.emplace_back();
     device.id = kDevice;
     device.calculationConfig = R"({"registers":[{"id":"a"}],"derivedPoints":[{"id":"double","kind":"expression","valueType":"number","expression":"p * 2","inputs":[{"alias":"p","pointId":"a"}]}]})";
@@ -57,40 +58,45 @@ service::collector::RuntimeSnapshot configured() {
 }
 
 ruvia::task<void> run(ruvia::worker_ref worker) {
-    const auto inbox = std::make_shared<Inbox>();
     service::infra::WakeLatch wake(worker);
-    inbox->open(worker, wake);
-    const service::telemetry::Router router({ inbox });
-    service::collector::CollectorSampleProcessor samples(router, worker);
+    service::telemetry::Buffer buffer;
+    buffer.open(wake, std::make_shared<service::telemetry::WriteDirectory>());
+    service::collector::CollectorSampleProcessor samples(buffer);
 
     // 一台设备的派生配置无效，不影响其他设备，也不影响它自己的原始样本。
-    samples.reload(configured());
+    samples.reload(service::collector::makeRuntimeSnapshot(configured()));
     auto poll = sample(kDevice, "poll");
     samples.offer({ &poll, 1 }, 7);
     auto invalid = sample(kBroken, "invalid");
     samples.offer({ &invalid, 1 }, 7);
+    auto malformed = sample(kMalformed, "malformed");
+    samples.offer({ &malformed, 1 }, 7);
     samples.reload({});
     auto plain = sample(kDevice, "plain");
     samples.offer({ &plain, 1 }, 8);
     auto push = sample(kDevice, "push");
     const auto receipt = samples.submit({ &push, 1 }, 8);
     {
-        auto received = inbox->take(10);
-        require(received.size() == 4 && received[0].sample.acquisitionId == "poll" && received[1].sample.acquisitionId == "invalid" && received[2].sample.acquisitionId == "plain" && received[3].sample.acquisitionId == "push", "samples did not reach their owner in order");
+        auto received = buffer.take(10);
+        require(received.size() == 5 && received[0].sample.acquisitionId == "poll" && received[1].sample.acquisitionId == "invalid" && received[2].sample.acquisitionId == "malformed" && received[3].sample.acquisitionId == "plain" && received[4].sample.acquisitionId == "push", "samples did not reach their owner in order");
         auto& calculated = received[0].sample;
         service::derived::Checkpoint checkpoint;
         (void)checkpoint.advance(calculated);
         const auto& calculation = calculated.report->get<"values">().at("double");
         require(calculation.get<"value">()->get<double>() == 24, "a poll reached its owner without a usable calculation plan");
-        require(!received[1].sample.plan && !received[2].sample.plan, "an invalid or removed calculation plan was attached");
-        require(calculated.sessionEpoch == 7 && received[3].sample.sessionEpoch == 8, "a sample lost its session");
-        require(!calculated.deduplicate && !received[0].awaited() && received[3].sample.deduplicate && received[3].awaited(), "polls and acknowledged reports were not distinguished");
+        for (const auto index : { 1, 2, 3 }) {
+            const auto& raw = received[index].sample;
+            require(!raw.plan && raw.report->get<"values">().at("a").get<"value">()->get<double>() == 12, "invalid or removed calculation affected the raw sample");
+        }
+        require(calculated.sessionEpoch == 7 && received.back().sample.sessionEpoch == 8, "a sample lost its session");
+        require(!calculated.deduplicate && !received[0].awaited() && received.back().sample.deduplicate && received.back().awaited(), "polls and acknowledged reports were not distinguished");
         require(!receipt.ready(), "a report was acknowledged before its commit");
-        received[3].settle(true);
+        received.back().settle(true);
     }
+    buffer.release();
     co_await receipt.wait();
 
-    inbox->close();
+    buffer.close();
     auto dropped = sample(kDevice, "dropped");
     samples.offer({ &dropped, 1 }, 8);
     auto refused = sample(kDevice, "refused");
@@ -100,7 +106,7 @@ ruvia::task<void> run(ruvia::worker_ref worker) {
     } catch (const std::runtime_error&) {
         rejected = true;
     }
-    require(rejected && inbox->backlog().samples == 0, "a report was acknowledged after its owner stopped");
+    require(rejected && buffer.backlog().samples == 0 && buffer.rejected() == 2, "a stopped buffer accepted or lost track of incoming samples");
 }
 
 } // namespace

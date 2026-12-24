@@ -8,61 +8,47 @@ namespace service::messaging::outbox {
 // session command must run on a dedicated connection, never a pooled query.
 inline constexpr char kListenChanges[] = "LISTEN iot_changed";
 
-// Ruvia 构造器不能绑定两组 UNNEST 并对锁定后的候选集做窗口限量。
-// 上批确认、流满延后与下批认领共用一次同步提交，不持锁等待外部动作。
-// 同一语句的各 CTE 用同一快照，故读截止时间时须排除已结算项，再纳入新的延后时间。
+// 上批确认与下批认领共用一次同步提交。Ruvia 构造器不能对锁定后的候选集做窗口限量。
+// 截止时间查询和写入使用同一快照，须排除本批确认项。报告由独立的投递协程处理。
 inline constexpr std::string_view kAdvanceOutbox = R"sql(
-WITH outcomes(id, delivered) AS (
-    SELECT unnest($1::uuid[]), true
-    UNION ALL SELECT unnest($2::uuid[]), false
-), settled AS (
-    UPDATE outbox_event AS event
-       SET claim_id = NULL,
-           published_at = CASE WHEN delivered THEN now() END,
-           attempts = attempts + delivered::int,
-           last_error = CASE WHEN NOT delivered THEN last_error END,
-           available_at = CASE WHEN delivered THEN available_at ELSE clock_timestamp() + interval '1 second' END
-      FROM outcomes
-     WHERE event.id = outcomes.id AND event.claim_id = $3::uuid
+WITH settled AS (
+    UPDATE outbox_event
+       SET claim_id = NULL, published_at = now(), attempts = attempts + 1, last_error = NULL
+     WHERE id = ANY($1::uuid[]) AND claim_id = $2::uuid
        AND published_at IS NULL AND dead_lettered_at IS NULL AND available_at > clock_timestamp()
-    RETURNING event.id, delivered, event.available_at
+    RETURNING id
 ), candidates AS (
-    SELECT id, available_at, occurred_at, aggregate_type IN ('telemetry','command','alert') AS report,
-           pg_column_size(payload) + octet_length(aggregate_id) AS bytes
+    SELECT id, available_at, occurred_at, pg_column_size(payload) + octet_length(aggregate_id) AS bytes
       FROM outbox_event
-     WHERE vpn = $4::boolean AND available_at <= now()
+     WHERE vpn = $3::boolean AND available_at <= now()
+       AND aggregate_type NOT IN ('telemetry','command','alert')
        AND published_at IS NULL AND dead_lettered_at IS NULL
      ORDER BY available_at, occurred_at, id
-     LIMIT $5::int FOR UPDATE SKIP LOCKED
+     LIMIT $4::int FOR UPDATE SKIP LOCKED
 ), pending AS (
-    SELECT id, available_at, report, bytes, sum(bytes) OVER batch AS total_bytes,
-           count(*) FILTER (WHERE NOT report) OVER batch AS actions
+    SELECT id, available_at, bytes,
+           sum(bytes) OVER (ORDER BY available_at, occurred_at, id ROWS UNBOUNDED PRECEDING) AS total_bytes
       FROM candidates
-    WINDOW batch AS (ORDER BY available_at, occurred_at, id ROWS UNBOUNDED PRECEDING)
 ), claimed AS (
     UPDATE outbox_event AS event
-       SET claim_id = $6::uuid,
-           available_at = clock_timestamp() + make_interval(secs => CASE WHEN pending.report THEN $7::int ELSE $8::int END)
+       SET claim_id = $5::uuid, available_at = clock_timestamp() + make_interval(secs => $6::int)
       FROM pending
-     WHERE event.id = pending.id AND (pending.total_bytes <= $9::bigint OR pending.total_bytes = pending.bytes)
-       AND pending.actions <= $10::int
+     WHERE event.id = pending.id AND (pending.total_bytes <= $7::bigint OR pending.total_bytes = pending.bytes)
     RETURNING event.id, event.event_type, event.aggregate_type, event.aggregate_id,
-              event.occurred_at, event.payload, pending.available_at, pending.report
+              event.occurred_at, event.payload, pending.available_at
 )
-SELECT c.id::text AS id, c.event_type, c.aggregate_type, c.aggregate_id, c.report,
-       floor(extract(epoch FROM c.occurred_at) * 1000)::bigint AS occurred_at_ms,
-       c.payload->>'device_code' AS device_code, (c.payload->'data')::text AS data,
-       summary.acked,
-       CASE WHEN c.id IS NULL AND $5 > 0 THEN
-           ceil(extract(epoch FROM least(summary.deferred, (
+SELECT c.id::text AS id, c.event_type, c.aggregate_type, c.aggregate_id,
+       (c.payload->'data')::text AS data, summary.acked,
+       CASE WHEN c.id IS NULL AND $4 > 0 THEN
+           ceil(extract(epoch FROM (
                SELECT available_at FROM outbox_event
-                WHERE vpn = $4 AND published_at IS NULL AND dead_lettered_at IS NULL
+                WHERE vpn = $3 AND published_at IS NULL AND dead_lettered_at IS NULL
+                  AND aggregate_type NOT IN ('telemetry','command','alert')
                   AND id NOT IN (SELECT id FROM settled)
                 ORDER BY available_at, occurred_at, id LIMIT 1
-           )) - clock_timestamp()) * 1000)::bigint
+           ) - clock_timestamp()) * 1000)::bigint
        END AS delay
-  FROM (SELECT count(*) FILTER (WHERE delivered) AS acked,
-               min(available_at) FILTER (WHERE NOT delivered) AS deferred FROM settled) AS summary
+  FROM (SELECT count(*) AS acked FROM settled) AS summary
   LEFT JOIN claimed c ON true
  ORDER BY c.available_at, c.occurred_at, c.id
 )sql";

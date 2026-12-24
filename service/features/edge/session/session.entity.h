@@ -13,9 +13,7 @@
 
 namespace service::edge::session_state {
 
-// Session leases always expire now+930s: every deadline written by claim or
-// refresh is later than every deadline already in kDeadlines, so a sleeper
-// woken at nextDeadline() never misses an earlier one written meanwhile.
+// 租约固定为 930s；新建和续约不会把已有的最近截止时间提前。
 // KEYS: session key, kDeadlines, edge topic channel. ARGV: session value, node id.
 inline constexpr std::string_view kClaimScript = R"lua(
 local now=redis.call('TIME')
@@ -38,9 +36,7 @@ redis.call('ZREM',KEYS[2],KEYS[1])
 redis.call('PUBLISH',KEYS[3],ARGV[2])
 return 1
 )lua";
-// Expiration is a state transition too, even when the owning API process died.
-// Every instance may run this; the atomic ZREM claims each due session, so one
-// edge change listing all expired node ids is published once.
+// 归属进程异常退出后，仍需补发一次离线变化。返回距最近截止的毫秒数，空集合返回 -1。
 // KEYS: kDeadlines, edge topic channel. ARGV: session key prefix.
 inline constexpr std::string_view kExpireScript = R"lua(
 local time=redis.call('TIME')
@@ -62,7 +58,16 @@ end
 if #expired > 0 then
  redis.call('PUBLISH',KEYS[2],table.concat(expired,','))
 end
-return #expired
+local first=redis.call('ZRANGE',KEYS[1],0,0,'WITHSCORES')
+if #first == 0 then return -1 end
+return math.max(0,tonumber(first[2])-now)
+)lua";
+
+// 普通任务和 VPN 保留原有的最近 100 条；入队和裁剪之间不再有中断窗口。
+inline constexpr std::string_view kEnqueueScript = R"lua(
+local count=redis.call('RPUSH',KEYS[1],ARGV[1])
+if count > 100 then redis.call('LTRIM',KEYS[1],-100,-1) end
+return count
 )lua";
 
 // Redis String service::message::edge::sessionKey 存储 epoch 与连接所属 Worker；

@@ -10,7 +10,6 @@
 #include <ruvia/redis_executor.h>
 
 #include "service/common/edge/edge.message.h"
-#include "service/common/http/http.h"
 #include "service/common/live/live.message.h"
 #include "service/common/messaging/envelope.h"
 #include "service/common/types/uuid.h"
@@ -190,9 +189,17 @@ std::uint64_t GatewayProcessor::newSessionEpoch() {
     return value == 0 ? 1 : value;
 }
 
-GatewayProcessor::ConnectionRegistration::ConnectionRegistration(ruvia::upgraded_context& context, const ConnectionIdentity& identity, SessionCallbacks callbacks)
-    : dispatcher_(context.worker_state<SessionDispatcher>()), identity_(identity) {
-    dispatcher_.registerSession(identity_.nodeId, identity_.epoch, std::move(callbacks));
+GatewayProcessor::ConnectionRegistration::ConnectionRegistration(ruvia::upgraded_context& context, const ConnectionIdentity& identity)
+    : dispatcher_(context.worker_state<SessionDispatcher>()), identity_(identity) {}
+
+ruvia::task<void> GatewayProcessor::ConnectionRegistration::bind(ruvia::upgraded_context& context, SessionCallbacks callbacks) {
+    // 两次 Hello 的数据库采样、发送和注册可能以任意顺序完成。只有当前租约才能替换已登记的接收者。
+    std::uint64_t predecessor{};
+    while ((predecessor = dispatcher_.tryRegisterSession(identity_.nodeId, identity_.epoch, std::move(callbacks), predecessor)) != 0) {
+        if (!co_await GatewayProcessor::renewSession(context, identity_)) {
+            throw std::runtime_error("edge session superseded during hello");
+        }
+    }
 }
 
 GatewayProcessor::ConnectionRegistration::~ConnectionRegistration() {
@@ -206,7 +213,8 @@ ruvia::task<Enrollment> GatewayProcessor::acceptHello(ruvia::upgraded_context& c
 
 ConnectionIdentity GatewayProcessor::connectionIdentity(ruvia::upgraded_context& c, std::string nodeId, std::uint64_t epoch) {
     const auto& worker = c.worker_state<std::optional<service::common::WorkerIdentity>>().value();
-    return { std::move(nodeId), epoch, worker.index, session_state::value(epoch, worker.index, worker.instanceId) };
+    auto sessionKey = message::edge::sessionKey(nodeId);
+    return { std::move(nodeId), epoch, worker.index, session_state::value(epoch, worker.index, worker.instanceId), std::move(sessionKey) };
 }
 
 ruvia::task<void> GatewayProcessor::openSession(ruvia::upgraded_context& c, const ConnectionIdentity& identity) {
@@ -317,11 +325,20 @@ ruvia::task<std::optional<QueuedEnvelope>> GatewayProcessor::takeQueuedEnvelope(
     const ConnectionIdentity& identity,
     std::string_view key
 ) {
-    auto wire = co_await ruvia::redis(c).lpop(key);
-    if (!wire) {
+    static const ruvia::redis_script script{ kTakeQueuedScript };
+    const std::string_view keys[]{ identity.sessionKey, key };
+    const std::string_view args[]{ identity.lease };
+    auto wire = co_await ruvia::redis(c).eval_script(script, keys, args);
+    if (wire.is_null()) {
         co_return std::nullopt;
     }
-    QueuedEnvelope result{ std::move(*wire) };
+    if (wire.is_integer()) {
+        throw std::runtime_error("edge session superseded before queue drain");
+    }
+    if (!wire.is_string()) {
+        infra::redis::throwReplyError("take edge task", wire);
+    }
+    QueuedEnvelope result{ std::move(wire).take_string() };
     if (!protocol::decode(result.wire, result.envelope) ||
         !queuedEnvelopeIsCurrent(result.envelope, identity, service::message::utcNowMilliseconds())) {
         co_return result;
@@ -374,6 +391,7 @@ ruvia::task<std::optional<QueuedEnvelope>> GatewayProcessor::takeQueuedEnvelope(
 
 ruvia::task<void> GatewayProcessor::returnUndelivered(
     ruvia::upgraded_context& c,
+    std::string_view nodeId,
     std::string_view key,
     const QueuedEnvelope& item
 ) {
@@ -381,7 +399,8 @@ ruvia::task<void> GatewayProcessor::returnUndelivered(
     // serial requests belong to a short-lived session. Other tasks retain
     // their existing reconnect/retry contract and original unbound bytes.
     if (!item.envelope.has_command_request() && !item.envelope.has_serial_debug_request()) {
-        (void)co_await ruvia::redis(c).lpush(key, item.wire);
+        // 新会话可能已完成首次排空。
+        (void)co_await dispatch::writeQueue(c, nodeId, ruvia::redis(c).lpush(key, item.wire));
     }
 }
 

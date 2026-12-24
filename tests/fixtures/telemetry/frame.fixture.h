@@ -15,8 +15,7 @@ namespace test {
 
 inline service::message::ParsedDeviceMessage sample(std::string id, std::int64_t at, std::string values) {
     service::message::ParsedDeviceMessage result;
-    result.acquisitionId = id;
-    result.messageId = std::move(id);
+    result.acquisitionId = std::move(id);
     result.deviceId = "00000000-0000-7000-8000-000000000001";
     result.protocol = "Modbus";
     result.observedAtMs = at;

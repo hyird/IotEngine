@@ -82,4 +82,17 @@ RUVIA_DB_ENTITY(
     RUVIA_DB_COLUMN(skip_tls_verify, bool, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::boolean, .default_expression_ = ruvia::fixed_string{ "false" } })
 );
 
+RUVIA_DB_ENTITY(
+    OpenDeliveryProgressEntity,
+    "open_delivery_progress",
+    RUVIA_DB_COLUMN(event_id, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::uuid, .primary_key_ = true }),
+    RUVIA_DB_COLUMN(target_id, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::uuid, .primary_key_ = true }),
+    RUVIA_DB_COLUMN(access_key_id, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::uuid }),
+    RUVIA_DB_COLUMN(kind, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::varchar, .length_ = 16 }),
+    RUVIA_DB_COLUMN(attempts, std::int32_t, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::integer }),
+    RUVIA_DB_COLUMN(retry_at, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::timestamp_tz, .nullable_ = true }),
+    RUVIA_DB_COLUMN(expires_at, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::timestamp_tz, .nullable_ = true }),
+    RUVIA_DB_COLUMN(body, std::string, ruvia::db_column_options{ .data_type_ = ruvia::db_data_type::text, .nullable_ = true })
+);
+
 } // namespace service::open_access::entities

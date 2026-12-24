@@ -1,5 +1,6 @@
 #include "service/features/edge/task_result/task_result.processor.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <google/protobuf/util/json_util.h>
@@ -17,23 +18,18 @@
 #include <ruvia/db_query.h>
 #include <ruvia/db_repository.h>
 #include <ruvia/model_json.h>
-#include <ruvia/redis_executor.h>
 
-#include "service/common/command/command.message.h"
+#include "service/common/command/command.port.h"
 #include "service/common/database/expression.h"
 #include "service/common/edge/edge.message.h"
-#include "service/common/messaging/envelope.h"
-#include "service/common/messaging/stream.h"
 #include "service/common/telemetry/parsed.message.h"
 #include "service/common/types/uuid.h"
 #include "service/common/vpn/vpn.message.h"
-#include "service/common/worker/identity.h"
 #include "service/features/edge/config_snapshot/config_snapshot.entity.h"
 #include "service/features/edge/config_snapshot/config_snapshot.protocol.h"
 #include "service/features/edge/config_snapshot/status.internal.h"
 #include "service/features/edge/gateway/gateway.types.h"
 #include "service/features/edge/task_result/task_result.entity.h"
-#include "service/infra/redis/streams.h"
 #include "service/infra/worker/uuid_v7.h"
 #include "service/modules/command/command.tables.entity.h"
 #include "service/modules/edge_node/edge_node.tables.entity.h"
@@ -438,8 +434,8 @@ ruvia::task<std::optional<message::ParsedDeviceMessage>> TaskResultProjection::s
         co_return std::nullopt;
     }
     const std::string_view nodeId = identity.nodeId;
-    const auto commandId = service::common::uuidText(result.command_id());
-    const auto deviceId = service::common::uuidText(result.device_id());
+    auto commandId = service::common::uuidText(result.command_id());
+    auto deviceId = service::common::uuidText(result.device_id());
     using Operation = service::command::entities::CommandOperationEntity;
     auto operationBuilder = ruvia::db(context).template repository<Operation>().query_builder("o");
     using Model = service::protocol::entities::ProtocolConfigEntity;
@@ -461,7 +457,6 @@ ruvia::task<std::optional<message::ParsedDeviceMessage>> TaskResultProjection::s
         result.message()
     );
     const bool success = domainState == "SUCCEEDED";
-    const std::string state(domainState);
     std::string reason = result.message();
     if (result.write_ack_missing()) {
         reason = "write_ack_missing";
@@ -506,11 +501,9 @@ ruvia::task<std::optional<message::ParsedDeviceMessage>> TaskResultProjection::s
     std::optional<message::ParsedDeviceMessage> sample;
     if (readback) {
         auto& parsed = sample.emplace();
-        parsed.messageId = service::common::uuidText(readbackIdBytes);
-        parsed.acquisitionId = parsed.messageId;
+        parsed.acquisitionId = service::common::uuidText(readbackIdBytes);
         parsed.deduplicate = true;
         parsed.sessionEpoch = identity.epoch;
-        parsed.causationId = commandId;
         parsed.linkId = device.linkId;
         parsed.modelId = modelId;
         parsed.deviceId = deviceId;
@@ -525,38 +518,29 @@ ruvia::task<std::optional<message::ParsedDeviceMessage>> TaskResultProjection::s
         parsed.source = "edge";
         parsed.report = std::move(readback);
     }
-    std::vector<message::StreamField> fields{
-        { "message_id", service::infra::nextUuidV7(context.template worker_state<service::common::UuidV7State>()) },
-        { "causation_id", commandId },
-        { "command_id", commandId },
-        { "device_id", deviceId },
-        { "device_code", device.deviceCode },
-        { "protocol", commandProtocol },
-        { "attempt", "1" },
-        { "success", success ? "1" : "0" },
-        { "result_state", state },
-        { "reason", reason },
-        { "worker_id", "0" },
-        { "created_at_ms", std::to_string(message::utcNowMilliseconds()) },
-        { "completed_at_ms", std::to_string(completedAtMs) },
-        { "actual_value_count", std::to_string(result.actual_values_size()) }
-    };
-    for (int index = 0; index < result.actual_values_size(); ++index) {
-        const auto& actual = result.actual_values(index);
-        const auto prefix = "actual_value_" + std::to_string(index) + "_";
-        fields.push_back({ prefix + "element_id", actual.element_id() });
-        fields.push_back({ prefix + "name", actual.name() });
-        fields.push_back({ prefix + "kind", actual.has_value() ? protocol::TelemetryValues::scalarKind(actual.value()) : "UNSPECIFIED" });
-        fields.push_back({ prefix + "value", actual.has_value() ? protocol::TelemetryValues::scalarText(actual.value()) : std::string{} });
-        fields.push_back({ prefix + "unit", actual.unit() });
+    ruvia::model_array<message::command::StoredActualValue> actualValues;
+    const auto count = std::min(static_cast<std::size_t>(result.actual_values_size()), message::command::kMaxActualValues);
+    actualValues.reserve(count);
+    for (std::size_t index = 0; index < count; ++index) {
+        const auto& actual = result.actual_values(static_cast<int>(index));
+        actualValues.emplace_back()
+            .set<"elementId">(actual.element_id())
+            .set<"name">(actual.name())
+            .set<"kind">(actual.has_value() ? protocol::TelemetryValues::scalarKind(actual.value()) : "UNSPECIFIED")
+            .set<"value">(actual.has_value() ? protocol::TelemetryValues::scalarText(actual.value()) : std::string{})
+            .set<"unit">(actual.unit());
     }
-    (void)co_await service::infra::redis::appendStreamEntry(
-        ruvia::redis(context),
-        context.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels,
-        message::commandResultStream(),
-        fields,
-        10000
-    );
+    const message::CommandResult receipt{
+        .commandId = std::move(commandId),
+        .deviceId = std::move(deviceId),
+        .success = success,
+        .reason = std::move(reason),
+        .state = std::string(domainState),
+        .actualValues = ruvia::to_json(actualValues)
+    };
+    // 状态与事件提交后才能返回网关继续处理回读样本和 ACK。失败由设备按原标识重投。
+    const auto& port = service::common::requirePort<service::common::CommandDispatchPort>(context, "Command dispatch port is not registered");
+    co_await port.project(ruvia::db(context), context.worker_state<service::common::UuidV7State>(), { &receipt, 1 });
     co_return sample;
 }
 

@@ -28,6 +28,7 @@ struct LinkState {
         std::string reason;
         std::string error;
         std::int64_t lastActivityAtMs = 0;
+        bool operator==(const Target&) const = default;
     };
 
     std::string linkId;
@@ -38,6 +39,7 @@ struct LinkState {
     std::vector<std::string> remoteEndpoints;
     std::vector<Target> targets;
     std::int64_t lastActivityAtMs = 0;
+    bool operator==(const LinkState&) const = default;
 };
 
 } // namespace service::collector

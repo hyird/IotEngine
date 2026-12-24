@@ -43,30 +43,3 @@ class RedisChannelScope final {
 };
 
 } // namespace service::message
-
-namespace service::message::consumer {
-inline std::string inputChannel(const RedisChannelScope& scope, std::string_view stream) {
-    return scope.name({ "consumer:input:", stream });
-}
-
-inline std::string deadlineKey(std::string_view stream, std::string_view group) {
-    return "iot:consumer:pending:" + std::string(group) + ":" + std::string(stream);
-}
-
-inline std::string deadlineChannel(const RedisChannelScope& scope, std::string_view stream, std::string_view group) {
-    return scope.name({ "consumer:deadline:", group, ":", stream });
-}
-} // namespace service::message::consumer
-
-namespace service::message::wake {
-
-inline constexpr std::string_view kFreshness{ "freshness" };
-inline constexpr std::string_view kCommandDispatch{ "command-dispatch" };
-inline constexpr std::string_view kGb28181Owners{ "gb28181-owners" };
-inline constexpr std::string_view kEdgeIoDeadline{ "edge-io-deadline" };
-
-inline std::string channel(const RedisChannelScope& scope, std::string_view topic) {
-    return scope.name({ "wake:", topic });
-}
-
-} // namespace service::message::wake

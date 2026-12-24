@@ -10,6 +10,7 @@
 #include "service/middleware/auth.h"
 #include "service/middleware/live/live.stream.h"
 #include "service/middleware/permission.h"
+#include "service/modules/gb28181/gb28181.error.h"
 #include "service/modules/gb28181/gb28181.service.h"
 #include "service/modules/gb28181/gb28181.types.h"
 #include "service/modules/gb28181/live/live.query.h"
@@ -151,8 +152,8 @@ class MediaProxyController final {
 
   private:
     ruvia::task<void> proxy(ruvia::context& c) {
-        if (!(co_await MediaProxyService::mediaStarted(c))) {
-            service::common::fail(23005, "GB28181 媒体服务未启用", 503);
+        if (!MediaProxyService::mediaStarted(c)) {
+            service::common::fail(kServiceUnavailableErrorCode, "GB28181 媒体服务未启用", 503);
         }
         co_await MediaProxyService::forward(c);
     }

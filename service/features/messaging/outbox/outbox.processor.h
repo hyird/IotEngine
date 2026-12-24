@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -18,15 +19,21 @@
 #include "service/common/live/live.message.h"
 #include "service/features/messaging/messaging.config.h"
 #include "service/features/observability/runtime_diagnostics.h"
+#include "service/infra/worker/wake.h"
 
 namespace service::messaging::outbox {
 
 struct Schedule;
 
-// 全进程最多挂一个唤醒。无告警时只唤醒投递，空 ID 串表示刷新全部告警。
+// 全进程最多挂一个唤醒。缺省仅唤醒投递，空 ID 串表示刷新整个主题。
 class Reports final : public std::enable_shared_from_this<Reports> {
   public:
-    void notify(std::optional<std::string> alertIds);
+    struct Changes {
+        std::optional<std::string> alerts{};
+        std::optional<std::string> commands{};
+    };
+
+    void notify(Changes changes);
 
   private:
     friend class OutboxRuntime;
@@ -34,15 +41,15 @@ class Reports final : public std::enable_shared_from_this<Reports> {
     Schedule* schedule_{}; // 只在监听 Worker 上访问。
     std::mutex mutex_;
     bool pending_{};
-    std::optional<std::string> alerts_;
+    Changes changes_;
 };
 
 class OutboxProcessor {
   protected:
     using Clock = std::chrono::steady_clock;
 
-    OutboxProcessor(observability::RuntimeDiagnostics& diagnostics, std::size_t collectors, Policy policy)
-        : observability_(diagnostics), collectorWorkerCount_(collectors), policy_(policy) {}
+    OutboxProcessor(observability::RuntimeDiagnostics& diagnostics, Policy policy)
+        : observability_(diagnostics), policy_(policy) {}
 
     // VPN 操作耗时较长，单独认领，不阻塞其他事件。
     enum class Lane : bool { Business,
@@ -51,9 +58,8 @@ class OutboxProcessor {
     struct Acknowledgements final {
         std::string claimId;
         std::string ids;
-        std::string blocked;
 
-        [[nodiscard]] bool empty() const noexcept { return ids.empty() && blocked.empty(); }
+        [[nodiscard]] bool empty() const noexcept { return ids.empty(); }
     };
 
     struct Batch final {
@@ -63,6 +69,7 @@ class OutboxProcessor {
         std::optional<Clock::time_point> deadline;
     };
 
+    ruvia::task<void> deliverReports(ruvia::web_worker_context& context, infra::WakeLatch& wake, ruvia::stop_token stop, std::function<void()> changed);
     ruvia::task<Batch> advance(ruvia::web_worker_context& context, Lane lane, Acknowledgements previous, bool admit);
     ruvia::task<void> publish(ruvia::web_worker_context& context, Batch& batch, Acknowledgements& published, const ruvia::stop_token& stop);
     static ruvia::task<void> refresh(ruvia::web_worker_context& context, const message::live::ChangeSet& changes);
@@ -76,12 +83,14 @@ class OutboxProcessor {
     void updateAlert(std::string name, std::int64_t value, std::int64_t threshold);
 
     observability::RuntimeDiagnostics& observability_;
-    std::size_t collectorWorkerCount_{};
     Policy policy_;
     std::optional<std::uint64_t> snapshotRevision_;
     std::int64_t snapshotOldestAtMs_ = 0;
     std::int64_t oldestOutboxAtMs_ = 0;
     bool ageAlertActive_ = false;
+
+  private:
+    void recordPublished(std::uint64_t count);
 };
 
 } // namespace service::messaging::outbox

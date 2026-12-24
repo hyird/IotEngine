@@ -1,14 +1,13 @@
 import assert from 'node:assert/strict';
+import { apiBase, databaseUrl, redisUrl } from '../../fixtures/integration/architecture-fixture';
 import {
-    apiBase,
-    collectorInstanceId,
-    databaseUrl,
-    redisUrl,
-} from '../../fixtures/integration/architecture-fixture';
+    assertTwoWorkers,
+    collectorPeers,
+} from '../../fixtures/integration/collector-links.fixture';
 import {
     ADMIN_USER_ID,
     ensureAuthSession,
-    signAccessToken,
+    signAccessToken as token,
     until,
 } from '../../fixtures/integration/integration-helpers-fixture';
 import {
@@ -30,12 +29,15 @@ const packet = crypto.randomUUID();
 let link = '';
 const runtimeLink = crypto.randomUUID();
 const runtimeTag = `link_runtime_${crypto.randomUUID()}`;
-const runtimeTargets = [crypto.randomUUID(), crypto.randomUUID()];
-const instance = await collectorInstanceId(redis);
-const runtimePrefix = `iot:runtime:link:${runtimeLink}:worker:`;
-const runtimeKeys = [0, 1].map((worker) => `${runtimePrefix}${instance}:${worker}`);
-const retiredKey = `${runtimePrefix}${crypto.randomUUID()}:0`;
-const token = (userId) => signAccessToken(userId);
+
+type Status = { state: string; reason: string; error: string; lastActivityAt?: string };
+type RuntimeRow = {
+    id: string;
+    name: string;
+    status: string;
+    runtime: Status & { clientCount: number; clients: string[] };
+    endpoint: { targets: { id: string; runtime: Status }[] };
+};
 async function send(method: string, path: string, data?: unknown, raw = false) {
     const headers = new Headers({ 'Content-Type': 'application/json', Accept: 'application/json' });
     if (actor) headers.set('Authorization', `Bearer ${token(actor)}`);
@@ -66,14 +68,18 @@ async function snapshot(stream: Awaited<ReturnType<typeof subscribe>>, eventName
     return JSON.parse(event.data).data;
 }
 // Entity changes of a visible link arrive as `{delta:{upsert,remove}}` in the snapshot row shape.
-async function delta(stream: SnapshotSubscription, eventName = 'links') {
+async function delta(
+    stream: SnapshotSubscription,
+    eventName = 'links'
+): Promise<{ upsert: RuntimeRow[]; remove: string[] }> {
     let event = await stream.next();
     while (event.event !== eventName && event.event !== 'error') event = await stream.next();
     assert.equal(event.event, eventName);
     const payload = JSON.parse(event.data);
     assert.equal(payload.code, 0);
     assert(payload.delta, `${eventName} must answer an entity change with a delta: ${event.data}`);
-    return payload.delta as { upsert: any[]; remove: string[] };
+    assert(Array.isArray(payload.delta.upsert) && Array.isArray(payload.delta.remove));
+    return payload.delta;
 }
 function change(topic: string, ...ids: string[]) {
     return redis.send('PUBLISH', [sharedChannel(redisUrl, `live:topic:${topic}`), ids.join(',')]);
@@ -266,141 +272,111 @@ async function verifyMqttClientIdentity() {
 }
 
 async function verifyRuntimeAggregation() {
-    const endpoint = {
-        transport: 'tcp',
-        mode: 'TCP Client',
-        targets: runtimeTargets.map((id, index) => ({
-            id,
-            name: `broker-${index}`,
-            ip: '127.0.0.1',
-            port: 1883 + index,
-            status: 'enabled',
-        })),
-    };
-    await db`INSERT INTO link(id,name,protocol,endpoint,status,execution,created_by) VALUES(${runtimeLink},${runtimeTag},'MQTT',${endpoint}::jsonb,'disabled','collector',${admin})`;
-    type State = { state: string; reason: string; error: string; last_activity_at_ms: string };
-    const connected = (time: string): State => ({
-        state: 'connected',
-        reason: '',
-        error: '',
-        last_activity_at_ms: time,
+    await assertTwoWorkers();
+    const peers = collectorPeers();
+    const targetId = crypto.randomUUID();
+    function listen(port: number) {
+        return Bun.listen({
+            hostname: '127.0.0.1',
+            port,
+            socket: {
+                open(socket) {
+                    // A partial frame updates activity without generating a complete sample.
+                    socket.write(new Uint8Array([0]));
+                },
+                data() {
+                    assert.fail('a link without devices must not poll');
+                },
+            },
+        });
+    }
+    let target = listen(0);
+    const endpoint = peers.endpoint;
+    endpoint.targets.push({
+        id: targetId,
+        name: 'reconnecting-peer',
+        ip: '127.0.0.1',
+        port: target.port,
+        status: 'enabled',
     });
-    const connecting: State = {
-        state: 'connecting',
-        reason: '',
-        error: '',
-        last_activity_at_ms: '0',
-    };
-    const failed: State = {
-        state: 'reconnecting',
-        reason: 'connection_refused',
-        error: '连接被拒绝',
-        last_activity_at_ms: '1000',
-    };
-    const fatal: State = {
-        ...failed,
-        state: 'error',
-        reason: 'invalid_address',
-        error: '目标地址无效',
-    };
-    async function worker(index: number, target: number, state: State) {
-        const online = state.state === 'connected';
-        const fields: Record<string, string> = {
-            state: state.state,
-            state_reason: state.reason,
-            error: state.error,
-            connection_count: online ? '1' : '0',
-            remote_endpoints: online ? `127.0.0.1:${1883 + target}` : '',
-            last_activity_at_ms: state.last_activity_at_ms,
-            updated_at_ms: String(Date.now()),
-        };
-        for (const [name, value] of Object.entries(state))
-            fields[`target:${runtimeTargets[target]}:${name}`] = value;
-        await redis.send('DEL', [runtimeKeys[index]]);
-        await redis.send('HSET', [runtimeKeys[index], ...Object.entries(fields).flat()]);
+    const count = endpoint.targets.length;
+    const detail = async (): Promise<RuntimeRow> =>
+        (await request('GET', `/v1/links?keyword=${runtimeTag}`)).list[0];
+    function reconnecting(item: RuntimeRow) {
+        const peer = item.endpoint.targets.find((entry) => entry.id === targetId);
+        assert(peer, 'reconnecting target missing from link response');
+        return peer.runtime;
     }
-    async function detail() {
-        return (await request('GET', `/v1/links?keyword=${runtimeTag}`)).list[0];
-    }
-    function healthy(item: any) {
+    function healthy(item: RuntimeRow) {
         assert.equal(item.runtime.state, 'connected');
         assert.equal(item.runtime.reason, '');
         assert.equal(item.runtime.error, '');
-        assert.equal(item.runtime.clientCount, 2);
-        for (const target of item.endpoint.targets) {
-            assert.equal(target.runtime.state, 'connected');
-            assert.equal(target.runtime.reason, '');
-            assert.equal(target.runtime.error, '');
-        }
-        assert.equal(Date.parse(item.endpoint.targets[0].runtime.lastActivityAt), 1000);
-        assert.equal(Date.parse(item.endpoint.targets[1].runtime.lastActivityAt), 5000);
-    }
-    // 等两个 Collector 都应用禁用链路，避免初始 stopped 快照覆盖下面注入的运行状态。
-    await until(async () => {
-        const applied = await Promise.all(
-            runtimeKeys.map(async (_, index) => {
-                const version = await redis.send('HGET', [
-                    `iot:runtime:collector:${instance}:${index}`,
-                    'version',
-                ]);
-                return (
-                    (await redis.send('HGET', [
-                        `iot:config:runtime:${version}:link:${runtimeLink}`,
-                        'name',
-                    ])) === runtimeTag
-                );
-            })
+        assert.equal(item.runtime.clientCount, count);
+        assert.deepEqual(
+            [...item.runtime.clients].sort(),
+            endpoint.targets.map(({ ip, port }) => `${ip}:${port}`).sort()
         );
-        return applied.every(Boolean) && Number(await redis.send('EXISTS', runtimeKeys)) > 0;
-    }, 'Collectors did not apply the disabled link');
-    await redis.send('HSET', [retiredKey, 'state', 'connected', 'connection_count', '99']);
-    await worker(0, 0, connected('1234'));
-    await worker(1, 1, connected('5678'));
-    healthy(await detail());
-    const stream = await subscribe(`/v1/links/events?keyword=${runtimeTag}`);
-    healthy((await snapshot(stream)).list[0]);
-    // 换到另一 Worker 后仍取同一目标的完整有效状态，不能依赖 Redis 扫描顺序。
-    await worker(0, 1, connected('5678'));
-    await worker(1, 0, connected('1234'));
-    healthy(await detail());
-    async function changed() {
-        const next = delta(stream);
-        await change('link', runtimeLink);
-        const { upsert, remove } = await next;
-        assert.deepEqual(remove, []);
-        assert.equal(upsert.length, 1);
-        assert.equal(upsert[0].id, runtimeLink);
-        return upsert[0];
+        for (const entry of item.endpoint.targets) {
+            assert.equal(entry.runtime.state, 'connected');
+            assert.equal(entry.runtime.reason, '');
+            assert.equal(entry.runtime.error, '');
+            if (entry.id !== targetId) assert(!entry.runtime.lastActivityAt);
+        }
+        assert(Date.parse(reconnecting(item).lastActivityAt ?? '') > 0);
+        assert.equal(item.runtime.lastActivityAt, reconnecting(item).lastActivityAt);
     }
-    await worker(0, 1, fatal);
-    await worker(1, 0, failed);
-    const disconnected = await changed();
-    assert.equal(disconnected.runtime.state, 'reconnecting');
-    assert.equal(disconnected.runtime.reason, 'connection_refused');
-    assert.equal(disconnected.runtime.error, '连接被拒绝');
-    assert.equal(disconnected.runtime.clientCount, 0);
-    assert.equal(disconnected.endpoint.targets[0].runtime.reason, 'connection_refused');
-    assert.equal(disconnected.endpoint.targets[1].runtime.state, 'error');
-    assert.equal(disconnected.endpoint.targets[1].runtime.error, '目标地址无效');
-    await worker(0, 1, connecting);
-    await worker(1, 0, connecting);
-    const waiting = await changed();
-    for (const state of [
-        waiting.runtime,
-        ...waiting.endpoint.targets.map((target: any) => target.runtime),
-    ]) {
-        assert.equal(state.state, 'connecting');
-        assert.equal(state.reason, '');
-        assert.equal(state.error, '');
+    try {
+        await db`INSERT INTO link(id,name,protocol,endpoint,status,execution,created_by) VALUES(${runtimeLink},${runtimeTag},'Modbus',${endpoint}::jsonb,'enabled','collector',${admin})`;
+        await until(async () => {
+            if (!peers.connected()) return false;
+            const item = await detail();
+            return item.runtime.clientCount === count && !!reconnecting(item).lastActivityAt;
+        }, 'Collector targets did not connect and report activity');
+        healthy(await detail());
+        const stream = await subscribe(`/v1/links/events?keyword=${runtimeTag}`);
+        healthy((await snapshot(stream)).list[0]);
+        async function changed(ready: (item: RuntimeRow) => boolean): Promise<RuntimeRow> {
+            const deadline = Date.now() + 15000;
+            while (Date.now() < deadline) {
+                const { upsert, remove } = await delta(stream);
+                assert.deepEqual(remove, []);
+                assert.equal(upsert.length, 1);
+                assert.equal(upsert[0].id, runtimeLink);
+                if (ready(upsert[0])) return upsert[0];
+            }
+            assert.fail('link SSE did not reach the expected socket state');
+        }
+
+        const port = target.port;
+        target.stop(true);
+        const partial = await changed((row) => reconnecting(row).reason === 'connection_refused');
+        assert.equal(partial.runtime.state, 'connected');
+        assert.equal(partial.runtime.clientCount, count - 1);
+        assert.equal(partial.runtime.reason, '');
+        assert.equal(partial.runtime.error, '');
+        assert.equal(reconnecting(partial).state, 'reconnecting');
+        assert(reconnecting(partial).error);
+        assert.equal((await detail()).runtime.clientCount, count - 1);
+
+        target = listen(port);
+        healthy(await changed((row) => row.runtime.clientCount === count));
+        healthy(await detail());
+        await db`UPDATE link SET status='disabled' WHERE id=${runtimeLink}`;
+        const stopped = await changed(
+            (row) => row.status === 'disabled' && row.runtime.state === 'stopped'
+        );
+        assert.equal(stopped.runtime.clientCount, 0);
+        assert(stopped.endpoint.targets.every((entry) => entry.runtime.state === 'stopped'));
+        await until(peers.disconnected, 'disabled link retained client sockets');
+        assert.equal((await detail()).runtime.state, 'stopped');
+        await verifyCancellation(stream);
+    } finally {
+        peers.stop();
+        target.stop(true);
     }
-    await redis.send('DEL', runtimeKeys);
-    const stopped = await changed();
-    assert.equal(stopped.runtime.state, 'stopped');
-    assert.equal(stopped.runtime.clientCount, 0);
-    assert(stopped.endpoint.targets.every((target: any) => target.runtime.state === 'stopped'));
-    await worker(0, 0, connected('1234'));
-    await worker(1, 1, connected('5678'));
-    healthy(await changed());
+}
+
+async function verifyCancellation(stream: SnapshotSubscription) {
     // Another link's change is not visible on this filtered page.
     await change('link', crypto.randomUUID());
     await stream.expectQuiet(1000);
@@ -571,7 +547,6 @@ try {
         'PASS link HTTP/SSE: multi-worker target aggregation, failure/recovery, CRUD, typed update validation, debug push and original owner checks'
     );
 } finally {
-    await redis.send('DEL', [retiredKey, ...runtimeKeys]);
     await db`DELETE FROM link WHERE id=${runtimeLink}`;
     await redis.send('DEL', [
         `iot:debug:v4:link:${link}`,

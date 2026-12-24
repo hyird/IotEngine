@@ -4,6 +4,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -22,14 +23,13 @@ class DeviceRegistry {
     void upsertRegistration(const std::string& deviceId, const std::string& remoteAddress, const std::string& source = "sip");
     bool updateKeepaliveAndNeedsCatalog(const std::string& deviceId, const std::string& remoteAddress);
     void updateCatalog(const std::string& deviceId, std::vector<Channel> channels);
-    std::vector<Device> listDevices() const;
+    [[nodiscard]] std::vector<std::string> onlineDeviceIds(std::string_view remoteAddress = {}) const;
     std::optional<Device> findDevice(const std::string& deviceId) const;
     std::optional<DeviceRouteSnapshot>
     findRouteSnapshot(const std::string& deviceId, const std::string& channelId = {}) const;
     void markOffline(const std::string& deviceId);
     bool updateDeviceName(const std::string& deviceId, std::string customName);
     bool updateChannelName(const std::string& deviceId, const std::string& channelId, std::string customName);
-    void replace(std::vector<Device> devices);
 
   private:
     void notify(const Device& device, DeviceChange change) const;

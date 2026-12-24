@@ -5,7 +5,6 @@
 #include <chrono>
 #include <exception>
 #include <iterator>
-#include <limits>
 #include <optional>
 #include <span>
 #include <unordered_map>
@@ -80,8 +79,8 @@ struct Owner::Effects final {
     std::vector<const Frame*> updated;
     std::vector<sync::SynchronizationProcessor::Update> sources;
 
-    // 一次 flush 是一个隐式事务。重复上报或失效的定时器可能没有任何写入。
     ruvia::task<void> persist(ruvia::db_executor database, bool replay) {
+        // 共享原文、帧、快照、告警和外部待办在同一个隐式事务中提交。
         auto pipeline = database.pipeline();
         if (snapshots.size()) {
             snapshots.append(database, pipeline);
@@ -100,7 +99,7 @@ struct Owner::Effects final {
         if (pipeline.empty()) {
             co_return;
         }
-        // 新布局会被后续帧引用。布局、告警和可靠外部动作都保留数据库默认提交保障。
+        // 长期复用的新布局、告警及可靠外部动作保留数据库默认提交保障。
         if (!history.hasNewLayouts() && !reports) {
             pipeline.query(infra::database::kDeferFlush);
         }
@@ -153,12 +152,17 @@ ruvia::task<void> Owner::consume(ruvia::web_worker_context& context, infra::Star
     const auto channel = [&identity](std::string_view name) {
         return message::live::channel(identity.channels, name);
     };
-    const auto& router = *context.worker_state<std::shared_ptr<const Router>>();
-    const auto owns = [&router, &identity](std::string_view id) {
-        return router.ownerOf(id) == identity.index;
-    };
-    co_await deadlines_.recover(ruvia::db(context), owns);
     infra::WakeLatch wake(context.worker());
+    buffer_ = &context.worker_state<Buffer>();
+    buffer_->open(wake, context.worker_state<std::shared_ptr<WriteDirectory>>());
+    buffer_->demand(kFlushSize, kBatchBytes);
+
+    struct Closing final {
+        Buffer& buffer;
+
+        ~Closing() { buffer.close(); }
+    } closing{ *buffer_ };
+
     const auto rules = channel(topic::kAlertRule);
     const auto sync = channel(topic::kSync);
     const auto device = channel(topic::kDevice);
@@ -193,19 +197,17 @@ ruvia::task<void> Owner::consume(ruvia::web_worker_context& context, infra::Star
         }
     );
 
-    co_await sync_.recover(ruvia::db(context), owns);
-    if (reaction_ && sync_.pending()) {
-        reaction_->notify();
+    // 未重连的设备也可能有到期窗口和已提交的同步源。启动时只读一次，首报时随连接接手。
+    if (identity.index == 0) {
+        const auto restore = [this](std::string_view id) {
+            return buffer_->claim(std::string(id));
+        };
+        co_await deadlines_.recover(ruvia::db(context), restore);
+        co_await sync_.recover(ruvia::db(context), {}, restore);
+        if (reaction_ && sync_.pending()) {
+            reaction_->notify();
+        }
     }
-
-    inbox_->open(context.worker(), wake);
-    inbox_->demand(kFlushSize, kBatchBytes);
-
-    struct Closing final {
-        Inbox& inbox;
-
-        ~Closing() { inbox.close(); }
-    } closing{ *inbox_ };
 
     ready.markReady();
     while (true) {
@@ -217,7 +219,7 @@ ruvia::task<void> Owner::consume(ruvia::web_worker_context& context, infra::Star
             continue;
         }
         const bool available = co_await process(context, std::move(batch), stop);
-        inbox_->release();
+        buffer_->release();
         reportBacklog();
         if (!available) {
             break;
@@ -227,7 +229,13 @@ ruvia::task<void> Owner::consume(ruvia::web_worker_context& context, infra::Star
 
 ruvia::task<Owner::Batch> Owner::collect(infra::WakeLatch& wake, ruvia::stop_token stop) {
     while (!stop.stop_requested()) {
-        const auto backlog = inbox_->backlog();
+        buffer_->retireReady([this](const std::string& id) {
+            deadlines_.schedule(id, std::nullopt);
+            states_.erase(id);
+            alerts_.forget(id);
+            sync_.forget(id);
+        });
+        const auto backlog = buffer_->backlog();
         const auto now = Clock::now();
         std::optional<Clock::time_point> deadline;
         if (backlog.samples) {
@@ -247,7 +255,7 @@ ruvia::task<Owner::Batch> Owner::collect(infra::WakeLatch& wake, ruvia::stop_tok
         const auto timeout = deadline ? std::optional(std::chrono::ceil<std::chrono::milliseconds>(*deadline - now)) : std::nullopt;
         (void)co_await wake.wait({ .timeout_ = timeout, .stop_token_ = stop });
     }
-    auto deliveries = inbox_->take(kBatchLimit, kBatchBytes);
+    auto deliveries = buffer_->take(kBatchLimit, kBatchBytes);
     auto expired = deadlines_.take(message::utcNowMilliseconds(), kFlushSize);
     Batch batch;
     batch.reserve(deliveries.size() + expired.size());
@@ -276,7 +284,6 @@ ruvia::task<bool> Owner::process(ruvia::web_worker_context& context, Batch batch
     std::vector<Batch> pending;
     pending.push_back(std::move(batch));
     bool checkHistory = false;
-    bool uncertain = false;
     std::chrono::milliseconds delay = kRetryDelay;
     while (!pending.empty()) {
         auto& current = pending.back();
@@ -286,13 +293,6 @@ ruvia::task<bool> Owner::process(ruvia::web_worker_context& context, Batch batch
         Effects effects(context);
         try {
             const auto database = ruvia::db(context);
-            if (uncertain) {
-                // 提交回包丢失时，库中可能已有本批的同步候选。
-                co_await sync_.recover(database, [&current](std::string_view id) {
-                    return std::ranges::find(current, id, &Work::deviceId) != current.end();
-                });
-                uncertain = false;
-            }
             co_await commit(database, current, effects, checkHistory);
         } catch (const ruvia::db_error& error) {
             if (!checkHistory && error.sqlstate() == "23505") {
@@ -320,12 +320,11 @@ ruvia::task<bool> Owner::process(ruvia::web_worker_context& context, Batch batch
         if (unavailable) {
             // COMMIT 回包丢失时也要检查已持久化的待办；不能因此确认样本。
             if (!effects.alerts.empty() || !effects.events.empty()) {
-                context.worker_state<std::shared_ptr<Reports>>()->notify(effects.alerts.empty() ? std::nullopt : std::optional<std::string>{ "" });
+                context.worker_state<std::shared_ptr<Reports>>()->notify({ .alerts = effects.alerts.empty() ? std::nullopt : std::optional<std::string>{ "" } });
             }
             if (stop.stop_requested()) {
                 co_return false;
             }
-            uncertain = true;
             LOG_ERROR << "telemetry commit failed: " << *failure;
             diagnostics_.incrementCounter("iot_engine_telemetry_commit_retries_total");
             reportBacklog();
@@ -374,7 +373,7 @@ void Owner::committed(ruvia::web_worker_context& context, Batch& batch, Effects&
     const auto now = message::utcNowMilliseconds();
     effects.history.committed();
     for (const auto id : effects.saved) {
-        states_.find(id)->second.saveAt = nextSnapshot(id, now);
+        states_.find(id)->second.snapshotSaved(id, now);
     }
 
     sync_.committed(effects.sources);
@@ -397,9 +396,9 @@ void Owner::committed(ruvia::web_worker_context& context, Batch& batch, Effects&
 }
 
 void Owner::reportBacklog() const {
-    diagnostics_.setGauge("iot_engine_telemetry_inbox_bytes", static_cast<std::int64_t>(inbox_->bytes()));
-    diagnostics_.setGauge("iot_engine_telemetry_deferred_polls", static_cast<std::int64_t>(inbox_->deferred()));
-    diagnostics_.setGauge("iot_engine_telemetry_rejected_samples", static_cast<std::int64_t>(inbox_->rejected()));
+    diagnostics_.setGauge("iot_engine_telemetry_buffer_bytes", static_cast<std::int64_t>(buffer_->bytes()));
+    diagnostics_.setGauge("iot_engine_telemetry_deferred_polls", static_cast<std::int64_t>(buffer_->deferred()));
+    diagnostics_.setGauge("iot_engine_telemetry_rejected_samples", static_cast<std::int64_t>(buffer_->rejected()));
 }
 
 ruvia::task<void> Owner::reload(ruvia::db_executor database) {
@@ -416,7 +415,7 @@ ruvia::task<void> Owner::reload(ruvia::db_executor database) {
 }
 
 ruvia::task<void> Owner::prepare(ruvia::db_executor database, LayoutCache& layouts, Batch& batch, std::int64_t now) {
-    // 连接重建不改变分片。只有配置失效、首次读取或提交失败才从库恢复。
+    // 只在首次接入、接管、配置失效或提交失败后恢复，不在会话之间复制可变状态。
     if (std::exchange(evictAll_, false)) {
         states_.clear();
     } else {
@@ -433,6 +432,7 @@ ruvia::task<void> Owner::prepare(ruvia::db_executor database, LayoutCache& layou
         }
     }
     if (!ids.empty()) {
+        co_await sync_.recover(database, ids);
         states_.merge(co_await loadStates(database, layouts, ids, Restore::Owner));
         std::erase_if(batch, [this](Work& work) {
             if (states_.contains(work.deviceId)) {
@@ -524,7 +524,7 @@ void Owner::apply(Work& work, DeviceState& state, bool configured, std::int64_t 
     }
     if (effects.deltas.size() != reported) {
         effects.realtime.push_back(work.deviceId);
-        save = save || state.calculation.active() || state.saveAt <= now;
+        save = save || state.calculation.active() || state.snapshotDue(now);
     }
     auto sources = effects.updated.empty() ? std::nullopt : sync_.capture(work.deviceId, state.points, effects.updated, effects.sources);
     if (save || sources) {
@@ -569,15 +569,13 @@ bool Owner::observe(const std::string& deviceId, DeviceState& state, Sample& sam
         alerts_.evaluate(*rules, deviceId, previous, alert::pointValues(*rules, state.points), state.reported, sample.observedAtMs, std::span(frames).first(count), effects.alerts);
     }
     if (count && subscribed_.contains(deviceId)) {
-        effects.events.add(*frames.front(), sample.deviceCode);
+        // 最后一帧（含派生值）应用完毕后，投递端才能复用该事件的实时视图。
+        effects.deltas.back().reportId = effects.events.add(*frames.front(), sample.deviceCode);
     }
-    return late || !stored || (sample.deduplicate && sample.source == "derived");
+    return late || !stored || sample.source == "derived";
 }
 
 void Owner::announce(ruvia::web_worker_context& context, Effects& effects) {
-    if (effects.alertIds || !effects.events.empty()) {
-        context.worker_state<std::shared_ptr<Reports>>()->notify(std::move(effects.alertIds));
-    }
     if ((!effects.deltas.empty() || !effects.historic.empty()) && fanout_.wanted()) {
         const auto encode = [](const auto& ids) {
             return ids.size() > message::live::kMaximumIds ? std::string(Changes::kEverything) : message::live::joinIds(ids);
@@ -587,6 +585,9 @@ void Owner::announce(ruvia::web_worker_context& context, Effects& effects) {
         changes->realtime = encode(effects.realtime);
         changes->history = encode(effects.historic);
         fanout_.publish(context, changes);
+    }
+    if (effects.alertIds || !effects.events.empty()) {
+        context.worker_state<std::shared_ptr<Reports>>()->notify({ .alerts = std::move(effects.alertIds) });
     }
     if (reaction_ && sync_.pending()) {
         reaction_->notify();

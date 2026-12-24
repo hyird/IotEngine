@@ -956,7 +956,7 @@ void testDirectIncludeBoundaryDetection() {
              std::pair{ "service/modules/alpha/alpha.service.cpp", "service/modules/beta/beta.entity.h" },
              std::pair{ "service/common/a/a.message.h", "service/infra/worker/wake.h" },
              std::pair{ "service/utils/text.h", "service/infra/logging/log.h" },
-             std::pair{ "service/infra/redis/streams.h", "service/middleware/auth.h" },
+             std::pair{ "service/infra/redis/commands.h", "service/middleware/auth.h" },
              std::pair{ "service/features/a/a.processor.h", "service/features/b/b.entity.h" },
              std::pair{ "service/features/a/a.processor.cpp", "service/modules/b/b.controller.h" },
              std::pair{ "service/features/a/a.processor.h", "service/modules/b/b.types.h" },

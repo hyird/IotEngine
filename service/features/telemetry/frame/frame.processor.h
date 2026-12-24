@@ -1,12 +1,13 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
+#include <map>
 #include <memory>
 #include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 #include <ruvia/db_executor.h>
@@ -31,7 +32,7 @@ using LayoutPtr = std::shared_ptr<const FrameLayout>;
 
 [[nodiscard]] std::string contentId(std::string_view key);
 
-// 每个 Service Worker 一份。布局由内容决定标识，首次出现时随引用它的帧写库。
+// 每个 Worker 一份。布局由内容决定标识，首次出现时随引用它的帧写库。
 class LayoutCache final {
   public:
     [[nodiscard]] LayoutPtr intern(FrameLayout content);
@@ -70,7 +71,7 @@ inline ruvia::db_expr timestamp(const ruvia::db_expr& milliseconds) {
 
 } // namespace persistence
 
-// 一个事务内新增的历史帧及其布局。
+// 一个事务内新增的历史帧、布局和共享原文。
 class HistoryBatch final {
   public:
     explicit HistoryBatch(LayoutCache& layouts) : layouts_(layouts) {}
@@ -80,13 +81,14 @@ class HistoryBatch final {
     enum class Kind { Ordinary,
                       Replayable,
                       Backfill };
+    // 有共享原文时，借用批内的 input 直至 append。
     void add(const Frame& frame, const message::ParsedDeviceMessage& input, Kind kind);
 
     [[nodiscard]] std::size_t size() const noexcept { return count_; }
 
     [[nodiscard]] bool hasNewLayouts() const noexcept { return !newLayouts_.empty(); }
 
-    // 新帧直接插入；重投时按历史主键保留首次写入的内容。
+    // 先写本批引用的原文与布局，再插入帧；重投时按历史主键保留首次写入的内容。
     void append(const ruvia::db_executor& database, ruvia::db_pipeline& pipeline, bool replay);
 
     void committed();
@@ -101,9 +103,8 @@ class HistoryBatch final {
     persistence::Column firstParts_, lastParts_, offsets_;
     std::int64_t parts_{};
     std::vector<std::byte> raw_;
-    std::unordered_set<std::string> packets_;
-    persistence::Column sharedIds_, scopes_, positions_, lengths_;
-    std::vector<std::byte> shared_;
+    std::map<std::string_view, const message::ParsedDeviceMessage*> packets_;
+    std::size_t packetBytes_{};
     bool backfillOnly_{ true };
 };
 

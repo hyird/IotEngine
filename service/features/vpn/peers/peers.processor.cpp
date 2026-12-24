@@ -28,7 +28,6 @@
 #include "service/features/vpn/vpn.entity.h"
 #include "service/features/vpn/wireguard/wireguard.transport.h"
 #include "service/infra/redis/commands.h"
-#include "service/infra/redis/streams.h"
 #include "service/modules/vpn/vpn.tables.entity.h"
 #include "service/utils/network.h"
 

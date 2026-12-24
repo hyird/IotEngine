@@ -1,31 +1,30 @@
 #pragma once
 
-#include <algorithm>
 #include <chrono>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <optional>
+#include <set>
 #include <span>
-#include <stdexcept>
 #include <string>
 #include <string_view>
-#include <vector>
+#include <utility>
 
 #include <ruvia/redis_executor.h>
 #include <ruvia/task.h>
+#include <ruvia/worker_ref.h>
 
 #include "service/common/edge/edge.message.h"
 #include "service/common/live/live.message.h"
-#include "service/common/messaging/redis_scope.h"
-#include "service/common/messaging/stream.h"
-#include "service/common/types/uuid.h"
 #include "service/features/edge/session/session.entity.h"
-#include "service/features/edge/stream.protocol.h"
-#include "service/features/messaging/messaging.transport.h"
 #include "service/infra/redis/commands.h"
-#include "service/infra/redis/streams.h"
+#include "service/infra/worker/wake.h"
 
 namespace service::edge {
 
@@ -35,83 +34,73 @@ struct SessionCallbacks final {
     std::function<void()> wake;
     // 配置对象发生变化；为空表示范围未知。
     std::function<void(std::span<const std::string_view>)> changed;
-    // 同一节点在本 Worker 上建立了新会话。
+    // 同一节点已有新会话。只在被替换的会话所属 Worker 上执行。
     std::function<void()> replaced;
 };
 
-// Worker-local socket targets. Redis consumption is driven by the runtime.
+class SessionDispatcher;
+
+// 目录只路由提示，不持有连接或任务。真实下行内容及授权仍由节点队列和会话租约决定。
+class SessionDirectory final {
+  public:
+    void notify(SessionDispatcher& origin, std::string_view nodeId);
+
+  private:
+    friend class SessionDispatcher;
+
+    // 每个 Worker 最多一个待处理唤醒。超出定向提示容量时合并为该 Worker 全部会话。
+    struct Inbox final {
+        static constexpr std::size_t kLimit = 256;
+        ruvia::worker_ref worker;
+        std::weak_ptr<infra::WakeLatch> wake;
+        std::set<std::string, std::less<>> nodes;
+        bool all{};
+    };
+
+    struct Route final {
+        Inbox* inbox;
+        std::uint64_t epoch;
+        std::weak_ptr<SessionCallbacks> callbacks;
+    };
+
+    std::mutex mutex_;
+    std::map<std::string, Route, std::less<>> routes_;
+};
+
 class SessionDispatcher final {
   public:
-    void activate();
+    void activate(SessionDirectory& directory, ruvia::worker_ref worker, const std::shared_ptr<infra::WakeLatch>& wake);
 
     void clear() noexcept;
 
-    void registerSession(const std::string& nodeId, std::uint64_t epoch, SessionCallbacks callbacks);
+    // 返回 0 表示成功；遇到并发接入时不移动回调，返回需重新核实的前任 epoch。
+    [[nodiscard]] std::uint64_t tryRegisterSession(const std::string& nodeId, std::uint64_t epoch, SessionCallbacks&& callbacks, std::uint64_t predecessor);
 
     void unregisterSession(std::string_view nodeId, std::uint64_t epoch) noexcept;
 
-    bool deliver(std::string_view nodeId);
+    void drain();
 
     void notifyChanged(std::span<const std::string_view> ids) const;
 
   private:
+    friend class SessionDirectory;
+    void deliver(std::string_view nodeId);
+
     struct Target final {
         std::uint64_t epoch;
-        SessionCallbacks callbacks;
+        std::shared_ptr<SessionCallbacks> callbacks;
     };
 
     std::map<std::string, Target, std::less<>> sessions_;
-    bool running_ = false;
+    SessionDirectory* directory_{};
+    SessionDirectory::Inbox inbox_;
 };
 
 } // namespace service::edge
 
 namespace service::edge::session_state {
 
-template <typename Redis>
-ruvia::task<void> expireSessions(const Redis& redis, const service::message::RedisChannelScope& scope) {
-    const auto prefix = service::message::edge::sessionKey({});
-    const auto channel = service::message::live::channel(scope, service::message::live::topic::kEdge);
-    const std::string_view keys[]{ kDeadlines, channel };
-    const std::string_view args[]{ prefix };
-    static const ruvia::redis_script script{ kExpireScript };
-    const auto reply = co_await redis.eval_script(script, keys, args);
-    if (reply.kind() != ruvia::redis_value::kind_type::integer) {
-        service::infra::redis::throwReplyError("expire edge sessions", reply);
-    }
-}
-
-// Earliest session deadline (Redis clock, ms), or nullopt when none is armed.
-template <typename Redis>
-ruvia::task<std::optional<std::int64_t>> nextDeadline(const Redis& redis) {
-    const auto first = co_await redis.zrange_with_scores(kDeadlines, 0, 0);
-    if (first.empty()) {
-        co_return std::nullopt;
-    }
-    if (first.size() != 1) {
-        throw std::runtime_error("invalid edge session deadline count");
-    }
-    co_return service::infra::redis::deadlineScore(first.front().score());
-}
-
-// Session deadlines can only be inserted at now + 930s. After atomically
-// expiring due sessions it is safe to sleep to the earliest remaining deadline,
-// capped by that lease duration, without periodic scans.
-template <typename Redis>
-ruvia::task<std::chrono::milliseconds> expireDueSessions(const Redis& redis, const service::message::RedisChannelScope& scope) {
-    constexpr std::chrono::milliseconds lifetime{ 930000 };
-    co_await expireSessions(redis, scope);
-    const auto deadline = co_await nextDeadline(redis);
-    if (!deadline) {
-        co_return lifetime;
-    }
-    const auto now = co_await service::infra::redis::clockMilliseconds(redis);
-    if (*deadline <= now) {
-        co_return std::chrono::milliseconds::zero();
-    }
-    // clockMilliseconds rejects negative clocks; subtract only a future deadline.
-    co_return (std::min)(lifetime, std::chrono::milliseconds(*deadline - now));
-}
+ruvia::task<std::optional<std::chrono::milliseconds>> expireDueSessions(const ruvia::redis_executor& redis, const message::RedisChannelScope& scope);
 
 template <typename Redis>
 ruvia::task<bool> mutate(const Redis& redis, const service::message::RedisChannelScope& scope, const ruvia::redis_script& script, std::string_view nodeId, std::string_view lease) {
@@ -148,42 +137,43 @@ ruvia::task<void> release(const Redis& redis, const service::message::RedisChann
 
 namespace service::edge::dispatch {
 
-template <typename Redis>
-ruvia::task<void> notifyNode(const Redis& redis, const service::message::RedisChannelScope& scope, std::string_view nodeId) {
-    if (nodeId.empty()) {
-        co_return;
-    }
-    const auto session = co_await redis.get(service::message::edge::sessionKey(nodeId));
-    if (!session) {
-        co_return;
-    }
-    const auto owner = session_state::parse(
-        std::string_view(session->data(), session->size())
-    );
-    if (!owner) {
-        co_return;
-    }
-    const std::vector<service::message::StreamField> fields{
-        { "kind", std::string(service::edge::dispatch::kNodeKind) },
-        { "node_id", std::string(nodeId) }
-    };
-    (void)co_await service::infra::redis::appendStreamEntry(
-        redis,
-        scope,
-        service::edge::dispatch::stream(owner->workerIndex, owner->instanceId),
-        fields,
-        10000
-    );
+template <typename Context>
+void notifyNode(Context& context, std::string_view nodeId) {
+    auto& directory = *context.template worker_state<std::shared_ptr<SessionDirectory>>();
+    directory.notify(context.template worker_state<SessionDispatcher>(), nodeId);
 }
 
-template <typename Redis>
-ruvia::task<void> enqueue(const Redis& redis, const service::message::RedisChannelScope& scope, std::string_view nodeId, std::string key, std::string_view wire) {
+// 脚本正数表示队列有工作。写后断线时结果不确定，仍唤醒检查队列，绝不重发写入。
+template <typename Context, typename Reply>
+ruvia::task<Reply> writeQueue(Context& context, std::string_view nodeId, ruvia::task<Reply> write) {
+    Reply reply;
+    try {
+        reply = co_await std::move(write);
+    } catch (const std::exception&) {
+        notifyNode(context, nodeId);
+        throw;
+    }
+    if constexpr (std::same_as<Reply, ruvia::redis_value>) {
+        if (reply.is_integer() && reply.integer() <= 0) {
+            co_return reply;
+        }
+    }
+    notifyNode(context, nodeId);
+    co_return reply;
+}
+
+template <typename Context>
+ruvia::task<void> enqueue(Context& context, std::string_view nodeId, std::string key, std::string_view wire) {
     if (nodeId.empty() || wire.empty()) {
         co_return;
     }
-    (void)co_await redis.rpush(key, wire);
-    (void)co_await redis.ltrim(key, -100, -1);
-    co_await notifyNode(redis, scope, nodeId);
+    static const ruvia::redis_script script{ session_state::kEnqueueScript };
+    const std::string_view keys[]{ key };
+    const std::string_view args[]{ wire };
+    const auto reply = co_await writeQueue(context, nodeId, redis(context).eval_script(script, keys, args));
+    if (!reply.is_integer()) {
+        infra::redis::throwReplyError("enqueue edge task", reply);
+    }
 }
 
 } // namespace service::edge::dispatch

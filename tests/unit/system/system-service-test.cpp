@@ -347,6 +347,22 @@ void requireTextAndProcessValidation() {
         );
         const auto okConfig = service::config::ProcessConfig::fromEnv(base, true);
         require(okConfig.trustedProxies.size() == 2 && okConfig.secretKey.size() == 32, "valid ProcessConfig rejected");
+        for (const auto count : { 1U, 2U, 64U }) {
+            base.set("WORKERS", std::to_string(count));
+            const auto budget = service::config::WorkerBudget::resolve(ProcessConfig::fromEnv(base), true, 2);
+            require(budget.count == count, "media changed the explicit worker count");
+        }
+        for (const auto count : { "0", "65", "-1", "1x", "" }) {
+            base.set("WORKERS", count);
+            bool rejected = false;
+            try {
+                (void)ProcessConfig::fromEnv(base);
+            } catch (const std::invalid_argument&) {
+                rejected = true;
+            }
+            require(rejected, "invalid worker count was accepted");
+        }
+        base.set("WORKERS", "2");
         for (const auto size : { 2U, 3U, 4U }) {
             base.set("DB_POOL_SIZE_PER_WORKER", std::to_string(size));
             require(ProcessConfig::fromEnv(base).databasePoolSize == size, "PostgreSQL worker budget was ignored");
@@ -360,6 +376,22 @@ void requireTextAndProcessValidation() {
                 rejected = true;
             }
             require(rejected, "invalid PostgreSQL worker budget was accepted");
+        }
+        base.set("DB_POOL_SIZE_PER_WORKER", "2");
+        for (const auto key : { "SERVICE_WORKERS", "COLLECTOR_WORKERS" }) {
+            ruvia::env legacy;
+            legacy.set("JWT_SECRET", "01234567890123456789012345678901");
+            legacy.set("JWT_REFRESH_SECRET", "abcdefghijklmnopqrstuvwxyz012345");
+            legacy.set("IOT_SECRET_KEY", "secret-key-0123456789abcdef01234");
+            legacy.set("WORKERS", "2");
+            legacy.set(key, "4");
+            bool rejected = false;
+            try {
+                (void)ProcessConfig::fromEnv(legacy);
+            } catch (const std::invalid_argument&) {
+                rejected = true;
+            }
+            require(rejected, "split worker settings were silently ignored");
         }
     }
     {

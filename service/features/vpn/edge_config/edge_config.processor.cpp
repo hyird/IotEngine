@@ -21,7 +21,6 @@
 #include "service/common/messaging/envelope.h"
 #include "service/common/types/uuid.h"
 #include "service/common/vpn/vpn.message.h"
-#include "service/common/worker/identity.h"
 #include "service/features/edge/edge.config.h"
 #include "service/features/edge/edge.protocol.h"
 #include "service/features/edge/session/session.processor.h"
@@ -238,7 +237,7 @@ ruvia::task<void> queueEdgeConfig(
         co_return Dispatch{ .nodeId = std::move(nodeId), .wire = std::move(wire), .requestId = std::move(requestId) };
     });
     if (dispatch) {
-        co_await service::edge::dispatch::enqueue(redis(c), c.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, dispatch->nodeId, service::message::edge::vpnQueueKey(dispatch->nodeId), dispatch->wire);
+        co_await service::edge::dispatch::enqueue(c, dispatch->nodeId, service::message::edge::vpnQueueKey(dispatch->nodeId), dispatch->wire);
         // Do not keep enqueuing an offline node's pending task on unrelated
         // changes. A gateway claim or superseding revision wins over this ACK.
         auto ack = db(c).template repository<Task>().update_builder();

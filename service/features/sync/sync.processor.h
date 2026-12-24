@@ -39,7 +39,11 @@ class SynchronizationProcessor final {
 
     std::optional<ruvia::json_value> capture(std::string_view deviceId, const Points& points, std::span<const message::telemetry::Frame* const> updated, std::vector<Update>& updates) const;
     void committed(std::vector<Update>& updates);
-    ruvia::task<void> recover(ruvia::db_executor database, std::function<bool(std::string_view)> owns);
+    // 启动时只接管已有同步源的设备。接入或失败恢复只查本批缺失状态的设备。
+    ruvia::task<void> recover(ruvia::db_executor database, std::span<const std::string_view> ids, std::function<bool(std::string_view)> claim = {});
+
+    // 消费协程在两批之间交出源设备；已挂起的下发不能再取走或覆盖重新接入后的候选。
+    void forget(std::string_view deviceId);
 
     [[nodiscard]] bool pending() const noexcept { return !pending_.empty(); }
 

@@ -1,3 +1,4 @@
+#include <chrono>
 #include <cstdlib>
 #include <iostream>
 #include <stdexcept>
@@ -7,8 +8,8 @@
 #include <vector>
 
 #include "service/common/gb28181/gb28181.message.h"
-#include "service/common/messaging/stream.h"
 #include "service/features/gb28181/device/device.protocol.h"
+#include "service/features/gb28181/directory.h"
 #include "service/features/gb28181/gb28181.protocol.h"
 #include "service/features/gb28181/gb28181.types.h"
 #include "service/features/gb28181/media/media.runtime.h"
@@ -23,7 +24,6 @@ using service::gb28181::StreamProjection;
 using service::gb28181::device::Channel;
 using service::gb28181::device::Device;
 using service::gb28181::device::DeviceChange;
-using service::gb28181::device::DeviceChangeSet;
 using service::gb28181::device::DeviceRegistry;
 using service::gb28181::media::StreamRegistry;
 using service::gb28181::media::StreamStatus;
@@ -53,46 +53,41 @@ StreamStatus queuedStream(std::string stream, bool online, int readers) {
 
 void testProjectionQueueCoalescing() {
     ProjectionQueue queue(8);
-    queue.pushDevice(queuedDevice("camera-1", "first"), DeviceChange::Status, "token-a", "projection-1");
-    queue.pushDevice(queuedDevice("camera-1", "second"), DeviceChange::Catalog, "token-a", "projection-2");
-    queue.pushDevice(queuedDevice("camera-1", "other owner"), DeviceChange::Status, "token-b", "projection-3");
-    queue.pushStream(queuedStream("stream-1", true, 1), "token-a", "projection-4");
-    queue.pushStream(queuedStream("stream-1", false, 0), "token-a", "projection-5");
-    require(queue.size() == 3 && queue.sequence() == 5, "projection queue did not coalesce per aggregate and owner token");
+    const service::gb28181::Owner first{ 0, 11 }, next{ 0, 12 };
+    queue.pushDevice(queuedDevice("camera-1", "first"), DeviceChange::Status, first);
+    queue.pushDevice(queuedDevice("camera-1", "second"), DeviceChange::Catalog, first);
+    queue.pushDevice(queuedDevice("camera-1", "other owner"), DeviceChange::Status, next);
+    queue.pushStream(queuedStream("stream-1", true, 1), first);
+    queue.pushStream(queuedStream("stream-1", false, 0), first);
+    require(queue.size() == 3 && queue.sequence() == 5, "projection queue did not coalesce per aggregate and generation");
 
-    auto first = queue.pop();
-    const auto* device = std::get_if<DeviceProjection>(&first);
-    require(device != nullptr && device->device.name == "second" && device->projectionId == "projection-1" && device->changes.contains(DeviceChange::Status) && device->changes.contains(DeviceChange::Catalog) && !device->changes.contains(DeviceChange::DeviceName) && device->sequences.first == 1 && device->sequences.last == 2, "coalesced device projection lost its snapshot, id, changes or range");
+    auto event = queue.pop();
+    const auto* device = std::get_if<DeviceProjection>(&event);
+    require(device && device->device.name == "second" && device->changes.contains(DeviceChange::Status) && device->changes.contains(DeviceChange::Catalog) && !device->changes.contains(DeviceChange::DeviceName) && device->sequences.first == 1 && device->sequences.last == 2, "coalesced device projection lost its snapshot, changes or range");
     auto second = queue.pop();
     const auto* otherOwner = std::get_if<DeviceProjection>(&second);
-    require(otherOwner != nullptr && otherOwner->ownerToken == "token-b" && otherOwner->sequences.first == 3 && otherOwner->sequences.last == 3, "projection from another owner token was merged");
+    require(otherOwner && otherOwner->owner == next && otherOwner->sequences.first == 3 && otherOwner->sequences.last == 3, "another registration was merged");
     auto third = queue.pop();
     const auto* stream = std::get_if<StreamProjection>(&third);
-    require(stream != nullptr && !stream->stream.online && stream->stream.readerCount == 0 && stream->projectionId == "projection-4" && stream->sequences.first == 4 && stream->sequences.last == 5, "coalesced stream projection did not keep the latest state");
+    require(stream && !stream->stream.online && stream->stream.readerCount == 0 && stream->sequences.first == 4 && stream->sequences.last == 5, "coalesced stream projection did not keep the latest state");
     require(queue.empty(), "projection queue retained popped events");
 
-    // A popped event is in flight; a later change must queue a new projection.
-    queue.pushDevice(queuedDevice("camera-1", "third"), DeviceChange::DeviceName, "token-a", "projection-6");
-    require(queue.size() == 1, "change after pop was merged into an in-flight projection");
-    queue.retry(std::move(first));
-    queue.pushDevice(queuedDevice("camera-1", "fourth"), DeviceChange::ChannelName, "token-a", "projection-7");
-    require(queue.size() == 2, "retried projection broke aggregate indexing");
-    auto retried = queue.pop();
-    require(std::get<DeviceProjection>(retried).projectionId == "projection-1", "retried projection was not put back at the front");
+    queue.pushDevice(queuedDevice("camera-1", "third"), DeviceChange::DeviceName, first);
+    queue.pushDevice(queuedDevice("camera-1", "fourth"), DeviceChange::ChannelName, first);
     auto newer = queue.pop();
     const auto& newerDevice = std::get<DeviceProjection>(newer);
-    require(newerDevice.projectionId == "projection-6" && newerDevice.device.name == "fourth" && newerDevice.changes.contains(DeviceChange::DeviceName) && newerDevice.changes.contains(DeviceChange::ChannelName) && newerDevice.sequences.first == 6 && newerDevice.sequences.last == 7, "later changes did not merge into the newest queued snapshot");
+    require(newerDevice.device.name == "fourth" && newerDevice.changes.contains(DeviceChange::DeviceName) && newerDevice.changes.contains(DeviceChange::ChannelName) && newerDevice.sequences.first == 6 && newerDevice.sequences.last == 7, "later changes did not merge into the newest queued snapshot");
 }
 
 void testProjectionQueueBarriers() {
     ProjectionQueue queue(2);
-    queue.pushDevice(queuedDevice("camera-1", "first"), DeviceChange::Status, "token-a", "projection-1");
+    queue.pushDevice(queuedDevice("camera-1", "first"), DeviceChange::Status, { 0, 1 });
     bool completed = false;
     queue.pushBarrier([&completed](bool ok) {
         completed = ok;
     },
                       0);
-    queue.pushDevice(queuedDevice("camera-1", "second"), DeviceChange::Catalog, "token-a", "projection-2");
+    queue.pushDevice(queuedDevice("camera-1", "second"), DeviceChange::Catalog, { 0, 1 });
     require(queue.size() == 2, "state change after a barrier was not coalesced");
     auto state = queue.pop();
     require(std::get<DeviceProjection>(state).sequences.last == 2, "coalesced projection ahead of the barrier lost its newer sequence");
@@ -128,28 +123,77 @@ void testProjectionQueueBarriers() {
     require(!queue.failedBetween(0, 9), "failure no barrier can observe was retained");
 }
 
-void testProjectionChangeWire() {
-    namespace projection = service::gb28181::projection_protocol;
-    DeviceChangeSet changes(DeviceChange::Status);
-    changes.add(DeviceChange::ChannelName);
-    require(projection::projectionChangeNames(changes) == "status,channel_name", "coalesced change list wire format changed");
-    require(projection::projectionDeviceChanges("status,channel_name") == changes, "coalesced change list was not parsed");
-    require(projection::projectionDeviceChanges("catalog") == DeviceChangeSet(DeviceChange::Catalog), "single change was not parsed");
-    require(!projection::projectionDeviceChanges("") && !projection::projectionDeviceChanges("records") && !projection::projectionDeviceChanges("mapping") && !projection::projectionDeviceChanges("status,records") && !projection::projectionDeviceChanges("status,"), "malformed change list was accepted");
+void testDirectory() {
+    using namespace service::gb28181;
+    using service::message::gb28181::Operation;
+    using Clock = std::chrono::steady_clock;
+    Directory directory(true);
+    const Owner first{ 0, 1 }, second{ 0, 2 }, third{ 1, 2 };
+    auto device = queuedDevice("camera", "camera");
+    device.online = true;
+    directory.registerDevice(device.id, first);
+    Command command{ .owner = first, .request = { .operation = Operation::Catalog, .deviceId = device.id }, .deadline = Clock::time_point::max() };
+    require(!directory.executable(command), "control was admitted before registration commit");
+    const ProjectionEvent registered = DeviceProjection{ .device = device, .owner = first };
+    directory.committed(registered);
+    require(directory.executable(command), "current registration cannot receive control");
+    command.deadline = Clock::time_point::min();
+    require(!directory.executable(command), "expired control executed");
+    command.deadline = Clock::time_point::max();
+    ruvia::stop_source cancel;
+    command.stop = cancel.token();
+    cancel.request_stop();
+    require(!directory.executable(command), "cancelled control executed");
+    command.stop = {};
+
+    require(directory.preview(first, device.id, "viewer", "stream"), "preview was not bound");
+    require(directory.preview(first, device.id, "other", "stream"), "shared preview was rejected");
+    directory.closeSession(first, "other");
+    require(directory.sessionDevice("other").empty() && directory.sessionDevice("viewer") == device.id && directory.streamDevice("stream") == device.id, "one viewer closed the whole stream");
+    command.request.operation = Operation::Recording;
+    command.request.streamId = "stream";
+    require(!directory.executable(command), "recording routed to an inactive stream");
+    auto stream = queuedStream("stream", true, 1);
+    require(directory.streamChange(0, stream) == first && directory.executable(command), "online stream not routed to its SIP registration");
+    const ProjectionEvent streamUp = StreamProjection{ .stream = stream, .owner = first };
+
+    directory.registerDevice(device.id, second);
+    require(!directory.current(registered) && !directory.current(streamUp) && !directory.executable(command), "replacement let a stale registration project or control");
+    directory.disconnect(device.id, first);
+    directory.committed(DeviceProjection{ .device = device, .owner = second });
+    require(directory.sessionDevice("viewer").empty() && directory.streamDevice("stream").empty(), "stale viewer or stream remained authorized");
+    stream.online = false;
+    require(directory.streamChange(0, stream) == first, "original RTP stream cannot close");
+    const ProjectionEvent streamDown = StreamProjection{ .stream = stream, .owner = first };
+    directory.closeSession(first, "viewer");
+    directory.closeStream(first, "stream");
+    directory.committed(streamDown);
+    require(directory.preview(second, device.id, "viewer", "stream"), "new session was rejected");
+    directory.closeSession(first, "viewer");
+    directory.closeStream(first, "stream");
+    directory.committed(streamDown);
+    require(directory.sessionDevice("viewer") == device.id && directory.streamDevice("stream") == device.id && !directory.current(streamDown), "old generation could close or project over replacement");
+
+    directory.disconnect(device.id, second);
+    directory.registerDevice(device.id, third);
+    device.online = false;
+    const ProjectionEvent lateOffline = DeviceProjection{ .device = device, .owner = second };
+    directory.committed(lateOffline);
+    require(!directory.current(lateOffline), "a late disconnect overwrote the new Worker");
+    device.online = true;
+    directory.committed(DeviceProjection{ .device = device, .owner = third });
+    command.owner = third;
+    command.request = { .operation = Operation::Catalog, .deviceId = device.id };
+    require(directory.executable(command), "late cleanup removed the new Worker");
+    command.owner = second;
+    require(!directory.executable(command), "same generation number on another Worker was accepted");
 }
 
 } // namespace
 
 int main() {
     try {
-        constexpr std::string_view instance = "01970000-1234-7000-8000-000000000123";
-        const auto controlStream = service::gb28181::control_protocol::stream::control(2, instance);
-        require(controlStream == "iot:gb28181:control:worker:01970000-1234-7000-8000-000000000123:2", "GB28181 control stream persisted key changed");
-        require(controlStream != service::gb28181::control_protocol::stream::control(3, instance) && controlStream != service::gb28181::control_protocol::stream::control(2, "01970000-1234-7000-8000-000000000124"), "GB28181 control streams collide between workers or process incarnations");
         namespace control = service::gb28181::control_protocol;
-        require(control::jsonAction(true, "camera-1", "channel-1") == R"({"code":0,"message":"ok","data":{"sent":true,"device_id":"camera-1","channel_id":"channel-1"}})", "GB28181 action reply wire shape changed");
-        require(control::jsonRecording(false) == R"({"code":0,"message":"ok","data":{"recording":false}})", "GB28181 recording reply wire shape changed");
-        require(control::operationJson(400, "invalid command deadline") == R"({"code":400,"message":"invalid command deadline"})", "GB28181 operation reply wire shape changed");
         const service::gb28181::sip::SipPreviewStartResult started{
             .sessionId = "session-1",
             .deviceId = "camera-1",
@@ -160,69 +204,20 @@ int main() {
             .playUrls = { .httpFlv = "f", .wsFlv = "w", .httpTs = "t", .hls = "h", .webRtc = "r", .rtsp = "s", .rtmp = "m" },
             .leaseTimeoutSeconds = 90
         };
-        const auto startReply = control::jsonPreviewStart(started);
-        require(startReply == R"({"code":0,"message":"ok","data":{"sent":true,"session_id":"session-1","device_id":"camera-1","channel_id":"channel-1","stream_id":"stream-1","ssrc":"0100000001","rtp_port":30000,"lease_timeout_seconds":90,"play_urls":{"http_flv":"f","ws_flv":"w","http_ts":"t","hls":"h","webrtc":"r","rtsp":"s","rtmp":"m"}}})", "GB28181 preview start reply wire shape changed");
-        const auto parsedStart = ruvia::parse_json<service::message::gb28181::PreviewStartResponse>(startReply).value();
-        require(*parsedStart.get<"code">() == 0, "GB28181 preview start reply is not a valid model");
-        const auto& startData = parsedStart.get<"data">();
-        require(startData && startData->get<"playUrls">() && startData->get<"playUrls">()->get<"webrtc">()->view() == "r", "GB28181 preview start reply is not readable by the module");
-        const auto stopReply = control::jsonPreviewStop({ .sessionId = "session-1", .streamId = "stream-1", .byeSent = true });
-        require(stopReply == R"({"code":0,"message":"ok","data":{"stopped":true,"session_id":"session-1","stream_id":"stream-1","bye_sent":true,"rtp_server_closed":false}})", "GB28181 preview stop reply wire shape changed");
+        const auto startData = control::previewStart(started);
+        require(startData.get<"playUrls">() && startData.get<"playUrls">()->get<"webrtc">()->view() == "r" && startData.get<"sessionId">()->view() == "session-1", "preview start lost a signed URL or viewer identity");
+        const auto stopData = control::previewStop({ .sessionId = "session-1", .streamId = "stream-1", .byeSent = true });
+        require(*stopData.get<"stopped">() && *stopData.get<"byeSent">() && !*stopData.get<"rtpServerClosed">(), "preview stop lost SDK outcome");
         testProjectionQueueCoalescing();
         testProjectionQueueBarriers();
-        testProjectionChangeWire();
+        testDirectory();
 
-        Device device;
-        device.id = "camera-1";
-        device.name = "Reported camera";
-        device.customName = "Production camera";
-        device.channels.push_back(Channel{
-            .id = "channel-1",
-            .name = "Reported channel",
-            .customName = "Gate camera",
-        });
-        namespace projection = service::gb28181::projection_protocol;
-        service::message::StreamMessage encodedDevice;
-        encodedDevice.fields = projection::deviceProjectionFields(
-            device,
-            DeviceChangeSet(DeviceChange::Catalog),
-            2,
-            "owner-token"
-        );
-        require(encodedDevice.get("schema_version") == "1" && encodedDevice.get("change") == "catalog" && encodedDevice.get("owner_token") == "owner-token", "device projection envelope changed");
-        const auto decodedDevice = projection::deviceFromProjection(encodedDevice);
-        require(decodedDevice.id == device.id && decodedDevice.customName == device.customName && decodedDevice.channels.size() == 1 && decodedDevice.channels[0].customName == "Gate camera", "device projection lost identity or channel custom name");
-        auto invalidDevice = encodedDevice;
-        for (auto& field : invalidDevice.fields) {
-            if (field.name == "channel_count") {
-                field.value = "100001";
-            }
-        }
-        bool rejectedCount = false;
-        try {
-            (void)projection::deviceFromProjection(invalidDevice);
-        } catch (const std::runtime_error&) {
-            rejectedCount = true;
-        }
-        require(rejectedCount, "projection accepted an excessive channel count");
-        StreamStatus streamProjection;
-        streamProjection.app = "rtp";
-        streamProjection.stream = "preview-stream";
-        streamProjection.schema = "rtsp";
-        streamProjection.online = true;
-        streamProjection.readerCount = 3;
-        service::message::StreamMessage encodedStream;
-        encodedStream.fields = projection::streamProjectionFields(streamProjection, 2, "owner-token");
-        const auto decodedStream = projection::streamFromProjection(encodedStream);
-        require(decodedStream.online && decodedStream.readerCount == 3 && decodedStream.stream == "preview-stream", "stream projection lost viewer or identity fields");
-        for (auto& field : encodedStream.fields) {
-            if (field.name == "reader_count") {
-                field.value = "12x";
-            }
-        }
-        require(projection::streamFromProjection(encodedStream).readerCount == 0, "stream projection accepted trailing garbage in viewer count");
+        const auto device = queuedDevice("camera-1", "Reported camera");
         DeviceRegistry registry;
-        registry.replace({ device });
+        registry.upsertRegistration(device.id, "127.0.0.1:5060");
+        registry.updateCatalog(device.id, { Channel{ .id = "channel-1", .name = "Reported channel" } });
+        registry.updateDeviceName(device.id, "Production camera");
+        registry.updateChannelName(device.id, "channel-1", "Gate camera");
         registry.updateCatalog(
             device.id,
             { Channel{ .id = "channel-1", .name = "Changed reported channel" } }
@@ -238,6 +233,9 @@ int main() {
         );
         const auto renamed = registry.findDevice(device.id);
         require(renamed && renamed->displayName() == "Renamed camera" && renamed->channels[0].displayName() == "Renamed channel", "custom names were not updated in the runtime registry");
+        registry.upsertRegistration(device.id, "127.0.0.1:5061");
+        const auto replaced = registry.findDevice(device.id);
+        require(replaced && replaced->customName.empty() && replaced->channels[0].customName.empty(), "replacement inherited edits from a displaced generation");
 
         std::vector<StreamStatus> projectedStreams;
         StreamRegistry streams([&projectedStreams](const StreamStatus& stream) {
@@ -251,6 +249,10 @@ int main() {
         require(projectedStreams[projectedStreams.size() - 2].readerCount == 2 && projectedStreams.back().readerCount == 1, "preview viewer count did not track concurrent viewers");
         streams.updateStreamChanged("rtp", "preview-stream", "rtsp", false, 99);
         require(!projectedStreams.back().online && projectedStreams.back().readerCount == 0, "stream deregistration retained an unsafe reader count");
+        streams.updateStreamChanged("rtp", "preview-stream", "rtmp", true, 0);
+        require(projectedStreams.back().readerCount == 1, "a schema going offline dropped the viewer count for another schema");
+        streams.closeStream("preview-stream");
+        require(!projectedStreams.back().online && projectedStreams.back().schema == "rtmp" && projectedStreams.back().readerCount == 0, "last viewer close left a schema online");
         std::cout << "GB28181 projector tests passed\n";
         return EXIT_SUCCESS;
     } catch (const std::exception& error) {

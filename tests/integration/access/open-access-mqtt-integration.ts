@@ -1,21 +1,14 @@
 import assert from 'node:assert/strict';
 import { openTelemetrySource, type TelemetrySource } from '../../fixtures/edge/telemetry.fixture';
-import {
-    apiBase,
-    databaseUrl,
-    publishFixtureEvent,
-    redisUrl,
-} from '../../fixtures/integration/architecture-fixture';
+import { apiBase, databaseUrl } from '../../fixtures/integration/architecture-fixture';
 import {
     ADMIN_USER_ID,
     ensureAuthSession,
     signAccessToken,
     until,
 } from '../../fixtures/integration/integration-helpers-fixture';
-import { sharedChannel } from '../../fixtures/redis/redis_channel.fixture';
 
 const db = new Bun.SQL(databaseUrl);
-const redis = new Bun.RedisClient(redisUrl);
 const admin = ADMIN_USER_ID;
 const user = crypto.randomUUID();
 const role = crypto.randomUUID();
@@ -41,9 +34,6 @@ let key = '',
     destination = '',
     webhook = '';
 const webhookBodies: Record<string, unknown>[] = [];
-const retrySchedule = 'iot:open-access:retry:schedule';
-const retryChannel = sharedChannel(redisUrl, 'open-access:retry:deadline');
-const retries = new Set<string>();
 let failingWebhook = '';
 const receiver = Bun.serve({
     hostname: '127.0.0.1',
@@ -191,85 +181,70 @@ async function request(
     assert.equal(response.status, status, `${path}: ${JSON.stringify(body)}`);
     return body.data;
 }
-const stream = 'iot:channel:open-access:event';
-function eventFields(event: string, eventId: string, deviceId: string = device) {
-    return [
-        'event_id',
-        eventId,
-        'message_id',
-        eventId,
-        'event_type',
-        event,
-        'device_id',
-        deviceId,
-        'device_code',
-        deviceId === peer ? 'D002' : 'D001',
-        'occurred_at_ms',
-        String(Date.now()),
-        'data_json',
-        JSON.stringify({
+function payload(deviceId = device) {
+    return JSON.stringify({
+        device_code: deviceId === peer ? 'D002' : 'D001',
+        data: {
             severity: 'critical',
+            alert: { id: crypto.randomUUID() },
             commandId: 'command-1',
             status: 'SUCCEEDED',
             elements: [],
             actualValues: [],
-        }),
-    ];
+        },
+    });
+}
+
+async function waitForPublication(eventId: string) {
+    await until(async () => {
+        const [row] = await db`SELECT published_at FROM outbox_event WHERE id=${eventId}`;
+        return !!row?.published_at;
+    }, 'delivery event was not acknowledged');
 }
 
 async function publish(event: string, eventId = crypto.randomUUID(), waitForAck = false) {
-    const streamId = await publishFixtureEvent(redis, stream, eventFields(event, eventId));
-    if (waitForAck) {
-        assert(typeof streamId === 'string');
-        await until(async () => {
-            const remaining = await redis.send('XRANGE', [stream, streamId, streamId]);
-            return Array.isArray(remaining) && remaining.length === 0;
-        }, 'delivery event was not acknowledged and removed');
-    }
+    const aggregate = event === 'device.data.reported' ? 'telemetry' : 'alert';
+    await db`INSERT INTO outbox_event(id,event_type,aggregate_type,aggregate_id,action,schema_version,payload)
+        VALUES(${eventId},${event},${aggregate},${device},'test',1,${payload()}::text::jsonb)`;
+    if (waitForAck) await waitForPublication(eventId);
     return eventId;
 }
 
-async function assertRetrySettled(event: string, id: string, target: string) {
-    const retry = `${event}:${id}:${target}`;
-    const progress = `iot:open-access:delivery-progress:${event}:${id}`;
-    await until(
-        async () => (await redis.send('HGET', [progress, target])) === '1',
-        `delivery ${retry} never settled after recovery`
+async function pendingRetry(id: string, target: string) {
+    return (
+        (
+            await db`SELECT 1 FROM open_delivery_progress WHERE event_id=${id} AND target_id=${target}
+        AND retry_at IS NOT NULL AND expires_at IS NOT NULL AND body IS NOT NULL`
+        ).length > 0
     );
-    assert.equal(await redis.send('ZSCORE', [retrySchedule, retry]), null);
-    assert.equal(await redis.send('EXISTS', [`iot:open-access:retry:entry:${retry}`]), 0);
+}
+
+async function assertRetrySettled(event: string, id: string, target: string) {
+    await until(
+        async () =>
+            (
+                await db`SELECT 1 FROM open_delivery_progress p JOIN open_access_log l ON l.target_id=p.target_id
+        WHERE p.event_id=${id} AND p.target_id=${target} AND p.retry_at IS NULL AND p.body IS NULL
+        AND l.status='success' AND l.request_payload->>'deliveryId'=${id} AND l.event_type=${event}`
+            ).length > 0,
+        `delivery ${event}:${id}:${target} never settled after recovery`
+    );
 }
 
 async function publishOrderedPair() {
     const alert = crypto.randomUUID();
     const command = crypto.randomUUID();
     const other = crypto.randomUUID();
-    const first = eventFields('device.alert.triggered', alert);
-    const concurrent = eventFields('device.alert.triggered', other, peer);
-    const second = eventFields('device.command.updated', command);
-    const retry = `device.alert.triggered:${alert}:${webhook}`;
-    retries.add(retry);
     failingWebhook = alert;
-    // One worker receives two device heads and a same-device successor. The
-    // second head has already completed HTTP, but still needs its MQTT copy.
-    await redis.send('EVAL', [
-        `redis.call('HSET', KEYS[3], ARGV[1], '1')
-         redis.call('EXPIRE', KEYS[3], 60)
-         local width = tonumber(ARGV[2])
-         for offset = 3, #ARGV, width do
-           local id = redis.call('XADD', KEYS[1], '*', unpack(ARGV, offset, offset + width - 1))
-           redis.call('PUBLISH', KEYS[2], id)
-         end`,
-        '3',
-        stream,
-        sharedChannel(redisUrl, `consumer:input:${stream}`),
-        `iot:open-access:delivery-progress:device.alert.triggered:${other}`,
-        webhook,
-        String(first.length),
-        ...first,
-        ...concurrent,
-        ...second,
-    ]);
+    // Two device heads and a same-device successor. The peer already completed HTTP.
+    await db.begin(async (tx) => {
+        await tx`INSERT INTO outbox_event(id,event_type,aggregate_type,aggregate_id,action,schema_version,payload,occurred_at)
+            VALUES(${alert},'device.alert.triggered','alert',${device},'active',1,${payload()}::text::jsonb,now()),
+                  (${other},'device.alert.triggered','alert',${peer},'active',1,${payload(peer)}::text::jsonb,now()),
+                  (${command},'device.command.updated','command',${device},'updated',2,${payload()}::text::jsonb,now()+interval '1 millisecond')`;
+        await tx`INSERT INTO open_delivery_progress(event_id,target_id,access_key_id,kind,attempts)
+            VALUES(${other},${webhook},${key},'webhook',1)`;
+    });
     await until(
         () =>
             webhookBodies.some((body) => body.deliveryId === command) &&
@@ -280,10 +255,18 @@ async function publishOrderedPair() {
         (body) => body.deliveryId === alert || body.deliveryId === command
     );
     assert.deepEqual([...new Set(attempts.map((body) => body.deliveryId))], [alert, command]);
-    assert.notEqual(await redis.send('ZSCORE', [retrySchedule, retry]), null);
+    assert(await pendingRetry(alert, webhook));
     failingWebhook = '';
     await assertRetrySettled('device.alert.triggered', alert, webhook);
-    await assertRetrySettled('device.alert.triggered', other, destination);
+    await waitForPublication(other);
+    const peerLogs = await db`SELECT status FROM open_access_log
+         WHERE target_id=${destination} AND request_payload->>'deliveryId'=${other}
+             AND event_type='device.alert.triggered'`;
+    assert.deepEqual(
+        peerLogs.map((row) => row.status),
+        ['success']
+    );
+    assert(!(await pendingRetry(other, destination)));
     assert(
         !webhookBodies.some((body) => body.deliveryId === other),
         'peer replayed completed HTTP'
@@ -309,78 +292,31 @@ async function publishOrderedPair() {
     return { alert, command };
 }
 
-// Recreate only the durable state left by a departed claimant: there is no
-// source stream message or local retry timer to drive this delivery.
+// Recreate a published event with an outstanding target, without an in-memory timer.
 async function recoverAbandonedRetry(reconnect: boolean) {
     const event = 'device.alert.triggered';
     const deliveryId = crypto.randomUUID();
-    const retry = `${event}:${deliveryId}:${webhook}`;
-    retries.add(retry);
-    const entry = `iot:open-access:retry:entry:${retry}`;
-    const progress = `iot:open-access:delivery-progress:${event}:${deliveryId}`;
     const time = new Date().toISOString();
     const body = { event, time, deliveryId, data: { device: { id: device } } };
-    await redis.send('HSET', [
-        entry,
-        'target_id',
-        webhook,
-        'target_kind',
-        'webhook',
-        'access_key_id',
-        key,
-        'attempts',
-        '1',
-        'event_id',
-        deliveryId,
-        'event_type',
-        event,
-        'device_id',
-        device,
-        'device_code',
-        'D001',
-        'occurred_at',
-        time,
-        'body',
-        JSON.stringify(body),
-        'claim_token',
-        crypto.randomUUID(),
-    ]);
-    await redis.send('EXPIRE', [entry, '60']);
-    const deadline = String(Date.now() + 400);
-    await redis.send('ZADD', [retrySchedule, deadline, retry]);
+    await db.begin(async (tx) => {
+        await tx`INSERT INTO outbox_event(id,event_type,aggregate_type,aggregate_id,action,schema_version,payload,published_at)
+            VALUES(${deliveryId},${event},'alert',${device},'active',1,${payload()}::text::jsonb,now())`;
+        await tx`INSERT INTO open_delivery_progress(event_id,target_id,access_key_id,kind,attempts,retry_at,expires_at,body)
+            VALUES(${deliveryId},${webhook},${key},'webhook',1,now()+interval '400 milliseconds',now()+interval '1 minute',${JSON.stringify(body)})`;
+        if (!reconnect) await tx`SELECT pg_notify('iot_changed','outbox')`;
+    });
     if (reconnect) {
-        // Lost notification. Only interrupt subscribers in this disposable logical DB.
-        const database = Number(new URL(redisUrl).pathname.slice(1));
-        const clients = String(await redis.send('CLIENT', ['LIST', 'TYPE', 'PUBSUB']));
-        let disconnected = 0;
-        for (const line of clients.split('\n')) {
-            if (!line.includes(` db=${database} `)) continue;
-            const id = /(?:^| )id=(\d+)(?: |$)/.exec(line)?.[1];
-            assert(id);
-            disconnected += Number(await redis.send('CLIENT', ['KILL', 'ID', id]));
-        }
-        assert(disconnected >= 2, 'expected multiple fixture subscribers to reconnect');
-    } else {
-        assert(
-            Number(await redis.send('PUBLISH', [retryChannel, deadline])) >= 2,
-            'all Service Workers must observe changes to the shared retry deadline'
-        );
+        // Commit before interrupting LISTEN so even an immediate reconnect sees the durable state.
+        const [row] =
+            await db`SELECT pg_terminate_backend(pid, 3000) AS stopped FROM pg_stat_activity
+            WHERE datname=current_database() AND usename=current_user AND application_name='iot-outbox-listener'`;
+        assert.equal(row?.stopped, true);
     }
-    try {
-        await until(
-            async () => (await redis.send('HGET', [progress, webhook])) === '1',
-            `abandoned delivery not recovered on ${reconnect ? 'reconnect' : 'deadline notice'}`,
-            10000
-        );
-        assert.deepEqual(
-            webhookBodies.filter((row) => row.deliveryId === deliveryId),
-            [body]
-        );
-        assert.equal(await redis.send('ZSCORE', [retrySchedule, retry]), null);
-        assert.equal(await redis.send('EXISTS', [entry]), 0);
-    } finally {
-        await redis.send('DEL', [progress]);
-    }
+    await assertRetrySettled(event, deliveryId, webhook);
+    assert.deepEqual(
+        webhookBodies.filter((row) => row.deliveryId === deliveryId),
+        [body]
+    );
 }
 try {
     subscriber = await Bun.connect({
@@ -672,10 +608,8 @@ try {
         password: 'wrong-password',
     });
     const retry = crypto.randomUUID();
-    const mqttRetry = `device.data.reported:${retry}:${destination}`;
-    retries.add(mqttRetry);
     await publish('device.data.reported', retry, true);
-    assert.notEqual(await redis.send('ZSCORE', [retrySchedule, mqttRetry]), null);
+    assert(await pendingRetry(retry, destination));
     await until(
         async () =>
             (
@@ -773,34 +707,12 @@ try {
         { errno: '23503' },
         'an MQTT log cannot reference a webhook resource'
     );
-    // A replayed log ID cannot roll a recovered target back to a failure.
+    // Recovery after result commit but before the parent ACK must not replay a target.
     const previous = (await request('GET', mqttUrl))[0];
-    const resultStream = 'iot:channel:open-access:delivery-result';
-    const replay = await publishFixtureEvent(
-        redis,
-        resultStream,
-        Object.entries({
-            log_id: logs.list[0].id,
-            access_key_id: key,
-            target_id: destination,
-            target_kind: 'mqtt',
-            event_type: 'device.data.reported',
-            status: 'failed',
-            target: config.brokerUrl,
-            http_status: '0',
-            device_id: device,
-            device_code: 'D001',
-            message: 'duplicate result',
-            request_payload: '{}',
-            response_payload: '{}',
-            completed_at_ms: String(Date.now() + 60000),
-        }).flat()
-    );
-    assert(typeof replay === 'string');
-    await until(async () => {
-        const remaining = await redis.send('XRANGE', [resultStream, replay, replay]);
-        return Array.isArray(remaining) && remaining.length === 0;
-    }, 'duplicate delivery result was not acknowledged');
+    await db`UPDATE outbox_event SET published_at=NULL WHERE id=${retry}`;
+    await waitForPublication(retry);
+    assert.equal(messages.filter((row) => row.body.deliveryId === retry).length, 1);
+    assert.equal(webhookBodies.filter((body) => body.deliveryId === retry).length, 1);
     assert.deepEqual((await request('GET', mqttUrl))[0], previous);
     const storedPassword = async () =>
         (
@@ -835,12 +747,10 @@ try {
     // catalog. The due retry must see the committed state even without a wake.
     for (const revoke of ['binding', 'scope']) {
         const id = crypto.randomUUID();
-        const retryId = `device.alert.triggered:${id}:${webhook}`;
-        retries.add(retryId);
         failingWebhook = id;
         await publish('device.alert.triggered', id, true);
         await until(
-            async () => (await redis.send('ZSCORE', [retrySchedule, retryId])) !== null,
+            () => pendingRetry(id, webhook),
             'failed webhook was acknowledged without durable retry'
         );
         if (revoke === 'binding') {
@@ -852,7 +762,7 @@ try {
         assert(delivered >= 1);
         failingWebhook = '';
         await until(
-            async () => (await redis.send('ZSCORE', [retrySchedule, retryId])) === null,
+            async () => !(await pendingRetry(id, webhook)),
             `pending webhook retained after ${revoke} revocation`,
             10000
         );
@@ -861,7 +771,9 @@ try {
             delivered,
             `webhook retried with revoked ${revoke}`
         );
-        assert.equal(await redis.send('EXISTS', [`iot:open-access:retry:entry:${retryId}`]), 0);
+        const [retired] = await db`SELECT retry_at, expires_at, body FROM open_delivery_progress
+            WHERE event_id=${id} AND target_id=${webhook}`;
+        assert.deepEqual(retired, { retry_at: null, expires_at: null, body: null });
         if (revoke === 'binding') {
             await request('PUT', `/v1/open-access/keys/${key}`, { deviceIds: [device] });
         }
@@ -885,10 +797,8 @@ try {
     subscriber?.end();
     receiver.stop(true);
     gate.stop(true);
-    for (const id of retries) {
-        await redis.send('ZREM', [retrySchedule, id]);
-        await redis.send('DEL', [`iot:open-access:retry:entry:${id}`]);
-    }
+    await db`DELETE FROM outbox_event WHERE aggregate_id IN (${device},${peer})
+        AND aggregate_type IN ('telemetry','command','alert')`;
     if (key) await db`DELETE FROM open_access_log WHERE access_key_id=${key}`;
     // Soft-delete like the API: late access audits and delivery results still
     // reference these rows, and a missing row would fail their persistence.
@@ -904,6 +814,5 @@ try {
     await db`DELETE FROM sys_user_role WHERE user_id=${user}`;
     await db`DELETE FROM sys_role WHERE id=${role}`;
     await db`DELETE FROM sys_user WHERE id=${user}`;
-    redis.close();
     await db.close();
 }

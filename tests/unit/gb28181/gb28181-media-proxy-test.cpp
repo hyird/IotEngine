@@ -188,8 +188,7 @@ void verifyTargets() {
     require(MediaProxyService::rewriteHlsPlaylist("#EXTM3U\nsegment.ts\n", "") == "#EXTM3U\nsegment.ts\n", "HLS proxy rewrote a playlist without a play token");
 }
 
-// The production controller first checks the Collector-published media state
-// in Redis; this test drives the forwarding service against a local origin.
+// Drive forwarding against a local origin independently of SDK readiness.
 class TestMediaProxyController final {
   public:
     RUVIA_CONTROLLER_GROUP("/media")

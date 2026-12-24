@@ -14,19 +14,19 @@
 
 namespace service::common {
 
-// 订阅归 SSE 连接所有。全量替换授权集合，增量只调整本次复查的设备。
+// 订阅归读者所有。可按需加入设备，或替换全量/本次复查的可见集合。
 struct LiveSubscription {
     virtual ~LiveSubscription() = default;
+    virtual void include(std::span<const std::string_view> visible) = 0;
     virtual void updateVisible(std::span<const std::string_view> visible, const std::vector<std::string>* checked = nullptr) = 0;
 };
 
 struct TelemetryPort final {
-    ruvia::task<void> (*eraseDevice)(ruvia::context&, std::string_view){};
     ruvia::task<message::telemetry::LiveBatch> (*readLive)(ruvia::context&, std::span<const std::string_view>){};
     std::unique_ptr<LiveSubscription> (*subscribe)(ruvia::context&){};
 
     [[nodiscard]] explicit operator bool() const noexcept {
-        return eraseDevice && readLive && subscribe;
+        return readLive && subscribe;
     }
 };
 

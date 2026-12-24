@@ -95,7 +95,7 @@ void testBrokerReconnect() {
             }
         }
     };
-    TcpTransport tcp(uuid, io, scheduler.borrowTcpDeadlines(), 1, 3, [&](ProtocolConnectionInfo info) {
+    TcpTransport tcp(uuid, io, scheduler.borrowTcpDeadlines(), 0, 1, [&](ProtocolConnectionInfo info) {
         connections.insert(info.connectionId);
         apply(engine.connected(std::move(info)));
     },

@@ -5,9 +5,11 @@
 #include <ruvia/context.h>
 #include <ruvia/stop_token.h>
 #include <ruvia/web_worker.h>
+#include <ruvia/worker_capability.h>
 
 #include "service/assembly/workers.h"
 #include "service/common/access/access.port.h"
+#include "service/common/collector/collector.port.h"
 #include "service/common/command/command.port.h"
 #include "service/common/edge/operations.port.h"
 #include "service/common/edge/snapshot.port.h"
@@ -20,7 +22,10 @@
 #include "service/common/types/uuid.h"
 #include "service/common/vpn/vpn.port.h"
 #include "service/common/worker/identity.h"
+#include "service/features/collector/collector.processor.h"
+#include "service/features/collector/command/inbox.h"
 #include "service/features/collector/mqtt/mqtt.protocol.h"
+#include "service/features/collector/state/state.processor.h"
 #include "service/features/command/submission/command_submitter.h"
 #include "service/features/derived/derived.protocol.h"
 #include "service/features/edge/config_snapshot/config_snapshot.processor.h"
@@ -32,9 +37,11 @@
 #include "service/features/edge/session/session.processor.h"
 #include "service/features/edge/terminal/terminal.processor.h"
 #include "service/features/gb28181/control/control_port.h"
+#include "service/features/gb28181/directory.h"
 #include "service/features/ingest/ingest.processor.h"
 #include "service/features/live/session/session.processor.h"
 #include "service/features/messaging/outbox/outbox.processor.h"
+#include "service/features/open_access/access_audit.h"
 #include "service/features/open_access/access_control.h"
 #include "service/features/telemetry/frame/frame.processor.h"
 #include "service/features/telemetry/latest/latest.processor.h"
@@ -45,7 +52,18 @@
 
 namespace service::assembly {
 
-void installWorkerState(ruvia::application& app, const config::ProcessConfig& process, const edge::config::Config& edgeConfig) {
+WorkerLinks::WorkerLinks(std::size_t count, bool enableGb)
+    : routes(std::make_shared<collector::Directory>(count)),
+      snapshots(std::make_shared<collector::SnapshotStore>(count)),
+      commands(std::make_shared<collector::Commands>(count)),
+      gb(std::make_shared<gb28181::Directory>(enableGb)) {}
+
+void installWorkerState(ruvia::application& app, const config::ProcessConfig& process, const edge::config::Config& edgeConfig, const WorkerLinks& links) {
+    ruvia::update_worker_capabilities(app, [](ruvia::worker_capability_catalog& catalog) {
+        catalog.provide<DeviceLoop>([](const ruvia::worker_capability_context& context) {
+            return std::make_unique<DeviceLoop>(context.loop_);
+        });
+    });
     app.use_worker_state<ruvia::web_worker_ref>()
         .use_worker_state<std::optional<service::common::WorkerIdentity>>()
         .use_worker_state<std::shared_ptr<service::common::LivePort>>()
@@ -56,10 +74,35 @@ void installWorkerState(ruvia::application& app, const config::ProcessConfig& pr
         .use_worker_state<std::shared_ptr<service::vpn::VpnHubProcessor>>()
         .use_worker_state<service::common::DerivedPointPort>(&service::derived::pointPort)
         .use_worker_state<service::common::MqttReportPort>(&service::collector::mqtt::reportPort)
-        .use_worker_state<std::shared_ptr<const service::telemetry::Router>>()
+        .use_worker_state<telemetry::Buffer>()
+        .use_worker_state<std::shared_ptr<telemetry::WriteDirectory>>([directory = std::make_shared<telemetry::WriteDirectory>()] {
+            return directory;
+        })
         .use_worker_state<service::telemetry::LayoutCache>()
         .use_worker_state<service::telemetry::latest::LiveView>()
         .use_worker_state<service::common::TelemetryPort>(&service::telemetry::latest::projectionPort)
+        .use_worker_state<std::shared_ptr<collector::SnapshotStore>>([store = links.snapshots] {
+            return store;
+        })
+        .use_worker_state<std::shared_ptr<collector::Commands>>([commands = links.commands] {
+            return commands;
+        })
+        .use_worker_state<std::shared_ptr<gb28181::Directory>>([directory = links.gb] {
+            return directory;
+        })
+        .use_worker_state<std::shared_ptr<edge::SessionDirectory>>([directory = std::make_shared<edge::SessionDirectory>()] {
+            return directory;
+        })
+        .use_worker_state<common::CollectorPort>([routes = links.routes, snapshots = links.snapshots] {
+            auto port = routes->port();
+            port.realtimeDevice = [snapshots](std::string_view id) {
+                return snapshots->realtimeDevice(id);
+            };
+            return port;
+        })
+        .use_worker_state<access::AccessWorker>([allow = process.allowPrivateOutbound] {
+            return access::AccessWorker{ .allowPrivateOutbound = allow };
+        })
         .use_worker_state<service::common::AccessControlPort>(&service::access::controlPort)
         .use_worker_state<service::common::CommandDispatchPort>(&service::command::dispatchPort)
         .use_worker_state<service::common::EdgeSnapshotPort>(&service::edge::snapshotPort)

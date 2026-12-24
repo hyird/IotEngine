@@ -2,53 +2,47 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <span>
+#include <functional>
+#include <memory>
 #include <string>
 #include <string_view>
-#include <tuple>
-#include <vector>
+#include <utility>
 
-#include <ruvia/redis_executor.h>
-#include <ruvia/task.h>
+#include <ruvia/worker_ref.h>
 
-#include "service/common/messaging/redis_scope.h"
-#include "service/features/collector/collector.types.h"
-#include "service/features/collector/state/state.entity.h"
+#include "service/common/collector/collector.port.h"
+#include "service/features/collector/tcp/tcp.types.h"
 
 namespace service::collector {
 
-// 仅当前进程内的旧连接需要通知关闭。
-struct DeviceRouteOwner final {
-    std::string workerId;
-    std::string connectionId;
-};
-
-enum class LinkWrite { Publish,
-                       Retain };
-
-class CollectorStateProcessor final {
+// 每个进程一份。注册和注销均在所属 Worker 上执行；端口不借用 Worker 生命周期。
+class Directory final {
   public:
-    static ruvia::task<DeviceRouteOwner> bindRoute(const ruvia::redis_executor& redis, const message::RedisChannelScope& scope, const ProtocolAction& action, std::uint64_t sessionEpoch, std::size_t workerIndex, std::string_view workerInstanceId, std::string linkId, std::string_view instanceId);
+    using Close = std::function<void(std::string_view)>;
+    using Notify = std::function<void(std::string_view, std::string_view)>;
 
-    static ruvia::task<void> markDeviceOffline(const ruvia::redis_executor& redis, const message::RedisChannelScope& scope, std::string_view deviceId, std::string_view connectionId, std::uint64_t sessionEpoch, std::size_t workerIndex, std::string_view workerInstanceId, std::string_view instanceId);
+    explicit Directory(std::size_t count);
+    Directory(const Directory&) = delete;
+    Directory& operator=(const Directory&) = delete;
 
-    static ruvia::task<void> writeLinkSnapshots(const ruvia::redis_executor& redis, std::span<const CollectorLinkRecord> records, std::string_view workerInstanceId, LinkWrite mode);
+    [[nodiscard]] common::CollectorPort port() const;
 
-    static ruvia::task<void> publishWorker(const ruvia::redis_executor& redis, std::size_t workerIndex, std::string_view workerInstanceId, std::string_view version, std::string_view instanceId);
+    void setNotify(Notify notify) { notify_ = std::move(notify); }
 
-    static ruvia::task<void> renewWorkerSnapshot(const ruvia::redis_executor& redis, std::size_t workerIndex, std::string_view workerInstanceId, std::string_view version, std::string_view instanceId);
+    void registerWorker(std::size_t index, ruvia::worker_ref worker, Close close);
+    void unregisterWorker(std::size_t index);
+    void update(LinkState state);
+    void eraseLink(std::size_t index, std::string_view linkId);
 
-    static ruvia::task<std::vector<bool>> renewRoutesBatch(
-        const ruvia::redis_executor& redis,
-        const std::vector<std::tuple<std::string, std::string, std::uint64_t>>& items,
-        std::size_t workerIndex,
-        std::string_view workerInstanceId,
-        std::string_view instanceId
-    );
+  private:
+    friend class RouteRegistry;
+    bool bind(const std::string& deviceId, std::size_t index, const std::string& connectionId, std::uint64_t epoch);
+    void offline(std::string_view deviceId, std::size_t index, std::string_view connectionId, std::uint64_t epoch);
+    void closed(std::size_t index, std::string_view connectionId);
 
-    static ruvia::task<void> eraseWorker(const ruvia::redis_executor& redis, std::size_t index, std::string_view workerInstanceId, std::string_view instanceId);
-
-    static ruvia::task<void> eraseLink(const ruvia::redis_executor& redis, std::string_view id, std::size_t index, std::string_view workerInstanceId, std::string_view instanceId);
+    struct State;
+    std::shared_ptr<State> state_;
+    Notify notify_;
 };
 
 } // namespace service::collector

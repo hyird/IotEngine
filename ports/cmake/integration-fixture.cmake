@@ -110,8 +110,7 @@ function(fixture_write_configuration)
         "REDIS_DATABASE=${REDIS_DATABASE}"
         "HOST=127.0.0.1"
         "PORT=${API_PORT}"
-        "SERVICE_WORKERS=2"
-        "COLLECTOR_WORKERS=1"
+        "WORKERS=2"
         "GB28181_ENABLED=false"
         "VPN_HUB_ENABLED=false"
         "EDGE_PLATFORM_ID=${fixture_platform_id}"
@@ -125,7 +124,6 @@ function(fixture_write_configuration)
     endif()
     if(GB28181)
         list(APPEND values
-            "COLLECTOR_WORKERS=2"
             "GB28181_ENABLED=true"
             "GB28181_SIP_DOMAIN=3402000000"
             "GB28181_SIP_ID=34020000002000000001"

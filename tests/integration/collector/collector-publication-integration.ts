@@ -41,13 +41,17 @@ async function createProtocol(protocol: string, config: unknown): Promise<string
     return (await db`SELECT id FROM protocol_config WHERE name=${name}`)[0].id;
 }
 
-async function createLink(protocol: string, endpoint: unknown): Promise<string> {
+async function createLink(
+    protocol: string,
+    endpoint: unknown,
+    status = 'enabled'
+): Promise<string> {
     const name = `${tag}-${protocol}`;
     await request('POST', '/v1/links', {
         name,
         protocol,
         execution: 'collector',
-        status: 'enabled',
+        status,
         endpoint,
     });
     return (await db`SELECT id FROM link WHERE name=${name}`)[0].id;
@@ -219,7 +223,7 @@ async function connectStation(port: number) {
         }
         station = candidate;
         candidate.on('error', () => {});
-        candidate.on('data', (data) => {
+        candidate.on('data', (data: Buffer) => {
             stationReplies = Buffer.concat([stationReplies, data]);
         });
         return true;
@@ -302,13 +306,17 @@ try {
             },
         ],
     });
-    const stationLink = await createLink('SL651', {
-        transport: 'tcp',
-        mode: 'TCP Server',
-        ip: '0.0.0.0',
-        port: stationPort,
-        targets: [],
-    });
+    const stationLink = await createLink(
+        'SL651',
+        {
+            transport: 'tcp',
+            mode: 'TCP Server',
+            ip: '0.0.0.0',
+            port: stationPort,
+            targets: [],
+        },
+        'disabled'
+    );
     const stationDevice = await createDevice('station', {
         device_code: '0000000001',
         link_id: stationLink,
@@ -415,21 +423,8 @@ try {
 
     await request('PUT', `/v1/devices/${stationDevice}/debug`, { enabled: true });
     await request('PUT', `/v1/links/${stationLink}/debug`, { enabled: true });
-    // 测站上报只发送一次，须等所有采集 Worker 应用了打开两个调试开关的配置。
-    await until(async () => {
-        const version = await redis.get('iot:config:runtime:active-version');
-        if (!version) return false;
-        const snapshot = `iot:config:runtime:${version}`;
-        for (const key of [`device:${stationDevice}`, `link:${stationLink}`])
-            if ((await redis.send('HGET', [`${snapshot}:${key}`, 'debug_enabled'])) !== '1')
-                return false;
-        const collectors = (await redis.send('KEYS', ['iot:runtime:collector:*'])) as string[];
-        const applied = await Promise.all(
-            collectors.map((key) => redis.send('HGET', [key, 'version']))
-        );
-        return collectors.length > 0 && applied.every((value) => value === version);
-    }, 'collectors did not apply the debug switches');
-
+    // 最后才允许监听。TCP 连通即证明该采集端已读到两个调试开关提交后的配置。
+    await db`UPDATE link SET status='enabled' WHERE id=${stationLink}`;
     await connectStation(stationPort);
     station?.write(stationFrame(1));
     await until(() => stationAcknowledgements().length === 1, 'first report was not acknowledged');

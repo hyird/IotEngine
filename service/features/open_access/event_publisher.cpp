@@ -34,7 +34,7 @@ std::optional<message::access::ReportedImage> reportedImage(const message::telem
 
 } // namespace
 
-void ReportBatch::add(const message::telemetry::Frame& frame, std::string_view deviceCode) {
+ruvia::uuid ReportBatch::add(const message::telemetry::Frame& frame, std::string_view deviceCode) {
     Payload payload;
     payload.set<"device_code">(deviceCode);
     auto image = reportedImage(frame);
@@ -42,8 +42,9 @@ void ReportBatch::add(const message::telemetry::Frame& frame, std::string_view d
         payload.set<"data">(std::move(*image));
     }
     // 采集 ID 来自设备，不能直接用作全局 Outbox 主键。重投同一设备的同一采集仍使用同一事件 ID。
-    const auto id = telemetry::contentId(frame.deviceId + ':' + frame.id);
-    rows_.emplace_back().set<"id">(ruvia::uuid{ id }).set<"device">(frame.deviceId).set<"event">(image ? "device.image.reported" : "device.data.reported").set<"at">(frame.at).set<"payload">(ruvia::json_value(payload));
+    const ruvia::uuid id{ telemetry::contentId(frame.deviceId + ':' + frame.id) };
+    rows_.emplace_back().set<"id">(id).set<"device">(frame.deviceId).set<"event">(image ? "device.image.reported" : "device.data.reported").set<"at">(frame.at).set<"payload">(ruvia::json_value(payload));
+    return id;
 }
 
 void ReportBatch::append(ruvia::db_executor database, ruvia::db_pipeline& pipeline) const {

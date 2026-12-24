@@ -15,7 +15,7 @@ import {
 
 // Run through the disposable CTest fixture, just like industrial-edge-integration.
 // Local TCP peers and a captured edge WebSocket exercise the real HTTP model
-// service, SQL loader, Redis publication and Collector without physical firmware.
+// service, SQL loader, public point catalog and Collector without physical firmware.
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
 const admin = ADMIN_USER_ID;
@@ -25,7 +25,6 @@ const node = crypto.randomUUID();
 const protocols = ['SL651', 'Modbus', 'S7', 'MC', 'FINS', 'DLT645', 'MQTT'] as const;
 type Protocol = (typeof protocols)[number];
 type Json = Record<string, any>;
-type Hash = Record<string, string>;
 type Wire = Map<number, bigint | Buffer>;
 const protocolNumber: Partial<Record<Protocol, number>> = {
     SL651: 1,
@@ -141,10 +140,13 @@ const fixtures: Fixture[] = [];
 const modelIds: string[] = [];
 const linkIds: string[] = [];
 const deviceIds: string[] = [];
-// The Collector may attempt connections, but a local rejecting endpoint keeps
-// this projection-only test independent of installed hardware and fixed ports.
-const endpoint = net.createServer((socket) => socket.destroy());
-let endpointListening = false;
+interface CollectorPeer {
+    port: number;
+    readonly disconnected: boolean;
+    stop(): void;
+    verify(): Promise<void>;
+}
+const peers = new Map<Fixture, CollectorPeer>();
 let socket: WebSocket | undefined;
 let stream: SnapshotSubscription | undefined;
 let publicKey: { id: string; accessKey: string } | undefined;
@@ -431,245 +433,161 @@ function configuration(protocol: Protocol, explicit: boolean) {
 }
 function elements(
     fixture: Fixture
-): { point: Json; key: string; functionCode?: string; direction?: string; response: boolean }[] {
+): { point: Json; functionCode?: string; direction?: string; response: boolean }[] {
     const { protocol, config } = fixture;
     if (protocol === 'SL651')
         return config.funcs.flatMap((fn: Json) => [
             ...fn.elements.map((point: Json) => ({
                 point,
-                key: `element:${point.id}`,
                 functionCode: fn.funcCode,
                 direction: fn.dir,
                 response: false,
             })),
             ...(fn.responseElements ?? []).map((point: Json) => ({
                 point,
-                key: `response:${point.id}`,
                 functionCode: fn.funcCode,
                 direction: fn.dir,
                 response: true,
             })),
         ]);
     return config[protocol === 'Modbus' ? 'registers' : protocol === 'S7' ? 'areas' : 'points'].map(
-        (point: Json) => ({ point, key: `element:${point.id}`, response: false })
+        (point: Json) => ({ point, response: false })
     );
 }
-async function hash(key: string): Promise<Hash> {
-    return (await redis.send('HGETALL', [key])) as Hash;
-}
-async function list(key: string): Promise<string[]> {
-    return (await redis.send('LRANGE', [key, '0', '-1'])) as string[];
-}
-const elementFields = [
-    'config_key',
-    'id',
-    'name',
-    'unit',
-    'data_type',
-    'byte_order',
-    'register_type',
-    'mqtt_field',
-    'address',
-    'quantity',
-    'decimals',
-    'writable',
-    'area',
-    'db_number',
-    'start',
-    'start_bit',
-    'size',
-    'function_code',
-    'direction',
-    'guide_hex',
-    'position_mode',
-    'byte_offset',
-    'encoding',
-    'length',
-    'digits',
-    'response_element',
-];
-async function elementHash(key: string, ordinal: number): Promise<Hash> {
-    const values = (await redis.send('HMGET', [
-        key,
-        ...elementFields.map((name) => `${ordinal}:${name}`),
-    ])) as (string | null)[];
-    assert(
-        values.every((value) => value !== null),
-        `${key}: missing source occurrence ${ordinal}`
-    );
-    return Object.fromEntries(elementFields.map((name, index) => [name, values[index]!]));
-}
-const prefix = (version: string) => `iot:config:runtime:${version}`;
-const deviceKey = (version: string, id: string) => `${prefix(version)}:device:${id}`;
 
-async function waitForCollector(present: (fixture: Fixture) => boolean) {
-    let version = '';
-    await until(async () => {
-        version = (await redis.get('iot:config:runtime:active-version')) ?? '';
-        if (!version) return false;
-        for (const fixture of fixtures) {
-            const row = await hash(deviceKey(version, fixture.collector));
-            if (present(fixture)) {
-                if (
-                    row.model_id !== fixture.model ||
-                    row.read_interval !== String(fixture.config.readInterval ?? 300)
-                )
-                    return false;
-                if (
-                    !row.calculation_config ||
-                    JSON.stringify(JSON.parse(row.calculation_config)) !==
-                        JSON.stringify(
-                            (
-                                await db`SELECT config FROM protocol_config WHERE id=${fixture.model}`
-                            )[0].config
-                        )
-                )
-                    return false;
-            } else if (Object.keys(row).length) return false;
-        }
-        const workers = (await redis.send('KEYS', ['iot:runtime:collector:*'])) as string[];
-        return (
-            workers.length > 0 &&
-            (await Promise.all(workers.map((key) => redis.send('HGET', [key, 'version'])))).every(
-                (value) => value === version
-            )
-        );
-    }, 'Collector workers did not apply the complete expected device model snapshot');
-    return version;
-}
-async function assertCollector(version: string, present: (fixture: Fixture) => boolean) {
-    const expectedDevices = fixtures
-        .filter(present)
-        .sort(
-            (a, b) =>
-                a.collectorLink.localeCompare(b.collectorLink) ||
-                a.collector.localeCompare(b.collector)
-        )
-        .map(({ collector, collectorLink, protocol, target }) =>
-            protocol === 'SL651' ? [collector, '', ''] : [collector, collectorLink, target]
-        );
-    const directory = await list(`${prefix(version)}:devices`);
-    assert.equal(directory.length % 3, 0, 'incomplete Collector binding');
-    const actualDevices: string[][] = [];
-    for (let i = 0; i < directory.length; i += 3) {
-        if (deviceIds.includes(directory[i])) actualDevices.push(directory.slice(i, i + 3));
-    }
-    assert.deepEqual(
-        actualDevices,
-        expectedDevices,
-        'Collector bindings must follow link_id,id and identify the active connection target'
-    );
-    for (const fixture of fixtures) {
-        const key = deviceKey(version, fixture.collector);
-        if (!present(fixture)) {
-            assert.equal(
-                Number(await redis.send('EXISTS', [key, `${key}:elements`])),
-                0,
-                `${fixture.protocol}: disabled Collector device survived`
-            );
-            continue;
-        }
-        const row = await hash(key);
-        assert.equal(row.protocol, fixture.protocol);
-        assert.equal(row.timezone, fixture.explicit ? '+00:00' : '+08:00');
-        assert.equal(row.online_timeout, fixture.explicit ? '123' : '300');
-        assert.equal(row.heartbeat_mode, 'OFF');
-        assert.equal(row.heartbeat_hex, '');
-        assert.equal(row.registration_mode, 'OFF');
-        assert.equal(row.registration_hex, '');
-        assert.equal(row.link_id, fixture.collectorLink);
-        assert.equal(row.model_id, fixture.model);
-        assert.equal(
-            row.command_fast_read_duration,
-            String(fixture.config.commandFastReadDuration ?? 60)
-        );
-        assert.equal(
-            row.command_fast_read_interval,
-            String(fixture.config.commandFastReadInterval ?? 1)
-        );
-        assert.equal(
-            row.storage_interval_seconds,
-            String(fixture.config.storageIntervalSeconds ?? 0)
-        );
-        assert.deepEqual(
-            JSON.parse(row.calculation_config),
-            fixture.config,
-            'runtime config text must remain original JSON'
-        );
-        const expected = elements(fixture);
-        assert.deepEqual(
-            await list(`${key}:elements`),
-            expected.map((value) => value.key),
-            `${fixture.protocol}: Collector reordered the source array or collapsed a response ID`
-        );
-        for (const [ordinal, element] of expected.entries()) {
-            const value = await elementHash(`${key}:element:${element.key}`, ordinal),
-                point = element.point;
-            assert.equal(value.id, point.id);
-            assert.equal(value.config_key, element.key);
-            assert.equal(value.name, point.name);
-            assert.equal(value.unit, point.unit);
-            if (fixture.protocol === 'MQTT') {
-                assert.equal(value.mqtt_field, point.field);
-                assert.equal(value.data_type, point.dataType);
-                assert.equal(value.size, '65535');
-            } else if (fixture.protocol === 'SL651') {
-                assert.equal(value.function_code, element.functionCode);
-                assert.equal(value.direction, element.direction);
-                assert.equal(value.response_element, element.response ? '1' : '0');
-                assert.equal(
-                    value.writable,
-                    element.direction === 'DOWN' && !element.response ? '1' : '0'
-                );
-                assert.equal(value.encoding, point.encode);
-                assert.equal(
-                    value.guide_hex,
-                    point.positionMode === 'OFFSET' ? '' : point.position
-                );
-                assert.equal(value.position_mode, point.positionMode ?? 'GUIDE');
-                assert.equal(
-                    value.byte_offset,
-                    String(point.positionMode === 'OFFSET' ? point.position : 0)
-                );
-            } else {
-                assert.equal(
-                    value.data_type,
-                    point.dataType ??
-                        (fixture.protocol === 'S7'
-                            ? 'UINT8'
-                            : fixture.protocol === 'DLT645'
-                              ? 'BCD'
-                              : 'UINT16')
-                );
-                assert.equal(
-                    value.byte_order,
-                    fixture.protocol === 'S7'
-                        ? ''
-                        : (point.byteOrder ??
-                              (fixture.protocol === 'MC'
-                                  ? 'LITTLE_ENDIAN'
-                                  : (fixture.config.byteOrder ?? 'BIG_ENDIAN')))
-                );
-                assert.equal(value.decimals, String(point.decimals ?? -1));
-                assert.equal(value.writable, point.writable ? '1' : '0');
-                if (fixture.protocol === 'Modbus') {
-                    assert.equal(value.quantity, String(point.quantity ?? 1));
-                    assert.equal(value.address, String(point.address));
+// Give each target its own port. Capture the actual handshake or read instead of
+// assuming that an entry in a configuration directory reached the right session.
+function collectorPeer(
+    protocol: Exclude<Protocol, 'SL651'>,
+    explicit: boolean,
+    config: Json
+): CollectorPeer {
+    const size = {
+        Modbus: explicit ? 8 : 12,
+        S7: 22,
+        MC: explicit ? 25 : 21,
+        FINS: 20,
+        DLT645: explicit ? 16 : 20,
+        MQTT: 7,
+    }[protocol];
+    let first: Buffer | undefined;
+    let connections = 0;
+    const server = Bun.listen<{ buffer: Buffer }>({
+        hostname: '127.0.0.1',
+        port: 0,
+        socket: {
+            open(socket) {
+                ++connections;
+                socket.data = { buffer: Buffer.alloc(0) };
+            },
+            close() {
+                --connections;
+            },
+            data(socket, data) {
+                const frame = Buffer.concat([socket.data.buffer, data]);
+                socket.data.buffer = frame;
+                // These fixture MQTT packets have a one-byte Remaining Length.
+                if (protocol === 'MQTT') {
+                    if (frame.length < 2 || frame.length < frame[1] + 2) return;
+                    if (frame[0] === 0x10) {
+                        socket.data.buffer = Buffer.alloc(0);
+                        socket.write(Buffer.from([0x20, 2, 0, 0]));
+                        return;
+                    }
                 }
-                if (fixture.protocol === 'S7') {
-                    assert.equal(value.size, String(point.size ?? 1));
-                    assert.equal(value.start, String(point.start));
+                if (frame.length < size) return;
+                first ??= frame;
+                if (protocol !== 'Modbus') {
+                    socket.end();
+                    return;
                 }
-                if (fixture.protocol === 'DLT645') {
-                    assert.equal(value.encoding, point.dataType ?? 'BCD');
-                    assert.equal(value.length, String(point.length ?? 4));
-                    assert.equal(value.digits, String(point.digits ?? 2));
-                    assert.equal(value.guide_hex, point.identifier);
+                // Keep both TCP and RTU routes live. Register N returns N, so a
+                // new read range can be distinguished from a cached observation.
+                const offset = explicit ? 0 : 6;
+                const start = frame.readUInt16BE(offset + 2);
+                const count = frame.readUInt16BE(offset + 4);
+                assert(count > 0 && count <= 125);
+                const reply = Buffer.alloc(offset + 3 + count * 2 + (explicit ? 2 : 0));
+                frame.copy(reply, 0, 0, offset + 2);
+                reply[offset + 2] = count * 2;
+                for (let i = 0; i < count; ++i) reply.writeUInt16BE(start + i, offset + 3 + i * 2);
+                if (explicit) reply.writeUInt16LE(crc16(reply.subarray(0, -2)), reply.length - 2);
+                else reply.writeUInt16BE(3 + count * 2, 4);
+                socket.data.buffer = Buffer.alloc(0);
+                socket.write(reply);
+            },
+        },
+    });
+    return {
+        port: server.port,
+        get disconnected() {
+            return connections === 0;
+        },
+        stop: () => server.stop(true),
+        async verify() {
+            await until(() => !!first, `${protocol} (${explicit}): no Collector request`);
+            const frame = first;
+            assert(frame);
+            switch (protocol) {
+                case 'Modbus':
+                    // The default gap merges registers 3..100; gap 7 must split them.
+                    assert.deepEqual(
+                        frame.subarray(explicit ? 0 : 6, explicit ? 6 : 12),
+                        Buffer.from(explicit ? [7, 3, 0, 3, 0, 2] : [1, 3, 0, 3, 0, 98])
+                    );
+                    break;
+                case 'S7':
+                    assert.equal(frame.readUInt16BE(16), explicit ? 0x0200 : 0x0100);
+                    assert.equal(frame.readUInt16BE(20), explicit ? 0x0203 : 0x0101);
+                    break;
+                case 'MC': {
+                    assert.equal(frame[0], explicit ? 0x54 : 0x50);
+                    const offset = explicit ? 6 : 2;
+                    assert.equal(frame[offset + 1], explicit ? 3 : 255);
+                    assert.equal(frame.readUInt16LE(offset + 2), explicit ? 1000 : 1023);
+                    assert.equal(frame.readUInt16LE(offset + 7), explicit ? 32 : 16);
+                    break;
                 }
+                case 'FINS':
+                    assert.equal(frame.toString('ascii', 0, 4), 'FINS');
+                    assert.equal(frame.readUInt32BE(16), explicit ? 10 : 0);
+                    break;
+                case 'DLT645': {
+                    const wakeup = explicit ? 2 : 4;
+                    assert.deepEqual(frame.subarray(0, wakeup), Buffer.alloc(wakeup, 0xfe));
+                    assert.equal(frame[wakeup], 0x68);
+                    assert.equal(frame[wakeup + 1], explicit ? 2 : 1);
+                    assert.equal(frame[wakeup + 8], explicit ? 0x01 : 0x11);
+                    assert.equal(frame[wakeup + 9], explicit ? 2 : 4);
+                    break;
+                }
+                case 'MQTT':
+                    assert.equal(frame[0], 0x82);
+                    assert.equal(
+                        frame.toString('utf8', 6, 6 + frame.readUInt16BE(4)),
+                        config.topic
+                    );
+                    assert.equal(frame.at(-1), config.qos ?? 1);
+                    break;
             }
+        },
+    };
+}
+
+async function assertCollector(defaultsEnabled: boolean, quarantined?: Fixture) {
+    for (const fixture of fixtures) {
+        if (fixture.protocol === 'Modbus') {
+            const enabled = fixture.explicit || defaultsEnabled;
+            await until(
+                async () => {
+                    const device = await http('GET', `/v1/devices/${fixture.collector}`);
+                    return device.connected === enabled;
+                },
+                `Modbus ${fixture.collector} route did not become ${enabled ? 'connected' : 'disconnected'}`
+            );
         }
         const expectedPoints = new Map<string, Json>();
-        for (const element of expected) {
+        for (const element of elements(fixture)) {
             if (
                 (fixture.protocol === 'SL651' &&
                     (element.direction !== 'UP' || element.response)) ||
@@ -678,52 +596,51 @@ async function assertCollector(version: string, present: (fixture: Fixture) => b
                 continue;
             expectedPoints.set(element.point.id, element.point);
         }
-        // Only the public view exposes the uplink catalog: the device editor
-        // also includes DOWN and response definitions of the same external IDs.
-        assert(publicKey);
-        const response = await fetch(
-            `${apiBase}/open-api/device/realtime?deviceId=${fixture.collector}`,
-            {
-                headers: { 'X-Access-Key': publicKey.accessKey, Accept: 'application/json' },
-                signal: AbortSignal.timeout(15000),
-            }
-        );
-        const body = await response.json();
-        assert.equal(response.status, 200, JSON.stringify(body));
-        assert.equal(body.code, 0, JSON.stringify(body));
-        assert.equal(body.data.device.id, fixture.collector);
-        const configuredPoints = body.data.points.map((point: Json) => [
+        // A disabled device keeps its public catalog, but an invalid SL651
+        // function must not expose a partial set of points.
+        if (fixture === quarantined) expectedPoints.clear();
+        const expected = [...expectedPoints.values()].map((point) => [
             point.id,
             point.name,
             point.unit,
         ]);
-        assert.deepEqual(
-            configuredPoints,
-            [...expectedPoints.values()].map((point) => [point.id, point.name, point.unit]),
-            `${fixture.protocol}: realtime points must keep first ID position, last metadata and original external IDs`
-        );
-        if (fixture.protocol === 'Modbus') {
-            assert.equal(row.modbus_merge_gap, String(fixture.config.packet?.mergeGap ?? 100));
-            assert.equal(
-                row.modbus_max_quantity,
-                String(fixture.config.packet?.maxQuantity ?? 125)
+        const key = publicKey;
+        assert(key);
+        await until(async () => {
+            const response = await fetch(
+                `${apiBase}/open-api/device/realtime?deviceId=${fixture.collector}`,
+                {
+                    headers: { 'X-Access-Key': key.accessKey, Accept: 'application/json' },
+                    signal: AbortSignal.timeout(15000),
+                }
             );
-        }
-        if (fixture.protocol === 'S7') {
-            assert.equal(row.s7_local_tsap, fixture.config.connection.localTSAP ?? '0100');
-            assert.equal(row.s7_remote_tsap, fixture.config.connection.remoteTSAP ?? '0101');
-        }
-        if (fixture.protocol === 'MC') {
-            assert.equal(row.mc_frame, fixture.config.connection.frame ?? '3E');
-            assert.equal(row.mc_station, String(fixture.config.connection.station ?? 255));
-        }
-        if (fixture.protocol === 'DLT645') {
-            assert.equal(row.dlt645_version, fixture.config.connection.version ?? '2007');
-            assert.equal(
-                row.dlt645_wakeup_bytes,
-                String(fixture.config.connection.wakeupBytes ?? 4)
+            const body = await response.json();
+            if (response.status === 404) return false;
+            assert.equal(response.status, 200, JSON.stringify(body));
+            assert.equal(body.code, 0, JSON.stringify(body));
+            assert.equal(body.data.device.id, fixture.collector);
+            const points = body.data.points;
+            if (
+                points.length !== expected.length ||
+                !points.every(
+                    (point: Json, index: number) =>
+                        point.id === expected[index][0] &&
+                        point.name === expected[index][1] &&
+                        point.unit === expected[index][2]
+                )
+            )
+                return false;
+            return (
+                fixture.protocol !== 'Modbus' ||
+                fixture.explicit ||
+                !defaultsEnabled ||
+                fixture.config.registers.every(
+                    (register: Json) =>
+                        Number(points.find((point: Json) => point.id === register.id)?.value) ===
+                        Number(register.address)
+                )
             );
-        }
+        }, `${fixture.protocol}: uplink catalog, original ID order, metadata or register readings did not match`);
     }
 }
 
@@ -1037,6 +954,15 @@ function assertEdge(
 }
 async function assertHttp() {
     for (const fixture of fixtures) {
+        const device = await http('GET', `/v1/devices/${fixture.collector}`);
+        assert.equal(device.link_id, fixture.collectorLink);
+        assert.equal(device.protocol_config_id, fixture.model);
+        assert.equal(device.link_protocol, fixture.protocol);
+        if (fixture.protocol !== 'SL651') assert.equal(device.target_id, fixture.target);
+        assert.equal(device.online_timeout, fixture.explicit ? 123 : 300);
+        assert.equal(device.timezone, fixture.explicit ? '+00:00' : '+08:00');
+        assert.equal(device.read_interval, fixture.config.readInterval);
+        assert.equal(device.storage_policy, fixture.config.storagePolicy);
         const dto = await http('GET', `/v1/protocols/${fixture.model}`);
         assert.equal(dto.protocol, fixture.protocol);
         assert.deepEqual(
@@ -1070,7 +996,7 @@ async function receiveRealtime(reached: () => boolean) {
         }
     }
 }
-function slCrc(frame: Buffer) {
+function crc16(frame: Buffer) {
     let crc = 0xffff;
     for (const byte of frame) {
         crc ^= byte;
@@ -1112,7 +1038,7 @@ function slReport(functionCode: number, serial: number, timestamp: number, value
         ...body,
         3,
     ]);
-    const crc = slCrc(frame);
+    const crc = crc16(frame);
     return Buffer.concat([frame, Buffer.from([crc >> 8, crc & 255])]);
 }
 async function assertRepeatedSl651(fixture: Fixture, snapshot: Snapshot) {
@@ -1148,7 +1074,7 @@ async function assertRepeatedSl651(fixture: Fixture, snapshot: Snapshot) {
                 return false;
             }
             peer = candidate;
-            peer.on('data', (data) => {
+            peer.on('data', (data: Buffer) => {
                 received = Buffer.concat([received, data]);
             });
             peer.on('error', (error) => {
@@ -1220,17 +1146,6 @@ async function assertRepeatedSl651(fixture: Fixture, snapshot: Snapshot) {
             1,
             'a complete DOWN function must prepare one command'
         );
-        const [operation] =
-            await db`SELECT queue_kind,payload FROM command_operation WHERE id=${prepared.command_ids[0]}`;
-        assert.equal(operation.queue_kind, 'stream');
-        const queued: [string, string][] = [];
-        for (let index = 0; index < operation.payload.length; index += 2)
-            queued.push([operation.payload[index], operation.payload[index + 1]]);
-        assert.deepEqual(
-            queued.filter(([name]) => name.startsWith('element:')),
-            requested.map((point: Json) => [`element:${point.elementId}`, point.value]),
-            'queued Collector command must retain request order and original IDs'
-        );
         let egress: Buffer | undefined;
         await until(async () => {
             if (failure) throw failure;
@@ -1258,7 +1173,7 @@ async function assertRepeatedSl651(fixture: Fixture, snapshot: Snapshot) {
             'first configured complete DOWN function must win over the later identical ID set'
         );
         assert.equal(egress!.readUInt16BE(11) & 0x8000, 0x8000, 'command must be downstream');
-        assert.equal(egress!.readUInt16BE(egress!.length - 2), slCrc(egress!.subarray(0, -2)));
+        assert.equal(egress!.readUInt16BE(egress!.length - 2), crc16(egress!.subarray(0, -2)));
         const expectedBody = Buffer.concat(
             requested.map((input: Json) => {
                 const point = down.elements.find((point: Json) => point.id === input.elementId);
@@ -1301,9 +1216,12 @@ async function assertRepeatedSl651(fixture: Fixture, snapshot: Snapshot) {
                 `one-byte BCD overflow must be rejected before Collector/Edge queueing: ${await overflow.text()}`
             );
             if (device === meter.collector) {
-                // This fixture deliberately refuses industrial TCP peers. A
-                // representable value must pass preparation and reach routing,
-                // not be rejected as invalid or admitted via a fake route.
+                // The meter was disconnected after observing its first poll.
+                // Representable values must pass preparation and reach routing.
+                await until(
+                    async () => !(await http('GET', `/v1/devices/${device}`)).connected,
+                    'offline DLT645 meter still has a command route'
+                );
                 const offline = await fetch(`${apiBase}/v1/devices/${device}/commands`, {
                     method: 'POST',
                     headers: {
@@ -1384,12 +1302,6 @@ try {
                 .status === 200,
         'fixture workers are not ready'
     );
-    await new Promise<void>((resolve, reject) => {
-        endpoint.once('error', reject);
-        endpoint.listen(0, '127.0.0.1', resolve);
-    });
-    endpointListening = true;
-    const port = (endpoint.address() as net.AddressInfo).port;
     await db`INSERT INTO edge_node(id,platform_id,imei,enrollment_status) VALUES(${node},${platform},${identity},'approved')`;
     for (const protocol of protocols)
         for (const explicit of [false, true]) {
@@ -1427,10 +1339,9 @@ try {
                     interface: 'lo',
                     mode: protocol === 'SL651' ? 'TCP Server' : 'TCP Client',
                     ip: '127.0.0.1',
-                    port,
+                    port: 40000 + fixtures.length,
                     targets: [],
                 };
-                if (execution === 'edge') connection.port = ((port + fixtures.length) % 65535) + 1;
                 if (execution === 'collector') {
                     if (protocol === 'SL651') {
                         const reservation = net.createServer();
@@ -1444,14 +1355,16 @@ try {
                         );
                         connection.ip = '0.0.0.0';
                     } else {
+                        const peer = collectorPeer(protocol, explicit, config);
+                        peers.set(fixture, peer);
                         connection.ip = '';
                         connection.port = 0;
                         connection.targets = [
                             {
                                 id: fixture.target,
-                                name: 'local rejecting endpoint',
+                                name: 'local protocol peer',
                                 ip: '127.0.0.1',
-                                port,
+                                port: peer.port,
                                 status: 'enabled',
                                 ...(protocol === 'MQTT'
                                     ? {
@@ -1503,8 +1416,7 @@ try {
             }
         }
     await connect();
-    // A real model write publishes the SQL-seeded historical shapes through the
-    // same outbox/wake and edge sync routes as a user's subsequent edit.
+    // Exercise the same notification and Edge sync paths as a user's edit.
     for (const fixture of fixtures)
         await http('PUT', `/v1/protocols/${fixture.model}`, { remark: 'projection ready' });
     publicKey = await http('POST', '/v1/open-access/keys', {
@@ -1512,8 +1424,13 @@ try {
         scopes: ['device:realtime'],
         deviceIds: fixtures.map((fixture) => fixture.collector),
     });
-    const initialVersion = await waitForCollector(() => true);
-    await assertCollector(initialVersion, () => true);
+    await Promise.all([...peers.values()].map((peer) => peer.verify()));
+    for (const [fixture, peer] of peers) {
+        if (fixture.protocol === 'Modbus') continue;
+        peer.stop();
+        peers.delete(fixture);
+    }
+    await assertCollector(true);
     await assertHttp();
     const initial = await sync();
     assertEdge(initial, () => true);
@@ -1529,9 +1446,8 @@ try {
     const preservedFixture = fixtures.find(
         (fixture) => fixture.protocol === 'Modbus' && !fixture.explicit
     )!;
-    // The rejecting Collector endpoint legitimately reports disconnects during
-    // reconfiguration. Use the idle Edge device to isolate metadata preservation
-    // from transport state changes while keeping the same projection assertions.
+    // The Collector actively polls the changed model. Use its idle Edge twin
+    // to isolate metadata preservation from new observations.
     assert(preservedFixture.edge && preservedFixture.edgeLink);
     const preservedDevice = preservedFixture.edge;
     const preservedLink = preservedFixture.edgeLink;
@@ -1588,6 +1504,7 @@ try {
                       : 'points';
             changed[key].reverse();
             changed[key][0].name = `${fixture.protocol} changed first`;
+            if (fixture.protocol === 'Modbus') changed.registers[0].address = 5;
         }
         await http('PUT', `/v1/protocols/${fixture.model}`, { config: changed });
         fixture.config = changed;
@@ -1630,9 +1547,7 @@ try {
     assert.equal(Date.parse(expired.reportTime), Math.floor(next / 1000) * 1000);
     assert.deepEqual(expired.elements, realtime.get(preservedDevice)?.elements);
     await http('PUT', `/v1/devices/${preservedDevice}`, { online_timeout: 300 });
-    const changedVersion = await waitForCollector(() => true);
-    assert.notEqual(changedVersion, initialVersion);
-    await assertCollector(changedVersion, () => true);
+    await assertCollector(true);
     await assertHttp();
     const changed = await sync();
     assertEdge(changed, () => true);
@@ -1685,12 +1600,11 @@ try {
         payloads(quarantined, 15, healthySl651.edge).length,
         elements(healthySl651).length
     );
-    const healthy = (fixture: Fixture) => fixture !== invalidSl651;
-    await assertCollector(await waitForCollector(healthy), healthy);
+    await assertCollector(true, invalidSl651);
     await http('PUT', `/v1/protocols/${invalidSl651.model}`, {
         config: invalidSl651.config,
     });
-    await assertCollector(await waitForCollector(() => true), () => true);
+    await assertCollector(true);
     assertEdge(await sync(), () => true);
 
     for (const scope of ['device', 'model', 'link'] as const) {
@@ -1706,8 +1620,7 @@ try {
                 scope === 'model' ? { enabled: false } : { remark: `${scope} disabled` }
             );
         }
-        const version = await waitForCollector((fixture) => fixture.explicit);
-        await assertCollector(version, (fixture) => fixture.explicit);
+        await assertCollector(false);
         assertEdge(await sync(), (fixture) => fixture.explicit, scope !== 'link');
         for (const fixture of fixtures.filter((fixture) => !fixture.explicit)) {
             if (scope === 'device')
@@ -1720,11 +1633,11 @@ try {
                 scope === 'model' ? { enabled: true } : { remark: `${scope} restored` }
             );
         }
-        await assertCollector(await waitForCollector(() => true), () => true);
+        await assertCollector(true);
         assertEdge(await sync(), () => true);
     }
     console.log(
-        'PASS seven-protocol HTTP/SQL/Redis projections; repeated SL651 IDs across functions, live TCP latest ordering and command egress; six-protocol edge protobuf defaults/overrides, source order, disabled device/model/link, SSE model edits and revision-correct deterministic SHA'
+        'PASS seven-protocol HTTP/SQL/TCP projections; repeated SL651 IDs across functions, live TCP latest ordering and command egress; six-protocol edge protobuf defaults/overrides, source order, disabled device/model/link, SSE model edits and revision-correct deterministic SHA'
     );
 } finally {
     try {
@@ -1745,7 +1658,11 @@ try {
                     await http('PUT', `/v1/protocols/${modelIds[0]}`, {
                         remark: 'projection fixture cleanup',
                     });
-                    await waitForCollector(() => false);
+                    const remaining = [...peers.values()];
+                    await until(
+                        () => remaining.every((peer) => peer.disconnected),
+                        'deleted links retained live Collector connections'
+                    );
                 }
                 for (const id of modelIds)
                     await db`UPDATE protocol_config SET deleted_at=NOW(),updated_at=NOW() WHERE id=${id}`;
@@ -1758,10 +1675,7 @@ try {
                 socket?.close();
                 redis.close();
                 await db.close();
-                if (endpointListening)
-                    await new Promise<void>((resolve, reject) =>
-                        endpoint.close((error) => (error ? reject(error) : resolve()))
-                    );
+                for (const peer of peers.values()) peer.stop();
             }
         }
     }

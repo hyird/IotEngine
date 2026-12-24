@@ -66,16 +66,24 @@ struct Schedule final {
         }
     };
 
-    explicit Schedule(const ruvia::worker_ref& worker)
-        : business{ infra::WakeLatch(worker) }, vpn{ infra::WakeLatch(worker) }, refresh(worker), offline(worker), metrics(worker) {}
+    Schedule(const ruvia::worker_ref& worker, const std::function<void(std::string_view)>& onChange)
+        : business{ infra::WakeLatch(worker) }, vpn{ infra::WakeLatch(worker) }, reports(worker), refresh(worker), offline(worker), metrics(worker), onChange(onChange) {}
 
     Delivery business;
     Delivery vpn;
+    infra::WakeLatch reports;
     infra::WakeLatch refresh;
     infra::WakeLatch offline;
     infra::WakeLatch metrics;
+    const std::function<void(std::string_view)>& onChange;
     message::live::ChangeSet changes;
     bool dirty{ true };
+
+    void changed(std::string_view topic, std::string_view ids) {
+        onChange(topic);
+        changes.add(topic, ids);
+        refresh.notify();
+    }
 
     void sample() noexcept {
         if (!std::exchange(dirty, true)) {
@@ -84,37 +92,44 @@ struct Schedule final {
     }
 };
 
-void Reports::notify(std::optional<std::string> alertIds) {
+void Reports::notify(Changes changes) {
+    const auto merge = [](std::optional<std::string>& pending, std::optional<std::string>& incoming) {
+        if (!incoming) {
+            return;
+        }
+        constexpr auto limit = 37 * message::live::kMaximumIds; // UUID 和分隔符
+        if (incoming->empty() || incoming->size() + (pending ? pending->size() : 0) >= limit) {
+            pending.emplace();
+        } else if (!pending) {
+            pending = std::move(incoming);
+        } else if (!pending->empty()) {
+            pending->append(",").append(*incoming);
+        }
+    };
     {
         std::lock_guard lock(mutex_);
-        if (alertIds) {
-            constexpr auto limit = 37 * message::live::kMaximumIds; // UUID 和分隔符
-            if (alertIds->empty() || alertIds->size() + (alerts_ ? alerts_->size() : 0) >= limit) {
-                alerts_.emplace();
-            } else if (!alerts_) {
-                alerts_ = std::move(alertIds);
-            } else if (!alerts_->empty()) {
-                alerts_->append(",").append(*alertIds);
-            }
-        }
+        merge(changes_.alerts, changes.alerts);
+        merge(changes_.commands, changes.commands);
         if (std::exchange(pending_, true)) {
             return;
         }
     }
     (void)worker_.defer_completion([self = shared_from_this()] {
-        std::optional<std::string> alerts;
+        Changes ready;
         {
             std::lock_guard lock(self->mutex_);
             self->pending_ = false;
-            alerts = std::exchange(self->alerts_, std::nullopt);
+            ready = std::exchange(self->changes_, {});
         }
         // 断线期间没有调度器，重连时会读待办并刷新全部主题。
         if (auto* schedule = self->schedule_) {
-            schedule->business.request();
+            schedule->reports.notify();
             schedule->sample();
-            if (alerts) {
-                schedule->changes.add(message::live::topic::kAlert, *alerts);
-                schedule->refresh.notify();
+            if (ready.alerts) {
+                schedule->changed(message::live::topic::kAlert, *ready.alerts);
+            }
+            if (ready.commands) {
+                schedule->changed(message::live::topic::kCommand, *ready.commands);
             }
         }
     });
@@ -131,17 +146,15 @@ void OutboxRuntime::receive(Schedule& schedule, std::string_view payload) {
     if (payload.starts_with(live)) {
         const auto change = payload.substr(live.size());
         const auto separator = change.find(' ');
-        const auto topic = change.substr(0, separator);
-        if (topic == message::live::topic::kDevice || topic == message::live::topic::kLink || topic == message::live::topic::kProtocol) {
-            requestConfig_();
-        }
-        schedule.changes.add(topic, change.substr(separator + 1));
-        schedule.refresh.notify();
+        schedule.changed(change.substr(0, separator), change.substr(separator + 1));
     } else if (payload == "alert") {
         schedule.offline.notify();
     } else if (payload == "outbox" || payload == "outbox:vpn") {
         auto& delivery = payload == "outbox" ? schedule.business : schedule.vpn;
         delivery.request();
+        if (payload == "outbox") {
+            schedule.reports.notify();
+        }
         schedule.sample();
     }
 }
@@ -305,10 +318,10 @@ ruvia::task<void> OutboxRuntime::dispatch(ruvia::web_worker_context& context, in
         }
         // 首次投影在 LISTEN 就绪后启动。断线期间可能丢通知，重连时再读一次。
         if (ready.signalled()) {
-            requestConfig_();
+            onChange_({});
         }
 
-        Schedule schedule(worker);
+        Schedule schedule(worker, onChange_);
         for (const auto topic : kDatabaseTopics) {
             schedule.changes.add(topic, {});
         }
@@ -321,6 +334,9 @@ ruvia::task<void> OutboxRuntime::dispatch(ruvia::web_worker_context& context, in
         try {
             tasks.spawn(deliver(context, schedule, Lane::Business, lifetime.token()));
             tasks.spawn(deliver(context, schedule, Lane::Vpn, lifetime.token()));
+            tasks.spawn(deliverReports(context, schedule.reports, lifetime.token(), [&schedule] {
+                schedule.sample();
+            }));
             tasks.spawn(relay(context, schedule, lifetime.token()));
             tasks.spawn(watchOffline(context, schedule, lifetime.token()));
             tasks.spawn(maintain(context, schedule, lifetime.token()));

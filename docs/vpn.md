@@ -1,10 +1,10 @@
 # VPN Hub 内核接口隔离
 
-WireGuard 接口（`VPN_HUB_INTERFACE`）和 nftables 表 `inet iot_vpn` 都属于主机级全局资源。同一主机上的所有 Service Worker 和所有进程实例共用它们。本文说明谁有权修改它们、如何串行、按什么粒度执行，以及失败后如何自愈。
+WireGuard 接口（`VPN_HUB_INTERFACE`）和 nftables 表 `inet iot_vpn` 都属于主机级全局资源。同一主机上的所有 Worker 共用它们。本文说明谁有权修改它们、如何串行、按什么粒度执行，以及失败后如何自愈。
 
 ## 谁有权修改
 
-- `features/vpn/vpn.processor.h` 中的 `VpnHubProcessor` 负责对账、内核操作和业务持久化；`VpnHubRuntime` 只负责启动、订阅、最近截止时间和停止。每个 Service Worker 独占自己的处理器和运行时；运行时借用处理器，同 Worker 的 `VpnControlPort` 直接调用处理器，不通过运行时转发。
+- `features/vpn/vpn.processor.h` 中的 `VpnHubProcessor` 负责对账、内核操作和业务持久化；`VpnHubRuntime` 只负责启动、订阅、最近截止时间和停止。每个 Worker 独占自己的处理器和运行时；运行时借用处理器，同 Worker 的 `VpnControlPort` 直接调用处理器，不通过运行时转发。
 - `wireguard::controller()` 是 `thread_local` 对象。netlink socket 每次调用时打开，Worker 之间不共享任何内核句柄或可变对象。
 - 管理模块通过同 Worker 的 `VpnControlPort` 请求对账、同步路由或下发 Edge 配置，不直接触碰内核。
 - 节点网络快照、VPN 配置结果分别与 `edge-capability`、`edge-config-result` 待办在同一事务提交。Outbox 提交认领后通过端口投递，失败按单条事件退避重试。能力通知只对当前会话和公钥生效，配置结果只更新匹配版本。

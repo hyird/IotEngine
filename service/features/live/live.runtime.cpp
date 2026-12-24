@@ -3,11 +3,13 @@
 #include <chrono>
 #include <cstddef>
 #include <exception>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
 
+#include <ruvia/redis_executor.h>
 #include <ruvia/redis_subscription.h>
 #include <ruvia/task_group.h>
 #include <ruvia/worker_timer.h>
@@ -56,20 +58,16 @@ ruvia::task<void> pumpPubSubControlWrites(
 
 } // namespace
 
-ruvia::task<void> runPubSubMux(
-    ruvia::redis_executor redis,
-    ruvia::worker_ref worker,
-    std::shared_ptr<LiveHub> hub,
-    std::vector<std::string> staticChannels,
-    std::optional<std::string> sessionPattern,
-    std::function<void()> onInitialReady,
-    ruvia::stop_token stop
-) {
-    const auto notifyInitialReady = [&onInitialReady] {
-        if (onInitialReady) {
-            std::exchange(onInitialReady, {})();
-        }
-    };
+ruvia::task<void> LiveChangeRuntime::run(ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop) {
+    const auto& scope = context.worker_state<std::optional<common::WorkerIdentity>>().value().channels;
+    auto staticChannels = message::live::allTopicChannels(scope);
+    const auto revoke = message::live::authRevokeChannel(scope);
+    const auto sessionPattern = message::live::sessionChannelPattern(scope);
+    staticChannels.push_back(revoke);
+    auto& hub = hub_;
+    hub->configureChannels(revoke, staticChannels);
+    const auto redis = ruvia::redis(context);
+    const auto& worker = context.worker();
     bool connectedOnce = false;
     while (!stop.stop_requested()) {
         try {
@@ -84,17 +82,17 @@ ruvia::task<void> runPubSubMux(
                     co_await subscription.subscribe(channels);
                 }
             }
-            bool patternConfirmed = !sessionPattern || sessionPattern->empty();
-            if (!patternConfirmed) {
-                const std::string_view patterns[]{ *sessionPattern };
-                co_await subscription.psubscribe(patterns);
-            }
+            bool patternConfirmed = false;
+            const std::string_view patterns[]{ sessionPattern };
+            co_await subscription.psubscribe(patterns);
 
             std::set<std::string_view> pendingStatic(staticChannels.begin(), staticChannels.end());
-            const auto markReady = [&pendingStatic, &patternConfirmed, &hub, &connectedOnce, &notifyInitialReady] {
+            const auto markReady = [&pendingStatic, &patternConfirmed, &hub, &connectedOnce, &ready] {
                 if (!hub->ready() && pendingStatic.empty() && patternConfirmed) {
                     hub->onSubscriptionReady(std::exchange(connectedOnce, true));
-                    notifyInitialReady();
+                    if (!ready.signalled()) {
+                        ready.markReady();
+                    }
                 }
             };
             ruvia::task_group writers(worker);
@@ -125,7 +123,7 @@ ruvia::task<void> runPubSubMux(
                                 pendingStatic.erase(name);
                                 hub->onChannelConfirmed(name);
                                 markReady();
-                            } else if (conf->kind() == ruvia::redis_pubsub_confirmation_kind::pattern_subscribed && sessionPattern && name == *sessionPattern) {
+                            } else if (conf->kind() == ruvia::redis_pubsub_confirmation_kind::pattern_subscribed && name == sessionPattern) {
                                 patternConfirmed = true;
                                 markReady();
                             } else if (conf->kind() == ruvia::redis_pubsub_confirmation_kind::unsubscribed) {
@@ -157,7 +155,9 @@ ruvia::task<void> runPubSubMux(
             }
             LOG_WARN << "Redis Pub/Sub multiplexer interrupted: " << error.what();
             hub->onSubscriptionLost();
-            notifyInitialReady();
+            if (!ready.signalled()) {
+                throw;
+            }
         }
         if (!stop.stop_requested()) {
             (void)co_await ruvia::sleep_for(worker, std::chrono::milliseconds(200), stop);
@@ -170,27 +170,6 @@ void LiveChangeRuntime::start(const infra::WorkerLaunch& launch) {
     tasks_.start(launch, [this](ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop, std::size_t) {
         return run(context, ready, stop);
     });
-}
-
-ruvia::task<void> LiveChangeRuntime::run(ruvia::web_worker_context& context, service::infra::StartupSignal& ready, ruvia::stop_token stop) {
-    const auto& scope = context.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels;
-    auto staticChannels = service::message::live::allTopicChannels(scope);
-    const auto revokeChannel = service::message::live::authRevokeChannel(scope);
-    const auto sessionPattern = service::message::live::sessionChannelPattern(scope);
-    staticChannels.push_back(revokeChannel);
-    hub_->configureChannels(revokeChannel, staticChannels);
-
-    return runPubSubMux(
-        ruvia::redis(context),
-        context.worker(),
-        hub_,
-        std::move(staticChannels),
-        sessionPattern,
-        [&ready] {
-            ready.markReady();
-        },
-        stop
-    );
 }
 
 } // namespace service::live

@@ -61,11 +61,10 @@ ruvia::task<void> enqueueBrowserInput(ruvia::upgraded_context& c, const Terminal
     const std::string_view keys[]{ currentKey, ownerKey, browserKey, closedKey, queueKey, sequenceKey, inputAckKey, outputAckKey, outputSequenceKey, readyKey, outputKey };
     const std::string_view args[]{ binding.nodeSession, owner, encoded, kind, sequence, acknowledged };
     static const ruvia::redis_script enqueueScript{ kEnqueueBrowserInputScript };
-    const auto result = co_await redis(c).eval_script(enqueueScript, keys, args);
+    const auto result = co_await dispatch::writeQueue(c, binding.nodeId, redis(c).eval_script(enqueueScript, keys, args));
     if (result.kind() != ruvia::redis_value::kind_type::integer || result.integer() != 1) {
         service::common::fail(17022, "终端已关闭、尚未就绪或指令队列已满", 409);
     }
-    co_await dispatch::notifyNode(redis(c), c.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, binding.nodeId);
 }
 
 ruvia::task<InputAckStatus> inputAckStatus(ruvia::upgraded_context& c, std::string_view nodeId, std::string_view terminalId, std::string_view nodeSession, std::uint64_t sequence) {
@@ -109,14 +108,13 @@ ruvia::task<void> enqueueInput(ruvia::upgraded_context& c, std::string_view node
     const std::string_view keys[]{ key };
     const std::string_view arguments[]{ wire, "4096", "120" };
     static const ruvia::redis_script script{ kEnqueueInputScript };
-    const auto reply = co_await redis(c).eval_script(script, keys, arguments);
+    const auto reply = co_await dispatch::writeQueue(c, nodeId, redis(c).eval_script(script, keys, arguments));
     if (reply.kind() != ruvia::redis_value::kind_type::integer) {
         service::infra::redis::throwReplyError("enqueue edge terminal input", reply);
     }
     if (reply.integer() == 0) {
         throw std::runtime_error("edge terminal input backlog exceeded");
     }
-    co_await dispatch::notifyNode(redis(c), c.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, nodeId);
 }
 
 ruvia::task<void> releaseTerminalSession(ruvia::upgraded_context& c, std::string_view nodeId, std::string_view terminalId, std::string_view nodeSession) {

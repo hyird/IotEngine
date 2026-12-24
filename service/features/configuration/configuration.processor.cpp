@@ -1,11 +1,15 @@
 #include "service/features/configuration/configuration.processor.h"
 
 #include <cctype>
+#include <memory>
+#include <unordered_map>
 
+#include <ruvia/decimal_text.h>
 #include <ruvia/model_json.h>
 
+#include "service/common/security/secret_key.h"
 #include "service/common/telemetry/defaults.h"
-#include "service/features/collector/collector.config.h"
+#include "service/features/collector/collector.processor.h"
 #include "service/features/configuration/configuration.protocol.h"
 #include "service/features/derived/derived.protocol.h"
 #include "service/infra/logging/log.h"
@@ -197,7 +201,40 @@ std::vector<DeviceModel> decodeDeviceModels(ruvia::entity_rows<persistence::Runt
         device.modelId = std::move(row).template take<"model_id">();
         device.sl651ResponseMode = std::move(row).template take<"sl651_response_mode">();
         device.debugEnabled = row.template get<"debug_enabled">();
-        service::collector::ConnectionConfig::apply(device, { { "mc_frame", std::move(row).template take<"mc_frame">() }, { "dlt645_version", std::move(row).template take<"dlt645_version">() }, { "mc_network", std::move(row).template take<"mc_network">() }, { "mc_station", std::move(row).template take<"mc_station">() }, { "mc_module_io", std::move(row).template take<"mc_module_io">() }, { "mc_multidrop", std::move(row).template take<"mc_multidrop">() }, { "mc_monitoring_timer", std::move(row).template take<"mc_monitoring_timer">() }, { "fins_destination_network", std::move(row).template take<"fins_destination_network">() }, { "fins_destination_node", std::move(row).template take<"fins_destination_node">() }, { "fins_destination_unit", std::move(row).template take<"fins_destination_unit">() }, { "fins_source_network", std::move(row).template take<"fins_source_network">() }, { "fins_source_node", std::move(row).template take<"fins_source_node">() }, { "fins_source_unit", std::move(row).template take<"fins_source_unit">() }, { "dlt645_wakeup_bytes", std::move(row).template take<"dlt645_wakeup_bytes">() }, { "dlt645_write_password", std::move(row).template take<"dlt645_write_password">() }, { "dlt645_operator_code", std::move(row).template take<"dlt645_operator_code">() } });
+        const auto integer = [](std::string_view text, int minimum, int maximum) {
+            const auto value = ruvia::parse_integer<int>(text);
+            if (!value || *value < minimum || *value > maximum) {
+                throw std::invalid_argument("invalid connection configuration");
+            }
+            return *value;
+        };
+        const auto& frame = row.template get<"mc_frame">();
+        const auto& version = row.template get<"dlt645_version">();
+        if (frame != "3E" && frame != "4E") {
+            throw std::invalid_argument("invalid MC frame format");
+        }
+        if (version != "1997" && version != "2007") {
+            throw std::invalid_argument("invalid DLT645 edition");
+        }
+        auto& mc = device.mcConnection;
+        mc.frame = frame == "4E" ? collector::mc::FrameFormat::Binary4E : collector::mc::FrameFormat::Binary3E;
+        mc.network = static_cast<std::uint8_t>(integer(row.template get<"mc_network">(), 0, 255));
+        mc.station = static_cast<std::uint8_t>(integer(row.template get<"mc_station">(), 0, 255));
+        mc.moduleIo = static_cast<std::uint16_t>(integer(row.template get<"mc_module_io">(), 0, 65535));
+        mc.multidrop = static_cast<std::uint8_t>(integer(row.template get<"mc_multidrop">(), 0, 255));
+        mc.monitoringTimer = static_cast<std::uint16_t>(integer(row.template get<"mc_monitoring_timer">(), 1, 65535));
+        auto& fins = device.finsConnection;
+        fins.destinationNetwork = static_cast<std::uint8_t>(integer(row.template get<"fins_destination_network">(), 0, 127));
+        fins.destinationNode = static_cast<std::uint8_t>(integer(row.template get<"fins_destination_node">(), 0, 254));
+        fins.destinationUnit = static_cast<std::uint8_t>(integer(row.template get<"fins_destination_unit">(), 0, 255));
+        fins.sourceNetwork = static_cast<std::uint8_t>(integer(row.template get<"fins_source_network">(), 0, 127));
+        fins.sourceNode = static_cast<std::uint8_t>(integer(row.template get<"fins_source_node">(), 0, 254));
+        fins.sourceUnit = static_cast<std::uint8_t>(integer(row.template get<"fins_source_unit">(), 0, 255));
+        auto& meter = device.dlt645Connection;
+        meter.version = version == "1997" ? collector::dlt645::Version::V1997 : collector::dlt645::Version::V2007;
+        meter.wakeupBytes = static_cast<std::uint8_t>(integer(row.template get<"dlt645_wakeup_bytes">(), 0, 4));
+        meter.writePassword = std::move(row).template take<"dlt645_write_password">();
+        meter.operatorCode = std::move(row).template take<"dlt645_operator_code">();
         const auto parsedEndpoint = ruvia::parse_json<EndpointConfig>(row.template get<"endpoint">());
         if (!parsedEndpoint.has_value()) {
             throw std::invalid_argument("invalid endpoint configuration");
@@ -245,6 +282,8 @@ ruvia::db_expr defaultText(const ruvia::db_expr& object, std::string_view key, s
 }
 } // namespace detail
 
+namespace {
+
 std::string decryptTargetMqttConfig(
     std::string_view rawMqttJson,
     std::string_view masterKey,
@@ -274,4 +313,81 @@ std::string decryptTargetMqttConfig(
     });
     return ruvia::to_json(*fields);
 }
+
+ruvia::task<collector::RuntimeSnapshot> loadRuntimeSnapshot(ruvia::db_transaction& db, std::string_view masterKey) {
+    using Type = ruvia::db_data_type;
+    using Link = service::link::entities::LinkEntity;
+    using detail::defaultText;
+    collector::RuntimeSnapshot snapshot;
+    const auto endpoint = Link::column<"endpoint">("l").to_expr();
+    const auto collectorLinks = Link::column<"deleted_at">("l").is_null() && (Link::column<"execution">("l") == "collector");
+    auto linkQueryBuilder = db.repository<Link>().query_builder("l");
+    linkQueryBuilder.select({ { "id", Link::column<"id">("l").to_expr().cast(Type::text) }, Link::column<"name">("l").select(), { "mode", defaultText(endpoint, "mode") }, Link::column<"protocol">("l").select(), { "ip", defaultText(endpoint, "ip") }, { "port", defaultText(endpoint, "port", "0") }, Link::column<"status">("l").select(), Link::column<"debug_enabled">("l").select() }).where(collectorLinks).add_order_by(Link::column<"id">("l").asc());
+    auto links = co_await linkQueryBuilder.get_many<persistence::RuntimeLink>();
+    snapshot.links.reserve(links.size());
+    std::unordered_map<std::string_view, std::size_t> linkIndexes;
+    linkIndexes.reserve(links.size());
+    for (auto& row : links) {
+        auto& link = snapshot.links.emplace_back();
+        link.id = std::move(row).take<"id">();
+        link.name = std::move(row).take<"name">();
+        link.mode = std::move(row).take<"mode">();
+        link.protocol = std::move(row).take<"protocol">();
+        link.ip = std::move(row).take<"ip">();
+        link.port = detail::port(row.get<"port">());
+        link.status = std::move(row).take<"status">();
+        link.debugEnabled = row.get<"debug_enabled">();
+        linkIndexes.emplace(link.id, snapshot.links.size() - 1);
+    }
+
+    const auto targetValue = ruvia::db_expr::column("target");
+    auto targetQueryBuilder = db.repository<Link>().query_builder("l");
+    targetQueryBuilder.select({ { "link_id", Link::column<"id">("l").to_expr().cast(Type::text) }, { "id", defaultText(targetValue, "id") }, { "name", defaultText(targetValue, "name") }, { "ip", defaultText(targetValue, "ip") }, { "port", defaultText(targetValue, "port", "0") }, { "status", defaultText(targetValue, "status", "enabled") }, { "mqtt", defaultText(targetValue, "mqtt", "{}") } });
+    ruvia::pg_query_builder(targetQueryBuilder)
+        .join_function(ruvia::pg_join_type::cross, ruvia::db_expr::call("jsonb_array_elements", { ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get(endpoint, "targets"), ruvia::db_expr::value("[]").cast(Type::jsonb) }) }), "target", {}, { .lateral_ = true })
+        .builder()
+        .where(collectorLinks)
+        .and_where(ruvia::pg_column(Link::column<"endpoint">("l")).json_text_equals("mode", "TCP Client"))
+        .add_order_by(Link::column<"id">("l").asc());
+    for (auto targets = co_await targetQueryBuilder.get_many<persistence::RuntimeTarget>(); auto& row : targets) {
+        const auto& linkId = row.get<"link_id">();
+        auto& target = snapshot.links[linkIndexes.at(linkId)].targets.emplace_back();
+        target.id = std::move(row).take<"id">();
+        target.name = std::move(row).take<"name">();
+        target.ip = std::move(row).take<"ip">();
+        target.port = detail::port(row.get<"port">());
+        target.status = std::move(row).take<"status">();
+        target.mqttConfig = decryptTargetMqttConfig(row.get<"mqtt">(), masterKey, linkId, target.id);
+    }
+
+    // 同一次模型投影分出采集执行上下文与完整实时读模型。
+    auto models = co_await loadDeviceModels(db, deviceModelsQuery(db));
+    snapshot.devices.reserve(models.size());
+    snapshot.realtimeDevices.reserve(models.size());
+    for (auto& model : models) {
+        auto& realtime = snapshot.realtimeDevices.emplace_back();
+        realtime.id = model.device.id;
+        realtime.code = model.device.code;
+        realtime.name = model.device.name;
+        realtime.points = std::move(model.points);
+        if (model.execution == "collector" && model.available && model.enabled) {
+            snapshot.devices.push_back(std::move(model.device));
+        }
+    }
+    std::ranges::sort(snapshot.realtimeDevices, {}, &collector::RealtimeDeviceDefinition::id);
+    co_return snapshot;
+}
+
+} // namespace
+
+ruvia::task<void> reloadRuntimeSnapshot(ruvia::web_worker_context& context) {
+    auto snapshot = co_await ruvia::db(context).in_transaction(
+        [&context](ruvia::db_transaction& transaction) {
+            return loadRuntimeSnapshot(transaction, common::masterSecretKey(context));
+        },
+        ruvia::db_transaction_options{ .isolation_ = ruvia::db_transaction_isolation::repeatable_read, .access_mode_ = ruvia::db_transaction_access_mode::read_only }
+    );
+    context.worker_state<std::shared_ptr<collector::SnapshotStore>>()->publish(std::move(snapshot));
+}
+
 } // namespace service::configuration

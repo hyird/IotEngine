@@ -12,6 +12,7 @@
 #include <ruvia/stop_token.h>
 #include <ruvia/task.h>
 
+#include "service/common/collector/collector.port.h"
 #include "service/common/command/command.port.h"
 #include "service/common/types/uuid.h"
 #include "service/common/worker/identity.h"
@@ -28,13 +29,14 @@ class CommandSubmitter final {
     CommandSubmitter(Context& context, ruvia::stop_token stop)
         : database_(ruvia::db(context)),
           redis_(ruvia::redis(context)),
+          collector_(context.template worker_state<common::CollectorPort>()),
           identity_(context.template worker_state<std::optional<common::WorkerIdentity>>()),
           uuidState_(context.template worker_state<common::UuidV7State>()),
           platformId_(context.template worker_state<edge::config::PlatformIdentity>().id),
           stop_(stop) {}
 
     struct PrefetchedTarget final {
-        std::optional<DeviceRoute> collectorRoute;
+        std::optional<common::CollectorRoute> collectorRoute;
         std::string edgeNodeId;
         bool edgeOnline{ false };
     };
@@ -47,6 +49,7 @@ class CommandSubmitter final {
   private:
     ruvia::db_executor database_;
     ruvia::redis_executor redis_;
+    const common::CollectorPort& collector_;
     const std::optional<common::WorkerIdentity>& identity_;
     common::UuidV7State& uuidState_;
     std::string_view platformId_;

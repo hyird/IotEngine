@@ -1,26 +1,21 @@
 #include "service/features/telemetry_flow/fanout.processor.h"
 
 #include <algorithm>
-#include <exception>
+#include <chrono>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <utility>
 
-#include <ruvia/redis_executor.h>
-
 #include "service/common/live/live.message.h"
 #include "service/common/messaging/envelope.h"
 #include "service/common/worker/identity.h"
-#include "service/infra/logging/log.h"
-#include "service/infra/redis/commands.h"
 
 namespace service::telemetry {
 namespace {
 
 namespace topic = message::live::topic;
 using namespace std::chrono_literals;
-using Clock = Fanout::Clock;
 
 void notify(live::LiveHub& hub, const message::RedisChannelScope& scope, std::string_view name, std::string_view ids) {
     hub.notifySubscribers(message::live::channel(scope, name), ids == Changes::kEverything ? std::string_view{} : ids);
@@ -47,16 +42,6 @@ void invalidate(latest::LiveView& view, std::string_view payload) {
         }
     }
     view.invalidate(ids);
-}
-
-ruvia::task<std::optional<Clock::time_point>> connectionDeadline(const ruvia::redis_executor& redis, const message::RedisChannelScope& scope) {
-    co_await latest::expireConnections(redis, scope);
-    const auto deadline = co_await latest::nextDeadline(redis);
-    if (!deadline) {
-        co_return std::nullopt;
-    }
-    const auto now = co_await infra::redis::clockMilliseconds(redis);
-    co_return Clock::now() + std::chrono::milliseconds(*deadline - now);
 }
 
 } // namespace
@@ -116,8 +101,6 @@ ruvia::task<void> Fanout::maintain(ruvia::web_worker_context& context, infra::St
         throw std::logic_error("telemetry requires a live hub");
     }
     auto& view = context.worker_state<latest::LiveView>();
-    const auto redis = ruvia::redis(context).with_options({ .stop_token_ = stop });
-    const auto leases = message::wake::channel(owner.channels, message::wake::kFreshness);
     const auto realtime = message::live::channel(owner.channels, topic::kDeviceRealtime);
     const auto history = message::live::channel(owner.channels, topic::kDeviceHistory);
     const auto device = message::live::channel(owner.channels, topic::kDevice);
@@ -135,20 +118,10 @@ ruvia::task<void> Fanout::maintain(ruvia::web_worker_context& context, infra::St
         wake->notify();
     });
 
-    // 连接截止索引全进程共享，只需一个 Worker 处理；在线截止由各视图独立维护。
-    const bool monitorConnections = owner.index == 0;
-    bool changed = monitorConnections;
-    std::vector<std::string> channels{ realtime, device, protocol };
-    if (monitorConnections) {
-        channels.push_back(leases);
-    }
     const auto watcher = hub->watch(
-        std::move(channels),
+        { realtime, device, protocol },
         [&](std::string_view channel, std::string_view data) {
-            if (channel == leases) {
-                changed = true;
-                wake->notify();
-            } else if (endpoint.devices->generation()) {
+            if (endpoint.devices->generation()) {
                 if (channel == protocol) {
                     view.invalidate();
                 } else {
@@ -159,11 +132,9 @@ ruvia::task<void> Fanout::maintain(ruvia::web_worker_context& context, infra::St
         [&](bool) {
             // 订阅中断期间可能错过设备或协议变更。
             view.invalidate();
-            changed = monitorConnections;
             wake->notify();
         }
     );
-    std::optional<Clock::time_point> connection;
     while (!stop.stop_requested()) {
         endpoint.overflow->flush(view, *hub, realtime, history);
         if (!watcher->confirmed()) {
@@ -174,35 +145,8 @@ ruvia::task<void> Fanout::maintain(ruvia::web_worker_context& context, infra::St
         if (!expired.empty()) {
             hub->notifySubscribers(realtime, message::live::joinIds(expired));
         }
-        bool failed = false;
-        try {
-            if (std::exchange(changed, false) || (connection && *connection <= Clock::now())) {
-                connection = co_await connectionDeadline(redis, owner.channels);
-            }
-        } catch (const std::exception& error) {
-            if (stop.stop_requested()) {
-                break;
-            }
-            if (!ready.signalled()) {
-                throw;
-            }
-            LOG_ERROR << "connection expiry failed: " << error.what();
-            failed = true;
-        }
-        if (failed) {
-            changed = true;
-            (void)co_await wake->wait({ .timeout_ = 250ms, .stop_token_ = stop });
-            continue;
-        }
         ready.markReady();
-        if (changed) {
-            continue;
-        }
-        auto timeout = latest::deadlineWait(message::utcNowMilliseconds(), view.nextDeadline());
-        if (connection) {
-            const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(*connection - Clock::now());
-            timeout = timeout ? (std::min)(*timeout, remaining) : remaining;
-        }
+        const auto timeout = latest::deadlineWait(message::utcNowMilliseconds(), view.nextDeadline());
         if (timeout && *timeout <= 0ms) {
             continue;
         }

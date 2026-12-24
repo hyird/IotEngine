@@ -1,8 +1,7 @@
 #include "service/features/gb28181/query/status_query.h"
 
 #include <cstddef>
-#include <cstdint>
-#include <stdexcept>
+#include <memory>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -11,13 +10,12 @@
 #include <ruvia/db_query.h>
 #include <ruvia/db_repository.h>
 #include <ruvia/model_json.h>
-#include <ruvia/redis_executor.h>
 
 #include "service/common/http/http.h"
 #include "service/common/types/timestamp.h"
+#include "service/features/gb28181/directory.h"
 #include "service/features/gb28181/gb28181.entity.h"
 #include "service/features/gb28181/gb28181.protocol.h"
-#include "service/features/gb28181/projection/config_projection.h"
 
 namespace service::gb28181 {
 
@@ -25,44 +23,51 @@ namespace {
 
 using Device = persistence::Gb28181DeviceEntity;
 using Channel = persistence::Gb28181ChannelEntity;
-using Stream = persistence::Gb28181StreamEntity;
+
+const Directory& directory(ruvia::context& context) {
+    if (context.stop_token().stop_requested()) {
+        service::common::fail(23005, "GB28181 operation cancelled", 503);
+    }
+    return *context.worker_state<std::shared_ptr<Directory>>();
+}
+
+std::string requireDevice(std::string id) {
+    if (id.empty()) {
+        common::fail(23002, "GB28181 连接归属不存在或已过期", 404);
+    }
+    return id;
+}
 
 } // namespace
 
-ruvia::task<void> StatusQuery::requireEnabled(ruvia::context& context) {
-    if (context.stop_token().stop_requested()) {
-        service::common::fail(23005, "GB28181 operation cancelled", 503);
-    }
-    if (!(co_await ConfigProjection::enabled(ruvia::redis(context)))) {
+const Directory& StatusQuery::requireEnabled(ruvia::context& context) {
+    const auto& current = directory(context);
+    if (!current.enabled()) {
         service::common::fail(23002, "GB28181 功能未启用", 404);
     }
+    return current;
+}
+
+bool StatusQuery::mediaStarted(ruvia::context& context) {
+    return directory(context).mediaStatus().started;
 }
 
 ruvia::task<service::message::gb28181::Health> StatusQuery::health(ruvia::context& context) {
-    if (context.stop_token().stop_requested()) {
-        service::common::fail(23005, "GB28181 operation cancelled", 503);
-    }
-    const auto state = co_await ConfigProjection::load(ruvia::redis(context));
-    auto ports = ruvia::parse_json<service::message::gb28181::MediaPorts>(state.mediaPorts);
-    auto capabilities = ruvia::parse_json<service::message::gb28181::MediaCapabilities>(state.mediaCapabilities);
-    if (!ports.has_value() || !capabilities.has_value()) {
-        throw std::runtime_error("GB28181 media state is invalid");
-    }
+    const auto& current = directory(context);
+    const auto state = current.mediaStatus();
     service::message::gb28181::Health result;
-    result.set<"status">(state.mediaStarted ? "ok" : (state.enabled ? "error" : "disabled"))
+    result.set<"status">(state.started ? "ok" : (current.enabled() ? "error" : "disabled"))
         .set<"service">("iot-engine-gb28181")
-        .set<"enabled">(state.enabled)
-        .set<"started">(state.mediaStarted)
+        .set<"enabled">(current.enabled())
+        .set<"started">(state.started)
         .set<"error">(std::string_view{})
-        .set<"mediaPorts">(std::move(ports).value())
-        .set<"mediaCapabilities">(
-            std::move(capabilities).value()
-        );
+        .set<"mediaPorts">(state.started ? control_protocol::mediaPortsJson(state.ports) : message::gb28181::MediaPorts{})
+        .set<"mediaCapabilities">(state.started ? control_protocol::mediaCapabilitiesJson(state.capabilities) : message::gb28181::MediaCapabilities{});
     co_return result;
 }
 
 ruvia::task<service::message::gb28181::DeviceList> StatusQuery::devices(ruvia::context& context) {
-    co_await requireEnabled(context);
+    requireEnabled(context);
     std::vector<device::Device> snapshot;
     std::unordered_map<std::string_view, std::size_t> deviceIndexes;
 
@@ -113,62 +118,12 @@ ruvia::task<service::message::gb28181::DeviceList> StatusQuery::devices(ruvia::c
     co_return result;
 }
 
-ruvia::task<service::message::gb28181::Action> StatusQuery::resolveStream(ruvia::context& context, std::string_view streamId) {
-    co_await requireEnabled(context);
-    if (streamId.empty()) {
-        service::common::fail(23001, "流编号不能为空", 400);
-    }
-
-    auto streamQuery = ruvia::db(context).repository<Stream>().query_builder();
-    streamQuery.where((Stream::column<"stream">() == streamId) && Stream::column<"online">().is_true());
-    bool activeExists = co_await streamQuery.get_exists();
-    if (!activeExists) {
-        const std::string streamKey(streamId);
-        for (const std::string_view candidate : { std::string_view{ "rtsp" }, std::string_view{ "rtmp" }, std::string_view{ "hls" }, std::string_view{ "ts" }, std::string_view{ "fmp4" } }) {
-            if (co_await ruvia::redis(context).get(control_protocol::stream::owner(media::StreamStatus::identity("rtp", streamKey, std::string(candidate))))) {
-                activeExists = true;
-                break;
-            }
-        }
-        if (!activeExists && co_await ruvia::redis(context).get(control_protocol::stream::owner(streamId))) {
-            activeExists = true;
-        }
-    }
-    service::message::gb28181::Action action;
-    action.set<"sent">(activeExists);
-    if (activeExists) {
-        if (const auto cachedDevice = co_await ruvia::redis(context).get(control_protocol::stream::streamDevice(streamId));
-            cachedDevice && !cachedDevice->empty()) {
-            action.set<"deviceId">(*cachedDevice);
-        } else if (streamId.starts_with("gb_")) {
-
-            const auto streamSuffix = std::string_view(streamId).substr(3);
-            const auto idExpr = Device::column<"id">().to_expr();
-            auto deviceQuery = ruvia::db(context).repository<Device>().query_builder();
-            deviceQuery.select({ Device::column<"id">().select() })
-                .where(idExpr != ruvia::db_expr::value(""))
-                .and_where(ruvia::db_expr::call("starts_with", { ruvia::db_expr::value(streamSuffix), idExpr.concat(ruvia::db_expr::value("_")) }).is_true())
-                .and_where(ruvia::db_expr::call("char_length", { idExpr }) + ruvia::db_expr::value(1) < ruvia::db_expr::value(static_cast<std::int64_t>(streamSuffix.size())))
-                .order_by(ruvia::db_expr::call("char_length", { idExpr }), ruvia::order_direction::desc)
-                .limit(1);
-            if (const auto matched = co_await deviceQuery.get_scalar<std::string>();
-                matched && !matched->empty()) {
-                action.set<"deviceId">(*matched);
-            }
-        }
-    }
-    co_return action;
+std::string StatusQuery::sessionDevice(ruvia::context& context, const std::string& sessionId) {
+    return requireDevice(requireEnabled(context).sessionDevice(sessionId));
 }
 
-ruvia::task<std::string> StatusQuery::recordingOwnerKey(ruvia::context& context, const std::string& streamId) {
-    auto streamQuery = ruvia::db(context).repository<Stream>().query_builder();
-    streamQuery.select({ Stream::column<"app">().select(), Stream::column<"schema">().select() })
-        .where((Stream::column<"stream">() == streamId) && Stream::column<"online">().is_true())
-        .order_by(Stream::column<"updated_at">().desc());
-    const auto active = co_await streamQuery.get_first();
-    co_return active
-        ? control_protocol::stream::owner(media::StreamStatus::identity(active->get<"app">(), streamId, active->get<"schema">()))
-        : control_protocol::stream::owner(streamId);
+std::string StatusQuery::streamDevice(ruvia::context& context, const std::string& streamId) {
+    return requireDevice(requireEnabled(context).streamDevice(streamId));
 }
 
 } // namespace service::gb28181

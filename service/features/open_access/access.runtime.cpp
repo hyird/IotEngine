@@ -1,145 +1,28 @@
 #include "service/features/open_access/access.runtime.h"
 
-#include <algorithm>
-#include <array>
-#include <chrono>
-#include <cstddef>
-#include <exception>
-#include <memory>
 #include <optional>
-#include <string>
-#include <string_view>
-#include <utility>
-#include <vector>
 
-#include <ruvia/redis_executor.h>
-#include <ruvia/worker_timer.h>
-
-#include "service/common/access/access.message.h"
-#include "service/common/live/live.port.h"
 #include "service/common/worker/identity.h"
 #include "service/features/open_access/access_audit.h"
 #include "service/features/open_access/access_control.h"
-#include "service/features/open_access/delivery_results.h"
-#include "service/features/open_access/event_dispatcher.h"
-#include "service/features/open_access/outbound.transport.h"
-#include "service/features/open_access/retry_scheduler.h"
-#include "service/features/open_access/target_delivery.h"
-#include "service/infra/logging/log.h"
-#include "service/infra/redis/consumer_notifications.h"
-#include "service/infra/redis/streams.h"
-#include "service/infra/worker/wake.h"
 
 namespace service::access {
 
-namespace {
-constexpr std::string_view kGroup = "iot-engine:open-webhook";
-constexpr std::size_t kBatchSize = 100;
-
-ruvia::task<void> consume(ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop, bool allowPrivateOutbound) {
-    const auto& identity = context.worker_state<std::optional<common::WorkerIdentity>>().value();
-    const auto redis = ruvia::redis(context).with_options({ .stop_token_ = stop });
-    namespace stream = message::access::stream;
-    const std::array streams{ stream::deliveryResult(), stream::audit(), stream::event() };
-    const auto& [resultStream, auditStream, eventStream] = streams;
-    for (const auto& name : streams) {
-        co_await infra::redis::ensureGroup(redis, name, kGroup);
-    }
-    const auto& hub = context.worker_state<std::shared_ptr<common::LivePort>>();
-    const std::array retryChannels{ message::access::retryDeadlineChannel(identity.channels) };
-    bool retryChanged = false;
-    co_await infra::withConsumerNotifications(redis, identity.channels, context.worker(), hub, streams, kGroup, stop, [&](infra::WakeLatch& notifications) -> ruvia::task<void> {
-        OutboundTransport transport(context.worker(), allowPrivateOutbound);
-        delivery::TargetDelivery targets(transport, identity.channels);
-        delivery::EventDeliveryDispatcher events(targets);
-        delivery::DeliveryRetryScheduler retries(targets);
+void AccessDeliveryRuntime::start(const infra::WorkerLaunch& launch) {
+    tasks_.start(launch, [](ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop, std::size_t) -> ruvia::task<void> {
         // 接流量前重建一次，不能沿用上次停机时尚未完成撤权的缓存。
-        if (identity.index == 0) {
+        if (context.worker_state<std::optional<common::WorkerIdentity>>().value().index == 0) {
             co_await session::refresh(context);
         }
+        AccessAuditor auditor(context.worker());
+        auto& state = context.worker_state<AccessWorker>();
+        state.auditor = &auditor;
+        struct Reset final {
+            AccessWorker& state;
+            ~Reset() { state.auditor = nullptr; }
+        } reset{ state };
         ready.markReady();
-        bool recovering = true;
-        const auto consumer = identity.instanceId + ":service-" + std::to_string(identity.index);
-        const auto acknowledge = [&](const infra::redis::StreamBatch& batch) {
-            return infra::redis::acknowledgeAndDeleteMany(redis, identity.channels, batch.stream, kGroup, batch.messages);
-        };
-        while (!stop.stop_requested()) {
-            // 先摘标记再读，挂起期间的队首通知留到下一轮。
-            if (retries.due(std::exchange(retryChanged, false))) {
-                try {
-                    co_await retries.runDue(context, stop);
-                } catch (const std::exception& error) {
-                    if (stop.stop_requested()) {
-                        break;
-                    }
-                    LOG_WARN << "open access delivery retry failed: " << error.what();
-                }
-            }
-            std::vector<infra::redis::StreamBatch> batches;
-            try {
-                batches = co_await infra::redis::consumeGroup(redis, identity.channels, streams, kGroup, consumer, recovering, notifications, stop, retries.deadline(), kBatchSize, std::chrono::minutes(1), false, std::nullopt, &retryChanged);
-            } catch (const std::exception& error) {
-                if (stop.stop_requested()) {
-                    break;
-                }
-                LOG_WARN << "open access stream read failed: " << error.what();
-                recovering = true;
-            }
-            if (batches.empty()) {
-                if (recovering) {
-                    (void)co_await ruvia::sleep_for(context.worker(), std::chrono::milliseconds(250), stop);
-                }
-                continue;
-            }
-            // 每个流至多一批，先持久化日志，再投递事件。
-            const auto findBatch = [&](std::string_view name) -> infra::redis::StreamBatch* {
-                const auto it = std::ranges::find(batches, name, &infra::redis::StreamBatch::stream);
-                return it == batches.end() ? nullptr : &*it;
-            };
-            try {
-                const std::array logs{ findBatch(resultStream), findBatch(auditStream) };
-                for (const auto* batch : logs) {
-                    if (!batch) {
-                        continue;
-                    }
-                    try {
-                        if (batch->stream == resultStream) {
-                            co_await delivery::persistResults(context, batch->messages);
-                        } else {
-                            co_await AccessAuditor::persist(context, batch->messages);
-                        }
-                        co_await acknowledge(*batch);
-                    } catch (const std::exception& error) {
-                        if (stop.stop_requested()) {
-                            throw;
-                        }
-                        LOG_WARN << "open access persistence failed for " << batch->stream << ": " << error.what();
-                        recovering = true;
-                    }
-                }
-                if (auto* incoming = findBatch(eventStream)) {
-                    co_await events.dispatch(context, incoming->stream, kGroup, incoming->messages, stop);
-                }
-            } catch (const std::exception& error) {
-                if (stop.stop_requested()) {
-                    break;
-                }
-                LOG_WARN << "open access dispatch failed: " << error.what();
-                recovering = true;
-            }
-            if (recovering) {
-                (void)co_await ruvia::sleep_for(context.worker(), std::chrono::seconds(5), stop);
-            }
-        }
-    },
-                                              retryChannels,
-                                              &retryChanged);
-}
-} // namespace
-
-void AccessDeliveryRuntime::start(const infra::WorkerLaunch& launch) {
-    tasks_.start(launch, [this](ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop, std::size_t) {
-        return consume(context, ready, std::move(stop), allowPrivateOutbound_);
+        co_await auditor.run(context, stop);
     });
 }
 

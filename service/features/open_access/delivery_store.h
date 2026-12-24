@@ -3,78 +3,48 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <exception>
+#include <list>
 #include <memory>
 #include <optional>
-#include <span>
 #include <string>
-#include <string_view>
-#include <vector>
 
 #include <ruvia/task.h>
 #include <ruvia/web_worker.h>
 
-#include "service/common/messaging/redis_scope.h"
-#include "service/features/open_access/access.entity.h"
+#include "service/common/telemetry/telemetry.port.h"
 #include "service/features/open_access/access.types.h"
 
 namespace service::access::delivery {
 
-inline constexpr std::int64_t kDeliveryProgressTtlSeconds = 7 * 24 * 60 * 60;
+struct Attempt final {
+    std::shared_ptr<const Delivery> event;
+    Target target;
+    std::int64_t previousAttempts{};
+    bool lastTarget{};
+    DeliveryResponse response;
+    std::int64_t completedAtMs{};
+    std::string logId;
 
-// 一个队首一份计划。候选和筛选出的目标都借用本批的授权目录，直到所有投递完成。
-struct InitialDelivery final {
-    Delivery delivery;
-    std::span<const std::shared_ptr<const Target>> candidates;
-    std::vector<const Target*> targets;
-    std::exception_ptr error;
+    std::size_t bytes() const noexcept {
+        return event->body.size() + target.headers.size() + target.url.size() + target.secret.size() +
+            (target.mqtt ? target.mqtt->username.size() + target.mqtt->password.size() : 0);
+    }
 };
 
-ruvia::task<void> initialTargets(ruvia::web_worker_context& context, std::span<InitialDelivery> events);
+// 进程共享一个投递窗口，每台设备一轮最多四个；重试单独保留四个名额。
+inline constexpr int kInitialLimit = 128;
+inline constexpr int kRetryLimit = 4;
+inline constexpr std::size_t kDeliveryBytes = 4 * 1024 * 1024;
 
-class DeliveryResults final {
-  public:
-    explicit DeliveryResults(const message::RedisChannelScope& scope);
-
-    ruvia::task<void> enqueue(
-        ruvia::web_worker_context& context,
-        const Target& target,
-        const Delivery& delivery,
-        const DeliveryResponse& response,
-        std::string_view claimToken,
-        std::int64_t previousAttempts
-    ) const;
-
-  private:
-    std::string stream_;
-    std::string inputChannel_;
-    std::string retryChannel_;
+struct Batch final {
+    std::list<Attempt> attempts;
+    std::uint64_t published{};
+    bool retired{};
+    std::optional<std::chrono::milliseconds> delay;
 };
 
-// 首次失败起保留期与投递进度一致；重排只改变分数，不延长原始 TTL。
-inline constexpr std::chrono::milliseconds kRetryInitialDelay{ 1000 };
-inline constexpr std::chrono::milliseconds kRetryMaximumDelay = std::chrono::minutes(30);
-// 认领租约覆盖最长 30 秒的投递超时；认领者失联后条目到期，由其他 Worker 接手。
-inline constexpr std::chrono::milliseconds kRetryClaimLease = std::chrono::minutes(2);
-// 一次认领的条目并发投递，与单事件目标并发上限一致。
-inline constexpr std::size_t kTargetConcurrency = 4;
-
-// 第 attempts 次失败后的等待：1 秒起逐次翻倍，封顶 30 分钟。
+// 停机时不再订阅和读取新事件，只结算已完成的请求。
+ruvia::task<Batch> advance(ruvia::web_worker_context& context, const std::list<Attempt>& active, std::list<Attempt>& completed, common::LiveSubscription* subscription);
 std::chrono::milliseconds retryDelay(std::int64_t attempts);
-
-struct RetryClaim final {
-    std::vector<DeliveryRetryRecord> records;
-    std::string token;
-    std::optional<std::chrono::milliseconds> wait;
-};
-
-ruvia::task<RetryClaim> claimRetries(ruvia::web_worker_context& context);
-
-struct RetryTarget final {
-    const Target* target{};
-    std::exception_ptr error;
-};
-
-ruvia::task<void> prepareRetries(ruvia::web_worker_context& context, const RetryClaim& claim, std::span<RetryTarget> targets);
 
 } // namespace service::access::delivery

@@ -14,10 +14,9 @@
 #include <ruvia/db_query.h>
 #include <ruvia/db_repository.h>
 #include <ruvia/model_json.h>
-#include <ruvia/redis_executor.h>
 
 #include "service/common/access/realtime.types.h"
-#include "service/common/configuration/configuration.message.h"
+#include "service/common/collector/collector.port.h"
 #include "service/common/database/expression.h"
 #include "service/common/http/http.h"
 #include "service/common/telemetry/latest.message.h"
@@ -34,48 +33,6 @@
 namespace service::open_access {
 
 namespace sql = service::common::database;
-
-namespace {
-
-ruvia::task<std::optional<service::message::realtime::Device>> loadRealtimeDevice(
-    ruvia::context& c,
-    std::string_view deviceId
-) {
-    const auto version = co_await ruvia::redis(c).get(service::message::projection::kRuntimeActiveVersionKey);
-    if (!version) {
-        throw std::runtime_error("runtime is not ready");
-    }
-    const auto deviceKey = service::message::projection::realtimeDeviceKey(*version, deviceId);
-    const auto pointsKey = service::message::projection::realtimeDevicePointsKey(*version, deviceId);
-    auto pipeline = ruvia::redis(c).pipeline();
-    pipeline.hget_all(deviceKey);
-    pipeline.lrange(pointsKey, 0, -1);
-    auto [fields, points] = co_await std::move(pipeline).exec_as<std::vector<ruvia::redis_key_value>, std::vector<std::string>>();
-    service::message::realtime::Device result;
-    for (auto& field : fields) {
-        if (field.key() == "id") {
-            result.id = std::move(field).take_value();
-        } else if (field.key() == "code") {
-            result.code = std::move(field).take_value();
-        } else if (field.key() == "name") {
-            result.name = std::move(field).take_value();
-        }
-    }
-    if (result.id.empty()) {
-        co_return std::nullopt;
-    }
-    result.points.reserve(points.size());
-    for (const auto& point : points) {
-        auto decoded = service::message::realtime::decodePoint(point);
-        if (!decoded) {
-            throw std::runtime_error("invalid realtime point projection");
-        }
-        result.points.push_back(std::move(*decoded));
-    }
-    co_return result;
-}
-
-} // namespace
 
 std::string_view ExternalQueryService::parameter(const ruvia::context_request& request, std::string_view name) {
     const auto field = request.unique_query(name);
@@ -124,7 +81,7 @@ ruvia::task<ruvia::json_value> ExternalQueryService::realtime(ruvia::context& c,
     if (!session.allowsDevice(deviceId)) {
         service::common::fail(kForbiddenErrorCode, "AccessKey 无权访问该设备", 403);
     }
-    auto device = co_await loadRealtimeDevice(c, deviceId);
+    const auto device = common::requirePort<common::CollectorPort>(c, "Collector port is not registered").realtimeDevice(deviceId);
     if (!device) {
         service::common::fail(kNotFoundErrorCode, "设备不存在", 404);
     }
@@ -139,14 +96,14 @@ ruvia::task<ruvia::json_value> ExternalQueryService::realtime(ruvia::context& c,
         common::fail(kNotFoundErrorCode, "设备不存在", 404);
     }
     points.reserve(device->points.size());
-    for (auto& point : device->points) {
+    for (const auto& point : device->points) {
         const auto* current = live->find(point.id);
         auto& item = points.emplace_back();
-        item.set<"id">(std::move(point.id)).set<"name">(std::move(point.name));
+        item.set<"id">(point.id).set<"name">(point.name);
         if (current && current->conditionalUnit && current->reading) {
             item.set<"unit">(current->unit());
         } else {
-            item.set<"unit">(std::move(point.unit));
+            item.set<"unit">(point.unit);
         }
         if (!current || !current->reading) {
             item.set_null<"value">().set_null<"time">();

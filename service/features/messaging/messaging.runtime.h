@@ -20,12 +20,11 @@ class OutboxRuntime final : private OutboxProcessor {
   public:
     OutboxRuntime(
         observability::RuntimeDiagnostics& observability,
-        std::size_t collectorWorkerCount,
         const ruvia::db_config* database,
-        std::function<void()> requestConfig,
+        std::function<void(std::string_view)> onChange,
         Policy policy = {}
-    ) : OutboxProcessor(observability, collectorWorkerCount, policy),
-        requestConfig_(std::move(requestConfig)) {
+    ) : OutboxProcessor(observability, policy),
+        onChange_(std::move(onChange)) {
         if (database) {
             database_.emplace(*database);
         }
@@ -57,7 +56,7 @@ class OutboxRuntime final : private OutboxProcessor {
 
     ruvia::task<void> run(ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop);
 
-    std::function<void()> requestConfig_;
+    std::function<void(std::string_view)> onChange_;
     std::optional<ruvia::db_config> database_;
     infra::WorkerTaskGroup<> tasks_;
 };

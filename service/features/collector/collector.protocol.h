@@ -47,7 +47,6 @@ class AcquisitionCycle final {
         if (id_.empty()) {
             id_ = acquisitionIdentity(connection, generation_);
         }
-        started_ = true;
         return id_;
     }
 
@@ -60,7 +59,6 @@ class AcquisitionCycle final {
         }
         response.acquisitionId = id_;
         response.parsed.acquisitionId = id_;
-        response.parsed.messageId = id_;
         if (!collected_) {
             // 原报留给调试，只有多响应轮次才需要合并点位。
             collected_ = response;
@@ -99,13 +97,12 @@ class AcquisitionCycle final {
             }
             actions.push_back(std::move(result));
         }
-        if (started_ || collected_) {
+        if (!id_.empty()) {
             actions.push_back({ .kind = ProtocolActionKind::FinishAcquisition, .reason = failed_ ? (collected_ ? "partial" : "failed") : "success", .acquisitionId = id_, .acquisitionSummary = true });
         }
         id_.clear();
         collected_.reset();
         failed_ = false;
-        started_ = false;
         ++generation_;
     }
 
@@ -115,7 +112,6 @@ class AcquisitionCycle final {
     std::optional<ProtocolAction> collected_;
     std::shared_ptr<message::PointReport> summary_;
     bool failed_ = false;
-    bool started_ = false;
 };
 
 class CommandCapabilitySession;
@@ -173,24 +169,9 @@ class ProtocolSessionFactory {
         return { bytes.begin(), bytes.end() };
     }
 
-    void validateLink(const LinkDefinition& link) const {
-        const auto& descriptor = definition();
-        if (link.protocol != descriptor.name) {
-            throw std::invalid_argument("protocol factory does not match link");
-        }
-        if (link.mode != "TCP Server" && link.mode != "TCP Client") {
-            throw std::invalid_argument("unsupported collector link mode");
-        }
-        const auto capability = link.mode == "TCP Server" ? ProtocolCapability::TcpServer
-                                                          : ProtocolCapability::TcpClient;
-        if (!descriptor.capabilities.has(capability)) {
-            throw std::invalid_argument(std::string(descriptor.name) + " does not support " + link.mode + " links");
-        }
-    }
-
     [[nodiscard]] std::unique_ptr<ProtocolSession>
     createSession(const LinkDefinition& link, std::string_view connectionId, std::string_view targetId, const std::shared_ptr<const RuntimeSnapshot>& snapshot) const {
-        validateLink(link);
+        definition().validateLink(link);
         if (!snapshot) {
             throw std::invalid_argument("protocol snapshot is null");
         }
@@ -198,12 +179,11 @@ class ProtocolSessionFactory {
             throw std::invalid_argument("TCP Server session cannot have a client target");
         }
         std::vector<const DeviceDefinition*> devices;
-        for (const auto& device : snapshot->devices) {
-            if (device.linkId == link.id && device.protocol == definition().name &&
-                (targetId.empty() || device.targetId == targetId)) {
+        snapshot->visitDevices(link.id, targetId, [&](const DeviceDefinition& device) {
+            if (device.protocol == definition().name) {
                 devices.push_back(&device);
             }
-        }
+        });
         auto session = createDeviceSession(link, connectionId, targetId, snapshot, std::move(devices));
         if (!session) {
             throw std::runtime_error("protocol factory returned a null session");

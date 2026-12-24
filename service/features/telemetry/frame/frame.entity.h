@@ -38,12 +38,12 @@ SELECT device_id, to_timestamp(observed / 1000.0::float8), id, layout_id, to_tim
 
 inline const std::string kReplayFrames = std::string(kInsertFrames) + " ON CONFLICT (device_id, report_time, id) DO NOTHING";
 
-// 多个归属方可同时首次写入同一组报文，按主键顺序取得唯一索引项。
+// 同一 PUBLISH 可跨批保存；后续批次和重投都复用首次提交的原文及授权范围。
 inline constexpr std::string_view kInsertPackets = R"sql(
 INSERT INTO telemetry_packet(id, payload, device_ids)
 SELECT id, substr($5::bytea, pos, len), devices
   FROM unnest($1::uuid[], $2::jsonb[], $3::int[], $4::int[]) AS batch(id, devices, pos, len)
- ORDER BY id ON CONFLICT (id) DO NOTHING
+ ON CONFLICT (id) DO NOTHING
 )sql";
 
 } // namespace service::telemetry::persistence

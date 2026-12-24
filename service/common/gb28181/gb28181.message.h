@@ -1,26 +1,42 @@
 #pragma once
 
-#include <cstddef>
 #include <cstdint>
 #include <string>
-#include <string_view>
+#include <variant>
 
 #include <ruvia/model_json.h>
 
 namespace service::message::gb28181 {
 
-// Fixed Hash written by every Collector at startup. Service Workers read the
-// enabled flag and media health from it; the gb28181 module reads media_started
-// before proxying /media requests to the process-local ZLMediaKit listener.
-inline constexpr std::string_view kStateKey{ "iot:state:gb28181:config" };
-inline constexpr std::string_view kStateEnabledField{ "enabled" };
-inline constexpr std::string_view kStateMediaStartedField{ "media_started" };
-inline constexpr std::string_view kStateMediaPortsField{ "media_ports" };
-inline constexpr std::string_view kStateMediaCapabilitiesField{ "media_capabilities" };
+enum class Operation {
+    Catalog,
+    RenameDevice,
+    RenameChannel,
+    PreviewStart,
+    PreviewStop,
+    PreviewHeartbeat,
+    Ptz,
+    PtzPosition,
+    Recording,
+    RecordingStart,
+    RecordingStop
+};
 
-// The GB28181 module sends ControlRequest; the feature forwards it unchanged to the
-// owning Collector. Replies carry code, message and an operation-specific data model.
-RUVIA_MODEL(ControlRequest, RUVIA_OPTIONAL_FIELD_NAME("device_id", deviceId, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("channel_id", channelId, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("stream_id", streamId, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("session_id", sessionId, ruvia::model_string), RUVIA_OPTIONAL_FIELD(name, ruvia::model_string), RUVIA_OPTIONAL_FIELD(action, ruvia::model_string), RUVIA_OPTIONAL_FIELD(speed, std::int64_t), RUVIA_OPTIONAL_FIELD(pan, double), RUVIA_OPTIONAL_FIELD(tilt, double), RUVIA_OPTIONAL_FIELD(zoom, double));
+// Identifiers and parameters are owned across Worker boundaries. Even viewer
+// and stream commands carry the exact device that passed the resource ACL.
+struct ControlRequest final {
+    Operation operation;
+    std::string deviceId;
+    std::string channelId;
+    std::string sessionId;
+    std::string streamId;
+    std::string name;
+    std::string action;
+    std::uint8_t speed{};
+    double pan{};
+    double tilt{};
+    double zoom{};
+};
 
 RUVIA_MODEL(MediaPorts, RUVIA_OPTIONAL_FIELD(http, std::int64_t), RUVIA_OPTIONAL_FIELD(https, std::int64_t), RUVIA_OPTIONAL_FIELD(rtsp, std::int64_t), RUVIA_OPTIONAL_FIELD(rtsps, std::int64_t), RUVIA_OPTIONAL_FIELD(rtmp, std::int64_t), RUVIA_OPTIONAL_FIELD(rtmps, std::int64_t), RUVIA_OPTIONAL_FIELD(rtc, std::int64_t), RUVIA_OPTIONAL_FIELD(srt, std::int64_t));
 
@@ -40,34 +56,6 @@ RUVIA_MODEL(PreviewStart, RUVIA_OPTIONAL_FIELD(sent, bool), RUVIA_OPTIONAL_FIELD
 
 RUVIA_MODEL(PreviewStop, RUVIA_OPTIONAL_FIELD(stopped, bool), RUVIA_OPTIONAL_FIELD_NAME("session_id", sessionId, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("stream_id", streamId, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("bye_sent", byeSent, bool), RUVIA_OPTIONAL_FIELD_NAME("rtp_server_closed", rtpServerClosed, bool));
 
-RUVIA_MODEL(Action, RUVIA_OPTIONAL_FIELD(sent, bool), RUVIA_OPTIONAL_FIELD_NAME("device_id", deviceId, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("channel_id", channelId, ruvia::model_string), RUVIA_OPTIONAL_FIELD(recording, bool));
-
-RUVIA_MODEL(OperationResponse, RUVIA_OPTIONAL_FIELD(code, std::int64_t), RUVIA_OPTIONAL_FIELD(message, ruvia::model_string));
-
-RUVIA_MODEL(HealthResponse, RUVIA_OPTIONAL_FIELD(code, std::int64_t), RUVIA_OPTIONAL_FIELD(message, ruvia::model_string), RUVIA_OPTIONAL_FIELD(data, Health));
-
-RUVIA_MODEL(DeviceListResponse, RUVIA_OPTIONAL_FIELD(code, std::int64_t), RUVIA_OPTIONAL_FIELD(message, ruvia::model_string), RUVIA_OPTIONAL_FIELD(data, DeviceList));
-
-RUVIA_MODEL(PreviewStartResponse, RUVIA_OPTIONAL_FIELD(code, std::int64_t), RUVIA_OPTIONAL_FIELD(message, ruvia::model_string), RUVIA_OPTIONAL_FIELD(data, PreviewStart));
-
-RUVIA_MODEL(PreviewStopResponse, RUVIA_OPTIONAL_FIELD(code, std::int64_t), RUVIA_OPTIONAL_FIELD(message, ruvia::model_string), RUVIA_OPTIONAL_FIELD(data, PreviewStop));
-
-RUVIA_MODEL(ActionResponse, RUVIA_OPTIONAL_FIELD(code, std::int64_t), RUVIA_OPTIONAL_FIELD(message, ruvia::model_string), RUVIA_OPTIONAL_FIELD(data, Action));
-
-inline constexpr std::string_view kSessionOwnerPrefix{ "iot:gb28181:session-owner:" };
-inline constexpr std::string_view kSessionDevicePrefix{ "iot:gb28181:session-device:" };
-inline constexpr std::string_view kStreamDevicePrefix{ "iot:gb28181:stream-device:" };
-
-inline std::string sessionOwnerKey(std::string_view sessionId) {
-    return std::string(kSessionOwnerPrefix) + std::string(sessionId);
-}
-
-inline std::string sessionDeviceKey(std::string_view sessionId) {
-    return std::string(kSessionDevicePrefix) + std::string(sessionId);
-}
-
-inline std::string streamDeviceKey(std::string_view streamId) {
-    return std::string(kStreamDevicePrefix) + std::string(streamId);
-}
+using ControlResult = std::variant<std::monostate, PreviewStart, PreviewStop, bool>;
 
 } // namespace service::message::gb28181

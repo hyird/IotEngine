@@ -9,7 +9,6 @@
 #include <ruvia/task.h>
 #include <ruvia/web_worker.h>
 
-#include "service/common/messaging/stream.h"
 #include "service/features/open_access/access.types.h"
 
 namespace service::access::delivery {
@@ -22,13 +21,6 @@ ruvia::task<RealtimeBatch> loadRealtimeDataBatch(
     ruvia::web_worker_context& context,
     std::span<const std::string_view> deviceIds,
     const Catalog& catalog
-);
-
-Delivery buildDelivery(
-    ruvia::web_worker_context& context,
-    const message::StreamMessage& message,
-    const DeviceCatalog& catalog,
-    const RealtimeBatch& realtime
 );
 
 } // namespace service::access::delivery

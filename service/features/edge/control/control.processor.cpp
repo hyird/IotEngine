@@ -15,7 +15,6 @@
 #include "service/common/http/http.h"
 #include "service/common/messaging/envelope.h"
 #include "service/common/types/uuid.h"
-#include "service/common/worker/identity.h"
 #include "service/features/edge/edge.config.h"
 #include "service/features/edge/edge.protocol.h"
 #include "service/features/edge/session/session.processor.h"
@@ -33,7 +32,8 @@ ruvia::task<std::optional<std::chrono::milliseconds>> NodeCommandDispatcher::exp
     using Task = service::edge_node::entities::EdgeTaskEntity;
     const auto pending = (Task::column<"task_type">() == service::message::edge::kIoTaskType && Task::column<"status">() == std::string_view("pending"));
     const auto deadline = ruvia::pg_expr::json_get_text(Task::column<"request">().to_expr(), "startBeforeMs").cast(ruvia::db_data_type::big_int);
-    const auto now = ruvia::pg_expr::extract(ruvia::pg_date_part::epoch, ruvia::pg_expr::clock_timestamp()) * ruvia::db_expr::value(std::int64_t{ 1000 });
+    // 判断过期与写 completed_at 使用同一个语句时间，避免在临界点提前记为失败。
+    const auto now = ruvia::pg_expr::extract(ruvia::pg_date_part::epoch, ruvia::db_expr::now()) * ruvia::db_expr::value(std::int64_t{ 1000 });
     auto expired = ruvia::db(context).repository<Task>().update_builder();
     IoTimeoutResult result;
     result.set<"message">("控制发送期限已过，未执行");
@@ -45,7 +45,8 @@ ruvia::task<std::optional<std::chrono::milliseconds>> NodeCommandDispatcher::exp
         .and_where(deadline <= now);
     (void)co_await expired.execute();
     auto next = ruvia::db(context).repository<Task>().query_builder();
-    next.select({ { "delay", ((ruvia::db_expr::min)(deadline)-now).cast(ruvia::db_data_type::big_int) } }).where(pending);
+    const auto remaining = ruvia::db_expr::call("ceil", { (ruvia::db_expr::min)(deadline)-now });
+    next.select({ { "delay", remaining.cast(ruvia::db_data_type::big_int) } }).where(pending);
     const auto delay = co_await next.get_scalar<std::int64_t>();
     if (!delay) {
         co_return std::nullopt;
@@ -141,7 +142,7 @@ ruvia::task<void> NodeCommandDispatcher::executeOperation(ruvia::context& contex
     if (wire.empty()) {
         service::common::fail(10002, "Invalid edge control request", 400);
     }
-    co_await dispatch::enqueue(ruvia::redis(context), context.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, nodeId, service::message::edge::egressKey(nodeId), wire);
+    co_await dispatch::enqueue(context, nodeId, service::message::edge::egressKey(nodeId), wire);
 }
 
 common::EdgeNodePort nodePort() {

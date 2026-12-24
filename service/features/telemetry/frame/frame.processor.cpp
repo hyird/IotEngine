@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <charconv>
 #include <cstddef>
-#include <optional>
 #include <stdexcept>
 #include <utility>
 
@@ -15,7 +14,6 @@ namespace service::telemetry {
 namespace {
 
 using message::telemetry::kMediaType;
-using message::telemetry::LayoutPoint;
 using LayoutEntity = device::entities::TelemetryLayoutEntity;
 using Expr = ruvia::db_expr;
 using Type = ruvia::db_data_type;
@@ -241,13 +239,8 @@ void HistoryBatch::add(const Frame& frame, const message::ParsedDeviceMessage& i
     firstParts_.number(parts_ + 1);
     if (const auto& packet = input.packetScope) {
         packetIds_.text(packet->id);
-        if (packets_.insert(packet->id).second) {
-            const auto bytes = std::as_bytes(std::span(*input.rawPayloads.front()));
-            sharedIds_.text(packet->id);
-            scopes_.text(ruvia::to_json(packet->devices));
-            positions_.number(static_cast<std::int64_t>(shared_.size()) + 1);
-            lengths_.number(static_cast<std::int64_t>(bytes.size()));
-            shared_.insert(shared_.end(), bytes.begin(), bytes.end());
+        if (packets_.try_emplace(packet->id, &input).second) {
+            packetBytes_ += input.rawPayloads.front()->size();
         }
     } else {
         packetIds_.null();
@@ -282,6 +275,20 @@ void HistoryBatch::insertLayouts(ruvia::db_write_query_builder<LayoutEntity>& in
 }
 
 void HistoryBatch::append(const ruvia::db_executor& database, ruvia::db_pipeline& pipeline, bool replay) {
+    if (!packets_.empty()) {
+        persistence::Column ids, scopes, positions, lengths;
+        std::vector<std::byte> shared;
+        shared.reserve(packetBytes_);
+        for (const auto& [id, input] : packets_) {
+            const auto bytes = std::as_bytes(std::span(*input->rawPayloads.front()));
+            ids.text(id);
+            scopes.text(ruvia::to_json(input->packetScope->devices));
+            positions.number(static_cast<std::int64_t>(shared.size()) + 1);
+            lengths.number(static_cast<std::int64_t>(bytes.size()));
+            shared.insert(shared.end(), bytes.begin(), bytes.end());
+        }
+        pipeline.execute(persistence::kInsertPackets, ids.finish(), scopes.finish(), positions.finish(), lengths.finish(), std::move(shared));
+    }
     if (hasNewLayouts()) {
         auto insert = database.repository<LayoutEntity>().insert_builder();
         insertLayouts(insert);
@@ -291,10 +298,6 @@ void HistoryBatch::append(const ruvia::db_executor& database, ruvia::db_pipeline
         offsets_.number(static_cast<std::int64_t>(raw_.size()) + 1);
         const std::string_view statement = replay || backfillOnly_ ? std::string_view(persistence::kReplayFrames) : persistence::kInsertFrames;
         pipeline.execute(statement, devices_.finish(), observed_.finish(), ids_.finish(), layoutsIds_.finish(), received_.finish(), backfills_.finish(), replayable_.finish(), readings_.finish(), quality_.finish(), packetIds_.finish(), firstParts_.finish(), lastParts_.finish(), offsets_.finish(), std::move(raw_));
-    }
-    // 同一份原文可能被多个归属方引用。最后才争用唯一索引，不让其他事务等整批写入。
-    if (!packets_.empty()) {
-        pipeline.execute(persistence::kInsertPackets, sharedIds_.finish(), scopes_.finish(), positions_.finish(), lengths_.finish(), std::move(shared_));
     }
 }
 

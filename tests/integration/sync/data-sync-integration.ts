@@ -229,6 +229,7 @@ async function send(value: number, offsetMs: number, recordId = id()) {
 }
 // 规则变更经通知异步生效。
 const ruleChanges = await watchTopic(redisUrl, 'sync');
+const commandChanges = await watchTopic(redisUrl, 'command');
 const rulesApplied = () => ruleChanges.changed();
 const rulePayload = (overrides: Json = {}) => ({
     name: `${tag}-a`,
@@ -566,6 +567,10 @@ try {
     assert.equal(submitted.source_value, '20');
     assert.equal(submitted.target_value, '41');
     assert.equal(submitted.command, commandId);
+    await until(
+        () => commandChanges.payloads.some((ids) => ids.split(',').includes(commandId)),
+        'committed synchronization command was not published to the live view'
+    );
     const [operation] =
         await db`SELECT o.device_id::text AS device, o.elements, r.actor, r.idempotency_key::text AS key
         FROM command_operation o JOIN command_request r ON r.id=o.request_id WHERE o.id=${commandId}`;
@@ -861,6 +866,7 @@ try {
 } finally {
     socket?.close();
     await ruleChanges.close();
+    await commandChanges.close();
     await db`UPDATE data_sync_rule SET deleted_at=NOW() WHERE name LIKE ${`${tag}%`} AND deleted_at IS NULL`;
     await db`DELETE FROM sys_resource_grant WHERE subject_type='user' AND subject_id=${limited}`;
     await db`UPDATE device SET deleted_at=NOW() WHERE id IN ${db([source, target, manual, offline])}`;

@@ -4,7 +4,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -12,11 +14,14 @@
 #include <unordered_set>
 #include <vector>
 
+#include <ruvia/worker_ref.h>
+
+#include "service/common/live/live.message.h"
 #include "service/common/live/live.port.h"
 
 namespace service::live {
 
-// Each Service or Collector Worker owns one hub. Only the connection driver
+// Each Worker owns one hub. Only the connection driver
 // controls wire state; request handlers receive the LivePort interface.
 class LiveHub final : public common::LivePort, public std::enable_shared_from_this<LiveHub> {
   public:
@@ -94,6 +99,25 @@ class LiveHub final : public common::LivePort, public std::enable_shared_from_th
     std::unordered_map<std::string, std::vector<std::weak_ptr<ChannelWatcher>>, StringHash, std::equal_to<>> watchersByChannel_;
     std::vector<std::weak_ptr<Subscriber>> subscriberSnapshot_;
     std::vector<std::weak_ptr<ChannelWatcher>> watcherSnapshot_;
+};
+
+// 合并不同接入点的变更。每个有读者的 Worker 至多有一个唤醒在途。
+class LocalChanges final : public std::enable_shared_from_this<LocalChanges> {
+  public:
+    LocalChanges(ruvia::worker_ref worker, const std::shared_ptr<LiveHub>& hub, const message::RedisChannelScope& scope);
+    void notify(std::string_view topic, std::string_view ids);
+
+  private:
+    struct Channel {
+        std::string name;
+        std::shared_ptr<const std::atomic_size_t> readers;
+    };
+
+    ruvia::worker_ref worker_;
+    std::weak_ptr<LiveHub> hub_;
+    std::map<std::string_view, Channel, std::less<>> channels_;
+    std::mutex mutex_;
+    message::live::ChangeSet pending_;
 };
 
 } // namespace service::live

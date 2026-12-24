@@ -16,6 +16,10 @@ namespace {
 using service::telemetry::DeviceState;
 using service::telemetry::FramePtr;
 using service::telemetry::Retention;
+using service::telemetry::SnapshotBatch;
+namespace persistence = service::telemetry::persistence;
+
+RUVIA_MODEL(Snapshot, RUVIA_REQUIRED_FIELD(device_id, ruvia::uuid), RUVIA_REQUIRED_FIELD(latest, ruvia::model_array<persistence::SourceFrame>), RUVIA_REQUIRED_FIELD(anchors, ruvia::model_map<std::int64_t>), RUVIA_REQUIRED_FIELD(recent, persistence::ReplayWindow), RUVIA_REQUIRED_FIELD(last_report_at_ms, std::int64_t), RUVIA_REQUIRED_FIELD(online_until_ms, std::int64_t), RUVIA_REQUIRED_FIELD(derived, ruvia::json_value), RUVIA_OPTIONAL_FIELD(derived_due_ms, std::int64_t), RUVIA_OPTIONAL_FIELD(sync_sources, ruvia::json_value));
 
 constexpr Retention kReport{ .everyReport = true, .onlineWindowMs = 300 };
 constexpr Retention kChange{ .everyReport = false, .onlineWindowMs = 300 };
@@ -179,6 +183,64 @@ void testDeduplication() {
     }
 }
 
+void testSnapshotRoundTrip() {
+    constexpr std::string_view id = "00000000-0000-7000-8000-000000000001";
+    constexpr std::string_view second = "00000000-0000-7000-8000-000000000002";
+    Fixture device;
+    const auto original = test::sample("first-\"frame", 1000, R"({"values":{
+        "wide":{"value":18446744073709551615},"replace":{"value":"old"},
+        "stale":{"value":null,"derived":true,"quality":"stale"},"decimal":{"value":1.2300e+20},
+        "nested":{"value":[1,{"k":"],\""}]},"flag":{"value":false}}})");
+    (void)device.state.observe(device.decode(original), kReport);
+    SnapshotBatch batch;
+    batch.add(id, device.state, std::nullopt);
+
+    auto update = test::sample("next", 1000, R"({"values":{"replace":{"value":"new"},"other":{"value":null}}})");
+    device.state.sequence(update);
+    (void)device.state.observe(device.decode(update), kReport);
+    device.state.remember({ ruvia::uuid{ id } });
+    device.state.remember({ ruvia::uuid{ second }, update.observedAtMs, update.occurredAtMs });
+    batch.add(second, device.state, ruvia::json_value::parse(R"({"sync":1.50})").value());
+    const auto rows = ruvia::parse_json<ruvia::model_array<Snapshot>>(batch.finish()).value();
+    require(rows.size() == 2 && rows[0].get<"device_id">() == ruvia::uuid{ id } && rows[1].get<"device_id">() == ruvia::uuid{ second }, "snapshot batch mixed devices");
+    const auto restore = [&device](std::string_view deviceId, const Snapshot& row) {
+        DeviceState restored;
+        for (const auto& source : row.get<"latest">()) {
+            persistence::restoreSource(restored, deviceId, source, device.decode.layouts);
+        }
+        return restored;
+    };
+    const auto full = restore(id, rows[0]);
+    require(full.points.at("replace").value() == R"("old")" && full.points.at("wide").value() == "18446744073709551615" && full.points.at("stale").quality() == "stale", "a later report changed a completed snapshot");
+    const auto partial = restore(second, rows[1]);
+    require(partial.points.size() == device.state.points.size(), "partial snapshot lost a point");
+    for (const auto& [key, expected] : device.state.points) {
+        const auto& actual = partial.points.at(key);
+        require(actual.value() == expected.value() && actual.quality() == expected.quality() && actual.frame->id == expected.frame->id && actual.frame->receivedAt == expected.frame->receivedAt && actual.ordinal == expected.ordinal, "a partial snapshot changed the value, quality or source of " + key);
+    }
+    const auto& window = rows[1].get<"recent">();
+    require(window.get<"received">() == 1001 && window.get<"at">() == 1000 && window.get<"after">() == 1000, "same-time replay cursor was confused with the deduplication cursor");
+    const auto& ids = window.get<"ids">();
+    require(ids && ids->size() == 1 && (*ids)[0] == ruvia::uuid{ id }, "snapshot did not retain the non-replayable prefix");
+    const auto& sync = rows[1].get<"sync_sources">();
+    require(sync && sync->view() == R"({"sync":1.50})", "snapshot changed a sync candidate");
+}
+
+void testSnapshotFrameLimit() {
+    constexpr std::string_view id = "00000000-0000-7000-8000-000000000001";
+    Fixture device;
+    device.state.snapshotSaved(id, 1000);
+    for (std::size_t index = 0; index < service::telemetry::kSnapshotFrameLimit; ++index) {
+        require(!device.state.snapshotDue(1000), "high-rate device saved before its replay budget was used");
+        auto input = test::sample(std::to_string(index), 1000, single("1"));
+        device.state.sequence(input);
+        (void)device.state.observe(device.decode(input), kReport);
+    }
+    require(device.state.snapshotDue(1000), "frames at the same timestamp escaped the replay limit");
+    device.state.snapshotSaved(id, 1000);
+    require(!device.state.snapshotDue(1000), "a committed snapshot did not reset its replay budget");
+}
+
 void testSnapshotSchedule() {
     using service::telemetry::kSnapshotIntervalMs;
     using service::telemetry::nextSnapshot;
@@ -186,7 +248,7 @@ void testSnapshotSchedule() {
         for (std::int64_t now = 1'700'000'000'000; now < 1'700'000'030'000; now += 777) {
             const auto next = nextSnapshot(id, now);
             require(next > now && next <= now + kSnapshotIntervalMs + 1000, "a snapshot is due immediately or later than its bound");
-            require(nextSnapshot(id, next) == next + kSnapshotIntervalMs, "periodic snapshots drifted from the device phase");
+            require(nextSnapshot(id, next) == next + 30'000, "periodic snapshots drifted from the 30-second device phase");
         }
     }
 }
@@ -203,6 +265,8 @@ int main() {
         testSimultaneousArrival();
         testActivity();
         testDeduplication();
+        testSnapshotRoundTrip();
+        testSnapshotFrameLimit();
         testSnapshotSchedule();
         std::cout << "telemetry state tests passed\n";
         return 0;

@@ -11,7 +11,7 @@ namespace service::telemetry {
 
 class TelemetryRuntime final {
   public:
-    TelemetryRuntime(std::shared_ptr<Inbox> inbox, observability::RuntimeDiagnostics& diagnostics) : owner_(std::move(inbox), fanout_, diagnostics) {}
+    explicit TelemetryRuntime(observability::RuntimeDiagnostics& diagnostics) : owner_(fanout_, diagnostics) {}
 
     void bind(std::shared_ptr<const LiveEndpoints> endpoints) { fanout_.bind(std::move(endpoints)); }
 

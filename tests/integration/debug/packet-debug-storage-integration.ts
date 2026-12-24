@@ -19,6 +19,7 @@ async function write(round: string, packet: string, changes: Record<string, stri
         cleanup.add(value);
     const fields = {
         acquisition_prefix: 'iot:debug:v4:acquisition:',
+        packet_prefix: 'iot:debug:v4:packet:',
         acquisition_id: identity(round),
         event_id: identity(packet),
         link_id: identity('scope'),

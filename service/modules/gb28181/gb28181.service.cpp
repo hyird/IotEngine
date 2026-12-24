@@ -8,15 +8,12 @@
 #include <vector>
 
 #include <ruvia/http_client.h>
-#include <ruvia/model_json.h>
-#include <ruvia/redis_executor.h>
 #include <ruvia/streaming.h>
 #include <ruvia/url_encoding.h>
 
 #include "service/common/gb28181/gb28181.message.h"
 #include "service/common/gb28181/gb28181.port.h"
 #include "service/common/http/http.h"
-#include "service/modules/gb28181/gb28181.entity.h"
 #include "service/modules/gb28181/gb28181.error.h"
 #include "service/modules/system/auth/auth.service.h"
 
@@ -24,58 +21,20 @@ namespace service::gb28181 {
 
 namespace {
 
-template <typename Response>
-Response parseResponse(std::string_view body) {
-    auto parsed = ruvia::parse_json<Response>(body);
-    if (!parsed.has_value() || !parsed.value().template get<"data">()) {
-        service::common::fail(23004, "GB28181 RPC 响应无效", 502);
-    }
-    return std::move(parsed).value();
-}
+using message::gb28181::ControlRequest;
+using message::gb28181::ControlResult;
+using message::gb28181::Operation;
 
-ruvia::task<void> requireSessionAccess(service::middleware::RequestContext& c, std::string_view sessionId) {
-    const auto actor = co_await service::auth::ResourceAcl::loadActor(c, c.userId);
-    if (actor.superadmin) {
-        co_return;
+ruvia::task<ControlResult> callControl(service::middleware::RequestContext& c, ControlRequest request, std::string_view access) {
+    const auto& port = common::requirePort<common::Gb28181ControlPort>(c, "GB28181 control port is not registered");
+    auto& context = common::connectionContext(c);
+    if (!request.sessionId.empty()) {
+        request.deviceId = port.sessionDevice(context, request.sessionId);
+    } else if (!request.streamId.empty()) {
+        request.deviceId = port.streamDevice(context, request.streamId);
     }
-    const auto deviceId = co_await redis(c).get(service::message::gb28181::sessionDeviceKey(sessionId));
-    if (deviceId && !deviceId->empty()) {
-        co_await service::auth::ResourceAcl::requireAccess(c, c.userId, "gb_device", *deviceId, "read");
-        co_return;
-    }
-    if (co_await redis(c).get(service::message::gb28181::sessionOwnerKey(sessionId))) {
-        service::common::fail(service::common::kPermissionDeniedErrorCode, "无权限", 403);
-    }
-}
-
-ruvia::task<void> requireStreamAccess(service::middleware::RequestContext& c, std::string_view streamId, std::string_view action) {
-    const auto actor = co_await service::auth::ResourceAcl::loadActor(c, c.userId);
-    if (actor.superadmin) {
-        co_return;
-    }
-    const auto deviceId = co_await redis(c).get(service::message::gb28181::streamDeviceKey(streamId));
-    if (deviceId && !deviceId->empty()) {
-        co_await service::auth::ResourceAcl::requireAccess(c, c.userId, "gb_device", *deviceId, action);
-        co_return;
-    }
-    const auto data = co_await service::common::requirePort<service::common::Gb28181ControlPort>(c, "GB28181 control port is not registered")
-                          .streamResolve(service::common::connectionContext(c), streamId);
-    if (const auto& resolvedDevice = data.get<"deviceId">(); resolvedDevice && !resolvedDevice->empty()) {
-        co_await service::auth::ResourceAcl::requireAccess(c, c.userId, "gb_device", resolvedDevice->view(), action);
-        co_return;
-    }
-    if (data.get<"sent">() && static_cast<bool>(*data.get<"sent">())) {
-        service::common::fail(service::common::kPermissionDeniedErrorCode, "无权限", 403);
-    }
-}
-
-ruvia::task<std::string> callControl(service::middleware::RequestContext& c, std::string_view operation, const service::message::gb28181::ControlRequest& payload) {
-    return service::common::requirePort<service::common::Gb28181ControlPort>(c, "GB28181 control port is not registered")
-        .executeControl(service::common::connectionContext(c), operation, payload);
-}
-
-ruvia::task<void> callVoid(service::middleware::RequestContext& c, std::string_view operation, const service::message::gb28181::ControlRequest& payload) {
-    (void)co_await callControl(c, operation, payload);
+    co_await auth::ResourceAcl::requireAccess(c, c.userId, "gb_device", request.deviceId, access);
+    co_return co_await port.executeControl(context, std::move(request));
 }
 
 [[noreturn]] void throwUpstreamFailure(const ruvia::http_client_failure& failure) {
@@ -139,114 +98,73 @@ ruvia::task<GbDeviceListDto> Gb28181Service::devices(service::middleware::Reques
 }
 
 ruvia::task<void> Gb28181Service::queryCatalog(service::middleware::RequestContext& c, std::string_view deviceId) {
-    co_await service::auth::ResourceAcl::requireAccess(c, c.userId, "gb_device", deviceId, "read");
-    service::message::gb28181::ControlRequest payload;
-    payload.set<"deviceId">(deviceId);
-    co_await callVoid(c, "catalog", payload);
+    ControlRequest request{ .operation = Operation::Catalog, .deviceId = std::string(deviceId) };
+    (void)co_await callControl(c, std::move(request), "read");
 }
 
 ruvia::task<void> Gb28181Service::renameDevice(service::middleware::RequestContext& c, std::string_view deviceId, std::string_view name) {
-    co_await service::auth::ResourceAcl::requireAccess(c, c.userId, "gb_device", deviceId, "write");
-    service::message::gb28181::ControlRequest payload;
-    payload.set<"deviceId">(deviceId);
-    payload.set<"name">(name);
-    co_await callVoid(c, "rename_device", payload);
+    ControlRequest request{ .operation = Operation::RenameDevice, .deviceId = std::string(deviceId), .name = std::string(name) };
+    (void)co_await callControl(c, std::move(request), "write");
 }
 
 ruvia::task<void> Gb28181Service::renameChannel(service::middleware::RequestContext& c, std::string_view deviceId, std::string_view channelId, std::string_view name) {
-    co_await service::auth::ResourceAcl::requireAccess(c, c.userId, "gb_device", deviceId, "write");
-    service::message::gb28181::ControlRequest payload;
-    payload.set<"deviceId">(deviceId);
-    payload.set<"channelId">(channelId);
-    payload.set<"name">(name);
-    co_await callVoid(c, "rename_channel", payload);
+    ControlRequest request{ .operation = Operation::RenameChannel, .deviceId = std::string(deviceId), .channelId = std::string(channelId), .name = std::string(name) };
+    (void)co_await callControl(c, std::move(request), "write");
 }
 
 ruvia::task<void> Gb28181Service::ptz(service::middleware::RequestContext& c, std::string_view deviceId, std::string_view channelId, std::string_view action, std::uint8_t speed) {
-    co_await service::auth::ResourceAcl::requireAccess(c, c.userId, "gb_device", deviceId, "control");
-    service::message::gb28181::ControlRequest payload;
-    payload.set<"deviceId">(deviceId);
-    payload.set<"channelId">(channelId);
-    payload.set<"action">(action);
-    payload.set<"speed">(speed);
-    co_await callVoid(c, "ptz", payload);
+    ControlRequest request{ .operation = Operation::Ptz, .deviceId = std::string(deviceId), .channelId = std::string(channelId), .action = std::string(action), .speed = speed };
+    (void)co_await callControl(c, std::move(request), "control");
 }
 
 ruvia::task<void> Gb28181Service::ptzPosition(service::middleware::RequestContext& c, std::string_view deviceId, std::string_view channelId, double pan, double tilt, double zoom) {
-    co_await service::auth::ResourceAcl::requireAccess(c, c.userId, "gb_device", deviceId, "control");
-    service::message::gb28181::ControlRequest payload;
-    payload.set<"deviceId">(deviceId);
-    payload.set<"channelId">(channelId);
-    payload.set<"pan">(pan);
-    payload.set<"tilt">(tilt);
-    payload.set<"zoom">(zoom);
-    co_await callVoid(c, "ptz.position", payload);
+    ControlRequest request{ .operation = Operation::PtzPosition, .deviceId = std::string(deviceId), .channelId = std::string(channelId), .pan = pan, .tilt = tilt, .zoom = zoom };
+    (void)co_await callControl(c, std::move(request), "control");
 }
 
 ruvia::task<GbPreviewStartDto> Gb28181Service::startPreview(service::middleware::RequestContext& c, std::string_view deviceId, std::string_view channelId) {
-    co_await service::auth::ResourceAcl::requireAccess(c, c.userId, "gb_device", deviceId, "read");
-    service::message::gb28181::ControlRequest payload;
-    payload.set<"deviceId">(deviceId);
-    payload.set<"channelId">(channelId);
-    const auto raw = co_await callControl(c, "preview.start", payload);
-    auto response = parseResponse<service::message::gb28181::PreviewStartResponse>(raw);
-    co_return *std::move(response).take<"data">();
+    ControlRequest request{ .operation = Operation::PreviewStart, .deviceId = std::string(deviceId), .channelId = std::string(channelId) };
+    co_return std::get<GbPreviewStartDto>(co_await callControl(c, std::move(request), "read"));
 }
 
 ruvia::task<GbPreviewStopDto> Gb28181Service::stopPreview(service::middleware::RequestContext& c, std::string_view sessionId) {
-    co_await requireSessionAccess(c, sessionId);
-    service::message::gb28181::ControlRequest payload;
-    payload.set<"sessionId">(sessionId);
-    const auto raw = co_await callControl(c, "preview.stop", payload);
-    auto response = parseResponse<service::message::gb28181::PreviewStopResponse>(raw);
-    co_return *std::move(response).take<"data">();
+    ControlRequest request{ .operation = Operation::PreviewStop, .sessionId = std::string(sessionId) };
+    co_return std::get<GbPreviewStopDto>(co_await callControl(c, std::move(request), "read"));
 }
 
 ruvia::task<void> Gb28181Service::renewPreview(service::middleware::RequestContext& c, std::string_view sessionId) {
-    co_await requireSessionAccess(c, sessionId);
-    service::message::gb28181::ControlRequest payload;
-    payload.set<"sessionId">(sessionId);
-    co_await callVoid(c, "preview.heartbeat", payload);
+    ControlRequest request{ .operation = Operation::PreviewHeartbeat, .sessionId = std::string(sessionId) };
+    (void)co_await callControl(c, std::move(request), "read");
 }
 
 ruvia::task<bool> Gb28181Service::recording(service::middleware::RequestContext& c, std::string_view streamId) {
-    co_await requireStreamAccess(c, streamId, "read");
-    service::message::gb28181::ControlRequest payload;
-    payload.set<"streamId">(streamId);
-    const auto raw = co_await callControl(c, "recording", payload);
-    auto response = parseResponse<service::message::gb28181::ActionResponse>(raw);
-    const auto& value = response.get<"data">()->get<"recording">();
-    co_return value&& static_cast<bool>(*value);
+    ControlRequest request{ .operation = Operation::Recording, .streamId = std::string(streamId) };
+    co_return std::get<bool>(co_await callControl(c, std::move(request), "read"));
 }
 
 ruvia::task<void> Gb28181Service::startRecording(service::middleware::RequestContext& c, std::string_view streamId) {
-    co_await requireStreamAccess(c, streamId, "control");
-    service::message::gb28181::ControlRequest payload;
-    payload.set<"streamId">(streamId);
-    co_await callVoid(c, "recording.start", payload);
+    ControlRequest request{ .operation = Operation::RecordingStart, .streamId = std::string(streamId) };
+    (void)co_await callControl(c, std::move(request), "control");
 }
 
 ruvia::task<void> Gb28181Service::stopRecording(service::middleware::RequestContext& c, std::string_view streamId) {
-    co_await requireStreamAccess(c, streamId, "control");
-    service::message::gb28181::ControlRequest payload;
-    payload.set<"streamId">(streamId);
-    co_await callVoid(c, "recording.stop", payload);
+    ControlRequest request{ .operation = Operation::RecordingStop, .streamId = std::string(streamId) };
+    (void)co_await callControl(c, std::move(request), "control");
 }
 
-ruvia::task<bool> MediaProxyService::mediaStarted(ruvia::context& c) {
-    const auto started = co_await ruvia::redis(c).hget(MediaStateRecord::kKey, MediaStateRecord::kStartedField);
-    co_return started&& MediaStateRecord::started(std::string_view(*started));
+bool MediaProxyService::mediaStarted(ruvia::context& c) {
+    return common::requirePort<common::Gb28181ControlPort>(c, "GB28181 control port is not registered").mediaStarted(c);
 }
 
 ruvia::task<void> MediaProxyService::forward(ruvia::context& context) {
     const auto request = context.request();
     const auto path = request.path();
     if (!path.starts_with("/media")) {
-        service::common::fail(23001, "媒体代理路径无效", 400);
+        service::common::fail(kInvalidRequestErrorCode, "媒体代理路径无效", 400);
     }
     const auto upstreamPath = path.substr(6);
     if (!allowedTarget(request.method(), upstreamPath)) {
-        service::common::fail(23002, "媒体资源不存在", 404);
+        service::common::fail(kNotFoundErrorCode, "媒体资源不存在", 404);
     }
 
     const auto query = queryString(request);
@@ -266,14 +184,14 @@ ruvia::task<void> MediaProxyService::forward(ruvia::context& context) {
         upstreamRequest.body(co_await context.read_body());
     }
     // The registered client, upstream socket, and response body all belong to
-    // the accepting Service Worker. Ruvia supplies cancellation and backpressure.
+    // the accepting Worker. Ruvia supplies cancellation and backpressure.
     auto upstreamResult = co_await std::move(upstreamRequest).send();
     if (!upstreamResult) {
         throwUpstreamFailure(upstreamResult.error());
     }
     auto upstream = std::move(*upstreamResult);
     if (upstream.status().value() < 200 || upstream.status().value() > 599) {
-        service::common::fail(23004, "媒体服务返回了无效状态", 502);
+        service::common::fail(kBadGatewayErrorCode, "媒体服务返回了无效状态", 502);
     }
     std::vector<ruvia::http_header_view> headers;
     for (const auto& header : upstream.headers()) {

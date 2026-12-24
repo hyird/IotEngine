@@ -1,7 +1,6 @@
 #pragma once
 
 #include <atomic>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -117,15 +116,13 @@ using LiveEndpoints = std::vector<LiveEndpoint>;
 // 把已提交的变化直接送给本进程有读者的 Worker。
 class Fanout final {
   public:
-    using Clock = std::chrono::steady_clock;
-
     void bind(std::shared_ptr<const LiveEndpoints> endpoints) { endpoints_ = std::move(endpoints); }
 
     // 没有任何读者时不必构造 Changes。
     [[nodiscard]] bool wanted() const;
     void publish(ruvia::web_worker_context& context, const std::shared_ptr<const Changes>& changes);
 
-    // 在线与连接到期、配置和积压失效。
+    // 在线到期、配置和积压失效。
     ruvia::task<void> maintain(ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop);
 
   private:

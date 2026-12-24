@@ -6,6 +6,7 @@
 #include <ruvia/db_executor.h>
 #include <ruvia/db_pipeline.h>
 #include <ruvia/model_json.h>
+#include <ruvia/model_scalars.h>
 
 #include "service/common/telemetry/frame.message.h"
 
@@ -14,7 +15,7 @@ namespace service::access::event {
 // 只为订阅设备随采集事务写入 Outbox。普通上报在投递时读取最新快照。
 class ReportBatch final {
   public:
-    void add(const message::telemetry::Frame& frame, std::string_view deviceCode);
+    [[nodiscard]] ruvia::uuid add(const message::telemetry::Frame& frame, std::string_view deviceCode);
 
     [[nodiscard]] bool empty() const noexcept { return rows_.empty(); }
 

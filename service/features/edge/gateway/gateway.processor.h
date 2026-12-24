@@ -44,7 +44,9 @@ class GatewayProcessor final {
     // registers its business delivery target; it owns no socket or running task.
     class ConnectionRegistration final {
       public:
-        ConnectionRegistration(ruvia::upgraded_context& context, const ConnectionIdentity& identity, SessionCallbacks callbacks);
+        ConnectionRegistration(ruvia::upgraded_context& context, const ConnectionIdentity& identity);
+
+        ruvia::task<void> bind(ruvia::upgraded_context& context, SessionCallbacks callbacks);
 
         ConnectionRegistration(const ConnectionRegistration&) = delete;
         ConnectionRegistration& operator=(const ConnectionRegistration&) = delete;
@@ -99,6 +101,7 @@ class GatewayProcessor final {
 
     static ruvia::task<void> returnUndelivered(
         ruvia::upgraded_context& c,
+        std::string_view nodeId,
         std::string_view key,
         const QueuedEnvelope& item
     );

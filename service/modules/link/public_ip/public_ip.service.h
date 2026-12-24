@@ -16,7 +16,7 @@ struct PublicIpCache final {
 
 class PublicIpService final {
   public:
-    // 客户端、请求和缓存均由接入请求的 Service Worker 持有。
+    // 客户端、请求和缓存均由接入请求的 Worker 持有。
     static ruvia::task<std::string> lookup(service::middleware::RequestContext& c);
 };
 

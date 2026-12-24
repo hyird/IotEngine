@@ -1,228 +1,285 @@
 #include "service/features/collector/state/state.processor.h"
 
 #include <algorithm>
-#include <span>
-#include <utility>
+#include <map>
+#include <mutex>
+#include <set>
+#include <shared_mutex>
+#include <stdexcept>
+#include <vector>
 
-#include "service/common/collector/collector.message.h"
 #include "service/common/live/live.message.h"
-#include "service/common/messaging/envelope.h"
-#include "service/common/messaging/redis_scope.h"
-#include "service/common/messaging/stream.h"
-#include "service/features/collector/state/state.entity.h"
-#include "service/features/messaging/messaging.transport.h"
-#include "service/infra/redis/commands.h"
 
 namespace service::collector {
-
 namespace {
+namespace topic = message::live::topic;
 
-ruvia::task<void> retainSnapshot(const ruvia::redis_executor& redis, const std::string& key, std::string_view workerInstanceId, const std::vector<message::StreamField>& fields) {
-    const auto ttl = std::to_string(message::collector::kConnectionTtlMilliseconds);
-    std::vector<std::string_view> views;
-    views.reserve(2 + fields.size() * 2);
-    views.push_back(ttl);
-    views.push_back(workerInstanceId);
-    for (const auto& field : fields) {
-        views.push_back(field.name);
-        views.push_back(field.value);
+int rank(std::string_view state) {
+    if (state == "connected") {
+        return 6;
     }
-    const std::string_view keys[]{ key };
-    static const ruvia::redis_script script{ CollectorWorkerRecord::retainScript };
-    const auto reply = co_await redis.eval_script(script, keys, views);
-    if (reply.kind() != ruvia::redis_value::kind_type::integer) {
-        infra::redis::throwReplyError("retain collector snapshot", reply);
+    if (state == "listening") {
+        return 5;
     }
+    if (state == "reconnecting") {
+        return 4;
+    }
+    if (state == "connecting") {
+        return 3;
+    }
+    if (state == "error") {
+        return 2;
+    }
+    if (state == "idle") {
+        return 1;
+    }
+    return 0;
 }
 
-ruvia::task<void> eraseSnapshot(const ruvia::redis_executor& redis, const std::string& key, std::string_view workerInstanceId) {
-    const std::string_view keys[]{ key };
-    const std::string_view args[]{ workerInstanceId };
-    static const ruvia::redis_script script{ CollectorWorkerRecord::eraseScript };
-    const auto reply = co_await redis.eval_script(script, keys, args);
-    if (reply.kind() != ruvia::redis_value::kind_type::integer) {
-        infra::redis::throwReplyError("erase collector snapshot", reply);
-    }
-}
+struct Snapshot {
+    std::shared_ptr<const LinkState> state;
+    std::uint64_t revision{};
+};
 
-ruvia::task<void> storeSnapshot(const ruvia::redis_executor& redis, const std::string& key, const std::vector<message::StreamField>& fields) {
-    const auto ttl = std::to_string(message::collector::kConnectionTtlMilliseconds);
-    std::vector<std::string_view> views;
-    views.reserve(1 + fields.size() * 2);
-    views.push_back(ttl);
-    for (const auto& field : fields) {
-        views.push_back(field.name);
-        views.push_back(field.value);
+common::CollectorLink aggregate(std::vector<Snapshot> workers) {
+    common::CollectorLink result;
+    for (const auto& snapshot : workers) {
+        const auto& endpoints = snapshot.state->remoteEndpoints;
+        result.clients.insert(result.clients.end(), endpoints.begin(), endpoints.end());
     }
-    const std::string_view keys[]{ key };
-    static const ruvia::redis_script script{ CollectorWorkerRecord::storeScript };
-    const auto reply = co_await redis.eval_script(script, keys, views);
-    if (reply.kind() != ruvia::redis_value::kind_type::integer) {
-        infra::redis::throwReplyError("store collector snapshot", reply);
+    // 客户端列表按 Worker 排列；状态同级时取最后一次变更的完整原因与错误。
+    std::ranges::sort(workers, std::less<>{}, &Snapshot::revision);
+    std::int64_t latest{};
+    for (const auto& snapshot : workers) {
+        const auto& link = *snapshot.state;
+        latest = std::max(latest, link.lastActivityAtMs);
+        if (rank(link.state) >= rank(result.status.state)) {
+            result.status = { link.state, link.reason, link.error };
+        }
+        for (const auto& target : link.targets) {
+            auto& status = result.targets[target.id];
+            if (rank(target.state) >= rank(status.state)) {
+                status = { target.state, target.reason, target.error, target.lastActivityAtMs };
+            }
+        }
     }
+    result.status.lastActivityAtMs = latest;
+    return result;
 }
-
 } // namespace
 
-ruvia::task<DeviceRouteOwner> CollectorStateProcessor::bindRoute(const ruvia::redis_executor& redis, const message::RedisChannelScope& scope, const ProtocolAction& action, std::uint64_t sessionEpoch, std::size_t workerIndex, std::string_view workerInstanceId, std::string linkId, std::string_view instanceId) {
-    const auto key = message::collector::connectionKey(action.deviceId);
-    const auto revisionKey = message::live::channel(scope, message::live::topic::kDeviceState);
-    const auto worker = std::to_string(workerIndex);
-    const auto epoch = std::to_string(sessionEpoch);
-    const auto ttl = std::to_string(message::collector::kConnectionTtlMilliseconds);
-    const std::string_view keys[]{ key, revisionKey, message::collector::kConnectionDeadlinesKey };
-    const std::string_view args[]{
-        action.deviceId,
-        action.deviceCode,
-        worker,
-        action.connectionId,
-        epoch,
-        instanceId,
-        linkId,
-        workerInstanceId,
-        ttl
+struct Directory::State {
+    struct Worker {
+        ruvia::worker_ref handle;
+        std::shared_ptr<Close> close;
+        std::set<std::string, std::less<>> closing;
+        std::map<std::string, Snapshot, std::less<>> links;
     };
-    static const ruvia::redis_script script{ CollectorDeviceRouteRecord::bindScript };
-    auto reply = co_await redis.eval_script(script, keys, args);
-    if (reply.kind() != ruvia::redis_value::kind_type::array || reply.array().size() != 2) {
-        infra::redis::throwReplyError("bind device route", reply);
-    }
-    auto previous = std::move(reply).take_array();
-    DeviceRouteOwner owner{ std::move(previous[0]).take_string(), std::move(previous[1]).take_string() };
-    co_await service::messaging::stream::publishWake(redis, scope, message::wake::kFreshness);
-    co_return owner;
-}
 
-ruvia::task<void> CollectorStateProcessor::markDeviceOffline(const ruvia::redis_executor& redis, const message::RedisChannelScope& scope, std::string_view deviceId, std::string_view connectionId, std::uint64_t sessionEpoch, std::size_t workerIndex, std::string_view workerInstanceId, std::string_view instanceId) {
-    const auto key = message::collector::connectionKey(deviceId);
-    const auto revisionKey = message::live::channel(scope, message::live::topic::kDeviceState);
-    const auto worker = std::to_string(workerIndex);
-    const auto epoch = std::to_string(sessionEpoch);
-    const std::string_view keys[]{ key, revisionKey, message::collector::kConnectionDeadlinesKey };
-    const std::string_view args[]{ instanceId, worker, workerInstanceId, connectionId, epoch, deviceId };
-    static const ruvia::redis_script script{ CollectorDeviceRouteRecord::eraseScript };
-    const auto reply = co_await redis.eval_script(script, keys, args);
-    if (reply.kind() != ruvia::redis_value::kind_type::integer) {
-        infra::redis::throwReplyError("erase device route", reply);
-    }
-}
+    explicit State(std::size_t count) : workers(count) {}
 
-ruvia::task<void> CollectorStateProcessor::publishWorker(const ruvia::redis_executor& redis, std::size_t workerIndex, std::string_view workerInstanceId, std::string_view version, std::string_view instanceId) {
-    const CollectorWorkerRecord record{
-        workerIndex,
-        std::string(version),
-        "applied",
-        message::utcNowMilliseconds(),
-        std::string(workerInstanceId)
+    const common::CollectorRoute* lookup(std::string_view id) const {
+        const auto it = routes.find(id);
+        if (it == routes.end() || workers[it->second.workerIndex].closing.contains(it->second.connectionId)) {
+            return nullptr;
+        }
+        return &it->second;
+    }
+
+    std::shared_mutex mutex;
+    std::vector<Worker> workers;
+    std::map<std::string, common::CollectorRoute, std::less<>> routes;
+    std::uint64_t revision{};
+};
+
+Directory::Directory(std::size_t count) : state_(std::make_shared<State>(count)) {}
+
+common::CollectorPort Directory::port() const {
+    return {
+        .route = [state = state_](std::string_view id) -> std::optional<common::CollectorRoute> {
+            std::shared_lock lock(state->mutex);
+            if (const auto* route = state->lookup(id)) {
+                return *route;
+            }
+            return std::nullopt;
+        },
+        .connected = [state = state_](std::string_view id) {
+            std::shared_lock lock(state->mutex);
+            return state->lookup(id) != nullptr;
+        },
+        .link = [state = state_](std::string_view id) {
+            std::vector<Snapshot> snapshots;
+            {
+                std::shared_lock lock(state->mutex);
+                for (const auto& worker : state->workers) {
+                    if (const auto it = worker.links.find(id); it != worker.links.end()) {
+                        snapshots.push_back(it->second);
+                    }
+                }
+            }
+            return aggregate(std::move(snapshots));
+        }
     };
-    co_await storeSnapshot(redis, CollectorWorkerRecord::key(workerIndex, instanceId), record.fields());
 }
 
-ruvia::task<void> CollectorStateProcessor::renewWorkerSnapshot(const ruvia::redis_executor& redis, std::size_t workerIndex, std::string_view workerInstanceId, std::string_view version, std::string_view instanceId) {
-    const CollectorWorkerRecord record{ workerIndex, std::string(version), "applied", message::utcNowMilliseconds(), std::string(workerInstanceId) };
-    const auto key = CollectorWorkerRecord::key(workerIndex, instanceId);
-    co_await retainSnapshot(redis, key, workerInstanceId, record.fields());
-}
-
-ruvia::task<void> CollectorStateProcessor::writeLinkSnapshots(const ruvia::redis_executor& redis, std::span<const CollectorLinkRecord> records, std::string_view workerInstanceId, LinkWrite mode) {
-    const auto now = std::to_string(message::utcNowMilliseconds());
-    const auto ttl = std::to_string(message::collector::kConnectionTtlMilliseconds);
-    static const ruvia::redis_script publish{ CollectorWorkerRecord::storeScript };
-    static const ruvia::redis_script retain{ CollectorLinkRecord::retainScript };
-    std::vector<std::string_view> args{ ttl };
-    if (mode == LinkWrite::Retain) {
-        args.push_back(workerInstanceId);
+void Directory::registerWorker(std::size_t index, ruvia::worker_ref worker, Close close) {
+    auto handler = std::make_shared<Close>(std::move(close));
+    std::unique_lock lock(state_->mutex);
+    auto& slot = state_->workers.at(index);
+    if (slot.close) {
+        throw std::logic_error("Worker already registered in collector directory");
     }
-    args.insert(args.end(), { "worker_instance_id", workerInstanceId, "updated_at_ms", now });
-    const auto prefix = args.size();
-    const auto replies = co_await infra::redis::evalShaPipeline(
-        redis,
-        mode == LinkWrite::Retain ? retain : publish,
-        "write collector link snapshots",
-        records.size(),
-        [&](auto& batch, std::string_view sha, std::size_t index) {
-            const auto& record = records[index];
-            const std::string_view keys[]{ record.redisKey };
-            args.resize(prefix);
-            args.reserve(prefix + record.fields.size() * 2);
-            for (const auto& field : record.fields) {
-                args.push_back(field.name);
-                args.push_back(field.value);
+    slot.handle = std::move(worker);
+    slot.close = std::move(handler);
+}
+
+void Directory::unregisterWorker(std::size_t index) {
+    State::Worker retired;
+    std::vector<std::string> devices;
+    {
+        std::unique_lock lock(state_->mutex);
+        retired = std::exchange(state_->workers.at(index), {});
+        std::erase_if(state_->routes, [&](const auto& item) {
+            if (item.second.workerIndex != index) {
+                return false;
             }
-            batch.eval_sha(sha, keys, args);
-        }
-    );
-    for (const auto& reply : replies) {
-        if (reply.kind() != ruvia::redis_value::kind_type::integer) {
-            infra::redis::throwReplyError("write collector link snapshots", reply);
-        }
-    }
-}
-
-ruvia::task<std::vector<bool>> CollectorStateProcessor::renewRoutesBatch(
-    const ruvia::redis_executor& redis,
-    const std::vector<std::tuple<std::string, std::string, std::uint64_t>>& items,
-    std::size_t workerIndex,
-    std::string_view workerInstanceId,
-    std::string_view instanceId
-) {
-    if (items.empty()) {
-        co_return std::vector<bool>{};
-    }
-    const auto worker = std::to_string(workerIndex);
-    const auto ttl = std::to_string(message::collector::kConnectionTtlMilliseconds);
-
-    static const ruvia::redis_script script{ CollectorDeviceRouteRecord::renewScript };
-    constexpr std::size_t limit = 128;
-    const auto capacity = (std::min)(items.size(), limit);
-    std::vector<bool> results;
-    results.reserve(items.size());
-    std::vector<std::string> storage;
-    storage.reserve(2 * capacity);
-    std::vector<std::string_view> keys{ message::collector::kConnectionDeadlinesKey };
-    std::vector<std::string_view> args{ instanceId, worker, workerInstanceId, ttl };
-    keys.reserve(1 + capacity);
-    args.reserve(4 + 3 * capacity);
-    auto remaining = std::span(items);
-    while (!remaining.empty()) {
-        const auto batch = remaining.first((std::min)(limit, remaining.size()));
-        keys.resize(1);
-        args.resize(4);
-        storage.clear();
-        for (const auto& [connectionId, deviceId, epoch] : batch) {
-            keys.emplace_back(storage.emplace_back(message::collector::connectionKey(deviceId)));
-            args.emplace_back(connectionId);
-            args.emplace_back(storage.emplace_back(std::to_string(epoch)));
-            args.emplace_back(deviceId);
-        }
-        const auto reply = co_await redis.eval_script(script, keys, args);
-        if (!reply.is_array() || reply.array().size() != batch.size()) {
-            infra::redis::throwReplyError("renew device routes", reply);
-        }
-        for (const auto& result : reply.array()) {
-            if (!result.is_integer()) {
-                infra::redis::throwReplyError("renew device route", result);
+            if (notify_ && devices.size() <= message::live::kMaximumIds) {
+                devices.push_back(item.first);
             }
-            results.push_back(result.integer() == 1);
+            return true;
+        });
+    }
+    retired.close.reset();
+    if (notify_ && !devices.empty()) {
+        notify_(topic::kDeviceState, message::live::joinIds(devices));
+    }
+    if (notify_ && !retired.links.empty()) {
+        std::vector<std::string> links;
+        if (retired.links.size() <= message::live::kMaximumIds) {
+            links.reserve(retired.links.size());
+            for (const auto& [id, snapshot] : retired.links) {
+                links.push_back(id);
+            }
         }
-        remaining = remaining.subspan(batch.size());
+        notify_(topic::kLink, message::live::joinIds(links));
     }
-    co_return results;
 }
 
-ruvia::task<void> CollectorStateProcessor::eraseWorker(const ruvia::redis_executor& redis, std::size_t index, std::string_view workerInstanceId, std::string_view instanceId) {
-    const auto keys = co_await infra::redis::scanMatchingKeys(
-        redis,
-        CollectorLinkRecord::key("*", index, instanceId)
-    );
-    for (const auto& key : keys) {
-        co_await eraseSnapshot(redis, key, workerInstanceId);
+bool Directory::bind(const std::string& deviceId, std::size_t index, const std::string& connectionId, std::uint64_t epoch) {
+    std::weak_ptr<Close> close;
+    ruvia::worker_ref owner;
+    std::string replaced;
+    bool local = false;
+    {
+        std::unique_lock lock(state_->mutex);
+        const auto& slot = state_->workers.at(index);
+        if (!slot.close || slot.closing.contains(connectionId)) {
+            return false;
+        }
+        auto [it, inserted] = state_->routes.try_emplace(deviceId, index, connectionId, epoch);
+        if (!inserted) {
+            auto& current = it->second;
+            local = current.workerIndex == index;
+            if (local && current.connectionId == connectionId) {
+                if (current.sessionEpoch > epoch) {
+                    return false;
+                }
+                current.sessionEpoch = epoch;
+                return true;
+            }
+            auto& previous = state_->workers[current.workerIndex];
+            // 同一 socket 可能绑定多个设备。只排一次关闭，且在所属 Worker 执行前禁止旧连接抢回路由。
+            if (previous.closing.insert(current.connectionId).second) {
+                close = previous.close;
+                owner = previous.handle;
+                replaced = std::move(current.connectionId);
+            }
+            current = { index, connectionId, epoch };
+        }
     }
-    co_await eraseSnapshot(redis, CollectorWorkerRecord::key(index, instanceId), workerInstanceId);
+    if (!replaced.empty()) {
+        auto finish = [close, id = std::move(replaced)] {
+            if (const auto handler = close.lock()) {
+                (*handler)(id);
+            }
+        };
+        if (local) {
+            finish();
+        } else {
+            // 已接入连接的清理走完成通道；Worker 注销后弱引用失效。
+            (void)owner.defer_completion(std::move(finish));
+        }
+    }
+    if (notify_) {
+        notify_(topic::kDeviceState, deviceId);
+    }
+    return true;
 }
 
-ruvia::task<void> CollectorStateProcessor::eraseLink(const ruvia::redis_executor& redis, std::string_view id, std::size_t index, std::string_view workerInstanceId, std::string_view instanceId) {
-    co_await eraseSnapshot(redis, CollectorLinkRecord::key(id, index, instanceId), workerInstanceId);
+void Directory::offline(std::string_view deviceId, std::size_t index, std::string_view connectionId, std::uint64_t epoch) {
+    {
+        std::unique_lock lock(state_->mutex);
+        const auto it = state_->routes.find(deviceId);
+        if (it == state_->routes.end() || it->second.workerIndex != index || it->second.connectionId != connectionId || it->second.sessionEpoch != epoch) {
+            return;
+        }
+        state_->routes.erase(it);
+    }
+    if (notify_) {
+        notify_(topic::kDeviceState, deviceId);
+    }
+}
+
+void Directory::closed(std::size_t index, std::string_view connectionId) {
+    std::unique_lock lock(state_->mutex);
+    auto& closing = state_->workers.at(index).closing;
+    if (const auto it = closing.find(connectionId); it != closing.end()) {
+        closing.erase(it);
+    }
+}
+
+void Directory::update(LinkState state) {
+    // 每个槽位仅由所属 Worker 写入；比较和销毁大型目标列表均在锁外进行。
+    std::shared_ptr<const LinkState> previous;
+    auto& worker = state_->workers.at(state.workerIndex);
+    {
+        std::shared_lock lock(state_->mutex);
+        if (!worker.close) {
+            return;
+        }
+        const auto it = worker.links.find(state.linkId);
+        if (it != worker.links.end()) {
+            previous = it->second.state;
+        }
+    }
+    if (previous && *previous == state) {
+        return;
+    }
+    auto next = std::make_shared<const LinkState>(std::move(state));
+    {
+        std::unique_lock lock(state_->mutex);
+        worker.links[next->linkId] = { next, ++state_->revision };
+    }
+    if (notify_) {
+        notify_(topic::kLink, next->linkId);
+    }
+}
+
+void Directory::eraseLink(std::size_t index, std::string_view linkId) {
+    Snapshot removed;
+    {
+        std::unique_lock lock(state_->mutex);
+        auto& links = state_->workers.at(index).links;
+        const auto it = links.find(linkId);
+        if (it == links.end()) {
+            return;
+        }
+        removed = std::move(it->second);
+        links.erase(it);
+    }
+    if (notify_) {
+        notify_(topic::kLink, removed.state->linkId);
+    }
 }
 
 } // namespace service::collector

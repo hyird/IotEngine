@@ -1,6 +1,5 @@
 #pragma once
 
-#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -53,30 +52,5 @@ struct Device final {
     std::vector<Point> points;
     bool operator==(const Device&) const = default;
 };
-
-inline std::string encodePoint(const Point& point) {
-    std::string value;
-    value.reserve(point.id.size() + point.name.size() + point.unit.size() + 2);
-    value.append(point.id);
-    value.push_back('\0');
-    value.append(point.name);
-    value.push_back('\0');
-    value.append(point.unit);
-    return value;
-}
-
-inline std::optional<Point> decodePoint(std::string_view value) {
-    const auto first = value.find('\0');
-    if (first == std::string_view::npos) {
-        return std::nullopt;
-    }
-    const auto second = value.find('\0', first + 1);
-    if (second == std::string_view::npos) {
-        return std::nullopt;
-    }
-    return Point{ std::string(value.substr(0, first)),
-                  std::string(value.substr(first + 1, second - first - 1)),
-                  std::string(value.substr(second + 1)) };
-}
 
 } // namespace service::message::realtime

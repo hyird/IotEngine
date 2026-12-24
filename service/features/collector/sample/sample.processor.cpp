@@ -1,39 +1,17 @@
 #include "service/features/collector/sample/sample.processor.h"
 
-#include <exception>
 #include <span>
-#include <utility>
 
-#include "service/features/derived/derived.processor.h"
 #include "service/infra/logging/log.h"
 
 namespace service::collector {
 
-CollectorSampleProcessor::CollectorSampleProcessor(const telemetry::Router& router, ruvia::worker_ref worker)
-    : router_(router), worker_(std::move(worker)) {}
-
-void CollectorSampleProcessor::reload(const RuntimeSnapshot& snapshot) {
-    decltype(plans_) plans;
-    for (const auto& device : snapshot.devices) {
-        if (device.calculationConfig.empty()) {
-            continue;
-        }
-        try {
-            auto plan = derived::DerivedPointProcessor::project(device.id, device.calculationConfig);
-            if (plan) {
-                plans.emplace(device.id, std::move(plan));
-            }
-        } catch (const std::exception& error) {
-            LOG_WARN << "[Collector] derived_config_invalid: device_id=" << device.id << " " << error.what();
-        }
-    }
-    plans_ = std::move(plans);
-}
-
 void CollectorSampleProcessor::complete(message::ParsedDeviceMessage& sample, std::uint64_t sessionEpoch) const {
     sample.sessionEpoch = sessionEpoch;
-    if (const auto plan = plans_.find(sample.deviceId); plan != plans_.end()) {
-        sample.plan = plan->second;
+    if (snapshot_ && !snapshot_->plans.empty()) {
+        if (const auto plan = snapshot_->plans.find(sample.deviceId); plan != snapshot_->plans.end()) {
+            sample.plan = plan->second;
+        }
     }
 }
 
@@ -41,7 +19,7 @@ void CollectorSampleProcessor::offer(std::span<message::ParsedDeviceMessage> sam
     for (auto& sample : samples) {
         complete(sample, sessionEpoch);
     }
-    const auto rejected = router_.offer(samples);
+    const auto rejected = buffer_.offer(samples);
     if (!rejected) {
         return;
     }
@@ -58,7 +36,7 @@ telemetry::Receipt CollectorSampleProcessor::submit(std::span<message::ParsedDev
         complete(sample, sessionEpoch);
         sample.deduplicate = true;
     }
-    return router_.submit(worker_, samples);
+    return buffer_.submit(samples);
 }
 
 } // namespace service::collector

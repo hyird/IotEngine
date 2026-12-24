@@ -13,12 +13,10 @@ const redis = new Bun.RedisClient(redisUrl);
 const streams: Awaited<ReturnType<typeof openSnapshotSubscription>>[] = [];
 const admin = ADMIN_USER_ID;
 const platform = process.env.TEST_EDGE_PLATFORM_ID ?? '00000000-0000-7000-8000-000000000001';
-const node = crypto.randomUUID(),
-    pending = crypto.randomUUID();
+const node = crypto.randomUUID();
 const user = crypto.randomUUID(),
     role = crypto.randomUUID();
 const tag = `edge_event_${crypto.randomUUID()}`;
-const groups: string[] = [];
 let device: WebSocket | undefined;
 const token = (id) => signAccessToken(id);
 async function request(method: string, path: string, data?: unknown, code = 0, actor = admin) {
@@ -61,8 +59,7 @@ function imei() {
     }
     return base + String((10 - (sum % 10)) % 10);
 }
-const identity = imei(),
-    pendingIdentity = imei();
+const identity = imei();
 function integer(input: bigint | number) {
     let n = BigInt(input);
     const result: number[] = [];
@@ -272,6 +269,9 @@ try {
         VALUES(${crypto.randomUUID()},'user',${user},'edge_node',${node},'["read"]'::jsonb,${admin})`;
     await request('GET', ioPath, undefined, 0, user);
     await request('POST', ioPath, doControl(), 11007, user);
+    // A single queue notification must cover a whole batch of discarded entries
+    // followed by a real task, without waiting for a heartbeat or a second write.
+    await redis.send('RPUSH', [`iot:edge:egress:${node}`, ...Array(64).fill('invalid-envelope')]);
     const input = doControl();
     const accepted = await request('POST', ioPath, input);
     await until(async () => incoming.length === 1, 'node IO control was not delivered');
@@ -367,6 +367,21 @@ try {
             (await db`SELECT status FROM edge_task WHERE id=${expired}`)[0]?.status === 'failed',
         'undispatched expired IO task did not complete'
     );
+    // No subsequent notification should be required to expire a future task.
+    const scheduled = crypto.randomUUID();
+    await db`INSERT INTO edge_task(id,node_id,task_type,request,created_by)
+        VALUES(${scheduled},${node},'io',
+            jsonb_build_object('channel','do0','value',true,'session',${currentLease}::text,
+                'startBeforeMs',floor(extract(epoch FROM clock_timestamp())*1000)::bigint + 500),
+            ${admin})`;
+    await until(
+        async () =>
+            (await db`SELECT status FROM edge_task WHERE id=${scheduled}`)[0]?.status === 'failed',
+        'pending IO task did not expire at its scheduled deadline'
+    );
+    const [timing] = await db`SELECT extract(epoch FROM completed_at)*1000 >=
+        (request->>'startBeforeMs')::bigint AS on_time FROM edge_task WHERE id=${scheduled}`;
+    assert.equal(timing.on_time, true, 'pending IO was failed before its start deadline');
     const uncertainInput = doControl('do0');
     const uncertain = await request('POST', ioPath, uncertainInput);
     await until(async () => incoming.length === 2, 'uncertain IO command not delivered');
@@ -418,7 +433,11 @@ try {
     await db`DELETE FROM sys_user_role WHERE user_id=${user}`;
     await db`DELETE FROM sys_user WHERE id=${user}`;
     await db`DELETE FROM sys_role WHERE id=${role}`;
-    await redis.send('DEL', [`iot:edge:session:${node}`, `iot:edge:io:${node}`]);
+    await redis.send('DEL', [
+        `iot:edge:session:${node}`,
+        `iot:edge:io:${node}`,
+        `iot:edge:egress:${node}`,
+    ]);
     redis.close();
     await db.close();
 }

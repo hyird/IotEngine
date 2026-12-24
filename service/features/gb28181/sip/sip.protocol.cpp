@@ -261,6 +261,31 @@ DigestAuth::verifyRegister(const SipMessage& message, const std::string& realm, 
     };
 }
 
+DigestReplay::Decision DigestReplay::check(const DigestAuth::Proof& proof, int ttlSeconds) {
+    auto key = proof.nonce + '\n' + proof.username;
+    const std::lock_guard lock(mutex_);
+    const auto now = std::chrono::steady_clock::now();
+    while (!expirations_.empty() && expirations_.front().first <= now) {
+        counts_.erase(expirations_.front().second);
+        expirations_.pop_front();
+    }
+    if (const auto it = counts_.find(key); it != counts_.end()) {
+        if (proof.nonceCount <= it->second) {
+            return Decision::Replay;
+        }
+        it->second = proof.nonceCount;
+        return Decision::Accept;
+    }
+    if (counts_.size() >= 16384) {
+        return Decision::Full;
+    }
+    counts_.emplace(key, proof.nonceCount);
+    // Include the five seconds of clock skew and the inclusive final second
+    // accepted by verifyRegister. Reuse does not extend the nonce lifetime.
+    expirations_.emplace_back(now + std::chrono::seconds(ttlSeconds) + std::chrono::seconds(6), std::move(key));
+    return Decision::Accept;
+}
+
 std::optional<std::size_t> SipMessage::tcpBodyLength(std::string_view head) {
     takeLine(head);
     return parseFields(head, 0, nullptr);

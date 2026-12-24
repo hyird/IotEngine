@@ -7,6 +7,7 @@
 
 #include <ruvia/db_pg_query.h>
 #include <ruvia/db_pg_repository.h>
+#include <ruvia/json_codec.h>
 
 #include "service/features/telemetry/state/state.entity.h"
 
@@ -20,6 +21,8 @@ using Expr = ruvia::db_expr;
 using Type = ruvia::db_data_type;
 using SourceFrames = ruvia::model_array<persistence::SourceFrame>;
 
+RUVIA_MODEL(TailStart, RUVIA_REQUIRED_FIELD(device_id, ruvia::uuid), RUVIA_REQUIRED_FIELD(at, std::int64_t), RUVIA_OPTIONAL_FIELD(received, std::int64_t));
+
 // 覆盖 MQTT 和 Edge 单会话在途窗口。不同采集源可生成尾部相同的 UUID。
 constexpr std::size_t kRecentIds = 256;
 
@@ -32,7 +35,8 @@ void selectSnapshots(ruvia::db_query_builder<Device>& query, std::span<const std
     const auto ownerField = [mode](const auto& column) {
         return (mode == Restore::View ? Expr::null() : column.to_expr()).cast(Type::text);
     };
-    query.select({ Device::column<"id">("d").coalesce_text("", "device_id"), Device::column<"link_id">("d").coalesce_text(), { "latest", State::column<"latest">("s").to_expr().cast(Type::text) }, { "anchors", ownerField(State::column<"anchors">("s")) }, { "recent", ownerField(State::column<"recent">("s")) }, State::column<"last_report_at_ms">("s").select(), State::column<"online_until_ms">("s").select(), { "derived", ownerField(State::column<"derived">("s")) } })
+    const auto received = ruvia::pg_expr::json_get_text(State::column<"recent">("s").to_expr(), "received").cast(Type::big_int);
+    query.select({ Device::column<"id">("d").coalesce_text("", "device_id"), Device::column<"link_id">("d").coalesce_text(), { "latest", State::column<"latest">("s").to_expr().cast(Type::text) }, { "anchors", ownerField(State::column<"anchors">("s")) }, { "recent", ownerField(State::column<"recent">("s")) }, State::column<"last_report_at_ms">("s").select(), { "received", received }, State::column<"online_until_ms">("s").select(), { "derived", ownerField(State::column<"derived">("s")) } })
         .join<State>(ruvia::db_join_type::left, "s", State::column<"device_id">("s") == Device::column<"id">("d"))
         .where(Device::column<"id">("d").in(ids))
         .and_where(Device::column<"deleted_at">("d").is_null());
@@ -63,22 +67,25 @@ void selectReplayIds(ruvia::db_query_builder<State>& query, std::span<const std:
     ruvia::pg_query_builder(query).join(ruvia::pg_join_type::cross, history, "r", {}, { .lateral_ = true }).builder().where(State::column<"device_id">("s").in(ids)).add_order_by(device).add_order_by(report).add_order_by(arrival);
 }
 
-// 每台设备只沿主键取快照时间以后的几行。
-void selectTail(ruvia::db_query_builder<State>& query, std::span<const std::string_view> ids) {
+// 以刚读出的快照为起点；查询期间即使写入新快照，也不能跳过两者之间的帧。
+// 同一观测时间按接收时间续读，旧快照没有接收时间时从该毫秒的第一帧开始。
+void selectTail(ruvia::db_query_builder<History>& query, const ruvia::model_array<TailStart>& starts) {
+    const ruvia::pg_source_column columns[]{ { "device_id", { Type::uuid } }, { "at", { Type::big_int } }, { "received", { Type::big_int } } };
+    const auto device = History::column<"device_id">("h").to_expr();
     const auto at = History::column<"report_time">("h").to_expr();
-    ruvia::db_query tail;
-    tail.select({ History::column<"id">("h").to_expr(), at, History::column<"received_at">("h").to_expr(), History::column<"layout_id">("h").to_expr(), History::column<"readings">("h").to_expr(), History::column<"quality">("h").to_expr() })
-        .from(History::table_name(), "h")
-        .where((History::column<"device_id">("h").to_expr() == State::column<"device_id">("s").to_expr()) && (at >= persistence::timestamp(State::column<"last_report_at_ms">("s").to_expr())) && History::column<"backfill">("h").is_false());
-    const auto field = [](std::string_view name) {
-        return Expr::table_column("f", name);
-    };
-    query.select({ { "device_id", State::column<"device_id">("s").to_expr().cast(Type::text) }, { "id", field("id").cast(Type::text) }, { "at", milliseconds(field("report_time")) }, { "received", milliseconds(field("received_at")) }, { "layout_id", field("layout_id").cast(Type::text) }, { "readings", field("readings").cast(Type::text) }, { "quality", field("quality").cast(Type::text) } });
-    ruvia::pg_query_builder(query).join(ruvia::pg_join_type::cross, tail, "f", {}, { .lateral_ = true }).builder().where(State::column<"device_id">("s").in(ids)).and_where(State::column<"last_report_at_ms">("s").to_expr() > Expr::value(std::int64_t{ 0 })).add_order_by(State::column<"device_id">("s").to_expr()).add_order_by(field("report_time")).add_order_by(field("received_at")).add_order_by(field("id"));
+    const auto received = History::column<"received_at">("h").to_expr();
+    const auto start = persistence::timestamp(Expr::table_column("s", "at"));
+    const auto after = Expr::table_column("s", "received");
+    const auto match = (device == Expr::table_column("s", "device_id")) && (at >= start) && ((at > start) || after.is_null() || (received > persistence::timestamp(after)));
+    query.select({ { "device_id", device.cast(Type::text) }, { "id", History::column<"id">("h").to_expr().cast(Type::text) }, { "at", milliseconds(at) }, { "received", milliseconds(received) }, { "layout_id", History::column<"layout_id">("h").to_expr().cast(Type::text) }, { "readings", History::column<"readings">("h").to_expr().cast(Type::text) }, { "quality", History::column<"quality">("h").to_expr().cast(Type::text) } });
+    ruvia::pg_query_builder(query).join_function(ruvia::pg_join_type::inner, persistence::records(starts), "s", match, { .columns_ = columns });
+    query.where(History::column<"backfill">("h").is_false()).add_order_by(device).add_order_by(at).add_order_by(received).add_order_by(History::column<"id">("h").to_expr());
 }
 
+} // namespace
+
 // 只恢复仍以该帧为最新值的点位，其余位置补空且不会被引用。
-void restoreSource(DeviceState& state, std::string_view deviceId, const persistence::SourceFrame& source, const LayoutCache& layouts) {
+void persistence::restoreSource(DeviceState& state, std::string_view deviceId, const SourceFrame& source, const LayoutCache& layouts) {
     auto frame = std::make_shared<Frame>();
     frame->deviceId = deviceId;
     frame->id = source.get<"id">().view();
@@ -87,7 +94,7 @@ void restoreSource(DeviceState& state, std::string_view deviceId, const persiste
     frame->layout = layouts.find(source.get<"layout">().view());
     const auto& readings = source.get<"readings">();
     const auto& points = source.get<"points">();
-    std::vector<std::uint32_t> ordinals;
+    frame->reserve(frame->layout->points.size());
     std::size_t next = 0;
     for (std::uint32_t ordinal = 0; ordinal < frame->layout->points.size(); ++ordinal) {
         if (points && (next == points->size() || (*points)[next] != ordinal)) {
@@ -95,20 +102,23 @@ void restoreSource(DeviceState& state, std::string_view deviceId, const persiste
             continue;
         }
         frame->append(readings[next++].view());
-        ordinals.push_back(ordinal);
+        state.points.insert_or_assign(std::string(frame->layout->points[ordinal].get<"id">().view()), Reading{ frame, ordinal });
     }
     if (const auto& quality = source.get<"quality">()) {
         for (const auto& [ordinal, value] : *quality) {
             frame->setQuality(ruvia::parse_integer<std::uint32_t>(ordinal.view()).value(), value.view());
         }
     }
-    const FramePtr shared = std::move(frame);
-    for (const auto ordinal : ordinals) {
-        state.points.insert_or_assign(std::string(shared->layout->points[ordinal].get<"id">().view()), Reading{ shared, ordinal });
-    }
 }
 
-} // namespace
+bool DeviceState::snapshotDue(std::int64_t nowMs) const noexcept {
+    return nowMs >= saveAt_ || framesSinceSnapshot_ >= kSnapshotFrameLimit;
+}
+
+void DeviceState::snapshotSaved(std::string_view deviceId, std::int64_t nowMs) {
+    saveAt_ = nextSnapshot(deviceId, nowMs);
+    framesSinceSnapshot_ = 0;
+}
 
 void DeviceState::sequence(message::ParsedDeviceMessage& sample) const noexcept {
     if (sample.observedAtMs == reported && sample.occurredAtMs <= received) {
@@ -127,6 +137,7 @@ bool DeviceState::observe(const FramePtr& frame, const Retention& retention) {
     if (frame->size() == 0) {
         return false;
     }
+    ++framesSinceSnapshot_;
     bool changed = retention.everyReport;
     for (std::uint32_t ordinal = 0; ordinal < frame->size(); ++ordinal) {
         const auto id = layout.points[ordinal].get<"id">().view();
@@ -175,21 +186,29 @@ ruvia::task<DeviceStates> loadStates(ruvia::db_executor database, LayoutCache& l
     const auto rows = co_await snapshots.get_many<persistence::Snapshot>();
     std::vector<SourceFrames> sources(rows.size());
     std::vector<std::string> layoutIds;
-    bool reported = false;
+    ruvia::model_array<TailStart> starts;
+    starts.reserve(rows.size());
     for (std::size_t index = 0; index < rows.size(); ++index) {
-        if (!rows[index].has_value<"latest">()) {
+        const auto& row = rows[index];
+        if (!row.has_value<"latest">()) {
             continue;
         }
-        reported |= rows[index].get<"last_report_at_ms">() > 0;
-        sources[index] = ruvia::parse_json<SourceFrames>(rows[index].get<"latest">()).value();
+        if (row.get<"last_report_at_ms">() > 0) {
+            auto& start = starts.emplace_back();
+            start.set<"device_id">(ruvia::uuid{ row.get<"device_id">() }).set<"at">(row.get<"last_report_at_ms">());
+            if (row.has_value<"received">()) {
+                start.set<"received">(row.get<"received">());
+            }
+        }
+        sources[index] = ruvia::parse_json<SourceFrames>(row.get<"latest">()).value();
         for (const auto& source : sources[index]) {
             layoutIds.emplace_back(source.get<"layout">().view());
         }
     }
     std::vector<persistence::TailFrame> tail;
-    if (reported) {
-        auto query = database.repository<State>().query_builder("s");
-        selectTail(query, ids);
+    if (!starts.empty()) {
+        auto query = database.repository<History>().query_builder("h");
+        selectTail(query, starts);
         auto result = co_await query.get_many<persistence::TailFrame>();
         tail.assign(std::make_move_iterator(result.begin()), std::make_move_iterator(result.end()));
         for (const auto& frame : tail) {
@@ -209,9 +228,13 @@ ruvia::task<DeviceStates> loadStates(ruvia::db_executor database, LayoutCache& l
         }
         state.reported = row.get<"last_report_at_ms">();
         state.until = row.get<"online_until_ms">();
+        const bool hasCursor = row.has_value<"received">();
+        if (hasCursor) {
+            state.received = row.get<"received">();
+        }
         for (const auto& source : sources[index]) {
-            restoreSource(state, row.get<"device_id">(), source, layouts);
-            if (source.get<"at">() == state.reported) {
+            persistence::restoreSource(state, row.get<"device_id">(), source, layouts);
+            if (!hasCursor && source.get<"at">() == state.reported) {
                 state.received = (std::max)(state.received, source.get<"received">());
             }
         }
@@ -255,48 +278,72 @@ ruvia::task<DeviceStates> loadStates(ruvia::db_executor database, LayoutCache& l
     co_return states;
 }
 
-void SnapshotBatch::add(std::string_view deviceId, const DeviceState& state, std::optional<ruvia::json_value> sources) {
-    auto& row = rows_.emplace_back();
-    row.set<"device_id">(ruvia::uuid{ deviceId }).set<"last_report_at_ms">(state.reported).set<"online_until_ms">(state.until).set<"derived">(ruvia::json_value::parse(state.calculation.encode()).value());
-    if (sources) {
-        row.set<"sync_sources">(std::move(*sources));
-    }
-    if (const auto due = state.calculation.deadline()) {
-        row.set<"derived_due_ms">(*due);
-    }
-    std::map<const Frame*, std::vector<std::uint32_t>> byFrame;
-    for (const auto& [id, reading] : state.points) {
-        byFrame[reading.frame.get()].push_back(reading.ordinal);
-    }
-    auto& latest = row.ensure<"latest">();
-    latest.reserve(byFrame.size());
-    for (auto& [frame, ordinals] : byFrame) {
-        std::ranges::sort(ordinals);
-        auto& source = latest.emplace_back();
-        source.set<"layout">(frame->layout->id).set<"id">(frame->id).set<"at">(frame->at).set<"received">(frame->receivedAt);
-        if (ordinals.size() != frame->size()) {
-            auto& points = source.ensure<"points">();
-            points.reserve(ordinals.size());
-            for (const auto ordinal : ordinals) {
-                points.emplace_back(ordinal);
-            }
-        }
-        auto& readings = source.ensure<"readings">();
-        readings.reserve(ordinals.size());
+namespace {
+
+// 取值在采集边界已验证。整帧直接复用数组；被后续帧覆盖的点位不写，序号仍按原布局。
+void appendSource(std::string& out, const Frame& frame, const ruvia::model_array<std::uint32_t>& ordinals = {}) {
+    out.append(R"({"layout":)");
+    ruvia::append_json_string(out, frame.layout->id);
+    out.append(R"(,"id":)");
+    ruvia::append_json_string(out, frame.id);
+    out.append(R"(,"at":)");
+    ruvia::append_json(out, frame.at);
+    out.append(R"(,"received":)");
+    ruvia::append_json(out, frame.receivedAt);
+    out.append(R"(,"readings":)");
+    if (ordinals.empty()) {
+        out.append(frame.valuesJson());
+    } else {
+        out.push_back('[');
         for (const auto ordinal : ordinals) {
-            readings.emplace_back(ruvia::json_value::parse(frame->value(ordinal)).value());
+            if (ordinal != ordinals[0]) {
+                out.push_back(',');
+            }
+            out.append(frame.value(ordinal));
         }
-        if (auto quality = frame->qualityMap(); !quality.empty()) {
-            source.set<"quality">(std::move(quality));
-        }
+        out.append(R"(],"points":)");
+        ruvia::append_json(out, ordinals);
     }
-    auto& anchors = row.ensure<"anchors">();
-    for (const auto& [key, at] : state.anchors) {
-        anchors.insert_or_assign(key, at);
+    if (const auto quality = frame.qualityMap(); !quality.empty()) {
+        out.append(R"(,"quality":)");
+        ruvia::append_json(out, quality);
     }
-    auto& window = row.ensure<"recent">();
-    if (state.recent.empty()) {
+    out.push_back('}');
+}
+
+void appendLatest(std::string& out, const DeviceState& state) {
+    if (state.points.empty()) {
         return;
+    }
+    const auto& first = state.points.begin()->second.frame;
+    if (first->size() == state.points.size() && std::ranges::all_of(state.points, [&first](const auto& point) {
+            return point.second.frame == first;
+        })) {
+        appendSource(out, *first);
+        return;
+    }
+    std::map<const Frame*, ruvia::model_array<std::uint32_t>> byFrame;
+    for (const auto& [id, reading] : state.points) {
+        byFrame[reading.frame.get()].emplace_back(reading.ordinal);
+    }
+    for (auto& [frame, ordinals] : byFrame) {
+        if (frame != byFrame.begin()->first) {
+            out.push_back(',');
+        }
+        if (ordinals.size() == frame->size()) {
+            appendSource(out, *frame);
+        } else {
+            std::ranges::sort(ordinals);
+            appendSource(out, *frame, ordinals);
+        }
+    }
+}
+
+persistence::ReplayWindow replayWindow(const DeviceState& state) {
+    persistence::ReplayWindow window;
+    window.set<"received">(state.received);
+    if (state.recent.empty()) {
+        return window;
     }
     // 最后一次乱序、未存历史或单独派生上报之前的顺序不能由历史推出。
     // 此后的有序后缀只存一个游标；正常秒采不再反复重写 256 个 UUID。
@@ -313,12 +360,54 @@ void SnapshotBatch::add(std::string_view deviceId, const DeviceState& state, std
     } else {
         window.set<"at">(suffix->at).set<"after">(suffix->received - 1);
     }
+    return window;
 }
 
-void SnapshotBatch::append(const ruvia::db_executor& database, ruvia::db_pipeline& pipeline) const {
+} // namespace
+
+void SnapshotBatch::add(std::string_view deviceId, const DeviceState& state, std::optional<ruvia::json_value> sources) {
+    if (count_++) {
+        rows_.push_back(',');
+    }
+    rows_.append(R"({"device_id":)");
+    ruvia::append_json(rows_, ruvia::uuid{ deviceId });
+    rows_.append(R"(,"latest":[)");
+    appendLatest(rows_, state);
+    rows_.append(R"(],"anchors":{)");
+    for (const auto& [key, at] : state.anchors) {
+        if (key != state.anchors.begin()->first) {
+            rows_.push_back(',');
+        }
+        ruvia::append_json_string(rows_, key);
+        rows_.push_back(':');
+        ruvia::append_json(rows_, at);
+    }
+    rows_.append(R"(},"recent":)");
+    ruvia::append_json(rows_, replayWindow(state));
+    rows_.append(R"(,"last_report_at_ms":)");
+    ruvia::append_json(rows_, state.reported);
+    rows_.append(R"(,"online_until_ms":)");
+    ruvia::append_json(rows_, state.until);
+    rows_.append(R"(,"derived":)").append(state.calculation.encode());
+    if (const auto due = state.calculation.deadline()) {
+        rows_.append(R"(,"derived_due_ms":)");
+        ruvia::append_json(rows_, *due);
+    }
+    if (sources) {
+        rows_.append(R"(,"sync_sources":)").append(sources->view());
+    }
+    rows_.push_back('}');
+}
+
+std::string SnapshotBatch::finish() {
+    rows_.push_back(']');
+    return std::move(rows_);
+}
+
+void SnapshotBatch::append(const ruvia::db_executor& database, ruvia::db_pipeline& pipeline) {
     const ruvia::pg_source_column columns[]{ { "device_id", { Type::uuid } }, { "latest", { Type::jsonb } }, { "anchors", { Type::jsonb } }, { "recent", { Type::jsonb } }, { "last_report_at_ms", { Type::big_int } }, { "online_until_ms", { Type::big_int } }, { "derived", { Type::jsonb } }, { "derived_due_ms", { Type::big_int } }, { "sync_sources", { Type::jsonb } } };
     ruvia::pg_query batch;
-    batch.select(Expr::star("batch")).from_function(persistence::records(rows_), "batch", { .columns_ = columns });
+    batch.select(Expr::star("batch")).from_function(Expr::call("jsonb_to_recordset", { Expr::value(finish()).cast(Type::jsonb) }), "batch", { .columns_ = columns });
     const auto existing = State::column<"sync_sources">(State::table_name()).to_expr();
     const auto incoming = State::column<"sync_sources">().excluded();
     const std::array<ruvia::borrowed_text, 1> key{ "device_id" };

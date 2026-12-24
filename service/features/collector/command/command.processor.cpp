@@ -1,92 +1,10 @@
 #include "service/features/collector/command/command.processor.h"
 
-#include <algorithm>
-#include <array>
-#include <chrono>
 #include <utility>
 
-#include "service/common/collector/collector.message.h"
-#include "service/common/collector/protocol_task.h"
-#include "service/common/messaging/envelope.h"
-#include "service/common/messaging/stream.h"
-#include "service/common/types/uuid.h"
-#include "service/features/messaging/messaging.transport.h"
 #include "service/features/packet_log/packet_log.transport.h"
-#include "service/infra/worker/uuid_v7.h"
 
 namespace service::collector {
-
-bool retryableFailure(std::string_view reason) {
-    static constexpr std::array<std::string_view, 12> permanentMarkers{
-        "invalid",
-        "required",
-        "not_supported",
-        "mismatch",
-        "conflict",
-        "queue_full",
-        "busy",
-        "negative_ack",
-        "protocol_route_mismatch",
-        "stale_session_epoch",
-        "readback",
-        "write_ack_missing"
-    };
-    const auto contains = [reason](std::string_view marker) {
-        return reason.find(marker) != std::string_view::npos;
-    };
-    if (std::any_of(permanentMarkers.begin(), permanentMarkers.end(), contains)) {
-        return false;
-    }
-    return contains("timeout") || contains("temporarily_unavailable") || contains("redis");
-}
-
-namespace {
-
-static constexpr std::size_t kCommandStreamCapacity = 10000;
-static constexpr std::size_t kCommandResultCapacity = 10000;
-constexpr std::size_t kDeadLetterCapacity = 1000;
-
-// 死信条目保留原消息字段，并追加来源条目、失败原因与所属 Worker。
-[[nodiscard]] std::vector<message::StreamField> deadLetterFields(
-    std::vector<message::StreamField> fields,
-    std::string_view sourceEntryId,
-    std::string_view reason,
-    std::string_view detail,
-    std::size_t workerIndex
-) {
-    fields.push_back({ "source_entry_id", std::string(sourceEntryId) });
-    fields.push_back({ "failure_reason", std::string(reason) });
-    fields.push_back({ "failure_detail", std::string(detail) });
-    fields.push_back({ "worker_id", std::to_string(workerIndex) });
-    fields.push_back({ "failed_at_ms", std::to_string(message::utcNowMilliseconds()) });
-    return fields;
-}
-
-} // namespace
-
-ruvia::task<void> CollectorCommandProcessor::rejectMessage(const message::StreamMessage& message, std::string_view reason, std::string_view detail, std::string_view inputStream) {
-    auto fields = deadLetterFields(message.fields, message.id, reason, detail, identity_.index);
-    (void)co_await service::messaging::stream::publishAndAcknowledge(redis_, identity_.channels, deadLetterStream_, fields, kDeadLetterCapacity, inputStream, group_, consumer_, message.id);
-}
-
-CollectorCommandProcessor::CollectorCommandProcessor(ruvia::redis_executor redis, service::common::UuidV7State& uuidState, const service::common::WorkerIdentity& identity, std::string group, std::string consumer, std::string deadLetterStream)
-    : redis_(std::move(redis)), uuidState_(uuidState), identity_(identity),
-      group_(std::move(group)), consumer_(std::move(consumer)),
-      deadLetterStream_(std::move(deadLetterStream)) {}
-
-ruvia::task<TransmissionReservation> CollectorCommandProcessor::reserveTransmission(
-    const ruvia::redis_executor& redis,
-    const message::ProtocolTask& task,
-    std::int64_t nowMs
-) {
-    if (task.createdAtMs <= nowMs - message::kCommandLifetimeMs) {
-        co_return TransmissionReservation::Expired;
-    }
-    // 发送前的幂等认领锁：保留一天，避免同一命令被重复发送。
-    const auto key = message::collector::commandSentKey(task.messageId);
-    const auto claimed = co_await redis.set(key, "1", { .condition_ = ruvia::redis_set_condition::if_absent, .expiration_ = ruvia::redis_set_expiration::expires_after(std::chrono::hours(24)) });
-    co_return claimed.applied() ? TransmissionReservation::Reserved : TransmissionReservation::Duplicate;
-}
 
 const message::ProtocolTask* CollectorCommandProcessor::taskForCausation(std::string_view causationId) const noexcept {
     auto current = pending_.find(causationId);
@@ -101,12 +19,25 @@ const message::ProtocolTask* CollectorCommandProcessor::taskForCausation(std::st
     return current == pending_.end() ? nullptr : &current->second.task;
 }
 
-void CollectorCommandProcessor::track(std::string_view stream, std::string_view entryId, const message::ProtocolTask& task) {
-    pending_.insert_or_assign(task.messageId, Pending{ std::string(stream), std::string(entryId), task });
+void CollectorCommandProcessor::track(message::ProtocolTask&& task) {
+    pending_.try_emplace(task.messageId, std::move(task));
 }
 
-void CollectorCommandProcessor::startBroadcast(std::string_view stream, std::string_view entryId, const message::ProtocolTask& task, std::size_t targets) {
-    track(stream, entryId, task);
+bool CollectorCommandProcessor::startSend(std::string_view commandId, std::int64_t nowMs) {
+    auto current = pending_.find(commandId);
+    if (current == pending_.end()) {
+        return broadcastParents_.contains(commandId);
+    }
+    auto& pending = current->second;
+    if (!pending.started && pending.task.expired(nowMs)) {
+        return false;
+    }
+    pending.started = true;
+    return true;
+}
+
+void CollectorCommandProcessor::startBroadcast(const message::ProtocolTask& task, std::size_t targets) {
+    pending_.try_emplace(task.messageId, task);
     broadcasts_.insert_or_assign(task.messageId, Broadcast{ .remaining = targets });
 }
 
@@ -124,9 +55,9 @@ std::vector<std::string> CollectorCommandProcessor::pendingForConnection(std::st
     return commandIds;
 }
 
-ruvia::task<void> CollectorCommandProcessor::finish(std::string_view commandId, bool success, std::string_view reason, std::string_view remoteAddress) {
+void CollectorCommandProcessor::finish(std::string_view commandId, bool success, std::string_view reason, std::string_view remoteAddress) {
     if (commandId.empty()) {
-        co_return;
+        return;
     }
     const auto child = broadcastParents_.find(commandId);
     if (child != broadcastParents_.end()) {
@@ -134,10 +65,10 @@ ruvia::task<void> CollectorCommandProcessor::finish(std::string_view commandId, 
         broadcastParents_.erase(child);
         const auto broadcast = broadcasts_.find(parentId);
         if (broadcast == broadcasts_.end()) {
-            co_return;
+            return;
         }
         service::packet_log::Context childContext;
-        childContext.workerIndex = identity_.index;
+        childContext.workerIndex = workerIndex_;
         childContext.operation = "broadcast";
         childContext.messageId = commandId;
         childContext.causationId = parentId;
@@ -153,7 +84,7 @@ ruvia::task<void> CollectorCommandProcessor::finish(std::string_view commandId, 
             broadcast->second.reason = reason;
         }
         if (--broadcast->second.remaining != 0) {
-            co_return;
+            return;
         }
         const auto aggregateSuccess = broadcast->second.anySuccess;
         const auto aggregateReason = broadcast->second.reason.empty()
@@ -161,7 +92,7 @@ ruvia::task<void> CollectorCommandProcessor::finish(std::string_view commandId, 
             : broadcast->second.reason;
         broadcasts_.erase(broadcast);
         service::packet_log::Context aggregateContext;
-        aggregateContext.workerIndex = identity_.index;
+        aggregateContext.workerIndex = workerIndex_;
         aggregateContext.operation = "broadcast";
         aggregateContext.messageId = parentId;
         service::packet_log::write(
@@ -171,42 +102,38 @@ ruvia::task<void> CollectorCommandProcessor::finish(std::string_view commandId, 
             {},
             aggregateReason
         );
-        co_await finish(parentId, aggregateSuccess, aggregateReason, {});
-        co_return;
+        finish(parentId, aggregateSuccess, aggregateReason, {});
+        return;
     }
     const auto current = pending_.find(commandId);
     if (current == pending_.end()) {
-        co_return;
+        return;
     }
-    const auto pending = current->second;
-    const std::string id(commandId);
-    if (!success && co_await retry(pending.stream, pending.entryId, pending.task, reason, remoteAddress)) {
-        pending_.erase(id);
-        co_return;
+    auto& task = current->second.task;
+    if (current->second.started && reason == "stale_session_epoch") {
+        reason = "connection_lost_after_send";
     }
     service::packet_log::write(
         success ? service::packet_log::Level::Info : service::packet_log::Level::Warn,
-        pending.task.kind == "discovery"
+        task.kind == "discovery"
             ? (success ? "DISCOVERY_RESULT" : "DISCOVERY_FAILED")
             : (success ? "COMMAND_RESULT" : "COMMAND_FAILED"),
-        logContext(pending.task, remoteAddress),
+        logContext(task, remoteAddress),
         {},
         reason
     );
-    co_await finalize(pending.stream, pending.entryId, id, pending.task, success, reason, remoteAddress);
-    pending_.erase(id);
+    commands_.complete(std::move(task), success, reason);
+    pending_.erase(current);
 }
 
-ruvia::task<void> CollectorCommandProcessor::failUndeliverable(std::string_view stream, std::string_view entryId, const message::ProtocolTask& task, std::string_view reason, std::string_view remoteAddress) {
-    if (co_await retry(stream, entryId, task, reason, remoteAddress)) {
-        co_return;
-    }
-    co_await finalize(stream, entryId, task.messageId, task, false, reason, remoteAddress);
+void CollectorCommandProcessor::failUndeliverable(message::ProtocolTask&& task, std::string_view reason, std::string_view remoteAddress) {
+    service::packet_log::write(service::packet_log::Level::Warn, "COMMAND_FAILED", logContext(task, remoteAddress), {}, reason);
+    commands_.complete(std::move(task), false, reason);
 }
 
 service::packet_log::Context CollectorCommandProcessor::logContext(const message::ProtocolTask& task, std::string_view remoteAddress) const noexcept {
     service::packet_log::Context context;
-    context.workerIndex = identity_.index;
+    context.workerIndex = workerIndex_;
     context.operation = task.kind;
     context.protocol = task.protocol;
     context.linkId = task.linkId;
@@ -218,90 +145,6 @@ service::packet_log::Context CollectorCommandProcessor::logContext(const message
     context.causationId = task.causationId;
     context.sessionEpoch = task.sessionEpoch;
     return context;
-}
-
-ruvia::task<bool> CollectorCommandProcessor::retry(std::string_view stream, std::string_view entryId, message::ProtocolTask task, std::string_view reason, std::string_view remoteAddress) {
-    if (!retryableFailure(reason) || task.attempt >= task.maxAttempts) {
-        co_return false;
-    }
-    ++task.attempt;
-    const auto retryReason = "attempt=" + std::to_string(task.attempt) + " reason=" + std::string(reason);
-    service::packet_log::write(
-        service::packet_log::Level::Warn,
-        task.kind == "discovery" ? "DISCOVERY_RETRY" : "COMMAND_RETRY",
-        logContext(task, remoteAddress),
-        {},
-        retryReason
-    );
-    (void)co_await service::messaging::stream::publishAndAcknowledge(
-        redis_,
-        identity_.channels,
-        stream,
-        message::protocolTaskFields(task),
-        kCommandStreamCapacity,
-        stream,
-        group_,
-        consumer_,
-        entryId
-    );
-    co_return true;
-}
-
-std::vector<message::StreamField> CollectorCommandProcessor::resultFields(std::string_view commandId, const message::ProtocolTask& task, bool success, std::string_view reason) {
-    const auto completedAt = std::to_string(message::utcNowMilliseconds());
-    return { { "message_id", service::infra::nextUuidV7(uuidState_) },
-             { "causation_id", std::string(commandId) },
-             { "command_id", std::string(commandId) },
-             { "device_id", task.deviceId },
-             { "device_code", task.deviceCode },
-             { "protocol", task.protocol },
-             { "attempt", std::to_string(task.attempt) },
-             { "success", success ? "1" : "0" },
-             { "reason", std::string(reason) },
-             { "worker_id", std::to_string(identity_.index) },
-             { "created_at_ms", completedAt },
-             { "completed_at_ms", completedAt } };
-}
-
-ruvia::task<void> CollectorCommandProcessor::finalize(std::string_view inputStream, std::string_view inputEntryId, std::string_view commandId, const message::ProtocolTask& task, bool success, std::string_view reason, std::string_view remoteAddress) {
-    auto results = resultFields(commandId, task, success, reason);
-    const auto resultStream = message::commandResultStream();
-    if (success) {
-        (void)co_await service::messaging::stream::publishAndAcknowledge(
-            redis_,
-            identity_.channels,
-            resultStream,
-            results,
-            kCommandResultCapacity,
-            inputStream,
-            group_,
-            consumer_,
-            inputEntryId
-        );
-        co_return;
-    }
-
-    service::packet_log::write(
-        service::packet_log::Level::Error,
-        "DEAD_LETTER",
-        logContext(task, remoteAddress),
-        {},
-        reason
-    );
-    auto deadFields = deadLetterFields(message::protocolTaskFields(task), inputEntryId, reason, {}, identity_.index);
-    const std::array publications{
-        service::messaging::stream::StreamPublication{ deadLetterStream_, deadFields, kDeadLetterCapacity },
-        service::messaging::stream::StreamPublication{ resultStream, results, kCommandResultCapacity }
-    };
-    (void)co_await service::messaging::stream::publishAllAndAcknowledge(
-        redis_,
-        identity_.channels,
-        publications,
-        inputStream,
-        group_,
-        consumer_,
-        inputEntryId
-    );
 }
 
 } // namespace service::collector

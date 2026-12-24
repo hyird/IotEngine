@@ -35,8 +35,7 @@ class Gb28181Service final {
 // the signed play token, which ZLMediaKit verifies for every play request.
 class MediaProxyService final {
   public:
-    // Media readiness is published by the Collector that holds the SDK handle.
-    static ruvia::task<bool> mediaStarted(ruvia::context& c);
+    static bool mediaStarted(ruvia::context& c);
 
     static bool allowedTarget(std::string_view method, std::string_view path) noexcept {
         if (method == "POST") {

@@ -65,12 +65,8 @@ ruvia::task<bool> enqueue(ruvia::upgraded_context& c, const SerialTargetRecord& 
     const std::string_view keys[]{ currentKey, ownerKey, inputKey, closedKey };
     const std::string_view args[]{ ticket.nodeSession, encoded, envelope.serial_debug_request().action() };
     static const ruvia::redis_script script{ kEnqueueScript };
-    const auto reply = co_await redis(c).eval_script(script, keys, args);
-    if (reply.kind() != ruvia::redis_value::kind_type::integer || reply.integer() != 1) {
-        co_return false;
-    }
-    co_await dispatch::notifyNode(redis(c), c.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, ticket.nodeId);
-    co_return true;
+    const auto reply = co_await dispatch::writeQueue(c, ticket.nodeId, redis(c).eval_script(script, keys, args));
+    co_return reply.is_integer() && reply.integer() == 1;
 }
 
 ruvia::task<void> release(ruvia::upgraded_context& c, const SerialTargetRecord& ticket, std::string_view id) {

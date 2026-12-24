@@ -13,8 +13,6 @@
 #include <ruvia/decimal_text.h>
 #include <ruvia/model_json.h>
 
-#include "service/common/messaging/redis_scope.h"
-
 namespace service::message {
 
 inline constexpr std::array<std::string_view, 6> kWebhookEvents{
@@ -112,71 +110,9 @@ inline bool expired(const Entry& entry, std::int64_t nowMs) noexcept {
 
 } // namespace service::message::access::session
 
-namespace service::message::access::stream {
-
-inline constexpr std::string_view kEventBase{ "iot:channel:open-access:event" };
-inline constexpr std::string_view kAuditBase{ "iot:channel:open-access:audit" };
-inline constexpr std::string_view kDeliveryResultBase{
-    "iot:channel:open-access:delivery-result"
-};
-
-inline std::string event() {
-    return std::string(kEventBase);
-}
-
-inline std::string audit() {
-    return std::string(kAuditBase);
-}
-
-inline std::string deliveryResult() {
-    return std::string(kDeliveryResultBase);
-}
-
-inline constexpr std::size_t kEventCapacity = 100000;
-inline constexpr std::int64_t kEventPublicationTtlSeconds = 7 * 24 * 60 * 60;
-
-inline std::string eventPublicationKey(std::string_view eventId, std::string_view eventType) {
-    return "iot:open-access:event:published:" + std::string(eventType) + ":" + std::string(eventId);
-}
-
-// 回调仅同步编码命令；不可保留指向事件或局部参数的视图。
-template <typename Encode>
-auto encodeEventPublication(const RedisChannelScope& scope, std::string_view eventId, std::string_view eventType, std::string_view deviceId, std::string_view deviceCode, std::int64_t occurredAtMs, std::string_view dataJson, Encode encode) {
-    const auto stream = event();
-    const auto receipt = eventPublicationKey(eventId, eventType);
-    const auto channel = consumer::inputChannel(scope, stream);
-    const auto capacity = std::to_string(kEventCapacity);
-    const auto ttl = std::to_string(kEventPublicationTtlSeconds);
-    const auto timestamp = std::to_string(occurredAtMs);
-    const std::string_view keys[]{ stream, receipt, channel };
-    const std::string_view arguments[]{
-        capacity,
-        ttl,
-        "event_id",
-        eventId,
-        "event_type",
-        eventType,
-        "device_id",
-        deviceId,
-        "device_code",
-        deviceCode,
-        "occurred_at_ms",
-        timestamp,
-        "data_json",
-        dataJson,
-    };
-    return encode(keys, arguments);
-}
-
-} // namespace service::message::access::stream
-
 namespace service::message::access {
 
-inline std::string retryDeadlineChannel(const RedisChannelScope& scope) {
-    return scope.name({ "open-access:retry:deadline" });
-}
-
-// Borrowed for one awaited port call. The Redis audit stream owns its own fields.
+// Borrowed for one awaited port call.
 struct AuditRequest final {
     std::string_view action;
     std::string_view accessKeyId;

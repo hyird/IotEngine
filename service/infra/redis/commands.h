@@ -1,10 +1,6 @@
 #pragma once
 
-#include <cmath>
 #include <cstddef>
-#include <cstdint>
-#include <iterator>
-#include <limits>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -27,22 +23,6 @@ namespace service::infra::redis {
     throw std::runtime_error(message);
 }
 
-// Redis deadlines and their comparison clock are both in integral milliseconds.
-inline ruvia::task<std::int64_t> clockMilliseconds(const ruvia::redis_executor& redis) {
-    const auto [seconds, micros] = co_await redis.command<std::pair<std::int64_t, std::int64_t>>("TIME");
-    if (seconds < 0 || micros < 0 || micros >= 1000000 || seconds > ((std::numeric_limits<std::int64_t>::max)() - micros / 1000) / 1000) {
-        throw std::runtime_error("invalid Redis clock");
-    }
-    co_return seconds * 1000 + micros / 1000;
-}
-
-[[nodiscard]] inline std::int64_t deadlineScore(double score) {
-    if (!(score >= -0x1p63 && score < 0x1p63) || std::trunc(score) != score) {
-        throw std::runtime_error("invalid Redis deadline score");
-    }
-    return static_cast<std::int64_t>(score);
-}
-
 template <typename Replies>
 void requirePipelineSuccess(std::string_view operation, const Replies& replies) {
     for (const auto& reply : replies) {
@@ -50,25 +30,6 @@ void requirePipelineSuccess(std::string_view operation, const Replies& replies) 
             throwReplyError(operation, reply);
         }
     }
-}
-
-// ---- SCAN ----
-
-template <typename Redis>
-ruvia::task<std::vector<std::string>> scanMatchingKeys(const Redis& redis, std::string_view pattern) {
-    std::vector<std::string> result;
-    ruvia::redis_scan_options options{ .match_ = pattern, .count_ = 100 };
-    do {
-        auto page = co_await redis.scan(options);
-        options.cursor_ = page.next_cursor();
-        auto entries = std::move(page).take_entries();
-        if (result.empty()) {
-            result = std::move(entries);
-        } else {
-            result.insert(result.end(), std::make_move_iterator(entries.begin()), std::make_move_iterator(entries.end()));
-        }
-    } while (options.cursor_);
-    co_return result;
 }
 
 // queue synchronously encodes one stable call per index. Only a NOSCRIPT slot

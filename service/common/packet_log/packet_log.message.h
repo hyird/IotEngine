@@ -6,6 +6,8 @@
 
 namespace service::message::packet_log {
 
+inline constexpr std::string_view kAcquisitionPrefix = "iot:debug:v4:acquisition:";
+inline constexpr std::string_view kPacketPrefix = "iot:debug:v4:packet:";
 inline constexpr std::string_view kParsedValuePrefix = "parsed_value:";
 inline constexpr auto kIdle = std::chrono::minutes(5);
 inline constexpr std::string_view kExpireEvent = "debug.expire";

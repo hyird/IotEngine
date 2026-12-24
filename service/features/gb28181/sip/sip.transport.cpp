@@ -44,7 +44,6 @@ constexpr std::string_view kSipHeaderSeparator = "\r\n\r\n";
 constexpr std::size_t kMaxPendingSipBytes = kMaxSipHeaderBytes + kSipHeaderSeparator.size() + kMaxSipBodyBytes;
 constexpr std::size_t kTcpReadBytes = 8192;
 constexpr std::size_t kMaxTcpConnections = 2048;
-constexpr std::size_t kMaxDigestNonceCounts = 16384;
 constexpr auto kTcpIdleTimeout = std::chrono::seconds(180);
 
 struct RemoteEndpoint {
@@ -154,8 +153,8 @@ bool registeredRemoteMatches(const device::DeviceRegistry& deviceRegistry, const
     if (deviceId.empty()) {
         return false;
     }
-    const auto device = deviceRegistry.findDevice(deviceId);
-    return device.has_value() && device->remoteAddress == peerToString(remote);
+    const auto device = deviceRegistry.findRouteSnapshot(deviceId);
+    return device && device->online && device->remoteAddress == peerToString(remote);
 }
 
 std::string lower(std::string value) {
@@ -402,7 +401,7 @@ void enablePortReuse(Socket& socket, std::error_code& error) {
 
 } // namespace
 
-SipServer::SipServer(service::common::UuidV7State& uuidState, SipConfig sipConfig, MediaConfig mediaConfig, device::DeviceRegistry& deviceRegistry, std::shared_ptr<media::ZlmSdk> zlmSdk, ruvia::event_loop_ref ioLoop, ViewerCountObserver viewerCountObserver, media::ZlmSdk::OwnerIndex owner)
+SipServer::SipServer(service::common::UuidV7State& uuidState, SipConfig sipConfig, MediaConfig mediaConfig, device::DeviceRegistry& deviceRegistry, std::shared_ptr<media::ZlmSdk> zlmSdk, ruvia::event_loop_ref ioLoop, ViewerCountObserver viewerCountObserver, media::ZlmSdk::OwnerIndex owner, std::shared_ptr<DigestReplay> replay, std::function<bool()> admit)
     : uuidState_(uuidState),
       sipConfig_(std::move(sipConfig)),
       mediaConfig_(std::move(mediaConfig)),
@@ -410,7 +409,7 @@ SipServer::SipServer(service::common::UuidV7State& uuidState, SipConfig sipConfi
       zlmSdk_(std::move(zlmSdk)),
       viewerCountObserver_(std::move(viewerCountObserver)),
       owner_(owner),
-      ioLoop_(std::move(ioLoop)) {}
+      ioLoop_(std::move(ioLoop)), replay_(std::move(replay)), admit_(std::move(admit)) {}
 
 void SipServer::setAcknowledgementHandler(
     std::function<void(std::function<void(bool)>)> handler
@@ -425,7 +424,7 @@ void SipServer::setAcknowledgementHandler(
 }
 
 void SipServer::setPreviewClosedHandler(
-    std::function<void(const std::string& sessionId)> handler
+    std::function<void(const std::string& sessionId, std::uint64_t generation)> handler
 ) {
     if (state_.load() != State::Stopped && ioLoop_.valid() && !ioLoop_.worker().is_current()) {
         runOnLoopAndWait(ioLoop_, [this, handler = std::move(handler)]() mutable {
@@ -437,7 +436,7 @@ void SipServer::setPreviewClosedHandler(
 }
 
 void SipServer::setStreamClosedHandler(
-    std::function<void(const std::string& streamId)> handler
+    std::function<void(const std::string& streamId, std::uint64_t generation)> handler
 ) {
     if (state_.load() != State::Stopped && ioLoop_.valid() && !ioLoop_.worker().is_current()) {
         runOnLoopAndWait(ioLoop_, [this, handler = std::move(handler)]() mutable {
@@ -448,30 +447,13 @@ void SipServer::setStreamClosedHandler(
     streamClosedHandler_ = std::move(handler);
 }
 
-void SipServer::invalidateDevice(const std::string& deviceId, std::string reason) {
-    if (deviceId.empty()) {
+void SipServer::invalidateDevice(const std::string& deviceId, std::uint64_t generation) {
+    if (!running() || !ioLoop_.worker().is_current()) {
         return;
     }
-
-    if (!ioLoop_.valid()) {
-        return;
-    }
-
-    auto operation = [weak = weak_from_this(), deviceId, reason = std::move(reason)]() mutable {
-        const auto self = weak.lock();
-        if (!self || !self->running()) {
-            return;
-        }
-        self->invalidateDeviceInLoop(deviceId, std::move(reason), true);
-    };
-    if (ioLoop_.worker().is_current()) {
-        operation();
-        return;
-    }
-    const auto posted = ioLoop_.worker().post(std::move(operation));
-    if (!posted.accepted()) {
-        LOG_WARN << "[GB28181][SIP] Device invalidation rejected by Ruvia worker, device="
-                 << deviceId;
+    const auto current = deviceRegistry_.findRouteSnapshot(deviceId);
+    if (current && current->online && current->sessionGeneration == generation) {
+        invalidateDeviceInLoop(deviceId, "registration_replaced", true);
     }
 }
 
@@ -647,17 +629,11 @@ void SipServer::stopInLoop() {
         (void)stopPreview(id);
     }
 
-    for (const auto& device : deviceRegistry_.listDevices()) {
-        if (!device.online) {
-            continue;
-        }
-        invalidatedDevices_.insert(device.id);
-        deviceRegistry_.markOffline(device.id);
+    for (const auto& id : deviceRegistry_.onlineDeviceIds()) {
+        deviceRegistry_.markOffline(id);
     }
 
     std::error_code error;
-    digestNonceCounts_.clear();
-    invalidatedDevices_.clear();
     if (udpSocket_) {
         udpSocket_->cancel(error);
         udpSocket_->close(error);
@@ -704,13 +680,13 @@ void SipServer::notifyViewerCountChanged(const std::string& streamId, unsigned i
     }
 }
 
-void SipServer::notifyPreviewClosed(const std::string& sessionId) noexcept {
+void SipServer::notifyPreviewClosed(const std::string& sessionId, std::uint64_t generation) noexcept {
     if (!previewClosedHandler_) {
         return;
     }
     try {
         const auto handler = previewClosedHandler_;
-        handler(sessionId);
+        handler(sessionId, generation);
     } catch (const std::exception& error) {
         LOG_WARN << "[GB28181][Preview] Closed observer failed, session="
                  << sessionId << ", error=" << error.what();
@@ -720,13 +696,13 @@ void SipServer::notifyPreviewClosed(const std::string& sessionId) noexcept {
     }
 }
 
-void SipServer::notifyStreamClosed(const std::string& streamId) noexcept {
+void SipServer::notifyStreamClosed(const std::string& streamId, std::uint64_t generation) noexcept {
     if (!streamClosedHandler_ || streamId.empty()) {
         return;
     }
     try {
         const auto handler = streamClosedHandler_;
-        handler(streamId);
+        handler(streamId, generation);
     } catch (const std::exception& error) {
         LOG_WARN << "[GB28181][Preview] Stream closed observer failed, stream_id="
                  << streamId << ", error=" << error.what();
@@ -878,13 +854,7 @@ void SipServer::removeTcpConnection(const TcpConnectionPtr& connection) {
     cancelDeadline(DeadlineKind::TcpIdle, connection->key);
 
     LOG_DEBUG << "[GB28181][SIP] TCP disconnected from " << connection->key;
-    std::vector<std::string> deviceIds;
-    for (const auto& device : deviceRegistry_.listDevices()) {
-        if (device.online && device.remoteAddress == connection->key) {
-            deviceIds.push_back(device.id);
-        }
-    }
-    for (const auto& deviceId : deviceIds) {
+    for (const auto& deviceId : deviceRegistry_.onlineDeviceIds(connection->key)) {
         invalidateDeviceInLoop(deviceId, "tcp_connection_closed", false);
     }
 }
@@ -993,6 +963,10 @@ void SipServer::handlePacket(std::string_view packet, const SipPeer& remote) {
         return;
     }
 
+    if (admit_ && !admit_()) {
+        sendResponse(*message, remote, 503, "Service Unavailable");
+        return;
+    }
     if (message->method == "REGISTER") {
         handleRegister(*message, remote);
         return;
@@ -1178,25 +1152,14 @@ void SipServer::handleRegister(const SipMessage& message, const SipPeer& remote)
                      << ", cseq=\"" << message.header("CSeq") << "\"";
             return;
         }
-        const auto replayKey = proof->nonce + "\n" + proof->username;
-        const auto previous = digestNonceCounts_.find(replayKey);
-        replay = previous != digestNonceCounts_.end() &&
-            proof->nonceCount <= previous->second;
-        if (!replay) {
-            if (previous == digestNonceCounts_.end() &&
-                digestNonceCounts_.size() >= kMaxDigestNonceCounts) {
-                LOG_WARN << "[GB28181][Register] Nonce replay cache full, rejecting register from "
-                         << transportName(remote.transport) << " " << peerToString(remote);
-                sendResponse(message, remote, 503, "Service Unavailable");
-                return;
-            }
-            digestNonceCounts_[replayKey] = proof->nonceCount;
-            scheduleDeadline(
-                DeadlineKind::AuthNonce,
-                replayKey,
-                std::chrono::seconds(sipConfig_.nonceTtlSeconds)
-            );
+        const auto decision = replay_->check(*proof, sipConfig_.nonceTtlSeconds);
+        if (decision == DigestReplay::Decision::Full) {
+            LOG_WARN << "[GB28181][Register] Nonce replay cache full, rejecting register from "
+                     << transportName(remote.transport) << " " << peerToString(remote);
+            sendResponse(message, remote, 503, "Service Unavailable");
+            return;
         }
+        replay = decision == DigestReplay::Decision::Replay;
     }
     if (!proof || replay) {
         const auto nonce = DigestAuth::makeNonce(sipConfig_.password);
@@ -1217,6 +1180,10 @@ void SipServer::handleRegister(const SipMessage& message, const SipPeer& remote)
 
     const auto expires = registrationExpires(message);
     if (expires && *expires == 0) {
+        if (!registeredRemoteMatches(deviceRegistry_, deviceId, remote)) {
+            sendResponse(message, remote, 403, "Forbidden");
+            return;
+        }
         invalidateDeviceInLoop(deviceId, "device_unregistered", false);
         acknowledge(message, remote);
         LOG_INFO << "[GB28181][Register] Device unregistered, device=" << deviceId
@@ -1226,11 +1193,10 @@ void SipServer::handleRegister(const SipMessage& message, const SipPeer& remote)
     }
 
     const auto remoteAddress = peerToString(remote);
-    if (const auto previous = deviceRegistry_.findDevice(deviceId);
+    if (const auto previous = deviceRegistry_.findRouteSnapshot(deviceId);
         previous && previous->online && previous->remoteAddress != remoteAddress) {
         invalidateDeviceInLoop(deviceId, "registration_remote_changed", true);
     }
-    invalidatedDevices_.erase(deviceId);
     deviceRegistry_.upsertRegistration(deviceId, remoteAddress);
     const auto lifetime =
         expires ? std::min(*expires, sipConfig_.registrationTimeoutSeconds)
@@ -1279,8 +1245,7 @@ void SipServer::handleMessage(const SipMessage& message, const SipPeer& remote) 
 
     auto rejectUnexpectedRemote = [&](std::string_view context,
                                       const std::string& targetDeviceId) {
-        if (!invalidatedDevices_.contains(targetDeviceId) &&
-            registeredRemoteMatches(deviceRegistry_, targetDeviceId, remote)) {
+        if (registeredRemoteMatches(deviceRegistry_, targetDeviceId, remote)) {
             return false;
         }
         LOG_WARN << "[GB28181][" << context
@@ -1774,6 +1739,7 @@ SipServer::startPreview(const std::string& deviceId, const std::string& channelI
     session.deviceId = deviceId;
     session.channelId = channelId;
     session.streamId = rtpServer->streamId;
+    session.generation = route->sessionGeneration;
     session.callId = callId;
     session.fromTag = fromTag;
     session.branch = branch;
@@ -1866,9 +1832,6 @@ SipServer::stopPreview(const std::string& sessionId) {
         LOG_WARN << "[GB28181][Preview] Stop skipped, session=" << sessionId
                  << ", resolved_stream_session=" << streamSessionId
                  << ", reason=session_not_found";
-        for (const auto& closedSessionId : closedSessionIds) {
-            notifyPreviewClosed(closedSessionId);
-        }
         return std::nullopt;
     }
 
@@ -1880,8 +1843,9 @@ SipServer::stopPreview(const std::string& sessionId) {
                       << ", stream_id=" << iter->second.streamId
                       << ", viewers=" << iter->second.viewerCount;
             SipPreviewStopResult result{ sessionId, iter->second.streamId, false, false };
+            const auto generation = iter->second.generation;
             notifyViewerCountChanged(result.streamId, iter->second.viewerCount);
-            notifyPreviewClosed(result.sessionId);
+            notifyPreviewClosed(result.sessionId, generation);
             return result;
         }
     }
@@ -1904,7 +1868,7 @@ SipServer::stopPreview(const std::string& sessionId) {
         notifyViewerCountChanged(session.streamId, 0);
     }
     for (const auto& closedSessionId : closedSessionIds) {
-        notifyPreviewClosed(closedSessionId);
+        notifyPreviewClosed(closedSessionId, session.generation);
     }
     if (!viewerRequest && session.viewerCount > 0) {
         notifyViewerCountChanged(session.streamId, 0);
@@ -1978,7 +1942,7 @@ SipServer::stopPreview(const std::string& sessionId) {
     }
 
     const bool rtpServerClosed = zlmSdk_->closeRtpServer(session.streamId);
-    notifyStreamClosed(session.streamId);
+    notifyStreamClosed(session.streamId, session.generation);
     LOG_DEBUG << "[GB28181][Preview] RTP server close finished, session=" << streamSessionId
               << ", stream_id=" << session.streamId
               << ", closed=" << rtpServerClosed
@@ -2003,7 +1967,6 @@ bool SipServer::renewPreview(const std::string& sessionId) {
     if (session == previewSessions_.end()) {
         cancelDeadline(DeadlineKind::ViewerLease, sessionId);
         previewViewers_.erase(viewer);
-        notifyPreviewClosed(sessionId);
         LOG_WARN << "[GB28181][Preview] Orphan viewer lease removed, viewer_session="
                  << sessionId;
         return false;
@@ -2390,9 +2353,6 @@ void SipServer::expireDeadline(const Deadline& deadline) {
             (void)stopPreview(key);
             break;
         }
-        case DeadlineKind::AuthNonce:
-            digestNonceCounts_.erase(key);
-            break;
         case DeadlineKind::TcpIdle: {
             const auto found = tcpConnections_.find(key);
             if (found != tcpConnections_.end() && found->second) {
@@ -2448,14 +2408,12 @@ void SipServer::invalidateDeviceInLoop(const std::string& deviceId, std::string 
         return;
     }
 
-    const auto device = deviceRegistry_.findDevice(deviceId);
-    const auto remoteAddress = device ? device->remoteAddress : std::string{};
-    invalidatedDevices_.insert(deviceId);
+    const auto device = deviceRegistry_.findRouteSnapshot(deviceId);
     cancelDeadline(DeadlineKind::Registration, deviceId);
     deviceRegistry_.markOffline(deviceId);
     closeDeviceSessions(deviceId);
-    if (closeTransport) {
-        closeDeviceTransport(deviceId, remoteAddress);
+    if (closeTransport && device) {
+        closeDeviceTransport(deviceId, device->remoteAddress);
     }
 
     LOG_INFO << "[GB28181][SIP] Device session invalidated, device=" << deviceId

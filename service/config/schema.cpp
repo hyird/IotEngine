@@ -24,6 +24,9 @@
 #include "service/config/migrations/0003_outbox_wake.h"
 #include "service/config/migrations/0004_single_process.h"
 #include "service/config/migrations/0005_local_reports.h"
+#include "service/config/migrations/0006_local_delivery.h"
+#include "service/config/migrations/0007_local_commands.h"
+#include "service/config/migrations/0008_local_gb.h"
 
 namespace service::config {
 
@@ -64,7 +67,10 @@ const std::vector<ruvia::db_migration> kSchemaMigrations{
     ruvia::db_migration({ .id_ = "0002_binary_packets", .sql_ = std::string(migrations::kBinaryPackets) }),
     ruvia::db_migration({ .id_ = "0003_outbox_wake", .sql_ = std::string(migrations::kOutboxWake) }),
     ruvia::db_migration({ .id_ = "0004_single_process", .sql_ = std::string(migrations::kSingleProcess) }),
-    ruvia::db_migration({ .id_ = "0005_local_reports", .sql_ = std::string(migrations::kLocalReports) })
+    ruvia::db_migration({ .id_ = "0005_local_reports", .sql_ = std::string(migrations::kLocalReports) }),
+    ruvia::db_migration({ .id_ = "0006_local_delivery", .sql_ = std::string(migrations::kLocalDelivery) }),
+    ruvia::db_migration({ .id_ = "0007_local_commands", .sql_ = std::string(migrations::kLocalCommands) }),
+    ruvia::db_migration({ .id_ = "0008_local_gb", .sql_ = std::string(migrations::kLocalGb) })
 };
 
 } // namespace service::config
