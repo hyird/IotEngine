@@ -28,12 +28,9 @@ class SynchronizationProcessor final {
 
     void invalidate() noexcept { stale_ = true; }
 
-    // 设备重新认领后，上次同步值以库中为准。
-    void forget(std::string_view deviceId);
-
     ruvia::task<void> load(ruvia::db_executor database);
 
-    // 采集事务只写设备自己的候选，不在持有设备锁时等规则锁。
+    // 采集事务只写设备自己的候选，不等规则锁。
     struct Update final {
         std::string_view device;
         std::string_view rule;

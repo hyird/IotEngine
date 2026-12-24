@@ -43,8 +43,6 @@ class Owner final {
     struct Work final {
         std::string deviceId;
         std::vector<Delivery> samples;
-        // 故障重试或二分重试不能替已被接管的设备重新认领。
-        std::int64_t epoch{};
     };
 
     using Batch = std::vector<Work>;
@@ -57,7 +55,7 @@ class Owner final {
     ruvia::task<void> commit(ruvia::db_executor database, Batch& batch, Effects& effects, bool checkHistory);
     void committed(ruvia::web_worker_context& context, Batch& batch, Effects& effects);
     ruvia::task<void> reload(ruvia::db_executor database);
-    ruvia::task<void> claim(ruvia::db_executor database, LayoutCache& layouts, const Batch& batch, std::int64_t now);
+    ruvia::task<void> prepare(ruvia::db_executor database, LayoutCache& layouts, Batch& batch, std::int64_t now);
     // 到期设备中派生定义仍有效的。
     ruvia::task<DeviceIds> expiring(ruvia::db_executor database, const Batch& batch, std::int64_t now);
 
@@ -74,6 +72,7 @@ class Owner final {
     DeviceStates states_;
     // 配置已变化的设备，下一次提交前丢弃其内存状态。
     DeviceIds evictions_;
+    bool evictAll_{};
     derived::Deadlines deadlines_;
     alert::AlertEngine alerts_;
     sync::SynchronizationProcessor sync_;

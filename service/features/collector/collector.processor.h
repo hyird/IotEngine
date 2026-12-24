@@ -20,9 +20,10 @@ std::string metadataKey(std::string_view version);
 
 std::string elementKey(std::string_view version, std::string_view deviceId, std::string_view elementId);
 
-ruvia::task<void> eraseExpiredSnapshots(const ruvia::redis_executor& redis, std::int64_t nowMilliseconds, std::string_view preserveVersion);
+// 与发布串行执行；返回下次需要清理的时间，无旧版本时不设定时器。
+ruvia::task<std::optional<std::int64_t>> eraseExpiredSnapshots(const ruvia::redis_executor& redis, std::int64_t nowMilliseconds);
 
-ruvia::task<std::optional<std::string>> project(const ruvia::redis_executor& redis, const RuntimeSnapshot& snapshot, service::common::UuidV7State& uuidState, std::string_view expectedPublication);
+ruvia::task<std::string> project(const ruvia::redis_executor& redis, const RuntimeSnapshot& snapshot, service::common::UuidV7State& uuidState);
 
 ruvia::task<std::string> activeVersion(const ruvia::redis_executor& redis);
 

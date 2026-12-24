@@ -8,7 +8,6 @@
 #include <limits>
 #include <map>
 #include <optional>
-#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -22,11 +21,8 @@
 #include <ruvia/redis_executor.h>
 #include <ruvia/task.h>
 
-#include "service/common/configuration/configuration.message.h"
 #include "service/common/live/live.message.h"
 #include "service/common/messaging/envelope.h"
-#include "service/common/messaging/redis_scope.h"
-#include "service/common/messaging/stream.h"
 #include "service/common/security/secret_key.h"
 #include "service/common/types/uuid.h"
 #include "service/common/worker/identity.h"
@@ -35,11 +31,6 @@
 #include "service/features/configuration/configuration.entity.h"
 #include "service/features/configuration/configuration.types.h"
 #include "service/features/live/live.processor.h"
-#include "service/features/messaging/messaging.transport.h"
-#include "service/infra/redis/commands.h"
-#include "service/infra/redis/startup_barrier.h"
-#include "service/infra/redis/streams.h"
-#include "service/infra/worker/uuid_v7.h"
 #include "service/modules/device/device.tables.entity.h"
 #include "service/modules/edge_node/edge_node.tables.entity.h"
 #include "service/modules/link/link.tables.entity.h"
@@ -233,77 +224,26 @@ ruvia::task<service::collector::RuntimeSnapshot> loadRuntimeSnapshot(Database& d
 class ConfigurationProcessor final {
   public:
     template <typename Context>
-    static ruvia::task<void> initialize(Context& context) {
-        const auto& identity = context.template worker_state<std::optional<service::common::WorkerIdentity>>().value();
-        co_await service::infra::initializeOncePerInstance(
-            context,
-            identity.channels,
-            "iot:v3:startup:configuration:" + identity.instanceId,
-            [](Context& owner) -> ruvia::task<void> {
-                (void)co_await project(owner);
-            }
+    static ruvia::task<void> project(Context& context, bool notify) {
+        const auto snapshot = co_await db(context).in_transaction(
+            [&context](ruvia::db_transaction& transaction) {
+                return loadRuntimeSnapshot(transaction, service::common::masterSecretKey(context));
+            },
+            ruvia::db_transaction_options{ .isolation_ = ruvia::db_transaction_isolation::repeatable_read, .access_mode_ = ruvia::db_transaction_access_mode::read_only }
         );
+        (void)co_await service::collector::config::project(redis(context), snapshot, context.template worker_state<service::common::UuidV7State>());
+        if (notify) {
+            const auto& channels = context.template worker_state<std::optional<common::WorkerIdentity>>().value().channels;
+            co_await live::publish(redis(context), channels, message::live::topic::kRuntimeConfig);
+        }
     }
 
-    template <typename Context>
-    static ruvia::task<std::string> project(Context& context, bool notify = false) {
-        const auto cache = redis(context);
-        for (int attempt = 0; attempt < 4; ++attempt) {
-            const auto expected = (co_await cache.get(service::message::projection::kRuntimePublicationKey)).value_or("");
-            const auto snapshot = co_await db(context).in_transaction(
-                [&context](ruvia::db_transaction& transaction) {
-                    return service::configuration::loadRuntimeSnapshot(transaction, service::common::masterSecretKey(context));
-                },
-                ruvia::db_transaction_options{ .isolation_ = ruvia::db_transaction_isolation::repeatable_read, .access_mode_ = ruvia::db_transaction_access_mode::read_only }
-            );
-            auto version = co_await service::collector::config::project(cache, snapshot, context.template worker_state<service::common::UuidV7State>(), expected);
-            if (version) {
-                if (notify) {
-                    co_await service::live::publish(cache, context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, service::message::live::topic::kRuntimeConfig);
-                }
-                co_return std::move(*version);
-            }
+    static ruvia::task<std::optional<std::int64_t>> cleanup(const ruvia::redis_executor& cache, std::optional<std::int64_t> due) {
+        const auto now = message::utcNowMilliseconds();
+        if (due && *due <= now) {
+            co_return co_await collector::config::eraseExpiredSnapshots(cache, now);
         }
-        throw std::runtime_error("runtime projection changed repeatedly during publication");
-    }
-
-    // Redis checks the pointer and grace deadline atomically before retirement.
-    template <typename Context>
-    static ruvia::task<std::optional<std::int64_t>> retireSnapshots(Context& context) {
-        const auto redisExecutor = redis(context);
-        const auto active = co_await redisExecutor.get(service::message::projection::kRuntimeActiveVersionKey);
-        if (!active) {
-            co_return std::nullopt;
-        }
-        co_await service::collector::config::eraseExpiredSnapshots(redisExecutor, service::message::utcNowMilliseconds(), *active);
-        const auto generations = co_await redisExecutor.zrange_with_scores(service::message::projection::kRuntimeVersionsKey, 0, 1);
-        for (const auto& generation : generations) {
-            if (generation.value() == *active) {
-                continue;
-            }
-            const auto createdAt = service::infra::redis::deadlineScore(generation.score());
-            constexpr auto grace = service::collector::config::kSnapshotGraceMilliseconds;
-            if (createdAt > (std::numeric_limits<std::int64_t>::max)() - grace) {
-                throw std::runtime_error("invalid runtime snapshot deadline");
-            }
-            co_return createdAt + grace;
-        }
-        co_return std::nullopt;
-    }
-
-    // 重建运行配置投影；投影总是取自当前库状态，重复处理同一批变更结果不变。
-    template <typename Context>
-    static ruvia::task<bool> applyRuntimeChanges(Context& context, std::span<const infra::redis::StreamBatch> batches) {
-        const bool changed = std::ranges::any_of(batches, [](const auto& batch) {
-            return std::ranges::any_of(batch.messages, [](const auto& message) {
-                const auto aggregate = message.get("aggregate");
-                return aggregate == "link" || aggregate == "device" || aggregate == "protocol";
-            });
-        });
-        if (changed) {
-            (void)co_await project(context, true);
-        }
-        co_return changed;
+        co_return due;
     }
 };
 

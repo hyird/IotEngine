@@ -421,9 +421,9 @@ ruvia::task<void> fillLatest(service::middleware::RequestContext& c, Items& item
         co_return;
     }
     auto pipeline = redis(c).pipeline();
-    const auto& scope = c.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels;
-    const auto presence = service::message::collector::presenceChannel(scope, {});
-    const std::array<std::string_view, 2> args{ service::message::collector::kLinkOwnerPrefix, presence };
+    const auto& identity = c.worker_state<std::optional<service::common::WorkerIdentity>>().value();
+    const auto collectors = std::to_string(identity.collectorCount);
+    const std::array<std::string_view, 2> args{ identity.instanceId, collectors };
 
     // 两次遍历同一组 DTO，流水线的回复与查询顺序一一对应，无需按 ID 建第二份索引。
     const auto edgeTcp = [](const auto& item) {
@@ -432,7 +432,6 @@ ruvia::task<void> fillLatest(service::middleware::RequestContext& c, Items& item
     };
     for (const auto& item : items) {
         const auto id = item.template get<"id">()->view();
-        // 原子核验连接租约与链路归属；读取不会延长租约，也不读取历史连接身份。
         const auto connection = service::message::collector::connectionKey(id);
         const std::array<std::string_view, 1> keys{ connection };
         pipeline.eval(entities::kDeviceConnectionStateScript, keys, args);

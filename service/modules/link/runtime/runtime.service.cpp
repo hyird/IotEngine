@@ -2,28 +2,22 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <map>
-#include <set>
 #include <string>
-#include <thread>
 #include <utility>
 
-#include <ruvia/env.h>
 #include <ruvia/redis_executor.h>
 
 #include "service/common/collector/collector.message.h"
 #include "service/common/http/http.h"
 #include "service/common/types/timestamp.h"
+#include "service/common/worker/identity.h"
 #include "service/modules/link/link.entity.h"
 
 namespace service::link {
 
 namespace {
 
-int runtimeStateRank(std::string_view state, std::string_view reason) {
-    if (reason == "target_owned") {
-        return -1;
-    }
+int runtimeStateRank(std::string_view state) {
     if (state == "connected") {
         return 6;
     }
@@ -49,8 +43,8 @@ void mergeRuntimeState(entities::LinkRuntimeRecord& aggregate, const entities::L
     const auto stateKey = prefix + "state";
     const auto reasonKey = prefix.empty() ? "state_reason" : prefix + "reason";
     const auto updatedKey = prefix + "updated_at_ms";
-    const auto rank = runtimeStateRank(worker.text(stateKey), worker.text(reasonKey));
-    const auto currentRank = runtimeStateRank(aggregate.text(stateKey), aggregate.text(reasonKey));
+    const auto rank = runtimeStateRank(worker.text(stateKey));
+    const auto currentRank = runtimeStateRank(aggregate.text(stateKey));
     if (aggregate.fields.contains(stateKey) &&
         (rank < currentRank || (rank == currentRank && worker.integer("updated_at_ms") <= aggregate.integer(updatedKey)))) {
         return;
@@ -62,44 +56,25 @@ void mergeRuntimeState(entities::LinkRuntimeRecord& aggregate, const entities::L
     aggregate.fields[updatedKey] = worker.text("updated_at_ms", "0");
 }
 
-void normalizeStandbyState(entities::LinkRuntimeRecord& status, const std::string& prefix = {}) {
-    const auto reasonKey = prefix.empty() ? "state_reason" : prefix + "reason";
-    if (status.text(reasonKey) != "target_owned") {
+void aggregateWorkers(entities::LinkRuntimeRecord& status, ruvia::redis_value entryList) {
+    if (entryList.array().empty()) {
         return;
     }
-    status.fields[prefix + "state"] = "connecting";
-    status.fields[reasonKey].clear();
-    status.fields[prefix + "error"].clear();
-}
-
-void aggregateWorkers(entities::LinkRuntimeRecord& status, ruvia::redis_value entryList) {
-    std::map<std::string, entities::LinkRuntimeRecord> orderedWorkers;
+    std::int64_t connectionCount = 0;
+    std::int64_t lastActivityAt = 0;
+    std::string clients;
     for (auto& entry : std::move(entryList).take_array()) {
-        if (!entry.is_array() || entry.array().size() != 2) {
-            service::common::fail(service::common::kServiceUnavailableErrorCode, "链路运行状态格式无效", 503);
-        }
-        auto pair = std::move(entry).take_array();
-        if (!pair[0].is_string() || !pair[1].is_array()) {
+        if (!entry.is_array() || entry.array().size() % 2 != 0) {
             service::common::fail(service::common::kServiceUnavailableErrorCode, "链路运行状态格式无效", 503);
         }
         entities::LinkRuntimeRecord worker;
-        auto values = std::move(pair[1]).take_array();
+        auto values = std::move(entry).take_array();
         for (std::size_t k = 0; k + 1 < values.size(); k += 2) {
             if (!values[k].is_string() || !values[k + 1].is_string()) {
                 service::common::fail(service::common::kServiceUnavailableErrorCode, "链路运行状态格式无效", 503);
             }
             worker.fields.insert_or_assign(std::move(values[k]).take_string(), std::move(values[k + 1]).take_string());
         }
-        orderedWorkers.emplace(std::move(pair[0]).take_string(), std::move(worker));
-    }
-    if (orderedWorkers.empty()) {
-        return;
-    }
-    std::int64_t connectionCount = 0;
-    std::int64_t lastActivityAt = 0;
-    std::string clients;
-    std::set<std::string> targetPrefixes;
-    for (const auto& [_, worker] : orderedWorkers) {
         connectionCount += worker.integer("connection_count");
         lastActivityAt = std::max(lastActivityAt, worker.integer("last_activity_at_ms"));
         const auto endpoints = worker.text("remote_endpoints");
@@ -121,13 +96,8 @@ void aggregateWorkers(entities::LinkRuntimeRecord& status, ruvia::redis_value en
                 continue;
             }
             const auto prefix = name.substr(0, name.size() - 5);
-            targetPrefixes.insert(prefix);
             mergeRuntimeState(status, worker, prefix);
         }
-    }
-    normalizeStandbyState(status);
-    for (const auto& prefix : targetPrefixes) {
-        normalizeStandbyState(status, prefix);
     }
     status.fields["connection_count"] = std::to_string(connectionCount);
     status.fields["clients"] = std::move(clients);
@@ -139,25 +109,15 @@ void aggregateWorkers(entities::LinkRuntimeRecord& status, ruvia::redis_value en
 ruvia::task<std::vector<entities::LinkRuntimeRecord>> LinkRuntimeService::load(service::middleware::RequestContext& c, std::span<const entities::LinkDetails> rows) {
     std::vector<entities::LinkRuntimeRecord> statuses(rows.size());
     static const ruvia::redis_script script{ entities::kLinkRuntimeBatchScript };
-    const auto configuredCollectors = c.env().get<std::size_t>("COLLECTOR_WORKERS").value_or(0);
-    const auto fallbackSlots = std::max<unsigned>(std::thread::hardware_concurrency(), 8U);
-    const auto workerSlots = std::clamp<std::size_t>(std::max<std::size_t>(configuredCollectors, fallbackSlots), 8, 64);
-
-    std::vector<std::string> ownerKeys;
+    const auto& identity = c.worker_state<std::optional<service::common::WorkerIdentity>>().value();
+    const auto slots = std::to_string(identity.collectorCount);
+    const std::string_view args[]{ slots, identity.instanceId };
     std::vector<std::string> prefixes;
-    ownerKeys.reserve(rows.size());
     prefixes.reserve(rows.size());
     std::vector<std::string_view> keys;
     keys.reserve(rows.size());
-    std::vector<std::string_view> args;
-    const auto slotsText = std::to_string(workerSlots);
-    args.reserve(rows.size() + 1);
-    args.push_back(slotsText);
-
     for (const auto& row : rows) {
-        const auto& id = row.get<"id">();
-        keys.push_back(ownerKeys.emplace_back(service::message::collector::linkOwnerKey(id)));
-        args.push_back(prefixes.emplace_back(service::message::collector::linkRuntimePrefix(id)));
+        keys.push_back(prefixes.emplace_back(service::message::collector::linkRuntimePrefix(row.get<"id">())));
     }
 
     ruvia::redis_value reply;

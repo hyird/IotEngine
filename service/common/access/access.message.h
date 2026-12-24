@@ -119,9 +119,6 @@ inline constexpr std::string_view kAuditBase{ "iot:channel:open-access:audit" };
 inline constexpr std::string_view kDeliveryResultBase{
     "iot:channel:open-access:delivery-result"
 };
-inline constexpr std::string_view kSessionChangesBase{
-    "iot:channel:open-access:session-change"
-};
 
 inline std::string event() {
     return std::string(kEventBase);
@@ -133,10 +130,6 @@ inline std::string audit() {
 
 inline std::string deliveryResult() {
     return std::string(kDeliveryResultBase);
-}
-
-inline std::string sessionChanges() {
-    return std::string(kSessionChangesBase);
 }
 
 inline constexpr std::size_t kEventCapacity = 100000;

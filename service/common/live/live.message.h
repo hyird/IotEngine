@@ -13,11 +13,6 @@
 
 namespace service::message::live {
 
-// Durable runtime-config relay only. UI business changes use topic channels;
-// notifications never replace the authorized database/Redis snapshot.
-inline constexpr std::string_view kChanges{ "iot:live:changes" };
-inline constexpr std::string_view kChangesCapacity{ "100000" };
-inline constexpr std::string_view kTopicField{ "topic" };
 inline constexpr std::string_view kAuthRevoked{ "auth.revoked" };
 // Larger batches are published scope-wide instead of carrying every id.
 inline constexpr std::size_t kMaximumIds = 1000;

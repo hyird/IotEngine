@@ -7,11 +7,8 @@
 #include "service/common/database/expression.h"
 #include "service/common/edge/snapshot.port.h"
 #include "service/common/http/http.h"
-#include "service/common/telemetry/telemetry.port.h"
-#include "service/common/types/uuid.h"
 #include "service/common/worker/port.h"
 #include "service/infra/logging/log.h"
-#include "service/infra/worker/uuid_v7.h"
 #include "service/modules/device/device.tables.entity.h"
 #include "service/modules/link/link.tables.entity.h"
 #include "service/modules/protocol/config/write.internal.h"
@@ -19,7 +16,6 @@
 #include "service/modules/protocol/protocol.error.h"
 #include "service/modules/protocol/protocol.tables.entity.h"
 #include "service/modules/protocol/validation/validation.service.h"
-#include "service/modules/system/outbox/outbox.service.h"
 #include "service/modules/system/role/role.service.h"
 
 namespace service::protocol::internal {
@@ -89,7 +85,6 @@ ruvia::task<std::vector<std::string>> stageUpdate(
         service::common::database::activeId<entities::ProtocolConfigEntity>(id),
         changes
     );
-    co_await service::system::OutboxService::enqueueConfigEvent(transaction, "protocol", "updated", id, service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>()));
     if (!nodeIds) {
         nodeIds = co_await edgeNodeReferences(transaction, id);
     }
@@ -100,12 +95,6 @@ ruvia::task<std::vector<std::string>> stageUpdate(
 }
 
 ruvia::task<void> publishUpdate(middleware::RequestContext& c, std::string_view id, const std::vector<std::string>& events) {
-    try {
-        co_await service::common::requirePort<service::common::TelemetryPort>(c, "Telemetry port is not registered")
-            .projectProtocol(service::common::connectionContext(c), id);
-    } catch (const std::exception& error) {
-        LOG_WARN << "protocol post-update telemetry-projection failed: config=" << id << " error=" << error.what();
-    }
     for (const auto& eventId : events) {
         try {
             (void)co_await service::common::queueEdgeSnapshot(c, eventId);

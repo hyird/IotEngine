@@ -170,7 +170,7 @@ void testPersistentSession() {
     require(release.size() == 2 && ruvia::to_json(*release.front().parsed.report).find("10") != std::string::npos, "restart lost the QoS 2 payload");
 
     Fixture lost;
-    require(!dynamic_cast<mqtt::Session&>(*lost.session).restore(journal), "unexpected owner mismatch");
+    require(!dynamic_cast<mqtt::Session&>(*lost.session).restore(journal), "unexpected MQTT binding mismatch");
     (void)lost.session->connected();
     require(lost.receive({ 0x20, 2, 0, 0 }).front().bytes.front() == 0x82, "new broker session did not resubscribe");
     require(lost.receive({ 0x62, 2, 0, 7 }).front().bytes == mqtt::acknowledgement(0x70, 7), "stale release replayed a previous session");

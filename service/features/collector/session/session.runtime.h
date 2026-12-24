@@ -24,7 +24,6 @@
 #include "service/features/collector/connection/route_registry.h"
 #include "service/features/collector/engine/engine.protocol.h"
 #include "service/features/collector/ingress/ingress.runtime.h"
-#include "service/features/collector/ownership/ownership.runtime.h"
 #include "service/features/collector/packet/packet.processor.h"
 #include "service/features/collector/sample/sample.processor.h"
 #include "service/features/collector/scheduling/scheduling.runtime.h"
@@ -36,7 +35,7 @@ namespace service::collector {
 // 协议侧则按入队次序推进；配置刷新一次性切换全部相关代次。
 class SessionRuntime final {
   public:
-    SessionRuntime(ruvia::redis_executor redis, std::shared_ptr<const telemetry::Router> router, common::UuidV7State& uuidState, const common::WorkerIdentity& identity, const std::string& workerInstanceId, const std::string& group, const std::string& consumer, ruvia::worker_ref worker, DeadlineScheduler& scheduler, TcpTransport& tcp, TargetLeaseManager& targets);
+    SessionRuntime(ruvia::redis_executor redis, std::shared_ptr<const telemetry::Router> router, common::UuidV7State& uuidState, const common::WorkerIdentity& identity, const std::string& workerInstanceId, const std::string& group, const std::string& consumer, ruvia::worker_ref worker, DeadlineScheduler& scheduler, TcpTransport& tcp);
     SessionRuntime(const SessionRuntime&) = delete;
     SessionRuntime& operator=(const SessionRuntime&) = delete;
 
@@ -98,7 +97,6 @@ class SessionRuntime final {
     ruvia::worker_ref worker_;
     ruvia::task_group lanes_;
     TcpTransport& tcp_;
-    TargetLeaseManager& targets_;
     ProtocolEngine engine_;
     ConnectionRegistry connections_;
     RouteRegistry routes_;

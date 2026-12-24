@@ -25,6 +25,7 @@
 
 #include "service/assembly/component_lifecycle.h"
 #include "service/assembly/workers.h"
+#include "service/common/database/advisory_lock.h"
 #include "service/common/http/http.h"
 #include "service/common/messaging/redis_scope.h"
 #include "service/common/types/uuid.h"
@@ -89,6 +90,11 @@ ruvia::task<DatabaseMigrationReport> prepareDatabaseOnLoop(
     try {
         co_await client.connect();
         const auto database = client.executor();
+        // 迁移和管理员初始化也不能改动运行中的库。准备连接关闭后，运行期由 LISTEN 会话持锁。
+        const auto lock = co_await database.query("SELECT pg_try_advisory_lock($1::bigint) AS acquired", service::message::lock::kServiceInstance);
+        if (!lock.front().at("acquired").as<bool>().value()) {
+            throw std::runtime_error("another IotEngine instance is already running on this database");
+        }
         auto schema = co_await migrator.migrate(service::config::kSchemaMigrations);
         const bool storagePolicyChanged = co_await service::config::applyDeviceDataStoragePolicy(database, storagePolicy);
         if (runAdminBootstrap) {
@@ -152,7 +158,6 @@ ruvia::db_config prepareDatabase(
 struct ApplicationComponents final {
     service::config::WorkerBudget budget;
     service::gb28181::Config gb28181;
-    std::filesystem::path firmwareDirectory;
     ruvia::redis_config collectorRedis;
     std::string instanceId;
     service::assembly::ServiceWorkers workers;
@@ -200,7 +205,7 @@ void startApplication(ruvia::application& app, ApplicationComponents& components
                             workers,
                             components.instanceId,
                             service::message::RedisChannelScope{ components.collectorRedis.database_ },
-                            components.firmwareDirectory,
+                            components.budget.collector,
                             router
                         );
                     },
@@ -376,7 +381,6 @@ int main(int argc, char* argv[]) {
         auto components = std::make_shared<ApplicationComponents>();
         components->budget = budget;
         components->gb28181 = std::move(gb28181);
-        components->firmwareDirectory = edge.firmwareDirectory;
         components->collectorRedis = process.redis;
         service::common::UuidV7State processUuid;
         components->instanceId = service::infra::nextUuidV7(processUuid);

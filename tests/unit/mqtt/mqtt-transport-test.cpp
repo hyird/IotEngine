@@ -60,7 +60,7 @@ void testBrokerReconnect() {
     std::map<std::pair<std::string, std::uint64_t>, DeadlineScheduler::Token> deadlines;
     std::vector<service::message::ParsedDeviceMessage> telemetry;
     std::set<std::string> connections;
-    unsigned subscriptions = 0, acknowledgements = 0, claims = 0, releases = 0;
+    unsigned subscriptions = 0, acknowledgements = 0;
     std::function<void(std::vector<ProtocolAction>)> apply;
     apply = [&](std::vector<ProtocolAction> actions) {
         for (auto& action : actions) {
@@ -106,14 +106,7 @@ void testBrokerReconnect() {
                      [&](std::string id, std::string reason) {
                          apply(engine.disconnected(id, reason));
                      },
-                     {},
-                     [&](std::string, std::string, std::string, std::function<void(bool)> result) {
-                         ++claims;
-                         result(true);
-                     },
-                     [&](std::string, std::string, std::string) {
-                         ++releases;
-                     });
+                     {});
     transport = &tcp;
     std::array<std::uint8_t, 4096> incoming{};
     mqtt::Bytes buffer;
@@ -185,7 +178,6 @@ void testBrokerReconnect() {
     tcp.reload(snapshot);
     io.run_for(std::chrono::seconds(8));
     require(acknowledgements == 2 && subscriptions == 2 && connections.size() == 2, "MQTT did not reconnect and resubscribe");
-    require(claims == 2 && releases == 2, "MQTT target ownership was not released");
     require(telemetry[0].acquisitionId != telemetry[1].acquisitionId, "reconnect reused telemetry identity");
 }
 } // namespace

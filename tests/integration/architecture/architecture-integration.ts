@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { openTelemetrySource } from '../../fixtures/edge/telemetry.fixture';
 import {
     apiBase,
+    collectorInstanceId,
     databaseUrl,
     publishFixtureEvent,
     redisUrl,
@@ -16,7 +17,6 @@ import { sharedChannel } from '../../fixtures/redis/redis_channel.fixture';
 
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
-const presence = new Bun.RedisClient(redisUrl);
 const base = apiBase;
 const admin = ADMIN_USER_ID;
 const id = () => crypto.randomUUID();
@@ -26,7 +26,8 @@ const link = id(),
     secondDevice = id(),
     protocol = id(),
     point = id();
-const instance = id();
+const route = `iot:v3:device:connection:${device}`;
+const queue = `architecture-command:${id()}`;
 const token = await issueAccessToken(db, admin, { username: 'admin' });
 async function api(path: string, body?: unknown) {
     const response = await fetch(base + path, {
@@ -97,7 +98,7 @@ try {
     assert(duplicateBlocked, 'same-link station/address duplicate must be rejected');
     console.log('PASS same address across links; duplicate on same link rejected');
 
-    // A crashed process leaves both leases and the last online sample behind.
+    // A crashed process can leave an unexpired route and the last online sample behind.
     const telemetry = await openTelemetrySource(db);
     try {
         await telemetry.attach(device);
@@ -105,25 +106,30 @@ try {
     } finally {
         await telemetry.close();
     }
-    await redis.send('SET', [`iot:v2:owner:link:${link}`, instance, 'PX', '120000']);
+    const instance = await collectorInstanceId(redis);
+    const worker = await redis.send('HGET', [
+        `iot:runtime:collector:${instance}:0`,
+        'worker_instance_id',
+    ]);
+    assert(typeof worker === 'string' && worker.length > 0);
     await redis.send('HSET', [
-        `iot:v3:device:connection:${device}`,
+        route,
         'device_id',
         device,
         'link_id',
         link,
         'instance_id',
-        instance,
+        id(),
         'worker_id',
         '0',
         'worker_instance_id',
-        id(),
+        worker,
         'connection_id',
         'isolated-test-connection',
         'session_epoch',
         '1',
     ]);
-    await redis.send('PEXPIRE', [`iot:v3:device:connection:${device}`, '120000']);
+    await redis.send('PEXPIRE', [route, '120000']);
     const request = { idempotency_key: id(), elements: [{ elementId: point, value: '1' }] };
     const gatewayRow = async () => {
         const snapshot = await api(`/v1/modbus-server/events?deviceIds=${device}`);
@@ -151,14 +157,20 @@ try {
     const rejected = await api(`/v1/devices/${device}/commands`, request);
     assert.equal(rejected.status, 409, JSON.stringify(rejected));
     assert.equal(rejected.body.code, 24003);
+    // This fixture runs only slot zero, even though higher slots are configurable.
+    await redis.send('HSET', [route, 'instance_id', instance, 'worker_id', '1']);
+    assert.equal((await gatewayRow()).connected, false, 'out-of-range Collector slot was live');
+    const invalid = await api(`/v1/devices/${device}/commands`, request);
+    assert.equal(invalid.status, 409, JSON.stringify(invalid));
+    assert.equal(invalid.body.code, 24003);
     assert.equal((await db`SELECT id FROM command_request WHERE device_id=${device}`).length, 0);
-    await presence.subscribe(sharedChannel(redisUrl, `collector:online:${instance}`), () => {});
+    await redis.send('HSET', [route, 'worker_id', '0']);
     const recovered = await gatewayRow();
     assert.equal(recovered.connected, true);
     assert.equal(recovered.runtimeState, 'online');
     assert.equal(recovered.connectionState, 'connected');
     assert.deepEqual(recovered.elements, stale.elements);
-    console.log('PASS stale Collector leases rejected; live remote instance routable');
+    console.log('PASS stale process and invalid Collector slot rejected; local route restored');
     const responses = await Promise.all(
         Array.from({ length: 8 }, () => api(`/v1/devices/${device}/commands`, request))
     );
@@ -166,10 +178,10 @@ try {
         responses.every((response) => response.status === 200),
         JSON.stringify(responses)
     );
-    const commandId = responses[0].body.data.command_ids[0];
-    assert(responses.every((response) => response.body.data.command_ids[0] === commandId));
+    const routedId = responses[0].body.data.command_ids[0];
+    assert(responses.every((response) => response.body.data.command_ids[0] === routedId));
     const count =
-        await db`SELECT count(*)::int AS count FROM command_operation WHERE id=${commandId}`;
+        await db`SELECT count(*)::int AS count FROM command_operation WHERE device_id=${device}`;
     assert.equal(count[0].count, 1);
     const conflict = await api(`/v1/devices/${device}/commands`, {
         ...request,
@@ -178,8 +190,42 @@ try {
     assert.equal(conflict.status, 409, JSON.stringify(conflict));
     const missing = await api(`/v1/devices/${device}/commands`, { elements: request.elements });
     assert.equal(missing.status, 400);
-    console.log('PASS concurrent HTTP idempotency; payload conflict; missing key');
+    // The real Collector must see the command once, but has no matching socket.
+    await until(
+        async () =>
+            (
+                await db`SELECT 1 FROM command_operation WHERE id=${routedId}
+                AND status='REJECTED' AND reason='stale_session_epoch'`
+            ).length === 1,
+        'local Collector did not reject a command for a missing session'
+    );
+    const deadLetters = `iot:channel:dead-letter:worker:${instance}:0`;
+    const failures = (await redis.send('XRANGE', [deadLetters, '-', '+'])) as [string, string[]][];
+    const rejectedTasks = failures.filter(
+        ([, fields]) => fields[fields.indexOf('message_id') + 1] === routedId
+    );
+    assert.equal(rejectedTasks.length, 1, 'request replay must not enqueue twice');
+    const [entry, task] = rejectedTasks[0];
+    await redis.send('XDEL', [deadLetters, entry]);
+    assert.equal(task[task.indexOf('connection_id') + 1], 'isolated-test-connection');
+    assert.equal(task[task.indexOf('session_epoch') + 1], '1');
+    console.log(
+        'PASS concurrent HTTP idempotency, local session rejection, payload conflict and missing key'
+    );
 
+    // Replay the durable payload with a fresh ID in a private stream. No real
+    // Collector can consume it before the timeout and late-result assertions.
+    const commandId = id();
+    const replayRequest = id();
+    await db`INSERT INTO command_request(id,actor,idempotency_key,device_id,payload)
+        SELECT ${replayRequest},actor,${id()},device_id,payload FROM command_request
+        WHERE id=(SELECT request_id FROM command_operation WHERE id=${routedId})`;
+    await db`INSERT INTO command_operation(id,request_id,ordinal,device_id,device_code,protocol,status,
+            elements,queue_key,queue_kind,payload,max_length,deadline)
+        SELECT ${commandId},${replayRequest},0,device_id,device_code,protocol,'ACCEPTED',
+            elements,${queue},queue_kind,replace(payload::text,${routedId},${commandId})::jsonb,max_length,deadline
+        FROM command_operation WHERE id=${routedId}`;
+    await redis.send('PUBLISH', [sharedChannel(redisUrl, 'wake:command-dispatch'), '1']);
     const commandStatus = async () =>
         (await db`SELECT status::text AS status FROM command_operation WHERE id=${commandId}`)[0]
             ?.status;
@@ -209,10 +255,10 @@ try {
         { errno: '23514' },
         'an in-flight command cannot disappear from expiry processing'
     );
-    const queue = `iot:channel:command:worker:${instance}:0:high`;
     const tasks = (await redis.send('XRANGE', [queue, '-', '+'])) as [string, string[]][];
-    assert.equal(tasks.length, 1, 'request replay must not enqueue twice');
+    assert.equal(tasks.length, 1, 'pending operation must dispatch once');
     const fields = tasks[0][1];
+    assert.equal(fields[fields.indexOf('message_id') + 1], commandId);
     const createdAt = Number(fields[fields.indexOf('created_at_ms') + 1]);
     assert(Number.isSafeInteger(createdAt) && createdAt > 0);
     const [delivery] =
@@ -600,20 +646,6 @@ try {
         await redis.send('DEL', [capacityQueue]);
     }
     console.log('PASS actual Redis Lua capacity backpressure and atomic Stream input notification');
-    const ownership = await Bun.file(
-        'service/features/collector/ownership/ownership.entity.h'
-    ).text();
-    const claim = ownership.match(/kRetainTargetScript = R"lua\(([\s\S]*?)\)lua"/)![1];
-    const lease = `architecture-lease:${id()}`;
-    assert.equal(await redis.send('EVAL', [claim, '1', lease, 'instance-a']), 1);
-    assert.equal(await redis.send('EVAL', [claim, '1', lease, 'instance-b']), 0);
-    assert.equal(await redis.send('EVAL', [claim, '1', lease, 'instance-a']), 1);
-    await redis.send('PEXPIRE', [lease, '1']);
-    await Bun.sleep(10);
-    assert.equal(await redis.send('EVAL', [claim, '1', lease, 'instance-b']), 1);
-    assert.equal(await redis.send('EVAL', [claim, '1', lease, 'instance-a']), 0);
-    await redis.send('DEL', [lease]);
-    console.log('PASS actual Redis target lease exclusion, renewal and expired takeover');
 } finally {
     await db`DELETE FROM outbox_event
         WHERE payload->'data'->>'deviceId' IN (${device}, ${secondDevice})
@@ -630,14 +662,7 @@ try {
     await db`DELETE FROM device WHERE id IN (${device}, ${secondDevice})`.catch(() => {});
     await db`DELETE FROM link WHERE id IN (${link}, ${secondLink})`.catch(() => {});
     await db`DELETE FROM protocol_config WHERE id=${protocol}`.catch(() => {});
-    await redis
-        .send('DEL', [
-            `iot:v2:owner:link:${link}`,
-            `iot:v3:device:connection:${device}`,
-            `iot:channel:command:worker:${instance}:0:high`,
-        ])
-        .catch(() => {});
-    presence.close();
+    await redis.send('DEL', [route, queue]).catch(() => {});
     await db.close();
     redis.close();
 }

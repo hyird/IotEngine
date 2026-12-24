@@ -127,7 +127,7 @@ int main() {
                                    "019fd9f6-4be5-7272-a194-9e571bce848d",
                 "open-access publication idempotency key changed");
         require(dataPublication != service::message::access::stream::eventPublicationKey("019fd9f6-4be5-7272-a194-9e571bce848d", "device.command.updated"), "different event types incorrectly share an idempotency key");
-        require(service::message::access::stream::event() == "iot:channel:open-access:event" && service::message::access::stream::deliveryResult() == "iot:channel:open-access:delivery-result" && service::message::access::stream::sessionChanges() == "iot:channel:open-access:session-change", "shared access streams changed");
+        require(service::message::access::stream::event() == "iot:channel:open-access:event" && service::message::access::stream::deliveryResult() == "iot:channel:open-access:delivery-result", "shared access streams changed");
         const auto encodedSession = service::message::access::session::encode(
             "019fd9f6-4be5-7272-a194-9e571bce848d",
             "production key",

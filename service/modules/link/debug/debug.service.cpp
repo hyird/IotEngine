@@ -10,15 +10,12 @@
 #include "service/common/edge/snapshot.port.h"
 #include "service/common/http/http.h"
 #include "service/common/packet_log/packet_log.message.h"
-#include "service/common/types/uuid.h"
-#include "service/infra/worker/uuid_v7.h"
 #include "service/modules/debug/debug.service.h"
 #include "service/modules/edge_node/edge_node.tables.entity.h"
 #include "service/modules/link/link.error.h"
 #include "service/modules/link/link.internal.h"
 #include "service/modules/link/link.tables.entity.h"
 #include "service/modules/link/query/query.service.h"
-#include "service/modules/system/outbox/outbox.service.h"
 
 namespace service::link {
 
@@ -85,11 +82,8 @@ ruvia::task<void> LinkDebugService::setEnabled(service::middleware::RequestConte
             }
             (void)co_await queryBuilder.execute();
         }
-        if (changed) {
-            if (!edgeNodeId.empty() && (enabled || co_await edgeDebugNodeAvailable(transaction, edgeNodeId))) {
-                snapshot = co_await common::stageEdgeSnapshot(c, transaction, edgeNodeId, c.userId);
-            }
-            co_await service::system::OutboxService::enqueueConfigEvent(transaction, "link", "updated", id, service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>()));
+        if (changed && !edgeNodeId.empty() && (enabled || co_await edgeDebugNodeAvailable(transaction, edgeNodeId))) {
+            snapshot = co_await common::stageEdgeSnapshot(c, transaction, edgeNodeId, c.userId);
         }
     });
     co_await service::debug::setLease(redis(c), message::packet_log::leaseKey("link", id), enabled);

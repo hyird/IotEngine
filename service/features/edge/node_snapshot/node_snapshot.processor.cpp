@@ -34,7 +34,7 @@
 #include "service/features/edge/edge.config.h"
 #include "service/features/edge/node_snapshot/node_snapshot.entity.h"
 #include "service/features/edge/task_result/task_result.processor.h"
-#include "service/features/telemetry/latest/latest.processor.h"
+#include "service/features/live/live.processor.h"
 #include "service/infra/database/commit.h"
 #include "service/infra/logging/log.h"
 #include "service/infra/redis/commands.h"
@@ -657,7 +657,7 @@ ruvia::task<void> NodeSnapshotProjection::saveDeviceStatus(ruvia::upgraded_conte
         updated.push_back(std::move(deviceId));
     }
     if (!updated.empty()) {
-        co_await service::telemetry::latest::publishRealtimeChange(redis, context.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, updated);
+        co_await service::live::publish(redis, context.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, service::message::live::topic::kDeviceState, updated);
     }
 }
 

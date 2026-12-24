@@ -53,6 +53,7 @@ class Conditions final {
         std::string op;
         std::string expected;
         std::optional<unsigned> bit;
+        bool numeric{};
         [[nodiscard]] bool matches(const PointValues& sample, const PointValues& previous) const;
     };
 
@@ -118,19 +119,19 @@ class AlertBatch final {
     [[nodiscard]] bool empty() const noexcept { return waves_.empty(); }
 
     template <typename Database>
-    void append(Database& database, ruvia::db_pipeline& pipeline) const {
+    void append(Database& database, ruvia::db_pipeline& pipeline, bool returnRecordIds) const {
         for (const auto& wave : waves_) {
             if (!wave.triggered.empty()) {
                 auto events = database.template repository<system::entities::OutboxEventEntity>().insert_builder();
                 auto records = database.template repository<entities::AlertRecordEntity>().insert_builder();
                 trigger(events, records, wave.triggered);
-                pipeline.execute(events.query());
+                appendEvents(pipeline, events, returnRecordIds);
             }
             if (!wave.resolved.empty()) {
                 auto events = database.template repository<system::entities::OutboxEventEntity>().insert_builder();
                 auto records = database.template repository<entities::AlertRecordEntity>().update_builder("record");
                 resolve(events, records, wave.resolved);
-                pipeline.execute(events.query());
+                appendEvents(pipeline, events, returnRecordIds);
             }
         }
     }
@@ -146,6 +147,7 @@ class AlertBatch final {
         Rows resolved;
     };
 
+    static void appendEvents(ruvia::db_pipeline& pipeline, Events& events, bool returnRecordIds);
     static void trigger(Events& events, Records& records, const Rows& rows);
     static void resolve(Events& events, Records& records, const Rows& rows);
 

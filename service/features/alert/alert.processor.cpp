@@ -142,7 +142,9 @@ Conditions::Conditions(std::string_view json, bool all) : all_(all) {
             auto& comparison = comparisons_.emplace_back();
             comparison.key = threshold->get<"elementKey">().view();
             comparison.op = threshold->get<"comparison">().view();
-            comparison.expected = scalarText(threshold->get<"value">());
+            const auto& value = threshold->get<"value">();
+            comparison.expected = scalarText(value);
+            comparison.numeric = value.is_number();
             if (const auto& bit = threshold->get<"bitIndex">()) {
                 comparison.bit = ruvia::parse_integer<unsigned>(scalarText(*bit)).value();
             }
@@ -186,7 +188,14 @@ bool Conditions::Comparison::matches(const PointValues& sample, const PointValue
             }
             raw = ((static_cast<std::uint64_t>(*number) >> *bit) & 1) ? "1" : "0";
         }
-        return (op == "==") == (raw == expected);
+        // 数字阈值按十进制比较，不丢失大整数精度；字符串阈值保留前导零等原文语义。
+        bool equal = raw == expected;
+        if (!equal && numeric) {
+            const auto actual = Decimal::parse(raw);
+            const auto target = Decimal::parse(expected);
+            equal = actual && target && actual->compare(*target) == 0;
+        }
+        return (op == "==") == equal;
     }
     const auto value = Decimal::parse(raw);
     if (!value) {
@@ -371,6 +380,17 @@ void AlertBatch::add(Transition transition, const Rule& rule, std::string_view d
     auto& wave = waves_[position];
     auto& row = (triggered ? wave.triggered : wave.resolved).emplace_back();
     row.set<"id">(id).set<"event_id">(ruvia::uuid{ infra::nextUuidV7(uuids_) }).set<"rule_id">(ruvia::uuid{ rule.id }).set<"device_id">(ruvia::uuid{ deviceId }).set<"version">(rule.version).set<"severity">(rule.severity).set<"message">(rule.name + " 触发告警").set<"detail">(detail.clone()).set<"payload">(ruvia::json_value(payload)).set<"at">(nowMs).set<"occurred">(occurredAtMs);
+}
+
+void AlertBatch::appendEvents(ruvia::db_pipeline& pipeline, Events& events, bool returnRecordIds) {
+    if (!returnRecordIds) {
+        pipeline.execute(events.query());
+        return;
+    }
+    // 只返回实际写入的告警 ID。恢复用原记录的 ID，不能用本批生成的事件 ID。
+    const auto data = ruvia::pg_expr::json_get(Outbox::column<"payload">().to_expr(), "data");
+    events.returning({ { "record_id", ruvia::pg_expr::json_get_text(ruvia::pg_expr::json_get(data, "alert"), "id") } });
+    pipeline.query(events.query());
 }
 
 // 锁住实际求值的规则版本：并发删除会等到本事务提交后再恢复记录，不会留下无人恢复的告警。
@@ -589,7 +609,7 @@ ruvia::task<void> OfflineMonitor::evaluateDue(ruvia::web_worker_context& context
     }
     co_await database.in_transaction([&](ruvia::db_transaction& transaction) -> ruvia::task<void> {
         auto pipeline = transaction.pipeline();
-        batch.append(transaction, pipeline);
+        batch.append(transaction, pipeline, false);
         if (!definitions.empty()) {
             auto update = transaction.repository<Deadline>().update_builder("s");
             postpone(update, next);

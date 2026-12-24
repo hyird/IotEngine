@@ -6,7 +6,6 @@
 #include <map>
 #include <optional>
 #include <set>
-#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -35,9 +34,6 @@ class Deadlines final {
     Timers timers_;
     std::unordered_map<std::string, Timers::iterator> devices_;
 };
-
-// 库中仍然到期的设备。停报的设备可能已由其他实例处理。
-ruvia::task<std::vector<std::string>> overdue(ruvia::db_executor database, std::span<const std::string_view> ids, std::int64_t now);
 
 // 派生定义仍与触发样本一致的设备。设备停报期间可能已改配置或停用，到期前须核对。
 ruvia::task<std::set<std::string, std::less<>>> stillConfigured(ruvia::db_executor database, std::vector<const persistence::Trigger*> triggers);

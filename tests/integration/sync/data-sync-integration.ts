@@ -742,6 +742,19 @@ try {
     );
     console.log('PASS sync formulas evaluate the extended function library');
 
+    const waitingForSubmission = (tx: Bun.TransactionSQL, phase: string) =>
+        until(
+            async () =>
+                (
+                    await tx`SELECT EXISTS (
+                        SELECT 1 FROM pg_locks WHERE relation='data_sync_rule'::regclass
+                        AND mode='RowShareLock' AND pg_backend_pid()=ANY(pg_blocking_pids(pid))
+                    ) AS waiting`
+                )[0].waiting,
+            `sync submission did not reach the ${phase} lock`,
+            5000
+        );
+
     // 在规则行锁前回落：只处理最新值；在目标设备行锁前回落：旧命令已在提交，须补写。
     for (const [phase, offset, expected] of [
         ['rule', 6600, 6],
@@ -762,17 +775,7 @@ try {
                     synced_command_id=NULL, synced_at=NULL WHERE id=${rule.id}`;
             }
             await send(120, offset);
-            await until(
-                async () =>
-                    (
-                        await tx`SELECT EXISTS (
-                            SELECT 1 FROM pg_locks WHERE relation='data_sync_rule'::regclass
-                            AND mode='RowShareLock' AND pg_backend_pid()=ANY(pg_blocking_pids(pid))
-                        ) AS waiting`
-                    )[0].waiting,
-                `sync submission did not reach the ${phase} lock`,
-                5000
-            );
+            await waitingForSubmission(tx, phase);
             if (phase !== 'revision') {
                 const recovery = await send(90, offset + 50);
                 await sampleAcknowledged(recovery.recordId);
@@ -794,14 +797,65 @@ try {
     await until(() => commands().length === 9, 'recovery commands were not delivered');
     console.log('PASS pending and in-flight writes converge on the latest committed source value');
 
+    // 同一目标的两条规则，后一条在等锁时前一条必须已独立提交，且仍能接收新候选。
+    await ok('DELETE', `/v1/sync/rules/${offlineRule.id}`);
+    await ok(
+        'POST',
+        '/v1/sync/rules',
+        rulePayload({
+            name: `${tag}-peer`,
+            target_point_id: pointA,
+            expression: 'x + 1',
+            deadband: 0,
+        })
+    );
+    const [peer] =
+        await db`SELECT id::text AS id FROM data_sync_rule WHERE name=${`${tag}-peer`} AND deleted_at IS NULL`;
+    await rulesApplied();
+    const [early, blocked] = [rule.id, peer.id].sort();
+    await db.begin(async (tx) => {
+        await tx`SELECT id FROM data_sync_rule WHERE id=${blocked} FOR UPDATE`;
+        await send(120, 7000);
+        await waitingForSubmission(tx, 'second rule');
+        const [committed] =
+            await tx`SELECT synced_source FROM data_sync_rule WHERE id=${early} FOR UPDATE NOWAIT`;
+        assert.equal(committed.synced_source, '120', 'the first rule did not commit independently');
+        const latest = await send(100, 7050);
+        await sampleAcknowledged(latest.recordId);
+    });
+    await until(
+        async () =>
+            (await state(rule.id)).source_value === '100' &&
+            (await state(peer.id)).source_value === '100' &&
+            commands().length === 12,
+        'rules sharing a target did not converge after the second lock was released'
+    );
+    assert.equal((await state(rule.id)).target_value, '100');
+    assert.equal((await state(peer.id)).target_value, '101');
+    assert.deepEqual(
+        commands()
+            .slice(9)
+            .map(commandValue)
+            .map(({ element, value }) => [element, value])
+            .sort(),
+        [
+            [pointA, '101'],
+            [pointB, '100'],
+            early === rule.id ? [pointB, '120'] : [pointA, '121'],
+        ].sort()
+    );
+    console.log(
+        'PASS shared targets retain independent commits and the latest update during a sibling lock'
+    );
+
     // 删除后不再写入。
     await ok('DELETE', `/v1/sync/rules/${rule.id}`);
-    await ok('DELETE', `/v1/sync/rules/${offlineRule.id}`);
+    await ok('DELETE', `/v1/sync/rules/${peer.id}`);
     await rejected('DELETE', `/v1/sync/rules/${rule.id}`, undefined, 404, 22002);
     await rulesApplied();
-    const afterDelete = await send(200, 7000);
+    const afterDelete = await send(200, 7100);
     await processed(afterDelete.recordId);
-    assert.equal(commands().length, 9, 'deleted rule wrote a command');
+    assert.equal(commands().length, 12, 'deleted rule wrote a command');
     assert.equal((await ok('GET', `/v1/sync/rules?keyword=${tag}`)).total, 0);
     console.log('PASS deleted rules stop synchronizing');
 } finally {

@@ -76,12 +76,10 @@ ruvia::task<void> RouteRegistry::registerDevice(const ProtocolAction& action, st
     );
     const auto& oldWorker = owner.workerId;
     const auto& oldConnection = owner.connectionId;
-    const auto worker = std::to_string(identity_.index);
     if (oldConnection.empty() || oldConnection == action.connectionId || oldWorker.empty()) {
         co_return;
     }
-    const auto& oldInstance = owner.instanceId;
-    if (oldWorker == worker && oldInstance == identity_.instanceId) {
+    if (oldWorker == std::to_string(identity_.index)) {
         close_(oldConnection, "device_re_registered");
         co_return;
     }
@@ -95,7 +93,7 @@ ruvia::task<void> RouteRegistry::registerDevice(const ProtocolAction& action, st
     (void)co_await infra::redis::appendStreamEntry(
         redis_,
         identity_.channels,
-        std::string(message::kControlStreamPrefix) + std::string(oldInstance) + ":" + oldWorker,
+        std::string(message::kControlStreamPrefix) + identity_.instanceId + ":" + oldWorker,
         fields,
         1000
     );

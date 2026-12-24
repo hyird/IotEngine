@@ -16,9 +16,7 @@
 #include "service/common/database/expression.h"
 #include "service/common/edge/snapshot.port.h"
 #include "service/common/packet_log/packet_log.message.h"
-#include "service/common/types/uuid.h"
 #include "service/features/packet_log/expiry/expiry.entity.h"
-#include "service/infra/worker/uuid_v7.h"
 #include "service/modules/device/device.tables.entity.h"
 #include "service/modules/edge_node/edge_node.tables.entity.h"
 #include "service/modules/link/link.tables.entity.h"
@@ -34,7 +32,7 @@ using Node = service::edge_node::entities::EdgeNodeEntity;
 // The acquisition fence is always acquired before the event row, including
 // in management writes that supersede this event via the debug trigger.
 template <typename Resource>
-ruvia::task<void> disable(ruvia::web_worker_context& context, ruvia::db_transaction& tx, std::string_view kind, std::string_view id) {
+ruvia::task<void> disable(ruvia::web_worker_context& context, ruvia::db_transaction& tx, std::string_view id) {
     auto changed = tx.repository<Resource>().update_builder();
     changed.set(Resource::template column<"debug_enabled">().set(false))
         .set(Resource::template column<"updated_at">().set_now())
@@ -42,15 +40,6 @@ ruvia::task<void> disable(ruvia::web_worker_context& context, ruvia::db_transact
     if (!(co_await changed.execute()).affected_rows()) {
         co_return;
     }
-    Outbox event;
-    event.set<"id">(infra::nextUuidV7(context.worker_state<common::UuidV7State>()));
-    event.set<"event_type">("config.changed");
-    event.set<"aggregate_type">(kind);
-    event.set<"aggregate_id">(id);
-    event.set<"action">("updated");
-    event.set<"schema_version">(1);
-    (void)co_await tx.repository<Outbox>().insert(event);
-
     auto target = tx.repository<Link>().query_builder("l");
     if constexpr (std::is_same_v<Resource, Device>) {
         target.join<Device>(ruvia::db_join_type::inner, "d", Device::column<"link_id">("d") == Link::column<"id">("l"))
@@ -102,9 +91,9 @@ ruvia::task<void> expireDebug(ruvia::web_worker_context& context, std::string_vi
             co_return;
         }
         if (kind == "device") {
-            co_await disable<Device>(context, tx, kind, id);
+            co_await disable<Device>(context, tx, id);
         } else {
-            co_await disable<Link>(context, tx, kind, id);
+            co_await disable<Link>(context, tx, id);
         }
     });
 }

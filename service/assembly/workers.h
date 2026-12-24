@@ -1,7 +1,6 @@
 #pragma once
 
 #include <cstddef>
-#include <filesystem>
 #include <memory>
 #include <optional>
 #include <span>
@@ -47,7 +46,7 @@ using ServiceWorkers = std::vector<std::shared_ptr<ServiceWorkerComponents>>;
     const messaging::outbox::Policy& policy
 );
 void registerServiceWorkerLifecycle(ServiceWorkerComponents& components, ruvia::web_worker_ref worker);
-void prepareServiceWorkers(const ServiceWorkers& owners, std::span<const ruvia::web_worker_ref> workers, const std::string& instanceId, const message::RedisChannelScope& channels, const std::filesystem::path& directory, const std::shared_ptr<const telemetry::Router>& router);
+void prepareServiceWorkers(const ServiceWorkers& owners, std::span<const ruvia::web_worker_ref> workers, const std::string& instanceId, const message::RedisChannelScope& channels, std::size_t collectorCount, const std::shared_ptr<const telemetry::Router>& router);
 // 所有 Service Worker 的遥测信箱；采集端和 Edge 会话按设备归属投递。
 [[nodiscard]] std::shared_ptr<const telemetry::Router> telemetryRouter(const ServiceWorkers& owners);
 void startServiceWorkers(const ServiceWorkers& owners);

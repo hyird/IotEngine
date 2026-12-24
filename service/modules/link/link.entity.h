@@ -8,14 +8,12 @@
 
 #include <ruvia/db_entity.h>
 
-#include "service/common/collector/collector.message.h"
 #include "service/modules/link/link.tables.entity.h"
 #include "service/utils/number.h"
 
 namespace service::link::entities {
 
 // Collector 快照含 target:<UUID>:* 动态字段，固定字段 Redis ORM 无法直接映射。
-// 键为 service::message::collector 的 linkOwnerKey 与 linkRuntimePrefix。
 struct LinkRuntimeRecord {
     std::map<std::string, std::string, std::less<>> fields;
 
@@ -40,25 +38,18 @@ RUVIA_DB_PROJECTION(LinkPageCount, RUVIA_DB_COLUMN(total, std::int64_t));
 
 RUVIA_DB_PROJECTION(EndpointMatch, RUVIA_DB_COLUMN(id, std::string), RUVIA_DB_COLUMN(same_settings, bool), RUVIA_DB_COLUMN(protocol, std::string));
 
+// 每条链路只读当前进程的 Collector 槽位，结果按 Worker 序号排列。
 inline constexpr std::string_view kLinkRuntimeBatchScript = R"lua(
 local slots = tonumber(ARGV[1])
 local res = {}
 for i = 1, #KEYS do
-    local owner = redis.call('GET', KEYS[i])
-    if owner then
-        local entries = {}
-        local prefix = ARGV[i + 1]
-        for w = 0, slots - 1 do
-            local key = prefix .. owner .. ':' .. w
-            local h = redis.call('HGETALL', key)
-            if #h > 0 then
-                entries[#entries + 1] = { key, h }
-            end
-        end
-        res[i] = entries
-    else
-        res[i] = {}
+    local entries = {}
+    local prefix = KEYS[i] .. ARGV[2] .. ':'
+    for w = 0, slots - 1 do
+        local h = redis.call('HGETALL', prefix .. w)
+        if #h > 0 then entries[#entries + 1] = h end
     end
+    res[i] = entries
 end
 return res
 )lua";

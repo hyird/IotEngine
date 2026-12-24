@@ -12,7 +12,6 @@
 #include <ruvia/model_json.h>
 
 #include "service/common/messaging/envelope.h"
-#include "service/common/worker/identity.h"
 #include "service/modules/device/device.tables.entity.h"
 #include "service/modules/protocol/protocol.tables.entity.h"
 
@@ -299,14 +298,9 @@ std::string_view LiveView::retain(std::string_view id) {
     it->second.subscribers = 1;
     it->second.invalidated = ++generation_;
     if (interests_) {
-        {
-            std::unique_lock lock(interests_->mutex_);
-            interests_->devices_.insert(it->first);
-            interests_->generation_.store(generation_);
-        }
-        if (slots_.size() == 1 && wake_) {
-            wake_();
-        }
+        std::unique_lock lock(interests_->mutex_);
+        interests_->devices_.insert(it->first);
+        interests_->generation_.store(generation_);
     }
     return it->first;
 }
@@ -541,30 +535,8 @@ std::unique_ptr<common::LiveSubscription> subscribe(ruvia::context& context) {
     return context.worker_state<LiveView>().subscribe();
 }
 
-ruvia::task<void> projectDevice(ruvia::context& context, std::string_view id) {
-    const std::string ids[]{ std::string(id) };
-    context.worker_state<LiveView>().invalidate(ids);
-    co_await publishRealtimeChange(ruvia::redis(context), context.worker_state<std::optional<common::WorkerIdentity>>().value().channels, ids);
-}
-
-ruvia::task<void> projectProtocol(ruvia::context& context, std::string_view id) {
-    const auto protocol = ruvia::db_expr::value(id).cast(Type::uuid);
-    auto query = ruvia::db(context).repository<Device>().query_builder("d");
-    query.select({ { "id", Device::column<"id">("d").to_expr().cast(Type::text) } })
-        .join<Source>(ruvia::db_join_type::left, "s", Source::column<"device_id">("s") == Device::column<"id">("d"))
-        .where(Device::column<"deleted_at">("d").is_null())
-        .and_where(Device::column<"protocol_config_id">("d").to_expr() == protocol || Source::column<"protocol_config_id">("s").to_expr() == protocol);
-    const auto ids = co_await query.get_scalars<std::string>();
-    if (!ids.empty()) {
-        context.worker_state<LiveView>().invalidate(ids);
-        co_await publishRealtimeChange(ruvia::redis(context), context.worker_state<std::optional<common::WorkerIdentity>>().value().channels, ids);
-    }
-}
-
 ruvia::task<void> eraseLive(ruvia::context& context, std::string_view id) {
-    const std::string ids[]{ std::string(id) };
-    context.worker_state<LiveView>().invalidate(ids);
-    co_await eraseDevice(ruvia::redis(context), context.worker_state<std::optional<common::WorkerIdentity>>().value().channels, id);
+    return eraseDevice(ruvia::redis(context), id);
 }
 
 } // namespace
@@ -574,7 +546,7 @@ ruvia::task<LiveBatch> readLive(ruvia::web_worker_context& context, std::span<co
 }
 
 common::TelemetryPort projectionPort() {
-    return common::TelemetryPort{ .projectDevice = &projectDevice, .projectProtocol = &projectProtocol, .eraseDevice = &eraseLive, .readLive = &readRequest, .subscribe = &subscribe };
+    return common::TelemetryPort{ .eraseDevice = &eraseLive, .readLive = &readRequest, .subscribe = &subscribe };
 }
 
 std::optional<std::chrono::milliseconds> deadlineWait(std::int64_t now, std::optional<std::int64_t> deadline) {

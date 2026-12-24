@@ -1,21 +1,11 @@
 #pragma once
 
-#include <algorithm>
-#include <chrono>
-#include <memory>
-#include <optional>
-#include <stdexcept>
-#include <string>
-#include <vector>
-
-#include <ruvia/redis_executor.h>
 #include <ruvia/stop_token.h>
-#include <ruvia/timeout_duration.h>
+#include <ruvia/task.h>
 #include <ruvia/web_worker.h>
-#include <ruvia/worker_timer.h>
 
-#include "service/common/worker/identity.h"
 #include "service/infra/worker/task_group.h"
+#include "service/infra/worker/wake.h"
 
 namespace service::configuration {
 
@@ -29,17 +19,22 @@ class ConfigReconciliationRuntime final {
 
     void start(const infra::WorkerLaunch& launch);
 
+    // 由同一 Worker 的数据库监听器调用；启动前的通知也要保留。
+    void request() noexcept {
+        requested_ = true;
+        if (wake_) {
+            wake_->notify();
+        }
+    }
+
     void stop() noexcept { tasks_.stop(); }
 
   private:
-    static constexpr std::string_view kGroup = "iot-engine:runtime-reconciler";
-    static constexpr std::size_t kBatchSize = 256;
-    static constexpr std::size_t kCoalesceLimit = 4096;
-    static constexpr auto kCoalesceWindow = std::chrono::milliseconds(25);
-
     ruvia::task<void> run(ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop);
 
     infra::WorkerTaskGroup<> tasks_;
+    infra::WakeLatch* wake_{};
+    bool requested_ = false;
 };
 
 } // namespace service::configuration

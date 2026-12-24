@@ -35,10 +35,6 @@ inline ruvia::json_value canonicalPointValue(ruvia::json_value value, std::strin
     return value;
 }
 
-// 其他实例有实时读者时，才向 kCommittedChannel 发布已提交的设备 ID；读者周期性续报 kInterestChannel。
-inline constexpr std::string_view kCommittedChannel{ "telemetry:committed" };
-inline constexpr std::string_view kInterestChannel{ "telemetry:interest" };
-
 } // namespace service::message::telemetry
 
 namespace service::message::realtime {

@@ -28,7 +28,7 @@
 #include "service/modules/open_access/open_access.tables.entity.h"
 #include "service/modules/open_access/query/page.internal.h"
 #include "service/modules/system/auth/auth.service.h"
-#include "service/modules/system/outbox/outbox.service.h"
+#include "service/modules/system/outbox/outbox.tables.entity.h"
 #include "service/utils/crypto.h"
 #include "service/utils/text.h"
 
@@ -37,6 +37,18 @@ namespace service::open_access {
 namespace sql = service::common::database;
 
 namespace {
+
+// 即时刷新失败或请求被取消时，仍要让外部调用方的旧密钥失效。
+ruvia::task<void> stageKeyRefresh(service::middleware::RequestContext& c, ruvia::db_transaction& tx, std::string_view id, std::string_view action) {
+    system::entities::OutboxEventEntity event;
+    event.set<"id">(infra::nextUuidV7(c.worker_state<common::UuidV7State>()));
+    event.set<"event_type">("config.changed");
+    event.set<"aggregate_type">("access_key");
+    event.set<"aggregate_id">(id);
+    event.set<"action">(action);
+    event.set<"schema_version">(1);
+    (void)co_await tx.repository<system::entities::OutboxEventEntity>().insert(event);
+}
 
 ruvia::task<void> notifyKeyCommitted(service::middleware::RequestContext& c) {
     co_await service::common::requirePort<service::common::AccessControlPort>(c, "Access control port is not registered")
@@ -161,7 +173,7 @@ ruvia::task<CreatedAccessKey> AccessKeyService::create(service::middleware::Requ
             "open_access_key",
             id
         );
-        co_await service::system::OutboxService::enqueueConfigEvent(transaction, "access_key", "created", id, service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>()));
+        co_await stageKeyRefresh(c, transaction, id, "created");
     });
     co_await notifyKeyCommitted(c);
 
@@ -203,7 +215,7 @@ ruvia::task<void> AccessKeyService::update(service::middleware::RequestContext& 
         if (payload.get<"deviceIds">()) {
             co_await replaceDevices(transaction, id, devices);
         }
-        co_await service::system::OutboxService::enqueueConfigEvent(transaction, "access_key", "updated", id, service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>()));
+        co_await stageKeyRefresh(c, transaction, id, "updated");
     });
     co_await notifyKeyCommitted(c);
 }
@@ -219,7 +231,7 @@ ruvia::task<RotatedAccessKey> AccessKeyService::rotate(service::middleware::Requ
         auto updateBuilder = transaction.repository<entities::OpenAccessKeyEntity>().update_builder();
         updateBuilder.set(entities::OpenAccessKeyEntity::column<"access_key_hash">().set(keyHash)).set(entities::OpenAccessKeyEntity::column<"access_key_prefix">().set(prefix)).set(entities::OpenAccessKeyEntity::column<"updated_at">().set_now()).where((entities::OpenAccessKeyEntity::column<"id">().to_expr() == sql::uuid(id)) && entities::OpenAccessKeyEntity::column<"deleted_at">().is_null());
         (void)co_await updateBuilder.execute();
-        co_await service::system::OutboxService::enqueueConfigEvent(transaction, "access_key", "rotated", id, service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>()));
+        co_await stageKeyRefresh(c, transaction, id, "rotated");
     });
     co_await notifyKeyCommitted(c);
     RotatedAccessKey result;
@@ -238,7 +250,7 @@ ruvia::task<void> AccessKeyService::remove(service::middleware::RequestContext& 
         auto keyUpdateBuilder = transaction.repository<entities::OpenAccessKeyEntity>().update_builder();
         keyUpdateBuilder.set(entities::OpenAccessKeyEntity::column<"deleted_at">().set_now()).set(entities::OpenAccessKeyEntity::column<"updated_at">().set_now()).where((entities::OpenAccessKeyEntity::column<"id">().to_expr() == sql::uuid(id)) && entities::OpenAccessKeyEntity::column<"deleted_at">().is_null());
         (void)co_await keyUpdateBuilder.execute();
-        co_await service::system::OutboxService::enqueueConfigEvent(transaction, "access_key", "deleted", id, service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>()));
+        co_await stageKeyRefresh(c, transaction, id, "deleted");
     });
     co_await notifyKeyCommitted(c);
 }

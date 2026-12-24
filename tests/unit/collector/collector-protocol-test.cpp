@@ -61,8 +61,6 @@
 #include "service/features/collector/ingress/ingress.runtime.h"
 #include "service/features/collector/mc/mc.protocol.h"
 #include "service/features/collector/modbus/modbus.protocol.h"
-#include "service/features/collector/ownership/ownership.processor.h"
-#include "service/features/collector/ownership/ownership.runtime.h"
 #include "service/features/collector/packet/packet.processor.h"
 #include "service/features/collector/s7/s7.protocol.h"
 #include "service/features/collector/scheduling/scheduling.protocol.h"
@@ -77,6 +75,7 @@
 #include "service/features/command/dispatch/command_dispatcher.internal.h"
 #include "service/features/command/result/result_projector.h"
 #include "service/features/configuration/configuration.processor.h"
+#include "service/features/derived/derived.processor.h"
 #include "service/features/edge/edge.protocol.h"
 #include "service/features/edge/session/session.processor.h"
 #include "service/features/edge/stream.protocol.h"
@@ -728,7 +727,6 @@ void testProtocolDebugAttribution() {
         const collector::ProtocolConnectionInfo info{ .connectionId = "debug", .linkId = "link", .targetId = "target", .sessionEpoch = 1 };
         connections.opened(info);
         require(connections.activate(info), "debug connection did not activate");
-        (void)co_await redis.set(service::message::collector::linkOwnerKey(info.linkId), identity.instanceId);
         collector::RouteRegistry routes(redis, uuid, identity, worker, connections, [](std::string_view, std::string) {
             throw std::runtime_error("unexpected debug route closure");
         });
@@ -857,6 +855,9 @@ void testSl651ObservationReplay() {
         const auto actions = engine.consume(packet);
         const auto& publication = first(actions, collector::ProtocolActionKind::PublishParsed);
         require(publication.parsed.observedAtMs == 1789582200000, "SL651 replay used sending time instead of observation time");
+        const auto& water = publication.parsed.report->get<"values">().at("water");
+        const auto sampleAt = water.get<"sample_time_ms">().value_or(publication.parsed.observedAtMs);
+        require(sampleAt == (index == 1 ? 1789582205000 : 1789582200000), "SL651 lost the same-minute sending second or refreshed a later retransmission");
         if (identity.empty()) {
             identity = publication.parsed.acquisitionId;
         }
@@ -878,6 +879,35 @@ void testSl651ObservationReplay() {
     body[19] = 0x13;
     require(!collector::sl651::detail::observationTimeMilliseconds(body, 0x32, "+08:00"), "invalid SL651 observation month accepted");
     require(!collector::sl651::detail::observationTimeMilliseconds(body, 0x4C, "+08:00"), "command response treated as unsolicited observation");
+}
+
+void testSl651MinuteBoundary() {
+    collector::DeviceDefinition device{ .id = "station", .code = "0000000001", .protocol = "SL651", .timezone = "+08:00" };
+    device.elements.push_back({ .id = "water", .functionCode = "32", .guideHex = "3920", .encoding = "BCD", .length = 4 });
+    collector::sl651::Session session({}, "connection", std::make_shared<collector::RuntimeSnapshot>(), { &device });
+    const auto plan = service::derived::DerivedPointProcessor::project(device.id, R"({"funcs":[{"funcCode":"32","dir":"UP","elements":[{"id":"water"}]}],"derivedPoints":[{"id":"two","kind":"expression","expression":"x*2","inputs":[{"alias":"x","pointId":"water"}],"maxAgeSeconds":60}]})");
+    constexpr std::int64_t minute = 1789582200000; // 2026-09-17 02:10 +08:00
+    const auto report = [&](std::uint8_t serial, std::uint8_t second, std::uint8_t value, std::int64_t received) {
+        const auto frame = slFrame(0x32, { 0, serial, 0x26, 0x09, 0x17, 0x02, 0x10, second, 0xF1, 0xF1, 0, 0, 0, 0, 1, 0x49, 0xF0, 0xF0, 0x26, 0x09, 0x17, 0x02, 0x10, 0x39, 0x20, 0, 0, 0, value });
+        const auto actions = session.consume({ .messageId = "packet", .receivedAtMs = received, .bytes = frame });
+        auto parsed = first(actions, collector::ProtocolActionKind::PublishParsed).parsed;
+        parsed.messageId = parsed.acquisitionId;
+        parsed.plan = plan;
+        return parsed;
+    };
+
+    service::derived::Checkpoint checkpoint;
+    auto initial = report(1, 0, 3, minute + 100);
+    require(!checkpoint.advance(initial) && checkpoint.deadline() == minute + 60000, "SL651 initial sample had the wrong expiry");
+    const auto expired = checkpoint.expire();
+    require(expired && expired->report->get<"values">().at("two").is_null<"value">(), "SL651 initial sample did not expire");
+
+    // :59 发出的采集在下一分钟的计时器之后才到，不能沿用 :00 已过期的值。
+    auto delayed = report(2, 0x59, 8, minute + 61000);
+    require(!checkpoint.advance(delayed) && delayed.observedAtMs == minute, "SL651 calculation moved the history timestamp");
+    const auto& doubled = delayed.report->get<"values">().at("two");
+    require(doubled.get<"quality">().value().view() == "good" && doubled.get<"value">().value().get<double>().value() == 16, "SL651 delayed last-second sample was stale after the minute tick");
+    require(checkpoint.deadline() == minute + 119000, "SL651 freshness did not start at the actual sending second");
 }
 
 void testSl651() {
@@ -2349,7 +2379,7 @@ ruvia::task<void> verifyConnectionLanes(ruvia::event_loop_ref loop) {
 class SessionFixture final {
   public:
     SessionFixture(const ruvia::redis_executor& redis, ruvia::event_loop_ref loop)
-        : worker_(loop.worker()), closed(worker_), scheduler(loop), wake(worker_), scope_(worker_),
+        : worker_(loop.worker()), closed(worker_), scheduler(loop), wake(worker_),
           tcp_(uuid_, ruvia::asio_context(loop), scheduler.borrowTcpDeadlines(), 0, 1, [this](auto info) {
               sessions_->connected(std::move(info));
           },
@@ -2361,10 +2391,9 @@ class SessionFixture final {
                    sessions_->disconnected(std::move(id), std::move(reason));
                    closed.notify();
                },
-               {}),
-          leases_(redis, identity, scheduler, scope_, {}) {
+               {}) {
         inbox->open(worker_, wake);
-        sessions_.emplace(redis, std::make_shared<const service::telemetry::Router>(std::vector{ inbox }), uuid_, identity, incarnation_, "group", "consumer", worker_, scheduler, tcp_, leases_);
+        sessions_.emplace(redis, std::make_shared<const service::telemetry::Router>(std::vector{ inbox }), uuid_, identity_, incarnation_, "group", "consumer", worker_, scheduler, tcp_);
     }
 
     void start(collector::RuntimeSnapshot snapshot) { sessions_->initialize(collector::makeRuntimeSnapshot(std::move(snapshot))); }
@@ -2378,11 +2407,9 @@ class SessionFixture final {
     }
 
     ruvia::task<void> stop() {
-        leases_.stop();
         tcp_.stop();
         sessions_->stop();
         co_await sessions_->join();
-        co_await scope_.join();
         co_await sessions_->releaseRoutes();
         inbox->close();
         scheduler.stop();
@@ -2390,9 +2417,9 @@ class SessionFixture final {
 
   private:
     const ruvia::worker_ref worker_;
+    const service::common::WorkerIdentity identity_{ "instance", 0, 1, kChannels };
 
   public:
-    const service::common::WorkerIdentity identity{ "instance", 0, 1, kChannels };
     ruvia::worker_signal closed;
     std::string closeReason;
     collector::DeadlineScheduler scheduler;
@@ -2402,10 +2429,8 @@ class SessionFixture final {
   private:
     const std::string incarnation_ = "session-worker";
     service::common::UuidV7State uuid_;
-    ruvia::task_group scope_;
     std::optional<collector::SessionRuntime> sessions_;
     collector::TcpTransport tcp_;
-    collector::TargetLeaseManager leases_;
 };
 
 // 轮询不等待提交：归属方一直不取样本，后续设备仍须按时查询，连接保持。
@@ -2427,7 +2452,6 @@ ruvia::task<void> verifyPollAdvance(const ruvia::redis_executor& redis, ruvia::e
         device.elements.push_back({ .id = "point", .dataType = "UINT16", .registerType = "HOLDING_REGISTER", .quantity = 1 });
     }
     SessionFixture fixture(redis, loop);
-    (void)co_await redis.set(service::message::collector::linkOwnerKey(link.id), fixture.identity.instanceId);
     auto events = redis.subscription();
     const auto debugChannel = service::message::live::channel(kChannels, service::message::live::topic::kPacketDebug);
     co_await subscribeConfirmed(events, debugChannel);
@@ -2493,7 +2517,6 @@ ruvia::task<void> verifyCommitAcknowledgement(const ruvia::redis_executor& redis
     snapshot.devices.push_back(std::move(device));
 
     SessionFixture fixture(redis, loop);
-    (void)co_await redis.set(service::message::collector::linkOwnerKey("sl-commit-link"), fixture.identity.instanceId);
     fixture.start(std::move(snapshot));
     asio::ip::tcp::socket peer(io);
     ruvia::worker_signal ready(loop.worker());
@@ -2561,7 +2584,7 @@ ruvia::task<void> verifyCommitAcknowledgement(const ruvia::redis_executor& redis
     require(rejectedSamples == 1 && closeReason == "publication_rejected", "a rejected report did not close its connection for retransmission");
 }
 
-void testCollectorRuntimeOwners() {
+void testCollectorRuntime() {
     runRedisTest([](const ruvia::redis_executor& redis, ruvia::event_loop_ref loop) -> ruvia::task<void> {
         co_await verifyConnectionLanes(loop);
         co_await verifyPollAdvance(redis, loop);
@@ -2641,7 +2664,6 @@ void testCollectorRuntimeOwners() {
             action.deviceId = "route-device";
             action.deviceCode = "ROUTE";
             action.connectionId = "old";
-            (void)co_await redis.set(service::message::collector::linkOwnerKey(info.linkId), identity.instanceId);
             (void)co_await collector::CollectorStateProcessor::bindRoute(redis, kChannels, action, 11, identity.index, incarnation, info.linkId, identity.instanceId);
             action.connectionId = info.connectionId;
             const auto key = service::message::collector::connectionKey(action.deviceId);
@@ -2666,36 +2688,6 @@ void testCollectorRuntimeOwners() {
             co_await routes.releaseAll();
             require(!routes.index().bindings(info.connectionId, info.sessionEpoch) && co_await redis.hget(key, "session_epoch") == "14", "shutdown cleanup erased the replacement route");
         }
-        collector::DeadlineScheduler scheduler(loop);
-        ruvia::task_group scope(worker);
-        std::vector<std::string> revoked;
-        collector::TargetLeaseManager leases(redis, identity, scheduler, scope, [&](const collector::ClientTargetKey& target, std::string_view id, std::string reason) {
-            revoked.emplace_back(target.first + "/" + target.second + ":" + std::string(id) + ":" + reason);
-            leases.release(target, std::string(id));
-        });
-        int acquired = 0;
-        const auto completed = [&](bool success) {
-            acquired += success ? 1 : 0;
-        };
-        leases.request({ "link", "lost" }, "old", completed);
-        leases.request({ "link", "held" }, "current", completed);
-        co_await scope.join();
-        require(acquired == 2, "independent target leases were not both granted");
-        leases.release({ "link", "held" }, "stale");
-        const auto lost = service::message::collector::targetOwnerKey("link", "lost");
-        const auto held = service::message::collector::targetOwnerKey("link", "held");
-        (void)co_await redis.set(lost, "replacement");
-        co_await leases.renew();
-        require(revoked == std::vector<std::string>{ "link/lost:old:target_ownership_lost" } && scheduler.size() == 2, "lost renewal kept the old deadline or revoked another target");
-        leases.stop();
-        bool rejected = false;
-        leases.request({ "link", "late" }, "late", [&](bool success) {
-            rejected = !success;
-        });
-        co_await leases.releaseAll();
-        const auto replacement = co_await redisCommand(redis, { "GET", lost });
-        require(rejected && scheduler.size() == 0 && redisInteger(co_await redisCommand(redis, { "EXISTS", held })) == 0 && replacement.string() == "replacement", "shutdown leaked a lease, accepted new work, or erased a replacement owner");
-        scheduler.stop();
     });
 }
 
@@ -2946,7 +2938,7 @@ void testTransmissionReservation() {
     });
 }
 
-void testCollectorLeaseBatches() {
+void testCollectorHeartbeatBatches() {
     runRedisTest([](const ruvia::redis_executor& redis) -> ruvia::task<void> {
         using collector::CollectorStateProcessor;
         namespace keys = service::message::collector;
@@ -2976,33 +2968,7 @@ void testCollectorLeaseBatches() {
         require(co_await redis.hget(first, "last_activity_at_ms") == "30" && co_await redis.hget(first, "target:active:last_activity_at_ms") == "30" && co_await redis.hget(first, "target:quiet:last_activity_at_ms") == "40" && !(co_await redis.hget(first, "target:gone:last_activity_at_ms")), "heartbeat lost activity, moved it backwards or restored a removed target");
         require(co_await redis.hget(first, "state") == "replaced" && co_await redis.hget(first, "updated_at_ms") == changedAt, "activity overwrote a state transition");
 
-        require(co_await collector::ownership::retainTarget(redis, "one", "target", "a"), "target lease was not acquired");
-        const auto targetKey = keys::targetOwnerKey("one", "target");
-        (void)co_await redis.pexpire(targetKey, std::chrono::seconds(2));
-        std::vector<collector::ownership::TargetRenewal> targets{
-            { { "one", "target" }, "b" },
-            { { "one", "target" }, "a" }
-        };
-        targets.resize(256, { { "one", "missing" }, "a" });
-        targets.push_back({ { "one", "target" }, "a" });
-        const auto retained = co_await collector::ownership::renewTargetsBatch(redis, targets);
-        const auto targetTtl = (co_await redis.pttl(targetKey)).remaining();
-        require(retained.size() == targets.size() && retained[1] && retained.back() && std::count(retained.begin(), retained.end(), true) == 2 && targetTtl && *targetTtl > std::chrono::seconds(10) && !(co_await redis.exists(keys::targetOwnerKey("one", "missing"))), "target batch renewed a foreign or missing owner, or reordered results");
-        (void)co_await redis.pexpire(targetKey, std::chrono::seconds(5));
-        (void)co_await redis.hset(keys::targetOwnerKey("one", "bad"), "field", "not a lease");
-        targets.resize(2);
-        targets.push_back({ { "one", "bad" }, "a" });
-        bool invalidTarget = false;
-        try {
-            (void)co_await collector::ownership::renewTargetsBatch(redis, targets);
-        } catch (const ruvia::redis_error&) {
-            invalidTarget = true;
-        }
-        const auto untouched = (co_await redis.pttl(targetKey)).remaining();
-        require(invalidTarget && untouched && *untouched <= std::chrono::seconds(5), "malformed target partially extended its batch");
-
         const auto route = keys::connectionKey("device");
-        (void)co_await redis.set(keys::linkOwnerKey("one"), instance);
         (void)co_await redis.hset(route, "instance_id", instance, "worker_id", "3", "worker_instance_id", "a", "connection_id", "conn", "session_epoch", "7", "link_id", "one");
         (void)co_await redis.pexpire(route, std::chrono::seconds(2));
         const std::vector<std::tuple<std::string, std::string, std::uint64_t>> routes{
@@ -3036,22 +3002,17 @@ void testCollectorLeaseBatches() {
     });
 }
 
-ruvia::task<std::string> publishRuntime(const ruvia::redis_executor& redis, const collector::RuntimeSnapshot& snapshot, service::common::UuidV7State& uuidState) {
-    const auto expected = (co_await redis.get(service::message::projection::kRuntimePublicationKey)).value_or("");
-    co_return (co_await collector::config::project(redis, snapshot, uuidState, expected)).value();
-}
-
 void testRuntimeProjectionRejectsRedisErrors() {
     runRedisTest([](const ruvia::redis_executor& redis) -> ruvia::task<void> {
         service::common::UuidV7State uuidState;
         collector::RuntimeSnapshot snapshot;
-        const auto previous = co_await publishRuntime(redis, snapshot, uuidState);
+        const auto previous = co_await collector::config::project(redis, snapshot, uuidState);
         snapshot.links.push_back({ .id = "new-link" });
         for (const auto denied : { "-hset", "-set" }) {
             co_await redis.command<void>("ACL", "SETUSER", "default", denied);
             bool rejected = false;
             try {
-                (void)co_await publishRuntime(redis, snapshot, uuidState);
+                (void)co_await collector::config::project(redis, snapshot, uuidState);
             } catch (const ruvia::redis_error& error) {
                 rejected = error.code() == ruvia::backend_error_code::command_failed;
             }
@@ -3073,16 +3034,11 @@ void testRuntimeProjectionRefreshesPreviousGrace() {
         device.linkId = "link";
         device.elements = { { .configKey = "point", .id = "point", .name = "first" }, { .configKey = "point", .id = "point", .name = "second" } };
         snapshot.realtimeDevices.push_back({ .id = device.id, .points = { { "p1", "first", "V" }, { "p2", "second", "A" } } });
-        const auto previous = co_await publishRuntime(redis, snapshot, uuidState);
-        const auto oldPublication = (co_await redis.get(projection::kRuntimePublicationKey)).value();
-        require(co_await publishRuntime(redis, snapshot, uuidState) == previous, "unchanged snapshot created a new version");
-        snapshot.links.front().name = "stale";
-        require(!(co_await config::project(redis, snapshot, uuidState, oldPublication)) && co_await config::activeVersion(redis) == previous, "late snapshot replaced a newer unchanged publication");
+        const auto previous = co_await collector::config::project(redis, snapshot, uuidState);
+        require(co_await collector::config::project(redis, snapshot, uuidState) == previous, "unchanged snapshot created a new version");
         (void)co_await redis.zadd(projection::kRuntimeVersionsKey, 0, previous);
         snapshot.links.front().name = "updated";
-        const auto current = co_await publishRuntime(redis, snapshot, uuidState);
-        co_await config::eraseExpiredSnapshots(redis, service::message::utcNowMilliseconds() + config::kSnapshotGraceMilliseconds, previous);
-        require(co_await redis.exists(config::metadataKey(current)), "retirement using a stale pointer erased the active generation");
+        const auto current = co_await collector::config::project(redis, snapshot, uuidState);
         const auto refreshed = co_await redis.zscore(projection::kRuntimeVersionsKey, previous);
         require(current != previous && refreshed && *refreshed > 0 && co_await config::activeVersion(redis) == current, "runtime projection did not restart the previous snapshot grace window");
         const auto loaded = co_await config::load(redis, previous, 0, 1);
@@ -3091,10 +3047,16 @@ void testRuntimeProjectionRefreshesPreviousGrace() {
         const auto points = co_await redis.lrange(pointsKey, 0, -1);
         require(points.size() == 2 && points[0] == service::message::realtime::encodePoint(snapshot.realtimeDevices.front().points[0]) && points[1] == service::message::realtime::encodePoint(snapshot.realtimeDevices.front().points[1]), "runtime projection reordered realtime points");
         const auto expiry = service::infra::redis::deadlineScore(*refreshed) + config::kSnapshotGraceMilliseconds;
-        co_await config::eraseExpiredSnapshots(redis, expiry - 1, current);
-        require(co_await redis.exists(pointsKey), "previous snapshot disappeared before its grace deadline");
-        co_await config::eraseExpiredSnapshots(redis, expiry, current);
+        require(co_await config::eraseExpiredSnapshots(redis, expiry - 1) == expiry && co_await redis.exists(pointsKey), "previous snapshot disappeared before its grace deadline");
+        require(!(co_await config::eraseExpiredSnapshots(redis, expiry)), "an active-only projection scheduled another cleanup");
         require(!(co_await redis.exists(pointsKey)) && !(co_await redis.exists(config::metadataKey(previous))) && !(co_await redis.zscore(projection::kRuntimeVersionsKey, previous)) && co_await redis.exists(config::metadataKey(current)), "snapshot cleanup removed the active version or left stale keys");
+        bool retired = false;
+        try {
+            (void)co_await config::load(redis, previous, 0, 1);
+        } catch (const std::runtime_error&) {
+            retired = true;
+        }
+        require(retired, "retired snapshot silently loaded as an empty configuration");
         (void)co_await redis.hdel(config::elementKey(current, device.id, "point"), "1:name");
         bool rejected = false;
         try {
@@ -3120,7 +3082,7 @@ void testRuntimeClientAssignment() {
         }
         source.links.push_back({ .id = "server", .mode = "TCP Server" });
         source.devices.push_back({ .id = "passive", .linkId = "server", .linkMode = "TCP Server" });
-        const auto version = co_await publishRuntime(redis, source, uuidState);
+        const auto version = co_await collector::config::project(redis, source, uuidState);
         std::set<std::string> owners;
         for (std::size_t worker = 0; worker < 4; ++worker) {
             const auto local = co_await collector::config::load(redis, version, worker, 4);
@@ -3128,7 +3090,7 @@ void testRuntimeClientAssignment() {
             const auto* client = local.findLink("client");
             require(client && !client->targets.empty() && local.devices.size() == 2 * client->targets.size() + 1, "active gateway assignment lost devices or replicated unrelated models");
             for (const auto& target : client->targets) {
-                require(owners.insert(target.id).second, "multiple Workers can claim the same gateway");
+                require(owners.insert(target.id).second, "multiple Workers were assigned the same gateway");
                 const auto* first = local.findDevice(target.id + "-b");
                 const auto* second = local.findDevice(target.id + "-a");
                 require(first && second && first + 1 == second && first->elements.size() == 1 && first->elements.front().name == target.id, "target devices were separated, reordered or mapped to the wrong point");
@@ -3139,7 +3101,7 @@ void testRuntimeClientAssignment() {
         source.links.resize(1);
         source.links.front().targets.resize(1);
         source.devices.resize(2);
-        const auto reduced = co_await publishRuntime(redis, source, uuidState);
+        const auto reduced = co_await collector::config::project(redis, source, uuidState);
         std::size_t assigned = 0;
         for (std::size_t worker = 0; worker < 4; ++worker) {
             const auto local = co_await collector::config::load(redis, reduced, worker, 4);
@@ -3199,7 +3161,6 @@ void testRuntimeElementOrderingContract() {
 void testRealtimeProjectionContract() {
     const auto scopedKeys = [](std::size_t worker, std::string_view instance) {
         return std::vector<std::string>{
-            service::message::configStream(worker, instance),
             service::message::commandStream(worker, true, instance),
             service::message::commandStream(worker, false, instance),
             service::message::controlStream(worker, instance),
@@ -3210,7 +3171,6 @@ void testRealtimeProjectionContract() {
     };
     const auto keys = scopedKeys(2, "process-a");
     const std::vector<std::string> expected{
-        "iot:channel:config:worker:process-a:2",
         "iot:channel:command:worker:process-a:2:high",
         "iot:channel:command:worker:process-a:2:normal",
         "iot:channel:control:worker:process-a:2",
@@ -3425,9 +3385,8 @@ void testPacketLog() {
         collector::ProtocolConnectionInfo info{ .connectionId = "diagnostic-connection", .linkId = "diagnostic-link", .remoteAddress = "127.0.0.1:1502", .sessionEpoch = 19 };
         connections.opened(info);
         require(connections.activate(info), "diagnostic connection did not activate");
-        (void)co_await redis.set(service::message::collector::linkOwnerKey(info.linkId), identity.instanceId);
         collector::RouteRegistry routes(redis, uuid, identity, worker, connections, [](std::string_view, std::string) {
-            throw std::runtime_error("diagnostic lease unexpectedly closed the connection");
+            throw std::runtime_error("diagnostic route unexpectedly closed the connection");
         });
         collector::CollectorPacketProcessor packets(identity.index, engine, connections, routes.index());
         require(packets.captureBytes(), "collector packet service did not honor the active debug level");
@@ -3471,14 +3430,6 @@ void testPacketLog() {
         (void)co_await redisCommand(redis, { "PEXPIRE", key, "2000" });
         co_await routes.renew();
         require(redisInteger(co_await redisCommand(redis, { "PTTL", key })) > 10000 && co_await redis.hget(key, "device_code") == first.deviceCode, "renewal lost the device ID or replaced the current code");
-        (void)co_await redis.set(service::message::collector::linkOwnerKey(info.linkId), "foreign-owner");
-        bool rejected = false;
-        try {
-            (void)co_await routes.bind(second, info.sessionEpoch);
-        } catch (const std::runtime_error&) {
-            rejected = true;
-        }
-        require(rejected && routes.index().deviceCodes(info.connectionId, info.sessionEpoch) == first.deviceCode, "unconfirmed registration appeared in the diagnostic bindings");
         co_await routes.disconnect(info.connectionId, info.sessionEpoch);
         require(redisInteger(co_await redisCommand(redis, { "EXISTS", key })) == 0 && !routes.index().bindings(info.connectionId, info.sessionEpoch), "disconnect did not remove the current device by ID");
         packetLog::shutdown();
@@ -3869,10 +3820,9 @@ void testTcpClientTargetReconcile() {
     require(second.size() == 1 && second.front() == originalSecond, "unchanged sibling target was disconnected");
     require(std::ranges::find(disconnected, originalFirst) == disconnected.end() && std::ranges::find(disconnected, originalSecond) == disconnected.end(), "device-only update emitted a TCP disconnect notification");
     require(tcp.advanceSessionEpoch(originalFirst) != 0, "live TCP connection could not rotate its protocol session epoch");
-    require(!tcp.revokeTarget({ "sibling", "target-a" }, originalFirst) && !tcp.revokeTarget({ "client-link", "target-a" }, third.front()), "foreign lease revoked a live connection");
-    require(tcp.revokeTarget({ "client-link", "target-a" }, originalFirst), "current lease did not revoke the matching connection");
+    tcp.close(originalFirst);
     const auto remaining = tcp.linkState("client-link");
-    require(remaining && remaining->state == "connected" && remaining->remoteEndpoints.size() == 1 && remaining->targets.size() == 2 && remaining->targets[0].state == "reconnecting" && remaining->targets[1].state == "connected" && tcp.connectionIds("client-link") == second && tcp.connectionIds("sibling") == third, "revocation lost a sibling or advertised a stale target");
+    require(disconnected == std::vector{ originalFirst } && remaining && remaining->state == "connected" && remaining->remoteEndpoints.size() == 1 && remaining->targets.size() == 2 && remaining->targets[0].state == "reconnecting" && remaining->targets[1].state == "connected" && tcp.connectionIds("client-link") == second && tcp.connectionIds("sibling") == third, "disconnect lost a sibling or advertised a stale target");
     auto removed = next;
     removed.links.pop_back();
     tcp.reconcile(removed, collector::ProtocolEngine(sessionFactories()).planReconcile(next, removed));
@@ -3884,228 +3834,55 @@ void testTcpClientTargetReconcile() {
     fixture.stop();
 }
 
-void testTcpClientTargetsUseConnectionClaim() {
+void testTcpClientPendingConnect() {
     CollectorTestWorker fixture;
     auto& io = fixture.io;
-    asio::ip::tcp::acceptor server(
-        io,
-        { asio::ip::make_address("127.0.0.1"), 0 }
-    );
-    std::vector<std::shared_ptr<asio::ip::tcp::socket>> accepted;
-    const auto acceptOne = [&io, &server, &accepted] {
-        auto socket = std::make_shared<asio::ip::tcp::socket>(io);
-        server.async_accept(*socket, [socket, &accepted](const std::error_code& error) {
+    asio::ip::tcp::acceptor oldServer(io, { asio::ip::address_v4::loopback(), 0 });
+    asio::ip::tcp::acceptor server(io, { asio::ip::address_v4::loopback(), 0 });
+    std::vector<asio::ip::tcp::socket> accepted;
+    for (int i = 0; i < 2; ++i) {
+        server.async_accept([&](std::error_code error, asio::ip::tcp::socket peer) {
             if (!error) {
-                accepted.push_back(socket);
+                accepted.push_back(std::move(peer));
             }
         });
-    };
-    acceptOne();
-    acceptOne();
-
-    auto snapshot = clientReconcileSnapshot();
-    snapshot.links.front().targets.resize(1);
-    snapshot.links.front().targets.front().port = server.local_endpoint().port();
-    snapshot.devices.resize(1);
-
-    std::size_t claimAttempts = 0;
-    bool targetClaimed = false;
-    std::vector<std::size_t> connectedWorkers;
-    std::set<std::string> claimTokens;
-    const auto claim = [&claimAttempts, &targetClaimed, &claimTokens](
-                           std::string,
-                           std::string,
-                           std::string connectionToken,
-                           std::function<void(bool)> completed
-                       ) {
-        ++claimAttempts;
-        require(!connectionToken.empty() && claimTokens.insert(connectionToken).second, "TCP connection attempts reused a lease generation");
-        auto complete = [&targetClaimed, completed = std::move(completed)](bool claimed) mutable {
-            if (claimed) {
-                targetClaimed = true;
-            }
-            completed(claimed);
-        };
-        if (targetClaimed) {
-            complete(false);
-            return;
-        }
-        complete(true);
-    };
-    const auto release = [&targetClaimed](std::string, std::string, std::string) {
-        targetClaimed = false;
-    };
-    const auto noPacket = [](collector::IngressPacket) {
-    };
-    const auto noDisconnect = [](std::string, std::string) {
-    };
-    service::common::UuidV7State firstWorkerUuids;
-    collector::TcpTransport firstWorker(firstWorkerUuids, io, fixture.scheduler.borrowTcpDeadlines(), 0, 2, [&connectedWorkers, &claimTokens](collector::ProtocolConnectionInfo info) {
-        require(claimTokens.contains(info.connectionId), "TCP connection lost its claimed generation");
-        connectedWorkers.push_back(0);
-        (void)info;
-    },
-                                        noPacket,
-                                        noDisconnect,
-                                        {},
-                                        claim,
-                                        release);
-    service::common::UuidV7State secondWorkerUuids;
-    collector::TcpTransport secondWorker(secondWorkerUuids, io, fixture.scheduler.borrowTcpDeadlines(), 1, 2, [&connectedWorkers, &claimTokens](collector::ProtocolConnectionInfo info) {
-        require(claimTokens.contains(info.connectionId), "TCP connection lost its claimed generation");
-        connectedWorkers.push_back(1);
-        (void)info;
-    },
-                                         noPacket,
-                                         noDisconnect,
-                                         {},
-                                         claim,
-                                         release);
-
-    firstWorker.reload(snapshot);
-    secondWorker.reload(snapshot);
-    io.run_for(std::chrono::milliseconds(250));
-    require(claimAttempts == 2, "independent instances did not fence the same target before connecting");
-    require(connectedWorkers.size() == 1, "connection claim did not leave exactly one owning Worker");
-    require(accepted.size() == 1, "a losing Worker opened a physical TCP connection before claiming the target");
-
-    firstWorker.stop();
-    secondWorker.stop();
-    server.close();
-    fixture.stop();
-}
-
-void testTcpClientLateClaimCompletionAfterStop() {
-    CollectorTestWorker fixture;
-    auto& io = fixture.io;
-    asio::ip::tcp::acceptor server(
-        io,
-        { asio::ip::make_address("127.0.0.1"), 0 }
-    );
-    std::vector<std::shared_ptr<asio::ip::tcp::socket>> accepted;
-    auto acceptedSocket = std::make_shared<asio::ip::tcp::socket>(io);
-    server.async_accept(*acceptedSocket, [&accepted, acceptedSocket](const std::error_code& error) {
-        if (!error) {
-            accepted.push_back(acceptedSocket);
-        }
-    });
-
-    std::set<std::string> leaseOwners;
-    std::vector<std::pair<std::string, std::function<void(bool)>>> claims;
-    std::vector<std::string> released;
-    auto snapshot = clientReconcileSnapshot();
-    snapshot.links.front().targets.resize(1);
-    snapshot.links.front().targets.front().port = server.local_endpoint().port();
-    snapshot.devices.resize(1);
-    service::common::UuidV7State tcpUuids;
-    collector::TcpTransport tcp(tcpUuids, io, fixture.scheduler.borrowTcpDeadlines(), 0, 1, [](collector::ProtocolConnectionInfo) {
+    }
+    std::vector<collector::ProtocolConnectionInfo> connected;
+    std::vector<std::string> disconnected;
+    service::common::UuidV7State uuid;
+    collector::TcpTransport tcp(uuid, io, fixture.scheduler.borrowTcpDeadlines(), 0, 1, [&](collector::ProtocolConnectionInfo info) {
+        connected.push_back(std::move(info));
     },
                                 [](collector::IngressPacket) {
                                 },
-                                [](std::string, std::string) {
+                                [&](std::string id, std::string) {
+                                    disconnected.push_back(std::move(id));
                                 },
-                                {},
-                                [&claims, &leaseOwners](std::string, std::string, std::string token, std::function<void(bool)> complete) {
-                                    const auto generation = token;
-                                    claims.emplace_back(
-                                        std::move(token),
-                                        [&leaseOwners, generation, complete = std::move(complete)](bool claimed) mutable {
-                                            if (claimed) {
-                                                leaseOwners.insert(generation);
-                                            }
-                                            complete(claimed);
-                                        }
-                                    );
-                                },
-                                [&released, &leaseOwners](std::string, std::string, std::string token) {
-                                    released.push_back(std::move(token));
-                                    leaseOwners.erase(released.back());
-                                });
+                                {});
 
-    tcp.reload(snapshot);
-    require(claims.size() == 1 && !claims.front().first.empty(), "TCP target claim was not pending before the physical connection");
-    const auto firstToken = claims.front().first;
-    require(tcp.connectionId(snapshot.links.front().id, snapshot.links.front().targets.front().id) == firstToken, "pending target claim did not expose its connection generation");
-    io.run_for(std::chrono::milliseconds(100));
-    require(accepted.empty(), "a pending target claim opened a physical connection");
-
-    tcp.stop();
-    require(released.size() == 1 && released.front() == firstToken, "stopping a pending target claim did not release its exact generation");
-    tcp.reload(snapshot);
-    require(claims.size() == 2 && claims.back().first != firstToken, "reloading a stopped target did not create a new claim generation");
-    const auto secondToken = claims.back().first;
-    claims.front().second(true);
-    require(tcp.connectionId(snapshot.links.front().id, snapshot.links.front().targets.front().id) == secondToken, "a late claim callback changed the replacement target generation");
-    require(leaseOwners.empty(), "a late successful claim was not CAS-released after the original target stopped");
-    claims.back().second(true);
-    io.run_for(std::chrono::milliseconds(250));
-    require(accepted.size() == 1, "the replacement target did not establish its claimed physical connection");
-    require(released.size() == 2 && released.back() == firstToken, "a late claim callback did not CAS-release the stopped generation");
-    require(!leaseOwners.contains(firstToken) && leaseOwners.contains(secondToken), "the late claim callback left the stopped generation owned or lost the replacement lease");
-
-    tcp.stop();
-    require(released.size() == 3 && released.back() == secondToken, "stopping the replacement target did not release only its own generation");
-    require(leaseOwners.empty(), "stopping the replacement target left its lease owned");
-    server.close();
-    fixture.stop();
-}
-
-void testTcpClientRevokePendingConnect() {
-    CollectorTestWorker fixture;
-    auto& io = fixture.io;
-    asio::ip::tcp::acceptor server(
-        io,
-        { asio::ip::make_address("127.0.0.1"), 0 }
-    );
-    std::vector<std::shared_ptr<asio::ip::tcp::socket>> accepted;
-    auto acceptedSocket = std::make_shared<asio::ip::tcp::socket>(io);
-    server.async_accept(*acceptedSocket, [&accepted, acceptedSocket](const std::error_code& error) {
-        if (!error) {
-            accepted.push_back(acceptedSocket);
-        }
-    });
-
-    std::set<std::string> leaseOwners;
-    std::vector<std::string> released;
-    std::string claimedToken;
-    std::function<void(bool)> completeClaim;
+    // 不推进事件循环：旧拨号的完成回调要到停止并重新加载之后才会执行。
     auto snapshot = clientReconcileSnapshot();
     snapshot.links.front().targets.resize(1);
-    snapshot.links.front().targets.front().port = server.local_endpoint().port();
     snapshot.devices.resize(1);
-    service::common::UuidV7State tcpUuids;
-    collector::TcpTransport tcp(tcpUuids, io, fixture.scheduler.borrowTcpDeadlines(), 0, 1, [](collector::ProtocolConnectionInfo) {
-    },
-                                [](collector::IngressPacket) {
-                                },
-                                [](std::string, std::string) {
-                                },
-                                {},
-                                [&claimedToken, &completeClaim, &leaseOwners](std::string, std::string, std::string token, std::function<void(bool)> complete) {
-                                    claimedToken = std::move(token);
-                                    const auto generation = claimedToken;
-                                    completeClaim = [complete = std::move(complete), &leaseOwners, generation](bool claimed) mutable {
-                                        if (claimed) {
-                                            leaseOwners.insert(generation);
-                                        }
-                                        complete(claimed);
-                                    };
-                                },
-                                [&released, &leaseOwners](std::string, std::string, std::string token) {
-                                    released.push_back(std::move(token));
-                                    leaseOwners.erase(released.back());
-                                });
-
+    auto& target = snapshot.links.front().targets.front();
+    target.port = oldServer.local_endpoint().port();
     tcp.reload(snapshot);
-    require(!claimedToken.empty() && completeClaim, "TCP target claim did not produce a generation before connect");
-    require(tcp.revokeTarget({ snapshot.links.front().id, snapshot.links.front().targets.front().id }, claimedToken, "test_revoke"), "pending target connect generation was not revocable");
-    completeClaim(true);
-    io.run_for(std::chrono::milliseconds(250));
-    require(accepted.empty(), "revoking a pending target connect still reached the device");
-    require(released.size() == 2 && released.front() == claimedToken && released.back() == claimedToken, "revoking a pending target connect did not CAS-release its late claimed generation");
-    require(leaseOwners.empty(), "revoking a pending target connect left its late claim owned");
+    tcp.stop();
+    target.port = server.local_endpoint().port();
+    tcp.reload(snapshot);
+    auto renamed = snapshot;
+    renamed.links.front().name = "Renamed";
+    tcp.reconcile(renamed, collector::ProtocolEngine(sessionFactories()).planReconcile(snapshot, renamed));
+
+    const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while ((connected.empty() || accepted.empty()) && io.run_one_until(limit)) {
+    }
+    io.poll();
+    require(accepted.size() == 1 && connected.size() == 1 && disconnected.empty() && connected.front().remoteAddress == "127.0.0.1:" + std::to_string(target.port), "late TCP completion reopened a stopped target or duplicated its replacement");
+    require(tcp.connectionId("client-link", target.id) == connected.front().connectionId && tcp.connectionIds("client-link").size() == 1, "pending reconcile lost the replacement connection");
 
     tcp.stop();
+    oldServer.close();
     server.close();
     fixture.stop();
 }
@@ -4349,12 +4126,11 @@ int main() {
         run("phased client poll", testPhasedClientPoll);
         run("TCP Server worker-local listeners", testTcpServerListenersAreWorkerLocal);
         run("TCP Client target reconcile", testTcpClientTargetReconcile);
-        run("TCP Client connection claim", testTcpClientTargetsUseConnectionClaim);
-        run("TCP Client late claim completion after stop", testTcpClientLateClaimCompletionAfterStop);
-        run("TCP Client revoke pending connect", testTcpClientRevokePendingConnect);
+        run("TCP Client pending connect", testTcpClientPendingConnect);
         run("TCP close during pending write", testTcpCloseDuringPendingWrite);
         run("station scope and instance identity", testStationScopeAndInstanceIdentity);
         run("sl651 observation replay", testSl651ObservationReplay);
+        run("sl651 minute boundary", testSl651MinuteBoundary);
         run("sl651", testSl651);
         run("sl651 element order", testSl651ElementOrder);
         run("sl651 encodings", testSl651AllEncodingsAndFunctionCodes);
@@ -4378,11 +4154,11 @@ int main() {
         run("deadline scheduler", testDeadlineScheduler);
         run("collector session deadlines", testSessionDeadlines);
         run("collector connection generations", testConnectionGenerations);
-        run("collector runtime ownership", testCollectorRuntimeOwners);
+        run("collector runtime", testCollectorRuntime);
         run("runtime writable contract", testRuntimeWritableContract);
         run("atomic stream finalization contract", testAtomicStreamFinalizationContract);
         run("command transmission reservation", testTransmissionReservation);
-        run("collector lease batches", testCollectorLeaseBatches);
+        run("collector heartbeat batches", testCollectorHeartbeatBatches);
         run("runtime projection Redis errors", testRuntimeProjectionRejectsRedisErrors);
         run("runtime projection previous grace", testRuntimeProjectionRefreshesPreviousGrace);
         run("runtime client assignment", testRuntimeClientAssignment);

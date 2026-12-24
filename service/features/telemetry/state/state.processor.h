@@ -32,12 +32,7 @@ struct Retention final {
 
 // 归属 Worker 内存中的设备状态。提交失败即丢弃，重试时从库恢复，不做内存回滚。
 struct DeviceState final {
-    // 设备当前链路；空表示设备不存在。
     std::string link;
-    // 认领时的来源会话，变化说明设备可能刚从别的实例回来。
-    std::string connection;
-    std::uint64_t session{};
-    std::int64_t epoch{};
     std::map<std::string, Reading, std::less<>> points;
     // 各存储流最近一次入库的观测时间。
     std::map<std::string, std::int64_t, std::less<>> anchors;
@@ -72,10 +67,9 @@ struct DeviceState final {
 
 using DeviceStates = std::map<std::string, DeviceState, std::less<>>;
 
-// 读视图不需要重投窗口、派生和存储锚点。重试沿用原代次，只有认领才递增代次。
+// 只有写入方需要重投窗口、派生和存储锚点。
 enum class Restore { View,
-                     Retry,
-                     Claim };
+                     Owner };
 ruvia::task<DeviceStates> loadStates(ruvia::db_executor database, LayoutCache& layouts, std::span<const std::string_view> ids, Restore mode);
 
 namespace persistence {
@@ -86,23 +80,16 @@ RUVIA_MODEL(SnapshotRow, RUVIA_REQUIRED_FIELD(device_id, ruvia::uuid), RUVIA_REQ
 
 } // namespace persistence
 
-// guard_telemetry 已在同一事务内锁住这些设备。
+// 每台设备一条快照，首次写入和后续更新走同一条语句。
 class SnapshotBatch final {
   public:
     void add(std::string_view deviceId, const DeviceState& state, std::optional<ruvia::json_value> sources);
 
     [[nodiscard]] std::size_t size() const noexcept { return rows_.size(); }
 
-    template <typename Database>
-    void append(Database& database, ruvia::db_pipeline& pipeline) const {
-        auto update = database.template repository<device::entities::TelemetryStateEntity>().update_builder("s");
-        save(update);
-        pipeline.execute(update.query());
-    }
+    void append(const ruvia::db_executor& database, ruvia::db_pipeline& pipeline) const;
 
   private:
-    void save(ruvia::db_write_query_builder<device::entities::TelemetryStateEntity>& update) const;
-
     ruvia::model_array<persistence::SnapshotRow> rows_;
 };
 

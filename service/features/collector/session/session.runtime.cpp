@@ -21,8 +21,8 @@
 
 namespace service::collector {
 
-SessionRuntime::SessionRuntime(ruvia::redis_executor redis, std::shared_ptr<const telemetry::Router> router, common::UuidV7State& uuidState, const common::WorkerIdentity& identity, const std::string& workerInstanceId, const std::string& group, const std::string& consumer, ruvia::worker_ref worker, DeadlineScheduler& scheduler, TcpTransport& tcp, TargetLeaseManager& targets)
-    : redis_(std::move(redis)), uuidState_(uuidState), identity_(identity), group_(group), worker_(std::move(worker)), lanes_(worker_), tcp_(tcp), targets_(targets), engine_(protocols()),
+SessionRuntime::SessionRuntime(ruvia::redis_executor redis, std::shared_ptr<const telemetry::Router> router, common::UuidV7State& uuidState, const common::WorkerIdentity& identity, const std::string& workerInstanceId, const std::string& group, const std::string& consumer, ruvia::worker_ref worker, DeadlineScheduler& scheduler, TcpTransport& tcp)
+    : redis_(std::move(redis)), uuidState_(uuidState), identity_(identity), group_(group), worker_(std::move(worker)), lanes_(worker_), tcp_(tcp), engine_(protocols()),
       routes_(redis_, uuidState_, identity_, workerInstanceId, connections_, [this](std::string_view id, std::string reason) {
           tcp_.close(id, std::move(reason));
       }),
@@ -264,8 +264,11 @@ auto SessionRuntime::consumeConnectionEvent(IngressQueue::ConnectionEvent event)
             }
             auto actions = engine_.connected(event.info);
             if (auto* session = dynamic_cast<mqtt::Session*>(engine_.session(connectionId))) {
-                mqtt::SessionOwner owner{ event.info.linkId, event.info.targetId, targets_.ownerToken(connectionId), session->brokerIdentity() };
-                auto fields = co_await mqtt::loadSession(redis_, std::move(owner));
+                // 已排队的连接事件可能晚于 EOF，不能再用旧连接打开日志。
+                if (!connections_.live(connectionId, event.info.sessionEpoch)) {
+                    co_return;
+                }
+                auto fields = co_await mqtt::loadSession(redis_, session->identity());
                 if (!connections_.live(connectionId, event.info.sessionEpoch)) {
                     co_return;
                 }
@@ -372,16 +375,14 @@ auto SessionRuntime::consumeIngress(IngressPacket packet) -> ruvia::task<void> {
 
 ruvia::task<bool> SessionRuntime::checkpointMqtt(const std::string& connectionId, std::uint64_t sessionEpoch) {
     auto* session = dynamic_cast<mqtt::Session*>(engine_.session(connectionId));
-    const auto* info = connections_.network(connectionId);
-    if (!session || !info || info->sessionEpoch != sessionEpoch) {
+    if (!session || !connections_.live(connectionId, sessionEpoch)) {
         co_return false;
     }
     if (!session->hasChanges()) {
         co_return true;
     }
-    mqtt::SessionOwner owner{ info->linkId, info->targetId, targets_.ownerToken(connectionId), session->brokerIdentity() };
     try {
-        co_await mqtt::commitSession(redis_, std::move(owner), session->takeChanges());
+        co_await mqtt::commitSession(redis_, session->identity(), session->takeChanges());
     } catch (...) {
         tcp_.close(connectionId, "mqtt_checkpoint_failed");
         throw;

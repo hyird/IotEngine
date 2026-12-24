@@ -1,9 +1,6 @@
 #pragma once
 
 #include <chrono>
-#include <map>
-#include <memory>
-#include <optional>
 #include <set>
 #include <string>
 
@@ -13,14 +10,13 @@
 #include <ruvia/task_group.h>
 
 #include "service/common/worker/identity.h"
-#include "service/features/collector/collector.types.h"
 
 namespace service::collector {
 
 class SessionRuntime;
 class TcpTransport;
 
-// 保留本 Worker 的期望配置和链路租约；实际启用的不可变快照只由协议引擎发布。
+// 各 Collector 读取本分片的配置；协议引擎持有唯一生效快照。
 class SnapshotManager final {
   public:
     using Clock = std::chrono::steady_clock;
@@ -32,9 +28,9 @@ class SnapshotManager final {
 
     void requestRecovery() noexcept { needsConfigSnapshot_ = true; }
 
-    [[nodiscard]] Clock::time_point nextDeadline() const noexcept;
-    ruvia::task<bool> poll(bool notified);
-    ruvia::task<void> onTimeout();
+    [[nodiscard]] Clock::time_point nextDeadline() const noexcept { return nextStateRefresh_; }
+
+    ruvia::task<void> refresh();
     void update(const std::string& linkId);
 
     void stop() noexcept { stopping_ = true; }
@@ -42,25 +38,17 @@ class SnapshotManager final {
     ruvia::task<void> erase();
 
   private:
-    ruvia::task<bool> refreshConfigState(bool readSnapshot);
-    ruvia::task<ownership::OwnedSnapshot> retainLinks(bool refresh);
+    ruvia::task<void> refreshConfigState();
     ruvia::task<void> renewWorkerState();
     ruvia::task<void> flushLinkStates(ruvia::lane_lease lease);
 
-    static constexpr auto kConfigRecoveryWindow = std::chrono::seconds(60);
     ruvia::redis_executor redis_;
     const common::WorkerIdentity& identity_;
     const std::string& workerInstanceId_;
     ruvia::task_group& scope_;
     SessionRuntime& sessions_;
     const TcpTransport& tcp_;
-    std::shared_ptr<const RuntimeSnapshot> desiredSnapshot_;
-    std::string desiredConfigVersion_;
     std::string loadedConfigVersion_;
-    std::string loadedSignature_;
-    std::map<std::string, ownership::LinkLease, std::less<>> linkLeases_;
-    std::optional<Clock::time_point> nextOwnershipRefresh_;
-    Clock::time_point nextConfigRecovery_{};
     Clock::time_point nextStateRefresh_{};
     std::set<std::string, std::less<>> dirtyLinkStates_;
     bool flushingLinkStates_ = false;

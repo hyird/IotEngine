@@ -341,9 +341,9 @@ class Session final : public ProtocolSession,
     [[nodiscard]] std::vector<ProtocolAction>
     consumeMulti(const ProtocolInput& input, const DeviceDefinition& device, ParsedFrame frame);
 
-    [[nodiscard]] ProtocolAction parsedAction(const ProtocolInput& input, const DeviceDefinition& device, const ParsedFrame& frame) const;
+    [[nodiscard]] ProtocolAction parsedAction(const ProtocolInput& input, const DeviceDefinition& device, const ParsedFrame& frame, std::int64_t sentAt) const;
 
-    [[nodiscard]] message::ReportPtr decodeValues(const DeviceDefinition& device, const ParsedFrame& frame) const;
+    [[nodiscard]] message::ReportPtr decodeValues(const DeviceDefinition& device, const ParsedFrame& frame, std::optional<std::int64_t> sampleAt) const;
 
     static std::string normalizeCode(std::string_view code) {
         return code.size() >= 10 ? std::string(code.substr(code.size() - 10))

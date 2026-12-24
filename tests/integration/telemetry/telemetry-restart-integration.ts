@@ -29,7 +29,7 @@ const counterPoint = crypto.randomUUID();
 const doubledPoint = crypto.randomUUID();
 const levelPoint = crypto.randomUUID();
 const rainPoint = crypto.randomUUID();
-// 强制结束后，采集目标的 Redis 租约最多 15 秒才释放；间隔须更长才能看出锚点是否保留。
+// 存储间隔覆盖整个重启过程，验证重连后的第一轮采集仍沿用原锚点。
 const kIntervalMs = 30000;
 const kOnlineMs = 30000;
 const kDerivedAgeMs = 5000;
@@ -194,7 +194,9 @@ async function report(...frames: Buffer[]) {
 }
 
 async function engineProcess() {
-    const pid = /fixture_pids "(\d+)"/.exec(await Bun.file(fixtureState).text())?.[1];
+    const pid = /^set\(fixture_pids (\d+)\)$/.exec(
+        (await Bun.file(fixtureState).text()).trim()
+    )?.[1];
     assert(pid, 'fixture did not record its engine process');
     return Number(pid);
 }
@@ -217,7 +219,7 @@ async function restart(signal: 'SIGKILL' | 'SIGTERM') {
         stderr: Bun.file(join(fixtureDirectory, `engine-${signal}.err`)),
     });
     child.unref();
-    await Bun.write(fixtureState, `set(fixture_pids "${child.pid}")\n`);
+    await Bun.write(fixtureState, `set(fixture_pids ${child.pid})\n`);
     await until(async () => {
         assert.equal(child.exitCode, null, 'iot-engine exited during restart');
         try {

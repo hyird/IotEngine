@@ -25,7 +25,6 @@
 #include "service/modules/link/link.internal.h"
 #include "service/modules/link/target/target.service.h"
 #include "service/modules/system/auth/auth.service.h"
-#include "service/modules/system/outbox/outbox.service.h"
 #include "service/utils/mqtt.h"
 
 namespace service::link {
@@ -170,7 +169,6 @@ ruvia::task<void> LinkService::create(service::middleware::RequestContext& c, co
             "link",
             id
         );
-        co_await service::system::OutboxService::enqueueConfigEvent(transaction, "link", "created", id, service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>()));
     });
 }
 
@@ -192,11 +190,7 @@ ruvia::task<void> LinkService::update(service::middleware::RequestContext& c, st
         const auto endpointChanged = entities::LinkEntity::column<"endpoint">().to_expr().is_distinct_from(ruvia::db_expr::value(config.endpointJson).cast(ruvia::db_data_type::jsonb));
         const auto statusChanged = entities::LinkEntity::column<"status">().to_expr().is_distinct_from(ruvia::db_expr::value(config.status));
         queryBuilder.and_where((nameChanged || endpointChanged) || statusChanged);
-        const auto updated = co_await queryBuilder.execute();
-        if (updated.affected_rows() == 0) {
-            co_return;
-        }
-        co_await service::system::OutboxService::enqueueConfigEvent(transaction, "link", "updated", config.id, service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>()));
+        (void)co_await queryBuilder.execute();
     });
 }
 
@@ -227,7 +221,6 @@ ruvia::task<void> LinkService::remove(service::middleware::RequestContext& c, st
             entities::LinkEntity::column<"id">() == id && entities::LinkEntity::column<"deleted_at">().is_null(),
             deletionChanges
         );
-        co_await service::system::OutboxService::enqueueConfigEvent(transaction, "link", "deleted", id, service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>()));
     });
 }
 

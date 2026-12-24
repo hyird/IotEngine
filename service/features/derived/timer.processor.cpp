@@ -1,7 +1,7 @@
 #include "service/features/derived/timer.processor.h"
 
 #include <array>
-#include <iterator>
+#include <span>
 #include <utility>
 
 #include <ruvia/db_pg_query.h>
@@ -94,13 +94,6 @@ std::vector<std::string> Deadlines::take(std::int64_t now, std::size_t limit) {
         timers_.erase(timers_.begin());
     }
     return result;
-}
-
-ruvia::task<std::vector<std::string>> overdue(ruvia::db_executor database, std::span<const std::string_view> ids, std::int64_t now) {
-    auto query = database.repository<StateRow>().query_builder();
-    query.select({ { "device_id", StateRow::column<"device_id">().to_expr().cast(Type::text) } }).where(StateRow::column<"device_id">().in(ids)).and_where(StateRow::column<"derived_due_ms">().to_expr() <= now);
-    auto rows = co_await query.get_scalars<std::string>();
-    co_return std::vector<std::string>(std::make_move_iterator(rows.begin()), std::make_move_iterator(rows.end()));
 }
 
 ruvia::task<std::set<std::string, std::less<>>> stillConfigured(ruvia::db_executor database, std::vector<const persistence::Trigger*> triggers) {

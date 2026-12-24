@@ -1,9 +1,15 @@
 import assert from 'node:assert/strict';
-import { apiBase, databaseUrl, redisUrl } from '../../fixtures/integration/architecture-fixture';
+import {
+    apiBase,
+    collectorInstanceId,
+    databaseUrl,
+    redisUrl,
+} from '../../fixtures/integration/architecture-fixture';
 import {
     ADMIN_USER_ID,
     ensureAuthSession,
     signAccessToken,
+    until,
 } from '../../fixtures/integration/integration-helpers-fixture';
 import {
     openSnapshotSubscription,
@@ -23,13 +29,12 @@ const acquisition = crypto.randomUUID();
 const packet = crypto.randomUUID();
 let link = '';
 const runtimeLink = crypto.randomUUID();
-const runtimeOwner = crypto.randomUUID();
 const runtimeTag = `link_runtime_${crypto.randomUUID()}`;
 const runtimeTargets = [crypto.randomUUID(), crypto.randomUUID()];
-const runtimeOwnerKey = `iot:v2:owner:link:${runtimeLink}`;
-const runtimeKeys = [0, 1].map(
-    (worker) => `iot:runtime:link:${runtimeLink}:worker:${runtimeOwner}:${worker}`
-);
+const instance = await collectorInstanceId(redis);
+const runtimePrefix = `iot:runtime:link:${runtimeLink}:worker:`;
+const runtimeKeys = [0, 1].map((worker) => `${runtimePrefix}${instance}:${worker}`);
+const retiredKey = `${runtimePrefix}${crypto.randomUUID()}:0`;
 const token = (userId) => signAccessToken(userId);
 async function send(method: string, path: string, data?: unknown, raw = false) {
     const headers = new Headers({ 'Content-Type': 'application/json', Accept: 'application/json' });
@@ -191,7 +196,6 @@ async function verifySubscriptionRaceAndRecovery() {
         if (!first && opening) first = await opening.catch(() => undefined);
         await first?.close();
         await second?.close();
-        await db`DELETE FROM outbox_event WHERE aggregate_id=${raceId}`;
         await db`DELETE FROM link WHERE id=${raceId}`;
     }
 }
@@ -256,14 +260,12 @@ async function verifyMqttClientIdentity() {
         await request('DELETE', url);
         await request('POST', '/v1/links', attempts[1 - winner]);
     } finally {
-        await db`DELETE FROM outbox_event WHERE aggregate_type='link' AND aggregate_id IN (SELECT id::text FROM link WHERE starts_with(name,${prefix}))`;
         await db`DELETE FROM sys_resource_grant WHERE resource_type='link' AND resource_id IN (SELECT id::text FROM link WHERE starts_with(name,${prefix}))`;
         await db`DELETE FROM link WHERE starts_with(name,${prefix})`;
     }
 }
 
 async function verifyRuntimeAggregation() {
-    await redis.send('SET', [runtimeOwnerKey, runtimeOwner, 'EX', '300']);
     const endpoint = {
         transport: 'tcp',
         mode: 'TCP Client',
@@ -283,10 +285,10 @@ async function verifyRuntimeAggregation() {
         error: '',
         last_activity_at_ms: time,
     });
-    const standby: State = {
-        state: 'reconnecting',
-        reason: 'target_owned',
-        error: '目标已由其他 Collector Worker 持有',
+    const connecting: State = {
+        state: 'connecting',
+        reason: '',
+        error: '',
         last_activity_at_ms: '0',
     };
     const failed: State = {
@@ -301,20 +303,20 @@ async function verifyRuntimeAggregation() {
         reason: 'invalid_address',
         error: '目标地址无效',
     };
-    async function worker(index: number, state: State, targets: State[], connections: number) {
+    async function worker(index: number, target: number, state: State) {
+        const online = state.state === 'connected';
         const fields: Record<string, string> = {
             state: state.state,
             state_reason: state.reason,
             error: state.error,
-            connection_count: String(connections),
-            remote_endpoints: connections ? `127.0.0.1:${1883 + index}` : '',
+            connection_count: online ? '1' : '0',
+            remote_endpoints: online ? `127.0.0.1:${1883 + target}` : '',
             last_activity_at_ms: state.last_activity_at_ms,
             updated_at_ms: String(Date.now()),
         };
-        for (const [position, target] of targets.entries()) {
-            for (const [name, value] of Object.entries(target))
-                fields[`target:${runtimeTargets[position]}:${name}`] = value;
-        }
+        for (const [name, value] of Object.entries(state))
+            fields[`target:${runtimeTargets[target]}:${name}`] = value;
+        await redis.send('DEL', [runtimeKeys[index]]);
         await redis.send('HSET', [runtimeKeys[index], ...Object.entries(fields).flat()]);
     }
     async function detail() {
@@ -333,14 +335,33 @@ async function verifyRuntimeAggregation() {
         assert.equal(Date.parse(item.endpoint.targets[0].runtime.lastActivityAt), 1000);
         assert.equal(Date.parse(item.endpoint.targets[1].runtime.lastActivityAt), 5000);
     }
-    await worker(0, connected('1234'), [connected('1234'), standby], 1);
-    await worker(1, standby, [standby, connected('5678')], 1);
+    // 等两个 Collector 都应用禁用链路，避免初始 stopped 快照覆盖下面注入的运行状态。
+    await until(async () => {
+        const applied = await Promise.all(
+            runtimeKeys.map(async (_, index) => {
+                const version = await redis.send('HGET', [
+                    `iot:runtime:collector:${instance}:${index}`,
+                    'version',
+                ]);
+                return (
+                    (await redis.send('HGET', [
+                        `iot:config:runtime:${version}:link:${runtimeLink}`,
+                        'name',
+                    ])) === runtimeTag
+                );
+            })
+        );
+        return applied.every(Boolean) && Number(await redis.send('EXISTS', runtimeKeys)) > 0;
+    }, 'Collectors did not apply the disabled link');
+    await redis.send('HSET', [retiredKey, 'state', 'connected', 'connection_count', '99']);
+    await worker(0, 0, connected('1234'));
+    await worker(1, 1, connected('5678'));
     healthy(await detail());
     const stream = await subscribe(`/v1/links/events?keyword=${runtimeTag}`);
     healthy((await snapshot(stream)).list[0]);
     // 换到另一 Worker 后仍取同一目标的完整有效状态，不能依赖 Redis 扫描顺序。
-    await worker(0, standby, [standby, connected('5678')], 1);
-    await worker(1, connected('1234'), [connected('1234'), standby], 1);
+    await worker(0, 1, connected('5678'));
+    await worker(1, 0, connected('1234'));
     healthy(await detail());
     async function changed() {
         const next = delta(stream);
@@ -351,8 +372,8 @@ async function verifyRuntimeAggregation() {
         assert.equal(upsert[0].id, runtimeLink);
         return upsert[0];
     }
-    await worker(0, standby, [standby, standby], 0);
-    await worker(1, failed, [failed, fatal], 0);
+    await worker(0, 1, fatal);
+    await worker(1, 0, failed);
     const disconnected = await changed();
     assert.equal(disconnected.runtime.state, 'reconnecting');
     assert.equal(disconnected.runtime.reason, 'connection_refused');
@@ -361,7 +382,8 @@ async function verifyRuntimeAggregation() {
     assert.equal(disconnected.endpoint.targets[0].runtime.reason, 'connection_refused');
     assert.equal(disconnected.endpoint.targets[1].runtime.state, 'error');
     assert.equal(disconnected.endpoint.targets[1].runtime.error, '目标地址无效');
-    await redis.send('DEL', [runtimeKeys[1]]);
+    await worker(0, 1, connecting);
+    await worker(1, 0, connecting);
     const waiting = await changed();
     for (const state of [
         waiting.runtime,
@@ -371,14 +393,13 @@ async function verifyRuntimeAggregation() {
         assert.equal(state.reason, '');
         assert.equal(state.error, '');
     }
-    await redis.send('DEL', [runtimeOwnerKey]);
+    await redis.send('DEL', runtimeKeys);
     const stopped = await changed();
     assert.equal(stopped.runtime.state, 'stopped');
     assert.equal(stopped.runtime.clientCount, 0);
     assert(stopped.endpoint.targets.every((target: any) => target.runtime.state === 'stopped'));
-    await redis.send('SET', [runtimeOwnerKey, runtimeOwner, 'EX', '300']);
-    await worker(0, connected('1234'), [connected('1234'), standby], 1);
-    await worker(1, standby, [standby, connected('5678')], 1);
+    await worker(0, 0, connected('1234'));
+    await worker(1, 1, connected('5678'));
     healthy(await changed());
     // Another link's change is not visible on this filtered page.
     await change('link', crypto.randomUUID());
@@ -454,12 +475,6 @@ try {
     assert.equal(detail.created_by, admin);
     assert.equal(detail.endpoint.port, 59888);
     assert.equal(detail.endpoint.mode, 'TCP Server');
-    assert.equal(
-        (
-            await db`SELECT count(*)::int AS n FROM outbox_event WHERE aggregate_type='link' AND aggregate_id=${link} AND action='created'`
-        )[0].n,
-        1
-    );
     assert((await request('GET', '/v1/links/enums')).protocols.includes('Modbus'));
     await request('PUT', `/v1/links/${link}`, {}, 10001);
     await request('PUT', `/v1/links/${link}`, { ...configuration, name: '' }, 15002);
@@ -553,11 +568,10 @@ try {
     assert.equal((await request('GET', `/v1/links?keyword=${tag}`)).total, 0);
     assert.equal((await fetch(apiBase + '/v1/links')).status, 401);
     console.log(
-        'PASS link HTTP/SSE: multi-worker target aggregation, failure/recovery, CRUD, typed update validation, committed outbox, debug push and original owner checks'
+        'PASS link HTTP/SSE: multi-worker target aggregation, failure/recovery, CRUD, typed update validation, debug push and original owner checks'
     );
 } finally {
-    await redis.send('DEL', [runtimeOwnerKey, ...runtimeKeys]);
-    await db`DELETE FROM outbox_event WHERE aggregate_id=${runtimeLink}`;
+    await redis.send('DEL', [retiredKey, ...runtimeKeys]);
     await db`DELETE FROM link WHERE id=${runtimeLink}`;
     await redis.send('DEL', [
         `iot:debug:v4:link:${link}`,
@@ -565,10 +579,7 @@ try {
         `iot:debug:v4:acquisition:${acquisition}:packets`,
         `iot:debug:v4:packet:${packet}`,
     ]);
-    if (link) {
-        await db`DELETE FROM outbox_event WHERE aggregate_id=${link}`;
-        await db`DELETE FROM link WHERE id=${link}`;
-    }
+    if (link) await db`DELETE FROM link WHERE id=${link}`;
     await db`DELETE FROM sys_resource_grant WHERE subject_type='user' AND subject_id=${other}`;
     await db`DELETE FROM sys_user_role WHERE user_id=${other}`;
     await db`DELETE FROM sys_role WHERE id=${role}`;

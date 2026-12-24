@@ -84,7 +84,7 @@ class HistoryBatch final {
 
     [[nodiscard]] std::size_t size() const noexcept { return count_; }
 
-    [[nodiscard]] bool hasSharedPackets() const noexcept { return !packets_.empty(); }
+    [[nodiscard]] bool hasNewLayouts() const noexcept { return !newLayouts_.empty(); }
 
     // 新帧直接插入；重投时按历史主键保留首次写入的内容。
     void append(const ruvia::db_executor& database, ruvia::db_pipeline& pipeline, bool replay);

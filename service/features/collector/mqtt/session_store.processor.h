@@ -1,7 +1,5 @@
 #pragma once
 
-#include <string>
-
 #include <ruvia/redis_executor.h>
 #include <ruvia/task.h>
 
@@ -9,11 +7,8 @@
 
 namespace service::collector::mqtt {
 
-struct SessionOwner {
-    std::string linkId, targetId, token, brokerIdentity;
-};
-
-ruvia::task<SessionFields> loadSession(const ruvia::redis_executor& redis, SessionOwner owner);
-ruvia::task<void> commitSession(const ruvia::redis_executor& redis, SessionOwner owner, SessionChanges changes);
+// 建连时读取日志并记录本次连接，之后的写入只接受这条连接。
+ruvia::task<SessionFields> loadSession(const ruvia::redis_executor& redis, SessionIdentity identity);
+ruvia::task<void> commitSession(const ruvia::redis_executor& redis, SessionIdentity identity, SessionChanges changes);
 
 } // namespace service::collector::mqtt

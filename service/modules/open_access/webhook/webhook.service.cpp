@@ -22,7 +22,6 @@
 #include "service/modules/open_access/open_access.tables.entity.h"
 #include "service/modules/open_access/query/page.internal.h"
 #include "service/modules/system/auth/auth.service.h"
-#include "service/modules/system/outbox/outbox.service.h"
 #include "service/utils/text.h"
 
 namespace service::open_access {
@@ -132,7 +131,6 @@ ruvia::task<CreatedWebhook> WebhookService::create(service::middleware::RequestC
             "open_webhook",
             id
         );
-        co_await service::system::OutboxService::enqueueConfigEvent(transaction, "webhook", "created", id, service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>()));
     });
     CreatedWebhook result;
     result.set<"id">(id).set<"accessKeyId">(accessKeyId).set<"name">(name).set<"url">(url).set<"status">(status).set<"timeoutSeconds">(timeout).set<"skipTlsVerify">(skipTlsVerify).set<"headers">(std::move(headerValues)).set<"eventTypes">(std::move(eventValues)).set<"hasSecret">(secret.has_value());
@@ -163,26 +161,23 @@ ruvia::task<void> WebhookService::update(service::middleware::RequestContext& c,
     const auto encryptedSecret = secret
         ? service::common::encryptPersistedSecret(service::common::masterSecretKey(c), "open_delivery_target:webhook:secret:" + std::string(id), *secret)
         : std::string{};
-    co_await db(c).in_transaction([&](ruvia::db_transaction& transaction) -> ruvia::task<void> {
-        auto updateBuilder = transaction.repository<entities::OpenDeliveryTargetEntity>().update_builder();
-        updateBuilder.set(entities::OpenDeliveryTargetEntity::column<"access_key_id">().set(sql::uuid(accessKeyId)))
-            .set(entities::OpenDeliveryTargetEntity::column<"name">().set(name))
-            .set(entities::OpenDeliveryTargetEntity::column<"url">().set(url))
-            .set(entities::OpenDeliveryTargetEntity::column<"status">().set(status))
-            .set(entities::OpenDeliveryTargetEntity::column<"timeout_seconds">().set(timeout))
-            .set(entities::OpenDeliveryTargetEntity::column<"skip_tls_verify">().set(skipTlsVerify))
-            .set(entities::OpenDeliveryTargetEntity::column<"headers">().set(ruvia::db_expr::value(headers).cast(ruvia::db_data_type::jsonb)))
-            .set(entities::OpenDeliveryTargetEntity::column<"event_types">().set(ruvia::db_expr::value(eventJson).cast(ruvia::db_data_type::jsonb)))
-            .set(entities::OpenDeliveryTargetEntity::column<"updated_at">().set_now())
-            .where(activeTarget("webhook", id) && (entities::OpenDeliveryTargetEntity::column<"access_key_id">().to_expr() == sql::uuid(existing.accessKeyId)));
-        if (secretProvided) {
-            updateBuilder.set(entities::OpenDeliveryTargetEntity::column<"secret">().set_null_if_empty(encryptedSecret));
-        }
-        if ((co_await updateBuilder.execute()).affected_rows() == 0) {
-            service::common::fail(kNotFoundErrorCode, "Webhook 不存在", 404);
-        }
-        co_await service::system::OutboxService::enqueueConfigEvent(transaction, "webhook", "updated", id, service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>()));
-    });
+    auto updateBuilder = db(c).repository<entities::OpenDeliveryTargetEntity>().update_builder();
+    updateBuilder.set(entities::OpenDeliveryTargetEntity::column<"access_key_id">().set(sql::uuid(accessKeyId)))
+        .set(entities::OpenDeliveryTargetEntity::column<"name">().set(name))
+        .set(entities::OpenDeliveryTargetEntity::column<"url">().set(url))
+        .set(entities::OpenDeliveryTargetEntity::column<"status">().set(status))
+        .set(entities::OpenDeliveryTargetEntity::column<"timeout_seconds">().set(timeout))
+        .set(entities::OpenDeliveryTargetEntity::column<"skip_tls_verify">().set(skipTlsVerify))
+        .set(entities::OpenDeliveryTargetEntity::column<"headers">().set(ruvia::db_expr::value(headers).cast(ruvia::db_data_type::jsonb)))
+        .set(entities::OpenDeliveryTargetEntity::column<"event_types">().set(ruvia::db_expr::value(eventJson).cast(ruvia::db_data_type::jsonb)))
+        .set(entities::OpenDeliveryTargetEntity::column<"updated_at">().set_now())
+        .where(activeTarget("webhook", id) && (entities::OpenDeliveryTargetEntity::column<"access_key_id">().to_expr() == sql::uuid(existing.accessKeyId)));
+    if (secretProvided) {
+        updateBuilder.set(entities::OpenDeliveryTargetEntity::column<"secret">().set_null_if_empty(encryptedSecret));
+    }
+    if ((co_await updateBuilder.execute()).affected_rows() == 0) {
+        service::common::fail(kNotFoundErrorCode, "Webhook 不存在", 404);
+    }
 }
 
 ruvia::task<void> WebhookService::remove(service::middleware::RequestContext& c, std::string_view id) {

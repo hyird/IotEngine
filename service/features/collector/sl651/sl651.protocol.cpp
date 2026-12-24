@@ -313,15 +313,15 @@ auto Session::confirmation(const ParsedFrame& frame, std::uint8_t ending, std::u
 }
 
 auto Session::appendReportActions(std::vector<ProtocolAction>& actions, const ProtocolInput& input, const DeviceDefinition& device, const ParsedFrame& frame) -> void {
-    if (frame.body.size() < 8 || detail::readBe16(frame.body, 0) == 0 ||
-        !detail::reportTimeMilliseconds(frame.body, device.timezone)) {
+    const auto sentAt = detail::reportTimeMilliseconds(frame.body, device.timezone);
+    if (!sentAt || detail::readBe16(frame.body, 0) == 0) {
         return;
     }
     if (unpublishedReports_.size() >= 1024) {
         actions.push_back({ .kind = ProtocolActionKind::Close, .connectionId = connectionId_, .reason = "sl651_publication_backlog" });
         return;
     }
-    auto action = parsedAction(input, device, frame);
+    auto action = parsedAction(input, device, frame, *sentAt);
     action.publicationToken = nextPublicationToken_++;
     auto& recent = recentResponses_[frame.deviceCode];
     const auto replay = std::ranges::find(recent, action.parsed.acquisitionId, &RecentResponse::acquisitionId);
@@ -722,7 +722,7 @@ auto Session::consumeMulti(const ProtocolInput& input, const DeviceDefinition& d
     return actions;
 }
 
-auto Session::parsedAction(const ProtocolInput& input, const DeviceDefinition& device, const ParsedFrame& frame) const -> ProtocolAction {
+auto Session::parsedAction(const ProtocolInput& input, const DeviceDefinition& device, const ParsedFrame& frame, std::int64_t sentAt) const -> ProtocolAction {
     message::ParsedDeviceMessage message;
     // 分片调试轮次从首个到达的分片开始，历史身份则取完整正文，与分片顺序无关。
     message.acquisitionId = frame.totalPackets ? reportAcquisition(device, frame) : frame.acquisitionId;
@@ -734,15 +734,17 @@ auto Session::parsedAction(const ProtocolInput& input, const DeviceDefinition& d
     message.protocol = "SL651";
     message.connectionId = connectionId_;
     message.occurredAtMs = input.receivedAtMs;
-    message.observedAtMs = detail::observationTimeMilliseconds(frame.body, frame.functionCode, device.timezone)
-                               .value_or(detail::reportTimeMilliseconds(frame.body, device.timezone).value_or(input.receivedAtMs));
+    const auto observedAt = detail::observationTimeMilliseconds(frame.body, frame.functionCode, device.timezone);
+    message.observedAtMs = observedAt.value_or(sentAt);
     message.storagePolicy = device.storagePolicy;
     message.storageIntervalSeconds = device.storageIntervalSeconds;
     message.onlineWindowMs = std::clamp<std::int64_t>(device.onlineTimeout, 1, 86400) * 1000;
     message.source = "push";
     message.rawPayloads = frame.rawFrames;
     message.rawPacketIds = frame.rawPacketIds;
-    message.report = decodeValues(device, frame);
+    // F0F0 只精确到分钟。同分钟发报可给窗口提供秒数，补报不能用新的发报时间刷新旧观测。
+    const auto sampleAt = observedAt && sentAt >= *observedAt && sentAt < *observedAt + 60000 ? std::optional{ sentAt } : std::nullopt;
+    message.report = decodeValues(device, frame, sampleAt);
     return { .kind = ProtocolActionKind::PublishParsed,
              .connectionId = connectionId_,
              .deviceId = device.id,
@@ -751,7 +753,7 @@ auto Session::parsedAction(const ProtocolInput& input, const DeviceDefinition& d
              .acquisitionId = frame.totalPackets ? frame.acquisitionId : std::string{} };
 }
 
-auto Session::decodeValues(const DeviceDefinition& device, const ParsedFrame& frame) const -> message::ReportPtr {
+auto Session::decodeValues(const DeviceDefinition& device, const ParsedFrame& frame, std::optional<std::int64_t> sampleAt) const -> message::ReportPtr {
     const auto functionCode = detail::hexByte(frame.functionCode);
     const auto downFunction =
         std::any_of(device.elements.begin(), device.elements.end(), [&](const auto& element) {
@@ -850,11 +852,14 @@ auto Session::decodeValues(const DeviceDefinition& device, const ParsedFrame& fr
                 continue;
             }
         }
-        values.insert_or_assign(element.id)
-            .set<"name">(element.name)
+        auto& point = values.insert_or_assign(element.id);
+        point.set<"name">(element.name)
             .set<"value">(message::stringToken(detail::elementValue(std::span<const std::uint8_t>(frame.body).subspan(valueOffset, length), element)))
             .set<"unit">(element.unit)
             .set<"type">(element.encoding);
+        if (sampleAt) {
+            point.set<"sample_time_ms">(*sampleAt);
+        }
     }
     return report;
 }

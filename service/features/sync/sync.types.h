@@ -134,10 +134,7 @@ class SourceQueue final {
 
     [[nodiscard]] bool pending() const noexcept { return latest_.has_value(); }
 
-    void forget() noexcept {
-        synced_.reset();
-        forgotten_ = true;
-    }
+    void forget() noexcept { synced_.reset(); }
 
     void compare(SourceValue source, const std::string& frameId, double deadband) {
         if (changedBeyondDeadband(synced_, source, deadband)) {
@@ -149,7 +146,6 @@ class SourceQueue final {
 
     [[nodiscard]] Candidate take() {
         synced_.reset();
-        forgotten_ = false;
         auto value = std::move(*latest_);
         latest_.reset();
         return value;
@@ -162,10 +158,6 @@ class SourceQueue final {
     }
 
     void confirm(std::string synced, double deadband) {
-        // 下发期间设备已重新认领，不能用之前的结果恢复预筛基线。
-        if (forgotten_) {
-            return;
-        }
         synced_ = std::move(synced);
         if (latest_ && !changedBeyondDeadband(synced_, latest_->source, deadband)) {
             latest_.reset();
@@ -175,7 +167,6 @@ class SourceQueue final {
   private:
     std::optional<std::string> synced_;
     std::optional<Candidate> latest_;
-    bool forgotten_{};
 };
 
 // 规则公式：可解析且唯一变量为 x。

@@ -1,16 +1,17 @@
 #include "service/features/configuration/configuration.runtime.h"
 
-#include "service/common/configuration/configuration.message.h"
-#include "service/common/live/live.port.h"
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <exception>
+#include <optional>
+
+#include <ruvia/redis_executor.h>
+#include <ruvia/worker_timer.h>
+
 #include "service/common/messaging/envelope.h"
-#include "service/common/messaging/stream.h"
-#include "service/common/types/timestamp.h"
 #include "service/features/configuration/configuration.processor.h"
 #include "service/infra/logging/log.h"
-#include "service/infra/redis/consumer_notifications.h"
-#include "service/infra/redis/streams.h"
-#include "service/infra/worker/task_group.h"
-#include "service/infra/worker/wake.h"
 
 namespace service::configuration {
 
@@ -21,66 +22,61 @@ void ConfigReconciliationRuntime::start(const infra::WorkerLaunch& launch) {
 }
 
 ruvia::task<void> ConfigReconciliationRuntime::run(ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop) {
-    const auto& identity = context.worker_state<std::optional<common::WorkerIdentity>>().value();
-    const auto redis = ruvia::redis(context).with_options({ .stop_token_ = stop });
-    const std::vector<std::string> streams{ message::configuration::runtimeChangesStream() };
-    co_await infra::redis::ensureGroup(redis, streams.front(), kGroup);
-    const auto& hub = context.worker_state<std::shared_ptr<service::common::LivePort>>();
-    co_await service::infra::withConsumerNotifications(redis, identity.channels, context.worker(), hub, streams, kGroup, stop, [&](service::infra::WakeLatch& notifications) -> ruvia::task<void> {
-        auto cleanupAt = co_await ConfigurationProcessor::retireSnapshots(context);
-        ready.markReady();
-        const auto consumer = identity.instanceId + ":service-" + std::to_string(identity.index);
-        bool recovering = true;
-        while (!stop.stop_requested()) {
-            bool failed = false;
+    using namespace std::chrono_literals;
+    // LISTEN 已就绪；读取期间发生的提交会再置位，不必轮询。
+    requested_ = false;
+    co_await ConfigurationProcessor::project(context, false);
+    const auto cache = ruvia::redis(context).with_options({ .stop_token_ = stop });
+    infra::WakeLatch wake(context.worker());
+
+    struct Detach final {
+        infra::WakeLatch*& slot;
+
+        ~Detach() { slot = nullptr; }
+    } detach{ wake_ };
+
+    wake_ = &wake;
+    std::optional<std::int64_t> cleanupAt = 0;
+    ready.markReady();
+    while (!stop.stop_requested()) {
+        bool retry = false;
+        if (requested_) {
+            if (co_await ruvia::sleep_for(context.worker(), 25ms, stop) != ruvia::sleep_status::elapsed) {
+                break;
+            }
+            // 查询开始前合并；投影或发布期间到达的变更留给下一轮。
+            requested_ = false;
             try {
-                if (cleanupAt && message::utcNowMilliseconds() >= *cleanupAt) {
-                    cleanupAt = co_await ConfigurationProcessor::retireSnapshots(context);
-                }
-                const auto wakeAt = cleanupAt
-                    ? std::optional(ruvia::deadline_after(std::chrono::milliseconds(*cleanupAt - message::utcNowMilliseconds())))
-                    : std::nullopt;
-                const auto replaying = recovering;
-                auto batches = co_await infra::redis::consumeGroup(redis, identity.channels, streams, kGroup, consumer, recovering, notifications, stop, wakeAt, kBatchSize);
-                if (batches.empty()) {
-                    continue;
-                }
-                if (!replaying) {
-                    (void)co_await ruvia::sleep_for(context.worker(), kCoalesceWindow, stop);
-                }
-                std::size_t messageCount = 0;
-                for (const auto& batch : batches) {
-                    messageCount += batch.messages.size();
-                }
-                while (!replaying && messageCount < kCoalesceLimit && !stop.stop_requested()) {
-                    auto next = co_await infra::redis::consumeGroup(redis, identity.channels, streams, kGroup, consumer, recovering, notifications, stop, std::chrono::steady_clock::now(), std::min(kBatchSize, kCoalesceLimit - messageCount), std::chrono::minutes(1), true);
-                    if (next.empty()) {
-                        break;
-                    }
-                    for (auto& batch : next) {
-                        messageCount += batch.messages.size();
-                        batches.push_back(std::move(batch));
-                    }
-                }
-                if (co_await ConfigurationProcessor::applyRuntimeChanges(context, batches)) {
-                    cleanupAt = co_await ConfigurationProcessor::retireSnapshots(context);
-                }
-                for (const auto& batch : batches) {
-                    co_await infra::redis::acknowledgeAndDeleteMany(redis, identity.channels, batch.stream, kGroup, batch.messages);
-                }
+                co_await ConfigurationProcessor::project(context, true);
             } catch (const std::exception& error) {
+                requested_ = true;
                 if (stop.stop_requested()) {
                     break;
                 }
                 LOG_ERROR << "runtime reconciliation failed: " << error.what();
-                recovering = true;
-                failed = true;
+                retry = true;
             }
-            if (failed) {
-                (void)co_await ruvia::sleep_for(context.worker(), std::chrono::milliseconds(250), stop);
+            // 失败的候选也可能已经写入部分键。
+            cleanupAt = 0;
+        }
+        try {
+            cleanupAt = co_await ConfigurationProcessor::cleanup(cache, cleanupAt);
+        } catch (const std::exception& error) {
+            if (stop.stop_requested()) {
+                break;
+            }
+            LOG_ERROR << "runtime snapshot cleanup failed: " << error.what();
+            retry = true;
+        }
+        if (retry) {
+            (void)co_await ruvia::sleep_for(context.worker(), 250ms, stop);
+        } else if (!requested_) {
+            const auto timeout = cleanupAt ? std::optional(std::chrono::milliseconds(*cleanupAt - message::utcNowMilliseconds())) : std::nullopt;
+            if (!timeout || *timeout > 0ms) {
+                (void)co_await wake.wait({ .timeout_ = timeout, .stop_token_ = stop });
             }
         }
-    });
+    }
 }
 
 } // namespace service::configuration

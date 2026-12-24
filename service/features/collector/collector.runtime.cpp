@@ -1,14 +1,14 @@
 #include "service/features/collector/collector.runtime.h"
 
 #include <cstdint>
-#include <functional>
+#include <stdexcept>
 #include <utility>
 
 #include <ruvia/asio_bridge.h>
 #include <ruvia/operation_options.h>
 #include <ruvia/timeout_duration.h>
 
-#include "service/common/messaging/envelope.h"
+#include "service/common/live/live.message.h"
 #include "service/infra/redis/streams.h"
 #include "service/infra/worker/uuid_v7.h"
 
@@ -16,7 +16,6 @@ namespace service::collector {
 
 CollectorWorker::CollectorWorker(ruvia::event_loop_ref loop, std::unique_ptr<ruvia::redis_client> redisClient, common::WorkerIdentity identity, std::shared_ptr<service::common::LivePort> hub, std::shared_ptr<const telemetry::Router> router)
     : identity_(std::move(identity)), workerInstanceId_(service::infra::nextUuidV7(uuidState_)), consumer_("collector-" + std::to_string(identity_.index)),
-      config_{ message::configStream(identity_.index, identity_.instanceId) },
       control_{ message::controlStream(identity_.index, identity_.instanceId) },
       high_{ message::commandStream(identity_.index, true, identity_.instanceId) },
       normal_{ message::commandStream(identity_.index, false, identity_.instanceId) },
@@ -33,17 +32,8 @@ CollectorWorker::CollectorWorker(ruvia::event_loop_ref loop, std::unique_ptr<ruv
            },
            [this](const std::string& linkId) {
                snapshots_.update(linkId);
-           },
-           [this](std::string link, std::string target, std::string id, std::function<void(bool)> completed) {
-               targets_.request({ std::move(link), std::move(target) }, std::move(id), std::move(completed));
-           },
-           [this](std::string link, std::string target, std::string id) {
-               targets_.release({ std::move(link), std::move(target) }, std::move(id));
            }),
-      targets_(redis_, identity_, scheduler_, scope_, [this](const ClientTargetKey& target, std::string_view id, std::string reason) {
-          tcp_.revokeTarget(target, id, std::move(reason));
-      }),
-      sessions_(redis_, std::move(router), uuidState_, identity_, workerInstanceId_, group_, consumer_, workerHandle_, scheduler_, tcp_, targets_), snapshots_(redis_, identity_, workerInstanceId_, scope_, sessions_, tcp_) {}
+      sessions_(redis_, std::move(router), uuidState_, identity_, workerInstanceId_, group_, consumer_, workerHandle_, scheduler_, tcp_), snapshots_(redis_, identity_, workerInstanceId_, scope_, sessions_, tcp_) {}
 
 CollectorWorker::~CollectorWorker() {
     if (!stopping_) {
@@ -52,24 +42,32 @@ CollectorWorker::~CollectorWorker() {
 }
 
 ruvia::task<void> CollectorWorker::initialize() {
-    for (const auto* input : { &config_, &high_, &normal_, &control_ }) {
+    auto configChannel = message::live::channel(identity_.channels, message::live::topic::kRuntimeConfig);
+    std::vector<std::string> channels;
+    channels.reserve(4);
+    channels.push_back(configChannel);
+    for (const auto* input : { &high_, &normal_, &control_ }) {
         co_await infra::redis::ensureGroup(redis_, input->stream, group_);
+        channels.emplace_back(message::consumer::inputChannel(identity_.channels, input->stream));
     }
-    if (hub_) {
-        std::vector<std::string> channels;
-        channels.reserve(4);
-        for (const auto* input : { &config_, &control_, &high_, &normal_ }) {
-            channels.emplace_back(message::consumer::inputChannel(identity_.channels, input->stream));
-        }
-        workWatcher_ = hub_->watch(std::move(channels), [this](std::string_view, std::string_view) {
+    workWatcher_ = hub_->watch(
+        std::move(channels),
+        [this, configChannel = std::move(configChannel)](std::string_view channel, std::string_view) {
+            if (channel == configChannel) {
+                snapshots_.requestRecovery();
+            }
             workWake_.notify();
         },
-                                   [this](bool ready) {
-                                       if (ready) {
-                                           recoverInputs();
-                                           workWake_.notify();
-                                       }
-                                   });
+        [this](bool ready) {
+            if (ready) {
+                recoverInputs();
+                snapshots_.requestRecovery();
+                workWake_.notify();
+            }
+        }
+    );
+    if (!workWatcher_->confirmed()) {
+        throw std::runtime_error("Collector subscriptions not confirmed at startup");
     }
     co_await snapshots_.initialize();
     scheduleTick();
@@ -81,7 +79,6 @@ void CollectorWorker::stop() noexcept {
     scheduler_.cancel(tickToken_);
     snapshots_.stop();
     workWake_.close();
-    targets_.stop();
     tcp_.stop();
     sessions_.stop();
 }
@@ -104,7 +101,6 @@ ruvia::task<void> CollectorWorker::shutdown() {
         logShutdownFailure("task_group");
     }
     co_await sessions_.releaseRoutes();
-    co_await targets_.releaseAll();
     try {
         co_await snapshots_.erase();
     } catch (...) {
@@ -114,7 +110,7 @@ ruvia::task<void> CollectorWorker::shutdown() {
 }
 
 void CollectorWorker::recoverInputs() noexcept {
-    for (auto* input : { &config_, &control_, &high_, &normal_ }) {
+    for (auto* input : { &control_, &high_, &normal_ }) {
         input->recovering = true;
     }
 }
@@ -143,8 +139,8 @@ auto CollectorWorker::recoverClaimedMessages(std::string_view error) -> void {
 
 auto CollectorWorker::tick() -> ruvia::task<void> {
     try {
-        bool handled = co_await consumeConfig();
-        handled = co_await consumeControl() || handled;
+        co_await snapshots_.refresh();
+        bool handled = co_await consumeControl();
         handled = co_await consumeCommand(true) || handled;
         handled = co_await consumeCommand(false) || handled;
         if (stopping_) {
@@ -165,15 +161,6 @@ auto CollectorWorker::tick() -> ruvia::task<void> {
     } catch (...) {
         recoverClaimedMessages("unknown_collector_exception");
     }
-}
-
-ruvia::task<bool> CollectorWorker::consumeConfig() {
-    const auto messages = co_await readAvailable(config_, 16);
-    const bool changed = co_await snapshots_.poll(!messages.empty());
-    for (const auto& message : messages) {
-        co_await infra::redis::acknowledgeAndDelete(redis_, identity_.channels, config_.stream, group_, message.id);
-    }
-    co_return changed || !messages.empty();
 }
 
 ruvia::task<bool> CollectorWorker::consumeCommand(bool high) {
@@ -214,7 +201,7 @@ auto CollectorWorker::waitForWork() -> ruvia::task<void> {
                 scheduleTick();
                 co_return;
             }
-            co_await snapshots_.onTimeout();
+            co_await snapshots_.refresh();
         }
     } catch (const std::exception& error) {
         if (!stopping_) {

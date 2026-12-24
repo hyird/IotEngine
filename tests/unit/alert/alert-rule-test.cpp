@@ -71,6 +71,13 @@ void requireLocalConditions() {
     const Conditions precise(R"([{"type":"threshold","elementKey":"counter","operator":">","value":9007199254740992}])", true);
     require(precise.evaluate({ { "counter", "9007199254740993" } }, {}, 0, 0).matched, "integer threshold rounded to binary64");
     require(!precise.evaluate({ { "counter", "not numeric" } }, {}, 0, 0).matched, "bad input became numeric");
+    const Conditions equal(R"([{"type":"threshold","elementKey":"reading","operator":"==","value":8}])", true);
+    require(equal.evaluate({ { "reading", "00000008" } }, {}, 0, 0).matched && equal.evaluate({ { "reading", "8.00" } }, {}, 0, 0).matched, "fixed-width or fixed-scale decimal missed its threshold");
+    require(!equal.evaluate({ { "reading", "8.00000000000000001" } }, {}, 0, 0).matched, "numeric equality rounded over a threshold");
+    const Conditions unequal(R"([{"type":"threshold","elementKey":"reading","operator":"!=","value":9007199254740993}])", true);
+    require(!unequal.evaluate({ { "reading", "9007199254740993.0" } }, {}, 0, 0).matched && unequal.evaluate({ { "reading", "9007199254740992" } }, {}, 0, 0).matched, "numeric inequality lost precision");
+    const Conditions label(R"([{"type":"threshold","elementKey":"code","operator":"==","value":"008"}])", true);
+    require(!label.evaluate({ { "code", "8" } }, {}, 0, 0).matched && label.evaluate({ { "code", "008" } }, {}, 0, 0).matched, "a text identifier lost its leading zeros");
     const Conditions bit(R"([{"type":"threshold","elementKey":"mask","operator":"==","value":"1","bitIndex":62}])", true);
     require(bit.evaluate({ { "mask", "4611686018427387904" } }, {}, 0, 0).matched, "high bit lost");
     require(!bit.evaluate({ { "mask", "9223372036854775808" } }, {}, 0, 0).matched, "out-of-range integer accepted");

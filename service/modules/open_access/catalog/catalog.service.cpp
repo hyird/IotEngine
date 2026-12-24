@@ -5,12 +5,9 @@
 
 #include "service/common/database/expression.h"
 #include "service/common/http/http.h"
-#include "service/common/types/uuid.h"
-#include "service/infra/worker/uuid_v7.h"
 #include "service/modules/open_access/catalog/catalog.internal.h"
 #include "service/modules/open_access/open_access.error.h"
 #include "service/modules/open_access/open_access.tables.entity.h"
-#include "service/modules/system/outbox/outbox.service.h"
 #include "service/utils/text.h"
 
 namespace service::open_access {
@@ -62,14 +59,11 @@ ruvia::task<void> ensureTargetNameAvailable(service::middleware::RequestContext&
 
 ruvia::task<void> removeTarget(service::middleware::RequestContext& c, std::string_view kind, std::string_view id, std::string_view accessKeyId) {
     using Target = entities::OpenDeliveryTargetEntity;
-    co_await db(c).in_transaction([&](ruvia::db_transaction& transaction) -> ruvia::task<void> {
-        auto update = transaction.repository<Target>().update_builder();
-        update.set(Target::column<"deleted_at">().set_now()).set(Target::column<"updated_at">().set_now()).where(activeTarget(kind, id) && (Target::column<"access_key_id">().to_expr() == common::database::uuid(accessKeyId)));
-        if ((co_await update.execute()).affected_rows() == 0) {
-            common::fail(kNotFoundErrorCode, kind == "mqtt" ? "MQTT 配置不存在" : "Webhook 不存在", 404);
-        }
-        co_await system::OutboxService::enqueueConfigEvent(transaction, kind, "deleted", id, infra::nextUuidV7(c.worker_state<common::UuidV7State>()));
-    });
+    auto update = db(c).repository<Target>().update_builder();
+    update.set(Target::column<"deleted_at">().set_now()).set(Target::column<"updated_at">().set_now()).where(activeTarget(kind, id) && (Target::column<"access_key_id">().to_expr() == common::database::uuid(accessKeyId)));
+    if ((co_await update.execute()).affected_rows() == 0) {
+        common::fail(kNotFoundErrorCode, kind == "mqtt" ? "MQTT 配置不存在" : "Webhook 不存在", 404);
+    }
 }
 
 } // namespace service::open_access

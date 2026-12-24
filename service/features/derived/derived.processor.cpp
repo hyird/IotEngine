@@ -60,17 +60,6 @@ message::CalculationPlan loadPlan(std::string_view wire) {
     return compile(std::string(wire), std::string(header.get<"key">().view()), header.get<"separate">(), std::move(definitions));
 }
 
-Samples inputSamples(const DeviceCalculation& device, const Input& input) {
-    Samples incoming;
-    const auto at = message::effectiveObservedAt(input.observedAtMs, input.occurredAtMs);
-    for (const auto& [id, point] : input.report->get<"values">()) {
-        if (device.inputIds.contains(id.view())) {
-            incoming.emplace(id.view(), StateCodec::sample(point, at));
-        }
-    }
-    return incoming;
-}
-
 void addPoints(message::ReportedPoints& fields, const DeviceCalculation& device, const Samples& values) {
     fields.reserve(fields.size() + device.calculation.definitions().size());
     for (const auto& definition : device.calculation.definitions()) {
@@ -227,7 +216,8 @@ std::optional<Input> Checkpoint::advance(Input& input) {
         return std::nullopt;
     }
     // 没有要素的 SL651 报文只表示设备活动，不移动窗口。
-    if (input.protocol == "SL651" && input.report->get<"values">().empty()) {
+    const bool sl651 = input.protocol == "SL651";
+    if (sl651 && input.report->get<"values">().empty()) {
         return std::nullopt;
     }
     if (!input.plan) {
@@ -245,17 +235,33 @@ std::optional<Input> Checkpoint::advance(Input& input) {
         program_ = input.plan;
     }
     const auto& device = *program_;
-    const auto incoming = inputSamples(device, input);
-    auto at = message::effectiveObservedAt(input.observedAtMs, input.occurredAtMs);
-    if (trigger_) {
-        at = (std::max)(at, trigger_->get<"at">());
+    const auto observedAt = message::effectiveObservedAt(input.observedAtMs, input.occurredAtMs);
+    auto now = observedAt;
+    Samples incoming;
+    for (const auto& [id, point] : input.report->get<"values">()) {
+        if (!device.inputIds.contains(id.view())) {
+            continue;
+        }
+        auto sample = StateCodec::sample(point, observedAt);
+        if (sl651) {
+            // Edge 离线解码时还没有平台接收时间。在此排除快钟，不用接收秒替代发报秒。
+            if (input.occurredAtMs > 0 && sample.at > input.occurredAtMs) {
+                sample.at = observedAt;
+            }
+            now = (std::max)(now, sample.at);
+        }
+        incoming.emplace(id.view(), std::move(sample));
     }
-    const auto outputs = device.calculation.advance(state_, incoming, at);
-    trigger_ = triggerFor(input, device.stateKey, at);
-    due_ = device.calculation.nextDeadline(state_, at);
+    const bool refinedTime = now > observedAt;
+    if (trigger_) {
+        now = (std::max)(now, trigger_->get<"at">());
+    }
+    const auto outputs = device.calculation.advance(state_, incoming, now);
+    trigger_ = triggerFor(input, device.stateKey, now);
+    due_ = device.calculation.nextDeadline(state_, now);
     if (device.multipleSources) {
         if (!outputs.empty()) {
-            return derivedMessage(device, input, outputs, at);
+            return derivedMessage(device, input, outputs, refinedTime ? observedAt : now);
         }
         return std::nullopt;
     }

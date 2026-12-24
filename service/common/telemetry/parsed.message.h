@@ -63,7 +63,7 @@ struct ParsedDeviceMessage {
     std::string modelId;
     std::string deviceCode;
     std::string protocol;
-    // 来源会话。变化时归属 Worker 重新从库认领设备状态。
+    // 标记来源会话，重连不改变设备归属。
     std::string connectionId;
     std::uint64_t sessionEpoch = 0;
     std::int64_t occurredAtMs = 0;

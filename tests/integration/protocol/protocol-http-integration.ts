@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { apiBase, databaseUrl } from '../../fixtures/integration/architecture-fixture';
 import { FORMULA_CONSTANTS, FORMULA_FUNCTIONS, formulaLevel } from '../../../web/utils/formula';
+import { apiBase, databaseUrl } from '../../fixtures/integration/architecture-fixture';
 import {
     ADMIN_USER_ID,
     ensureAuthSession,
@@ -559,21 +559,12 @@ try {
     actor = admin;
     await request('DELETE', `/v1/protocols/${id}`);
     await request('GET', `/v1/protocols/${id}`, undefined, 16001);
-    assert.equal(
-        (
-            await db`SELECT count(*)::int AS n FROM outbox_event WHERE aggregate_type='protocol' AND aggregate_id=${id} AND action='deleted'`
-        )[0].n,
-        1
-    );
     assert.equal((await fetch(apiBase + '/v1/protocols')).status, 401);
     console.log(
         'PASS protocol HTTP: CRUD, exact JSON numbers, merge/null semantics, permissions and ownership'
     );
 } finally {
-    for (const id of ids) {
-        await db`DELETE FROM outbox_event WHERE aggregate_id=${id}`;
-        await db`DELETE FROM protocol_config WHERE id=${id}`;
-    }
+    for (const id of ids) await db`DELETE FROM protocol_config WHERE id=${id}`;
     await db`DELETE FROM sys_user_role WHERE user_id=${other}`;
     await db`DELETE FROM sys_role WHERE id=${role}`;
     await db`DELETE FROM sys_user WHERE id=${other}`;

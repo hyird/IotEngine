@@ -39,27 +39,6 @@ inline const ruvia::redis_script& publishEventScript() {
     return script;
 }
 
-inline const ruvia::redis_script kAddStreamScript{ service::infra::redis::kAddStreamScript };
-
-// Ruvia 在返回任务或加入管道前同步编码所有视图。
-template <typename Encode>
-auto encodeAdd(const service::message::RedisChannelScope& scope, std::string_view stream, std::span<const service::message::StreamField> fields, std::size_t maxLength, Encode encode) {
-    if (fields.empty()) {
-        throw std::invalid_argument("Redis Stream message must contain fields");
-    }
-    const auto streamChannel = service::message::consumer::inputChannel(scope, stream);
-    const auto maxLengthText = std::to_string(maxLength == 0 ? 10000 : maxLength);
-    const std::string_view keys[]{ stream, streamChannel };
-    std::vector<std::string_view> arguments;
-    arguments.reserve(1 + fields.size() * 2);
-    arguments.push_back(maxLengthText);
-    for (const auto& field : fields) {
-        arguments.push_back(field.name);
-        arguments.push_back(field.value);
-    }
-    return encode(keys, arguments);
-}
-
 template <typename Redis>
 ruvia::task<void> publishWake(const Redis& redis, const service::message::RedisChannelScope& scope, std::string_view topic) {
     (void)co_await redis.publish(service::message::wake::channel(scope, topic), "1");

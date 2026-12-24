@@ -14,6 +14,7 @@
 #include <utility>
 #include <vector>
 
+#include <ruvia/decimal_text.h>
 #include <ruvia/model_json.h>
 
 namespace service::derived {
@@ -353,7 +354,26 @@ Sample legacySample(const ruvia::json_value& value) {
 } // namespace
 
 Sample StateCodec::sample(const message::ReportedPoint& point, std::int64_t timestamp) {
-    return readSample(point, point.get<"sample_time_ms">().value_or(timestamp), {});
+    auto result = readSample(point, point.get<"sample_time_ms">().value_or(timestamp), {});
+    const auto& raw = point.get<"value">();
+    if (!raw || !raw->is_string()) {
+        return result;
+    }
+    // BCD 按协议保留原始位宽；只在计算输入处转成数值，不能把 HEX 或文本编号当十进制。
+    const auto& encoding = point.get<"type">();
+    const auto& type = encoding ? encoding : point.get<"dataType">();
+    if (!type || (type->view() != "BCD" && type->view() != "BCD_SIGNED")) {
+        return result;
+    }
+    const auto text = raw->get<ruvia::model_string>().value();
+    if (const auto number = ruvia::parse_finite_float<double>(text.view())) {
+        result.value = *number;
+        result.scalar = *number;
+        if (!point.get<"quality">()) {
+            result.quality = "good";
+        }
+    }
+    return result;
 }
 
 State StateCodec::decode(std::string_view wire) {

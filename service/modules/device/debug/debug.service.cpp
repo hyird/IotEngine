@@ -17,13 +17,10 @@
 #include "service/common/edge/snapshot.port.h"
 #include "service/common/http/http.h"
 #include "service/common/packet_log/packet_log.message.h"
-#include "service/common/types/uuid.h"
-#include "service/infra/worker/uuid_v7.h"
 #include "service/modules/debug/debug.service.h"
 #include "service/modules/device/device.entity.h"
 #include "service/modules/device_access/device_access.service.h"
 #include "service/modules/link/link.tables.entity.h"
-#include "service/modules/system/outbox/outbox.service.h"
 
 namespace service::device {
 
@@ -66,7 +63,6 @@ ruvia::task<void> DeviceDebugService::setEnabled(service::middleware::RequestCon
         if (!changed) {
             co_return std::string{};
         }
-        co_await service::system::OutboxService::enqueueConfigEvent(transaction, "device", "updated", id, service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>()));
         const auto& node = current->get<"edge_node_id">();
         if (node.empty()) {
             co_return std::string{};

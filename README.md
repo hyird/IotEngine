@@ -61,7 +61,8 @@ cmake -E copy_directory build/web build/Release/web
 说明：
 
 - 根 [CMakeLists.txt](CMakeLists.txt) 默认从 `VCPKG_ROOT` 加载依赖清单（Linux 默认 `x64-linux-musl` 与 `ports/cmake/llvm.cmake`，Windows 默认 `x64-windows-static`），同时构建前端至 `build/web/`。
-- 后端默认从当前工作目录加载 `.env`，从可执行文件同级 `web/` 目录托管前端资源，监听 `0.0.0.0:1102`。数据库基线已编入程序；首次安装使用空库，`--migrate-only` 仅执行迁移及存储策略协调后退出。**不支持旧库原位升级**，切换前请先[备份并准备独立数据库](docs/build.md)。
+- 后端默认从当前工作目录加载 `.env`，从可执行文件同级 `web/` 目录托管前端资源，监听 `0.0.0.0:1102`。一个 PostgreSQL 数据库只运行一个服务进程，用 Worker 扩展并发。首次安装使用空库和独立 Redis 逻辑库；同基线升级先停旧进程，再运行 `--migrate-only`。不同基线请先[备份并准备独立数据库](docs/build.md)。
+- 普通采集在 PostgreSQL 提交成功后确认，不额外等待 WAL 刷盘；异常断电可能丢失最近几百毫秒的采集数据，时间不是硬上限。命令、权限和可靠投递保留正常事务保障。
 - 前端开发联调可运行 `bun run dev`（默认监听 `5173` 端口并代理至 `PORT` 指定的后端端口）。
 
 ## 关键配置（.env.example）
@@ -74,7 +75,7 @@ cmake -E copy_directory build/web build/Release/web
 | 数据库与存储策略 | `DB_HOST`、`DB_PORT`、`DB_USERNAME`、`DB_PASSWORD`、`DB_DATABASE`、`DB_POOL_SIZE_PER_WORKER`、`DEVICE_DATA_*` | 每个 Service Worker 的 PostgreSQL 连接数（默认 2，可设 2–4）与 `telemetry_frame` 超表的分块及压缩窗口 |
 | Redis 与 Outbox | `REDIS_HOST`、`REDIS_PORT`、`REDIS_PASSWORD`、`OUTBOX_*` | Redis 连接、Transactional Outbox 告警阈值与事件保留天数 |
 | 认证、加密与初始化 | `JWT_SECRET`、`JWT_REFRESH_SECRET`、`JWT_EXPIRES_IN`、`JWT_REFRESH_EXPIRES_IN`、`IOT_SECRET_KEY`、`IOT_INITIAL_ADMIN_PASSWORD` | 生产环境必须替换不少于 32 字符随机密钥（JWT 默认有效期 `1h` / `30d`，`IOT_SECRET_KEY` 用于静态凭据 AEAD 加密）；`IOT_INITIAL_ADMIN_PASSWORD` 至少 12 个字符 |
-| 边缘与报文日志 | `EDGE_PLATFORM_ID`、`PACKET_LOG_DIRECTORY`、`PACKET_LOG_LEVEL` | 平台实例唯一 UUID（多实例禁复用）与异步报文日志级别（默认 `INFO`，`DEBUG` 逐帧记录收发报文，写盘量大） |
+| 边缘与报文日志 | `EDGE_PLATFORM_ID`、`PACKET_LOG_DIRECTORY`、`PACKET_LOG_LEVEL` | 平台唯一 UUID 与异步报文日志级别（默认 `INFO`，`DEBUG` 逐帧记录收发报文，写盘量大） |
 | WireGuard VPN Hub | `VPN_HUB_ENABLED`、`VPN_HUB_INTERFACE`、`VPN_HUB_LISTEN_PORT` | Hub 后台对账开关（默认 `true`）、网卡名与兼容回退配置 |
 | GB28181 与媒体 | `GB28181_*`、`ZLM_*` | 默认关闭（`GB28181_ENABLED=false`），启用后在同进程启动 `mk_api` 与 SIP 接入 |
 

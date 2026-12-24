@@ -3,7 +3,6 @@
 #include <cstdint>
 #include <initializer_list>
 #include <iostream>
-#include <map>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -25,7 +24,6 @@
 #include "service/common/messaging/redis_scope.h"
 #include "service/common/messaging/stream.h"
 #include "service/features/collector/mqtt/session_store.processor.h"
-#include "service/features/collector/ownership/ownership.processor.h"
 #include "service/features/collector/state/state.entity.h"
 #include "service/features/collector/state/state.processor.h"
 #include "service/features/live/live.processor.h"
@@ -93,81 +91,90 @@ ruvia::task<std::string> readConnection(
 ) {
     const auto route = service::message::collector::connectionKey(device);
     const std::string_view keys[]{ route };
-    const auto prefix = service::message::collector::presenceChannel(kChannels, {});
-    const std::string_view args[]{ service::message::collector::kLinkOwnerPrefix, prefix };
+    const std::string_view args[]{ kInstanceId, "10" };
     auto reply = co_await redis.eval(service::device::entities::kDeviceConnectionStateScript, keys, args);
+    if (reply.is_null()) {
+        co_return std::string{};
+    }
     require(reply.is_string(), "connection lease did not return a route identity");
     co_return std::move(reply).take_string();
 }
 
-ruvia::task<void> seedRoute(const ruvia::redis_executor& redis, std::string_view device, std::string_view connection, std::string_view instance = "healthy-remote") {
+ruvia::task<void> seedRoute(const ruvia::redis_executor& redis, std::string_view device, std::string_view instance = kInstanceId) {
     const auto route = service::message::collector::connectionKey(device);
-    const auto owner = std::string(service::message::collector::kLinkOwnerPrefix) + "read-link";
-    (void)co_await command(redis, { "HSET", route, "connection_id", connection, "instance_id", instance, "worker_id", "3", "worker_instance_id", "remote-worker-incarnation", "session_epoch", "11", "link_id", "read-link" });
+    (void)co_await command(redis, { "HSET", route, "connection_id", "read-connection", "instance_id", instance, "worker_id", "3", "worker_instance_id", "read-worker", "session_epoch", "11", "link_id", "read-link" });
     (void)co_await command(redis, { "PEXPIRE", route, "3000" });
-    (void)co_await command(redis, { "SET", owner, instance, "PX", "5000" });
 }
 
 ruvia::task<void> verifyMqttRecovery(const ruvia::redis_executor& redis) {
     using namespace service::collector;
-    mqtt::SessionOwner owner{ "link", "broker", "worker-a", "client-a" };
-    require(co_await ownership::retainTarget(redis, owner.linkId, owner.targetId, owner.token), "MQTT target not acquired");
-    require((co_await mqtt::loadSession(redis, owner)).empty(), "unexpected MQTT journal");
-    mqtt::SessionChanges initial{ true, { { "binding", "link:broker" }, { "r7", "pending" } } };
-    co_await mqtt::commitSession(redis, owner, std::move(initial));
-    co_await ownership::releaseTarget(redis, owner.linkId, owner.targetId, owner.token);
-    auto replacement = owner;
-    replacement.token = "worker-b";
-    require(co_await ownership::retainTarget(redis, owner.linkId, owner.targetId, replacement.token), "MQTT handover failed");
+    const mqtt::SessionIdentity first{ "client-a", "link:broker", "conn-a" };
+    require((co_await mqtt::loadSession(redis, first)).empty(), "unexpected MQTT journal");
+    mqtt::SessionChanges initial{ true, { { "binding", std::string(first.binding) }, { "r7", "pending" }, { "r8", "pending" } } };
+    co_await mqtt::commitSession(redis, first, std::move(initial));
+
+    const mqtt::SessionIdentity replacement{ first.brokerIdentity, first.binding, "conn-b" };
+    require((co_await mqtt::loadSession(redis, replacement)).at("r7") == "pending", "reconnect lost pending MQTT delivery");
     bool rejected = false;
     try {
-        co_await mqtt::commitSession(redis, owner, { .reset = true });
+        co_await mqtt::commitSession(redis, first, { .reset = true });
     } catch (const ruvia::redis_error&) {
         rejected = true;
     }
-    require(rejected && (co_await mqtt::loadSession(redis, replacement)).at("r7") == "pending", "stale worker erased pending MQTT delivery");
+    require(rejected && (co_await mqtt::loadSession(redis, replacement)).at("r7") == "pending", "stale connection erased pending MQTT delivery");
     mqtt::SessionChanges completed{ false, { { "r7", "" } } };
     co_await mqtt::commitSession(redis, replacement, std::move(completed));
-    require(!(co_await mqtt::loadSession(redis, replacement)).contains("r7"), "completed MQTT delivery stayed in flight");
+    const auto remaining = co_await mqtt::loadSession(redis, replacement);
+    require(!remaining.contains("r7") && remaining.at("r8") == "pending", "MQTT acknowledgement cleared the wrong delivery");
+
+    const mqtt::SessionIdentity changed{ first.brokerIdentity, "other:broker", "conn-c" };
+    const auto prior = co_await mqtt::loadSession(redis, changed);
+    require(prior.size() == 1 && prior.at("binding") == first.binding, "another binding inherited MQTT deliveries");
+    rejected = false;
+    try {
+        mqtt::SessionChanges overwrite{ true, { { "binding", std::string(changed.binding) } } };
+        co_await mqtt::commitSession(redis, changed, std::move(overwrite));
+    } catch (const ruvia::redis_error&) {
+        rejected = true;
+    }
+    require(rejected, "a changed binding replaced the MQTT session without a clean CONNECT");
+    co_await mqtt::commitSession(redis, changed, { .reset = true });
+    require((co_await mqtt::loadSession(redis, changed)).empty(), "clean CONNECT retained the old MQTT session");
 }
 
-ruvia::task<void> verifyReadLease(const ruvia::redis_executor& redis, const ruvia::worker_ref& worker) {
+ruvia::task<void> verifyReadLease(const ruvia::redis_executor& redis) {
     constexpr std::string_view device = "read-lease-device";
     const auto route = service::message::collector::connectionKey(device);
     require((co_await readConnection(redis, device)).empty(), "unconnected device reported a connection");
-    co_await seedRoute(redis, device, "remote-connection");
-    require((co_await readConnection(redis, device)).empty(), "dead process retained a route");
-    auto remote = redis.subscription();
-    co_await subscribe(remote, service::message::collector::presenceChannel(kChannels, "healthy-remote"));
+    co_await seedRoute(redis, device, "retired-process");
+    require((co_await readConnection(redis, device)).empty(), "retired process retained a route");
+    co_await seedRoute(redis, device);
     const auto before = integer(co_await command(redis, { "PTTL", route }));
     const auto state = co_await readConnection(redis, device);
     const auto after = integer(co_await command(redis, { "PTTL", route }));
-    require(state == "remote-connection", "healthy remote process route was rejected");
+    require(state == "read-connection", "local route was rejected");
     require(before > 0 && after > 0 && after <= before, "reading connection state renewed its lease");
     for (const auto identity : { "connection_id", "instance_id", "worker_id", "worker_instance_id", "session_epoch", "link_id" }) {
-        co_await seedRoute(redis, device, "remote-connection");
+        co_await seedRoute(redis, device);
         (void)co_await command(redis, { "HDEL", route, identity });
         require((co_await readConnection(redis, device)).empty(), "incomplete connection identity was accepted");
     }
     for (const auto& [identity, value] : {
              std::pair<std::string_view, std::string_view>{ "worker_id", "worker-three" },
              { "worker_id", "-1" },
+             { "worker_id", "10" },
+             { "worker_instance_id", "" },
              { "session_epoch", "0" },
+             { "session_epoch", "9223372036854775808" },
              { "session_epoch", "epoch-eleven" } }) {
-        co_await seedRoute(redis, device, "remote-connection");
+        co_await seedRoute(redis, device);
         (void)co_await command(redis, { "HSET", route, identity, value });
         require((co_await readConnection(redis, device)).empty(), "malformed worker or session identity was accepted");
     }
-    co_await seedRoute(redis, device, "remote-connection");
+    co_await seedRoute(redis, device);
     (void)co_await command(redis, { "PERSIST", route });
     require((co_await readConnection(redis, device)).empty(), "permanent route hash was accepted as a live connection");
-    co_await seedRoute(redis, device, "remote-connection");
-    const auto owner = std::string(service::message::collector::kLinkOwnerPrefix) + "read-link";
-    (void)co_await command(redis, { "SET", owner, "replacement-instance", "PX", "5000" });
-    require((co_await readConnection(redis, device)).empty(), "link ownership replacement kept an old connection live");
-    co_await seedRoute(redis, device, "remote-connection");
-    (void)co_await command(redis, { "PEXPIRE", route, "1" });
-    (void)co_await ruvia::sleep_for(worker, std::chrono::milliseconds(40));
+    (void)co_await command(redis, { "PEXPIREAT", route, "1" });
     require((co_await readConnection(redis, device)).empty(), "expired connection route survived");
 }
 
@@ -175,8 +182,6 @@ ruvia::task<void> verifyRouteIdentity(const ruvia::redis_executor& redis) {
     constexpr std::string_view device = "route-identity-device";
     constexpr std::string_view link = "route-identity-link";
     const auto route = service::message::collector::connectionKey(device);
-    const auto owner = service::message::collector::linkOwnerKey(link);
-    constexpr auto instance = kInstanceId;
     const auto renew = [&redis, device](std::string_view connection, std::uint64_t epoch, std::size_t index, std::string_view worker, std::string_view process = kInstanceId) -> ruvia::task<bool> {
         const std::vector<std::tuple<std::string, std::string, std::uint64_t>> routes{ { std::string(connection), std::string(device), epoch } };
         const auto results = co_await CollectorStateProcessor::renewRoutesBatch(redis, routes, index, worker, process);
@@ -185,15 +190,14 @@ ruvia::task<void> verifyRouteIdentity(const ruvia::redis_executor& redis) {
     const auto channel = service::message::live::channel(kChannels, service::message::live::topic::kDeviceState);
     auto subscription = redis.subscription();
     co_await subscribe(subscription, channel);
-    (void)co_await command(redis, { "SET", owner, instance, "PX", "60000" });
-    (void)co_await command(redis, { "HSET", route, "worker_id", "7", "instance_id", "retired-instance", "connection_id", "retired-connection", "link_id", link });
+    co_await seedRoute(redis, device, "retired-instance");
     service::collector::ProtocolAction action;
     action.deviceId = device;
     action.deviceCode = "ROUTE-TEST";
     action.connectionId = "connection-a";
     const auto previous = co_await CollectorStateProcessor::bindRoute(redis, kChannels, action, 11, 3, "worker-a", std::string(link), kInstanceId);
     co_await expectMessage(subscription, channel, device);
-    require(previous.connectionId == "retired-connection" && previous.workerId == "7" && previous.instanceId == "retired-instance", "binding lost the previous route owner");
+    require(previous.connectionId.empty() && previous.workerId.empty(), "binding requested a close on a retired process");
     require((co_await readConnection(redis, device)) == "connection-a", "bound connection is not visible");
     const auto ttl = integer(co_await command(redis, { "PTTL", route }));
     require(ttl > 0 && ttl <= service::message::collector::kConnectionTtlMilliseconds, "connection route did not receive its bounded lease");
@@ -223,24 +227,22 @@ ruvia::task<void> verifyRouteIdentity(const ruvia::redis_executor& redis) {
     }
     require((co_await field(redis, route, "session_epoch")) == "12" && (co_await field(redis, route, "worker_instance_id")) == "worker-b" && staleBindRejected, "late bind or cleanup replaced the new epoch");
     co_await expectQuiet(redis, subscription, channel);
-    (void)co_await command(redis, { "SET", owner, "replacement-process", "PX", "60000" });
-    require(!(co_await renew("connection-a", 12, 3, "worker-b")), "lost link owner continued to renew the route");
-    bool rejected = false;
-    try {
-        (void)co_await CollectorStateProcessor::bindRoute(redis, kChannels, action, 13, 3, "worker-b", std::string(link), kInstanceId);
-    } catch (const std::runtime_error&) {
-        rejected = true;
-    }
-    require(rejected && (co_await field(redis, route, "session_epoch")) == "12", "lost link owner bound a route");
-    (void)co_await command(redis, { "SET", owner, instance, "PX", "60000" });
+    action.connectionId = "connection-b";
+    const auto replaced = co_await CollectorStateProcessor::bindRoute(redis, kChannels, action, 1, 4, "worker-c", std::string(link), kInstanceId);
+    require(replaced.workerId == "3" && replaced.connectionId == "connection-a", "replacement lost the previous local connection");
+    co_await expectMessage(subscription, channel, device);
     co_await CollectorStateProcessor::markDeviceOffline(redis, kChannels, device, "connection-a", 12, 3, "worker-b", kInstanceId);
+    require(!(co_await renew("connection-a", 12, 3, "worker-b")), "superseded connection renewed the new route");
+    require((co_await readConnection(redis, device)) == "connection-b" && co_await renew("connection-b", 1, 4, "worker-c"), "late cleanup removed the replacement connection");
+    co_await expectQuiet(redis, subscription, channel);
+    co_await CollectorStateProcessor::markDeviceOffline(redis, kChannels, device, "connection-b", 1, 4, "worker-c", kInstanceId);
     co_await expectMessage(subscription, channel, device);
     require(integer(co_await command(redis, { "EXISTS", route })) == 0 && (co_await readConnection(redis, device)).empty(), "disconnect did not erase its owned route");
     require((co_await command(redis, { "ZSCORE", service::message::collector::kConnectionDeadlinesKey, device })).kind() == ruvia::redis_value::kind_type::null, "disconnect left a scheduled connection deadline");
     co_await expectQuiet(redis, subscription, channel);
-    co_await CollectorStateProcessor::markDeviceOffline(redis, kChannels, device, "connection-a", 12, 3, "worker-b", kInstanceId);
+    co_await CollectorStateProcessor::markDeviceOffline(redis, kChannels, device, "connection-b", 1, 4, "worker-c", kInstanceId);
     co_await expectQuiet(redis, subscription, channel);
-    require(!(co_await renew("connection-a", 12, 3, "worker-b")), "disconnected connection was revived by renewal");
+    require(!(co_await renew("connection-b", 1, 4, "worker-c")), "disconnected connection was revived by renewal");
 }
 
 struct PeerExpiryState final {
@@ -272,13 +274,11 @@ ruvia::task<void> verifyExpiryAndSnapshots(const ruvia::redis_executor& redis, c
     constexpr std::string_view link = "natural-expiry-link";
     constexpr std::size_t index = 9;
     const auto route = service::message::collector::connectionKey(device);
-    const auto owner = service::message::collector::linkOwnerKey(link);
     const auto channel = service::message::live::channel(kChannels, service::message::live::topic::kDeviceState);
     auto subscription = redis.subscription();
     co_await subscribe(subscription, channel);
     const auto workerKey = service::collector::CollectorWorkerRecord::key(index, kInstanceId);
     const auto linkKey = service::collector::CollectorLinkRecord::key(link, index, kInstanceId);
-    (void)co_await command(redis, { "SET", owner, kInstanceId, "PX", "60000" });
     service::collector::ProtocolAction action;
     action.deviceId = device;
     action.connectionId = "natural-expiry-connection";
@@ -339,7 +339,7 @@ ruvia::task<void> verifyExpiryAndSnapshots(const ruvia::redis_executor& redis, c
     require((co_await readConnection(redis, device)).empty(), "natural connection expiry retained a route");
     (void)co_await CollectorStateProcessor::bindRoute(redis, kChannels, action, 2, index, "diagnostic-worker", std::string(link), kInstanceId);
     co_await expectMessage(subscription, channel, device);
-    co_await service::telemetry::latest::eraseDevice(redis, kChannels, device);
+    co_await service::telemetry::latest::eraseDevice(redis, device);
     require(integer(co_await command(redis, { "EXISTS", route })) == 0 && (co_await command(redis, { "ZSCORE", service::message::collector::kConnectionDeadlinesKey, device })).kind() == ruvia::redis_value::kind_type::null, "device deletion retained its connection lease or deadline");
     co_await CollectorStateProcessor::writeLinkSnapshots(redis, snapshots, "diagnostic-worker", LinkWrite::Publish);
     co_await CollectorStateProcessor::publishWorker(redis, index, "diagnostic-worker", "version-a", kInstanceId);
@@ -530,57 +530,6 @@ ruvia::task<void> verifyConsumerRecovery(const ruvia::redis_executor& redis, con
     });
 }
 
-ruvia::task<void> verifyOwnershipDeadlines(const ruvia::redis_executor& redis, const ruvia::worker_ref& worker) {
-    using namespace service::collector;
-    RuntimeSnapshot desired;
-    desired.links.push_back({ .id = "ownership-owned", .protocol = "Modbus" });
-    desired.links.push_back({ .id = "ownership-foreign", .protocol = "Modbus" });
-    desired.devices.push_back({ .id = "owned-device", .linkId = "ownership-owned" });
-    desired.devices.push_back({ .id = "foreign-device", .linkId = "ownership-foreign" });
-    const auto ownedKey = service::message::collector::linkOwnerKey("ownership-owned");
-    const auto foreignKey = service::message::collector::linkOwnerKey("ownership-foreign");
-    (void)co_await command(redis, { "SET", foreignKey, "retiring-process", "PX", "1000" });
-    std::map<std::string, ownership::LinkLease, std::less<>> leases;
-    const auto snapshot = makeRuntimeSnapshot(std::move(desired));
-    const auto initial = co_await ownership::retain(redis, snapshot, kInstanceId, leases);
-    require(initial.snapshot->links.size() == 1 && initial.snapshot->devices.size() == 1 && initial.snapshot->devices.front().id == "owned-device" && initial.ownershipChanged, "link ownership did not filter the foreign link and its devices");
-    require(initial.nextLeaseWait && initial.nextLeaseWait->count() > 0 && *initial.nextLeaseWait <= std::chrono::milliseconds(1000), "foreign link takeover was not scheduled at its actual Redis deadline");
-    const auto foreignDeadline = leases.at("ownership-foreign").nextAttempt;
-    (void)co_await command(redis, { "PEXPIRE", ownedKey, "9000" });
-    const auto unchanged = co_await ownership::retain(redis, snapshot, kInstanceId, leases, initial.snapshot);
-    require(!unchanged.ownershipChanged && leases.at("ownership-foreign").nextAttempt == foreignDeadline && integer(co_await command(redis, { "PTTL", ownedKey })) <= 9000, "a pre-deadline ownership check renewed or re-probed an unrelated link");
-    (void)co_await ruvia::sleep_for(worker, *initial.nextLeaseWait + std::chrono::milliseconds(40));
-    const auto acquired = co_await ownership::retain(redis, snapshot, kInstanceId, leases, unchanged.snapshot);
-    require(acquired.snapshot->links.size() == 2 && acquired.snapshot->devices.size() == 2 && acquired.ownershipChanged && acquired.nextLeaseWait && *acquired.nextLeaseWait <= std::chrono::seconds(5), "the expired foreign process link was not acquired on its actual deadline");
-    const auto newOwner = co_await command(redis, { "GET", foreignKey });
-    require(newOwner.string() == kInstanceId, "takeover did not persist the new process owner");
-    const auto removed = co_await ownership::retain(redis, makeRuntimeSnapshot({}), kInstanceId, leases);
-    require(removed.snapshot->links.empty() && !removed.nextLeaseWait && leases.empty() && removed.ownershipChanged, "an empty configuration retained an ownership wake deadline");
-    (void)co_await command(redis, { "DEL", ownedKey, foreignKey });
-
-    RuntimeSnapshot persistent;
-    persistent.links.push_back({ .id = "ownership-foreign", .protocol = "Modbus" });
-    (void)co_await command(redis, { "SET", foreignKey, "permanent-owner" });
-    const auto permanent = co_await ownership::retain(redis, makeRuntimeSnapshot(persistent), kInstanceId, leases);
-    require(permanent.snapshot->links.empty() && !permanent.nextLeaseWait, "a foreign non-expiring lease produced a negative or busy-loop deadline");
-    (void)co_await command(redis, { "DEL", foreignKey });
-    leases.clear();
-    (void)co_await command(redis, { "HSET", foreignKey, "invalid", "type" });
-    persistent.links.insert(persistent.links.begin(), LinkDefinition{ .id = "ownership-owned", .protocol = "Modbus" });
-    const auto retrySnapshot = makeRuntimeSnapshot(std::move(persistent));
-    bool rejected = false;
-    try {
-        (void)co_await ownership::retain(redis, retrySnapshot, kInstanceId, leases);
-    } catch (const std::exception&) {
-        rejected = true;
-    }
-    require(rejected && integer(co_await command(redis, { "EXISTS", ownedKey })) == 0, "a bad lease key partially granted the batch");
-    (void)co_await command(redis, { "DEL", foreignKey });
-    const auto retried = co_await ownership::retain(redis, retrySnapshot, kInstanceId, leases);
-    require(retried.snapshot->links.size() == 2 && retried.nextLeaseWait, "failed ownership acquisition poisoned the next recovery attempt");
-    (void)co_await command(redis, { "DEL", ownedKey, foreignKey });
-}
-
 ruvia::task<void> subscribeSharedChannels(ruvia::redis_subscription& subscription, const std::array<std::string, 3>& channels) {
     const std::array<std::string_view, 3> names{ channels[0], channels[1], channels[2] };
     co_await subscription.subscribe(names);
@@ -691,12 +640,9 @@ ruvia::task<void> verifyRoutes(ruvia::event_loop_ref loop, ruvia::event_loop_ref
         try {
             co_await verifyConsumerRecovery(redis, worker);
             co_await verifyDatabaseNotifications(loop, configuration, redis);
-            co_await verifyReadLease(redis, worker);
+            co_await verifyReadLease(redis);
             co_await verifyMqttRecovery(redis);
-            auto presence = redis.subscription();
-            co_await subscribe(presence, service::message::collector::presenceChannel(kChannels, kInstanceId));
             co_await verifyRouteIdentity(redis);
-            co_await verifyOwnershipDeadlines(redis, worker);
             co_await verifyExpiryAndSnapshots(redis, worker, peer, port);
         } catch (...) {
             error = std::current_exception();

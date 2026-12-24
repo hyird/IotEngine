@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <functional>
 #include <initializer_list>
+#include <limits>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -198,7 +199,8 @@ std::string elementKey(std::string_view version, std::string_view deviceId, std:
     return deviceKey(version, deviceId) + ":element:" + std::string(elementId);
 }
 
-ruvia::task<void> eraseExpiredSnapshots(const ruvia::redis_executor& redis, std::int64_t nowMilliseconds, std::string_view preserveVersion) {
+ruvia::task<std::optional<std::int64_t>> eraseExpiredSnapshots(const ruvia::redis_executor& redis, std::int64_t nowMilliseconds) {
+    const auto active = co_await activeVersion(redis);
     const auto cutoff = std::to_string(nowMilliseconds - kSnapshotGraceMilliseconds);
     const auto expired = co_await redis.command<std::vector<std::string>>(
         "ZRANGEBYSCORE",
@@ -206,49 +208,37 @@ ruvia::task<void> eraseExpiredSnapshots(const ruvia::redis_executor& redis, std:
         "-inf",
         cutoff
     );
-    static const ruvia::redis_script retire(kRetireRuntimeScript);
-    const std::string_view keys[]{ message::projection::kRuntimeActiveVersionKey, message::projection::kRuntimeVersionsKey };
     for (const auto& candidate : expired) {
-        if (candidate == preserveVersion) {
-            continue;
-        }
-        const std::string_view args[]{ candidate, cutoff };
-        const auto result = co_await redis.eval_script(retire, keys, args);
-        if (result.kind() != ruvia::redis_value::kind_type::integer) {
-            service::infra::redis::throwReplyError("retire runtime generation", result);
-        }
-        if (!result.integer()) {
+        if (candidate == active) {
             continue;
         }
         co_await eraseSnapshot(redis, candidate);
         (void)co_await redis.zrem(message::projection::kRuntimeVersionsKey, candidate);
     }
+    const auto generations = co_await redis.zrange_with_scores(message::projection::kRuntimeVersionsKey, 0, 1);
+    for (const auto& generation : generations) {
+        if (generation.value() == active) {
+            continue;
+        }
+        const auto since = infra::redis::deadlineScore(generation.score());
+        if (since > (std::numeric_limits<std::int64_t>::max)() - kSnapshotGraceMilliseconds) {
+            throw std::runtime_error("invalid runtime snapshot deadline");
+        }
+        co_return since + kSnapshotGraceMilliseconds;
+    }
+    co_return std::nullopt;
 }
 
 // Service projection. The version pointer is switched only after every readable
 // Hash/Set/List has been written, so readers never observe a partial snapshot.
-ruvia::task<std::optional<std::string>> project(const ruvia::redis_executor& redis, const RuntimeSnapshot& snapshot, service::common::UuidV7State& uuidState, std::string_view expectedPublication) {
-    const auto version = service::infra::nextUuidV7(uuidState);
-    const auto activate = [&redis, &version, expectedPublication](std::string_view target) -> ruvia::task<bool> {
-        static const ruvia::redis_script script(kActivateRuntimeScript);
-        const std::string_view keys[]{ message::projection::kRuntimePublicationKey, message::projection::kRuntimeActiveVersionKey, message::projection::kRuntimeVersionsKey };
-        const auto switchedAt = std::to_string(message::utcNowMilliseconds());
-        const std::string_view args[]{ expectedPublication, version, target, switchedAt };
-        const auto result = co_await redis.eval_script(script, keys, args);
-        if (result.kind() != ruvia::redis_value::kind_type::integer) {
-            service::infra::redis::throwReplyError("activate runtime generation", result);
-        }
-        co_return result.integer() == 1;
-    };
+ruvia::task<std::string> project(const ruvia::redis_executor& redis, const RuntimeSnapshot& snapshot, service::common::UuidV7State& uuidState) {
     const auto snapshotSignature = signature(snapshot);
     if (auto active = co_await redis.get(message::projection::kRuntimeActiveVersionKey)) {
         if (co_await redis.hget(metadataKey(*active), "signature") == snapshotSignature) {
-            if (co_await activate(*active)) {
-                co_return active;
-            }
-            co_return std::nullopt;
+            co_return std::move(*active);
         }
     }
+    auto version = service::infra::nextUuidV7(uuidState);
     const auto createdAt = message::utcNowMilliseconds();
     const auto score = static_cast<double>(createdAt);
     (void)co_await redis.zadd(message::projection::kRuntimeVersionsKey, score, version);
@@ -339,15 +329,14 @@ ruvia::task<std::optional<std::string>> project(const ruvia::redis_executor& red
     }
     co_await writer.flush();
 
-    if (!co_await activate(version)) {
-        co_await eraseSnapshot(redis, version);
-        (void)co_await redis.zrem(message::projection::kRuntimeVersionsKey, version);
-        co_return std::nullopt;
+    static const ruvia::redis_script script(kActivateRuntimeScript);
+    const std::string_view keys[]{ message::projection::kRuntimeActiveVersionKey, message::projection::kRuntimeVersionsKey };
+    const auto switchedAt = std::to_string(message::utcNowMilliseconds());
+    const std::string_view args[]{ version, switchedAt };
+    const auto result = co_await redis.eval_script(script, keys, args);
+    if (!result.is_integer()) {
+        infra::redis::throwReplyError("activate runtime generation", result);
     }
-
-    // A worker may have read the previous pointer just before this switch. Keep completed
-    // snapshots for a bounded grace window so its multi-key load cannot be torn down midway.
-    co_await eraseExpiredSnapshots(redis, createdAt, version);
     co_return version;
 }
 
@@ -360,7 +349,7 @@ ruvia::task<std::string> activeVersion(const ruvia::redis_executor& redis) {
 }
 
 ruvia::task<RuntimeSnapshot> load(const ruvia::redis_executor& redis, std::string version, std::size_t workerIndex, std::size_t workerCount) {
-    // 只在同一进程生命周期内分配主动连接。跨实例排他仍由链路和目标租约保证。
+    // 同一链路的同一主动目标只交给一个 Collector。
     const auto assigned = [workerIndex, workerCount](std::string_view link, std::string_view target) {
         const std::hash<std::string_view> hash;
         return (std::rotl(hash(link), 13) ^ hash(target)) % workerCount == workerIndex;
@@ -369,10 +358,14 @@ ruvia::task<RuntimeSnapshot> load(const ruvia::redis_executor& redis, std::strin
     using Ids = std::vector<std::string>;
     using Hash = std::vector<ruvia::redis_key_value>;
     const auto snapshotPrefix = prefix(version);
-    auto [linkIds, bindings] = co_await redis.pipeline()
-                                   .smembers(snapshotPrefix + ":links")
-                                   .lrange(snapshotPrefix + ":devices", 0, -1)
-                                   .exec_as<Ids, Ids>();
+    auto [storedVersion, linkIds, bindings] = co_await redis.pipeline()
+                                                  .hget(metadataKey(version), "version")
+                                                  .smembers(snapshotPrefix + ":links")
+                                                  .lrange(snapshotPrefix + ":devices", 0, -1)
+                                                  .exec_as<std::optional<std::string>, Ids, Ids>();
+    if (storedVersion != version) {
+        throw std::runtime_error("missing runtime snapshot");
+    }
     constexpr std::size_t bindingSize = 3;
     if (bindings.size() % bindingSize != 0 || (linkIds.empty() && !bindings.empty())) {
         throw std::runtime_error("invalid device directory in runtime snapshot");

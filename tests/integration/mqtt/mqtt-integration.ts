@@ -24,19 +24,17 @@ const name = `mqtt-${crypto.randomUUID()}`;
 let link = '',
     model = '',
     legacyModel = '',
-    published = false,
     acknowledgements = 0,
     commands = 0;
 const commandMessageId = crypto.randomUUID();
 let resultSubscriptions = 0;
 let pendingResult:
     | {
-          socket: Bun.Socket<{ buffer: Buffer; subscribed: boolean }>;
+          socket: Bun.Socket<Buffer>;
           payload: Record<string, unknown>;
       }
     | undefined;
 const devices: string[] = [];
-const clients = new Set<Bun.Socket<{ buffer: Buffer; subscribed: boolean }>>();
 // 设备上报时间早于接收时间，派生值不得因此被误判为来自未来。
 const time = Date.now() - 5000;
 let originalPublish = '';
@@ -81,8 +79,7 @@ function readPackets(
     }
     return buffer;
 }
-function telemetry(socket: Bun.Socket<{ buffer: Buffer; subscribed: boolean }>) {
-    if (!published || !socket.data.subscribed) return;
+function telemetry(socket: Bun.Socket<Buffer>) {
     const payload = {
         devices: [
             { code: 'D001', metrics: { temperature: 256 }, time },
@@ -111,17 +108,16 @@ function telemetry(socket: Bun.Socket<{ buffer: Buffer; subscribed: boolean }>) 
         )
     );
 }
-const broker = Bun.listen<{ buffer: Buffer; subscribed: boolean }>({
+const broker = Bun.listen<Buffer>({
     hostname: '127.0.0.1',
     port: 0,
     socket: {
         open(socket) {
-            socket.data = { buffer: Buffer.alloc(0), subscribed: false };
-            clients.add(socket);
+            socket.data = Buffer.alloc(0);
         },
         data(socket, data) {
-            const buffer = Buffer.concat([socket.data.buffer, data]);
-            socket.data.buffer = readPackets(buffer, (header, body) => {
+            const buffer = Buffer.concat([socket.data, data]);
+            socket.data = readPackets(buffer, (header, body) => {
                 if (header === 0x10) {
                     assert.equal(body.subarray(2, 6).toString(), 'MQTT');
                     assert.equal(body[6], 4);
@@ -145,7 +141,6 @@ const broker = Bun.listen<{ buffer: Buffer; subscribed: boolean }>({
                         granted.push(1);
                         offset += 3 + size;
                     }
-                    socket.data.subscribed = true;
                     socket.write(packet(0x90, Buffer.from([body[0], body[1], ...granted])));
                     telemetry(socket);
                 } else if (header === 0x40) {
@@ -173,9 +168,6 @@ const broker = Bun.listen<{ buffer: Buffer; subscribed: boolean }>({
                 } else throw Error(`unexpected MQTT packet ${header}`);
             });
         },
-        close(socket) {
-            clients.delete(socket);
-        },
         error(_socket, error) {
             throw error;
         },
@@ -202,7 +194,7 @@ async function ok(method: string, path: string, data?: unknown, actor = admin) {
 }
 
 async function createLink(name: string, target: string, port: number) {
-    await ok('POST', '/v1/links', {
+    const config = {
         name,
         protocol: 'MQTT',
         status: 'enabled',
@@ -221,8 +213,11 @@ async function createLink(name: string, target: string, port: number) {
                 },
             ],
         },
-    });
-    return (await db`SELECT id FROM link WHERE name=${name}`)[0].id;
+    };
+    // 设备配齐后才启用链路，避免用不完整的设备范围订阅并接收同一份原文。
+    await ok('POST', '/v1/links', { ...config, status: 'disabled' });
+    const [{ id }] = await db`SELECT id FROM link WHERE name=${name}`;
+    return { id, config };
 }
 
 async function createDevice(
@@ -399,8 +394,10 @@ async function verifyOfflineQueue(
             config: { ...config, topic: measurement, reports },
         });
         modelId = (await db`SELECT id FROM protocol_config WHERE name=${clientId}`)[0].id;
-        linkId = await createLink(clientId, targetId, proxy.port);
+        const queueLink = await createLink(clientId, targetId, proxy.port);
+        linkId = queueLink.id;
         deviceId = await createDevice(clientId, code, linkId, targetId, modelId);
+        await ok('PUT', `/v1/links/${linkId}`, queueLink.config);
         const samples = async () =>
             (await historyFrames(db, deviceId)).flatMap((frame) =>
                 [point, enabledPoint]
@@ -679,7 +676,8 @@ try {
     assert.equal(preview.records[0].points[0].value, '256');
     await ok('POST', '/v1/protocols', { protocol: 'MQTT', name, enabled: true, config });
     model = (await db`SELECT id FROM protocol_config WHERE name=${name}`)[0].id;
-    link = await createLink(name, target, broker.port);
+    const batchLink = await createLink(name, target, broker.port);
+    link = batchLink.id;
     for (const code of ['D001', 'D002']) {
         devices.push(await createDevice(name, code, link, target, model));
     }
@@ -721,8 +719,7 @@ try {
     try {
         await holder`BEGIN`;
         await holder`LOCK TABLE telemetry_packet IN SHARE MODE`;
-        published = true;
-        for (const socket of clients) telemetry(socket);
+        await ok('PUT', `/v1/links/${link}`, batchLink.config);
         await until(
             async () =>
                 (
@@ -1056,7 +1053,6 @@ try {
     if (link) await http('DELETE', `/v1/links/${link}`);
     if (model) await http('DELETE', `/v1/protocols/${model}`);
     if (legacyModel) await http('DELETE', `/v1/protocols/${legacyModel}`);
-    for (const socket of clients) socket.end();
     broker.stop(true);
     redis.close();
     await db.close();

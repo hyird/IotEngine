@@ -13,6 +13,7 @@
 #include <ruvia/task_group.h>
 
 #include "service/assembly/workers.h"
+#include "service/common/live/live.message.h"
 #include "service/common/messaging/redis_scope.h"
 #include "service/common/messaging/stream.h"
 #include "service/common/worker/identity.h"
@@ -87,7 +88,7 @@ ruvia::task<void> runCollector(
         co_await redis->connect();
         owner.pubSubHub = std::make_shared<service::live::LiveHub>();
         std::vector<std::string> collectorChannels{
-            service::message::consumer::inputChannel(identity.channels, service::message::configStream(identity.index, identity.instanceId)),
+            service::message::live::channel(identity.channels, service::message::live::topic::kRuntimeConfig),
             service::message::consumer::inputChannel(identity.channels, service::message::controlStream(identity.index, identity.instanceId)),
             service::message::consumer::inputChannel(identity.channels, service::message::commandStream(identity.index, true, identity.instanceId)),
             service::message::consumer::inputChannel(identity.channels, service::message::commandStream(identity.index, false, identity.instanceId)),
@@ -177,7 +178,7 @@ void CollectorWorkers::start(ruvia::redis_config redis, std::size_t count, const
                 loop,
                 redis,
                 gbConfig,
-                service::common::WorkerIdentity{ instance, index, count, service::message::RedisChannelScope{ redis.database_ } },
+                service::common::WorkerIdentity{ instance, index, count, service::message::RedisChannelScope{ redis.database_ }, count },
                 router,
                 std::move(ready),
                 stop->token()

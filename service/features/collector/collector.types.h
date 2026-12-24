@@ -277,24 +277,6 @@ using RuntimeConfigSnapshot = RuntimeSnapshot;
     return std::make_shared<const RuntimeSnapshot>(std::move(snapshot));
 }
 
-namespace ownership {
-
-struct LinkLease {
-    bool owned = false;
-    std::optional<std::chrono::steady_clock::time_point> nextAttempt;
-};
-
-struct OwnedSnapshot {
-    std::shared_ptr<const RuntimeSnapshot> snapshot;
-    std::optional<std::chrono::milliseconds> nextLeaseWait;
-    bool ownershipChanged = false;
-};
-
-} // namespace ownership
-
-} // namespace service::collector
-
-namespace service::collector {
 using ClientTargetKey = std::pair<std::string, std::string>;
 
 struct RuntimeReconcilePlan {

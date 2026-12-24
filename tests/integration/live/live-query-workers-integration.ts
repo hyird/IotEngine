@@ -1,9 +1,9 @@
-// Integration test for two independently running API instances.
+// Independent subscribers on the same multi-Worker service.
 // Run only against the disposable architecture fixture.
 import assert from 'node:assert/strict';
 import { type IncomingMessage, request } from 'node:http';
 import { openTelemetrySource, type TelemetrySource } from '../../fixtures/edge/telemetry.fixture';
-import { databaseUrl, redisUrl } from '../../fixtures/integration/architecture-fixture';
+import { apiBase, databaseUrl, redisUrl } from '../../fixtures/integration/architecture-fixture';
 import {
     ADMIN_USER_ID,
     ensureAuthSession,
@@ -17,15 +17,10 @@ import {
 } from '../../fixtures/live/sse-fixture';
 import { sharedChannel } from '../../fixtures/redis/redis_channel.fixture';
 
-const dbUrl = databaseUrl;
-const ports = (Bun.env.LIVE_QUERY_API_PORTS ?? '')
-    .split(',')
-    .map((value) => Number(value.trim()))
-    .filter((value) => Number.isInteger(value) && value > 0);
-assert.equal(ports.length, 2, 'LIVE_QUERY_API_PORTS must contain exactly two ports');
-const db = new Bun.SQL(dbUrl);
+const port = Number(new URL(apiBase).port);
+const db = new Bun.SQL(databaseUrl);
 const admin = ADMIN_USER_ID;
-const token = (user = admin) => signAccessToken(user, { username: 'live-multi-instance-test' });
+const token = (user = admin) => signAccessToken(user, { username: 'live-workers-test' });
 const wait = (milliseconds: number) => Bun.sleep(milliseconds);
 interface LinkItem {
     id: string;
@@ -60,9 +55,9 @@ const frame = (text: string): { value: LinkSnapshot | undefined; rest: string } 
         : { value: undefined, rest: text.slice(index + separator.length) };
 };
 
-async function open(port: number, path: string): Promise<SnapshotStream> {
+async function open(path: string): Promise<SnapshotStream> {
     const controller = new AbortController();
-    const response = await fetch(`http://127.0.0.1:${port}${path}`, {
+    const response = await fetch(apiBase + path, {
         headers: { Authorization: `Bearer ${token()}`, Accept: 'text/event-stream' },
         signal: controller.signal,
     });
@@ -105,7 +100,7 @@ async function open(port: number, path: string): Promise<SnapshotStream> {
     };
 }
 
-async function rawPaused(port: number, path: string): Promise<PausedStream> {
+async function rawPaused(path: string): Promise<PausedStream> {
     const req = request({
         host: '127.0.0.1',
         port,
@@ -163,15 +158,8 @@ async function rawPaused(port: number, path: string): Promise<PausedStream> {
         },
     };
 }
-async function api(
-    port: number,
-    method: string,
-    path: string,
-    body?: unknown,
-    bearer = token(),
-    status = 200
-) {
-    const response = await fetch(`http://127.0.0.1:${port}${path}`, {
+async function api(method: string, path: string, body?: unknown, bearer = token(), status = 200) {
+    const response = await fetch(apiBase + path, {
         method,
         headers: { Authorization: `Bearer ${bearer}`, 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
@@ -196,9 +184,9 @@ async function sessionRevocation() {
         assert.deepEqual(initial, new Set(['devices', 'groups', 'realtime', 'user']));
     };
     try {
-        await api(ports[1], 'POST', '/v1/roles', { name: tag, code: tag, permissions: [] });
+        await api('POST', '/v1/roles', { name: tag, code: tag, permissions: [] });
         const [role] = await db`SELECT id FROM sys_role WHERE code=${tag}`;
-        await api(ports[1], 'POST', '/v1/users', {
+        await api('POST', '/v1/users', {
             username: tag,
             password: 'local-old-password',
             role_ids: [role.id],
@@ -222,9 +210,9 @@ async function sessionRevocation() {
         });
         await expectProfile(stream);
         const me = (bearer: string, status = 200) =>
-            api(ports[0], 'GET', '/v1/auth/me', undefined, bearer, status);
+            api('GET', '/v1/auth/me', undefined, bearer, status);
         await me(logout);
-        await api(ports[1], 'POST', '/v1/auth/logout', undefined, logout);
+        await api('POST', '/v1/auth/logout', undefined, logout);
         await me(logout, 401);
         await me(sibling);
         // The original connection must also check its session before sending
@@ -238,7 +226,7 @@ async function sessionRevocation() {
 
         await me(second);
         const password = 'local-new-password';
-        await api(ports[1], 'PUT', `/v1/users/${user.id}`, { password });
+        await api('PUT', `/v1/users/${user.id}`, { password });
         await me(sibling, 401);
         await me(second, 401);
         const held = await db`SELECT aggregate_id FROM outbox_event WHERE event_type='auth.revoked'
@@ -249,7 +237,7 @@ async function sessionRevocation() {
             [logoutId, siblingId, secondId].sort()
         );
 
-        const fresh = await api(ports[1], 'POST', '/v1/auth/login', { username: tag, password });
+        const fresh = await api('POST', '/v1/auth/login', { username: tag, password });
         stream = await openSnapshotSubscription('/v1/devices/events', fresh.token, {
             includeUser: true,
         });
@@ -269,7 +257,7 @@ async function sessionRevocation() {
                 AND published_at IS NOT NULL`;
             return row.n === 3;
         }, 'delayed session revocations were not recovered');
-        await api(ports[1], 'PUT', `/v1/users/${user.id}`, { nickname: tag });
+        await api('PUT', `/v1/users/${user.id}`, { nickname: tag });
         for (;;) {
             const event = await stream.next();
             assert.notEqual(event.event, 'error', 'late revocation rejected a newer login');
@@ -283,9 +271,7 @@ async function sessionRevocation() {
         const revoked = await stream.next();
         assert.equal(revoked.event, 'error');
         assert.equal(JSON.parse(revoked.data).code, 11006);
-        console.log(
-            'PASS immediate cross-instance logout/password invalidation and delayed revocation recovery'
-        );
+        console.log('PASS immediate logout/password invalidation and delayed revocation recovery');
     } finally {
         await stream?.close();
         redis.close();
@@ -298,7 +284,7 @@ async function sessionRevocation() {
         await db`DELETE FROM sys_role WHERE code=${tag}`;
     }
 }
-async function telemetryAcrossInstances() {
+async function telemetrySubscribers() {
     const device = crypto.randomUUID();
     const model = crypto.randomUUID();
     const point = crypto.randomUUID();
@@ -334,26 +320,19 @@ async function telemetryAcrossInstances() {
         await db`INSERT INTO protocol_config(id,name,protocol,config,created_by) VALUES(${model},${model},'Modbus',${config}::jsonb,${admin})`;
         await db`INSERT INTO device(id,name,link_id,protocol_config_id,protocol_params,created_by)
             VALUES(${device},${device},${linkId},${model},'{"device_code":"1","slave_id":1,"modbus_mode":"TCP"}'::jsonb,${admin})`;
-        // 上报只进入第一个实例，另一个实例经由提交后的通知读到同样的值。
-        source = await openTelemetrySource(db, { baseUrl: `http://127.0.0.1:${ports[0]}` });
+        source = await openTelemetrySource(db);
         await source.attach(device);
-        for (const port of ports) {
-            views.push(
-                await openSnapshotSubscription('/v1/devices/events', token(), {
-                    baseUrl: `http://127.0.0.1:${port}`,
-                })
-            );
+        for (let i = 0; i < 2; ++i) {
+            views.push(await openSnapshotSubscription('/v1/devices/events', token()));
         }
         await Promise.all(views.map((view) => read(view)));
         for (const value of [19, 23]) {
             await source.report([{ device, values: { [point]: value } }]);
             await Promise.all(views.map((view) => read(view, String(value))));
         }
-        for (const port of ports) {
-            const detail = await api(port, 'GET', `/v1/devices/${device}`);
-            assert.equal(detail.elements[0].value, '23');
-        }
-        console.log('PASS both instances deliver committed readings to SSE and HTTP');
+        const detail = await api('GET', `/v1/devices/${device}`);
+        assert.equal(detail.elements[0].value, '23');
+        console.log('PASS both SSE subscribers and HTTP see the same committed readings');
     } finally {
         await Promise.all(views.map((view) => view.close()));
         await source?.close();
@@ -367,10 +346,9 @@ const linkView = (snapshot: LinkSnapshot) => {
     assert.equal(snapshot?.code, 0, JSON.stringify(snapshot).slice(0, 500));
     return (snapshot.data?.list ?? snapshot.delta?.upsert)?.find((item) => item.id === linkId);
 };
-// Link list SSE: a committed write to one link reaches every API instance as an
-// entity delta of that row, published through the outbox and the live stream.
+// A committed write reaches both link list subscribers as an entity delta.
 const linkId = crypto.randomUUID();
-const marker = `multi-instance-${crypto.randomUUID()}`;
+const marker = `live-workers-${crypto.randomUUID()}`;
 const eventsPath = `/v1/links/events?page=1&pageSize=10&keyword=${encodeURIComponent(marker)}`;
 const target = (index: number) => ({
     id: `target-${index}`,
@@ -391,25 +369,24 @@ try {
     await sessionRevocation();
     await db`INSERT INTO link(id,name,protocol,endpoint,created_by,execution,status)
         VALUES(${linkId},${marker},'Modbus',${endpoint(1)}::jsonb,${admin},'collector','disabled')`;
-    await telemetryAcrossInstances();
-    streams = await Promise.all(ports.map((port) => open(port, eventsPath)));
+    await telemetrySubscribers();
+    streams = await Promise.all([open(eventsPath), open(eventsPath)]);
     const initial = await Promise.all(streams.map((stream) => stream.next()));
     assert(
         initial.every((snapshot) => linkView(snapshot)?.debug_enabled === false),
-        'both instances must return the link snapshot'
+        'both subscribers must receive the link snapshot'
     );
 
-    // A write handled by the second instance must reach the streams of both.
-    await api(ports[1], 'PUT', `/v1/links/${linkId}/debug`, { enabled: true });
+    await api('PUT', `/v1/links/${linkId}/debug`, { enabled: true });
     const updates = await Promise.all(streams.map((stream) => stream.next()));
     assert(
         updates.every((snapshot) => linkView(snapshot)?.debug_enabled === true),
         'one committed write must reach both API streams'
     );
-    console.log('PASS one committed write reached the SSE streams of both API instances');
+    console.log('PASS one committed write reached both SSE subscribers');
 
     await streams[0].close();
-    streams[0] = await open(ports[1], eventsPath);
+    streams[0] = await open(eventsPath);
     assert.equal(
         linkView(await streams[0].next())?.debug_enabled,
         true,
@@ -422,7 +399,7 @@ try {
     // About 4 MiB of targets: one snapshot exceeds the application receive buffer.
     const targetCount = 10000;
     await db`UPDATE link SET endpoint=${endpoint(targetCount)}::jsonb WHERE id=${linkId}`;
-    const complete = await open(ports[0], eventsPath);
+    const complete = await open(eventsPath);
     streams.push(complete);
     const completeView = linkView(await complete.next());
     assert.equal(
@@ -432,13 +409,13 @@ try {
     );
     assert.equal(completeView.endpoint.targets.at(-1).name, target(targetCount - 1).name);
 
-    raw = await rawPaused(ports[0], eventsPath);
+    raw = await rawPaused(eventsPath);
     // Changes while the subscriber is paused: the stream must deliver the latest
     // state after resuming instead of an unbounded backlog of older snapshots.
     const latestName = `${marker}-latest`;
-    await api(ports[1], 'PUT', `/v1/links/${linkId}/debug`, { enabled: false });
+    await api('PUT', `/v1/links/${linkId}/debug`, { enabled: false });
     await db`UPDATE link SET name=${latestName} WHERE id=${linkId}`;
-    await api(ports[1], 'PUT', `/v1/links/${linkId}/debug`, { enabled: true });
+    await api('PUT', `/v1/links/${linkId}/debug`, { enabled: true });
     // Kernel capacity varies; require a complete latest snapshot after resuming.
     await wait(Number(Bun.env.LIVE_QUERY_SLOW_PAUSE_MS ?? 1500));
     // Each change re-queries committed state, so an earlier event may already

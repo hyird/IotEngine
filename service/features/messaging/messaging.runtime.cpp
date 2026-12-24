@@ -1,15 +1,32 @@
 #include "service/features/messaging/messaging.runtime.h"
 
+#include <algorithm>
 #include <array>
+#include <chrono>
+#include <exception>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <utility>
+#include <vector>
 
+#include <ruvia/app.h>
+#include <ruvia/operation_options.h>
+#include <ruvia/task_group.h>
+#include <ruvia/worker_timer.h>
+
+#include "service/common/live/live.message.h"
 #include "service/common/vpn/vpn.message.h"
-#include "service/infra/redis/lease.h"
+#include "service/features/messaging/outbox/outbox.transport.h"
+#include "service/infra/logging/log.h"
 #include "service/infra/worker/task_group.h"
+#include "service/infra/worker/wake.h"
 
 namespace service::messaging::outbox {
 namespace {
 
 constexpr auto kRetryDelay = std::chrono::milliseconds(250);
+constexpr auto kHealthInterval = std::chrono::seconds(5);
 
 // 数据库触发器通知的主题。重新监听后全部刷新一次，补上断开期间的变更。
 constexpr std::array kDatabaseTopics{
@@ -18,6 +35,7 @@ constexpr std::array kDatabaseTopics{
     message::live::topic::kAlertRule,
     message::live::topic::kAuth,
     message::live::topic::kCommand,
+    message::live::topic::kDeliveryTarget,
     message::live::topic::kDevice,
     message::live::topic::kDeviceGroup,
     message::live::topic::kEdge,
@@ -34,54 +52,150 @@ constexpr std::array kDatabaseTopics{
 
 } // namespace
 
+// 只在 LISTEN 会话存续期间调度。断开时先停止准入、结算并等待所有在途任务。
+struct Schedule final {
+    struct Delivery final {
+        infra::WakeLatch wake;
+        bool active{};
+        bool requested{ true };
+
+        void request() noexcept {
+            if (!std::exchange(requested, true) && !active) {
+                wake.notify();
+            }
+        }
+    };
+
+    explicit Schedule(const ruvia::worker_ref& worker)
+        : business{ infra::WakeLatch(worker) }, vpn{ infra::WakeLatch(worker) }, refresh(worker), offline(worker), metrics(worker) {}
+
+    Delivery business;
+    Delivery vpn;
+    infra::WakeLatch refresh;
+    infra::WakeLatch offline;
+    infra::WakeLatch metrics;
+    message::live::ChangeSet changes;
+    bool dirty{ true };
+
+    void sample() noexcept {
+        if (!std::exchange(dirty, true)) {
+            metrics.notify();
+        }
+    }
+};
+
+void Reports::notify(std::optional<std::string> alertIds) {
+    {
+        std::lock_guard lock(mutex_);
+        if (alertIds) {
+            constexpr auto limit = 37 * message::live::kMaximumIds; // UUID 和分隔符
+            if (alertIds->empty() || alertIds->size() + (alerts_ ? alerts_->size() : 0) >= limit) {
+                alerts_.emplace();
+            } else if (!alerts_) {
+                alerts_ = std::move(alertIds);
+            } else if (!alerts_->empty()) {
+                alerts_->append(",").append(*alertIds);
+            }
+        }
+        if (std::exchange(pending_, true)) {
+            return;
+        }
+    }
+    (void)worker_.defer_completion([self = shared_from_this()] {
+        std::optional<std::string> alerts;
+        {
+            std::lock_guard lock(self->mutex_);
+            self->pending_ = false;
+            alerts = std::exchange(self->alerts_, std::nullopt);
+        }
+        // 断线期间没有调度器，重连时会读待办并刷新全部主题。
+        if (auto* schedule = self->schedule_) {
+            schedule->business.request();
+            schedule->sample();
+            if (alerts) {
+                schedule->changes.add(message::live::topic::kAlert, *alerts);
+                schedule->refresh.notify();
+            }
+        }
+    });
+}
+
 void OutboxRuntime::start(const infra::WorkerLaunch& launch) {
     tasks_.start(launch, [this](ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop, std::size_t) {
         return run(context, ready, stop);
     });
 }
 
-void OutboxRuntime::receive(Schedule& schedule, std::optional<std::string_view> payload) {
+void OutboxRuntime::receive(Schedule& schedule, std::string_view payload) {
     constexpr std::string_view live = "live ";
-    if (!payload) {
-        for (const auto topic : kDatabaseTopics) {
-            schedule.changes.add(topic, {});
-        }
-        schedule.refresh.notify();
-        schedule.offline.notify();
-        schedule.deliver();
-    } else if (payload->starts_with(live)) {
-        const auto change = payload->substr(live.size());
+    if (payload.starts_with(live)) {
+        const auto change = payload.substr(live.size());
         const auto separator = change.find(' ');
-        schedule.changes.add(change.substr(0, separator), change.substr(separator + 1));
+        const auto topic = change.substr(0, separator);
+        if (topic == message::live::topic::kDevice || topic == message::live::topic::kLink || topic == message::live::topic::kProtocol) {
+            requestConfig_();
+        }
+        schedule.changes.add(topic, change.substr(separator + 1));
         schedule.refresh.notify();
-    } else if (*payload == "alert") {
+    } else if (payload == "alert") {
         schedule.offline.notify();
-    } else {
-        schedule.deliver();
+    } else if (payload == "outbox" || payload == "outbox:vpn") {
+        auto& delivery = payload == "outbox" ? schedule.business : schedule.vpn;
+        delivery.request();
+        schedule.sample();
     }
 }
 
-ruvia::task<void> OutboxRuntime::deliver(ruvia::web_worker_context& context, Schedule& schedule, Lane lane, Wake& wake, ruvia::stop_token stop) {
+ruvia::task<void> OutboxRuntime::deliver(ruvia::web_worker_context& context, Schedule& schedule, Lane lane, ruvia::stop_token stop) {
+    auto& delivery = lane == Lane::Business ? schedule.business : schedule.vpn;
     std::optional<Clock::time_point> deadline;
     while (!stop.stop_requested()) {
-        const auto timeout = deadline ? ruvia::operation_deadline(*deadline).timeout() : std::nullopt;
-        (void)co_await wake.wait({ .timeout_ = timeout, .stop_token_ = stop });
+        if (!delivery.requested && (!deadline || Clock::now() < *deadline)) {
+            const auto timeout = deadline ? ruvia::operation_deadline(*deadline).timeout() : std::nullopt;
+            (void)co_await delivery.wake.wait({ .timeout_ = timeout, .stop_token_ = stop });
+            continue;
+        }
         deadline.reset();
-        while (schedule.coordinator && !stop.stop_requested()) {
+        delivery.active = true;
+        Acknowledgements published;
+        bool failed = false;
+        for (;;) {
+            // 断线或停机后只结算已执行的动作，不再领取新批次。
+            const bool admit = !failed && !stop.stop_requested();
+            if (!admit && published.empty()) {
+                break;
+            }
+            if (admit) {
+                // 此前的通知已包含在下一次快照中，查询期间到达的通知必须保留。
+                delivery.requested = false;
+            }
             try {
-                observability_.incrementCounter("iot_engine_outbox_dispatch_checks_total");
-                if (!co_await dispatch(context, lane, stop)) {
-                    deadline = co_await nextAvailable(context, lane);
+                const bool settling = !published.empty();
+                auto batch = co_await advance(context, lane, std::exchange(published, {}), admit);
+                if (settling) {
+                    schedule.sample();
+                }
+                if (!admit || stop.stop_requested()) {
                     break;
                 }
-                schedule.metrics.notify();
+                if (!batch.rows) {
+                    deadline = batch.deadline;
+                    break;
+                }
+                co_await publish(context, batch, published, stop);
+                if (published.empty()) {
+                    schedule.sample();
+                }
             } catch (const std::exception& error) {
                 observability_.incrementCounter("iot_engine_outbox_dispatch_failures_total");
                 LOG_ERROR << "outbox dispatch failed: " << error.what();
-                deadline = Clock::now() + kRetryDelay;
-                break;
+                failed = true;
             }
         }
+        if (failed && co_await ruvia::sleep_for(context.worker(), kRetryDelay, stop) == ruvia::sleep_status::elapsed) {
+            delivery.requested = true;
+        }
+        delivery.active = false;
     }
 }
 
@@ -90,11 +204,11 @@ ruvia::task<void> OutboxRuntime::relay(ruvia::web_worker_context& context, Sched
     while (!stop.stop_requested()) {
         (void)co_await schedule.refresh.wait({ .timeout_ = retry, .stop_token_ = stop });
         retry.reset();
-        // 转发期间到达的变更合并到下一轮；失去协调权后由继任者整体刷新。
-        const auto changes = std::exchange(schedule.changes, {});
-        if (!schedule.coordinator) {
-            continue;
+        if (stop.stop_requested()) {
+            break;
         }
+        // 转发期间到达的变更合并到下一轮。
+        const auto changes = std::exchange(schedule.changes, {});
         try {
             co_await refresh(context, changes);
         } catch (const std::exception& error) {
@@ -113,8 +227,8 @@ ruvia::task<void> OutboxRuntime::watchOffline(ruvia::web_worker_context& context
         const auto timeout = deadline ? ruvia::operation_deadline(*deadline).timeout() : std::nullopt;
         (void)co_await schedule.offline.wait({ .timeout_ = timeout, .stop_token_ = stop });
         deadline.reset();
-        if (!schedule.coordinator || stop.stop_requested()) {
-            continue;
+        if (stop.stop_requested()) {
+            break;
         }
         try {
             deadline = co_await checkOffline(context, stop);
@@ -125,42 +239,33 @@ ruvia::task<void> OutboxRuntime::watchOffline(ruvia::web_worker_context& context
     }
 }
 
+ruvia::task<void> OutboxRuntime::publishHealth(ruvia::web_worker_context& context) {
+    try {
+        co_await publishDiagnostics(context);
+    } catch (const std::exception& error) {
+        LOG_ERROR << "worker health snapshot: " << error.what();
+    }
+}
+
 ruvia::task<void> OutboxRuntime::maintain(ruvia::web_worker_context& context, Schedule& schedule, ruvia::stop_token stop) {
     auto diagnostics = Clock::now();
-    auto outboxCleanup = Clock::time_point::max();
-    auto earliestSample = Clock::now();
-    bool dirty = false;
-    bool wasCoordinator = false;
+    auto outboxCleanup = policy_.retentionDays > 0 ? diagnostics : Clock::time_point::max();
+    auto earliestSample = diagnostics;
     while (!stop.stop_requested()) {
-        if (wasCoordinator != schedule.coordinator) {
-            wasCoordinator = schedule.coordinator;
-            diagnostics = Clock::now();
-            dirty = wasCoordinator;
-            if (wasCoordinator && policy_.retentionDays > 0) {
-                outboxCleanup = diagnostics;
-            }
-            if (!wasCoordinator) {
-                oldestOutboxAtMs_ = 0;
-                updateAgeAlert();
-                updateAlert("outbox_pending", 0, policy_.pendingAlertThreshold);
-                updateAlert("outbox_dead_lettered", 0, policy_.deadLetterAlertThreshold);
-                observability_.setGauge("iot_engine_outbox_pending", 0);
-                observability_.setGauge("iot_engine_outbox_dead_lettered", 0);
-                observability_.setGauge("iot_engine_outbox_oldest_age_ms", 0);
-            }
-        }
-        if (schedule.coordinator && dirty && Clock::now() >= earliestSample) {
+        if (schedule.dirty && Clock::now() >= earliestSample) {
+            schedule.dirty = false;
             try {
                 co_await collectMetrics(context);
-                dirty = false;
+                diagnostics = Clock::now() + kHealthInterval;
                 earliestSample = Clock::now() + std::chrono::milliseconds(250);
             } catch (const std::exception& error) {
+                schedule.dirty = true;
                 observability_.incrementCounter("iot_engine_metrics_collection_failures_total");
                 LOG_ERROR << "metrics collection failed: " << error.what();
                 earliestSample = Clock::now() + std::chrono::seconds(1);
             }
         }
-        if (schedule.coordinator && Clock::now() >= outboxCleanup) {
+        if (!stop.stop_requested() && Clock::now() >= outboxCleanup) {
             try {
                 outboxCleanup = co_await cleanup(context);
             } catch (const std::exception& error) {
@@ -174,94 +279,99 @@ ruvia::task<void> OutboxRuntime::maintain(ruvia::web_worker_context& context, Sc
             diagnostics = Clock::now();
         }
         if (Clock::now() >= diagnostics) {
-            try {
-                co_await publishDiagnostics(context);
-            } catch (const std::exception& error) {
-                LOG_ERROR << "worker health lease: " << error.what();
-            }
-            diagnostics = Clock::now() + std::chrono::seconds(5);
+            co_await publishHealth(context);
+            diagnostics = Clock::now() + kHealthInterval;
         }
-        auto deadline = diagnostics;
-        if (schedule.coordinator) {
-            deadline = (std::min)(deadline, outboxCleanup);
-            if (dirty) {
-                deadline = (std::min)(deadline, earliestSample);
-            }
-            if (const auto age = nextAgeAlert()) {
-                deadline = (std::min)(deadline, *age);
-            }
+        auto deadline = (std::min)(diagnostics, outboxCleanup);
+        if (schedule.dirty) {
+            deadline = (std::min)(deadline, earliestSample);
         }
-        const auto status = co_await schedule.metrics.wait({ .timeout_ = ruvia::operation_deadline(deadline).timeout(), .stop_token_ = stop });
-        dirty = dirty || status == ruvia::wait_status::value;
+        if (const auto age = nextAgeAlert()) {
+            deadline = (std::min)(deadline, *age);
+        }
+        (void)co_await schedule.metrics.wait({ .timeout_ = ruvia::operation_deadline(deadline).timeout(), .stop_token_ = stop });
     }
 }
 
-ruvia::task<void> OutboxRuntime::run(ruvia::web_worker_context& context, service::infra::StartupSignal& ready, ruvia::stop_token stop) {
-    const auto& identity = context.worker_state<std::optional<service::common::WorkerIdentity>>().value();
-    const std::string holderId = identity.instanceId + ":" + std::to_string(identity.index);
-    using service::infra::redis::KeyLease;
-    constexpr std::string_view leaseKey = "iot:coordinator:outbox:lease";
-    constexpr auto leaseTtl = std::chrono::seconds(5);
-    // Bound both lease operations plus the renewal delay below the TTL.
-    const auto redis = ruvia::redis(context).with_options({ .timeout_ = std::chrono::seconds(1) });
-    Schedule schedule{ Wake(context.worker()), Wake(context.worker()), Wake(context.worker()), Wake(context.worker()), Wake(context.worker()) };
-    ruvia::task_group tasks(context.worker());
-    const ruvia::stop_group lifetime({ stop, tasks.token() });
-    tasks.spawn(deliver(context, schedule, Lane::Business, schedule.business, lifetime.token()));
-    tasks.spawn(deliver(context, schedule, Lane::Vpn, schedule.vpn, lifetime.token()));
-    tasks.spawn(relay(context, schedule, lifetime.token()));
-    tasks.spawn(watchOffline(context, schedule, lifetime.token()));
-    tasks.spawn(maintain(context, schedule, lifetime.token()));
-    ready.markReady();
-    constexpr auto renewalDelay = std::chrono::seconds(2);
-    const auto leasing = redis.with_options({ .stop_token_ = lifetime.token() });
-    while (!lifetime.token().stop_requested()) {
-        // One group per lease. Only this Worker cancels its socket wait;
-        // always retire the old session before trying to acquire again.
-        ruvia::task_group listener(context.worker());
-        try {
-            if (co_await KeyLease::acquire(leasing, leaseKey, holderId, leaseTtl)) {
-                schedule.coordinator = true;
-                observability_.setGauge("iot_engine_outbox_coordinator_active", 1);
-                if (!lifetime.token().stop_requested()) {
-                    listener.spawn(listenForChanges(context.worker(), database_, listener.token(), [&schedule](std::optional<std::string_view> payload) {
-                        receive(schedule, payload);
-                    }));
-                }
-                while (co_await ruvia::sleep_for(context.worker(), renewalDelay, lifetime.token()) == ruvia::sleep_status::elapsed) {
-                    if (!co_await KeyLease::renewIfOwned(leasing, leaseKey, holderId, leaseTtl)) {
-                        break;
-                    }
-                }
-            }
-        } catch (const std::exception& error) {
-            if (!lifetime.token().stop_requested()) {
-                LOG_WARN << "outbox coordinator lease error: " << error.what();
-            }
+ruvia::task<void> OutboxRuntime::dispatch(ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop) {
+    const auto& worker = context.worker();
+    auto& reports = *context.worker_state<std::shared_ptr<Reports>>();
+    // 监听组件先于所有采集任务就绪，重连不改变所属 Worker。
+    reports.worker_ = worker;
+    while (!stop.stop_requested()) {
+        ChangeListener listener(worker);
+        if (!co_await listener.connect(*database_, stop, ready.signalled())) {
+            break;
         }
-        listener.request_stop();
-        if (schedule.coordinator && !lifetime.token().stop_requested()) {
-            schedule.coordinator = false;
-            observability_.setGauge("iot_engine_outbox_coordinator_active", 0);
-            schedule.offline.notify();
-            schedule.deliver();
+        // 首次投影在 LISTEN 就绪后启动。断线期间可能丢通知，重连时再读一次。
+        if (ready.signalled()) {
+            requestConfig_();
         }
-        co_await listener.join();
-        (void)co_await ruvia::sleep_for(context.worker(), renewalDelay, lifetime.token());
-    }
-    co_await tasks.join();
-    if (schedule.coordinator) {
+
+        Schedule schedule(worker);
+        for (const auto topic : kDatabaseTopics) {
+            schedule.changes.add(topic, {});
+        }
+        schedule.refresh.notify();
+        schedule.offline.notify();
+        observability_.setGauge("iot_engine_outbox_dispatch_active", 1);
+        ruvia::task_group tasks(worker);
+        const ruvia::stop_group lifetime({ stop, tasks.token() });
+        std::exception_ptr failure;
         try {
-            (void)co_await KeyLease::releaseIfOwned(redis, leaseKey, holderId);
-        } catch (const std::exception& error) {
-            LOG_WARN << "outbox coordinator lease release: " << error.what();
+            tasks.spawn(deliver(context, schedule, Lane::Business, lifetime.token()));
+            tasks.spawn(deliver(context, schedule, Lane::Vpn, lifetime.token()));
+            tasks.spawn(relay(context, schedule, lifetime.token()));
+            tasks.spawn(watchOffline(context, schedule, lifetime.token()));
+            tasks.spawn(maintain(context, schedule, lifetime.token()));
+            reports.schedule_ = &schedule;
+            ready.markReady();
+            co_await listener.listenForChanges(lifetime.token(), [this, &schedule](std::string_view payload) {
+                receive(schedule, payload);
+            });
+        } catch (...) {
+            failure = std::current_exception();
+        }
+        reports.schedule_ = nullptr;
+        tasks.request_stop();
+        co_await tasks.join();
+        observability_.setGauge("iot_engine_outbox_dispatch_active", 0);
+        if (failure) {
+            std::rethrow_exception(failure);
+        }
+        if (!stop.stop_requested()) {
+            co_await publishHealth(context);
         }
     }
-    observability_.setGauge("iot_engine_outbox_coordinator_active", 0);
+}
+
+ruvia::task<void> OutboxRuntime::run(ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop) {
+    if (database_) {
+        try {
+            co_await dispatch(context, ready, stop);
+        } catch (const std::exception& error) {
+            if (!ready.signalled()) {
+                throw;
+            }
+            if (!stop.stop_requested()) {
+                // 监听会话也持有进程互斥锁，不能只停调度而让其余 Worker 继续写入。
+                tasks_.fail(error.what());
+                ruvia::app().request_stop();
+            }
+        }
+    } else {
+        ready.markReady();
+        while (!stop.stop_requested()) {
+            co_await publishHealth(context);
+            if (co_await ruvia::sleep_for(context.worker(), kHealthInterval, stop) != ruvia::sleep_status::elapsed) {
+                break;
+            }
+        }
+    }
     try {
         co_await retireDiagnostics(context);
     } catch (const std::exception& error) {
-        LOG_WARN << "worker health lease retirement: " << error.what();
+        LOG_WARN << "worker health snapshot retirement: " << error.what();
     }
 }
 

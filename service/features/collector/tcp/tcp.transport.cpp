@@ -90,28 +90,14 @@ auto TcpTransport::connectionIds(std::string_view linkId) const -> std::vector<s
     return result;
 }
 
-auto TcpTransport::findClient(std::string_view linkId, std::string_view targetId) const -> ClientTarget* {
+auto TcpTransport::connectionId(std::string_view linkId, std::string_view targetId) const -> std::string {
     const auto link = links_.find(linkId);
     if (link == links_.end()) {
-        return nullptr;
+        return {};
     }
     const auto& clients = link->second.clients;
     const auto current = clients.find(targetId);
-    return current == clients.end() ? nullptr : current->second.get();
-}
-
-auto TcpTransport::connectionId(std::string_view linkId, std::string_view targetId) const -> std::string {
-    const auto* client = findClient(linkId, targetId);
-    return client ? client->connectionId : std::string{};
-}
-
-auto TcpTransport::revokeTarget(const ClientTargetKey& target, std::string_view connectionId, std::string reason) -> bool {
-    auto* client = findClient(target.first, target.second);
-    if (!client || client->connectionId != connectionId || !client->attempt) {
-        return false;
-    }
-    client->revoke(std::move(reason));
-    return true;
+    return current == clients.end() ? std::string{} : current->second->connectionId;
 }
 
 auto TcpTransport::classify(const std::error_code& error) -> Failure {
@@ -200,9 +186,11 @@ auto TcpTransport::startDefinition(const LinkDefinition& link) -> void {
 }
 
 void TcpTransport::startClient(const LinkDefinition& link, LinkRuntime& runtime, const LinkTargetDefinition& target) {
-    auto client = std::make_shared<ClientTarget>(*this, link, target);
-    runtime.clients.emplace(target.id, client);
-    client->start();
+    const auto [entry, inserted] = runtime.clients.try_emplace(target.id);
+    if (inserted) {
+        entry->second = std::make_shared<ClientTarget>(*this, link, target);
+        entry->second->connect();
+    }
 }
 
 void TcpTransport::reconcileClientTargets(const LinkDefinition& link, LinkRuntime& runtime, const std::set<ClientTargetKey>& restartClientTargets) {

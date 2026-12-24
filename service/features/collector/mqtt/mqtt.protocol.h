@@ -4,6 +4,7 @@
 #include <deque>
 #include <map>
 #include <set>
+#include <string_view>
 #include <utility>
 
 #include <ruvia/decimal_text.h>
@@ -56,6 +57,11 @@ inline Bytes acknowledgement(std::uint8_t header, std::uint16_t id) {
     return packet(header, body);
 }
 
+// 日志按 Broker + Client ID 持久化，绑定和连接标识借用当前协议会话。
+struct SessionIdentity {
+    std::string_view brokerIdentity, binding, connectionId;
+};
+
 // Empty values delete fields. A fresh CONNACK replaces the entire previous generation.
 using SessionFields = std::map<std::string, std::string, std::less<>>;
 
@@ -72,9 +78,9 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
 
     [[nodiscard]] DeadlineCapabilitySession* deadlineCapability() noexcept override { return this; }
 
-    [[nodiscard]] const std::string& brokerIdentity() const noexcept { return brokerIdentity_; }
+    [[nodiscard]] SessionIdentity identity() const noexcept { return { brokerIdentity_, binding_, connectionId_ }; }
 
-    // A different target must retire the previous owner's broker session before it subscribes.
+    // A different target must retire the previous binding's broker session before it subscribes.
     [[nodiscard]] bool restore(SessionFields fields);
 
     [[nodiscard]] SessionChanges takeChanges() { return std::exchange(changes_, {}); }

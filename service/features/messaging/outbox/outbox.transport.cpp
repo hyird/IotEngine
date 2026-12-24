@@ -19,8 +19,8 @@
 #else
 #include <asio/posix/stream_descriptor.hpp>
 #endif
-#include <libpq-fe.h>
 
+#include "service/common/database/advisory_lock.h"
 #include "service/features/messaging/outbox/outbox.entity.h"
 #include "service/infra/logging/log.h"
 
@@ -33,7 +33,7 @@ enum class Interest { Read,
                       Write };
 
 // PQconnectPoll can replace even a numerically identical descriptor. Borrow it
-// for one poll step, then keep one watch for the entire established session.
+// for one poll step; PQfinish alone owns the connection.
 class SocketWatch final {
   public:
     SocketWatch(const ruvia::worker_ref& worker, PGconn* connection)
@@ -99,7 +99,7 @@ class SocketWatch final {
             throw std::system_error(WSAGetLastError(), std::system_category());
         }
         // Even an already-ready socket completes through the worker queue so a
-        // burst of notifications cannot starve renewal or cancellation.
+        // burst of notifications cannot starve cancellation.
         if (count != 0 && !WSASetEvent(event)) {
             throw std::system_error(WSAGetLastError(), std::system_category());
         }
@@ -158,7 +158,7 @@ ruvia::task<Connection> connectListener(const ruvia::worker_ref& worker, const r
     const ruvia::operation_options options{ .timeout_ = deadline.timeout(), .stop_token_ = stop };
     // DNS, credential files and authentication are native libpq startup work.
     // Move sole ownership into each joined offload; never leave a late socket
-    // behind when the lease ends. Only readiness waits run on the Worker.
+    // behind on cancellation. Only readiness waits run on the Worker.
     auto start = [database] {
         return startConnection(database);
     };
@@ -194,8 +194,10 @@ void consume(PGconn* connection) {
     }
 }
 
-ruvia::task<void> subscribe(PGconn* connection, SocketWatch& socket, const ruvia::stop_token& stop, ruvia::operation_deadline deadline) {
-    if (!PQsendQuery(connection, kListenChanges)) {
+ruvia::task<bool> subscribe(PGconn* connection, SocketWatch& socket, const ruvia::stop_token& stop, ruvia::operation_deadline deadline) {
+    // 固定的会话级锁与 LISTEN 一次发出；不能经连接池，也不能用事务级锁。
+    const auto command = "SELECT pg_try_advisory_lock(" + std::to_string(message::lock::kServiceInstance) + "::bigint); " + kListenChanges;
+    if (!PQsendQuery(connection, command.c_str())) {
         throw std::runtime_error("PostgreSQL LISTEN send failed");
     }
     while (const auto pending = PQflush(connection)) {
@@ -204,6 +206,7 @@ ruvia::task<void> subscribe(PGconn* connection, SocketWatch& socket, const ruvia
         }
         co_await socket.wait(Interest::Write, stop, deadline);
     }
+    bool locked = false;
     bool confirmed = false;
     for (;;) {
         while (PQisBusy(connection)) {
@@ -214,53 +217,69 @@ ruvia::task<void> subscribe(PGconn* connection, SocketWatch& socket, const ruvia
         if (!result) {
             break;
         }
-        if (PQresultStatus(result.get()) != PGRES_COMMAND_OK) {
-            throw std::runtime_error("PostgreSQL LISTEN rejected");
+        if (PQresultStatus(result.get()) == PGRES_TUPLES_OK) {
+            if (std::string_view(PQgetvalue(result.get(), 0, 0)) != "t") {
+                co_return false;
+            }
+            locked = true;
+        } else if (PQresultStatus(result.get()) == PGRES_COMMAND_OK) {
+            confirmed = true;
+        } else {
+            throw std::runtime_error("PostgreSQL instance lock or LISTEN rejected");
         }
-        confirmed = true;
     }
-    if (!confirmed || PQtransactionStatus(connection) != PQTRANS_IDLE) {
+    if (!locked || !confirmed || PQtransactionStatus(connection) != PQTRANS_IDLE) {
         throw std::runtime_error("PostgreSQL LISTEN not committed");
     }
+    co_return true;
 }
 
 } // namespace
 
-ruvia::task<void> listenForChanges(
-    const ruvia::worker_ref& worker,
-    const ruvia::db_config& database,
-    ruvia::stop_token stop,
-    std::function<void(std::optional<std::string_view>)> wake
-) {
-    constexpr auto initialDelay = std::chrono::milliseconds(500);
-    auto retry = initialDelay;
+ruvia::task<bool> ChangeListener::connect(const ruvia::db_config& database, ruvia::stop_token stop, bool reconnect) {
+    auto retry = std::chrono::milliseconds(500);
     while (!stop.stop_requested()) {
+        if (reconnect && co_await ruvia::sleep_for(worker_, retry, stop) != ruvia::sleep_status::elapsed) {
+            break;
+        }
         try {
-            const auto connection = co_await connectListener(worker, database, stop);
-            SocketWatch socket(worker, connection.get());
-            co_await subscribe(connection.get(), socket, stop, ruvia::operation_deadline(database.command_timeout_));
-            retry = initialDelay;
-            // Listen first, then recover the durable snapshot. Include notifications
-            // already buffered alongside ReadyForQuery in this same wake.
-            wake(std::nullopt);
-            while (!stop.stop_requested()) {
-                while (auto* message = PQnotifies(connection.get())) {
-                    wake(std::string_view(message->extra));
-                    PQfreemem(message);
-                }
-                co_await socket.wait(Interest::Read, stop);
-                consume(connection.get());
+            auto connection = co_await connectListener(worker_, database, stop);
+            SocketWatch socket(worker_, connection.get());
+            if (co_await subscribe(connection.get(), socket, stop, ruvia::operation_deadline(database.command_timeout_))) {
+                connection_ = std::move(connection);
+                co_return !stop.stop_requested();
             }
         } catch (const std::exception& error) {
-            if (stop.stop_requested()) {
-                co_return;
+            if (!reconnect || stop.stop_requested()) {
+                throw;
             }
+            retry = (std::min)(retry * 2, std::chrono::milliseconds(30000));
             LOG_WARN << "database listener: " << error.what() << "; retry in " << retry.count() << " ms";
+            continue;
         }
-        if (co_await ruvia::sleep_for(worker, retry, stop) != ruvia::sleep_status::elapsed) {
+        // 冲突不是连接故障。首次启动直接回滚，重连时也不能反复竞争。
+        throw std::runtime_error("another IotEngine instance is already running on this database");
+    }
+    co_return false;
+}
+
+ruvia::task<void> ChangeListener::listenForChanges(ruvia::stop_token stop, std::function<void(std::string_view)> wake) {
+    SocketWatch socket(worker_, connection_.get());
+    while (!stop.stop_requested()) {
+        // ReadyForQuery 可能已经同时带回了通知。
+        while (auto* message = PQnotifies(connection_.get())) {
+            const std::unique_ptr<PGnotify, decltype(&PQfreemem)> notification(message, &PQfreemem);
+            wake(notification->extra);
+        }
+        try {
+            co_await socket.wait(Interest::Read, stop);
+            consume(connection_.get());
+        } catch (const std::exception& error) {
+            if (!stop.stop_requested()) {
+                LOG_WARN << "database listener: " << error.what() << "; reconnecting";
+            }
             co_return;
         }
-        retry = (std::min)(retry * 2, std::chrono::milliseconds(30000));
     }
 }
 

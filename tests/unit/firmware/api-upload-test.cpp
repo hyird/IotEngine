@@ -5,7 +5,6 @@
 #include <iostream>
 #include <latch>
 #include <optional>
-#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -13,9 +12,8 @@
 #include <ruvia/stop_token.h>
 #include <ruvia/worker_pool.h>
 
-#include "service/common/messaging/redis_scope.h"
+#include "service/modules/edge_node/firmware/firmware.service.h"
 #include "service/modules/edge_node/firmware/firmware.upload.h"
-#include "service/modules/edge_node/firmware/recovery.service.h"
 
 namespace {
 
@@ -64,76 +62,13 @@ class Loop final {
     ruvia::worker_ref worker_;
 };
 
-// Redis claim double: records SET NX options and DEL calls of the recovery claim.
-struct ClaimState {
-    std::set<std::string> keys;
-    std::vector<std::string> deleted;
-    std::optional<ruvia::redis_set_options> options;
-    std::size_t claims{};
-};
-
-struct ClaimResult {
-    bool applied_{};
-
-    bool applied() const { return applied_; }
-};
-
-struct ClaimRedis {
-    ClaimState* state;
-
-    ruvia::task<ClaimResult> set(std::string key, std::string, ruvia::redis_set_options options) const {
-        state->options = options;
-        const bool absent = !state->keys.contains(key);
-        if (options.condition_ != ruvia::redis_set_condition::if_absent || absent) {
-            state->keys.insert(key);
-            ++state->claims;
-        }
-        co_return ClaimResult{ absent || options.condition_ != ruvia::redis_set_condition::if_absent };
-    }
-
-    ruvia::task<std::int64_t> del(std::string key) const {
-        state->deleted.push_back(key);
-        co_return static_cast<std::int64_t>(state->keys.erase(key));
-    }
-};
-
-struct ClaimContext {
-    explicit ClaimContext(const Loop& loop) : loop_(loop) {}
-
-    friend ClaimRedis redis(ClaimContext& context) { return ClaimRedis{ &context.state }; }
-
-    const ruvia::worker_ref& worker() const { return loop_.worker(); }
-
-    ruvia::stop_token stop_token() const { return {}; }
-
-    template <typename State>
-    State& worker_state() { return identity; }
-
-    ClaimState state;
-    std::optional<service::common::WorkerIdentity> identity{
-        std::in_place,
-        "upload-test-instance",
-        0,
-        1,
-        service::message::RedisChannelScope{ 0 }
-    };
-
-  private:
-    const Loop& loop_;
-};
-
-std::string claimKey() {
-    return service::edge_node::FirmwareRecovery::claimKey("upload-test-instance");
-}
-
 void writeOrphan(const std::filesystem::path& path) {
     std::ofstream output(path);
     output << "partial bytes";
 }
 
-void testRecoveryRunsOnceAfterClaim(const std::filesystem::path& directory) {
+void testStartupRecovery(const std::filesystem::path& directory) {
     const auto first = directory / "00000000-0000-4000-8000-000000000011.upload";
-    const auto second = directory / "00000000-0000-4000-8000-000000000012.upload";
     writeOrphan(first);
     {
         // A new upload no longer recovers the directory on every request.
@@ -141,36 +76,22 @@ void testRecoveryRunsOnceAfterClaim(const std::filesystem::path& directory) {
         require(std::filesystem::exists(first), "upload creation recovered abandoned files");
     }
     Loop loop;
-    ClaimContext context(loop);
-    require(loop.run(service::edge_node::FirmwareRecovery::recover(context, directory)) == 1, "claimed recovery did not remove the abandoned upload");
-    require(!std::filesystem::exists(first), "claimed recovery left the abandoned upload");
-    require(context.state.keys.contains(claimKey()), "recovery did not claim the process instance key");
-    require(context.state.options && context.state.options->condition_ == ruvia::redis_set_condition::if_absent, "recovery claim is not SET NX");
-    require(context.state.options->expiration_ && context.state.options->expiration_->duration().has_value(), "recovery claim has no expiry");
+    const auto recover = [&loop](const auto& path) {
+        return loop.run(service::edge_node::FirmwareService::recoverUploads(loop.worker(), path, {}));
+    };
+    require(recover(directory) == 1 && !std::filesystem::exists(first), "startup recovery left the abandoned upload");
+    require(recover(directory) == 0, "recovery is not idempotent");
 
-    writeOrphan(second);
-    require(loop.run(service::edge_node::FirmwareRecovery::recover(context, directory)) == 0, "a second worker repeated the claimed recovery");
-    require(std::filesystem::exists(second), "an unclaimed worker scanned the upload directory");
-    require(context.state.deleted.empty(), "successful recovery released its claim");
-    require(FirmwareUpload::recoverAbandoned(directory) == std::optional<std::size_t>{ 1 }, "direct recovery did not remove the remaining upload");
-    require(FirmwareUpload::recoverAbandoned(directory) == std::optional<std::size_t>{ 0 }, "recovery is not idempotent");
-}
-
-void testFailedRecoveryReleasesClaim(const std::filesystem::path& directory) {
     const auto notDirectory = directory / "not-a-directory";
     writeOrphan(notDirectory);
-    Loop loop;
-    ClaimContext context(loop);
     bool failed = false;
     try {
-        (void)loop.run(service::edge_node::FirmwareRecovery::recover(context, notDirectory));
+        (void)recover(notDirectory);
     } catch (const std::exception&) {
         failed = true;
     }
     std::filesystem::remove(notDirectory);
     require(failed, "recovery failure was swallowed");
-    require(context.state.deleted == std::vector<std::string>{ claimKey() }, "failed recovery kept its claim");
-    require(!context.state.keys.contains(claimKey()), "failed recovery claim remains");
 }
 
 // Concurrent uploads share the directory lock: every simultaneous construction succeeds.
@@ -231,8 +152,7 @@ void testUploadWaitsForRecovery(const std::filesystem::path& directory) {
     require(created, "upload did not resume after recovery released its lock");
 }
 
-// An upload in its creation window holds the shared lock: recovery skips the round,
-// releases its claim and claims again until the recovery is actually performed.
+// Recovery waits until the shared lock held by a concurrent upload is released.
 void testBusyRecoveryRetriesUntilPerformed(const std::filesystem::path& directory) {
     const auto orphan = directory / "00000000-0000-4000-8000-000000000300.upload";
     writeOrphan(orphan);
@@ -242,14 +162,13 @@ void testBusyRecoveryRetriesUntilPerformed(const std::filesystem::path& director
     require(std::filesystem::exists(orphan), "skipped recovery removed files");
 
     Loop loop;
-    ClaimContext context(loop);
     std::thread releaser([&] {
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
         upload.reset();
     });
     std::size_t removed{};
     try {
-        removed = loop.run(service::edge_node::FirmwareRecovery::recover(context, directory));
+        removed = loop.run(service::edge_node::FirmwareService::recoverUploads(loop.worker(), directory, {}));
     } catch (...) {
         releaser.join();
         throw;
@@ -257,9 +176,6 @@ void testBusyRecoveryRetriesUntilPerformed(const std::filesystem::path& director
     releaser.join();
     require(removed == 1, "busy recovery was not retried to completion");
     require(!std::filesystem::exists(orphan), "retried recovery left the abandoned upload");
-    require(!context.state.deleted.empty() && context.state.deleted.front() == claimKey(), "skipped recovery kept its claim");
-    require(context.state.claims >= 2, "skipped recovery was not claimed again");
-    require(context.state.keys.contains(claimKey()), "completed recovery does not hold its claim");
 }
 
 } // namespace
@@ -344,13 +260,12 @@ int main(int argc, char** argv) {
             std::filesystem::rename(file.path, directory / "registered.bin");
         }
         require(std::filesystem::exists(directory / "registered.bin"), "registered firmware was deleted");
-        testRecoveryRunsOnceAfterClaim(directory);
-        testFailedRecoveryReleasesClaim(directory);
+        testStartupRecovery(directory);
         testConcurrentUploadsShareDirectoryLock(directory);
         testUploadWaitsForRecovery(directory);
         testBusyRecoveryRetriesUntilPerformed(directory);
         std::filesystem::remove_all(directory);
-        std::cout << "HTTP upload bounds, digest, concurrent locking, claimed recovery and cleanup passed\n";
+        std::cout << "HTTP upload bounds, digest, concurrent locking, startup recovery and cleanup passed\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

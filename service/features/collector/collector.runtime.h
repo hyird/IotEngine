@@ -17,7 +17,6 @@
 #include "service/common/messaging/stream.h"
 #include "service/common/types/uuid.h"
 #include "service/common/worker/identity.h"
-#include "service/features/collector/ownership/ownership.runtime.h"
 #include "service/features/collector/scheduling/scheduling.runtime.h"
 #include "service/features/collector/session/session.runtime.h"
 #include "service/features/collector/snapshot/snapshot.runtime.h"
@@ -73,7 +72,6 @@ class CollectorWorker final {
     void recoverClaimedMessages(std::string_view error);
     ruvia::task<void> tick();
     ruvia::task<void> waitForWork();
-    ruvia::task<bool> consumeConfig();
     ruvia::task<bool> consumeControl();
     ruvia::task<bool> consumeCommand(bool high);
     ruvia::task<std::vector<message::StreamMessage>> readAvailable(Input& input, std::size_t count);
@@ -85,7 +83,6 @@ class CollectorWorker final {
     const std::string workerInstanceId_;
     const std::string group_{ "iot-engine:collector" };
     const std::string consumer_;
-    Input config_;
     Input control_;
     Input high_;
     Input normal_;
@@ -100,7 +97,6 @@ class CollectorWorker final {
     bool stopping_ = false;
     ruvia::task_group scope_;
     TcpTransport tcp_;
-    TargetLeaseManager targets_;
     SessionRuntime sessions_;
     SnapshotManager snapshots_;
     std::shared_ptr<common::LivePort::Watcher> workWatcher_;

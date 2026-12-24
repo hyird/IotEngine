@@ -20,8 +20,6 @@ class Column final {
     std::string data_{ "{" };
 };
 
-inline constexpr std::string_view kGuard = "SELECT guard_telemetry($1::uuid[], $2::bigint[])";
-
 // 分片起点与索引从 1 开始，末尾追加哨兵偏移，空区间表示没有原文。
 inline constexpr std::string_view kInsertFrames = R"sql(
 INSERT INTO telemetry_frame(device_id, report_time, id, layout_id, received_at, backfill, replayable, readings, quality, packet_id, raw_packets)

@@ -112,6 +112,53 @@ void testWorkerCheckpoint() {
     require(!checkpoint.advance(cleared) && checkpoint.encode() == "{}" && !checkpoint.deadline(), "removing the last definition failed to retire a window");
 }
 
+void testCoarseObservations() {
+    constexpr auto config = R"({"funcs":[{"funcCode":"32","dir":"UP","elements":[{"id":"a"}]}],"derivedPoints":[{"id":"avg","kind":"average","sourceAlias":"x","windowSeconds":10,"maxAgeSeconds":60,"inputs":[{"alias":"x","pointId":"a"}]},{"id":"two","kind":"expression","expression":"v*2","inputs":[{"alias":"v","pointId":"a"}],"maxAgeSeconds":60}]})";
+    const auto plan = DerivedPointProcessor::project("device", config);
+    Checkpoint checkpoint;
+    auto first = sample("first", 60000, R"({"values":{"a":{"type":"BCD","value":"0008.00"}}})", plan);
+    first.protocol = "SL651";
+    require(!checkpoint.advance(first) && number(first, "two") == 16 && first.report->get<"values">().at("a").get<"value">()->view() == R"("0008.00")", "BCD calculation lost the original reading or its numeric value");
+    Checkpoint restored;
+    restored.restore(checkpoint.encode());
+    auto next = sample("next", 60000, R"({"values":{"a":{"type":"BCD","value":"-0001.50"}}})", plan);
+    next.protocol = "SL651";
+    next.occurredAtMs += 1000;
+    require(!restored.advance(next) && number(next, "two") == -3 && number(next, "avg") == 3.25 && restored.deadline() == 70000, "distinct observations in one minute did not share the event-time window");
+    const auto expired = restored.expire();
+    require(expired && !number(*expired, "avg") && quality(*expired, "avg") == "missing", "equal-time samples did not expire together");
+    auto text = sample("label", 120000, R"({"values":{"a":{"type":"HEX","value":"0012"}}})", plan);
+    text.protocol = "SL651";
+    require(!restored.advance(text) && !number(text, "two"), "a non-BCD string became a decimal input");
+    auto bad = sample("bad", 180000, R"({"values":{"a":{"type":"BCD","value":"12.30x"}}})", plan);
+    bad.protocol = "SL651";
+    require(!restored.advance(bad) && !number(bad, "two"), "a partial BCD number was accepted");
+
+    // Edge 原文解码后的独立派生帧仍按观测分钟入历史，窗口则按各自的发报秒滑动。
+    const auto edgePlan = DerivedPointProcessor::project("device", config, {}, "snapshot");
+    auto early = sample("early", 60000, R"({"values":{"a":{"type":"BCD","value":"0004","sample_time_ms":115000}}})", edgePlan);
+    auto late = sample("late", 60000, R"({"values":{"a":{"type":"BCD","value":"0008","sample_time_ms":119000}}})", edgePlan);
+    early.protocol = late.protocol = "SL651";
+    early.source = late.source = "edge";
+    early.occurredAtMs = 115100;
+    late.occurredAtMs = 121000;
+    Checkpoint edge;
+    const auto initial = edge.advance(early);
+    require(initial && initial->observedAtMs == 60000 && number(*initial, "two") == 8 && edge.deadline() == 125000, "SL651 sending second was ahead of the calculation clock");
+    const auto combined = edge.advance(late);
+    require(combined && combined->observedAtMs == 60000 && number(*combined, "avg") == 6 && number(*combined, "two") == 16, "SL651 calculation lost a sample or changed the independent history timestamp");
+    Checkpoint resumed;
+    resumed.restore(edge.encode());
+    const auto slid = resumed.expire();
+    require(slid && slid->observedAtMs == 125000 && number(*slid, "avg") == 8 && resumed.deadline() == 129000, "restored SL651 samples expired at the minute instead of their sending seconds");
+
+    auto ahead = sample("ahead", 60000, R"({"values":{"a":{"type":"BCD","value":"0004","sample_time_ms":119000}}})", plan);
+    ahead.protocol = "SL651";
+    ahead.occurredAtMs = 118000;
+    Checkpoint skewed;
+    require(!skewed.advance(ahead) && number(ahead, "two") == 8 && skewed.deadline() == 70000, "a future sending time displaced the observation minute");
+}
+
 void testWorkerMultiSource(std::string_view config, std::span<const std::string_view> sources) {
     const auto plan = DerivedPointProcessor::project("device", config, sources, "snapshot");
     require(plan != nullptr, "snapshot projection is empty");
@@ -176,6 +223,7 @@ int main() {
     try {
         using service::utils::Expression;
         testWorkerCheckpoint();
+        testCoarseObservations();
         const auto configuration = ruvia::json_value::parse(R"json({"registers":[{"id":"00000000-0000-4000-8000-000000000001"}],"derivedPoints":[{"id":"00000000-0000-4000-8000-000000000002","name":"pressure","kind":"expression","valueType":"number","expression":"if(p > 100, p / 1000, p)","inputs":[{"alias":"p","pointId":"00000000-0000-4000-8000-000000000001"}],"unit":"kPa","unitMode":"conditional","unitRules":[{"condition":"p > 100","unit":"MPa"}],"maxAgeSeconds":10,"visible":true}],"pointVisibility":{"00000000-0000-4000-8000-000000000001":false}})json").value();
         require(orderDerivedPoints(configuration).size() == 1, "configuration must decode and validate");
         const auto structuralError = [](std::string_view json) -> std::optional<service::common::DerivedPointError> {

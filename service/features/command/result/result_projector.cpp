@@ -18,7 +18,6 @@
 #include "service/common/command/command.message.h"
 #include "service/common/types/uuid.h"
 #include "service/features/command/command_events.h"
-#include "service/infra/database/commit.h"
 #include "service/modules/command/command.tables.entity.h"
 
 namespace service::command {
@@ -152,7 +151,6 @@ ruvia::task<void> ResultProjector::project(ruvia::web_worker_context& context, s
         co_return;
     }
     co_await db(context).in_transaction([&context, &incoming, messages](ruvia::db_transaction& transaction) -> ruvia::task<void> {
-        (void)co_await transaction.query(infra::database::kDeferFlush);
         auto outcomeBuilder = resultUpdate(transaction, *incoming);
         auto updated = co_await outcomeBuilder.get_scalars<std::int64_t>();
         if (updated.empty()) {
@@ -167,7 +165,6 @@ ruvia::task<void> ResultProjector::project(ruvia::web_worker_context& context, s
         }
         co_await appendUpdatedEvents(transaction, context.worker_state<common::UuidV7State>(), ids);
     });
-    co_await infra::database::flushCommitted(db(context));
 }
 
 } // namespace service::command

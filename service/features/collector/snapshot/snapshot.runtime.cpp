@@ -9,9 +9,7 @@
 #include <ruvia/timeout_duration.h>
 
 #include "service/features/collector/collector.processor.h"
-#include "service/features/collector/ownership/ownership.processor.h"
 #include "service/features/collector/session/session.runtime.h"
-#include "service/features/collector/snapshot/snapshot.protocol.h"
 #include "service/features/collector/state/state.processor.h"
 #include "service/features/collector/tcp/tcp.transport.h"
 #include "service/infra/logging/log.h"
@@ -25,103 +23,41 @@ constexpr std::size_t kLinkBatch = 128;
 SnapshotManager::SnapshotManager(ruvia::redis_executor redis, const common::WorkerIdentity& identity, const std::string& workerInstanceId, ruvia::task_group& scope, SessionRuntime& sessions, const TcpTransport& tcp)
     : redis_(std::move(redis)), identity_(identity), workerInstanceId_(workerInstanceId), scope_(scope), sessions_(sessions), tcp_(tcp) {}
 
-ruvia::task<ownership::OwnedSnapshot> SnapshotManager::retainLinks(bool refresh) {
-    auto owned = co_await ownership::retain(redis_, desiredSnapshot_, identity_.instanceId, linkLeases_, refresh ? nullptr : sessions_.snapshot());
-    nextOwnershipRefresh_ = owned.nextLeaseWait ? std::optional{ ruvia::deadline_after(*owned.nextLeaseWait) } : std::nullopt;
-    co_return owned;
-}
-
 ruvia::task<void> SnapshotManager::initialize() {
     loadedConfigVersion_ = co_await config::activeVersion(redis_);
-    desiredConfigVersion_ = loadedConfigVersion_;
-    desiredSnapshot_ = std::make_shared<const RuntimeSnapshot>(co_await config::load(redis_, desiredConfigVersion_, identity_.index, identity_.count));
-    auto owned = co_await retainLinks(true);
-    loadedSignature_ = config::signature(*owned.snapshot);
-    sessions_.initialize(std::move(owned.snapshot));
+    sessions_.initialize(std::make_shared<const RuntimeSnapshot>(co_await config::load(redis_, loadedConfigVersion_, identity_.index, identity_.count)));
     co_await CollectorStateProcessor::publishWorker(redis_, identity_.index, workerInstanceId_, loadedConfigVersion_, identity_.instanceId);
     // 首次续租分散在一个周期内，不让所有 Worker 同时向 Redis 提交整批设备路由。
     nextStateRefresh_ = ruvia::deadline_after(std::chrono::milliseconds(5000 * (identity_.index + 1) / identity_.count));
-    nextConfigRecovery_ = ruvia::deadline_after(kConfigRecoveryWindow);
 }
 
-SnapshotManager::Clock::time_point SnapshotManager::nextDeadline() const noexcept {
-    const auto deadline = (std::min)(nextStateRefresh_, nextConfigRecovery_);
-    return nextOwnershipRefresh_ ? (std::min)(deadline, *nextOwnershipRefresh_) : deadline;
-}
-
-ruvia::task<bool> SnapshotManager::poll(bool notified) {
-    const auto now = Clock::now();
-    const bool recoverConfig = now >= nextConfigRecovery_;
-    const bool readSnapshot = notified || needsConfigSnapshot_ || recoverConfig;
-    const bool missedNotification = recoverConfig && !notified && !needsConfigSnapshot_;
-    if (readSnapshot) {
-        nextConfigRecovery_ = ruvia::deadline_after(now, kConfigRecoveryWindow);
+ruvia::task<void> SnapshotManager::refresh() {
+    // 加载期间收到的下一次变更留到下一轮。
+    if (std::exchange(needsConfigSnapshot_, false)) {
+        co_await refreshConfigState();
     }
-    bool changed = false;
-    if (readSnapshot || (nextOwnershipRefresh_ && now >= *nextOwnershipRefresh_)) {
-        changed = co_await refreshConfigState(readSnapshot);
-    }
-    if (changed && missedNotification) {
-        LOG_WARN << "[Collector] runtime config recovered without a notification: version=" << loadedConfigVersion_;
-    }
-    if (now >= nextStateRefresh_) {
-        co_await renewWorkerState();
-    }
-    co_return changed;
-}
-
-ruvia::task<void> SnapshotManager::onTimeout() {
-    const auto now = std::chrono::steady_clock::now();
-    if (nextOwnershipRefresh_ && now >= *nextOwnershipRefresh_) {
-        (void)co_await refreshConfigState(false);
-    }
-    if (now >= nextConfigRecovery_) {
-        nextConfigRecovery_ = ruvia::deadline_after(now, kConfigRecoveryWindow);
-        if (co_await refreshConfigState(true)) {
-            LOG_WARN << "[Collector] runtime config recovered without a notification: version=" << loadedConfigVersion_;
-        }
-    }
-    if (now >= nextStateRefresh_) {
+    if (Clock::now() >= nextStateRefresh_) {
         co_await renewWorkerState();
     }
 }
 
-ruvia::task<bool> SnapshotManager::refreshConfigState(bool readSnapshot) {
-    if (readSnapshot) {
-        auto version = co_await config::activeVersion(redis_);
-        if (version != desiredConfigVersion_) {
-            desiredSnapshot_ = std::make_shared<const RuntimeSnapshot>(co_await config::load(redis_, version, identity_.index, identity_.count));
-            desiredConfigVersion_ = std::move(version);
-        }
-        linkLeases_.clear();
+ruvia::task<void> SnapshotManager::refreshConfigState() {
+    auto version = co_await config::activeVersion(redis_);
+    if (version == loadedConfigVersion_) {
+        co_return;
     }
-    auto owned = co_await retainLinks(readSnapshot);
-    if (!readSnapshot && !owned.ownershipChanged) {
-        co_return false;
-    }
-    auto signature = config::signature(*owned.snapshot);
-    const bool changed = desiredConfigVersion_ != loadedConfigVersion_ || signature != loadedSignature_;
-    if (changed) {
-        std::vector<std::string> removedLinks;
-        const auto previous = sessions_.snapshot();
-        for (const auto& link : previous->links) {
-            if (!owned.snapshot->findLink(link.id)) {
-                removedLinks.push_back(link.id);
-            }
+    auto snapshot = std::make_shared<const RuntimeSnapshot>(co_await config::load(redis_, version, identity_.index, identity_.count));
+    const auto previous = sessions_.snapshot();
+    const auto plan = sessions_.reconcile(snapshot);
+    co_await sessions_.refresh(plan);
+    for (const auto& link : previous->links) {
+        if (!snapshot->findLink(link.id)) {
+            dirtyLinkStates_.erase(link.id);
+            co_await CollectorStateProcessor::eraseLink(redis_, link.id, identity_.index, workerInstanceId_, identity_.instanceId);
         }
-        // 在让出执行权前同步切换协议、传输、派生计算和入站诊断的配置。
-        const auto plan = sessions_.reconcile(std::move(owned.snapshot));
-        loadedSignature_ = std::move(signature);
-        for (const auto& linkId : removedLinks) {
-            dirtyLinkStates_.erase(linkId);
-            co_await CollectorStateProcessor::eraseLink(redis_, linkId, identity_.index, workerInstanceId_, identity_.instanceId);
-        }
-        co_await sessions_.refresh(plan);
-        loadedConfigVersion_ = desiredConfigVersion_;
-        co_await CollectorStateProcessor::publishWorker(redis_, identity_.index, workerInstanceId_, loadedConfigVersion_, identity_.instanceId);
     }
-    needsConfigSnapshot_ = false;
-    co_return changed;
+    co_await CollectorStateProcessor::publishWorker(redis_, identity_.index, workerInstanceId_, version, identity_.instanceId);
+    loadedConfigVersion_ = std::move(version);
 }
 
 ruvia::task<void> SnapshotManager::erase() {

@@ -9,17 +9,6 @@
 
 namespace service::command::persistence {
 
-// Redis 动态连接键使用完整身份和 TTL；命令读取不延长租约。
-// KEYS[1]=设备连接键，ARGV[1]=链路属主键前缀，ARGV[2]=进程存活频道前缀。
-inline constexpr std::string_view kDeviceRouteReadScript = R"lua(
-if redis.call('PTTL', KEYS[1]) <= 0 then return {} end
-local route = redis.call('HMGET', KEYS[1], 'worker_id', 'instance_id', 'connection_id', 'session_epoch', 'worker_instance_id', 'link_id')
-for index = 1, 6 do if not route[index] or route[index] == '' then return {} end end
-if redis.call('GET', ARGV[1] .. route[6]) ~= route[2] then return {} end
-if redis.call('PUBSUB', 'NUMSUB', ARGV[2] .. route[2])[2] == 0 then return {} end
-return route
-)lua";
-
 // KEYS: 队列、Stream 输入频道。ARGV: 类型、深度上限、条数、最少接受条数，随后为
 // List 二进制值或每条 Stream 的“字段值个数 + 键值对”。已认领命令按余量接受前缀，整批提交则要求全部放得下。
 inline constexpr std::string_view kPendingBatchDispatchScript = R"lua(

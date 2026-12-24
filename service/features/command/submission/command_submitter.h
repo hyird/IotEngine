@@ -1,6 +1,7 @@
 #pragma once
 
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -38,7 +39,8 @@ class CommandSubmitter final {
         bool edgeOnline{ false };
     };
 
-    ruvia::task<PrefetchedTarget> prefetchTarget(std::string_view deviceId) const;
+    // 输入是本次提交中按 UUID 排序、去重的设备，结果与输入一一对应。
+    ruvia::task<std::vector<PrefetchedTarget>> prefetchTargets(std::span<const std::string_view> deviceIds) const;
     ruvia::task<std::vector<std::string>> submitInTransaction(ruvia::db_transaction& transaction, const CommandSubmission& submission, const PrefetchedTarget& prefetched) const;
     ruvia::task<std::vector<std::string>> submit(const CommandSubmission& submission);
 

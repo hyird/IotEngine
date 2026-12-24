@@ -22,7 +22,6 @@
 #include "service/features/command/command_events.h"
 #include "service/features/command/dispatch/command_dispatcher.internal.h"
 #include "service/features/edge/session/session.processor.h"
-#include "service/infra/database/commit.h"
 #include "service/infra/redis/commands.h"
 #include "service/modules/command/command.tables.entity.h"
 
@@ -31,7 +30,6 @@ namespace {
 
 using Operation = entities::CommandOperationEntity;
 using Type = ruvia::db_data_type;
-using ClaimedCommands = ruvia::entity_rows<persistence::ClaimedCommand>;
 
 using detail::DispatchOutcome;
 
@@ -226,8 +224,14 @@ ruvia::task<void> persistDispatchOutcomes(ruvia::web_worker_context& context, co
             unpublishedOpIds.push_back(outcome.id);
         }
     }
-    co_await db(context).in_transaction([&](ruvia::db_transaction& update) -> ruvia::task<void> {
-        (void)co_await update.query(infra::database::kDeferFlush);
+    const auto database = db(context);
+    if (unpublishedOpIds.empty()) {
+        // 正常入队只需一次写入，不回传 ID，也不生成终态事件。
+        const auto update = outcomeOperationsUpdate(database.repository<Operation>(), outcomes);
+        (void)co_await update.execute();
+        co_return;
+    }
+    co_await database.in_transaction([&](ruvia::db_transaction& update) -> ruvia::task<void> {
         auto outcomeBuilder = outcomeOperationsUpdate(update.repository<Operation>(), outcomes);
         // 只为本次确实改变了状态的命令写终态事件。
         outcomeBuilder.returning({ { "id", Operation::column<"id">("o").to_expr().cast(Type::text) } });
@@ -239,23 +243,21 @@ ruvia::task<void> persistDispatchOutcomes(ruvia::web_worker_context& context, co
             co_await appendUpdatedEvents(update, context.worker_state<common::UuidV7State>(), unpublishedOpIds);
         }
     });
-    co_await infra::database::flushCommitted(db(context));
 }
 
 ruvia::task<void> expireOverdue(ruvia::web_worker_context& context) {
     co_await db(context).in_transaction([&context](ruvia::db_transaction& expiry) -> ruvia::task<void> {
         auto overdueBuilder = overdueOperationsUpdate(expiry);
         auto expired = co_await overdueBuilder.get_scalars<std::string>();
-        if (expired.empty()) {
-            co_return;
+        if (!expired.empty()) {
+            const std::vector<std::string_view> expiredIds(expired.begin(), expired.end());
+            co_await appendUpdatedEvents(expiry, context.worker_state<common::UuidV7State>(), expiredIds);
         }
-        const std::vector<std::string_view> expiredIds(expired.begin(), expired.end());
-        co_await appendUpdatedEvents(expiry, context.worker_state<common::UuidV7State>(), expiredIds);
     });
 }
 
 auto dispatchDelayQuery(ruvia::web_worker_context& context) {
-    // 有待认领命令时 EXISTS 命中即返回；否则只按最近截止唤醒，无在途命令时只等通知。
+    // 只有最近截止时间已到才开过期事务。待认领命令缩短休眠，不掩盖已过期的命令。
     const auto operations = db(context).repository<Operation>();
     auto pending = activeDeliveries(operations);
     pending.select({ Operation::column<"id">("o").select() }).and_where(pendingDelivery());
@@ -263,7 +265,8 @@ auto dispatchDelayQuery(ruvia::web_worker_context& context) {
     nearest.select({ Operation::column<"deadline">("o").select() }).order_by(Operation::column<"deadline">("o").asc()).limit(1);
     const auto delayMs = ruvia::pg_expr::extract(ruvia::pg_date_part::epoch, nearest.subquery() - ruvia::pg_expr::clock_timestamp()) * 1000;
     auto builder = operations.query_builder();
-    builder.from_nothing().select(ruvia::db_expr::case_when({ { pending.exists(), ruvia::db_expr::value(0).cast(Type::big_int) } }, ruvia::db_expr::call("ceil", { delayMs }).cast(Type::big_int)), "delay");
+    const auto retry = ruvia::db_expr::case_when({ { pending.exists(), ruvia::db_expr::value(25).cast(Type::big_int) } }, ruvia::db_expr::null());
+    builder.from_nothing().select(ruvia::db_expr::least({ ruvia::db_expr::call("ceil", { delayMs }).cast(Type::big_int), retry }), "delay");
     return builder;
 }
 
@@ -383,13 +386,9 @@ ruvia::task<bool> CommandDispatcher::enqueue(const ruvia::redis_executor& redis,
 // Claim is committed BEFORE touching the physical delivery path. A crashed or ambiguous
 // attempt is never replayed automatically: old EdgeNode cannot promise durable deduplication.
 ruvia::task<std::optional<std::chrono::milliseconds>> CommandDispatcher::dispatch(ruvia::web_worker_context& context) {
-    const auto claimed = co_await db(context).in_transaction([](ruvia::db_transaction& transaction) -> ruvia::task<ClaimedCommands> {
-        (void)co_await transaction.query(infra::database::kDeferFlush);
-        auto claim = claimCommandsQuery(transaction.repository<Operation>());
-        co_return co_await claim.get_many<persistence::ClaimedCommand>();
-    });
+    const auto claim = claimCommandsQuery(db(context).repository<Operation>());
+    const auto claimed = co_await claim.get_many<persistence::ClaimedCommand>();
     if (!claimed.empty()) {
-        co_await infra::database::flushCommitted(db(context));
         const auto& scope = context.worker_state<std::optional<common::WorkerIdentity>>().value().channels;
         const auto result = co_await detail::deliverClaimedCommands(redis(context), scope, claimed.rows());
         co_await persistDispatchOutcomes(context, result.outcomes);
@@ -397,9 +396,12 @@ ruvia::task<std::optional<std::chrono::milliseconds>> CommandDispatcher::dispatc
             co_await edge::dispatch::notifyNode(redis(context), scope, node);
         }
     }
-    co_await expireOverdue(context);
     auto delayQueryBuilder = dispatchDelayQuery(context);
-    const auto delay = co_await delayQueryBuilder.get_scalar<std::int64_t>();
+    auto delay = co_await delayQueryBuilder.get_scalar<std::int64_t>();
+    if (delay && *delay <= 0) {
+        co_await expireOverdue(context);
+        delay = co_await delayQueryBuilder.get_scalar<std::int64_t>();
+    }
     if (!delay) {
         co_return std::nullopt;
     }

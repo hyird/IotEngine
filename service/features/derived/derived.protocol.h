@@ -118,8 +118,9 @@ class Calculation final {
         std::set<std::string> updated;
         for (const auto& [id, sample] : incoming) {
             const auto found = state.latest.find(id);
-            // Replays and older observations cannot change a completed window.
-            if (found != state.latest.end() && sample.at <= found->second.at) {
+            // 归属方已按采集标识去重。SL651 等协议的观测时间只有分钟精度，
+            // 同一时刻的不同采集仍按到达顺序逐条计算；更早的观测不得倒退窗口。
+            if (found != state.latest.end() && sample.at < found->second.at) {
                 continue;
             }
             state.latest[id] = sample;

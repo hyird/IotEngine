@@ -2,7 +2,12 @@ import assert from 'node:assert/strict';
 import { HttpRequestError } from '../../../web/lib/http';
 import { LiveSubscriptions } from '../../../web/lib/live_subscriptions';
 import { SseTransport } from '../../../web/lib/sse_transport';
-import { apiBase, databaseUrl, redisUrl } from '../../fixtures/integration/architecture-fixture';
+import {
+    apiBase,
+    collectorInstanceId,
+    databaseUrl,
+    redisUrl,
+} from '../../fixtures/integration/architecture-fixture';
 import {
     ADMIN_USER_ID,
     ensureAuthSession,
@@ -224,11 +229,9 @@ try {
             (await db`SELECT id FROM link WHERE id=${expiring} AND NOT debug_enabled`).length === 1,
         'expired debug lease did not disable capture'
     );
-    const ownerKey = 'iot:v2:owner:link:' + expiring;
-    // The collector may already own the link. Inject the wrong type into a
-    // private runtime slot, not into the collector's string lease.
-    const testOwner = crypto.randomUUID();
-    const runtimeKey = `iot:runtime:link:${expiring}:worker:${testOwner}:0`;
+    // The disabled fixture link has no live socket or runtime writer.
+    const instance = await collectorInstanceId(redis);
+    const runtimeKey = `iot:runtime:link:${expiring}:worker:${instance}:0`;
     type LinkPage = { list: { id: string; name: string }[]; total: number };
     const attempts: number[] = [];
     const errors: Error[] = [];
@@ -267,7 +270,7 @@ try {
     try {
         const initial = await page.first(signal);
         assert.equal(initial.list.find((row) => row.id === expiring)?.name, originalName);
-        await redis.send('MSET', [ownerKey, testOwner, runtimeKey, 'invalid']);
+        await redis.send('SET', [runtimeKey, 'invalid']);
         const response = await fetch(apiBase + '/v1/links?keyword=' + tag, {
             headers: { Authorization: 'Bearer ' + token(admin) },
             signal: AbortSignal.timeout(10000),
@@ -282,7 +285,7 @@ try {
         assert(failure instanceof HttpRequestError);
         assert.equal(failure.status, 503);
         assert.equal(failure.code, 10009);
-        await redis.send('DEL', [ownerKey, runtimeKey]);
+        await redis.send('DEL', [runtimeKey]);
         await db`UPDATE link SET name=${recoveredName} WHERE id=${expiring}`;
         const recovery = page.first(signal);
         resume.resolve();
@@ -311,7 +314,7 @@ try {
     } finally {
         release();
         resume.resolve();
-        await redis.send('DEL', [ownerKey, runtimeKey]);
+        await redis.send('DEL', [runtimeKey]);
     }
     await db`DELETE FROM link WHERE id IN (${collectorLinks[0]},${collectorLinks[1]})`;
     console.log('PASS edge links precede manual links in HTTP and SSE across pagination');
@@ -327,21 +330,8 @@ try {
     await request('PUT', `/v1/links/${link}/debug`, { enabled: true });
     assert.equal(await queuedEndpointDebug(), true);
     const revision = await revisionCount();
-    const configEvents = Number(
-        (
-            await db`SELECT count(*)::int AS n FROM outbox_event WHERE event_type='config.changed' AND aggregate_id=${link}`
-        )[0].n
-    );
     await request('PUT', `/v1/links/${link}/debug`, { enabled: true });
     assert.equal(await revisionCount(), revision, 'same debug value created another edge revision');
-    assert.equal(
-        Number(
-            (
-                await db`SELECT count(*)::int AS n FROM outbox_event WHERE event_type='config.changed' AND aggregate_id=${link}`
-            )[0].n
-        ),
-        configEvents
-    );
 
     const subscription = await subscribe();
     assert.equal((await snapshot(subscription, 'links')).list[0].debug_enabled, true);
@@ -447,7 +437,6 @@ try {
         `iot:edge:config-revision:${node}`,
     ]);
     await db`DELETE FROM device WHERE id=${device}`;
-    await db`DELETE FROM outbox_event WHERE aggregate_id IN (${link},${device},${model})`;
     await db`DELETE FROM edge_config_revision WHERE node_id=${node}`;
     await db`DELETE FROM link WHERE id IN (${link},${deniedLink},${collectorLinks[0]},${collectorLinks[1]})`;
     if (model) await db`DELETE FROM protocol_config WHERE id=${model}`;

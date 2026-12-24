@@ -21,14 +21,12 @@ struct LiveSubscription {
 };
 
 struct TelemetryPort final {
-    ruvia::task<void> (*projectDevice)(ruvia::context&, std::string_view){};
-    ruvia::task<void> (*projectProtocol)(ruvia::context&, std::string_view){};
     ruvia::task<void> (*eraseDevice)(ruvia::context&, std::string_view){};
     ruvia::task<message::telemetry::LiveBatch> (*readLive)(ruvia::context&, std::span<const std::string_view>){};
     std::unique_ptr<LiveSubscription> (*subscribe)(ruvia::context&){};
 
     [[nodiscard]] explicit operator bool() const noexcept {
-        return projectDevice && projectProtocol && eraseDevice && readLive && subscribe;
+        return eraseDevice && readLive && subscribe;
     }
 };
 

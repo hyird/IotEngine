@@ -7,7 +7,9 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
+#include <vector>
 
 #include <ruvia/db_installer.h>
 #include <ruvia/db_pg_repository.h>
@@ -28,12 +30,9 @@ namespace service::access {
 
 namespace session {
 template <typename Context>
-static ruvia::task<void> refresh(Context& context, bool onlyIfMissing = false) {
+static ruvia::task<void> refresh(Context& context) {
     for (int attempt = 0; attempt < 4; ++attempt) {
         const auto expected = (co_await redis(context).get(service::message::access::session::kActiveVersionKey)).value_or("");
-        if (onlyIfMissing && !expected.empty()) {
-            co_return;
-        }
         const auto expiresAtMs = (ruvia::db_expr::coalesce({ (ruvia::pg_expr::extract(ruvia::pg_date_part::epoch, (service::open_access::entities::OpenAccessKeyEntity::column<"expires_at">("key").to_expr())) * ruvia::db_expr::value(std::int64_t{ 1000 })).cast(ruvia::db_data_type::big_int), ruvia::db_expr::value(std::int64_t{ 0 }) })).cast(ruvia::db_data_type::text);
         const std::array bindingOrder{
             service::open_access::entities::OpenAccessKeyDeviceEntity::column<"device_id">("binding").asc()
@@ -87,29 +86,13 @@ static ruvia::task<void> refresh(Context& context, bool onlyIfMissing = false) {
     throw std::runtime_error("access sessions changed repeatedly during publication");
 }
 
-ruvia::task<void> ensure(ruvia::web_worker_context& context) {
-    if (co_await redis(context).get(service::message::access::session::kActiveVersionKey)) {
-        co_return;
-    }
-    co_await refresh(context, true);
-}
-
-ruvia::task<void> applyChanges(ruvia::web_worker_context& context, const std::vector<message::StreamMessage>& messages) {
-    const bool changed = std::ranges::any_of(messages, [](const message::StreamMessage& message) {
-        const auto aggregate = message.get("aggregate");
-        return aggregate == "access_key" || aggregate == "device";
-    });
-    if (changed) {
-        co_await refresh(context);
-    }
+ruvia::task<void> refresh(ruvia::web_worker_context& context) {
+    return refresh<ruvia::web_worker_context>(context);
 }
 } // namespace session
 
 common::AccessControlPort controlPort() noexcept {
-    return { .refresh = [](ruvia::context& context) {
-                return session::refresh(context);
-            },
-             .audit = &AccessAuditor::publish };
+    return { .refresh = &session::refresh<ruvia::context>, .audit = &AccessAuditor::publish };
 }
 
 } // namespace service::access

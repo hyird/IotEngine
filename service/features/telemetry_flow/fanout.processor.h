@@ -5,15 +5,16 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <optional>
-#include <set>
+#include <mutex>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <ruvia/stop_token.h>
 #include <ruvia/task.h>
 #include <ruvia/web_worker.h>
+#include <ruvia/worker_ref.h>
 
 #include "service/features/live/hub/hub.processor.h"
 #include "service/features/telemetry/latest/latest.processor.h"
@@ -52,11 +53,68 @@ struct LiveEndpoint final {
     [[nodiscard]] Audience audience(const Changes& changes) const {
         return { !changes.realtime.empty() && realtime->load(), !changes.history.empty() && history->load(), changes.deltas.empty() ? 0 : devices->generation() };
     }
+
+    // 队列满时只合并失效主题，不积压帧。完成通道只唤醒目标上已运行的维护任务。
+    class Overflow final {
+      public:
+        void bind(ruvia::worker_ref worker, const std::shared_ptr<infra::WakeLatch>& wake) {
+            std::lock_guard lock(mutex_);
+            worker_ = std::move(worker);
+            wake_ = wake;
+        }
+
+        void signal(Audience audience) {
+            ruvia::worker_ref worker;
+            std::weak_ptr<infra::WakeLatch> wake;
+            {
+                std::lock_guard lock(mutex_);
+                const bool pending = realtime_ || history_;
+                realtime_ = realtime_ || audience.realtime || audience.generation;
+                history_ = history_ || audience.history;
+                if (pending) {
+                    return;
+                }
+                worker = worker_;
+                wake = wake_;
+            }
+            (void)worker.defer_completion([wake = std::move(wake)] {
+                if (const auto target = wake.lock()) {
+                    target->notify();
+                }
+            });
+        }
+
+        void flush(latest::LiveView& view, live::LiveHub& hub, std::string_view realtime, std::string_view history) {
+            bool reset;
+            bool refreshHistory;
+            {
+                std::lock_guard lock(mutex_);
+                reset = std::exchange(realtime_, false);
+                refreshHistory = std::exchange(history_, false);
+            }
+            if (reset) {
+                view.invalidate();
+                hub.notifySubscribers(realtime, {});
+            }
+            if (refreshHistory) {
+                hub.notifySubscribers(history, {});
+            }
+        }
+
+      private:
+        std::mutex mutex_;
+        ruvia::worker_ref worker_;
+        std::weak_ptr<infra::WakeLatch> wake_;
+        bool realtime_{};
+        bool history_{};
+    };
+
+    std::shared_ptr<Overflow> overflow = std::make_shared<Overflow>();
 };
 
 using LiveEndpoints = std::vector<LiveEndpoint>;
 
-// 把已提交的变化送给读者：同进程直接投递增量；其他实例有读者时才经 Redis 通知，由对方重新读库。
+// 把已提交的变化直接送给本进程有读者的 Worker。
 class Fanout final {
   public:
     using Clock = std::chrono::steady_clock;
@@ -67,30 +125,11 @@ class Fanout final {
     [[nodiscard]] bool wanted() const;
     void publish(ruvia::web_worker_context& context, const std::shared_ptr<const Changes>& changes);
 
-    // 在线与连接到期、跨实例通知。
+    // 在线与连接到期、配置和积压失效。
     ruvia::task<void> maintain(ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop);
 
   private:
-    // 等待发往其他实例的通知，多次提交合并为一条。
-    struct Outgoing final {
-        std::set<std::string, std::less<>> realtime;
-        std::set<std::string, std::less<>> history;
-        bool everything{};
-        // 本进程某个 Worker 队列已满，需要它也按远端通知处理。
-        bool includeSelf{};
-
-        [[nodiscard]] bool empty() const { return !everything && realtime.empty() && history.empty(); }
-    };
-
-    ruvia::task<void> exchange(const ruvia::redis_executor& redis, const common::WorkerIdentity& owner);
-
     std::shared_ptr<const LiveEndpoints> endpoints_;
-    infra::WakeLatch* wake_{};
-    Outgoing outgoing_;
-    // 其他实例声明有读者的有效期。
-    Clock::time_point remoteReaders_{};
-    // 本 Worker 下一次声明自己有读者的时间。
-    Clock::time_point announcement_{};
 };
 
 } // namespace service::telemetry

@@ -34,6 +34,7 @@
 #include "service/features/gb28181/control/control_port.h"
 #include "service/features/ingest/ingest.processor.h"
 #include "service/features/live/session/session.processor.h"
+#include "service/features/messaging/outbox/outbox.processor.h"
 #include "service/features/open_access/access_control.h"
 #include "service/features/telemetry/frame/frame.processor.h"
 #include "service/features/telemetry/latest/latest.processor.h"
@@ -48,6 +49,9 @@ void installWorkerState(ruvia::application& app, const config::ProcessConfig& pr
     app.use_worker_state<ruvia::web_worker_ref>()
         .use_worker_state<std::optional<service::common::WorkerIdentity>>()
         .use_worker_state<std::shared_ptr<service::common::LivePort>>()
+        .use_worker_state<std::shared_ptr<messaging::outbox::Reports>>([reports = std::make_shared<messaging::outbox::Reports>()] {
+            return reports;
+        })
         .use_worker_state<std::shared_ptr<service::auth::AuthSessionCache>>()
         .use_worker_state<std::shared_ptr<service::vpn::VpnHubProcessor>>()
         .use_worker_state<service::common::DerivedPointPort>(&service::derived::pointPort)

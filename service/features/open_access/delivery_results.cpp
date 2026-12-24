@@ -12,7 +12,6 @@
 #include <ruvia/db_repository.h>
 
 #include "service/common/database/expression.h"
-#include "service/infra/database/commit.h"
 #include "service/modules/open_access/open_access.tables.entity.h"
 #include "service/utils/number.h"
 
@@ -143,13 +142,8 @@ ruvia::task<void> persistResults(ruvia::web_worker_context& context, const std::
     if (messages.empty()) {
         co_return;
     }
-    const auto database = ruvia::db(context);
     const auto write = targetResultsWrite(context, messages);
-    auto pipeline = database.pipeline();
-    pipeline.execute(write.query());
-    pipeline.query(infra::database::kDeferFlush);
-    (void)co_await pipeline.flush();
-    co_await infra::database::flushCommitted(database);
+    (void)co_await write.execute();
 }
 
 } // namespace service::access::delivery

@@ -28,19 +28,11 @@ std::string_view stream(const FrameLayout& layout) {
                                                                                              : std::string_view(layout.modelId);
 }
 
-void increaseEpochs(ruvia::db_write_query_builder<State>& insert, std::span<const std::string_view> ids) {
-    ruvia::db_query devices;
-    devices.select(Device::column<"id">("d").to_expr()).from(Device::table_name(), "d").where(Device::column<"id">("d").in(ids)).and_where(Device::column<"deleted_at">("d").is_null()).add_order_by(Device::column<"id">("d").to_expr());
-    const std::array<ruvia::borrowed_text, 1> key{ "device_id" };
-    const std::array<ruvia::db_assignment, 1> next{ State::column<"epoch">().set(State::column<"epoch">(State::table_name()).to_expr() + Expr::value(std::int64_t{ 1 })) };
-    insert.insert_from({ "device_id" }, devices).on_conflict({ .conflict_target_ = key, .update_set_ = next });
-}
-
 void selectSnapshots(ruvia::db_query_builder<Device>& query, std::span<const std::string_view> ids, Restore mode) {
     const auto ownerField = [mode](const auto& column) {
         return (mode == Restore::View ? Expr::null() : column.to_expr()).cast(Type::text);
     };
-    query.select({ Device::column<"id">("d").coalesce_text("", "device_id"), Device::column<"link_id">("d").coalesce_text(), State::column<"epoch">("s").select(), { "latest", State::column<"latest">("s").to_expr().cast(Type::text) }, { "anchors", ownerField(State::column<"anchors">("s")) }, { "recent", ownerField(State::column<"recent">("s")) }, State::column<"last_report_at_ms">("s").select(), State::column<"online_until_ms">("s").select(), { "derived", ownerField(State::column<"derived">("s")) } })
+    query.select({ Device::column<"id">("d").coalesce_text("", "device_id"), Device::column<"link_id">("d").coalesce_text(), { "latest", State::column<"latest">("s").to_expr().cast(Type::text) }, { "anchors", ownerField(State::column<"anchors">("s")) }, { "recent", ownerField(State::column<"recent">("s")) }, State::column<"last_report_at_ms">("s").select(), State::column<"online_until_ms">("s").select(), { "derived", ownerField(State::column<"derived">("s")) } })
         .join<State>(ruvia::db_join_type::left, "s", State::column<"device_id">("s") == Device::column<"id">("d"))
         .where(Device::column<"id">("d").in(ids))
         .and_where(Device::column<"deleted_at">("d").is_null());
@@ -178,23 +170,9 @@ void DeviceState::remember(Acquisition acquisition) {
 }
 
 ruvia::task<DeviceStates> loadStates(ruvia::db_executor database, LayoutCache& layouts, std::span<const std::string_view> ids, Restore mode) {
-    std::vector<persistence::Snapshot> rows;
-    if (mode == Restore::Claim) {
-        rows = co_await database.in_transaction([ids](ruvia::db_transaction& transaction) -> ruvia::task<std::vector<persistence::Snapshot>> {
-            auto insert = transaction.repository<State>().insert_builder();
-            increaseEpochs(insert, ids);
-            (void)co_await insert.execute();
-            auto query = transaction.repository<Device>().query_builder("d");
-            selectSnapshots(query, ids, Restore::Claim);
-            auto result = co_await query.get_many<persistence::Snapshot>();
-            co_return std::vector<persistence::Snapshot>(std::make_move_iterator(result.begin()), std::make_move_iterator(result.end()));
-        });
-    } else {
-        auto query = database.repository<Device>().query_builder("d");
-        selectSnapshots(query, ids, mode);
-        auto result = co_await query.get_many<persistence::Snapshot>();
-        rows.assign(std::make_move_iterator(result.begin()), std::make_move_iterator(result.end()));
-    }
+    auto snapshots = database.repository<Device>().query_builder("d");
+    selectSnapshots(snapshots, ids, mode);
+    const auto rows = co_await snapshots.get_many<persistence::Snapshot>();
     std::vector<SourceFrames> sources(rows.size());
     std::vector<std::string> layoutIds;
     bool reported = false;
@@ -226,10 +204,9 @@ ruvia::task<DeviceStates> loadStates(ruvia::db_executor database, LayoutCache& l
         const auto& row = rows[index];
         auto& state = states[row.get<"device_id">()];
         state.link = row.get<"link_id">();
-        if (!row.has_value<"epoch">()) {
+        if (!row.has_value<"latest">()) {
             continue;
         }
-        state.epoch = row.get<"epoch">();
         state.reported = row.get<"last_report_at_ms">();
         state.until = row.get<"online_until_ms">();
         for (const auto& source : sources[index]) {
@@ -338,23 +315,27 @@ void SnapshotBatch::add(std::string_view deviceId, const DeviceState& state, std
     }
 }
 
-void SnapshotBatch::save(ruvia::db_write_query_builder<State>& update) const {
+void SnapshotBatch::append(const ruvia::db_executor& database, ruvia::db_pipeline& pipeline) const {
     const ruvia::pg_source_column columns[]{ { "device_id", { Type::uuid } }, { "latest", { Type::jsonb } }, { "anchors", { Type::jsonb } }, { "recent", { Type::jsonb } }, { "last_report_at_ms", { Type::big_int } }, { "online_until_ms", { Type::big_int } }, { "derived", { Type::jsonb } }, { "derived_due_ms", { Type::big_int } }, { "sync_sources", { Type::jsonb } } };
     ruvia::pg_query batch;
     batch.select(Expr::star("batch")).from_function(persistence::records(rows_), "batch", { .columns_ = columns });
-    const auto field = [](std::string_view name) {
-        return Expr::table_column("b", name);
+    const auto existing = State::column<"sync_sources">(State::table_name()).to_expr();
+    const auto incoming = State::column<"sync_sources">().excluded();
+    const std::array<ruvia::borrowed_text, 1> key{ "device_id" };
+    const std::array updates{
+        State::column<"latest">().set_excluded(),
+        State::column<"anchors">().set_excluded(),
+        State::column<"recent">().set_excluded(),
+        State::column<"last_report_at_ms">().set_excluded(),
+        State::column<"online_until_ms">().set_excluded(),
+        State::column<"derived">().set_excluded(),
+        State::column<"derived_due_ms">().set_excluded(),
+        State::column<"sync_sources">().set(Expr::coalesce({ Expr::call("jsonb_concat", { existing, incoming }), incoming, existing }))
     };
-    update.with("incoming", batch.query())
-        .set(State::column<"latest">().set(field("latest")))
-        .set(State::column<"anchors">().set(field("anchors")))
-        .set(State::column<"recent">().set(field("recent")))
-        .set(State::column<"last_report_at_ms">().set(field("last_report_at_ms")))
-        .set(State::column<"online_until_ms">().set(field("online_until_ms")))
-        .set(State::column<"derived">().set(field("derived")))
-        .set(State::column<"derived_due_ms">().set(field("derived_due_ms")))
-        .set(State::column<"sync_sources">().set(Expr::coalesce({ Expr::call("jsonb_concat", { State::column<"sync_sources">("s").to_expr(), field("sync_sources") }), field("sync_sources"), State::column<"sync_sources">("s").to_expr() })));
-    ruvia::pg_write_query_builder(update).update_from_cte("incoming", "b").builder().where(State::column<"device_id">("s").to_expr() == field("device_id"));
+    auto insert = database.repository<State>().insert_builder();
+    insert.insert_from({ "device_id", "latest", "anchors", "recent", "last_report_at_ms", "online_until_ms", "derived", "derived_due_ms", "sync_sources" }, batch.query())
+        .on_conflict({ .conflict_target_ = key, .update_set_ = updates });
+    pipeline.execute(insert.query());
 }
 
 std::int64_t nextSnapshot(std::string_view deviceId, std::int64_t nowMs) {

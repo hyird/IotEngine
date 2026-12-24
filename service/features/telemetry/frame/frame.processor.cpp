@@ -282,7 +282,7 @@ void HistoryBatch::insertLayouts(ruvia::db_write_query_builder<LayoutEntity>& in
 }
 
 void HistoryBatch::append(const ruvia::db_executor& database, ruvia::db_pipeline& pipeline, bool replay) {
-    if (!newLayouts_.empty()) {
+    if (hasNewLayouts()) {
         auto insert = database.repository<LayoutEntity>().insert_builder();
         insertLayouts(insert);
         pipeline.execute(insert.query());
@@ -293,7 +293,7 @@ void HistoryBatch::append(const ruvia::db_executor& database, ruvia::db_pipeline
         pipeline.execute(statement, devices_.finish(), observed_.finish(), ids_.finish(), layoutsIds_.finish(), received_.finish(), backfills_.finish(), replayable_.finish(), readings_.finish(), quality_.finish(), packetIds_.finish(), firstParts_.finish(), lastParts_.finish(), offsets_.finish(), std::move(raw_));
     }
     // 同一份原文可能被多个归属方引用。最后才争用唯一索引，不让其他事务等整批写入。
-    if (hasSharedPackets()) {
+    if (!packets_.empty()) {
         pipeline.execute(persistence::kInsertPackets, sharedIds_.finish(), scopes_.finish(), positions_.finish(), lengths_.finish(), std::move(shared_));
     }
 }

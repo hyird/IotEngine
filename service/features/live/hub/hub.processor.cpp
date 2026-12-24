@@ -212,9 +212,6 @@ std::shared_ptr<common::LivePort::Subscription> LiveHub::subscribe(
         }
     }
     subscribers_.push_back(subscriber);
-    if (!subscriber->readers.empty() && onReader_) {
-        onReader_();
-    }
     return subscriber;
 }
 

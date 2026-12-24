@@ -478,8 +478,6 @@ add_library(iot-engine-collector STATIC
     service/features/collector/modbus/modbus.protocol.cpp
     service/features/collector/mqtt/mqtt.protocol.cpp
     service/features/collector/mqtt/session_store.processor.cpp
-    service/features/collector/ownership/ownership.processor.cpp
-    service/features/collector/ownership/ownership.runtime.cpp
     service/features/collector/packet/packet.processor.cpp
     service/features/collector/s7/s7.protocol.cpp
     service/features/collector/sample/sample.processor.cpp
@@ -975,15 +973,14 @@ endif()
 iot_engine_add_integration_fixture(gb28181 GB28181)
 iot_engine_add_integration(gb28181/gb28181-worker-integration FIXTURE gb28181)
 
-# Two independently running API instances on one database and Redis.
-iot_engine_add_integration_fixture(multi-instance INSTANCES 2)
-iot_engine_add_integration(live/live-query-multi-instance-integration FIXTURE multi-instance)
-iot_engine_add_integration(system/config-notification-integration FIXTURE multi-instance)
+iot_engine_add_integration_fixture(local-workers SETTINGS COLLECTOR_WORKERS=2)
+iot_engine_add_integration(live/live-query-workers-integration FIXTURE local-workers)
+iot_engine_add_integration(system/config-notification-integration FIXTURE local-workers)
 
 iot_engine_add_integration_fixture(upload-startup SEED_UPLOADS)
 iot_engine_add_integration(firmware/upload-startup-recovery-integration FIXTURE upload-startup)
 
-iot_engine_add_integration_fixture(single-process GB28181 SETTINGS VPN_HUB_ENABLED=true)
+iot_engine_add_integration_fixture(single-process MANAGED GB28181 SETTINGS VPN_HUB_ENABLED=true)
 iot_engine_add_integration(system/runtime-single-process-integration FIXTURE single-process)
 
 iot_engine_add_integration_fixture(storage-policy MANAGED)
@@ -995,7 +992,7 @@ iot_engine_add_integration(firmware/upload-recovery-integration
 # The race test holds a link table lock and inspects the server-wide Redis
 # client inventory. Prior API work or parallel clients would invalidate that
 # controlled window, so use a fresh fixture and serialize the test.
-iot_engine_add_integration_fixture(link-sse PER_TEST)
+iot_engine_add_integration_fixture(link-sse PER_TEST SETTINGS COLLECTOR_WORKERS=2)
 iot_engine_add_integration(link/link-http-sse-integration FIXTURE link-sse RUN_SERIAL)
 
 # These tests inspect and disconnect Redis Pub/Sub clients by ID.  A private

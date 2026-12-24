@@ -40,8 +40,8 @@ ruvia::task<void> consume(ruvia::web_worker_context& context, infra::StartupSign
     const auto& identity = context.worker_state<std::optional<common::WorkerIdentity>>().value();
     const auto redis = ruvia::redis(context).with_options({ .stop_token_ = stop });
     namespace stream = message::access::stream;
-    const std::array streams{ stream::sessionChanges(), stream::deliveryResult(), stream::audit(), stream::event() };
-    const auto& [sessionStream, resultStream, auditStream, eventStream] = streams;
+    const std::array streams{ stream::deliveryResult(), stream::audit(), stream::event() };
+    const auto& [resultStream, auditStream, eventStream] = streams;
     for (const auto& name : streams) {
         co_await infra::redis::ensureGroup(redis, name, kGroup);
     }
@@ -53,7 +53,10 @@ ruvia::task<void> consume(ruvia::web_worker_context& context, infra::StartupSign
         delivery::TargetDelivery targets(transport, identity.channels);
         delivery::EventDeliveryDispatcher events(targets);
         delivery::DeliveryRetryScheduler retries(targets);
-        co_await session::ensure(context);
+        // 接流量前重建一次，不能沿用上次停机时尚未完成撤权的缓存。
+        if (identity.index == 0) {
+            co_await session::refresh(context);
+        }
         ready.markReady();
         bool recovering = true;
         const auto consumer = identity.instanceId + ":service-" + std::to_string(identity.index);
@@ -88,16 +91,12 @@ ruvia::task<void> consume(ruvia::web_worker_context& context, infra::StartupSign
                 }
                 continue;
             }
-            // consumeGroup 每个流至多一批。先同步会话权限，再持久化日志，最后投递事件。
+            // 每个流至多一批，先持久化日志，再投递事件。
             const auto findBatch = [&](std::string_view name) -> infra::redis::StreamBatch* {
                 const auto it = std::ranges::find(batches, name, &infra::redis::StreamBatch::stream);
                 return it == batches.end() ? nullptr : &*it;
             };
             try {
-                if (const auto* sessions = findBatch(sessionStream)) {
-                    co_await session::applyChanges(context, sessions->messages);
-                    co_await acknowledge(*sessions);
-                }
                 const std::array logs{ findBatch(resultStream), findBatch(auditStream) };
                 for (const auto* batch : logs) {
                     if (!batch) {

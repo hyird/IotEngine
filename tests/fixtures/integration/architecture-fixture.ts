@@ -24,11 +24,18 @@ export const databaseUrl = localUrl(
 export const redisUrl = localUrl('ARCHITECTURE_REDIS_URL', 'redis:');
 export const apiBase = localUrl('TEST_BASE_URL', 'http:');
 
-// Working directory of the first iot-engine instance; its relative paths such
-// as firmware/ resolve here.
+// Working directory of the fixture process; paths such as firmware/ resolve here.
 export const fixtureDirectory = Bun.env.IOT_TEST_FIXTURE_DIRECTORY ?? '';
 if (!fixtureDirectory)
     throw new Error('IOT_TEST_FIXTURE_DIRECTORY is not set; run integration tests through CTest');
+
+// The disposable fixture has one process, with Collector slots starting at zero.
+export async function collectorInstanceId(redis: Bun.RedisClient): Promise<string> {
+    const prefix = 'iot:runtime:collector:';
+    const keys = (await redis.send('KEYS', [`${prefix}*:0`])) as string[];
+    if (keys.length !== 1) throw new Error(`Expected one local Collector, got ${keys.length}`);
+    return keys[0].slice(prefix.length, -2);
+}
 
 // Synthetic integration inputs obey the same durable-entry + input-channel
 // notification contract as real producers. Do not rely on recovery timers.

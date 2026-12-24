@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <edge.pb.h>
 #include <exception>
@@ -23,6 +24,7 @@
 #include <ruvia/db_query.h>
 #include <ruvia/db_repository.h>
 #include <ruvia/streaming.h>
+#include <ruvia/worker_timer.h>
 
 #include "service/common/database/advisory_lock.h"
 #include "service/common/edge/edge.message.h"
@@ -253,6 +255,21 @@ ruvia::task<void> finishFirmwareUpload(
 }
 
 } // namespace
+
+ruvia::task<std::size_t> FirmwareService::recoverUploads(ruvia::worker_ref worker, std::filesystem::path directory, ruvia::stop_token stop) {
+    // 目录锁只在其他上传正在创建文件时短暂占用。未取得锁不算完成恢复。
+    do {
+        const auto removed = (co_await ruvia::run_blocking_joined(worker, [&directory] {
+                                 return FirmwareUpload::recoverAbandoned(directory);
+                             },
+                                                                  { .stop_token_ = stop }))
+                                 .take_value();
+        if (removed) {
+            co_return *removed;
+        }
+    } while (co_await ruvia::sleep_for(worker, std::chrono::milliseconds(200), stop) == ruvia::sleep_status::elapsed);
+    throw std::runtime_error("firmware upload recovery interrupted");
+}
 
 ruvia::task<void> FirmwareService::scheduleFirmwareCleanup(service::middleware::RequestContext& c, std::string_view stage) {
     try {

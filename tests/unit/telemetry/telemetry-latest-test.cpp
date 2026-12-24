@@ -19,6 +19,7 @@
 #include "service/features/telemetry/state/state.processor.h"
 #include "service/features/telemetry_flow/fanout.processor.h"
 #include "service/infra/redis/commands.h"
+#include "service/infra/worker/wake.h"
 
 #include "tests/fixtures/redis/redis_server.fixture.h"
 #include "tests/fixtures/telemetry/frame.fixture.h"
@@ -181,6 +182,10 @@ void verifyLiveInterests() {
     const service::telemetry::LiveEndpoint endpoint{ {}, hub, hub->trackSubscribers("realtime"), hub->trackSubscribers("history") };
     latest::LiveView view;
     view.setInterests(endpoint.devices);
+    int deadlineWakes = 0;
+    view.setWake([&] {
+        ++deadlineWakes;
+    });
     test::Decoder decode;
     service::telemetry::Changes batch{
         { report(decode, "a", 100, R"({"values":{"x":{"value":1}}})"),
@@ -204,6 +209,7 @@ void verifyLiveInterests() {
     const std::string_view all[]{ "a", "b" };
     const std::string_view unrelated[]{ "c" };
     page->updateVisible(unrelated);
+    require(!deadlineWakes, "registering readers without online deadlines woke maintenance");
     const auto none = endpoint.devices->filterDeltas(batch.deltas);
     require(none && none->empty() && endpoint.audience(batch).realtime, "unrelated frames should be dropped without suppressing SSE IDs");
     page->updateVisible(a);
@@ -214,6 +220,7 @@ void verifyLiveInterests() {
     view.update(*selected, initial.generation);
     const auto row = directory("a", "Modbus", R"({"registers":[{"id":"x"}]})");
     require(display(*view.restore(row, nullptr, initial.generation, 150), "x") == "3", "selection lost a concurrent delta before the first snapshot");
+    require(deadlineWakes == 1 && view.nextDeadline() == 302, "first subscribed snapshot failed to wake online expiry");
     page->updateVisible(all);
     require(!endpoint.devices->filterDeltas(batch.deltas), "a fully visible batch was not shared");
     const std::vector<std::string> checked{ "a" };
@@ -237,6 +244,62 @@ void verifyLiveInterests() {
     require(realtime->revoked() && !endpoint.wanted(), "revoked connection kept a telemetry interest");
     realtime.reset();
     require(!endpoint.wanted(), "revoked subscriber released a topic twice");
+}
+
+ruvia::task<void> verifyOverflow(ruvia::worker_ref worker, ruvia::worker_ref peer) {
+    auto hub = std::make_shared<service::live::LiveHub>();
+    const auto realtime = hub->subscribe({ "realtime" }, {}, {}, {}, {});
+    const auto history = hub->subscribe({ "history" }, {}, {}, {}, {});
+    latest::LiveView view;
+    const auto subscription = view.subscribe();
+    const std::string_view ids[]{ "a" };
+    subscription->updateVisible(ids);
+    const auto row = directory("a", "Modbus", R"({"registers":[{"id":"x"}]})");
+    const auto generation = view.generation();
+    (void)view.restore(row, nullptr, generation, 100);
+
+    const auto wake = std::make_shared<service::infra::WakeLatch>(worker);
+    const auto overflow = std::make_shared<service::telemetry::LiveEndpoint::Overflow>();
+    overflow->bind(worker, wake);
+    // 本轮返回前普通队列无法消费。失效唤醒不能再依赖同一个队列。
+    const auto post = [&] {
+        return worker.post([hub] {
+            hub->notifySubscribers("other", "a");
+        });
+    };
+    require(post().accepted() && post().accepted() && post() == ruvia::post_status::queue_full, "failed to fill the target Worker queue");
+    overflow->signal({ false, true, 0 });
+    overflow->signal({ false, false, generation });
+    overflow->signal({ false, true, 0 });
+    require((co_await wake->wait({ .timeout_ = std::chrono::seconds(2) })) == ruvia::wait_status::value, "full Worker lost the invalidation wake");
+    overflow->flush(view, *hub, "realtime", "history");
+    require(!view.cached("a") && view.subscribed("a"), "dropped deltas left a stale snapshot or discarded the reader");
+    const auto refresh = realtime->drain();
+    const auto reload = history->drain();
+    require(refresh.size() == 1 && refresh.front().second.empty() && reload.size() == 1 && reload.front().second.empty(), "overflow failed to merge topic-wide refreshes");
+
+    test::Decoder decode;
+    const latest::LiveDelta old[]{ report(decode, "a", 100, R"({"values":{"x":{"value":1}}})") };
+    view.update(old, generation);
+    const auto restored = view.restore(row, nullptr, view.generation(), 100);
+    require(display(*restored, "x") == "-", "pre-overflow frames crossed an invalidation");
+    const auto posted = peer.post([overflow] {
+        overflow->signal({ false, true, 0 });
+    });
+    require(posted.accepted(), "peer rejected a history refresh");
+    require((co_await wake->wait({ .timeout_ = std::chrono::seconds(2) })) == ruvia::wait_status::value && worker.is_current(), "second overflow failed to wake the owning Worker");
+    overflow->flush(view, *hub, "realtime", "history");
+    require(view.cached("a") == restored && realtime->drain().empty() && history->drain().size() == 1, "history-only overflow discarded the realtime view");
+}
+
+void verifyQueueFull() {
+    ruvia::worker_pool pool({ .loop_count_ = 2, .queue_capacity_ = 2 });
+    pool.start();
+    const auto target = pool.loop(0);
+    const auto peer = pool.loop(1);
+    target.submit(verifyOverflow(target.worker(), peer.worker())).take_value().take_value();
+    pool.request_stop();
+    pool.join();
 }
 
 void verifyProtocols() {
@@ -280,6 +343,7 @@ int main() {
     try {
         verifyLiveView();
         verifyLiveInterests();
+        verifyQueueFull();
         verifyProtocols();
         if (std::string_view(IOT_TEST_REDIS_SERVER).empty()) {
             std::cout << "Live View tests passed; Redis script test skipped: redis-server is not installed\n";

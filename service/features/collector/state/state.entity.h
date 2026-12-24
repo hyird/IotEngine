@@ -114,50 +114,46 @@ return redis.call('PEXPIRE', KEYS[1], ARGV[1])
 // 连接租约独立于遥测活动；断连不撤销仍有效的上报。
 struct CollectorDeviceRouteRecord final {
     static constexpr std::string_view bindScript = R"lua(
-if redis.call('GET', KEYS[3]) ~= ARGV[6] then return 0 end
 local current = redis.call('HMGET', KEYS[1], 'instance_id', 'worker_id', 'worker_instance_id', 'connection_id', 'session_epoch')
-if current[1] == ARGV[6] and current[2] == ARGV[3] and current[3] == ARGV[8] and current[4] == ARGV[4]
+local same_instance = current[1] == ARGV[6]
+if same_instance and current[2] == ARGV[3] and current[3] == ARGV[8] and current[4] == ARGV[4]
   and tonumber(current[5] or '0') > tonumber(ARGV[5]) then return 0 end
-local previous_worker = current[2] or ''
-local previous_instance = current[1] or ''
-local previous_connection = current[4] or ''
+local previous_worker = same_instance and current[2] or ''
+local previous_connection = same_instance and current[4] or ''
 redis.call('HSET', KEYS[1], 'device_id', ARGV[1], 'device_code', ARGV[2],
   'worker_id', ARGV[3], 'connection_id', ARGV[4], 'session_epoch', ARGV[5],
   'instance_id', ARGV[6], 'link_id', ARGV[7], 'worker_instance_id', ARGV[8])
 redis.call('PEXPIRE', KEYS[1], ARGV[9])
 local now = redis.call('TIME')
-redis.call('ZADD', KEYS[4], tonumber(now[1]) * 1000 + math.floor(tonumber(now[2]) / 1000) + tonumber(ARGV[9]), ARGV[1])
+redis.call('ZADD', KEYS[3], tonumber(now[1]) * 1000 + math.floor(tonumber(now[2]) / 1000) + tonumber(ARGV[9]), ARGV[1])
 if previous_connection ~= ARGV[4] then redis.call('PUBLISH', KEYS[2], ARGV[1]) end
-return {previous_worker, previous_connection, previous_instance}
+return {previous_worker, previous_connection}
 )lua";
 
     static constexpr std::string_view renewScript = R"lua(
 local count, ttl = #KEYS - 1, tonumber(ARGV[4])
-if count < 1 or count > 128 or #ARGV ~= 5 + count * 3 or not ttl or ttl <= 0 or ttl > 15000 or ttl ~= math.floor(ttl) then
+if count < 1 or count > 128 or #ARGV ~= 4 + count * 3 or not ttl or ttl <= 0 or ttl > 15000 or ttl ~= math.floor(ttl) then
   return redis.error_reply('invalid route renewal')
 end
 local kind = redis.call('TYPE', KEYS[1]).ok
 if kind ~= 'none' and kind ~= 'zset' then return redis.error_reply('invalid route deadline index') end
 local now = redis.call('TIME')
 local expires = tonumber(now[1]) * 1000 + math.floor(tonumber(now[2]) / 1000) + ttl
-local results, owners, deadlines = {}, {}, {}
+local results, deadlines = {}, {}
 for i = 1, count do
-  local key, arg = KEYS[i + 1], 3 * i + 3
+  local key, arg = KEYS[i + 1], 3 * i + 2
   results[i] = 0
   if redis.call('PTTL', key) > 0 then
     local route = redis.call('HMGET', key, 'instance_id', 'worker_id', 'worker_instance_id', 'connection_id', 'session_epoch', 'link_id')
-    local link = route[6]
-    if route[1] == ARGV[1] and route[2] == ARGV[2] and route[3] == ARGV[3] and route[4] == ARGV[arg] and route[5] == ARGV[arg+1] and link then
-      if owners[link] == nil then owners[link] = redis.call('GET', ARGV[5] .. link) == ARGV[1] end
-      if owners[link] then
-        results[i] = 1
-        deadlines[#deadlines+1] = expires
-        deadlines[#deadlines+1] = ARGV[arg+2]
-      end
+    if route[1] == ARGV[1] and route[2] == ARGV[2] and route[3] == ARGV[3]
+      and route[4] == ARGV[arg] and route[5] == ARGV[arg+1] and route[6] and route[6] ~= '' then
+      results[i] = 1
+      deadlines[#deadlines+1] = expires
+      deadlines[#deadlines+1] = ARGV[arg+2]
     end
   end
 end
--- No write until all routes and link owner keys have been checked.
+-- Check the whole batch before writing any deadlines or TTLs.
 if #deadlines > 0 then
   redis.call('ZADD', KEYS[1], unpack(deadlines))
   for i = 1, count do

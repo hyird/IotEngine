@@ -19,7 +19,6 @@
 #include "service/modules/open_access/catalog/catalog.internal.h"
 #include "service/modules/open_access/open_access.entity.h"
 #include "service/modules/open_access/open_access.error.h"
-#include "service/modules/system/outbox/outbox.service.h"
 #include "service/utils/mqtt.h"
 #include "service/utils/text.h"
 
@@ -97,37 +96,34 @@ ruvia::task<void> MqttService::save(service::middleware::RequestContext& c, std:
     const auto targetId = id ? std::string(*id) : service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>());
     const auto encryptedPassword = password.empty() ? std::string{} : service::common::encryptPersistedSecret(service::common::masterSecretKey(c), "open_delivery_target:mqtt:password:" + targetId, password);
     const auto eventJson = ruvia::to_json(accessStrings(events));
-    co_await db(c).in_transaction([&](ruvia::db_transaction& transaction) -> ruvia::task<void> {
-        const auto eventValue = ruvia::db_expr::value(eventJson).cast(ruvia::db_data_type::jsonb);
-        if (current) {
-            auto update = transaction.repository<Target>().update_builder();
-            update.set(Target::column<"access_key_id">().set(sql::uuid(keyId)))
-                .set(Target::column<"name">().set(name))
-                .set(Target::column<"url">().set(payload.get<"brokerUrl">().view()))
-                .set(Target::column<"username">().set_null_if_empty(username))
-                .set(Target::column<"status">().set(payload.get<"status">().view()))
-                .set(Target::column<"timeout_seconds">().set(payload.get<"timeoutSeconds">()))
-                .set(Target::column<"event_types">().set(eventValue))
-                .set(Target::column<"updated_at">().set_now())
-                .where(activeTarget("mqtt", targetId) && (Target::column<"access_key_id">().to_expr() == sql::uuid(current->get<"access_key_id">())));
-            if (passwordProvided) {
-                update.set(Target::column<"password">().set_null_if_empty(encryptedPassword));
-            }
-            if ((co_await update.execute()).affected_rows() == 0) {
-                service::common::fail(kNotFoundErrorCode, "MQTT 配置不存在", 404);
-            }
-        } else {
-            const auto userValue = ruvia::db_expr::null_if(ruvia::db_expr::value(username), ruvia::db_expr::value(""));
-            const auto passwordValue = ruvia::db_expr::null_if(ruvia::db_expr::value(encryptedPassword), ruvia::db_expr::value(""));
-            const std::array<std::string_view, 10> columns{ Target::column_name<"id">(), Target::column_name<"access_key_id">(), Target::column_name<"kind">(), Target::column_name<"name">(), Target::column_name<"url">(), Target::column_name<"username">(), Target::column_name<"password">(), Target::column_name<"status">(), Target::column_name<"timeout_seconds">(), Target::column_name<"event_types">() };
-            auto insert = transaction.repository<Target>().insert_builder();
-            ruvia::db_values_builder values(columns);
-            values.row({ sql::uuid(targetId), sql::uuid(keyId), ruvia::db_expr::value("mqtt"), ruvia::db_expr::value(name), ruvia::db_expr::value(payload.get<"brokerUrl">().view()), userValue, passwordValue, ruvia::db_expr::value(payload.get<"status">().view()), ruvia::db_expr::value(payload.get<"timeoutSeconds">()), eventValue });
-            insert.insert_from(columns, values.query());
-            (void)co_await insert.execute();
+    const auto eventValue = ruvia::db_expr::value(eventJson).cast(ruvia::db_data_type::jsonb);
+    if (current) {
+        auto update = db(c).repository<Target>().update_builder();
+        update.set(Target::column<"access_key_id">().set(sql::uuid(keyId)))
+            .set(Target::column<"name">().set(name))
+            .set(Target::column<"url">().set(payload.get<"brokerUrl">().view()))
+            .set(Target::column<"username">().set_null_if_empty(username))
+            .set(Target::column<"status">().set(payload.get<"status">().view()))
+            .set(Target::column<"timeout_seconds">().set(payload.get<"timeoutSeconds">()))
+            .set(Target::column<"event_types">().set(eventValue))
+            .set(Target::column<"updated_at">().set_now())
+            .where(activeTarget("mqtt", targetId) && (Target::column<"access_key_id">().to_expr() == sql::uuid(current->get<"access_key_id">())));
+        if (passwordProvided) {
+            update.set(Target::column<"password">().set_null_if_empty(encryptedPassword));
         }
-        co_await service::system::OutboxService::enqueueConfigEvent(transaction, "mqtt", id ? "updated" : "created", targetId, service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>()));
-    });
+        if ((co_await update.execute()).affected_rows() == 0) {
+            service::common::fail(kNotFoundErrorCode, "MQTT 配置不存在", 404);
+        }
+    } else {
+        const auto userValue = ruvia::db_expr::null_if(ruvia::db_expr::value(username), ruvia::db_expr::value(""));
+        const auto passwordValue = ruvia::db_expr::null_if(ruvia::db_expr::value(encryptedPassword), ruvia::db_expr::value(""));
+        const std::array<std::string_view, 10> columns{ Target::column_name<"id">(), Target::column_name<"access_key_id">(), Target::column_name<"kind">(), Target::column_name<"name">(), Target::column_name<"url">(), Target::column_name<"username">(), Target::column_name<"password">(), Target::column_name<"status">(), Target::column_name<"timeout_seconds">(), Target::column_name<"event_types">() };
+        auto insert = db(c).repository<Target>().insert_builder();
+        ruvia::db_values_builder values(columns);
+        values.row({ sql::uuid(targetId), sql::uuid(keyId), ruvia::db_expr::value("mqtt"), ruvia::db_expr::value(name), ruvia::db_expr::value(payload.get<"brokerUrl">().view()), userValue, passwordValue, ruvia::db_expr::value(payload.get<"status">().view()), ruvia::db_expr::value(payload.get<"timeoutSeconds">()), eventValue });
+        insert.insert_from(columns, values.query());
+        (void)co_await insert.execute();
+    }
 }
 
 ruvia::task<void> MqttService::remove(service::middleware::RequestContext& c, std::string_view id) {

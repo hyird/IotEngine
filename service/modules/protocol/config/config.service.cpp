@@ -21,7 +21,6 @@
 #include "service/modules/protocol/config/write.internal.h"
 #include "service/modules/protocol/external_io/external_io.service.h"
 #include "service/modules/protocol/protocol.tables.entity.h"
-#include "service/modules/system/outbox/outbox.service.h"
 
 namespace service::protocol {
 
@@ -85,10 +84,9 @@ ruvia::task<void> ProtocolConfigService::create(service::middleware::RequestCont
     if (!body.get<"remark">() || body.get<"remark">()->view().empty()) {
         configuration.set_null<"remark">();
     }
-    co_await db(c).in_transaction([&c, &id, &configuration](ruvia::db_transaction& transaction) -> ruvia::task<void> {
+    co_await db(c).in_transaction([&configuration](ruvia::db_transaction& transaction) -> ruvia::task<void> {
         co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kAcquisitionConfiguration);
         (void)co_await transaction.repository<entities::ProtocolConfigEntity>().insert(configuration);
-        co_await service::system::OutboxService::enqueueConfigEvent(transaction, "protocol", "created", id, service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>()));
     });
 }
 
@@ -156,7 +154,6 @@ ruvia::task<void> ProtocolConfigService::remove(service::middleware::RequestCont
             service::common::database::activeId<entities::ProtocolConfigEntity>(id),
             deletionChanges
         );
-        co_await service::system::OutboxService::enqueueConfigEvent(transaction, "protocol", "deleted", id, service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>()));
     });
 }
 

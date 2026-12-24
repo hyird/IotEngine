@@ -20,6 +20,7 @@
 #include "service/infra/worker/task_group.h"
 #include "service/infra/worker/uuid_v7.h"
 #include "service/infra/worker/wake.h"
+#include "service/modules/edge_node/firmware/firmware.service.h"
 
 namespace service::edge::gateway {
 
@@ -617,6 +618,9 @@ void FirmwareCleanupRuntime::start(const infra::WorkerLaunch& launch) {
 }
 
 auto FirmwareCleanupRuntime::run(ruvia::web_worker_context& context, service::infra::StartupSignal& ready, ruvia::stop_token stop) -> ruvia::task<void> {
+    if (context.worker_state<std::optional<common::WorkerIdentity>>().value().index == 0) {
+        (void)co_await edge_node::FirmwareService::recoverUploads(context.worker(), directory_, stop);
+    }
     auto& signal = context.worker_state<FirmwareCleanupSignal>();
     infra::WakeLatch wake(context.worker());
     signal.bind([&wake] {

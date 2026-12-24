@@ -9,18 +9,19 @@
 #include "service/modules/device/device.tables.entity.h"
 
 namespace service::device::entities {
-// 必须在 Redis 内原子校验路由身份、连接租约、链路归属和进程存活；不读写遥测状态。
+// 设备视图和命令共用一次原子校验，不延长连接有效期。ARGV：本进程、Collector 数量、可选的命令投影。
 inline constexpr std::string_view kDeviceConnectionStateScript = R"lua(
-if redis.call('PTTL', KEYS[1]) <= 0 then return '' end
+if redis.call('PTTL', KEYS[1]) <= 0 then return false end
 local route = redis.call('HMGET', KEYS[1],
-  'connection_id', 'instance_id', 'worker_id', 'worker_instance_id', 'session_epoch', 'link_id')
+  'worker_id', 'instance_id', 'connection_id', 'session_epoch', 'worker_instance_id', 'link_id')
 for index = 1, 6 do
-  if not route[index] or route[index] == '' then return '' end
+  if not route[index] or route[index] == '' then return false end
 end
-if not string.match(route[3], '^%d+$') or not string.match(route[5], '^[1-9]%d*$') then return '' end
-if redis.call('GET', ARGV[1] .. route[6]) ~= route[2] then return '' end
-if redis.call('PUBSUB', 'NUMSUB', ARGV[2] .. route[2])[2] == 0 then return '' end
-return route[1]
+if route[2] ~= ARGV[1] or not route[1]:match('^%d+$') or tonumber(route[1]) >= tonumber(ARGV[2]) then return false end
+local epoch = route[4]
+if not epoch:match('^[1-9]%d*$') or #epoch > 19 or (#epoch == 19 and epoch > '9223372036854775807') then return false end
+if ARGV[3] == 'command' then return {route[1], route[2], route[3], epoch} end
+return route[3]
 )lua";
 
 RUVIA_DB_PROJECTION(DebugState, RUVIA_DB_COLUMN(debug_enabled, bool), RUVIA_DB_COLUMN(edge_node_id, std::string));

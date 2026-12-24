@@ -110,7 +110,7 @@ Linux 默认使用 `x64-linux-musl` triplet 与 `ports/cmake/llvm.cmake` 链式�
 首次配置会编译全部 vcpkg 端口，耗时较长；设置 `VCPKG_DEFAULT_BINARY_CACHE` 可复用二进制包，启用 `ccache` 可缓存编译单元。
 
 当前固定 Ruvia [v2.0.0 正式版](https://github.com/hyird/Ruvia/releases/tag/v2.0.0)（提交 `c2ab2dd`），不应用本地补丁。服务端链接 `ruvia::db` 并显式注册 PostgreSQL 与 Redis；不依赖数据层的目标继续链接对应的 Ruvia 组件。
-数据库从 `0001_initial` 安装，`0002_binary_packets` 将新采集的原文改为二进制存储，不重写旧历史分块。Ruvia 迁移器按数据库名与历史表名区分迁移锁，核对 `sys_schema_migrations` 中全部已应用 ID 和校验和。`telemetry_frame` 的运行策略不写迁移历史。迁移后在持有 advisory lock 的单个事务中比对 TimescaleDB 的分块间隔与压缩作业，仅在不一致时调整，失败整体回滚，已匹配时保留原压缩作业。
+数据库从 `0001_initial` 安装，`0002_binary_packets` 将新采集的原文改为二进制存储，不重写旧历史分块。`0003_outbox_wake` 让普通业务和 VPN 分别唤醒，不改待投递数据。`0004_single_process` 删除采集归属代次和逐批加锁函数，按投递目标或授权设备的变化刷新订阅范围。`0005_local_reports` 取消采集批次、投递结果和审计日志的多余通知。Ruvia 迁移器核对 `sys_schema_migrations` 中全部已应用 ID 和校验和。`telemetry_frame` 的运行策略不写迁移历史。迁移后在持有 advisory lock 的单个事务中比对 TimescaleDB 的分块间隔与压缩作业，仅在不一致时调整，失败整体回滚，已匹配时保留原压缩作业。
 额外的取消源通过地址稳定的 `ruvia::stop_group` / `linked_operation_options` 组合，其寿命覆盖使用其 token 的等待与 join。`with_options` 替换用户取消源而非累加；请求作用域的数据库、Redis 和 HTTP 能力仍保留框架绑定的请求取消，不能被覆盖。
 桌面 VPN 的 SSE 断开后，租约清理在接收连接的同一 Worker 上使用独立的 `web_worker_context`，不继承已取消的 HTTP 请求；正常断开只移除该连接的租约，Worker 停机时仍由租约过期回收。
 响应状态、首部和 Cookie 显式传给响应 Builder 的 `response_options`；流式与 SSE 首部传给 `stream()` / `stream_sse()`。流式处理器先 `co_await commit()`，返回 `completed`（HEAD/304）时正常结束而不生产正文，其他情况下写完后调用 `finish()`；提交前失败仍转为原 HTTP/JSON 错误。
@@ -118,34 +118,37 @@ Linux 默认使用 `x64-linux-musl` triplet 与 `ports/cmake/llvm.cmake` 链式�
 Redis Pub/Sub 的 `read()` 返回恰为确认或消息之一的类型化事件：确认名称为 `optional`（缺省为 nil 退订确认），消息的 `pattern()` 有值即模式投递。WebSocket 关闭码使用受检 `websocket_close_code`，Edge 网关的 1002/1008/1011 与压缩参数（`deflater_.compression_level_ = 9`、启用 context takeover）保持不变。
 Ruvia 使用 Asio 的公开运行时配置与 disposition API，与 `ports/vcpkg/asio` 固定的 `1.38.2` 配套。
 每个 Worker 通过 `LiveHub` 复用单一独占 Redis Pub/Sub 连接向本 Worker 内的实时连接扇出（不再为每条 SSE 连接或同进程跨层调用分配独立订阅连接）；订阅确认及断线重连后重新验证会话并对齐快照，Pub/Sub 只通知，可靠结果仍从持久化结果键及序号/ACK 恢复。同 Worker 内，`features/` 可直接引用 `modules/` 的 `.entity.h` 和 `.service.h`，反向调用经由 `service/common/<领域>/*.port.h` 的 `*Port` 契约端口执行。PostgreSQL 与 Redis 错误统一通过 `backend_error_code` 和标准 `std::error_code` 判断，不再使用各异常类型内的旧错误枚举。
-数据库触发器在事务内用 `NOTIFY iot_changed` 报告变更，提交后由唯一的 Outbox 协调者（持有专用 `LISTEN` 连接）唤醒事件投递，或转发到 `iot:db:<database>:live:topic:<topic>`；页面刷新不落库，监听断开重连后整体刷新一次。带 `NOTIFY` 的事务在提交刷盘期间独占全库通知锁，因此带告警的遥测、命令和投递结果等高频事务先异步提交，再用 `infra/database/commit.h` 单独等待落盘，对外确认仍在落盘之后。共享频道由实际 `REDIS_DATABASE` 显式派生，DB0 也不使用裸频道。同一数据库的多进程共享通知，不同数据库互不唤醒；Redis `SELECT` 本身不隔离 Pub/Sub。SSE 的权限缓存只属于当前连接，收到 auth 或丢失订阅时失效，恢复后只发送一次完整快照。终端输出一直保留到浏览器序号 ACK，取消订阅后仍能重放未确认帧。开发代理在 SSE 上游 close/error 时结束下游，浏览器仅在真实断流时有界退避重连，不再使用 45 秒空闲 watchdog。
+采集批次提交后直接唤醒进程内的投递任务，按实际变化的告警记录刷新视图。审计日志和投递结果不触发重新鉴权。其他变更由数据库触发器用 `NOTIFY iot_changed` 报告，提交后由全进程唯一的 `LISTEN` 连接唤醒投递、更新配置或通知页面。页面刷新不写 Outbox。监听重连后重新取得进程锁，补读待办并刷新配置和视图；锁被占用则停止服务。
+频道由实际 `REDIS_DATABASE` 显式派生，DB0 也不使用裸频道；Redis `SELECT` 本身不隔离 Pub/Sub。SSE 的权限缓存只属于当前连接，收到 auth 或丢失订阅时失效，恢复后只发送一次完整快照。终端输出一直保留到浏览器序号 ACK，取消订阅后仍能重放未确认帧。开发代理在 SSE 上游 close/error 时结束下游，浏览器仅在真实断流时有界退避重连。
 重订阅全部确认后、连接重新就绪前再次清空权限缓存并推进 generation，防止断线期间在途查询重填旧授权。第三方 SSE 在首帧提交前的认证、范围及查询错误保留原 HTTP 状态和 JSON；已建连后的撤权才使用 SSE error 并结束连接。终端刷新令牌不会丢弃待渲染帧：已接收但未渲染的重放不提前 ACK，已渲染帧重放会重发可确认序号，原 ACK 或重放 ACK 首次成功只推进一次渲染队列。
-`iot:live:changes` 只保留 runtime-config 的持久中继，不用于页面或定向回执。命令、配置及设备接入的持久消费流每次实际 `XADD` 在同一 Lua 内发布 `iot:db:<database>:consumer:input:<stream>`，消费前先确认输入/截止时间订阅。PEL 可见性期限写入独立有序集合，ACK 同时移除对应期限并通知 `iot:db:<database>:consumer:deadline:<group>:<stream>`，消费者按最近期限唤醒，不固定周期扫描 PEL。开放接入事件与 Webhook wake 同时持久化、同时通知，幂等重放不重复入队或通知。
+链路、设备和协议变更直接唤醒配置投影。完整快照切换后发布 `runtime-config`，Collector 重连后重读当前版本。命令及设备接入的持久流在 `XADD` 的同一 Lua 内发布 `iot:db:<database>:consumer:input:<stream>`，消费前先确认输入和截止时间订阅。共享消费组按最近期限唤醒，ACK 同时清除期限，不固定周期扫描 PEL。
 
-遥测不经过 Redis。每台设备按 UUID 固定归属本实例的一个 Service Worker，采集端将同批样本按归属分组，按原顺序移入各自的内存信箱。推送和轮询从信箱首条入队开始一起攒批，达到 256 条、8 MiB 或等待满 20 ms 即可提交，单批最多 1024 条、8 MiB，超过字节上限的单条独占一批。上一批落盘期间已经等够的样本不再等待。归属方在内存中计算派生值、变化、存储间隔、告警和同步。历史、快照、告警、同步源值和已订阅设备的开放接入事件在同一事务提交，落盘后才确认来源。同步命令和 Webhook、开放 MQTT 投递不阻塞下一批采集。开放事件流满时事件留在 Outbox 等待，不覆盖未消费的消息。
+遥测不经过 Redis。每台设备按 UUID 固定归属一个 Service Worker，采集端将同批样本按归属分组，按原顺序移入各自的内存信箱。推送和轮询从信箱首条入队开始一起攒批，达到 256 条、8 MiB 或等待满 20 ms 即可提交，单批最多 1024 条、8 MiB，超过字节上限的单条独占一批。上一批提交期间已经等够的样本不再等待。归属方在内存中计算派生值、变化、存储间隔、告警和同步。历史、快照、告警、同步源值和已订阅设备的开放接入事件在同一事务提交。同步命令和 Webhook、开放 MQTT 投递不阻塞下一批采集。开放事件流满时事件留在 Outbox 等待，不覆盖未消费的消息。
 
-`telemetry_frame` 每次采集一行，按布局写入数值；点位名称、单位、类型存于内容寻址的 `telemetry_layout`。单条和分片原文按顺序保存在帧中，多条采集共用的 MQTT 报文在 `telemetry_packet` 中只保存一份。共享原文和引用它的帧同事务提交，释放唯一索引上的等待后再等 WAL 落盘，全部归属方成功才确认整包。管理端历史查询仍返回十六进制数组，只有能查看整包所有设备的用户可见共享原文。无法确认归属、部分授权或撤权时只返回本设备点值，原文为空数组。旧 MQTT 原文没有整包范围，仅超级管理员可读。
+普通采集只在本事务内设置 `synchronous_commit=off`，PostgreSQL 提交成功即 ACK，不额外等待 WAL 刷盘。异常断电或数据库崩溃可能丢失最近几百毫秒已确认的普通采集，实际窗口取决于 PostgreSQL 和存储，不是硬上限。新布局、告警、可靠外部动作、配置、命令、授权与审计使用数据库正常提交策略；不要在生产库全局关闭同步提交或 `fsync`。
 
-`telemetry_state` 是按需写入的快照：快照加其后的历史帧等于当前状态，所以普通帧只写历史，间隔过滤、乱序、派生窗口等历史推不出的变化才同时写快照，其余每台设备约 10 秒一次。归属方首次处理一台设备，或设备的会话、链路变化时，从库恢复状态并递增代次；旧归属方的写入因代次不符被拒绝。
+同步规则每批最多 16 条，共享目标的设备配置和在线路由按批预取。每条规则独立加锁、复核最新源值和死区，提交成功立即更新该规则基线。候选达到 256 KiB 或处理满 25 ms 后不再开启下一笔事务，已经开始的锁等待不截断。
+
+`telemetry_frame` 每次采集一行，按布局写入数值；点位名称、单位、类型存于内容寻址的 `telemetry_layout`。单条和分片原文按顺序保存在帧中，多条采集共用的 MQTT 报文在 `telemetry_packet` 中只保存一份。共享原文和引用它的帧同事务提交，全部归属方成功才确认整包。管理端历史查询仍返回十六进制数组，只有能查看整包所有设备的用户可见共享原文。无法确认归属、部分授权或撤权时只返回本设备点值，原文为空数组。旧 MQTT 原文没有整包范围，仅超级管理员可读。
+
+`telemetry_state` 是按需写入的快照。普通帧只写历史，间隔过滤、乱序、派生窗口等历史推不出的变化才同时写快照，其余每台设备约 10 秒一次。归属方首次处理、设备配置失效或事务失败后，从快照及后续历史恢复；连接重建不改变分片。
 
 每个归属方的信箱总额为 128 MiB，含已取出但尚未处理完的批次。积压达到 48 MiB 时，暂停该归属方的新一轮周期轮询，每秒退让一次，不拖延握手、命令和应答超时。恢复后按设备相位继续，错过的周期不补采。轮询最多占 64 MiB；接收推送时为在途轮询留出 16 MiB（不超过轮询剩余额度）。超限的推送不确认，超限的轮询结果丢弃并计数。进程崩溃会丢失尚未提交的轮询样本。数据库瞬时错误持续重试，内容被数据库拒绝的样本单独隔离、记录且不确认，不影响同批其他设备。
 
-MQTT QoS 1/2、SL651 和 EdgeNode 在落盘后确认，断线或重启后由对端重发。每台设备按到达顺序保留最近 256 个完整采集标识。连续入库的采集从历史恢复标识，快照只保存起点；乱序或未写历史的部分随快照保存。普通帧直接插入，窗口外重投撞主键时，按设备、观测时间和采集标识批量核对，已入库的样本不再推进最新值、告警和同步。
+MQTT QoS 1/2、SL651 和 EdgeNode 在提交成功后确认，断线或重启后由对端重发未确认报文。每台设备按到达顺序保留最近 256 个完整采集标识。连续入库的采集从历史恢复标识，快照只保存起点；乱序或未写历史的部分随快照保存。普通帧直接插入，窗口外重投撞主键时，按设备、观测时间和采集标识批量核对，已入库的样本不再推进最新值、告警和同步。
 
 监控 `iot_engine_telemetry_` 前缀的 `samples_total`、`frames_total`、`snapshots_total`、`commits_total`、`commit_microseconds_total`、`commit_retries_total`、`discarded_total`，以及 `devices`、`inbox_bytes`、`deferred_polls`、`rejected_samples`。`inbox_bytes` 在批次释放后或数据库重试前采样，重试期间包含尚未提交的批次。`deferred_polls` 计推迟调度的次数，不是已采样后丢弃的条数。
 
-HTTP、设备 SSE 和开放接口共用 Live View。只有活跃订阅保留授权设备快照与在线截止时间，首读、失效或断线恢复时从库读取。同进程由归属方向有订阅的 Worker 投递不可变增量；其他实例有订阅者时才发布已提交的设备 ID，接收方重读对应设备。连接路由租约不等于设备最近上报时间。
+HTTP、设备 SSE 和开放接口共用 Live View。只有活跃订阅保留授权设备快照与在线截止时间，首读、失效或断线恢复时从库读取。归属方只向有订阅的 Worker 投递不可变增量，不经 Redis。连接路由的有效期不等于设备最近上报时间。
 
 秒采按设备错峰，使用绝对时刻安排下一轮，错过的周期不补发。
 
-共享频道命名为一次性切换，不保留裸频道旁路。升级与回滚都须先停止使用同一 Redis 数据库的全部旧版本 IotEngine 进程，再统一启动目标版本，不允许新旧版本滚动混跑；保留持久流，由启动恢复流程处理未确认任务。
-
-本版仅支持全新数据库或已安装同一基线的数据库。安装前备份旧库、停止旧实例，新部署准备独立的空库和 Redis 逻辑库；同一基线升级先运行 `--migrate-only`，所有实例一起切换，旧版不可连接已升级的库。不要删除或改写旧库的迁移记录。旧基线即使同名也会因校验和不同而被拒绝；有未注册的迁移记录也会停止启动。回滚时切回旧程序和配套数据。
+一个 PostgreSQL 数据库只运行一个服务进程，配独立的 Redis 逻辑库。升级先停旧进程，备份两库，保留持久流。相同基线运行 `--migrate-only` 后再启动新版本；不同基线准备独立空库。旧基线即使同名也会因校验和不同而被拒绝；有未注册的迁移记录也会停止启动。不要改写旧库迁移记录，不允许新旧版本混跑。回滚时恢复旧程序和配套数据。
 
 - 初始表、约束、索引、触发器与种子直接编入服务端，部署时无需附带脚本。`--migrate-only` 从 `0001_initial` 按序应用未安装的迁移，核对已安装版本的校验和并协调存储策略。
 - `telemetry_frame` 按设备分段压缩，按时间和采集 ID 排序。边缘迟到数据按采样时的配置版本解析，只补历史。
-- `outbox_event` 只保存须可靠投递的业务事件。未确认的遥测、告警和命令状态通知按事件 ID 去重，认领 5 秒后可重投；其他事件为 60 秒，VPN 操作单独认领。通知重投不会重新执行设备命令。`OUTBOX_RETENTION_DAYS` 控制已发布事件的保留期（默认 30 天，`0` 关闭），不清理待发、重试或死信。
-- 每个共享队列的 Outbox 协调者额外独占一条 PostgreSQL `LISTEN` 连接；重连后先确认订阅，再恢复待办并整体刷新页面与缓存。开放接入仅更新最后使用时间或 IP 不刷新全局权限；停用、轮换、过期时间与授权范围变更仍触发刷新。
+- `outbox_event` 只保存须可靠投递的业务事件。上批结算和下批认领一起提交，认领成功后才投递。普通业务每批至多 512 条，其中非遥测、告警或命令类动作至多 100 条；载荷按 4 MiB 分批，超限单条独占。未确认的遥测、告警和命令状态通知按事件 ID 去重，认领 5 秒后可重投；其他事件为 60 秒，VPN 操作单独认领。通知重投不会重新执行设备命令。`OUTBOX_RETENTION_DAYS` 控制已发布事件的保留期（默认 30 天，`0` 关闭），不清理待发、重试或死信。
+- 开放接入仅更新最后使用时间或 IP 不刷新全局权限；停用、轮换、过期时间与授权范围变更仍触发刷新。凭据撤权保留可靠待办，防止缓存刷新失败后旧密钥继续生效。
 - Edge 空快照随配置版本保存，不依赖投递记录的保留期。VPN 撤销后地址保留至旧 Peer 清理成功。GB28181 归属复核使用临时认领记录，未确认的投影和到期任务可重新认领。
 
 同进程跨域控制（Edge、VPN、GB28181 等）在 Worker 启动装配阶段通过 `service/common/<领域>/*.port.h` 中的 `*Port` 契约端口直接绑定，不再维护每 Worker 独立 Redis Stream 请求流与租约；持久业务流消费组仍通过 `service/infra/redis/streams.h` 中的 `ensureGroup` / `kEnsureGroupScript` 原子创建并按需设置流过期时间。
@@ -182,7 +185,7 @@ SQL 实体使用 `column<"字段">()` 构造条件和赋值，纯列名通过 `c
 升级验收包含实际数据库表达式、分页与时间字段读写，以及语句失败后连接的继续使用。
 
 服务通过 HTTP/1.1 提供接口，项目继续通过 Nginx 终止 TLS 并反代后端；显式关闭 Ruvia 默认启用的 HTTP/2、HTTP/3 构建选项，不引入未使用的 nghttp2、nghttp3、ngtcp2 依赖。
-每个 Service Worker 只有一个 PostgreSQL 连接池，启动时建立 `DB_POOL_SIZE_PER_WORKER` 条连接（默认 2，允许 2–4），HTTP、SSE 快照和后台任务共用。事务外的并发查询由 Ruvia 自动流水化，显式事务独占连接直至提交或回滚。Collector Worker 不连接 PostgreSQL。部署时按各实例的 Service Worker 数 × 该实例池大小求和，加上每个共享 Outbox 队列协调者的 1 条专用 `LISTEN` 连接，并在 `max_connections` 中为迁移和其他客户端预留余量。取连接最多等待 5 秒，逐语句查询超时 30 秒；禁用整段事务租约截止时间，避免大型事务和历史迁移被默认 60 秒上限中断。
+每个 Service Worker 只有一个 PostgreSQL 连接池，启动时建立 `DB_POOL_SIZE_PER_WORKER` 条连接（默认 2，允许 2–4），HTTP、SSE 快照和后台任务共用。事务外的并发查询由 Ruvia 自动流水化，显式事务独占连接直至提交或回滚。Collector Worker 不连接 PostgreSQL。连接预算为 Service Worker 数 × 池大小 + 1 条全进程专用 `LISTEN` 连接，并在 `max_connections` 中为迁移和其他客户端预留余量。取连接最多等待 5 秒，逐语句查询超时 30 秒；禁用整段事务租约截止时间，避免大型事务和历史迁移被默认 60 秒上限中断。
 独立 PostgreSQL、Redis 和 HTTP 客户端统一通过 `executor()` 获取操作能力。应用通过 `app.install(ruvia::use_db(...))`、`app.install(ruvia::use_redis(...))` 和 `app.install(ruvia::use_http_client(...))` 注册，每个 Worker 持有独立客户端；请求与 Worker 上下文使用 `ruvia::db(host)`、`ruvia::redis(host)`。公网 IP 查询和媒体代理显式禁用默认重定向，分别保持拒绝 302 与原样透传 302 的契约。
 句柄及结果在所属客户端释放前销毁，客户端在所属 `event_loop_ref` 等待 `shutdown()` 后再关闭线程。Collector event loop 借用一个单线程阻塞池解析 `REDIS_HOST` 等 DNS 主机名，Ruvia 拒绝在无阻塞池的 loop 上为 DNS 主机构造客户端；该池在 loop 全部 join 后再 join。
 `event_loop_ref::submit()` 返回提交结果，接受后提取 `root_task`，完成或异常通过 `std::move(task).take_value()` 消费。应用通过 `set_workers(config)` 配置 Worker 数量，`worker_refs()` 取得 Worker 列表，并显式安装进程信号处理。Worker 内合并唤醒与单次完成通知通过 `service/infra/worker/` 的 `WakeLatch` / `makeWorkerCompletion`（基于公开 `ruvia::pool_lease_scheduler`）实现，不再使用已移除的 `channel` / `one_shot`。
@@ -194,14 +197,14 @@ JWT 通过 `verify_jwt_claims` 校验签名和自定义字段；失败保持既�
 
 认证入口拒绝重复凭证。Edge 调试 WebSocket 单条消息上限为 64 KiB，分片合并或解压后超限以 `1009` 断开。调试信封拒绝未知字段和重复字段。
 
-### Worker 装配与启动认领
+### Worker 装配与启动顺序
 
 环境变量由进程及各组件的配置入口一次解析，装配阶段复用配置值，不在每个 Worker 重读。
 进程身份在 `server.cpp` 生成一次，按 Worker 注入不可变的 `common::WorkerIdentity`；
 UUID 的时间戳和 74-bit 序列由每个 Worker 的 `common::UuidV7State` 值持有，
 `utils::nextUuid(state)` 显式借用该状态，时间前进或序列溢出时获取随机熵，无全局生成器或锁。
 
-所有 Service Worker 都参与配置投影认领，不指定 Worker 0。每个实例由一个 Worker 在 Redis 认领，其他 Worker 先确认订阅再读取完成状态。失败或超时不进入就绪。派生值未到期任务在启动时按设备分片恢复；不全量加载设备最新值。
+装配层指定一个 Service Worker 先建立数据库监听、完成配置投影并重建开放接入权限，其他 Worker 再启动。失败不进入就绪。派生值未到期任务在启动时按设备分片恢复；不全量加载设备最新值。
 
 `service/assembly/` 的 `ComponentLifecycle` 管理进程和各 Service Worker 的组件生命周期，`observability` 记录状态。启动前完成注册，启动后不再接受新组件；启动失败或停机时，按启动顺序逆向停止已启动的组件。
 各 Service Worker 的常驻任务由 `infra::WorkerTaskGroup` 监管。组件按显式依赖启动，收到所有任务的业务就绪信号后才对外就绪。部分启动失败会取消并等待已经接纳的任务；就绪后未取消却退出或抛错时，组件标记为 `failed`，就绪探针返回非就绪。停机先取消，再等待所有任务退出，最后释放依赖。
@@ -229,8 +232,8 @@ Collector 的普通消费组读取使用 `xread_group()`，保留阻塞截止时
 ## 连接状态租约与升级
 
 Collector 的连接身份保存在 `iot:v3:device:connection:<deviceId>`，TTL 为 15 秒。
-同一实例内，TCP Client 按链路和目标分配给一个 Collector Worker；同一网关的设备保持原顺序，跨实例建连前仍需认领目标。TCP Server 在各 Worker 保留接入配置。
-所属 Worker 每 5 秒为存活连接续期，主动目标和设备路由分别按最多 128 条分批，设备路由按 Worker 错峰续期。查询与命令路由读取均不续期。
+TCP Client 按链路和目标分配给唯一的 Collector Worker，同一网关的设备保持原顺序。TCP Server 在各 Worker 保留接入配置。链路和主动目标不做 Redis 认领。
+所属 Worker 每 5 秒为存活连接错峰续期，设备路由最多 128 条一批。查询与命令只接受本进程有效的 Collector 路由，读取不续期。
 链路诊断只汇总本链路连接，每批最多 128 条链路。建连、断开和错误立即提交状态变化；单纯收包只更新所属 Worker 的活动时间，随每 5 秒的续期同步，不改变状态变更时间。
 单个目标断开时，该目标显示重连中，仍有其他连接的链路保持已连接。
 续期和清理核对实例、Worker incarnation、连接及 session epoch；旧连接的迟到任务不能删除或复活新会话。

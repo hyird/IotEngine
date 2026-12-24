@@ -46,7 +46,6 @@
 #include "service/modules/protocol/protocol.tables.entity.h"
 #include "service/modules/protocol/protocol.types.h"
 #include "service/modules/system/auth/auth.service.h"
-#include "service/modules/system/outbox/outbox.service.h"
 
 namespace service::device {
 
@@ -513,7 +512,6 @@ ruvia::task<void> DeviceService::create(service::middleware::RequestContext& c, 
             "device",
             id
         );
-        co_await service::system::OutboxService::enqueueConfigEvent(transaction, "device", "created", id, service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>()));
         co_return co_await service::common::stageEdgeSnapshot(c, transaction, edgeNodeId, c.userId);
     });
     if (!snapshotEvent.empty()) {
@@ -693,7 +691,6 @@ ruvia::task<void> DeviceService::update(service::middleware::RequestContext& c, 
             }
             co_await requireEdgeDerivedFunctions(derivedRules, transaction, id);
         }
-        co_await service::system::OutboxService::enqueueConfigEvent(transaction, "device", "updated", id, service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>()));
         if (connectionChanged && currentExecution == "edge") {
             co_await service::link::LinkEndpointService::retireUnused(transaction, currentLinkId);
         }
@@ -704,12 +701,6 @@ ruvia::task<void> DeviceService::update(service::middleware::RequestContext& c, 
         }
         co_return snapshots;
     });
-    try {
-        co_await service::common::requirePort<service::common::TelemetryPort>(c, "Telemetry port is not registered")
-            .projectDevice(service::common::connectionContext(c), id);
-    } catch (const std::exception& error) {
-        LOG_WARN << "device telemetry project failed: device=" << id << " error=" << error.what();
-    }
     for (const auto& eventId : events) {
         if (!eventId.empty()) {
             (void)co_await service::common::queueEdgeSnapshot(c, eventId);
@@ -727,7 +718,6 @@ ruvia::task<void> DeviceService::remove(service::middleware::RequestContext& c, 
         auto removeQueryBuilder = transaction.repository<entities::DeviceEntity>().update_builder();
         removeQueryBuilder.set(entities::DeviceEntity::column<"deleted_at">().set_now()).set(entities::DeviceEntity::column<"updated_at">().set_now()).where(ruvia::db_expr::column(entities::DeviceEntity::column_name<"id">()) == sql::uuid(id));
         (void)co_await removeQueryBuilder.execute();
-        co_await service::system::OutboxService::enqueueConfigEvent(transaction, "device", "deleted", id, service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>()));
         if (!edgeNodeId.empty()) {
             co_await service::link::LinkEndpointService::retireUnused(transaction, current.get<"link_id">());
         }

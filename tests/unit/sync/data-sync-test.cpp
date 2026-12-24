@@ -125,10 +125,11 @@ void testLatestSource() {
     values.retry(std::move(attempt));
     require(values.take().frameId == "after-failure", "retry without a newer sample lost the source frame");
 
-    values.forget();
-    sample("25", "reclaimed");
     values.confirm("25", 5);
-    require(values.pending(), "old submission confirmed a new owner's baseline");
+    sample("40", "before-lock");
+    values.forget();
+    sample("25", "waiting-for-lock");
+    require(values.pending() && values.take().frameId == "waiting-for-lock", "a return during lock acquisition bypassed the database baseline");
 }
 
 void testConversion() {

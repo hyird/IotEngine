@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <stdexcept>
 #include <utility>
 
@@ -30,11 +31,10 @@
 #include "service/features/command/command_events.h"
 #include "service/features/configuration/configuration.processor.h"
 #include "service/features/edge/edge.protocol.h"
-#include "service/infra/database/commit.h"
 #include "service/infra/redis/commands.h"
 #include "service/infra/worker/uuid_v7.h"
 #include "service/modules/command/command.tables.entity.h"
-#include "service/modules/device/device.tables.entity.h"
+#include "service/modules/device/device.entity.h"
 #include "service/modules/edge_node/edge_node.tables.entity.h"
 #include "service/modules/link/link.tables.entity.h"
 #include "service/utils/hex.h"
@@ -74,32 +74,21 @@ void validateSubmission(const CommandSubmission& submission) {
     }
 }
 
-// 读取设备当前 Collector 路由；设备离线、租约失效或路由字段不完整时返回空。
-ruvia::task<std::optional<DeviceRoute>> deviceRoute(const ruvia::redis_executor& redis, const message::RedisChannelScope& scope, std::string_view deviceId) {
-    const auto key = message::collector::connectionKey(deviceId);
-    const auto presence = message::collector::presenceChannel(scope, {});
-    const std::string_view keys[]{ key };
-    const std::string_view args[]{ message::collector::kLinkOwnerPrefix, presence };
-    static const ruvia::redis_script script{ persistence::kDeviceRouteReadScript };
-    auto reply = co_await redis.eval_script(script, keys, args);
-    if (reply.kind() != ruvia::redis_value::kind_type::array) {
+// 设备离线、租约失效或路由字段不完整时返回空。
+std::optional<DeviceRoute> deviceRoute(ruvia::redis_value reply) {
+    if (reply.is_null()) {
+        return std::nullopt;
+    }
+    if (!reply.is_array() || reply.array().size() != 4) {
         infra::redis::throwReplyError("read device collector route", reply);
     }
     auto fields = std::move(reply).take_array();
-    if (fields.size() != 6) {
-        co_return std::nullopt;
-    }
-    for (const auto& value : fields) {
-        if (!value.is_string() || value.string().empty()) {
-            co_return std::nullopt;
-        }
-    }
     const auto worker = ruvia::parse_integer<std::size_t>(fields[0].string());
     const auto epoch = ruvia::parse_integer<std::uint64_t>(fields[3].string());
     if (!worker || !epoch || *epoch == 0) {
-        co_return std::nullopt;
+        return std::nullopt;
     }
-    co_return DeviceRoute{
+    return DeviceRoute{
         .workerIndex = *worker,
         .instanceId = std::move(fields[1]).take_string(),
         .connectionId = std::move(fields[2]).take_string(),
@@ -518,39 +507,72 @@ common::CommandDispatchPort dispatchPort() {
     return { .submit = &submitRequest };
 }
 
-ruvia::task<CommandSubmitter::PrefetchedTarget> CommandSubmitter::prefetchTarget(std::string_view deviceId) const {
+ruvia::task<std::vector<CommandSubmitter::PrefetchedTarget>> CommandSubmitter::prefetchTargets(std::span<const std::string_view> deviceIds) const {
     using Device = service::device::entities::DeviceEntity;
     using Link = service::link::entities::LinkEntity;
-    using Type = ruvia::db_data_type;
-    PrefetchedTarget result;
-    if (!ruvia::uuid::try_parse(deviceId)) {
-        co_return result;
-    }
     auto edgeLookup = database_.repository<Device>().query_builder("d");
     edgeLookup
-        .select({ { "edge_node_id", Link::column<"edge_node_id">("l").to_expr().cast(Type::text) } })
+        .select({ Device::column<"id">("d").select(), { "edge_node_id", Link::column<"edge_node_id">("l").to_expr().cast(ruvia::db_data_type::text) } })
         .join<Link>(ruvia::db_join_type::inner, "l", Link::column<"id">("l") == Device::column<"link_id">("d"))
-        .where(Device::column<"id">("d").to_expr() == ruvia::db_expr::value(deviceId).cast(Type::uuid))
+        .where(Device::column<"id">("d").in(deviceIds))
         .and_where(Device::column<"deleted_at">("d").is_null())
-        .and_where(Link::column<"deleted_at">("l").is_null());
-    if (auto nodeId = co_await edgeLookup.get_scalar<std::string>()) {
-        result.edgeNodeId = std::move(*nodeId);
-        result.edgeOnline = co_await redis_.get(service::message::edge::sessionKey(result.edgeNodeId)) != std::nullopt;
-        co_return result;
+        .and_where(Link::column<"deleted_at">("l").is_null())
+        .and_where(Link::column<"edge_node_id">("l").is_not_null())
+        .order_by(Device::column<"id">("d").asc());
+    const auto edges = co_await edgeLookup.get_raw_many();
+
+    // 按 UUID 归并，保留 HTTP 传入的原始设备键。一个节点的多个设备共用一次会话检查。
+    std::vector<PrefetchedTarget> targets(deviceIds.size());
+    std::vector<std::size_t> reads;
+    reads.reserve(deviceIds.size());
+    std::map<std::string_view, std::size_t> sessions;
+    std::size_t edge = 0;
+    for (std::size_t i = 0; i < deviceIds.size(); ++i) {
+        if (edge < edges.size() && edges[edge][0].as<ruvia::uuid>().value() == ruvia::uuid(deviceIds[i])) {
+            auto& node = targets[i].edgeNodeId;
+            node = edges[edge++][1].as<std::string>().value();
+            if (!sessions.try_emplace(node, reads.size()).second) {
+                continue;
+            }
+        }
+        reads.push_back(i);
     }
-    result.collectorRoute = co_await deviceRoute(redis_, identity_.value().channels, deviceId);
-    co_return result;
+
+    const auto collectors = sessions.size() == reads.size() ? std::string{} : std::to_string(identity_.value().collectorCount);
+    static const ruvia::redis_script script{ service::device::entities::kDeviceConnectionStateScript };
+    auto replies = co_await infra::redis::evalShaPipeline(redis_, script, "read command routes", reads.size(), [&](auto& batch, std::string_view sha, std::size_t slot) {
+        const auto index = reads[slot];
+        const auto& node = targets[index].edgeNodeId;
+        if (!node.empty()) {
+            batch.get(message::edge::sessionKey(node));
+            return;
+        }
+        const auto key = message::collector::connectionKey(deviceIds[index]);
+        const std::string_view keys[]{ key };
+        const std::string_view args[]{ identity_.value().instanceId, collectors, "command" };
+        batch.eval_sha(sha, keys, args);
+    });
+    for (std::size_t slot = 0; slot < reads.size(); ++slot) {
+        auto& target = targets[reads[slot]];
+        if (target.edgeNodeId.empty()) {
+            target.collectorRoute = deviceRoute(std::move(replies[slot]));
+        }
+    }
+    for (auto& target : targets) {
+        if (!target.edgeNodeId.empty()) {
+            target.edgeOnline = !replies[sessions.at(target.edgeNodeId)].is_null();
+        }
+    }
+    co_return targets;
 }
 
 ruvia::task<std::vector<std::string>> CommandSubmitter::submit(const CommandSubmission& submission) {
     validateSubmission(submission);
-    const auto prefetched = co_await prefetchTarget(submission.deviceId);
-    auto commandIds = co_await database_.in_transaction([this, &submission, &prefetched](ruvia::db_transaction& transaction) -> ruvia::task<std::vector<std::string>> {
-        (void)co_await transaction.query(infra::database::kDeferFlush);
-        co_return co_await submitInTransaction(transaction, submission, prefetched);
+    const std::string_view deviceIds[]{ submission.deviceId };
+    const auto prefetched = co_await prefetchTargets(deviceIds);
+    co_return co_await database_.in_transaction([this, &submission, &prefetched](ruvia::db_transaction& transaction) {
+        return submitInTransaction(transaction, submission, prefetched.front());
     });
-    co_await infra::database::flushCommitted(database_);
-    co_return commandIds;
 }
 
 ruvia::task<std::vector<std::string>> CommandSubmitter::submitInTransaction(ruvia::db_transaction& transaction, const CommandSubmission& submission, const PrefetchedTarget& prefetched) const {

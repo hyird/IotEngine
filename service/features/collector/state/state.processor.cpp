@@ -66,12 +66,11 @@ ruvia::task<void> storeSnapshot(const ruvia::redis_executor& redis, const std::s
 
 ruvia::task<DeviceRouteOwner> CollectorStateProcessor::bindRoute(const ruvia::redis_executor& redis, const message::RedisChannelScope& scope, const ProtocolAction& action, std::uint64_t sessionEpoch, std::size_t workerIndex, std::string_view workerInstanceId, std::string linkId, std::string_view instanceId) {
     const auto key = message::collector::connectionKey(action.deviceId);
-    const auto ownerKey = message::collector::linkOwnerKey(linkId);
     const auto revisionKey = message::live::channel(scope, message::live::topic::kDeviceState);
     const auto worker = std::to_string(workerIndex);
     const auto epoch = std::to_string(sessionEpoch);
     const auto ttl = std::to_string(message::collector::kConnectionTtlMilliseconds);
-    const std::string_view keys[]{ key, revisionKey, ownerKey, message::collector::kConnectionDeadlinesKey };
+    const std::string_view keys[]{ key, revisionKey, message::collector::kConnectionDeadlinesKey };
     const std::string_view args[]{
         action.deviceId,
         action.deviceCode,
@@ -85,11 +84,11 @@ ruvia::task<DeviceRouteOwner> CollectorStateProcessor::bindRoute(const ruvia::re
     };
     static const ruvia::redis_script script{ CollectorDeviceRouteRecord::bindScript };
     auto reply = co_await redis.eval_script(script, keys, args);
-    if (reply.kind() != ruvia::redis_value::kind_type::array || reply.array().size() != 3) {
+    if (reply.kind() != ruvia::redis_value::kind_type::array || reply.array().size() != 2) {
         infra::redis::throwReplyError("bind device route", reply);
     }
     auto previous = std::move(reply).take_array();
-    DeviceRouteOwner owner{ std::move(previous[0]).take_string(), std::move(previous[1]).take_string(), std::move(previous[2]).take_string() };
+    DeviceRouteOwner owner{ std::move(previous[0]).take_string(), std::move(previous[1]).take_string() };
     co_await service::messaging::stream::publishWake(redis, scope, message::wake::kFreshness);
     co_return owner;
 }
@@ -181,14 +180,14 @@ ruvia::task<std::vector<bool>> CollectorStateProcessor::renewRoutesBatch(
     std::vector<std::string> storage;
     storage.reserve(2 * capacity);
     std::vector<std::string_view> keys{ message::collector::kConnectionDeadlinesKey };
-    std::vector<std::string_view> args{ instanceId, worker, workerInstanceId, ttl, message::collector::kLinkOwnerPrefix };
+    std::vector<std::string_view> args{ instanceId, worker, workerInstanceId, ttl };
     keys.reserve(1 + capacity);
-    args.reserve(5 + 3 * capacity);
+    args.reserve(4 + 3 * capacity);
     auto remaining = std::span(items);
     while (!remaining.empty()) {
         const auto batch = remaining.first((std::min)(limit, remaining.size()));
         keys.resize(1);
-        args.resize(5);
+        args.resize(4);
         storage.clear();
         for (const auto& [connectionId, deviceId, epoch] : batch) {
             keys.emplace_back(storage.emplace_back(message::collector::connectionKey(deviceId)));

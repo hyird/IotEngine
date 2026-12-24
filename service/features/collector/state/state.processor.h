@@ -17,10 +17,10 @@
 
 namespace service::collector {
 
+// 仅当前进程内的旧连接需要通知关闭。
 struct DeviceRouteOwner final {
     std::string workerId;
     std::string connectionId;
-    std::string instanceId;
 };
 
 enum class LinkWrite { Publish,

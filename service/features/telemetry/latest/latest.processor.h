@@ -28,7 +28,6 @@
 #include "service/common/live/live.message.h"
 #include "service/common/messaging/redis_scope.h"
 #include "service/common/telemetry/telemetry.port.h"
-#include "service/features/live/live.processor.h"
 #include "service/features/telemetry/latest/latest.entity.h"
 #include "service/features/telemetry/state/state.processor.h"
 #include "service/infra/redis/commands.h"
@@ -118,14 +117,8 @@ class LiveView final {
 ruvia::task<message::telemetry::LiveBatch> readLive(ruvia::web_worker_context& context, std::span<const std::string_view> ids);
 [[nodiscard]] common::TelemetryPort projectionPort();
 
-// Publishes realtime changes of the given devices; empty ids mean every device.
-template <typename Redis>
-ruvia::task<void> publishRealtimeChange(const Redis& redis, const service::message::RedisChannelScope& scope, std::span<const std::string> ids = {}) {
-    co_await service::live::publish(redis, scope, service::message::live::topic::kDeviceRealtime, ids);
-}
-
-template <typename Redis>
-ruvia::task<void> eraseDevice(const Redis& redis, const service::message::RedisChannelScope& scope, std::string_view deviceId) {
+// 设备删除由数据库通知各视图；这里只清理命令路由与截止时间。
+inline ruvia::task<void> eraseDevice(ruvia::redis_executor redis, std::string_view deviceId) {
     const auto connection = service::message::collector::connectionKey(deviceId);
     const auto connectionDeadlines = persistence::DeviceConnectionDeadline::key();
     const std::array<std::string_view, 2> keys{ connection, connectionDeadlines };
@@ -135,8 +128,6 @@ ruvia::task<void> eraseDevice(const Redis& redis, const service::message::RedisC
     if (reply.kind() != ruvia::redis_value::kind_type::integer || reply.integer() != 1) {
         service::infra::redis::throwReplyError("erase device connection deadline", reply);
     }
-    const std::string ids[]{ std::string(deviceId) };
-    co_await publishRealtimeChange(redis, scope, ids);
 }
 
 template <typename Redis>

@@ -21,6 +21,9 @@
 #include "service/config/migrations/0001_initial/telemetry.h"
 #include "service/config/migrations/0001_initial/vpn.h"
 #include "service/config/migrations/0002_binary_packets.h"
+#include "service/config/migrations/0003_outbox_wake.h"
+#include "service/config/migrations/0004_single_process.h"
+#include "service/config/migrations/0005_local_reports.h"
 
 namespace service::config {
 
@@ -58,7 +61,10 @@ ruvia::db_migration initialMigration() {
 
 const std::vector<ruvia::db_migration> kSchemaMigrations{
     initialMigration(),
-    ruvia::db_migration({ .id_ = "0002_binary_packets", .sql_ = std::string(migrations::kBinaryPackets) })
+    ruvia::db_migration({ .id_ = "0002_binary_packets", .sql_ = std::string(migrations::kBinaryPackets) }),
+    ruvia::db_migration({ .id_ = "0003_outbox_wake", .sql_ = std::string(migrations::kOutboxWake) }),
+    ruvia::db_migration({ .id_ = "0004_single_process", .sql_ = std::string(migrations::kSingleProcess) }),
+    ruvia::db_migration({ .id_ = "0005_local_reports", .sql_ = std::string(migrations::kLocalReports) })
 };
 
 } // namespace service::config
