@@ -20,7 +20,7 @@ class AccessLiveQuery final {
                       History,
                       Alerts };
 
-    static ruvia::task<void> serve(ruvia::context& context, View view);
+    static ruvia::task<void> serve(ruvia::stream_context& context, View view);
 
   private:
     explicit AccessLiveQuery(View view) : view_(view) {}

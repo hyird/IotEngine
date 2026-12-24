@@ -5,7 +5,11 @@
 namespace service::collector {
 
 void ConnectionRegistry::opened(const ProtocolConnectionInfo& info) {
-    connections_[info.connectionId].network = info;
+    auto& connection = connections_[info.connectionId];
+    if (connection.session > info.sessionEpoch || (connection.network && connection.network->sessionEpoch > info.sessionEpoch)) {
+        return;
+    }
+    connection.network = info;
 }
 
 std::optional<ProtocolConnectionInfo> ConnectionRegistry::closed(std::string_view connectionId) {
@@ -31,8 +35,9 @@ std::string ConnectionRegistry::remoteAddress(std::string_view connectionId) con
 }
 
 bool ConnectionRegistry::live(std::string_view connectionId, std::uint64_t epoch) const noexcept {
-    const auto* info = network(connectionId);
-    return info && info->sessionEpoch == epoch;
+    const auto current = connections_.find(connectionId);
+    return current != connections_.end() && current->second.session == epoch &&
+        current->second.network && current->second.network->sessionEpoch == epoch;
 }
 
 std::optional<std::uint64_t> ConnectionRegistry::session(std::string_view connectionId) const noexcept {
@@ -41,11 +46,12 @@ std::optional<std::uint64_t> ConnectionRegistry::session(std::string_view connec
 }
 
 bool ConnectionRegistry::activate(const ProtocolConnectionInfo& info) {
-    auto& active = connections_[info.connectionId].session;
-    if (active && *active >= info.sessionEpoch) {
+    auto& connection = connections_[info.connectionId];
+    // EOF 可早于打开事件；但同名 socket 已换代时不能再启动旧协议。
+    if (connection.session >= info.sessionEpoch || (connection.network && connection.network->sessionEpoch != info.sessionEpoch)) {
         return false;
     }
-    active = info.sessionEpoch;
+    connection.session = info.sessionEpoch;
     return true;
 }
 

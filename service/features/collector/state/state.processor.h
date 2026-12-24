@@ -25,6 +25,8 @@ class Directory final {
     Directory(const Directory&) = delete;
     Directory& operator=(const Directory&) = delete;
 
+    TcpTargetClaims targets;
+
     [[nodiscard]] common::CollectorPort port() const;
 
     void setNotify(Notify notify) { notify_ = std::move(notify); }
@@ -36,6 +38,7 @@ class Directory final {
 
   private:
     friend class RouteRegistry;
+    [[nodiscard]] bool owns(std::string_view deviceId, std::size_t index, std::string_view connectionId, std::uint64_t epoch) const;
     bool bind(const std::string& deviceId, std::size_t index, const std::string& connectionId, std::uint64_t epoch);
     void offline(std::string_view deviceId, std::size_t index, std::string_view connectionId, std::uint64_t epoch);
     void closed(std::size_t index, std::string_view connectionId);

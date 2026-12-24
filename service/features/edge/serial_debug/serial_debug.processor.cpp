@@ -1,5 +1,6 @@
 #include "service/features/edge/serial_debug/serial_debug.processor.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <optional>
@@ -9,6 +10,7 @@
 #include <ruvia/model_json.h>
 #include <ruvia/redis_executor.h>
 #include <ruvia/web_worker.h>
+#include <ruvia/worker_timer.h>
 
 #include "service/common/edge/edge.message.h"
 #include "service/common/http/http.h"
@@ -63,10 +65,76 @@ ruvia::task<bool> enqueue(ruvia::upgraded_context& c, const SerialTargetRecord& 
     const auto inputKey = service::message::serial_debug::inputKey(ticket.nodeId);
     const auto closedKey = BrowserBindingRecord::closedKey(id);
     const std::string_view keys[]{ currentKey, ownerKey, inputKey, closedKey };
-    const std::string_view args[]{ ticket.nodeSession, encoded, envelope.serial_debug_request().action() };
+    const std::string_view args[]{ ticket.nodeSession, encoded };
     static const ruvia::redis_script script{ kEnqueueScript };
-    const auto reply = co_await dispatch::writeQueue(c, ticket.nodeId, redis(c).eval_script(script, keys, args));
+    const auto reply = co_await dispatch::writeQueue(c, ticket.nodeId, redis(c).eval_script(script, keys, args), Queue::SerialDebug);
     co_return reply.is_integer() && reply.integer() == 1;
+}
+
+ruvia::task<void> closeSession(ruvia::web_worker_context& c, std::string_view node, std::string_view id, std::string_view user, std::string_view connection) {
+    using namespace std::chrono_literals;
+    const auto bindingKey = BrowserBindingRecord::key(id);
+    const auto sequenceKey = BrowserBindingRecord::sequenceKey(id);
+    const auto closedKey = BrowserBindingRecord::closedKey(id);
+    const auto stored = co_await redis(c).get(bindingKey);
+    if (!stored) {
+        (void)co_await redis(c).set(closedKey, "1", { .expiration_ = ruvia::redis_set_expiration::expires_after(120s) });
+        co_return;
+    }
+    const auto owner = BrowserBindingRecord::decode(*stored);
+    if (!owner || owner->userId != user || owner->connectionId != connection || owner->ticket.nodeId != node) {
+        common::fail(17028, "串口会话已结束或不属于当前连接", 409);
+    }
+    const auto& ticket = owner->ticket;
+    const auto& binding = *stored;
+    const std::string_view beginKeys[]{ bindingKey, sequenceKey, closedKey };
+    const std::string_view beginArgs[]{ binding };
+    static const ruvia::redis_script begin{ kBeginCloseScript };
+    const auto last = co_await redis(c).eval_script(begin, beginKeys, beginArgs);
+    if (last.is_integer() && last.integer() == 0) {
+        co_return;
+    }
+    if (!last.is_string()) {
+        infra::redis::throwReplyError("freeze edge serial sequence", last);
+    }
+    const auto sequence = ruvia::parse_integer<std::uint64_t>(last.string());
+    const auto session = session_state::parse(ticket.nodeSession);
+    if (!session || !sequence) {
+        throw std::runtime_error("invalid edge serial binding");
+    }
+    const auto currentKey = message::edge::sessionKey(ticket.nodeId);
+    const auto ownerKey = SessionRecord::key(ticket.nodeId, id);
+    const auto inputKey = message::serial_debug::inputKey(ticket.nodeId);
+    const auto outputKey = message::serial_debug::outputKey(ticket.nodeId, id);
+    const std::string_view keys[]{ currentKey, ownerKey, inputKey, bindingKey, sequenceKey, outputKey };
+    static const ruvia::redis_script close{ kCloseScript };
+    auto envelope = protocol::outbound(infra::nextUuidV7(c.worker_state<common::UuidV7State>()), message::utcNowMilliseconds(), c.worker_state<config::PlatformIdentity>().id, ticket.nodeId, session->epoch);
+    auto* request = envelope.mutable_serial_debug_request();
+    const auto uuid = ruvia::uuid::try_parse(id).value();
+    request->set_session_id(uuid.bytes().data(), uuid.bytes().size());
+    request->set_action("close");
+    request->set_request_sequence(*sequence + 1);
+    request->mutable_settings()->set_channel(ticket.path);
+    auto delay = 25ms;
+    for (;;) {
+        // The queue's 15s age limit starts on admission, not on the first failed attempt.
+        envelope.set_created_at_ms(message::utcNowMilliseconds());
+        const auto wire = protocol::encode(envelope);
+        const std::string_view args[]{ ticket.nodeSession, binding, wire };
+        const auto result = co_await dispatch::writeQueue(c, ticket.nodeId, redis(c).eval_script(close, keys, args), Queue::SerialDebug);
+        if (!result.is_integer()) {
+            infra::redis::throwReplyError("close edge serial session", result);
+        }
+        if (result.integer() >= 0) {
+            co_return;
+        }
+        // A missed or coalesced wake must not strand the full queue.
+        dispatch::notifyNode(c, ticket.nodeId, Queue::SerialDebug);
+        if (co_await ruvia::sleep_for(c.worker(), delay, c.stop_token()) != ruvia::sleep_status::elapsed) {
+            common::fail(17028, "串口关闭已中断", 503);
+        }
+        delay = (std::min)(delay * 2, 500ms);
+    }
 }
 
 ruvia::task<void> release(ruvia::upgraded_context& c, const SerialTargetRecord& ticket, std::string_view id) {
@@ -84,10 +152,6 @@ ruvia::task<void> release(ruvia::upgraded_context& c, const SerialTargetRecord& 
 } // namespace
 
 ruvia::task<std::string> SerialDebugProcessor::executeBrowserOperation(ruvia::upgraded_context& c, std::string_view operation, const service::message::serial_debug::Request& input, ruvia::stop_token stop) {
-    if (stop.stop_requested()) {
-        service::common::fail(service::common::kServiceUnavailableErrorCode, "串口操作已取消", 503);
-    }
-
     const auto user = std::string(input.get<"userId">().view()), connection = std::string(input.get<"connectionId">().view()), node = std::string(input.get<"nodeId">().view());
     if (!ruvia::uuid::try_parse(user) || !ruvia::uuid::try_parse(connection) || !ruvia::uuid::try_parse(node)) {
         service::common::fail(17021, "串口会话身份无效", 400);
@@ -95,6 +159,18 @@ ruvia::task<std::string> SerialDebugProcessor::executeBrowserOperation(ruvia::up
     const auto id = std::string(input.get<"sessionId">().view());
     if (!ruvia::uuid::try_parse(id)) {
         service::common::fail(17021, "串口会话无效", 400);
+    }
+    if (operation == "serial-close") {
+        // The socket's stop token may already be cancelled when its resource
+        // cleanup starts. Finish on this same Worker with its own lifetime.
+        auto cleanup = [node, id, user, connection](ruvia::web_worker_context& worker) {
+            return closeSession(worker, node, id, user, connection);
+        };
+        co_await c.worker_state<ruvia::web_worker_ref>().call(std::move(cleanup));
+        co_return ruvia::json_object{}.take_string();
+    }
+    if (stop.stop_requested()) {
+        common::fail(common::kServiceUnavailableErrorCode, "串口操作已取消", 503);
     }
     const auto closedKey = BrowserBindingRecord::closedKey(id);
     if (operation == "serial-open") {
@@ -128,10 +204,6 @@ ruvia::task<std::string> SerialDebugProcessor::executeBrowserOperation(ruvia::up
     const auto bindingKey = BrowserBindingRecord::key(id);
     const auto stored = co_await ruvia::redis(c).get(bindingKey);
     const auto binding = stored ? BrowserBindingRecord::decode(*stored) : std::nullopt;
-    if (!stored && operation == "serial-close") {
-        (void)co_await ruvia::redis(c).set(closedKey, "1", { .expiration_ = ruvia::redis_set_expiration::expires_after(std::chrono::seconds(120)) });
-        co_return ruvia::json_object{}.take_string();
-    }
     if (!binding || binding->userId != user || binding->connectionId != connection || binding->ticket.nodeId != node) {
         service::common::fail(17028, "串口会话已结束或不属于当前连接", 409);
     }
@@ -169,28 +241,6 @@ ruvia::task<std::string> SerialDebugProcessor::executeBrowserOperation(ruvia::up
         co_return ruvia::to_json(reply);
     }
     const auto sequenceKey = BrowserBindingRecord::sequenceKey(id);
-    if (operation == "serial-close") {
-        (void)co_await ruvia::redis(c).set(closedKey, "1", { .expiration_ = ruvia::redis_set_expiration::expires_after(std::chrono::seconds(120)) });
-        const auto next = co_await ruvia::redis(c).incr(sequenceKey);
-        wire::SerialDebugRequest request;
-        request.set_action("close");
-        request.set_request_sequence(static_cast<std::uint64_t>(next));
-        request.mutable_settings()->set_channel(ticket.path);
-        if (!co_await enqueue(c, ticket, id, std::move(request))) {
-            auto reads = ruvia::redis(c).pipeline();
-            reads.get(service::message::edge::sessionKey(node)).get(SessionRecord::key(node, id));
-            using Reply = std::optional<std::string>;
-            const auto [current, owner] = co_await std::move(reads).exec_as<Reply, Reply>();
-            if (current && owner && std::string_view(*current) == ticket.nodeSession && std::string_view(*owner) == ticket.nodeSession) {
-                // Preserve the owner and binding so cleanup can retry after
-                // backpressure subsides. A ended node connection needs no command.
-                service::common::fail(17028, "串口关闭指令暂未入队，将重试清理", 409);
-            }
-        }
-        co_await release(c, ticket, id);
-        (void)co_await ruvia::redis(c).del(bindingKey, sequenceKey);
-        co_return ruvia::json_object{}.take_string();
-    }
     if (operation != "serial-command") {
         service::common::fail(17021, "未知串口操作", 400);
     }
@@ -201,7 +251,7 @@ ruvia::task<std::string> SerialDebugProcessor::executeBrowserOperation(ruvia::up
     }
     const auto sequence = std::to_string(request->request_sequence());
     const auto ownerKey = SessionRecord::key(node, id);
-    const std::string_view keys[]{ bindingKey, sequenceKey, ownerKey };
+    const std::string_view keys[]{ bindingKey, sequenceKey, ownerKey, closedKey };
     const std::string_view args[]{ *stored, sequence, ticket.nodeSession };
     static const ruvia::redis_script script{ kAcceptCommandScript };
     const auto accepted = co_await ruvia::redis(c).eval_script(script, keys, args);

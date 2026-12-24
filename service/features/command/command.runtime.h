@@ -17,7 +17,7 @@ class CommandDispatchRuntime final {
     void stop() noexcept { tasks_.stop(); }
 
   private:
-    infra::WorkerTaskGroup<> tasks_;
+    infra::WorkerTaskGroup<4> tasks_;
 };
 
 } // namespace service::command

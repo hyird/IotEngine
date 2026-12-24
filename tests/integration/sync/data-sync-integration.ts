@@ -179,6 +179,16 @@ const commandValue = (command: Map<number, bigint | Buffer>) => {
 // 网关每个会话只允许一条在途命令。模拟节点逐条返回实际写入值，不能等超时让路。
 function readback(command: Map<number, bigint | Buffer>) {
     const { element, value } = commandValue(command);
+    const number = Number(value);
+    let scalar: Buffer;
+    if (Number.isSafeInteger(number)) {
+        scalar = Buffer.concat([field(1, 3), field(4, number)]);
+    } else {
+        const encoded = Buffer.alloc(9);
+        encoded[0] = 5 * 8 + 1;
+        encoded.writeDoubleLE(number, 1);
+        scalar = Buffer.concat([field(1, 4), encoded]);
+    }
     return envelope(
         52,
         Buffer.concat([
@@ -187,12 +197,7 @@ function readback(command: Map<number, bigint | Buffer>) {
             field(3, 'readback verified'),
             field(
                 4,
-                Buffer.concat([
-                    field(1, element),
-                    field(2, 'B'),
-                    field(3, ''),
-                    field(4, Buffer.concat([field(1, 3), field(4, Number(value))])),
-                ])
+                Buffer.concat([field(1, element), field(2, 'B'), field(3, ''), field(4, scalar)])
             ),
             field(5, 0),
             field(6, Date.now()),
@@ -205,6 +210,8 @@ const state = async (rule: string) =>
         await db`SELECT synced_source AS source_value, synced_target AS target_value, synced_command_id::text AS command,
     synced_status AS status, synced_error AS error, synced_clamped AS clamped, synced_at FROM data_sync_rule WHERE id=${rule}`
     )[0];
+const sources = async () =>
+    (await db`SELECT sync_sources FROM telemetry_state WHERE device_id=${source}`)[0].sync_sources;
 async function sampleAcknowledged(recordId: string) {
     const key = bytes(recordId).toString('hex');
     await until(
@@ -630,9 +637,17 @@ try {
         'PASS deadband suppresses small changes, late samples are skipped and larger changes are written'
     );
 
+    const beforeRename = await state(rule.id);
+    const saved = await sources();
+    assert.equal(saved[rule.id].value, '30');
+    await ok('PUT', `/v1/sync/rules/${rule.id}`, rulePayload({ name: `${tag}-renamed` }));
+    assert.deepEqual(await state(rule.id), beforeRename, 'renaming a rule erased its baseline');
+    assert.deepEqual(await sources(), saved, 'renaming a rule discarded a valid recovery key');
+
     // 禁用不写；重新启用后下一样本重新建立基线并写入。
     await ok('PUT', `/v1/sync/rules/${rule.id}`, rulePayload({ status: 'disabled' }));
     assert.equal((await state(rule.id)).status, 'IDLE', 'rule update did not clear sync state');
+    assert.equal(await sources(), null, 'disabled rule retained its recovery key');
     await rulesApplied();
     const whileDisabled = await send(80, 3000);
     await processed(whileDisabled.recordId);
@@ -775,7 +790,7 @@ try {
                 await tx`SELECT id FROM device WHERE id=${target} FOR UPDATE`;
             } else {
                 // 规则仍启用、源和目标不变，但旧版本的 120 不能套用新公式。
-                await tx`UPDATE data_sync_rule SET expression='x', updated_at=clock_timestamp(),
+                await tx`UPDATE data_sync_rule SET expression='x * 3', updated_at=clock_timestamp(),
                     synced_source=NULL, synced_target=NULL, synced_status='IDLE',
                     synced_command_id=NULL, synced_at=NULL WHERE id=${rule.id}`;
             }
@@ -810,6 +825,11 @@ try {
 
     // 同一目标的两条规则，后一条在等锁时前一条必须已独立提交，且仍能接收新候选。
     await ok('DELETE', `/v1/sync/rules/${offlineRule.id}`);
+    assert.deepEqual(
+        Object.keys(await sources()),
+        [rule.id],
+        'deleted sibling recovery key survived'
+    );
     await ok(
         'POST',
         '/v1/sync/rules',
@@ -859,14 +879,92 @@ try {
         'PASS shared targets retain independent commits and the latest update during a sibling lock'
     );
 
+    const previousSources = await sources();
+    assert.deepEqual(Object.keys(previousSources).sort(), [rule.id, peer.id].sort());
+    await ok(
+        'PUT',
+        `/v1/sync/rules/${peer.id}`,
+        rulePayload({
+            name: `${tag}-peer`,
+            source_device_id: manual,
+            target_point_id: pointA,
+            expression: 'x + 1',
+            deadband: 0,
+        })
+    );
+    assert.deepEqual(await sources(), { [rule.id]: previousSources[rule.id] });
+    await ok('DELETE', `/v1/sync/rules/${peer.id}`);
+    await rulesApplied();
+
+    // 旧路由的快照写入等在剪枝事务后面。即使它在旧快照上开始执行，也不能把键补回去。
+    const staleId = id();
+    await db.begin(async (tx) => {
+        await tx`UPDATE data_sync_rule SET expression='x + 5', updated_at=clock_timestamp() WHERE id=${rule.id}`;
+        await tx`UPDATE telemetry_state SET sync_sources=NULL WHERE device_id=${source}`;
+        await send(125, 7100, staleId);
+        await until(
+            async () =>
+                (
+                    await tx`SELECT EXISTS (
+                        SELECT FROM pg_locks WHERE relation='telemetry_state'::regclass
+                        AND mode='RowExclusiveLock' AND pg_backend_pid()=ANY(pg_blocking_pids(pid))
+                    ) AS waiting`
+                )[0].waiting,
+            'old route did not reach the locked telemetry state',
+            5000
+        );
+    });
+    await sampleAcknowledged(staleId);
+    assert.equal(await sources(), null, 'the old revision was restored after pruning');
+    await ok('PUT', `/v1/sync/rules/${rule.id}`, rulePayload({ expression: 'x / 2', deadband: 0 }));
+    await rulesApplied();
+
+    // 首次预取还是整数模型。等到提交已开始、目标设备锁还未取得时切换浮点点位。
+    await db.begin(async (tx) => {
+        await tx`SELECT id FROM device WHERE id=${target} FOR UPDATE`;
+        await send(25, 7150);
+        await waitingForSubmission(tx, 'target model');
+        await tx`UPDATE protocol_config SET config=jsonb_set(config, '{points,1,dataType}', '"FLOAT32"'::jsonb),
+            updated_at=clock_timestamp() WHERE id=${model}`;
+    });
+    await until(() => commands().length === 13, 'a changed target model blocked synchronization');
+    assert.deepEqual(commandValue(commands()[12]), { element: pointB, value: '12.5' });
+    assert.equal(
+        (await state(rule.id)).target_value,
+        '12.5',
+        'the old integer model rounded first'
+    );
+
+    // 让提交在源行上等待。采集目录尚未刷新时，不能为已经删除的源设备写物理命令。
+    const removedId = id();
+    try {
+        await db.begin(async (tx) => {
+            await tx`UPDATE device SET deleted_at=clock_timestamp() WHERE id=${source}`;
+            await send(27, 7200, removedId);
+            await sampleAcknowledged(removedId);
+            await waitingForSubmission(tx, 'source removal');
+        });
+        // 提交方仍持有规则行锁；等它完成后检查持久化命令，而非按估计的派发时长等待。
+        const [unchanged] =
+            await db`SELECT synced_source FROM data_sync_rule WHERE id=${rule.id} FOR UPDATE`;
+        assert.equal(unchanged.synced_source, '25');
+        const [requests] =
+            await db`SELECT count(*)::int AS count FROM command_request WHERE device_id=${target}`;
+        assert.equal(requests.count, 13, 'a removed source wrote a command');
+        assert.equal(commands().length, 13);
+    } finally {
+        await db`UPDATE device SET deleted_at=NULL WHERE id=${source}`;
+    }
+
     // 删除后不再写入。
     await ok('DELETE', `/v1/sync/rules/${rule.id}`);
-    await ok('DELETE', `/v1/sync/rules/${peer.id}`);
+    assert.equal(await sources(), null);
     await rejected('DELETE', `/v1/sync/rules/${rule.id}`, undefined, 404, 22002);
     await rulesApplied();
-    const afterDelete = await send(200, 7100);
+    const afterDelete = await send(200, 7250);
     await processed(afterDelete.recordId);
-    assert.equal(commands().length, 12, 'deleted rule wrote a command');
+    assert.equal(commands().length, 13, 'deleted rule wrote a command');
+    assert.equal(await sources(), null, 'telemetry restored the deleted rule');
     assert.equal((await ok('GET', `/v1/sync/rules?keyword=${tag}`)).total, 0);
     console.log('PASS deleted rules stop synchronizing');
 } finally {

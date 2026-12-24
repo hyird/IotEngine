@@ -7,6 +7,7 @@
 #include <ruvia/db_pg_repository.h>
 #include <ruvia/db_repository.h>
 
+#include "service/common/command/command.port.h"
 #include "service/infra/worker/uuid_v7.h"
 #include "service/modules/command/command.tables.entity.h"
 #include "service/modules/system/outbox/outbox.tables.entity.h"
@@ -77,6 +78,25 @@ ruvia::task<void> appendAcceptedEvents(ruvia::db_transaction& transaction, commo
 
 ruvia::task<void> appendUpdatedEvents(ruvia::db_transaction& transaction, common::UuidV7State& uuidState, const std::vector<std::string_view>& ids) {
     return appendEvents(transaction, uuidState, std::span{ ids }, "device.command.updated");
+}
+
+// 与终态同事务登记清理动作。只记录命令身份，不能把物理控制载荷当作重试对象。
+ruvia::task<void> appendDiscardEvents(ruvia::db_transaction& transaction, common::UuidV7State& uuidState, std::span<const std::string_view> ids) {
+    ruvia::db_values_builder values(eventColumns);
+    for (const auto id : ids) {
+        values.row({
+            ruvia::db_expr::value(infra::nextUuidV7(uuidState)).cast(Type::uuid),
+            ruvia::db_expr::value(common::kDiscardEdgeCommand),
+            ruvia::db_expr::value("edge_command"),
+            ruvia::db_expr::value(id),
+            ruvia::db_expr::value("discard"),
+            ruvia::db_expr::value(std::int32_t{ 1 }),
+            ruvia::db_expr::value("{}").cast(Type::jsonb),
+        });
+    }
+    auto insert = transaction.repository<Outbox>().insert_builder();
+    insert.insert_from(eventColumns, values.query());
+    (void)co_await insert.execute();
 }
 
 } // namespace service::command

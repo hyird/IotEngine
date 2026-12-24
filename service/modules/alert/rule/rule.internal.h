@@ -1,11 +1,22 @@
 #pragma once
 
 #include <array>
+#include <string>
 #include <string_view>
+#include <vector>
 
+#include "service/middleware/request_context.h"
 #include "service/modules/alert/alert.tables.entity.h"
 
 namespace service::alert::rule {
+
+struct Changes final {
+    std::vector<std::string> rules;
+    std::vector<std::string> devices;
+    std::vector<std::string> resolved;
+
+    void notify(middleware::RequestContext& c, bool granted = false);
+};
 
 inline constexpr std::array<std::string_view, 12> kInsertColumns{
     entities::AlertRuleEntity::column_name<"id">(),

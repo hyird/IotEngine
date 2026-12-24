@@ -14,6 +14,7 @@ const streams: Awaited<ReturnType<typeof openSnapshotSubscription>>[] = [];
 const admin = ADMIN_USER_ID;
 const platform = process.env.TEST_EDGE_PLATFORM_ID ?? '00000000-0000-7000-8000-000000000001';
 const node = crypto.randomUUID();
+const offline = crypto.randomUUID();
 const user = crypto.randomUUID(),
     role = crypto.randomUUID();
 const tag = `edge_event_${crypto.randomUUID()}`;
@@ -358,25 +359,52 @@ try {
         contender.release();
     }
     await request('POST', ioPath, doControl(), 17006);
+    // Model tasks left behind by a process exit. A real IO submission below
+    // must recover both an overdue task and the next deadline, without a poll.
     const expired = crypto.randomUUID();
+    const scheduled = crypto.randomUUID();
+    const missing = crypto.randomUUID();
+    const legacy = crypto.randomUUID();
     const currentLease = await redis.get(`iot:edge:session:${node}`);
     assert(currentLease);
-    await db`INSERT INTO edge_task(id,node_id,task_type,request,created_by) VALUES(${expired},${node},'io',${{ channel: 'do0', value: true, session: currentLease, startBeforeMs: Date.now() - 1000 }}::jsonb,${admin})`;
-    // SQL 只预置未投递的任务。解绑、重新绑定 do1 分别提交一次 IO 变更。
     await request('PUT', `/v1/devices/${owner}`, { externalIo: null });
+    await db`INSERT INTO edge_node(id,platform_id,imei,enrollment_status) VALUES(${offline},${platform},${imei()},'approved')`;
+    await db`INSERT INTO edge_task(id,node_id,task_type,status,request,created_by)
+        VALUES(${expired},${node},'io','pending',${{ channel: 'do0', value: true, session: currentLease, startBeforeMs: Date.now() - 1000 }}::jsonb,${admin}),
+              (${scheduled},${offline},'io','pending',
+                jsonb_build_object('channel','do0','value',true,'session',${currentLease}::text,
+                    'startBeforeMs',floor(extract(epoch FROM clock_timestamp())*1000)::bigint + 500),
+                ${admin}),
+              (${missing},${offline},'io','running',${{ channel: 'do1', value: true, session: currentLease, startBeforeMs: Date.now() - 7000 }}::jsonb,${admin}),
+              (${legacy},${offline},'io','running',${{ channel: 'do2', value: false, session: currentLease, startBeforeMs: 'invalid' }}::jsonb,${admin})`;
+    const live = await request('POST', ioPath, doControl());
+    await until(async () => incoming.length === 2, 'new IO command not delivered');
+    assert.deepEqual(decode(incoming[1]).get(1), bytes(live.id));
+    device.send(
+        envelope(
+            52,
+            Buffer.concat([
+                field(1, bytes(live.id)),
+                field(2, 3),
+                field(6, Date.now()),
+                field(8, 'do1'),
+            ])
+        )
+    );
     await until(
         async () =>
             (await db`SELECT status FROM edge_task WHERE id=${expired}`)[0]?.status === 'failed',
         'undispatched expired IO task did not complete'
     );
+    await until(
+        async () =>
+            (
+                await db`SELECT 1 FROM edge_task WHERE id IN (${missing},${legacy}) AND status='running'
+                    AND completed_at IS NULL AND result->>'writeAckMissing'='true'`
+            ).length === 2,
+        'a missing result must not release the IO channel or report a definite failure'
+    );
     // No subsequent notification should be required to expire a future task.
-    const scheduled = crypto.randomUUID();
-    await db`INSERT INTO edge_task(id,node_id,task_type,request,created_by)
-        VALUES(${scheduled},${node},'io',
-            jsonb_build_object('channel','do0','value',true,'session',${currentLease}::text,
-                'startBeforeMs',floor(extract(epoch FROM clock_timestamp())*1000)::bigint + 500),
-            ${admin})`;
-    await request('PUT', `/v1/devices/${owner}`, { externalIo: { protocolConfigId: scheme } });
     await until(
         async () =>
             (await db`SELECT status FROM edge_task WHERE id=${scheduled}`)[0]?.status === 'failed',
@@ -385,9 +413,16 @@ try {
     const [timing] = await db`SELECT extract(epoch FROM completed_at)*1000 >=
         (request->>'startBeforeMs')::bigint AS on_time FROM edge_task WHERE id=${scheduled}`;
     assert.equal(timing.on_time, true, 'pending IO was failed before its start deadline');
+    await until(
+        async () =>
+            (await db`SELECT status FROM edge_task WHERE id=${live.id}`)[0]?.status === 'succeeded',
+        'a real IO reply was overwritten by timeout handling'
+    );
+    await request('PUT', `/v1/devices/${owner}`, { externalIo: { protocolConfigId: scheme } });
     const uncertainInput = doControl('do0');
     const uncertain = await request('POST', ioPath, uncertainInput);
-    await until(async () => incoming.length === 2, 'uncertain IO command not delivered');
+    await until(async () => incoming.length === 3, 'uncertain IO command not delivered');
+    assert.deepEqual(decode(incoming[2]).get(1), bytes(uncertain.id));
     device.send(
         envelope(
             52,
@@ -432,7 +467,7 @@ try {
     await db`DELETE FROM link WHERE id=${link}`;
     await db`DELETE FROM protocol_config WHERE id IN (${primary},${scheme})`;
     await db`DELETE FROM outbox_event WHERE aggregate_id=${node} AND event_type='edge.snapshot'`;
-    await db`DELETE FROM edge_node WHERE id=${node}`;
+    await db`DELETE FROM edge_node WHERE id IN (${node},${offline})`;
     await db`DELETE FROM sys_resource_grant WHERE subject_type='user' AND subject_id=${user}`;
     await db`DELETE FROM sys_user_role WHERE user_id=${user}`;
     await db`DELETE FROM sys_user WHERE id=${user}`;

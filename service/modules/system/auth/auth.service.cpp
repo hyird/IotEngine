@@ -25,6 +25,7 @@
 #include "service/common/live/change.port.h"
 #include "service/common/live/live.message.h"
 #include "service/common/types/uuid.h"
+#include "service/infra/database/commit.h"
 #include "service/infra/security/password.h"
 #include "service/infra/worker/uuid_v7.h"
 #include "service/modules/system/auth/auth.entity.h"
@@ -364,7 +365,7 @@ ruvia::task<void> upsertGrantRow(
     } };
     auto builder = database.template repository<Grant>().insert_builder();
     builder.insert_from(cols, values.query())
-        .on_conflict({ .conflict_target_ = conflictCols, .update_set_ = updateCols });
+        .on_conflict(ruvia::db_do_update{ ruvia::db_conflict_columns(conflictCols), { .update_set_ = updateCols } });
     (void)co_await builder.execute();
 }
 
@@ -732,7 +733,7 @@ ruvia::task<LoginResultDto> AuthService::refresh(ruvia::context& c, const Refres
 
     // Return rejections rather than throwing so any revocation commits before the 401.
     bool revoked = false;
-    auto rotation = co_await ruvia::db(c).in_transaction([&c, &payload, &presentedHash, &revoked](ruvia::db_transaction& tx) -> ruvia::task<RefreshResult> {
+    auto rotation = co_await infra::database::commitAndNotify(ruvia::db(c), [&c, &payload, &presentedHash, &revoked](ruvia::db_transaction& tx) -> ruvia::task<RefreshResult> {
         const auto user = co_await identity::lockSessionOwner(tx, payload.userId, payload.tokenVersion);
         auto sessionBuilder = tx.repository<Session>().query_builder("s");
         sessionBuilder.select({
@@ -788,15 +789,17 @@ ruvia::task<LoginResultDto> AuthService::refresh(ruvia::context& c, const Refres
         LoginResultDto result;
         result.set<"token">(std::move(nextAccess)).set<"refreshToken">(std::move(nextRefresh)).set<"user">(co_await buildUser(tx, user->id, user->username, user->nickname, user->status));
         co_return result;
-    });
+    },
+                                                              [&](const RefreshResult&) {
+                                                                  if (revoked) {
+                                                                      common::outboxReady(c);
+                                                                  }
+                                                              });
 
     if (const auto* failure = std::get_if<RefreshFailure>(&rotation)) {
         std::string_view message = "刷新令牌无效";
         if (*failure != RefreshFailure::Missing) {
             invalidateLocal(c, { &payload.sessionId, 1 });
-            if (revoked) {
-                common::outboxReady(c);
-            }
             message = *failure == RefreshFailure::Conflict ? "刷新令牌并发冲突，会话已注销" : "刷新令牌无效或已失效";
         }
         (void)co_await LoginRateLimiter::incrementKey(c, rateKey, LoginRateLimiter::refreshWindowMilliseconds);
@@ -819,13 +822,18 @@ ruvia::task<void> AuthService::logout(ruvia::context& c) {
     } catch (const JwtInvalidError&) {
         co_return;
     }
-    const bool revoked = co_await ruvia::db(c).in_transaction([&c, &payload](ruvia::db_transaction& tx) {
-        return revokeSession(tx, c.worker_state<service::common::UuidV7State>(), payload);
-    });
+    (void)co_await infra::database::commitAndNotify(
+        ruvia::db(c),
+        [&c, &payload](ruvia::db_transaction& tx) {
+            return revokeSession(tx, c.worker_state<service::common::UuidV7State>(), payload);
+        },
+        [&](bool revoked) {
+            if (revoked) {
+                common::outboxReady(c);
+            }
+        }
+    );
     invalidateLocal(c, { &payload.sessionId, 1 });
-    if (revoked) {
-        common::outboxReady(c);
-    }
 }
 
 ruvia::task<AuthUserInfoDto> AuthService::current(ruvia::context& c, std::string_view userId) {

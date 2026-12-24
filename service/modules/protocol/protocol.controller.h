@@ -42,18 +42,18 @@ class ProtocolController final {
     RUVIA_ROUTES_END
 
   private:
-    ruvia::task<ruvia::http_response> externalIoModels(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> externalIoModels(ruvia::buffered_context& c) {
         co_return c.json(service::common::ok<ExternalIoModelsResponse>(ProtocolExternalIoService::externalIoModels()));
     }
 
-    ruvia::task<ruvia::http_response> list(ruvia::context& c, const ProtocolListQuery& query) {
+    ruvia::task<ruvia::http_response> list(ruvia::buffered_context& c, const ProtocolListQuery& query) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         const auto& protocolValue = query.get<"protocol">();
         const auto protocol = protocolValue ? std::optional<std::string_view>(protocolValue->view()) : std::nullopt;
         co_return c.json(common::dataResponse(co_await ProtocolQueryService::list(request, query.get<"page">(), query.get<"pageSize">(), protocol)));
     }
 
-    ruvia::task<ruvia::http_response> options(ruvia::context& c, const ProtocolListQuery& query) {
+    ruvia::task<ruvia::http_response> options(ruvia::buffered_context& c, const ProtocolListQuery& query) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         const auto& protocol = query.get<"protocol">();
         if (!protocol) {
@@ -62,44 +62,44 @@ class ProtocolController final {
         co_return c.json(common::dataResponse(co_await ProtocolQueryService::options(request, protocol->view(), query.get<"page">(), query.get<"pageSize">())));
     }
 
-    ruvia::task<ruvia::http_response> detail(ruvia::context& c, const ProtocolIdParams& params) {
+    ruvia::task<ruvia::http_response> detail(ruvia::buffered_context& c, const ProtocolIdParams& params) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         co_return c.json(common::dataResponse(co_await ProtocolQueryService::detail(request, params.get<"id">().view())));
     }
 
-    ruvia::task<ruvia::http_response> testExpression(ruvia::context& c, const ExpressionTestBody& body) {
+    ruvia::task<ruvia::http_response> testExpression(ruvia::buffered_context& c, const ExpressionTestBody& body) {
         co_return c.json(service::common::ok<ExpressionTestResponse>(ProtocolExpressionService::testExpression(body)));
     }
 
-    ruvia::task<ruvia::http_response> validateExpression(ruvia::context& c, const ExpressionValidateBody& body) {
+    ruvia::task<ruvia::http_response> validateExpression(ruvia::buffered_context& c, const ExpressionValidateBody& body) {
         auto response = service::common::ok<ExpressionValidateResponse>(ProtocolExpressionService::validateExpression(body));
         response.set<"message">("校验通过");
         co_return c.json(response);
     }
 
-    ruvia::task<ruvia::http_response> previewMqtt(ruvia::context& c, const MqttPreviewBody& body) {
+    ruvia::task<ruvia::http_response> previewMqtt(ruvia::buffered_context& c, const MqttPreviewBody& body) {
         co_return c.json(service::common::ok<MqttPreviewResponse>(MqttPreviewService::previewMqtt(common::requirePort<common::MqttReportPort>(c, "MQTT report port is not registered"), common::requirePort<common::DerivedPointPort>(c, "Derived point port is not registered"), body)));
     }
 
-    ruvia::task<ruvia::http_response> create(ruvia::context& c, const CreateProtocolBody& body) {
+    ruvia::task<ruvia::http_response> create(ruvia::buffered_context& c, const CreateProtocolBody& body) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         co_await ProtocolConfigService::create(request, body);
         co_return c.json(service::common::operation("创建成功"));
     }
 
-    ruvia::task<ruvia::http_response> createDlt645Point(ruvia::context& c, const ProtocolIdParams& params, const CreateDlt645PointBody& body) {
+    ruvia::task<ruvia::http_response> createDlt645Point(ruvia::buffered_context& c, const ProtocolIdParams& params, const CreateDlt645PointBody& body) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         co_await ProtocolPointService::createDlt645Point(request, params.get<"id">().view(), body);
         co_return c.json(service::common::operation("点位已添加"));
     }
 
-    ruvia::task<ruvia::http_response> update(ruvia::context& c, const ProtocolIdParams& params, const UpdateProtocolBody& body) {
+    ruvia::task<ruvia::http_response> update(ruvia::buffered_context& c, const ProtocolIdParams& params, const UpdateProtocolBody& body) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         co_await ProtocolConfigService::update(request, params.get<"id">().view(), body);
         co_return c.json(service::common::operation("更新成功"));
     }
 
-    ruvia::task<ruvia::http_response> remove(ruvia::context& c, const ProtocolIdParams& params) {
+    ruvia::task<ruvia::http_response> remove(ruvia::buffered_context& c, const ProtocolIdParams& params) {
         service::middleware::RequestContext request(c, service::middleware::requireAuth(c).userId);
         co_await ProtocolConfigService::remove(request, params.get<"id">().view());
         co_return c.json(service::common::operation("删除成功"));

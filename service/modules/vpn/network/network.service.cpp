@@ -66,8 +66,9 @@ ruvia::task<std::string> ensureDefaultNetwork(service::middleware::RequestContex
 
             const std::array<ruvia::borrowed_text, 1> conflictColumns1{ { Network::column_name<"id">() } };
             const std::array<ruvia::db_assignment, 4> conflictUpdates3{ { Network::column<"name">().set_excluded(), Network::column<"overlay_cidr">().set_excluded(), Network::column<"deleted_at">().set_null(), Network::column<"updated_at">().set_now() } };
-            const std::array<ruvia::borrowed_text, 4> updatedColumns2{ { Network::column_name<"name">(), Network::column_name<"overlay_cidr">(), Network::column_name<"deleted_at">(), Network::column_name<"updated_at">() } };
-            insertBuilder.insert_from(insertColumns, insertValues.query()).on_conflict({ .conflict_target_ = conflictColumns1, .update_columns_ = updatedColumns2, .update_set_ = conflictUpdates3 }).returning({ { "id", ruvia::db_expr::column(Network::column_name<"id">()).cast(ruvia::db_data_type::text) } });
+            insertBuilder.insert_from(insertColumns, insertValues.query())
+                .on_conflict(ruvia::db_do_update{ .target_ = ruvia::db_conflict_columns(conflictColumns1), .update_ = { .update_set_ = conflictUpdates3 } })
+                .returning({ { "id", ruvia::db_expr::column(Network::column_name<"id">()).cast(ruvia::db_data_type::text) } });
             auto inserted = co_await insertBuilder.get_scalar<std::string>();
             if (!inserted) {
                 service::common::fail(kConfigCorruptedErrorCode, "默认 iot-server VPN 网络创建失败", 500);
@@ -95,6 +96,7 @@ ruvia::task<std::string> ensureDefaultNetwork(service::middleware::RequestContex
         common::changed(c, message::live::topic::kAuth);
     }
     if (created || updated) {
+        common::changed(c, message::vpn::kHubReleaseTopic);
         common::changed(c, message::live::topic::kVpn, id);
     }
     co_return id;
@@ -112,7 +114,7 @@ ruvia::task<void> reclaimBeforeAllocation(service::middleware::RequestContext& c
     const auto idle = Peer::column<"updated_at">().to_expr() <= cutoff(service::message::vpn::kDesktopSessionLeaseMs);
     const auto staleClient = (Peer::column<"peer_type">() == "windows") && Peer::column<"client_managed">().is_true() &&
         (Peer::column<"status">() != "revoked") && (Peer::column<"last_handshake_at">().is_null() || Peer::column<"last_handshake_at">().to_expr() <= cutoff(service::message::vpn::kDesktopHandshakeGraceMs));
-    const auto staleEdge = (Peer::column<"peer_type">() == "edge") && (Peer::column<"status">() == "revoked");
+    const auto staleEdge = (Peer::column<"peer_type">() == "edge") && (Peer::column<"status">() == "revoked") && Peer::column<"revoked_at">().is_null();
     auto candidates = db(c).repository<Peer>().query_builder();
     candidates.where(Peer::column<"network_id">() == networkId)
         .and_where(Peer::column<"release_id">().is_not_null() || (idle && (staleClient || staleEdge)));

@@ -17,9 +17,16 @@ namespace service::debug {
 
 void DebugWrite::publish(middleware::RequestContext& c, std::string_view topic, std::string_view id, bool enabled) const {
     if (changed) {
+        if (snapshot.empty()) {
+            common::configurationChanged(c);
+        }
         common::changed(c, topic, id);
     }
-    // 重复开启只重建 debug.expire，不改变设备或链路配置。
+    // 关闭和续期开启都会由触发器直接结清上一条 debug.expire。
+    const bool wasEnabled = changed ? !enabled : enabled;
+    if (wasEnabled) {
+        common::outboxPublished(c);
+    }
     if (enabled || !snapshot.empty()) {
         common::outboxReady(c);
     }

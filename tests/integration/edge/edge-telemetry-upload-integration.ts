@@ -172,6 +172,7 @@ try {
             field(tag, payload),
         ]);
     const acknowledgements: string[] = [];
+    const commits = new Map<bigint, Buffer>();
     let pong = 0n;
     const throughPing = async () => {
         const nonce = sequence;
@@ -202,6 +203,7 @@ try {
         epoch = 0n;
         sequence = 1n;
         acknowledgements.length = 0;
+        commits.clear();
         const peer = new WebSocket(apiBase.replace('http:', 'ws:') + '/edge/v1/connect');
         socket = peer;
         peer.binaryType = 'arraybuffer';
@@ -235,6 +237,10 @@ try {
                     clearTimeout(timeout);
                     resolve();
                 }
+                if (message.has(32)) {
+                    const commit = message.get(32) as Buffer;
+                    commits.set(decode(commit).get(1) as bigint, commit);
+                }
                 if (message.has(80)) peer.send(envelope(81, message.get(80) as Buffer));
                 if (message.has(81)) pong = decode(message.get(81) as Buffer).get(1) as bigint;
                 if (message.has(41)) {
@@ -245,13 +251,14 @@ try {
                 }
             };
         });
+        return peer;
     };
-    const connect = async () => {
+    const connect = async (protocols = [1, 2, 3, 4, 5, 6]) => {
         const deadline = Date.now() + 20000;
         for (;;) {
             try {
-                await connectOnce();
-                socket!.send(envelope(26, field(7, Buffer.from([1, 2, 3, 4, 5, 6]))));
+                const peer = await connectOnce();
+                peer.send(envelope(26, field(7, Buffer.from(protocols))));
                 return;
             } catch (error) {
                 if (Date.now() >= deadline) throw error;
@@ -295,6 +302,84 @@ try {
     assert.equal(completed.result.apn, 'test.apn');
     assert(completed.completed_at);
     console.log('PASS legacy modem and platform task completion, type fencing and late replies');
+    // Network changes can break the link before the final result. The same node
+    // may settle that task on reconnect, but cannot resume another firmware session.
+    const retiredEpoch = epoch;
+    const retiredLease = await redis.get(`iot:edge:session:${node}`);
+    assert(retiredLease);
+    await connect();
+    await throughPing();
+    const currentLease = await redis.get(`iot:edge:session:${node}`);
+    assert(currentLease && currentLease !== retiredLease && epoch !== retiredEpoch);
+    const otherNode = uuid();
+    try {
+        await db`INSERT INTO edge_node(id,platform_id,imei,enrollment_status)
+            VALUES(${otherNode},${uuid()},${imei},'approved')`;
+        for (const kind of ['network', 'firmware'] as const) {
+            const accepted = kind === 'network' ? 'succeeded' : 'accepted';
+            const cases = [
+                [node, 'pending', {}, accepted],
+                [node, 'pending', { delivery: uuid() }, 'pending'],
+                [
+                    node,
+                    'running',
+                    { sessionEpoch: retiredEpoch.toString() },
+                    kind === 'network' ? 'succeeded' : 'running',
+                ],
+                [otherNode, 'running', { sessionEpoch: epoch.toString() }, 'running'],
+                [node, 'running', { sessionEpoch: epoch.toString() }, accepted],
+            ] as const;
+            const ids = cases.map(() => uuid());
+            for (const [i, [owner, status, request]] of cases.entries()) {
+                await db`INSERT INTO edge_task(id,node_id,task_type,status,request,created_by)
+                    VALUES(${ids[i]},${owner},${kind},${status},${request}::jsonb,${admin})`;
+                socket.send(
+                    envelope(
+                        kind === 'network' ? 61 : 63,
+                        Buffer.concat([field(1, bytes(ids[i])), field(2, 1)])
+                    )
+                );
+            }
+            await throughPing();
+            const rows = await db`SELECT id,status,result FROM edge_task
+                WHERE node_id IN (${node},${otherNode}) AND task_type=${kind}`;
+            for (const [i, [, before, , expected]] of cases.entries()) {
+                const row = rows.find((entry) => entry.id === ids[i]);
+                assert.equal(row?.status, expected, `${kind} receipt ${i}`);
+                if (before === expected) assert.deepEqual(row.result, {});
+            }
+        }
+        const deadline = Date.now() + 60_000;
+        const ioCases = [
+            ['pending', currentLease, 'pending'],
+            ['running', retiredLease, 'running'],
+            ['running', currentLease, 'succeeded'],
+        ] as const;
+        const ids = ioCases.map(() => uuid());
+        for (const [i, [status, session]] of ioCases.entries()) {
+            const channel = `do${i}`;
+            const request = { session, channel, value: true, startBeforeMs: deadline };
+            await db`INSERT INTO edge_task(id,node_id,task_type,status,request,created_by)
+                VALUES(${ids[i]},${node},'io',${status},${request}::jsonb,${admin})`;
+            socket.send(
+                envelope(
+                    52,
+                    Buffer.concat([field(1, bytes(ids[i])), field(2, 3), field(8, channel)])
+                )
+            );
+        }
+        await throughPing();
+        const rows = await db`SELECT id,status,result FROM edge_task
+            WHERE node_id=${node} AND task_type='io'`;
+        for (const [i, [before, , expected]] of ioCases.entries()) {
+            const row = rows.find((entry) => entry.id === ids[i]);
+            assert.equal(row?.status, expected, `IO receipt ${i}`);
+            if (before === expected) assert.deepEqual(row.result, {});
+        }
+    } finally {
+        await db`DELETE FROM edge_task WHERE node_id=${node} AND task_type IN ('network','firmware','io')`;
+        await db`DELETE FROM edge_node WHERE id=${otherNode}`;
+    }
     for (const [protocol, protocolNumber] of [
         ['SL651', 1],
         ['Modbus', 2],
@@ -402,15 +487,17 @@ try {
             `PASS ${protocol}: independent link/device debug switches, capture gating and separate authorized views`
         );
         const observed = Date.now();
-        const values = field(
-            9,
-            Buffer.concat([
-                field(1, point),
-                field(2, 'temperature'),
-                field(3, 'C'),
-                field(4, Buffer.concat([field(1, 3), field(4, 42)])),
-            ])
-        );
+        const temperature = (value: number) =>
+            field(
+                9,
+                Buffer.concat([
+                    field(1, point),
+                    field(2, 'temperature'),
+                    field(3, 'C'),
+                    field(4, Buffer.concat([field(1, 3), field(4, value)])),
+                ])
+            );
+        const values = temperature(42);
         const raw = [Buffer.from('7E7E0100FF', 'hex'), Buffer.from('7E7E020000', 'hex')];
         const packetIds = raw.map(() => uuid());
         await debugSwitch('device', device, true);
@@ -739,10 +826,103 @@ try {
         console.log(
             `PASS ${protocol}: WebSocket → projection → one historical record, raw array and normalized values; round state and packet identities`
         );
+        if (protocol === 'DLT645') {
+            const details = () => queryDetails(`/v1/devices/${device}`);
+            const status = (state: string) =>
+                Buffer.concat([
+                    field(1, bytes(device)),
+                    field(2, state),
+                    field(3, 'route'),
+                    field(4, 1),
+                    field(6, Date.now()),
+                ]);
+            const desired = async () => {
+                const [row] =
+                    await db`SELECT status->'config'->>'desiredVersion' AS revision FROM edge_node WHERE id=${node}`;
+                return BigInt(row.revision);
+            };
+            const applied = await desired();
+            await until(() => commits.has(applied), 'current snapshot was not delivered');
+            const commit = commits.get(applied);
+            assert(commit && socket);
+            const digest = decode(commit).get(2) as Buffer;
+            socket.send(envelope(33, commit));
+            socket.send(envelope(27, field(1, status('connected'))));
+            await throughPing();
+            const [revision] =
+                await db`SELECT status FROM edge_config_revision WHERE node_id=${node} AND revision=${applied.toString()}::bigint`;
+            assert.equal(revision.status, 'applied');
+            const previous = await details();
+            assert(previous.reportTime);
+            assert.equal(previous.connected, true);
+            assert.equal(previous.edgeStatus.clientCount, 1);
+            assert(previous.edgeStatus.lastActivityAt);
+
+            // A 已应用，B 只下发未确认。带 A 摘要的迟到记录虽更新，但只能进入历史。
+            await debugSwitch('device', device, false);
+            const pending = await desired();
+            await until(() => commits.has(pending), 'replacement snapshot was not delivered');
+            const replay = (id: string, state: string, at: number) =>
+                record(
+                    id,
+                    [
+                        temperature(84),
+                        field(11, status(state)),
+                        field(14, raw[0]),
+                        field(18, bytes(uuid())),
+                        field(21, digest),
+                    ],
+                    at
+                );
+            const historical = uuid();
+            const sampled = Date.now();
+            send(replay(historical, 'disconnected', sampled));
+            await expectAcks(historical);
+            const afterReplay = await details();
+            assert.equal(afterReplay.connected, true, 'history changed live TCP status');
+            assert.equal(afterReplay.reportTime, previous.reportTime, 'history moved latest time');
+            assert.deepEqual(
+                afterReplay.elements,
+                previous.elements,
+                'history overwrote latest values'
+            );
+            assert.equal(
+                (await historyFrames(db, device)).find((frame) => frame.id === historical)
+                    ?.backfill,
+                true
+            );
+
+            // 新会话未携带本地版本，能力降级使当前候选被拒。恢复 A 而非最新的 B。
+            await connect([1, 2, 3, 4, 5]);
+            await throughPing();
+            const [rejected] =
+                await db`SELECT status->'config'->>'state' AS state FROM edge_node WHERE id=${node}`;
+            assert.equal(rejected.state, 'rejected');
+            const fresh = await details();
+            assert.equal(fresh.connected, false, 'a new session inherited the old route');
+            assert.deepEqual(fresh.edgeStatus, { state: 'connecting' });
+            const restored = uuid();
+            send(replay(restored, 'connected', sampled + 1));
+            await expectAcks(restored);
+            const current = await details();
+            assert.equal(
+                current.connected,
+                true,
+                'rejected candidate hid the last applied decoder'
+            );
+            assert.notEqual(current.reportTime, previous.reportTime);
+            assert.equal(
+                (await historyFrames(db, device)).find((frame) => frame.id === restored)?.backfill,
+                false
+            );
+        }
     }
 } finally {
     socket?.close();
-    await redis.send('DEL', [uploadKey]);
+    await redis.send('DEL', [
+        uploadKey,
+        ...devices.map((id) => `iot:runtime:edge:${node}:device:${id}`),
+    ]);
     await db`DELETE FROM edge_task WHERE node_id=${node} AND task_type IN ('modem','platform_upsert')`;
     for (const device of devices) await db`UPDATE device SET deleted_at=NOW() WHERE id=${device}`;
     await db.close();

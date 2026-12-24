@@ -22,7 +22,7 @@ class EdgeProjector final {
     static ruvia::task<void> recoverConfiguration(ruvia::upgraded_context& context, acquisition::NodeAcquisition& node);
 
   private:
-    static ruvia::task<Projected> projectTelemetry(ruvia::upgraded_context& context, acquisition::NodeAcquisition& node, std::int64_t receivedAtMs, const pb::TelemetryRecord& record);
+    static ruvia::task<Projected> projectTelemetry(ruvia::upgraded_context& context, const gateway::ConnectionIdentity& identity, acquisition::NodeAcquisition& node, std::int64_t receivedAtMs, const pb::Envelope& envelope);
     static ruvia::task<Projected> projectCommandResult(ruvia::upgraded_context& context, const gateway::ConnectionIdentity& identity, acquisition::NodeAcquisition& node, std::int64_t receivedAtMs, const pb::Envelope& envelope);
     static ruvia::task<bool> ownsSession(ruvia::upgraded_context& context, const gateway::ConnectionIdentity& identity);
 };

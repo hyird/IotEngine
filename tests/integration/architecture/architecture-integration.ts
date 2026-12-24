@@ -467,8 +467,8 @@ try {
         'incomplete delivery data must not make an operation dispatchable'
     );
 
-    // Block settlement and lock the pending row before submitting another
-    // command. Dispatch must skip it, then retry without another submission.
+    // A locked queue head must not block expiry or be overtaken by a later
+    // operation on the same device. Unlocking it needs no new submission.
     const holder = await db.reserve();
     let holding = false;
     try {
@@ -507,23 +507,25 @@ try {
                 () => expiredAs(marker, 'REJECTED', 'dispatch_deadline_expired'),
                 'locked pending row blocked dispatch of other commands'
             );
-            await expectWrite(6, 1);
-            await waitForStatus(command, 'AWAITING_RESULT');
+            await waitForStatus(gate, 'SUCCEEDED');
             assert.equal(await commandStatus(accepted), 'ACCEPTED');
+            assert.equal(await commandStatus(command), 'ACCEPTED');
+            assert.equal(writes.length, 6, 'a later operation overtook the locked head');
             return command;
         });
+        await expectWrite(6, 0);
         await waitForStatus(accepted, 'AWAITING_RESULT');
+        await waitForStatus(next, 'AWAITING_RESULT');
         assert.equal(writes.length, 7);
-        acknowledge(6, 1);
+        acknowledge(6, 0);
+        await waitForStatus(accepted, 'SUCCEEDED');
+        await expectWrite(7, 1);
+        acknowledge(7, 1);
         await waitForStatus(next, 'SUCCEEDED');
     } finally {
         if (holding) await holder`ROLLBACK`;
         holder.release();
     }
-    await expectWrite(7, 0);
-    acknowledge(7, 0);
-    await waitForStatus(accepted, 'SUCCEEDED');
-    await waitForStatus(gate, 'SUCCEEDED');
     assert.equal(writes.length, 8);
     await setConnected(false);
     console.log(

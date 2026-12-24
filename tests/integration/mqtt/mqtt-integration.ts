@@ -138,6 +138,7 @@ const broker = Bun.listen<Subscriber>({
                                 'factory/state',
                                 'factory/D001/result',
                                 'factory/D002/result',
+                                'factory/shared/result',
                             ].includes(filter)
                         );
                         socket.data.filters.add(filter);
@@ -964,13 +965,13 @@ try {
         [commandMessageId]
     );
     let requestNumber = 1000;
-    const submit = () =>
-        ok('POST', `/v1/devices/${devices[0]}/commands`, {
+    const submit = (device = devices[0], requestId = ++requestNumber) =>
+        ok('POST', `/v1/devices/${device}/commands`, {
             idempotency_key: crypto.randomUUID(),
             mqttMessageId: commandMessageId,
             elements: [
                 { elementId: point, value: '15' },
-                { elementId: requestPoint, value: String(++requestNumber) },
+                { elementId: requestPoint, value: String(requestId) },
             ],
         });
     const status = async (id: string) =>
@@ -1073,6 +1074,52 @@ try {
     } finally {
         await events.close();
     }
+
+    // 两台设备复用回执 Topic 时，设备管理 ID 并不在回执的匹配条件内。
+    const sharedTopic = 'factory/shared/result';
+    const sharedControl = responseConfig.commands[0];
+    await ok('PUT', `/v1/protocols/${model}`, {
+        config: {
+            ...responseConfig,
+            commands: [
+                {
+                    ...sharedControl,
+                    response: {
+                        ...sharedControl.response,
+                        topic: sharedTopic,
+                        matchFields: ['/requestId'],
+                        timeoutMs: 30000,
+                    },
+                },
+            ],
+        },
+    });
+    await until(
+        async () =>
+            !!subscriber &&
+            subscriber.data.filters.has(sharedTopic) &&
+            subscriber.data.receipts.has(8) &&
+            (await ok('GET', `/v1/devices/${devices[1]}`)).connected === true,
+        'shared reply subscription was not activated'
+    );
+    pendingResult = undefined;
+    const beforeShared = commands;
+    const sharedId = ++requestNumber;
+    const owner = await submit(devices[0], sharedId);
+    await until(() => !!pendingResult, 'shared command was not published');
+    const collision = await submit(devices[1], sharedId);
+    await until(
+        async () => (await status(collision.command_ids[0])).status === 'REJECTED',
+        'indistinguishable command for another device was not rejected'
+    );
+    assert.equal(commands, beforeShared + 1, 'ambiguous command reached the Broker');
+    await reply({ requestId: sharedId, body: { code: 0 } }, sharedTopic);
+    await until(
+        async () => (await status(owner.command_ids[0])).status === 'SUCCEEDED',
+        'shared reply failed to settle the original command'
+    );
+    assert.equal((await status(collision.command_ids[0])).status, 'REJECTED');
+
     await ok('PUT', `/v1/protocols/${model}`, {
         config: { pointVisibility: { [point]: false } },
     });

@@ -75,36 +75,36 @@ class AuthController final {
         co_return ruvia::to_json(response);
     }
 
-    ruvia::task<ruvia::http_response> login(ruvia::context& c, const LoginBody& body) {
+    ruvia::task<ruvia::http_response> login(ruvia::buffered_context& c, const LoginBody& body) {
         co_return c.json(service::common::ok<LoginResponse>(co_await AuthService::login(c, body)));
     }
 
-    ruvia::task<ruvia::http_response> refresh(ruvia::context& c, const RefreshBody& body) {
+    ruvia::task<ruvia::http_response> refresh(ruvia::buffered_context& c, const RefreshBody& body) {
         co_return c.json(service::common::ok<LoginResponse>(co_await AuthService::refresh(c, body)));
     }
 
-    ruvia::task<ruvia::http_response> logout(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> logout(ruvia::buffered_context& c) {
         co_await AuthService::logout(c);
         co_return c.json(service::common::operation("退出成功"));
     }
 
-    ruvia::task<ruvia::http_response> me(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> me(ruvia::buffered_context& c) {
         const auto principal = service::middleware::requireAuth(c);
         co_return c.json(service::common::ok<CurrentUserResponse>(co_await AuthService::current(c, principal.userId)));
     }
 
-    ruvia::task<ruvia::http_response> listGrants(ruvia::context& c, const ResourceGrantQuery& query) {
+    ruvia::task<ruvia::http_response> listGrants(ruvia::buffered_context& c, const ResourceGrantQuery& query) {
         const auto principal = service::middleware::requireAuth(c);
         co_return c.json(service::common::ok<ResourceGrantListResponse>(co_await ResourceAcl::listGrants(c, principal.userId, query.get<"resourceType">().view(), query.get<"resourceId">().view())));
     }
 
-    ruvia::task<ruvia::http_response> upsertGrant(ruvia::context& c, const UpsertResourceGrantBody& body) {
+    ruvia::task<ruvia::http_response> upsertGrant(ruvia::buffered_context& c, const UpsertResourceGrantBody& body) {
         const auto principal = service::middleware::requireAuth(c);
         co_await ResourceAcl::upsertGrant(c, principal.userId, body);
         co_return c.json(service::common::operation("授权更新成功"));
     }
 
-    ruvia::task<ruvia::http_response> revokeGrant(ruvia::context& c, const RevokeResourceGrantBody& body) {
+    ruvia::task<ruvia::http_response> revokeGrant(ruvia::buffered_context& c, const RevokeResourceGrantBody& body) {
         const auto principal = service::middleware::requireAuth(c);
         co_await ResourceAcl::revokeGrant(c, principal.userId, body);
         co_return c.json(service::common::operation("授权已撤销"));

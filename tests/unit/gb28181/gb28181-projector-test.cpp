@@ -123,6 +123,33 @@ void testProjectionQueueBarriers() {
     require(!queue.failedBetween(0, 9), "failure no barrier can observe was retained");
 }
 
+void testInterleavedProjectionFailure() {
+    ProjectionQueue queue(4);
+    const service::gb28181::Owner owner{ 0, 1 };
+    queue.pushDevice(queuedDevice("A", "first"), DeviceChange::Status, owner);
+    queue.pushStream(queuedStream("B", true, 1), owner);
+    bool confirmed = false;
+    queue.pushBarrier([&](bool success) {
+        confirmed = success;
+    },
+                      1);
+    queue.pushDevice(queuedDevice("A", "latest"), DeviceChange::Catalog, owner);
+    require(queue.size() == 3, "interleaved snapshots were not coalesced");
+    queue.recordFailure(std::get<DeviceProjection>(queue.pop()).sequences);
+    const auto stream = std::get<StreamProjection>(queue.pop());
+    require(stream.stream.stream == "B", "coalescing reordered B behind its barrier");
+    auto barrier = std::get<ProjectionBarrier>(queue.pop());
+    barrier.complete(!queue.failedBetween(barrier.after, barrier.through));
+    require(confirmed && queue.failedBetween(0, 1) && queue.failedBetween(2, 3), "A1/A3 failure affected B2 or missed a covered sequence");
+
+    queue.pushStream(queuedStream("B", true, 2), owner);
+    queue.pushDevice(queuedDevice("A", "next"), DeviceChange::Status, owner);
+    queue.pushDevice(queuedDevice("C", "next"), DeviceChange::Status, owner);
+    queue.pushStream(queuedStream("B", false, 0), owner);
+    queue.recordFailure(std::get<StreamProjection>(queue.pop()).sequences);
+    require(!queue.failedBetween(4, 6) && !queue.failedBetween(5, 5) && queue.failedBetween(3, 5) && queue.failedBetween(5, 7), "stream projection failed an unrelated window or skipped a partial overlap");
+}
+
 void testDirectory() {
     using namespace service::gb28181;
     using service::message::gb28181::Operation;
@@ -210,6 +237,7 @@ int main() {
         require(*stopData.get<"stopped">() && *stopData.get<"byeSent">() && !*stopData.get<"rtpServerClosed">(), "preview stop lost SDK outcome");
         testProjectionQueueCoalescing();
         testProjectionQueueBarriers();
+        testInterleavedProjectionFailure();
         testDirectory();
 
         const auto device = queuedDevice("camera-1", "Reported camera");
@@ -251,6 +279,11 @@ int main() {
         require(!projectedStreams.back().online && projectedStreams.back().readerCount == 0, "stream deregistration retained an unsafe reader count");
         streams.updateStreamChanged("rtp", "preview-stream", "rtmp", true, 0);
         require(projectedStreams.back().readerCount == 1, "a schema going offline dropped the viewer count for another schema");
+        require(streams.updateStreamChanged("rtp", "preview-stream", "rtsp", true, 0), "additional schema did not mark the stream online");
+        require(streams.updateStreamChanged("rtp", "preview-stream", "rtsp", false, 0), "one schema retired a stream still online over RTMP");
+        require(streams.updateStreamChanged("rtp", "preview-stream", "rtsp", false, 0), "duplicate offline callback retired another schema");
+        require(!streams.updateStreamChanged("rtp", "preview-stream", "rtmp", false, 0), "last schema did not take the stream offline");
+        streams.updateStreamChanged("rtp", "preview-stream", "rtmp", true, 0);
         streams.closeStream("preview-stream");
         require(!projectedStreams.back().online && projectedStreams.back().schema == "rtmp" && projectedStreams.back().readerCount == 0, "last viewer close left a schema online");
         std::cout << "GB28181 projector tests passed\n";

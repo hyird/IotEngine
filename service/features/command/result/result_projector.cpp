@@ -1,19 +1,28 @@
 #include "service/features/command/result/result_projector.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <map>
+#include <memory>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
+#include <ruvia/db_installer.h>
 #include <ruvia/db_pg_repository.h>
 #include <ruvia/db_repository.h>
 
 #include "service/common/command/command.message.h"
+#include "service/common/live/change.port.h"
 #include "service/common/types/uuid.h"
+#include "service/common/worker/identity.h"
+#include "service/features/collector/command/inbox.h"
 #include "service/features/command/command_events.h"
+#include "service/infra/database/commit.h"
 #include "service/modules/command/command.tables.entity.h"
 
 namespace service::command {
@@ -72,10 +81,16 @@ std::optional<ruvia::db_query> projectionInput(std::span<const message::CommandR
     return incoming;
 }
 
+using Operation = entities::CommandOperationEntity;
+const std::array<ruvia::borrowed_text, 8> incomingCols{ { "id", "device_id", "ordinal", "first_status", "first_reason", "first_actual", "confirmed_reason", "confirmed_actual" } };
+
+auto matchesReceipt() {
+    return (Operation::column<"id">("o").to_expr() == ruvia::db_expr::table_column("incoming", "id")) &&
+        (Operation::column<"device_id">("o").to_expr() == ruvia::db_expr::table_column("incoming", "device_id"));
+}
+
 auto resultUpdate(ruvia::db_transaction& transaction, const ruvia::db_query& incoming) {
     using Expr = ruvia::db_expr;
-    using Operation = entities::CommandOperationEntity;
-    const std::array<ruvia::borrowed_text, 8> incomingCols{ { "id", "device_id", "ordinal", "first_status", "first_reason", "first_actual", "confirmed_reason", "confirmed_actual" } };
     const auto status = Operation::column<"status">("o");
     const auto firstStatus = Expr::table_column("incoming", "first_status");
     const auto confirmedActual = Expr::table_column("incoming", "confirmed_actual");
@@ -89,11 +104,84 @@ auto resultUpdate(ruvia::db_transaction& transaction, const ruvia::db_query& inc
     ruvia::pg_write_query_builder(outcomeBuilder)
         .update_from_cte("incoming", "incoming")
         .builder()
-        .and_where(Operation::column<"id">("o").to_expr() == Expr::table_column("incoming", "id"))
-        .and_where(Operation::column<"device_id">("o").to_expr() == Expr::table_column("incoming", "device_id"))
+        .and_where(matchesReceipt())
         .and_where(status.in(ResultProjector::kAcceptingStatuses) || ((status == "UNKNOWN") && confirmedActual.is_not_null()))
-        .returning({ { "ordinal", Expr::table_column("incoming", "ordinal") } });
+        .returning({
+            { "ordinal", Expr::table_column("incoming", "ordinal") },
+            { "released", Operation::column<"dispatched_at">("o").is_null() },
+        });
     return outcomeBuilder;
+}
+
+template <typename Context>
+ruvia::task<void> settle(Context& context, ruvia::db_executor database, std::span<const message::CommandResult> messages) {
+    const auto incoming = projectionInput(messages);
+    if (!incoming) {
+        co_return;
+    }
+    auto& uuidState = context.template worker_state<common::UuidV7State>();
+    std::string changed;
+    bool prepared{};
+    bool released{};
+    const auto local = [&]() -> collector::Commands::Local& {
+        const auto index = context.template worker_state<std::optional<common::WorkerIdentity>>().value().index;
+        return context.template worker_state<std::shared_ptr<collector::Commands>>()->local(index);
+    };
+    try {
+        co_await database.in_transaction([&](ruvia::db_transaction& transaction) -> ruvia::task<void> {
+            auto outcome = resultUpdate(transaction, *incoming);
+            const auto rows = co_await outcome.get_raw_many();
+            if (!rows.empty()) {
+                std::vector<std::int64_t> updated;
+                updated.reserve(rows.size());
+                for (const auto row : rows) {
+                    updated.push_back(row[0].template as<std::int64_t>().value());
+                    released |= row[1].template as<bool>().value();
+                }
+                // RETURNING 不保证顺序，按首个匹配回执分配事件 ID。
+                std::ranges::sort(updated);
+                std::vector<std::string_view> ids;
+                ids.reserve(updated.size());
+                for (const auto index : updated) {
+                    ids.push_back(messages[static_cast<std::size_t>(index)].commandId);
+                }
+                co_await appendUpdatedEvents(transaction, uuidState, ids);
+            }
+            if (rows.size() == messages.size()) {
+                changed.reserve(messages.size() * (ruvia::uuid::text_size + 1));
+                for (const auto& message : messages) {
+                    if (!changed.empty()) {
+                        changed.push_back(',');
+                    }
+                    changed += message.commandId;
+                }
+            } else {
+                // 幂等重投可能是上一次 COMMIT 丢失回包。只复查匹配设备的终态，
+                // 唤醒已经落盘的报告，不再次写入事件或覆盖现有状态。
+                auto existing = transaction.repository<Operation>().query_builder("o");
+                existing.with("incoming", *incoming, { .columns_ = incomingCols })
+                    .select(Operation::column<"id">("o").to_expr().cast(ruvia::db_data_type::text), "id")
+                    .join_cte(ruvia::db_join_type::inner, "incoming", "incoming", matchesReceipt())
+                    .where(Operation::column<"completed_at">("o").is_not_null());
+                changed = message::live::joinIds(co_await existing.get_scalars<std::string>());
+            }
+            prepared = true;
+        });
+    } catch (...) {
+        if (prepared && !changed.empty() && infra::database::commitUncertain(std::current_exception())) {
+            local().recheck({ .ids = std::move(changed) });
+        }
+        throw;
+    }
+    // 入队后、补写 dispatched_at 前进程可能退出。只有这种提前回执才可能
+    // 释放 DISPATCHING 队首，不能指望原派发协程继续认领它的后继。
+    if (released) {
+        local().dispatch.notify();
+    }
+    if (!changed.empty()) {
+        common::changed(context, message::live::topic::kCommand, changed);
+        common::reportsReady(context);
+    }
 }
 
 } // namespace
@@ -122,34 +210,12 @@ std::string_view ResultProjector::collectorState(bool success, std::string_view 
     return "UNKNOWN";
 }
 
-ruvia::task<std::string> ResultProjector::project(ruvia::db_executor database, common::UuidV7State& uuidState, std::span<const message::CommandResult> messages) {
-    const auto incoming = projectionInput(messages);
-    if (!incoming) {
-        co_return std::string{};
-    }
-    co_return co_await database.in_transaction([&uuidState, &incoming, messages](ruvia::db_transaction& transaction) -> ruvia::task<std::string> {
-        auto outcomeBuilder = resultUpdate(transaction, *incoming);
-        auto updated = co_await outcomeBuilder.get_scalars<std::int64_t>();
-        if (updated.empty()) {
-            co_return std::string{};
-        }
-        // RETURNING 不保证顺序，按每条命令首个匹配回执的顺序分配事件 ID。
-        std::ranges::sort(updated);
-        std::vector<std::string_view> ids;
-        ids.reserve(updated.size());
-        std::string changed;
-        changed.reserve(updated.size() * (ruvia::uuid::text_size + 1));
-        for (const auto index : updated) {
-            const auto& id = messages[static_cast<std::size_t>(index)].commandId;
-            ids.push_back(id);
-            if (!changed.empty()) {
-                changed.push_back(',');
-            }
-            changed += id;
-        }
-        co_await appendUpdatedEvents(transaction, uuidState, ids);
-        co_return changed;
-    });
+ruvia::task<void> ResultProjector::project(ruvia::upgraded_context& context, std::span<const message::CommandResult> messages) {
+    return settle(context, ruvia::db(context), messages);
+}
+
+ruvia::task<void> ResultProjector::project(ruvia::web_worker_context& context, std::span<const message::CommandResult> messages, ruvia::stop_token stop) {
+    return settle(context, ruvia::db(context).with_options({ .timeout_ = std::chrono::seconds(1), .stop_token_ = std::move(stop) }), messages);
 }
 
 } // namespace service::command

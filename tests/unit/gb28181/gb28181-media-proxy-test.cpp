@@ -132,6 +132,8 @@ class Origin final {
                 if (request.starts_with("GET /rtp/playlist.m3u8?token=test&key%26id=%2B%2F%25%20%3D&token=~ HTTP/1.1\r\n")) {
                     const std::string body = "#EXTM3U\nsegment.ts\n";
                     (void)send(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nCache-Control: no-cache\r\nConnection: close\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body, stop);
+                } else if (request.starts_with("GET /rtp/unchanged.ts HTTP/1.1\r\n")) {
+                    (void)send(socket, "HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n", stop);
                 } else if (request.find("/rtp/large.live.flv") != std::string::npos) {
                     const std::string body(3U * 1024U * 1024U, 'm');
                     require(send(socket, "HTTP/1.1 200 OK\r\nContent-Type: video/x-flv\r\nConnection: close\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n", stop), "large response head failed");
@@ -198,7 +200,7 @@ class TestMediaProxyController final {
     RUVIA_ROUTES_END
 
   private:
-    ruvia::task<void> proxy(ruvia::context& c) {
+    ruvia::task<void> proxy(ruvia::stream_context& c) {
         const auto owner = std::this_thread::get_id();
         require(c.worker().is_current(), "media forwarding started outside its Worker");
         co_await MediaProxyService::forward(c);
@@ -221,6 +223,12 @@ ruvia::task<void> verifyProxy(ruvia::event_loop_ref loop, std::uint16_t port, Or
             require(bodyResult.has_value(), "HLS proxy response read failed");
             const auto& body = *bodyResult;
             require(body.text() == "#EXTM3U\nsegment.ts?token=test&key%26id=%2B%2F%25%20%3D&token=~\n", "HLS child URL did not retain encoded authorization fields");
+        }
+        {
+            auto responseResult = co_await http.get("/media/rtp/unchanged.ts").send();
+            require(responseResult && responseResult->status().value() == 304 && responseResult->header("ETag") == "\"v1\"", "bodyless media response lost its status or validator");
+            auto body = co_await responseResult->bytes();
+            require(body && body->empty(), "bodyless media response was not completed by head commit");
         }
         {
             auto responseResult = co_await http.get("/media/rtp/large.live.flv").send();
@@ -289,7 +297,7 @@ int main() {
         std::promise<void> ready;
         auto started = ready.get_future();
         const auto upstreamUrl = "http://127.0.0.1:" + std::to_string(origin.port());
-        app.disable_blocking_pool().append_listener({ .address_ = "127.0.0.1", .http_ = port }).set_workers({ .worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::external_owner }).install(ruvia::use_http_client({ .alias_ = "gb-media", .base_url_ = upstreamUrl, .connection_limits_ = { .max_open_ = 2, .max_idle_http1_ = 2 }, .request_timeout_ = std::nullopt, .max_response_bytes_ = 2U * 1024U * 1024U })).add_start_hook([&] {
+        app.disable_blocking_pool().append_listener({ .address_ = "127.0.0.1", .service_ = ruvia::http_service{ .port_ = port } }).set_workers({ .worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::external_owner }).install(ruvia::use_http_client({ .alias_ = "gb-media", .base_url_ = upstreamUrl, .connection_limits_ = { .max_open_ = 2, .max_idle_http1_ = 2 }, .request_timeout_ = std::nullopt, .max_response_bytes_ = 2U * 1024U * 1024U })).add_start_hook([&] {
             ready.set_value();
         });
         serving = std::thread([&] {

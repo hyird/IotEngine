@@ -2,6 +2,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <deque>
+#include <functional>
 #include <map>
 #include <memory>
 #include <span>
@@ -39,17 +41,36 @@ class LayoutCache final {
     [[nodiscard]] LayoutPtr find(std::string_view id) const;
     [[nodiscard]] bool stored(const FrameLayout& layout) const;
     void markStored(const FrameLayout& layout);
-    // 从库中补齐缺少的布局；引用了不存在的布局说明数据损坏，直接失败。
-    ruvia::task<void> load(ruvia::db_executor database, std::span<const std::string> ids);
+    // 恢复快照和历史期间持有返回值，跨挂起点也能由 find 取回同一份布局。
+    [[nodiscard]] ruvia::task<std::vector<LayoutPtr>> load(ruvia::db_executor database, std::span<const std::string> ids);
 
   private:
+    static constexpr std::size_t kRecentLimit = 1024;
+    static constexpr std::size_t kRecentBytes = 8U * 1024 * 1024;
+
     struct Entry {
-        LayoutPtr layout;
+        std::weak_ptr<const FrameLayout> layout;
         bool stored{};
     };
 
-    std::unordered_map<std::string, Entry> entries_;
-    std::unordered_map<std::string, std::string> contents_;
+    struct Recent {
+        LayoutPtr layout;
+        std::size_t bytes;
+    };
+
+    LayoutPtr remember(FrameLayout content, bool stored);
+
+    struct StringHash {
+        using is_transparent = void;
+
+        std::size_t operator()(std::string_view value) const noexcept { return std::hash<std::string_view>{}(value); }
+    };
+
+    // 在用布局由帧、设备近期布局和恢复批次持有，缓存只强持有有限的近期内容。
+    std::unordered_map<std::string, Entry, StringHash, std::equal_to<>> entries_;
+    std::deque<Recent> recent_;
+    std::size_t recentBytes_{};
+    std::size_t untilSweep_{ 2 * kRecentLimit };
 };
 
 // 把一次采集解析成不可变帧。known 是该设备近期用过的布局，命中时不再计算内容摘要。

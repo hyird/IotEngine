@@ -11,6 +11,7 @@
 #include "service/common/http/http.h"
 #include "service/common/live/live.message.h"
 #include "service/common/packet_log/packet_log.message.h"
+#include "service/infra/database/commit.h"
 #include "service/modules/debug/debug.service.h"
 #include "service/modules/edge_node/edge_node.tables.entity.h"
 #include "service/modules/link/link.error.h"
@@ -65,7 +66,7 @@ ruvia::task<void> LinkDebugService::setEnabled(service::middleware::RequestConte
     if (link.get<"execution">() && link.get<"execution">()->view() == "edge" && enabled) {
         co_await requireEdgeDebugNode(c, edgeNodeId);
     }
-    const auto write = co_await db(c).in_transaction([&c, id, enabled, edgeNodeId](ruvia::db_transaction& transaction) -> ruvia::task<debug::DebugWrite> {
+    const auto write = co_await infra::database::commitAndNotify(db(c), [&c, id, enabled, edgeNodeId](ruvia::db_transaction& transaction) -> ruvia::task<debug::DebugWrite> {
         co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kAcquisitionConfiguration);
         auto currentBuilder = transaction.repository<entities::LinkEntity>().query_builder();
         currentBuilder.select({ entities::LinkEntity::column<"debug_enabled">().select() }).where(entities::LinkEntity::column<"id">() == id && entities::LinkEntity::column<"deleted_at">().is_null()).lock({ .mode_ = ruvia::db_row_lock::update });
@@ -87,8 +88,10 @@ ruvia::task<void> LinkDebugService::setEnabled(service::middleware::RequestConte
             result.snapshot = co_await common::stageEdgeSnapshot(c, transaction, edgeNodeId, c.userId);
         }
         co_return result;
-    });
-    write.publish(c, message::live::topic::kLink, id, enabled);
+    },
+                                                                 [&](const debug::DebugWrite& pending) {
+                                                                     pending.publish(c, message::live::topic::kLink, id, enabled);
+                                                                 });
     co_await service::debug::setLease(redis(c), message::packet_log::leaseKey("link", id), enabled);
     if (!write.snapshot.empty()) {
         try {

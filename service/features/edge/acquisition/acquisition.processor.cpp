@@ -4,6 +4,7 @@
 #include <cmath>
 #include <iterator>
 #include <limits>
+#include <memory>
 #include <set>
 #include <utility>
 
@@ -18,6 +19,7 @@
 #include "service/features/edge/acquisition/acquisition.protocol.h"
 #include "service/features/edge/config_snapshot/config_snapshot.processor.h"
 #include "service/features/edge/config_snapshot/config_snapshot.protocol.h"
+#include "service/features/edge/session/session.processor.h"
 #include "service/infra/redis/commands.h"
 
 namespace service::edge::acquisition {
@@ -296,7 +298,7 @@ std::optional<message::ParsedDeviceMessage> SampleDecoder::decode(std::string_vi
             const auto calculation = configuration_.calculations.find(deviceId);
             compiled.plan = calculation == configuration_.calculations.end()
                 ? message::CalculationPlan{}
-                : service::derived::DerivedPointProcessor::project(deviceId, calculation->second.config, calculation->second.sourceViews(), digest_);
+                : service::derived::DerivedPointProcessor::project(deviceId, calculation->second.config, calculation->second.sourceViews(), digest_.empty() ? std::string_view{} : configuration_.content);
         }
         parsed.plan = *compiled.plan;
     }
@@ -322,16 +324,52 @@ std::optional<message::ParsedDeviceMessage> SampleDecoder::decode(std::string_vi
     return parsed;
 }
 
+const NodeAcquisition::References& NodeAcquisition::references() const {
+    static const References empty;
+    return current_ || rejected_ ? candidate().references : empty;
+}
+
 void NodeAcquisition::invalidate(std::span<const std::string_view> ids) {
-    if (!current_ || ids.empty() || std::ranges::any_of(ids, [this](std::string_view id) {
-            return current_->configuration().references.contains(id);
+    if ((!current_ && !rejected_) || ids.empty() || std::ranges::any_of(ids, [this](std::string_view id) {
+            return references().contains(id);
         })) {
         invalidate();
     }
 }
 
-void NodeAcquisition::adopt(NodeConfiguration configuration, std::uint64_t changes) {
-    current_.emplace(std::move(configuration), std::string{});
+void NodeAcquisition::adopt(DecoderConfiguration update, std::uint64_t changes, ruvia::function_ref<bool(const References&)> index) {
+    if (changes != changes_) {
+        return;
+    }
+    auto& candidate = update.candidate;
+    const bool rejected = update.rejected();
+    if (rejected) {
+        // 保留可修复拒绝原因的引用，同时不能丢失仍在使用的设备。
+        const auto* effective = update.applied ? &*update.applied : current_ ? &configuration()
+                                                                             : nullptr;
+        if (effective) {
+            candidate.references.insert(effective->references.begin(), effective->references.end());
+        }
+    }
+    if (index && !index(candidate.references)) {
+        invalidate();
+        return;
+    }
+    if (rejected) {
+        if (update.applied) {
+            current_.emplace(std::move(*update.applied), std::string{});
+        } else if (update.declined && current_ && configuration().content == candidate.content) {
+            // 收到节点拒绝回执但没有任何可证实的旧版本，不能拿被拒的候选解码。
+            current_.reset();
+        }
+        auto& failure = rejected_.emplace();
+        failure.content = std::move(candidate.content);
+        failure.rejection = std::move(candidate.rejection);
+        failure.references = std::move(candidate.references);
+    } else {
+        rejected_.reset();
+        current_.emplace(std::move(candidate), std::string{});
+    }
     loaded_ = changes;
 }
 
@@ -350,7 +388,7 @@ SampleDecoder* NodeAcquisition::snapshot(std::string_view digest) {
 
 std::optional<message::ParsedDeviceMessage> NodeAcquisition::decode(std::int64_t receivedAtMs, const pb::TelemetryRecord& record) {
     const auto digest = ruvia::encode_lower_hex(record.configuration_sha256());
-    auto* decoder = digest.empty() ? &current_.value() : snapshot(digest);
+    auto* decoder = digest.empty() ? (current_ ? &*current_ : nullptr) : snapshot(digest);
     if (!decoder) {
         throw std::runtime_error("edge acquisition snapshot is unavailable");
     }
@@ -360,7 +398,7 @@ std::optional<message::ParsedDeviceMessage> NodeAcquisition::decode(std::int64_t
     }
     if (sample) {
         sample->sessionEpoch = sessionEpoch_;
-        sample->historyOnly = !digest.empty() && decoder->configuration().content != current_->configuration().content;
+        sample->historyOnly = !digest.empty() && (!current_ || decoder->configuration().content != configuration().content);
     }
     return sample;
 }
@@ -369,13 +407,23 @@ ruvia::task<void> AcquisitionProcessor::refresh(ruvia::upgraded_context& context
     if (!node.stale()) {
         co_return;
     }
-    // 读取期间到达的通知仍会使结果过期。
-    const auto changes = node.changes();
-    node.adopt(co_await ConfigSnapshotPublisher::currentConfiguration(context, node.nodeId()), changes);
+    auto& directory = *context.worker_state<std::shared_ptr<SessionDirectory>>();
+    do {
+        auto read = directory.beginConfigurationRead();
+        const auto changes = node.changes();
+        auto update = co_await ConfigSnapshotPublisher::currentConfiguration(context, node.nodeId(), node.hasDecoder());
+        const auto index = [&](const NodeAcquisition::References& references) {
+            return read.index(node.nodeId(), node.sessionEpoch(), references);
+        };
+        node.adopt(std::move(update), changes, index);
+    } while (node.stale());
 }
 
 ruvia::task<const DeviceProfile*> AcquisitionProcessor::device(ruvia::upgraded_context& context, NodeAcquisition& node, std::string_view deviceId) {
     co_await refresh(context, node);
+    if (!node.hasDecoder()) {
+        throw std::runtime_error("edge device configuration is unavailable");
+    }
     const auto& devices = node.configuration().devices;
     const auto found = devices.find(deviceId);
     co_return found == devices.end() ? nullptr : &found->second;

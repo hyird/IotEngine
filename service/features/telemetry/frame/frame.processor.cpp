@@ -4,6 +4,7 @@
 #include <charconv>
 #include <cstddef>
 #include <stdexcept>
+#include <unordered_set>
 #include <utility>
 
 #include "service/modules/device/device.tables.entity.h"
@@ -95,19 +96,44 @@ std::string contentId(std::string_view key) {
 }
 
 LayoutPtr LayoutCache::intern(FrameLayout content) {
-    auto key = contentKey(content);
-    const auto [known, inserted] = contents_.try_emplace(std::move(key));
-    if (inserted) {
-        known->second = contentId(known->first);
-        content.id = known->second;
-        entries_.try_emplace(known->second, Entry{ std::make_shared<const FrameLayout>(std::move(content)) });
+    content.id = contentId(contentKey(content));
+    return remember(std::move(content), false);
+}
+
+LayoutPtr LayoutCache::remember(FrameLayout content, bool stored) {
+    // 读库期间，同一个布局也可能已由另一个本地批次登记。
+    if (const auto found = entries_.find(content.id); found != entries_.end()) {
+        if (auto existing = found->second.layout.lock()) {
+            found->second.stored |= stored;
+            return existing;
+        }
     }
-    return entries_.at(known->second).layout;
+    if (!--untilSweep_) {
+        std::erase_if(entries_, [](const auto& item) {
+            return item.second.layout.expired();
+        });
+        untilSweep_ = (std::max)(entries_.size() / 2, kRecentLimit);
+    }
+    auto layout = std::make_shared<const FrameLayout>(std::move(content));
+    entries_.insert_or_assign(layout->id, Entry{ layout, stored });
+    auto bytes = sizeof(FrameLayout) + layout->id.size() + layout->protocol.size() + layout->source.size() + layout->functionCode.size() + layout->modelId.size();
+    for (const auto& point : layout->points) {
+        bytes += sizeof(point) + point.get<"id">().view().size() + point.get<"name">().view().size() + point.get<"unit">().view().size() + text(point.get<"type">()).size() + text(point.get<"dataType">()).size();
+    }
+    if (bytes <= kRecentBytes) {
+        while (recent_.size() >= kRecentLimit || recentBytes_ + bytes > kRecentBytes) {
+            recentBytes_ -= recent_.front().bytes;
+            recent_.pop_front();
+        }
+        recent_.push_back({ layout, bytes });
+        recentBytes_ += bytes;
+    }
+    return layout;
 }
 
 LayoutPtr LayoutCache::find(std::string_view id) const {
-    const auto found = entries_.find(std::string(id));
-    return found == entries_.end() ? nullptr : found->second.layout;
+    const auto found = entries_.find(id);
+    return found == entries_.end() ? nullptr : found->second.layout.lock();
 }
 
 bool LayoutCache::stored(const FrameLayout& layout) const {
@@ -118,26 +144,29 @@ void LayoutCache::markStored(const FrameLayout& layout) {
     entries_.at(layout.id).stored = true;
 }
 
-ruvia::task<void> LayoutCache::load(ruvia::db_executor database, std::span<const std::string> ids) {
+ruvia::task<std::vector<LayoutPtr>> LayoutCache::load(ruvia::db_executor database, std::span<const std::string> ids) {
+    std::vector<LayoutPtr> pinned;
     std::vector<std::string_view> missing;
+    std::unordered_set<std::string_view> seen;
     for (const auto& id : ids) {
-        if (!entries_.contains(id) && std::ranges::find(missing, id) == missing.end()) {
+        if (!seen.insert(id).second) {
+            continue;
+        }
+        if (auto layout = find(id)) {
+            pinned.push_back(std::move(layout));
+        } else {
             missing.push_back(id);
         }
     }
-    if (missing.empty()) {
-        co_return;
+    if (!missing.empty()) {
+        for (auto& layout : co_await device::DeviceHistoryService::layouts(database, missing)) {
+            pinned.push_back(remember(std::move(layout), true));
+        }
+        if (pinned.size() != seen.size()) {
+            throw std::runtime_error("telemetry layout is missing");
+        }
     }
-    for (auto& layout : co_await device::DeviceHistoryService::layouts(database, missing)) {
-        contents_.try_emplace(contentKey(layout), layout.id);
-        auto id = layout.id;
-        entries_.try_emplace(std::move(id), Entry{ std::make_shared<const FrameLayout>(std::move(layout)), true });
-    }
-    if (std::ranges::any_of(missing, [this](std::string_view id) {
-            return !find(id);
-        })) {
-        throw std::runtime_error("telemetry layout is missing");
-    }
+    co_return pinned;
 }
 
 FramePtr decodeFrame(const message::ParsedDeviceMessage& input, LayoutCache& layouts, std::vector<LayoutPtr>& known) {
@@ -271,7 +300,7 @@ void HistoryBatch::insertLayouts(ruvia::db_write_query_builder<LayoutEntity>& in
     ruvia::pg_query source;
     // 多个 Worker 可能按相反次序首次遇到同一组布局。按主键顺序插入，避免唯一索引互等。
     source.select(Expr::star("batch")).from_function(persistence::records(rows), "batch", { .columns_ = columns }).order_by(Expr::table_column("batch", "id"));
-    insert.insert_from({ "id", "protocol", "source", "function_code", "model_id", "points" }, source.query()).on_conflict({ .do_nothing_ = true });
+    insert.insert_from({ "id", "protocol", "source", "function_code", "model_id", "points" }, source.query()).on_conflict(ruvia::db_do_nothing{});
 }
 
 void HistoryBatch::append(const ruvia::db_executor& database, ruvia::db_pipeline& pipeline, bool replay) {

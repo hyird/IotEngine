@@ -78,10 +78,16 @@ export async function seedNode(db: Bun.SQL): Promise<NodeIdentity> {
     return { node, identity };
 }
 
-export function connectProbe({ node, identity }: NodeIdentity, autoPong: boolean, version = 6) {
+export function connectProbe(
+    { node, identity }: NodeIdentity,
+    autoPong: boolean,
+    version = 6,
+    helloFields?: readonly Buffer[]
+) {
     const socket = new WebSocket(socketUrl, { autoPong });
     socket.binaryType = 'arraybuffer';
     const helloAck = Promise.withResolvers<void>();
+    const pending = Promise.withResolvers<void>();
     const closed = Promise.withResolvers<Closed>();
     const firstPing = Promise.withResolvers<number>();
     const thirdPing = Promise.withResolvers<void>();
@@ -95,7 +101,7 @@ export function connectProbe({ node, identity }: NodeIdentity, autoPong: boolean
         Buffer.concat([
             field(1, version),
             field(2, bytes(crypto.randomUUID())),
-            field(3, bytes(node)),
+            field(3, tag === 24 && !acknowledged ? Buffer.alloc(0) : bytes(node)),
             field(4, bytes(platform)),
             field(5, epoch),
             field(6, Date.now()),
@@ -109,6 +115,7 @@ export function connectProbe({ node, identity }: NodeIdentity, autoPong: boolean
             field(3, version === 6 ? '0.3.70' : '0.3.44'),
         ];
         if (version === 6) hello.push(field(35, 1), field(36, 1), field(37, 1));
+        if (helloFields) hello.push(...helloFields);
         socket.send(envelope(20, Buffer.concat(hello)));
     });
     socket.on('error', (error: Error) => {
@@ -128,6 +135,7 @@ export function connectProbe({ node, identity }: NodeIdentity, autoPong: boolean
                 !message.has(80),
                 'node-driven session received an unsolicited application Ping'
             );
+            if (message.has(22)) pending.resolve();
             if (message.has(21)) {
                 assert(!acknowledged, 'received duplicate HelloAck');
                 acknowledged = true;
@@ -174,6 +182,7 @@ export function connectProbe({ node, identity }: NodeIdentity, autoPong: boolean
         socket,
         sessionKey: `iot:edge:session:${node}`,
         helloAck: helloAck.promise,
+        pending: pending.promise,
         closed: closed.promise,
         firstPing: firstPing.promise,
         thirdPing: thirdPing.promise,
@@ -187,11 +196,14 @@ export function connectProbe({ node, identity }: NodeIdentity, autoPong: boolean
             return pings;
         },
         expectOpen,
-        async heartbeat(nonce: bigint) {
+        send(tag: number, payload: Buffer) {
+            socket.send(envelope(tag, payload));
+        },
+        async heartbeat(nonce: bigint, activeVersion = 0n) {
             assert.equal(socket.readyState, WebSocket.OPEN);
             const ack = Promise.withResolvers<void>();
             pendingHeartbeat = { nonce, resolve: ack.resolve };
-            socket.send(envelope(24, field(26, nonce)));
+            socket.send(envelope(24, Buffer.concat([field(2, activeVersion), field(26, nonce)])));
             await expectOpen(ack.promise, 'waiting for correlated HeartbeatAck', 4000);
         },
     };

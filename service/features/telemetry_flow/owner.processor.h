@@ -1,8 +1,10 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -49,36 +51,51 @@ class Policies final {
         std::shared_ptr<const access::delivery::BoundDevices> subscribed;
     };
 
-    void changed(std::string_view topic);
+    static constexpr std::size_t kSources = 3;
+
+    void changed(std::string_view topic, std::string_view devices);
     ruvia::task<void> refresh(ruvia::db_executor database);
-    ruvia::task<void> maintain(ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop);
+    ruvia::task<void> maintain(ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop, std::size_t source);
 
     [[nodiscard]] std::shared_ptr<const Snapshot> current() const { return current_.load(); }
 
     [[nodiscard]] bool changing() const { return changing_.load(); }
 
-    ruvia::task<void> wait(const ruvia::worker_ref& worker, ruvia::stop_token stop);
+    [[nodiscard]] bool pending(std::string_view device, const std::weak_ptr<infra::WakeLatch>& wake);
 
   private:
-    enum : unsigned { Alerts = 1,
-                      Routes = 2,
-                      Subscriptions = 4 };
+    enum : std::size_t { Alerts,
+                         Routes,
+                         Subscriptions };
 
     struct Reader final {
         ruvia::worker_ref worker;
         std::weak_ptr<infra::WakeLatch> wake;
     };
 
-    void finish(unsigned retry);
+    struct Scope final {
+        std::set<std::string, std::less<>> devices;
+        bool all{};
 
-    // 每个 Worker 最多一个批次等候。读取期间再有变更，其后的批次等下一版。
+        bool contains(std::string_view id) const { return all || devices.contains(id); }
+
+        bool empty() const { return !all && devices.empty(); }
+    };
+
+    struct Source final {
+        infra::WorkSignal changes;
+        Scope queued;
+        Scope reading;
+        std::vector<Reader> readers;
+    };
+
+    static ruvia::task<std::shared_ptr<Snapshot>> read(ruvia::db_executor database, std::size_t source);
+    void publish(Source& source, std::shared_ptr<Snapshot> next);
+
     std::atomic_bool changing_{};
     std::mutex mutex_;
-    unsigned dirty_{ Alerts | Routes | Subscriptions };
-    std::vector<Reader> queued_;
-    std::vector<Reader> reading_;
+    std::array<Source, kSources> sources_;
     std::atomic<std::shared_ptr<const Snapshot>> current_;
-    infra::WorkSignal changes_;
 };
 
 ruvia::task<Recovery> loadRecovery(ruvia::db_executor database, Policies& policies);
@@ -107,6 +124,14 @@ class Owner final {
     };
 
     using Batch = std::vector<Work>;
+    enum class Paused { Samples,
+                        Deadline,
+                        Both };
+    std::map<std::string, Paused, std::less<>> paused_;
+    std::shared_ptr<const Policies::Snapshot> pausedAt_;
+    std::weak_ptr<infra::WakeLatch> policyWake_;
+    void deferPending(Batch& batch);
+    void resume();
     using DeviceIds = std::set<std::string, std::less<>>;
     struct Effects;
 

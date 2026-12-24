@@ -25,10 +25,12 @@
 #include "service/features/collector/fins/fins.protocol.h"
 #include "service/features/collector/mc/mc.protocol.h"
 #include "service/features/configuration/configuration.protocol.h"
+#include "service/features/derived/derived.processor.h"
 #include "service/features/edge/acquisition/acquisition.processor.h"
 #include "service/features/edge/acquisition/acquisition.protocol.h"
 #include "service/features/edge/config_snapshot/config_snapshot.protocol.h"
 #include "service/features/edge/gateway/commit_window.h"
+#include "service/features/edge/node_snapshot/node_snapshot.entity.h"
 #include "service/features/ingest/ingest.processor.h"
 #include "service/infra/worker/wake.h"
 #include "service/utils/hex.h"
@@ -490,7 +492,7 @@ void testStaleConfigurationIsHistoryOnly() {
     acquisition::NodeAcquisition node{ std::string(kNode), 42 };
     auto telemetry = s7Record();
     telemetry.set_configuration_sha256(std::string(32, '\xaa'));
-    node.adopt(s7Configuration(), node.changes());
+    node.adopt({ .candidate = s7Configuration() }, node.changes());
     requireThrows<std::runtime_error>([&] {
         return node.decode(kReceivedAt, telemetry);
     },
@@ -503,26 +505,109 @@ void testStaleConfigurationIsHistoryOnly() {
     // 重新读取得到相同内容，不影响实时。
     node.invalidate();
     require(node.stale(), "invalidation did not expire the current configuration");
-    node.adopt(s7Configuration(), node.changes());
+    node.adopt({ .candidate = s7Configuration() }, node.changes());
     require(!node.stale() && !node.decode(kReceivedAt, telemetry).value().historyOnly, "an unchanged configuration made its samples historical");
 
     std::string changed(kS7Config);
     changed.replace(changed.find("p * 2"), 5, "p * 3");
-    node.adopt(s7Configuration(changed), node.changes());
+    node.adopt({ .candidate = s7Configuration(changed) }, node.changes());
     const auto stale = node.decode(kReceivedAt, telemetry).value();
     require(stale.historyOnly && stale.plan == live.plan && ruvia::to_json(*stale.report) == ruvia::to_json(*live.report) && stale.plan, "a sample from an older configuration lost its own derived plan");
 
     // 设备已从当前配置移除，历史仍按原配置补全。
-    node.adopt(ConfigSnapshotCodec::configuration({}, {}, {}), node.changes());
+    node.adopt({ .candidate = ConfigSnapshotCodec::configuration({}, {}, {}) }, node.changes());
     require(node.decode(kReceivedAt, telemetry).value().historyOnly, "a sample of a removed device affected live state");
     telemetry.clear_configuration_sha256();
     require(!node.decode(kReceivedAt, telemetry), "an unversioned sample of an unknown device was accepted");
 }
 
+void testRejectedDecoder() {
+    const auto unsupported = [] {
+        return ConfigSnapshotCodec::configuration({}, {}, { deviceModel("S7", kS7Config) });
+    };
+    auto rejected = unsupported();
+    require(!rejected.rejection.empty(), "old firmware accepted derived points");
+    rejected.references.emplace(kPoint);
+    acquisition::NodeAcquisition node{ std::string(kNode), 12 };
+    node.adopt({ .candidate = s7Configuration() }, node.changes());
+    const auto original = node.configuration().content;
+    node.invalidate();
+    node.adopt({ .candidate = std::move(rejected) }, node.changes());
+    auto telemetry = s7Record();
+    require(!node.stale() && node.references().contains(kPoint) && !node.candidate().rejection.empty(), "the rejected candidate was lost to recovery");
+    require(node.configuration().content == original && node.decode(kReceivedAt, telemetry).value().plan, "a rejected candidate replaced the legacy decoder");
+    node.invalidate();
+    node.adopt({ .candidate = ConfigSnapshotCodec::configuration(R"({"dtu":true})", std::vector<std::string>(513), {}) }, node.changes());
+    require(node.references().contains(kDevice) && node.decode(kReceivedAt, telemetry).value().plan, "oversized configuration dropped an effective device");
+
+    acquisition::NodeAcquisition cold{ std::string(kNode), 13 };
+    cold.adopt({ .candidate = unsupported() }, cold.changes());
+    requireThrows<std::runtime_error>([&] {
+        return cold.decode(kReceivedAt, telemetry);
+    },
+                                      "a cold rejected candidate decoded an unversioned record");
+    telemetry.set_configuration_sha256(std::string(32, '\xaa'));
+    cold.adopt(service::edge::AcquisitionSnapshot{ .revision = 7, .digest = std::string(64, 'a'), .wires = {}, .configuration = s7Configuration() });
+    require(cold.decode(kReceivedAt, telemetry).value().historyOnly && !cold.hasDecoder(), "the first replayed digest was promoted to current");
+    cold.invalidate();
+    cold.adopt({ .candidate = unsupported(), .applied = s7Configuration() }, cold.changes());
+    require(!cold.decode(kReceivedAt, telemetry).value().historyOnly && !cold.candidate().rejection.empty(), "an applied snapshot was treated as history because publication failed");
+    telemetry.clear_configuration_sha256();
+    require(cold.decode(kReceivedAt, telemetry).value().plan != nullptr, "the restored decoder did not serve legacy records");
+}
+
+void testResentSnapshotWindow() {
+    constexpr auto config = R"({"storagePolicy":"report","areas":[{"id":"word","name":"Word","area":"DB","dbNumber":1,"start":0,"size":2,"dataType":"UINT16"}],
+        "derivedPoints":[{"id":"avg","name":"Average","kind":"average","sourceAlias":"x","windowSeconds":10,"maxAgeSeconds":60,"inputs":[{"alias":"x","pointId":"word"}]}]})";
+    const auto sample = [&](char digest, char value, std::int64_t at, bool changed = false) {
+        auto model = deviceModel("S7", config);
+        model.device.debugEnabled = changed;
+        auto configuration = ConfigSnapshotCodec::configuration(R"({"derivedPoints":true,"derivedFunctionLevel":3})", {}, { model });
+        require(configuration.rejection.empty(), configuration.rejection);
+        acquisition::SampleDecoder decoder(std::move(configuration), std::string(64, digest));
+        auto telemetry = s7Record();
+        telemetry.set_record_id(std::string(16, value));
+        telemetry.set_observed_at_ms(at);
+        auto& bytes = *telemetry.mutable_raw_payloads(0);
+        bytes[bytes.size() - 2] = 0;
+        bytes.back() = value;
+        return decoder.decode(kNode, at, telemetry).value();
+    };
+    const auto average = [](const ParsedDeviceMessage& output) {
+        const auto point = ruvia::json_value(output.report->get<"values">().at("avg"));
+        return point.get<double>("value").take_value();
+    };
+    service::derived::Checkpoint first;
+    auto one = sample('a', 10, kReceivedAt);
+    require(average(first.advance(one).value()) == 10, "initial average was not computed");
+    service::derived::Checkpoint resumed;
+    resumed.restore(first.encode());
+    auto two = sample('b', 20, kReceivedAt + 1000);
+    const auto result = resumed.advance(two).value();
+    require(average(result) == 15 && result.configurationDigest == std::string(64, 'b'), "a manual resend reset the window or lost wire provenance");
+    auto three = sample('c', 30, kReceivedAt + 2000, true);
+    require(average(resumed.advance(three).value()) == 30, "different effective versions shared a window");
+
+    // 旧检查点只记录报文摘要。相同报文可安全迁移，不同报文不能猜测版本等价。
+    auto old = sample('d', 10, kReceivedAt);
+    old.plan = service::derived::DerivedPointProcessor::project(kDevice, config, {}, old.configurationDigest);
+    service::derived::Checkpoint legacy;
+    (void)legacy.advance(old);
+    auto stored = ruvia::parse_json<service::derived::persistence::StoredCalculation>(legacy.encode()).value();
+    stored.ensure<"trigger">().reset<"content">();
+    const auto document = ruvia::to_json(stored);
+    resumed.restore(document);
+    auto same = sample('d', 20, kReceivedAt + 1000);
+    require(average(resumed.advance(same).value()) == 15, "upgrade lost a window from the same immutable snapshot");
+    resumed.restore(document);
+    auto other = sample('e', 30, kReceivedAt + 1000, true);
+    require(average(resumed.advance(other).value()) == 30, "upgrade merged unverified snapshots");
+}
+
 void testConfigurationInvalidation() {
     acquisition::NodeAcquisition node{ std::string(kNode), 1 };
     require(node.stale(), "a new session started without reading its configuration");
-    node.adopt(s7Configuration(), node.changes());
+    node.adopt({ .candidate = s7Configuration() }, node.changes());
     const std::array<std::string_view, 1> unrelated{ kPoint };
     node.invalidate(unrelated);
     require(!node.stale(), "a change of an unrelated object reloaded the node configuration");
@@ -530,14 +615,20 @@ void testConfigurationInvalidation() {
         const std::array ids{ unrelated[0], id };
         node.invalidate(ids);
         require(node.stale(), "a change of a referenced object was ignored");
-        node.adopt(s7Configuration(), node.changes());
+        node.adopt({ .candidate = s7Configuration() }, node.changes());
     }
     node.invalidate(std::span<const std::string_view>{});
     require(node.stale(), "a change of unknown scope was ignored");
     const auto started = node.changes();
     node.invalidate();
-    node.adopt(s7Configuration(), started);
-    require(node.stale(), "a change arriving during the read was lost");
+    const auto previous = node.configuration().content;
+    node.adopt({ .candidate = ConfigSnapshotCodec::configuration({}, {}, {}) }, started);
+    require(node.stale() && node.configuration().content == previous, "a candidate invalidated during the read was installed");
+    const auto invalidated = [](const auto&) {
+        return false;
+    };
+    node.adopt({ .candidate = ConfigSnapshotCodec::configuration({}, {}, {}) }, node.changes(), invalidated);
+    require(node.stale() && node.configuration().content == previous, "a candidate missing a directory change was published");
 }
 
 std::vector<pb::TelemetryRecord> uploadParts() {
@@ -584,6 +675,24 @@ void testUploadAssembly() {
         return TelemetryUploads::assemble(invalid);
     },
                                     "upload mixed different acquisition snapshots");
+}
+
+ruvia::task<void> verifyDeviceLease(const ruvia::redis_executor& redis) {
+    static const ruvia::redis_script script{ service::edge::persistence::kSaveDeviceStatusScript };
+    const std::string_view keys[]{ "status", "session" };
+    const auto write = [&](std::string_view lease, std::string_view order, std::string_view state) {
+        const std::string_view args[]{ kNode, kDevice, state, "", "1", "", "100", "101", lease, order };
+        return redis.eval_script(script, keys, args);
+    };
+    (void)co_await redis.set(keys[1], "old");
+    require((co_await write("old", "42", "connected")).integer() == 1, "first status was suppressed");
+    (void)co_await redis.set(keys[1], "new");
+    require((co_await write("old", "43", "offline")).integer() == 0 && (co_await redis.hget(keys[0], "state")) == "connected", "a retired lease overwrote the status");
+    require((co_await write("new", "1", "connected")).integer() == 1 && (co_await redis.hget(keys[0], "session")) == "new", "a new connection inherited its predecessor's sequence or missed notification");
+    (void)co_await write("new", "9007199254740992", "connected");
+    (void)co_await write("new", "9007199254740993", "offline");
+    (void)co_await write("new", "9007199254740992", "connected");
+    require((co_await redis.hget(keys[0], "state")) == "offline", "a delayed status regressed the session sequence");
 }
 
 ruvia::task<void> verifyUploadStorage(const ruvia::redis_executor& redis) {
@@ -804,6 +913,8 @@ int main() {
         testExternalIoUnits();
         testRawFrameIdentity();
         testStaleConfigurationIsHistoryOnly();
+        testRejectedDecoder();
+        testResentSnapshotWindow();
         testConfigurationInvalidation();
         testUploadAssembly();
         runOnWorker(verifyCommitOrder);
@@ -816,6 +927,9 @@ int main() {
             return 77;
         }
         const test::RedisServer redis(IOT_TEST_REDIS_SERVER, IOT_TEST_BUILD_DIRECTORY);
+        runOnWorker([&](ruvia::event_loop_ref loop) {
+            return withRedis(std::move(loop), redis.port(), verifyDeviceLease);
+        });
         runOnWorker([&](ruvia::event_loop_ref loop) {
             return withRedis(std::move(loop), redis.port(), verifyUploadStorage);
         });

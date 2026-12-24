@@ -22,7 +22,7 @@ class CommandController final {
     RUVIA_ROUTES_END
 
   private:
-    ruvia::task<ruvia::http_response> create(ruvia::context& c, const CommandDeviceParams& params, const SubmitCommandBody& body) { return submitDeviceCommand(c, params, body); }
+    ruvia::task<ruvia::http_response> create(ruvia::buffered_context& c, const CommandDeviceParams& params, const SubmitCommandBody& body) { return submitDeviceCommand(c, params, body); }
 };
 
 class ModbusCommandController final {
@@ -33,6 +33,6 @@ class ModbusCommandController final {
     RUVIA_ROUTES_END
 
   private:
-    ruvia::task<ruvia::http_response> create(ruvia::context& c, const CommandDeviceParams& params, const SubmitCommandBody& body) { return submitDeviceCommand(c, params, body); }
+    ruvia::task<ruvia::http_response> create(ruvia::buffered_context& c, const CommandDeviceParams& params, const SubmitCommandBody& body) { return submitDeviceCommand(c, params, body); }
 };
 } // namespace service::command

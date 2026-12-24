@@ -1,11 +1,9 @@
 #pragma once
 
 #include <chrono>
-#include <cstddef>
 #include <optional>
 #include <string>
 #include <string_view>
-#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -28,12 +26,12 @@ struct SnapshotStream final {
     ruvia::move_only_function<std::chrono::steady_clock::time_point()> credentialDeadline;
 };
 
-ruvia::task<void> serveNumberedSnapshots(ruvia::context& context, LiveChannel channel, SnapshotStream policy);
+ruvia::task<void> serveNumberedSnapshots(ruvia::stream_context& context, LiveChannel channel, SnapshotStream policy);
 
 // Negotiate before acquiring connection-bound resources such as a VPN lease.
 struct EventStreamRequest final {
-    explicit EventStreamRequest(ruvia::context& source);
-    ruvia::context& context;
+    explicit EventStreamRequest(ruvia::stream_context& source);
+    ruvia::stream_context& context;
 };
 
 namespace live_detail {
@@ -46,12 +44,11 @@ struct StreamOptions final {
     std::string endpointName;
     ruvia::move_only_function<ruvia::task<std::vector<LiveChannel>>(ruvia::context&, std::string_view)> resolveChannels;
     ruvia::move_only_function<void()> checkToken;
-    ruvia::move_only_function<void()> keepalive{};
-    ruvia::move_only_function<ruvia::task<void>()> asyncKeepalive{};
+    ruvia::move_only_function<ruvia::task<void>()> renewLease{};
     std::optional<SnapshotStream> numbered{};
 };
 
-ruvia::task<void> serve(ruvia::context& context, StreamOptions options, std::vector<std::string> extraTopics);
+ruvia::task<void> serve(ruvia::stream_context& context, StreamOptions options, std::vector<std::string> extraTopics);
 ruvia::task<void> publishScope(ruvia::context& context, service::common::LiveSessionRef session, std::string scope);
 
 } // namespace live_detail
@@ -61,62 +58,40 @@ ruvia::task<void> updateLiveScope(ruvia::context& context, service::common::Live
     return live_detail::publishScope(context, session, ruvia::to_json(scope));
 }
 
-template <typename CheckToken, typename OnKeepalive, typename ResolveChannels>
-ruvia::task<void> serveLiveImpl(
+inline ruvia::task<void> serveLive(
     EventStreamRequest live,
     std::string userId,
     std::vector<LiveChannel> channels,
-    std::optional<std::string> sessionId,
-    std::string_view endpointName,
-    std::vector<std::string> extraTopics,
-    ResolveChannels resolveChannels,
-    CheckToken checkToken,
-    OnKeepalive onKeepalive
+    ruvia::move_only_function<void()> checkToken
 ) {
-    live_detail::StreamOptions options{
-        std::move(userId),
-        std::move(channels),
-        std::move(sessionId),
-        std::string(endpointName),
-        std::move(resolveChannels),
-        std::move(checkToken)
-    };
-    if constexpr (std::is_invocable_r_v<ruvia::task<void>, OnKeepalive&>) {
-        options.asyncKeepalive = std::move(onKeepalive);
-    } else if constexpr (!std::is_null_pointer_v<OnKeepalive>) {
-        options.keepalive = std::move(onKeepalive);
-    }
-    return live_detail::serve(live.context, std::move(options), std::move(extraTopics));
+    live_detail::StreamOptions options{};
+    options.userId = std::move(userId);
+    options.channels = std::move(channels);
+    options.checkToken = std::move(checkToken);
+    return live_detail::serve(live.context, std::move(options), {});
 }
 
-template <typename CheckToken, typename OnKeepalive = std::nullptr_t>
-ruvia::task<void> serveLive(EventStreamRequest live, std::string userId, std::vector<LiveChannel> channels, CheckToken checkToken, OnKeepalive onKeepalive = nullptr) {
-    return serveLiveImpl(live, std::move(userId), std::move(channels), std::nullopt, {}, {}, nullptr, std::move(checkToken), std::move(onKeepalive));
-}
-
-template <typename CheckToken, typename ResolveChannels, typename OnKeepalive = std::nullptr_t>
-ruvia::task<void> serveLiveDynamic(
+inline ruvia::task<void> serveLiveDynamic(
     EventStreamRequest live,
     std::string userId,
     std::string sessionId,
     std::string_view endpointName,
     std::vector<std::string> extraTopics,
     std::vector<LiveChannel> initialChannels,
-    ResolveChannels resolveChannels,
-    CheckToken checkToken,
-    OnKeepalive onKeepalive = nullptr
+    ruvia::move_only_function<ruvia::task<std::vector<LiveChannel>>(ruvia::context&, std::string_view)> resolveChannels,
+    ruvia::move_only_function<void()> checkToken,
+    ruvia::move_only_function<ruvia::task<void>()> renewLease = {}
 ) {
-    return serveLiveImpl(
-        live,
+    live_detail::StreamOptions options{
         std::move(userId),
         std::move(initialChannels),
         std::move(sessionId),
-        endpointName,
-        std::move(extraTopics),
+        std::string(endpointName),
         std::move(resolveChannels),
         std::move(checkToken),
-        std::move(onKeepalive)
-    );
+        std::move(renewLease)
+    };
+    return live_detail::serve(live.context, std::move(options), std::move(extraTopics));
 }
 
 } // namespace service::middleware

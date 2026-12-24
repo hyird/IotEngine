@@ -64,15 +64,20 @@ ruvia::task<void> run(ruvia::worker_ref worker) {
     service::collector::CollectorSampleProcessor samples(buffer);
 
     // 一台设备的派生配置无效，不影响其他设备，也不影响它自己的原始样本。
-    samples.reload(service::collector::makeRuntimeSnapshot(configured()));
+    auto snapshot = service::collector::makeRuntimeSnapshot(configured());
     auto poll = sample(kDevice, "poll");
-    samples.offer({ &poll, 1 }, 7);
+    snapshot->bindPlan(poll);
     auto invalid = sample(kBroken, "invalid");
-    samples.offer({ &invalid, 1 }, 7);
+    snapshot->bindPlan(invalid);
     auto malformed = sample(kMalformed, "malformed");
+    snapshot->bindPlan(malformed);
+    // 已解析报文尚在等待交接时，原快照可被释放，不能换用下一版的计划。
+    snapshot = service::collector::makeRuntimeSnapshot({});
+    samples.offer({ &poll, 1 }, 7);
+    samples.offer({ &invalid, 1 }, 7);
     samples.offer({ &malformed, 1 }, 7);
-    samples.reload({});
     auto plain = sample(kDevice, "plain");
+    snapshot->bindPlan(plain);
     samples.offer({ &plain, 1 }, 8);
     auto push = sample(kDevice, "push");
     const auto receipt = samples.submit({ &push, 1 }, 8);

@@ -1,93 +1,95 @@
 #include "service/features/live/session/session.processor.h"
 
 #include <chrono>
-#include <exception>
 #include <optional>
-#include <string>
-#include <string_view>
+#include <stdexcept>
 #include <utility>
 
-#include <ruvia/redis_executor.h>
-#include <ruvia/web_worker.h>
-
-#include "service/common/live/live.message.h"
-#include "service/common/worker/identity.h"
-#include "service/features/live/session/session.entity.h"
-#include "service/infra/logging/log.h"
-#include "service/infra/redis/commands.h"
-#include "service/infra/worker/completion.h"
+#include <ruvia/task_combinators.h>
 
 namespace service::live::session {
-namespace {
 
-const std::string kTtlText = std::to_string(persistence::kTtl.count());
+struct Directory::Binding final : common::LiveSessionPort::Registration {
+    Directory& directory;
+    std::optional<Routes::iterator> slot;
+    std::string userId;
+    std::string endpoint;
+    common::LiveSessionPort::AcceptScope accept;
+    std::uint64_t applied{};
 
-ruvia::task<void> initialize(ruvia::context& context, service::common::LiveSessionRef session, ruvia::stop_token stop) {
-    const auto key = service::message::live::sessionKey(session.id);
-    const std::string_view keys[]{ key };
-    const std::string_view args[]{ session.userId, session.endpoint, kTtlText };
-    static const ruvia::redis_script script{ persistence::kInitializeScript };
-    const auto reply = co_await ruvia::redis(context).with_options({ .stop_token_ = std::move(stop) }).eval_script(script, keys, args);
-    if (!reply.is_integer() || reply.integer() != 1) {
-        service::infra::redis::throwReplyError("initialize live session", reply);
-    }
-}
+    Binding(Directory& registry, common::LiveSessionRef session, common::LiveSessionPort::AcceptScope callback)
+        : directory(registry), userId(session.userId), endpoint(session.endpoint), accept(std::move(callback)) {}
 
-ruvia::task<bool> publishScope(ruvia::context& context, service::common::LiveSessionRef session, std::string scopeJson) {
-    const auto& scope = context.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels;
-    const auto key = service::message::live::sessionKey(session.id);
-    const auto channel = service::message::live::sessionChannel(scope, session.id);
-    const std::string_view keys[]{ key, channel };
-    const std::string_view args[]{ session.userId, session.endpoint, scopeJson, kTtlText };
-    static const ruvia::redis_script script{ persistence::kPublishScopeScript };
-    const auto reply = co_await ruvia::redis(context).eval_script(script, keys, args);
-    if (!reply.is_integer()) {
-        service::infra::redis::throwReplyError("publish live scope", reply);
-    }
-    co_return reply.integer() >= 1;
-}
-
-ruvia::task<std::optional<std::string>> loadScope(ruvia::context& context, std::string_view sessionId, ruvia::stop_token stop) {
-    return ruvia::redis(context).with_options({ .stop_token_ = std::move(stop) }).hget(service::message::live::sessionKey(sessionId), persistence::kScopeField);
-}
-
-ruvia::task<bool> renew(ruvia::context& context, std::string_view sessionId, ruvia::stop_token stop) {
-    return ruvia::redis(context).with_options({ .stop_token_ = std::move(stop) }).expire(service::message::live::sessionKey(sessionId), persistence::kTtl);
-}
-
-ruvia::task<void> close(ruvia::context& context, std::string_view sessionId) {
-    // The request executor retains its cancelled HTTP token. The same Worker's
-    // independent job owns the key even if the bounded wait finishes first.
-    auto [complete, done] = service::infra::makeWorkerCompletion<void>(context.worker());
-    const auto posted = context.worker_state<ruvia::web_worker_ref>().post(
-        [complete = std::move(complete), key = service::message::live::sessionKey(sessionId)](ruvia::web_worker_context& worker) mutable -> ruvia::task<void> {
-            try {
-                (void)co_await ruvia::redis(worker).with_options({ .timeout_ = std::chrono::seconds(1) }).del(key);
-            } catch (const std::exception& error) {
-                LOG_WARN << "Live session deletion failed; awaiting expiry: " << error.what();
-            }
-            (void)complete.complete();
+    ~Binding() override {
+        if (slot) {
+            const std::lock_guard lock(directory.mutex_);
+            directory.routes_.erase(*slot);
         }
-    );
-    if (!posted.accepted()) {
-        LOG_WARN << "Worker rejected live session deletion; awaiting expiry";
-        co_return;
     }
-    const auto result = co_await done.wait({ .timeout_ = std::chrono::seconds(2) });
-    if (!result.has_value()) {
-        LOG_WARN << "Live session deletion did not complete before disconnect";
+};
+
+std::shared_ptr<common::LiveSessionPort::Registration> Directory::open(
+    ruvia::worker_ref owner,
+    common::LiveSessionRef session,
+    common::LiveSessionPort::AcceptScope accept
+) {
+    auto binding = std::make_shared<Binding>(*this, session, std::move(accept));
+    const std::lock_guard lock(mutex_);
+    const auto [slot, inserted] = routes_.try_emplace(std::string(session.id), Route{ std::move(owner), binding });
+    if (!inserted) {
+        throw std::logic_error("duplicate live session id");
     }
+    binding->slot = slot;
+    return binding;
 }
 
-} // namespace
+ruvia::task<bool> Directory::publishScope(ruvia::worker_ref caller, common::LiveSessionRef session, std::string scope, ruvia::stop_token stop) {
+    // Pin the address and issue order before the cold call can be delayed. The
+    // weak registration is the connection generation, even if an id is reused.
+    Route route;
+    {
+        const std::lock_guard lock(mutex_);
+        if (const auto found = routes_.find(session.id); found != routes_.end()) {
+            ++found->second.version;
+            route = found->second;
+        }
+    }
+    return deliver(std::move(caller), std::move(route), std::string(session.userId), std::string(session.endpoint), std::move(scope), std::move(stop));
+}
 
-service::common::LiveSessionPort port() noexcept {
+ruvia::task<bool> Directory::deliver(
+    ruvia::worker_ref caller,
+    Route route,
+    std::string userId,
+    std::string endpoint,
+    std::string scope,
+    ruvia::stop_token stop
+) {
+    if (route.binding.expired() || stop.stop_requested()) {
+        co_return false;
+    }
+    auto apply = [target = std::move(route.binding), version = route.version, userId = std::move(userId), endpoint = std::move(endpoint), scope = std::move(scope)]() mutable {
+        const auto binding = target.lock();
+        if (!binding || binding->userId != userId || binding->endpoint != endpoint || version <= binding->applied) {
+            return false;
+        }
+        binding->applied = version;
+        return binding->accept(std::move(scope));
+    };
+    if (route.owner.is_current()) {
+        co_return apply();
+    }
+    co_return co_await ruvia::call_on(std::move(caller), std::move(route.owner), std::move(apply), { .timeout_ = std::chrono::seconds(2), .stop_token_ = std::move(stop) });
+}
+
+common::LiveSessionPort port() noexcept {
     return {
-        .initialize = &initialize,
-        .loadScope = &loadScope,
-        .renew = &renew,
-        .close = &close,
-        .publishScope = &publishScope,
+        .open = [](ruvia::context& context, common::LiveSessionRef session, common::LiveSessionPort::AcceptScope accept) {
+            return context.worker_state<std::shared_ptr<Directory>>()->open(context.worker(), session, std::move(accept));
+        },
+        .publishScope = [](ruvia::context& context, common::LiveSessionRef session, std::string scope) {
+            return context.worker_state<std::shared_ptr<Directory>>()->publishScope(context.worker(), session, std::move(scope), context.stop_token());
+        },
     };
 }
 

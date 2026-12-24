@@ -1,7 +1,8 @@
 #include "service/features/collector/tcp/tcp.transport.h"
 
-#include <bit>
-#include <functional>
+#include <algorithm>
+#include <limits>
+#include <mutex>
 
 #include "service/common/messaging/envelope.h"
 #include "service/infra/logging/log.h"
@@ -14,11 +15,36 @@ constexpr std::size_t kMaxTcpConnections = 4096;
 
 } // namespace
 
+bool TcpTargetClaims::claim(const std::string& link, const std::string& target) {
+    std::lock_guard lock(mutex_);
+    return active_[link].insert(target).second;
+}
+
+void TcpTargetClaims::release(const std::string& link, const std::string& target) {
+    std::lock_guard lock(mutex_);
+    const auto entry = active_.find(link);
+    entry->second.erase(target);
+    if (entry->second.empty()) {
+        active_.erase(entry);
+    }
+}
+
 auto TcpTransport::reload(const RuntimeSnapshot& snapshot) -> void {
     stopTransports();
     stopped_ = false;
+    // 初始化可能串行进行。只限制每个参与方首批认领的数量，不预分配任何目标或迁移已有连接。
+    auto allowance = std::numeric_limits<std::size_t>::max();
+    if (targets_.participants_ > 1) {
+        std::size_t count{};
+        for (const auto& link : snapshot.links) {
+            if (link.mode == "TCP Client" && link.status == "enabled") {
+                count += static_cast<std::size_t>(std::ranges::count(link.targets, "enabled", &LinkTargetDefinition::status));
+            }
+        }
+        allowance = (count + targets_.participants_ - 1) / targets_.participants_;
+    }
     for (const auto& link : snapshot.links) {
-        startDefinition(link);
+        allowance -= startDefinition(link, allowance);
     }
 }
 
@@ -156,7 +182,7 @@ auto TcpTransport::startServer(const LinkDefinition& link, LinkRuntime& runtime)
         // Windows has no SO_REUSEPORT equivalent. Every worker still attempts to
         // own its listener, and workers that cannot bind report the platform limit
         // instead of silently becoming idle.
-        if (workerCount_ > 1 && error.code() == asio::error::address_in_use) {
+        if (targets_.participants_ > 1 && error.code() == asio::error::address_in_use) {
             reason = "listener_port_reuse_unavailable";
         }
 #endif
@@ -166,13 +192,7 @@ auto TcpTransport::startServer(const LinkDefinition& link, LinkRuntime& runtime)
     }
 }
 
-// 目标是主动连接的最小单位，同一网关下的设备共用一个 socket。
-bool TcpTransport::ownsTarget(std::string_view link, const LinkTargetDefinition& target) const noexcept {
-    const std::hash<std::string_view> hash;
-    return target.status == "enabled" && (workerCount_ == 1 || (hash(link) ^ std::rotl(hash(target.id), 1)) % workerCount_ == workerIndex_);
-}
-
-auto TcpTransport::startDefinition(const LinkDefinition& link) -> void {
+std::size_t TcpTransport::startDefinition(const LinkDefinition& link, std::size_t allowance) {
     auto& runtime = links_.try_emplace(link.id).first->second;
     runtime.protocol = link.protocol;
     runtime.client = link.mode == "TCP Client";
@@ -182,7 +202,10 @@ auto TcpTransport::startDefinition(const LinkDefinition& link) -> void {
         startServer(link, runtime);
     } else if (runtime.client) {
         for (const auto& target : link.targets) {
-            if (ownsTarget(link.id, target)) {
+            if (runtime.clients.size() == allowance) {
+                break;
+            }
+            if (target.status == "enabled") {
                 startClient(link, runtime, target);
             }
         }
@@ -192,21 +215,23 @@ auto TcpTransport::startDefinition(const LinkDefinition& link) -> void {
     } else {
         publish(link.id, "error", "unsupported_link_mode", "不支持的链路模式");
     }
+    return runtime.clients.size();
 }
 
 void TcpTransport::startClient(const LinkDefinition& link, LinkRuntime& runtime, const LinkTargetDefinition& target) {
-    const auto [entry, inserted] = runtime.clients.try_emplace(target.id);
-    if (inserted) {
-        entry->second = std::make_shared<ClientTarget>(*this, link, target);
-        entry->second->connect();
+    if (!targets_.claim(link.id, target.id)) {
+        return;
     }
+    auto& client = runtime.clients[target.id];
+    client = std::make_shared<ClientTarget>(*this, link, target);
+    client->connect();
 }
 
 void TcpTransport::reconcileClientTargets(const LinkDefinition& link, LinkRuntime& runtime, const std::set<ClientTargetKey>& restartClientTargets) {
     std::map<std::string_view, const LinkTargetDefinition*, std::less<>> desired;
     if (link.status == "enabled") {
         for (const auto& target : link.targets) {
-            if (ownsTarget(link.id, target)) {
+            if (target.status == "enabled") {
                 desired.emplace(target.id, &target);
             }
         }
@@ -216,8 +241,7 @@ void TcpTransport::reconcileClientTargets(const LinkDefinition& link, LinkRuntim
         const auto& client = current->second;
         const auto target = desired.find(current->first);
         if (target == desired.end() || restartClientTargets.contains({ link.id, current->first }) ||
-            target->second->ip != client->target.ip || target->second->port != client->target.port ||
-            target->second->mqttConfig != client->target.mqttConfig) {
+            !sameEndpoint(*target->second, client->target)) {
             client->stop();
             current = runtime.clients.erase(current);
             continue;

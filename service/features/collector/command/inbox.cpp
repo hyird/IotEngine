@@ -1,6 +1,7 @@
 #include "service/features/collector/command/inbox.h"
 
 #include <algorithm>
+#include <ranges>
 #include <utility>
 
 namespace service::collector {
@@ -15,7 +16,7 @@ std::size_t footprint(const message::CommandResult& result) noexcept {
 }
 
 std::size_t footprint(const message::ProtocolTask& task) noexcept {
-    auto bytes = sizeof(task) + task.messageId.size() + task.causationId.size() + task.protocol.size() + task.transport.size() + task.kind.size() + task.linkId.size() + task.deviceId.size() + task.deviceCode.size() + task.connectionId.size() + task.payload.size() + task.readbackPayload.size() + task.expectedReadbackData.size() + task.expectedValue.size() + task.mqttMessageId.size();
+    auto bytes = sizeof(task) + task.messageId.size() + task.causationId.size() + task.protocol.size() + task.transport.size() + task.kind.size() + task.linkId.size() + task.deviceId.size() + task.deviceCode.size() + task.connectionId.size() + task.executionVersion.size() + task.payload.size() + task.readbackPayload.size() + task.expectedReadbackData.size() + task.expectedValue.size() + task.mqttMessageId.size();
     for (const auto& element : task.elements) {
         bytes += sizeof(element) + element.first.size() + element.second.size();
     }
@@ -44,16 +45,16 @@ void Commands::bind(std::size_t index, ruvia::worker_ref worker, std::weak_ptr<i
 }
 
 void Commands::unbind(std::size_t index) {
-    Target retired;
+    std::array<std::deque<message::ProtocolTask>, 2> retired;
     {
         const std::lock_guard lock(mutex_);
         auto& target = targets_.at(index);
         target.receiver = {};
-        retired.queues.swap(target.queues);
+        retired.swap(target.queues);
     }
-    for (auto& queue : retired.queues) {
+    for (auto& queue : retired) {
         for (auto& task : queue) {
-            complete(std::move(task), false, "engine_device_offline");
+            complete(index, std::move(task), false, "engine_device_offline");
         }
     }
 }
@@ -100,51 +101,93 @@ std::vector<message::ProtocolTask> Commands::take(std::size_t index, bool high, 
     return tasks;
 }
 
-void Commands::complete(message::ProtocolTask&& task, bool success, std::string_view reason) {
-    bool first;
-    message::CommandResult result{ .commandId = std::move(task.messageId), .deviceId = std::move(task.deviceId), .success = success, .reason = std::string(reason) };
+void Commands::complete(std::size_t index, message::ProtocolTask&& task, bool success, std::string_view reason) {
+    auto& state = local(index);
+    const auto& result = state.pending_.emplace_back(message::CommandResult{ .commandId = std::move(task.messageId), .deviceId = std::move(task.deviceId), .success = success, .reason = std::string(reason) });
     {
         const std::lock_guard lock(mutex_);
-        first = results_.empty();
-        results_.push_back(std::move(result));
-        bytes_ = bytes_ - task.reservedBytes + footprint(results_.back());
+        bytes_ = bytes_ - task.reservedBytes + footprint(result);
     }
-    if (first) {
-        dispatch.signal.request();
+    state.receipts.notify();
+}
+
+std::shared_ptr<infra::WakeLatch> Commands::Signal::listen(const ruvia::worker_ref& worker) {
+    auto wake = std::make_shared<infra::WakeLatch>(worker);
+    wake_ = wake;
+    if (std::exchange(pending_, false)) {
+        wake->notify();
+    }
+    return wake;
+}
+
+void Commands::Signal::notify() {
+    if (auto wake = wake_.lock()) {
+        wake->notify();
+    } else {
+        pending_ = true;
     }
 }
 
-void Commands::notifyDispatch() {
-    {
-        const std::lock_guard lock(mutex_);
-        if (std::exchange(requested_, true)) {
-            return;
-        }
-    }
-    dispatch.signal.request();
-}
-
-bool Commands::takeDispatchRequest() {
+bool Commands::recover() {
     const std::lock_guard lock(mutex_);
-    return std::exchange(requested_, false);
+    return std::exchange(recover_, false);
 }
 
-std::vector<message::CommandResult> Commands::takeResults() {
+void Commands::Local::recheck(Verification verification) {
+    uncertain.emplace(std::chrono::steady_clock::now(), std::move(verification));
+    verify.notify();
+}
+
+std::optional<Commands::Time> Commands::Local::nextRetry() const {
+    if (retry_.empty()) {
+        return std::nullopt;
+    }
+    return std::ranges::min_element(retry_, {}, &decltype(retry_)::value_type::second)->second;
+}
+
+std::vector<message::CommandResult> Commands::Local::takeResults(Time now) {
+    // 首次按到达顺序合批。失败后一次只取一个到期设备，隔离其事务；
+    // 同设备新回执留在旧回执之后，其他设备不必等它的退避。
+    auto due = std::ranges::min_element(retry_, {}, &decltype(retry_)::value_type::second);
+    const bool retryDue = due != retry_.end() && due->second <= now;
+    // 多个设备的慢事务可能轮番超过退避时间；重试之间准许另一批新回执先行。
+    const bool isolated = retryDue && (!preferFresh_ || std::ranges::none_of(pending_, [&](const auto& result) {
+                              return !retry_.contains(result.deviceId);
+                          }));
+    preferFresh_ = isolated;
     std::vector<message::CommandResult> results;
-    const std::lock_guard lock(mutex_);
-    const auto count = std::min<std::size_t>(256, results_.size());
-    results.reserve(count);
-    std::size_t bytes = 0;
-    while (results.size() < count) {
-        const auto& result = results_.front();
-        bytes += footprint(result);
+    const auto count = std::min<std::size_t>(256, pending_.size());
+    std::size_t bytes{};
+    for (auto it = pending_.begin(); it != pending_.end() && results.size() < count;) {
+        if (isolated ? it->deviceId != due->first : retry_.contains(it->deviceId)) {
+            ++it;
+            continue;
+        }
+        bytes += footprint(*it);
         if (!results.empty() && bytes > kBatchBytes) {
             break;
         }
-        results.push_back(std::move(results_.front()));
-        results_.pop_front();
+        if (results.empty() && !isolated) {
+            results.reserve(count);
+        }
+        results.push_back(std::move(*it));
+        it = pending_.erase(it);
+    }
+    if (isolated) {
+        retry_.erase(due);
     }
     return results;
+}
+
+void Commands::Local::retry(std::vector<message::CommandResult>&& results, Time now) {
+    const bool mixed = std::ranges::any_of(results, [&](const auto& result) {
+        return result.deviceId != results.front().deviceId;
+    });
+    const auto deadline = mixed ? now : now + std::chrono::milliseconds(250);
+    for (auto& result : std::views::reverse(results)) {
+        retry_.try_emplace(result.deviceId, deadline);
+        pending_.push_front(std::move(result));
+    }
 }
 
 void Commands::settled(std::span<const message::CommandResult> results) {
@@ -152,16 +195,9 @@ void Commands::settled(std::span<const message::CommandResult> results) {
     for (const auto& result : results) {
         bytes += footprint(result);
     }
-    bool more;
-    {
-        const std::lock_guard lock(mutex_);
-        reserved_ -= results.size();
-        bytes_ -= bytes;
-        more = !results_.empty();
-    }
-    if (more) {
-        dispatch.signal.request();
-    }
+    const std::lock_guard lock(mutex_);
+    reserved_ -= results.size();
+    bytes_ -= bytes;
 }
 
 } // namespace service::collector

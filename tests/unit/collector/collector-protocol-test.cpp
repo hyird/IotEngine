@@ -55,6 +55,8 @@
 #include "service/features/collector/ingress/ingress.runtime.h"
 #include "service/features/collector/mc/mc.protocol.h"
 #include "service/features/collector/modbus/modbus.protocol.h"
+#include "service/features/collector/mqtt/mqtt.entity.h"
+#include "service/features/collector/mqtt/mqtt.protocol.h"
 #include "service/features/collector/packet/packet.processor.h"
 #include "service/features/collector/s7/s7.protocol.h"
 #include "service/features/collector/scheduling/scheduling.protocol.h"
@@ -2259,6 +2261,7 @@ void testConnectionGenerations() {
     connections.opened(info);
     require(connections.activate(info), "reopened socket could not start its session");
     require(connections.advance("conn", 12) == 11, "session refresh lost the retiring generation");
+    connections.opened(info);
     require(!connections.activate(info), "stale open replaced refreshed epoch");
     connections.retire("conn", 11);
     require(connections.session("conn") == 12 && connections.live("conn", 12) && !connections.live("conn", 11), "stale disconnect retired a refreshed session");
@@ -2358,7 +2361,7 @@ class SessionFixture final {
   public:
     SessionFixture(const ruvia::redis_executor& redis, ruvia::event_loop_ref loop)
         : worker_(loop.worker()), closed(worker_), scheduler(loop), wake(worker_),
-          tcp_(uuid_, ruvia::asio_context(loop), scheduler.borrowTcpDeadlines(), 0, 1, [this](auto info) {
+          tcp_(uuid_, ruvia::asio_context(loop), scheduler.borrowTcpDeadlines(), 0, directory_.targets, [this](auto info) {
               sessions_->connected(std::move(info));
           },
                [this](auto packet) {
@@ -2374,10 +2377,48 @@ class SessionFixture final {
         directory_.registerWorker(0, worker_, [this](std::string_view id) {
             tcp_.close(id);
         });
-        sessions_.emplace(redis, buffer, uuid_, identity_, directory_, commands_, worker_, scheduler, tcp_);
+        commands_.bind(0, worker_, {});
+        sessions_.emplace(redis, buffer, uuid_, identity_, directory_, commands_, snapshots, worker_, scheduler, tcp_);
     }
 
-    void start(collector::RuntimeSnapshot snapshot) { sessions_->initialize(collector::makeRuntimeSnapshot(std::move(snapshot))); }
+    void start(collector::RuntimeSnapshot snapshot) {
+        snapshots.publish(std::move(snapshot));
+        sessions_->initialize(snapshots.current());
+    }
+
+    ruvia::task<void> dispatch(const collector::DeviceDefinition& device) {
+        const auto route = directory_.port().route(device.id);
+        require(route.has_value(), "device did not establish a command route");
+        service::message::ProtocolTask task{
+            .messageId = service::infra::nextUuidV7(uuid_),
+            .protocol = device.protocol,
+            .kind = "command",
+            .linkId = device.linkId,
+            .deviceId = device.id,
+            .deviceCode = device.code,
+            .connectionId = route->connectionId,
+            .executionVersion = collector::executionVersion(device),
+            .elements = { { device.elements.front().id, "1" } },
+            .createdAtMs = service::message::utcNowMilliseconds(),
+            .sessionEpoch = route->sessionEpoch
+        };
+        require(commands_.enqueue(0, true, std::move(task), 1).empty(), "command was not admitted into the owner inbox");
+        auto tasks = commands_.take(0, true, 1);
+        ruvia::task_group batch(worker_);
+        batch.spawn(sessions_->dispatch(std::move(tasks.front()), true));
+        co_await batch.join();
+    }
+
+    ruvia::task<void> waitForResult() {
+        auto wakeResult = commands_.local(0).receipts.listen(worker_);
+        (void)co_await wakeResult->wait({ .timeout_ = std::chrono::seconds(2) });
+    }
+
+    std::vector<service::message::CommandResult> results() {
+        auto completed = commands_.local(0).takeResults(std::chrono::steady_clock::now());
+        commands_.settled(completed);
+        return completed;
+    }
 
     ruvia::task<void> waitForSamples(std::size_t count) {
         buffer.demand(count);
@@ -2391,6 +2432,7 @@ class SessionFixture final {
         tcp_.stop();
         sessions_->stop();
         co_await sessions_->join();
+        commands_.unbind(0);
         directory_.unregisterWorker(0);
         buffer.close();
         scheduler.stop();
@@ -2406,6 +2448,7 @@ class SessionFixture final {
     collector::DeadlineScheduler scheduler;
     service::infra::WakeLatch wake;
     service::telemetry::Buffer buffer;
+    collector::SnapshotStore snapshots{ 1 };
 
   private:
     collector::Directory directory_{ 1 };
@@ -2431,7 +2474,7 @@ ruvia::task<void> verifyPollAdvance(const ruvia::redis_executor& redis, ruvia::e
     for (auto& device : snapshot.devices) {
         device.targetId = link.targets.front().id;
         device.readInterval = 60;
-        device.elements.push_back({ .id = "point", .dataType = "UINT16", .registerType = "HOLDING_REGISTER", .quantity = 1 });
+        device.elements.push_back({ .id = "point", .dataType = "UINT16", .registerType = "HOLDING_REGISTER", .quantity = 1, .writable = true });
     }
     SessionFixture fixture(redis, loop);
     auto events = redis.subscription();
@@ -2463,11 +2506,21 @@ ruvia::task<void> verifyPollAdvance(const ruvia::redis_executor& redis, ruvia::e
             break;
         }
         units.push_back(request[6]);
+        if (units.size() == 2) {
+            // 写任务已通过路由校验并由 Modbus 编码，尚在等待第二个轮询响应。
+            auto next = *fixture.snapshots.current();
+            co_await fixture.dispatch(next.devices.front());
+            require(fixture.results().empty(), "Modbus command did not queue behind the active poll");
+            ++next.devices.front().elements.front().address;
+            fixture.snapshots.publish(std::move(next));
+        }
         const auto response = modbusReadResponseForRequest(request, true);
         asio::async_write(peer, asio::buffer(response), completed);
         co_await ready.wait();
     }
     co_await fixture.waitForSamples(2);
+    co_await fixture.waitForResult();
+    const auto rejected = fixture.results();
     const auto samples = fixture.buffer.take(10);
     fixture.buffer.release();
     fixture.scheduler.cancel(timeout);
@@ -2476,6 +2529,11 @@ ruvia::task<void> verifyPollAdvance(const ruvia::redis_executor& redis, ruvia::e
     require(!expired && !ioError && units == std::vector<int>{ 1, 2 }, "Modbus waited for a commit before the next poll");
     require(samples.size() == 2 && samples[0].sample.deviceId.ends_with('a') && samples[1].sample.deviceId.ends_with('b') && !samples[0].awaited() && !samples[1].awaited(), "polls did not reach their owner in order or wait for a receipt");
     require(closeReason.empty(), "a stalled owner closed a polling connection");
+    require(rejected.size() == 1 && !rejected.front().success && rejected.front().reason == "stale_session_epoch", "encoded Modbus command escaped a newer address configuration");
+    std::array<std::uint8_t, 1> unexpected{};
+    std::error_code eof;
+    const auto bytes = peer.read_some(asio::buffer(unexpected), eof);
+    require(bytes == 0 && eof == asio::error::eof, "stale command wrote a physical register");
     // 未开启调试的链路不产生调试消息。
     (void)co_await redis.publish(debugChannel, "barrier");
     co_await expectPubSub(events, debugChannel, "barrier");
@@ -2569,9 +2627,89 @@ ruvia::task<void> verifyCommitAcknowledgement(const ruvia::redis_executor& redis
     require(rejectedSamples == 1 && closeReason == "publication_rejected", "a rejected report did not close its connection for retransmission");
 }
 
+// 通过真实的订阅和上报建立路由，再使本连接失去日志所有权。写检查点失败不得中断 dispatch 批次。
+ruvia::task<void> verifyCheckpointFailure(const ruvia::redis_executor& redis, ruvia::event_loop_ref loop) {
+    using namespace std::chrono_literals;
+    auto& io = ruvia::asio_context(loop);
+    asio::ip::tcp::acceptor server(io, { asio::ip::address_v4::loopback(), 0 });
+    asio::ip::tcp::socket peer(io);
+    collector::RuntimeSnapshot source;
+    auto& link = source.links.emplace_back();
+    link.id = "checkpoint-link";
+    link.mode = "TCP Client";
+    link.protocol = "MQTT";
+    link.status = "enabled";
+    link.targets.push_back({ .id = "broker", .ip = "127.0.0.1", .port = server.local_endpoint().port(), .status = "enabled", .mqttConfig = R"({"clientId":"checkpoint-test","keepAliveSeconds":60})" });
+    source.devices.push_back({ .calculationConfig = R"({"identityProperty":"serial","topic":"devices/0","commandTopic":"commands/0","qos":2,"points":[{"id":"value","name":"Value","field":"value","dataType":"DOUBLE","writable":true}]})", .parameters = R"({"serial":"0"})", .id = "00000000-0000-7000-8000-00000000000d", .code = "0", .linkId = link.id, .linkMode = link.mode, .targetId = "broker", .protocol = "MQTT", .elements = { { .id = "value", .name = "Value", .dataType = "DOUBLE", .mqttField = "value", .writable = true } } });
+    SessionFixture fixture(redis, loop);
+    ruvia::worker_signal ready(loop.worker());
+    const auto timeout = fixture.scheduler.scheduleAfter(3s, [&] {
+        std::error_code ignored;
+        server.close(ignored);
+        peer.close(ignored);
+    });
+    std::error_code ioError;
+    const auto completed = [&](std::error_code error, std::size_t = 0) {
+        ioError = error;
+        ready.notify();
+    };
+    const auto readFrame = [&](std::uint8_t expected) -> ruvia::task<std::vector<std::uint8_t>> {
+        std::array<std::uint8_t, 2> header{};
+        asio::async_read(peer, asio::buffer(header), completed);
+        co_await ready.wait();
+        require(!ioError && header[0] == expected && header[1] >= 2 && header[1] < 128, "unexpected MQTT handshake header");
+        std::vector<std::uint8_t> body(header[1]);
+        asio::async_read(peer, asio::buffer(body), completed);
+        co_await ready.wait();
+        require(!ioError, "truncated MQTT handshake");
+        co_return body;
+    };
+    server.async_accept(peer, completed);
+    fixture.start(std::move(source));
+    std::exception_ptr failure;
+    try {
+        co_await ready.wait();
+        require(!ioError, "MQTT client did not connect");
+        (void)co_await readFrame(0x10);
+        const std::array<std::uint8_t, 4> connack{ 0x20, 2, 0, 0 };
+        asio::write(peer, asio::buffer(connack));
+        const auto subscribe = co_await readFrame(0x82);
+        const std::array<std::uint8_t, 5> suback{ 0x90, 3, subscribe[0], subscribe[1], 2 };
+        asio::write(peer, asio::buffer(suback));
+        const std::string report = R"(devices/0{"value":8})";
+        const std::array<std::uint8_t, 4> header{ 0x30, static_cast<std::uint8_t>(2 + report.size()), 0, 9 };
+        asio::write(peer, std::array<asio::const_buffer, 2>{ asio::buffer(header), asio::buffer(report) });
+        co_await fixture.waitForSamples(1);
+        const auto samples = fixture.buffer.take(1);
+        fixture.buffer.release();
+        require(samples.size() == 1, "MQTT report was not collected");
+        const auto snapshot = fixture.snapshots.current();
+        const auto& device = snapshot->devices.front();
+        const collector::mqtt::Session identity(snapshot->links.front(), samples.front().sample.connectionId, device.targetId, snapshot, { &device });
+        const auto key = collector::mqtt::sessionKey(identity.identity().brokerIdentity);
+        (void)co_await redisCommand(redis, { "HSET", key, "connection", "another-connection" });
+        co_await fixture.dispatch(device);
+        const auto results = fixture.results();
+        require(fixture.closeReason == "mqtt_checkpoint_failed" && results.size() == 1 && !results.front().success && service::command::ResultProjector::collectorState(false, results.front().reason) == "UNKNOWN", "failed MQTT checkpoint did not close and settle just the affected command as uncertain");
+        std::array<std::uint8_t, 1> unexpected{};
+        asio::async_read(peer, asio::buffer(unexpected), completed);
+        co_await ready.wait();
+        require(ioError == asio::error::eof, "MQTT command reached the broker without a checkpoint");
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    fixture.scheduler.cancel(timeout);
+    co_await fixture.stop();
+    if (failure) {
+        std::rethrow_exception(failure);
+    }
+    require(fixture.results().empty(), "disconnect settled a failed MQTT command twice");
+}
+
 void testCollectorRuntime() {
     runRedisTest([](const ruvia::redis_executor& redis, ruvia::event_loop_ref loop) -> ruvia::task<void> {
         co_await verifyConnectionLanes(loop);
+        co_await verifyCheckpointFailure(redis, loop);
         co_await verifyPollAdvance(redis, loop);
         co_await verifyCommitAcknowledgement(redis, loop);
         const auto worker = loop.worker();
@@ -2668,7 +2806,8 @@ void testCollectorRuntime() {
             require(current && current->sessionEpoch == 13, "replacement route registered a stale epoch");
             collector::RouteRegistry replacement(directory, identity, connections);
             (void)connections.advance(info.connectionId, 14);
-            require(replacement.bind(action, 14), "replacement session could not claim its route");
+            require(!routes.current(action.deviceId, info.connectionId, 13) && !replacement.current(action.deviceId, info.connectionId, 14), "socket and route from different generations admitted a command");
+            require(replacement.bind(action, 14) && replacement.current(action.deviceId, info.connectionId, 14), "replacement session could not claim its route");
             routes.disconnect(info.connectionId, info.sessionEpoch);
             const auto after = port.route(action.deviceId);
             require(!routes.index().bindings(info.connectionId, info.sessionEpoch) && after && after->sessionEpoch == 14, "late disconnect erased the replacement route");
@@ -2820,13 +2959,15 @@ void testRuntimeClientAssignment() {
     std::set<std::string> owners;
     std::size_t retained = 0;
     service::common::UuidV7State uuid;
-    for (std::size_t i = 0; i < 4; ++i) {
+    collector::TcpTargetClaims claims(4);
+    std::array<std::optional<collector::TcpTransport>, 4> workers;
+    for (const auto i : { 2U, 3U, 0U, 1U }) {
         const auto local = store.subscribe(i, {}, {});
         require(local == reduced && local->findDevice("passive"), "passive device not available on accepting Worker");
-        collector::TcpTransport tcp(uuid, fixture.io, fixture.scheduler.borrowTcpDeadlines(), i, 4, {}, {}, {}, {});
+        auto& tcp = workers[i].emplace(uuid, fixture.io, fixture.scheduler.borrowTcpDeadlines(), i, claims, collector::TcpTransport::ConnectedHandler{}, collector::TcpTransport::PacketHandler{}, collector::TcpTransport::DisconnectedHandler{}, collector::TcpTransport::StateHandler{});
         tcp.reload(*previous);
         const auto before = tcp.linkState("client");
-        require(before.has_value(), "active link missing");
+        require(before && !before->targets.empty(), "startup left all active targets on the first Worker");
         for (const auto& target : before->targets) {
             require(owners.insert(target.id).second, "multiple Workers opened the same gateway");
             std::vector<std::string> devices;
@@ -2836,17 +2977,23 @@ void testRuntimeClientAssignment() {
             });
             require(devices == std::vector<std::string>{ target.id + "-b", target.id + "-a" }, "a gateway's devices were split or reordered");
         }
-        tcp.reconcile(*local, plan);
+    }
+    for (const auto i : { 1U, 0U, 3U, 2U }) {
+        auto& tcp = *workers[i];
+        tcp.reconcile(*reduced, plan);
         const auto after = tcp.linkState("client");
         require(after && std::ranges::all_of(after->targets, [](const auto& t) {
                     return t.id == "0";
                 }),
                 "reload retained a removed target");
         retained += after->targets.size();
-        tcp.stop();
         store.unsubscribe(i);
     }
     require(owners.size() == 64 && retained == 1, "gateway initiators missing or duplicated after reload");
+    require(workers[2]->linkState("client")->targets.size() == 1, "reload moved a retained claim away from its original owner");
+    for (auto& worker : workers) {
+        worker->stop();
+    }
     endpoint.close();
     fixture.stop();
 }
@@ -3232,8 +3379,11 @@ void testRuntimeReconcile() {
           .registerType = "HOLDING_REGISTER",
           .quantity = 1 }
     );
+    pollingPrevious.devices.front().calculationConfig = R"({"registers":[{"id":"holding-0"}],"derivedPoints":[{"id":"out","kind":"expression","valueType":"number","expression":"p * 2","inputs":[{"alias":"p","pointId":"holding-0"}]}]})";
     auto pollingUpdate = pollingPrevious;
     pollingUpdate.devices.front().readInterval = 10;
+    pollingUpdate.devices.front().elements.front().address = 42;
+    pollingUpdate.devices.front().calculationConfig = R"({"registers":[{"id":"holding-0"}],"derivedPoints":[{"id":"out","kind":"expression","valueType":"number","expression":"p * 3","inputs":[{"alias":"p","pointId":"holding-0"}]}]})";
     const auto pollingPlan =
         collector::ProtocolEngine(sessionFactories()).planReconcile(pollingPrevious, pollingUpdate);
 
@@ -3242,7 +3392,40 @@ void testRuntimeReconcile() {
     const auto initialActions =
         refreshEngine.connected({ .connectionId = "refreshed-connection", .linkId = "client-link", .remoteAddress = "127.0.0.1:15001", .targetId = "target-a", .sessionEpoch = 2 });
     require(has(initialActions, collector::ProtocolActionKind::BindDevice) && has(initialActions, collector::ProtocolActionKind::Send), "initial Modbus client session was not active");
+    const auto oldSnapshot = refreshEngine.snapshot();
+    const auto& oldDevice = oldSnapshot->devices.front();
+    service::message::ProtocolTask task{
+        .protocol = oldDevice.protocol,
+        .linkId = oldDevice.linkId,
+        .deviceId = oldDevice.id,
+        .deviceCode = oldDevice.code,
+        .connectionId = "refreshed-connection",
+        .executionVersion = collector::executionVersion(oldDevice)
+    };
+    auto modified = pollingPrevious;
+    modified.devices.front().debugEnabled = true;
+    require(refreshEngine.matchesExecution(task, *collector::makeRuntimeSnapshot(modified)), "debug toggles invalidated an unchanged command");
+    modified.links.front().targets.front().port++;
+    require(!refreshEngine.matchesExecution(task, *collector::makeRuntimeSnapshot(modified)), "command crossed a broker or gateway endpoint replacement");
+    modified = pollingPrevious;
+    modified.devices.front().elements.front().address++;
+    require(!refreshEngine.matchesExecution(task, *collector::makeRuntimeSnapshot(modified)), "command retained an old register address");
     refreshEngine.reloadRetainingSessions(pollingUpdate);
+    require(!refreshEngine.matchesExecution(task, *refreshEngine.snapshot()), "old command was admitted after snapshot publication");
+    task.executionVersion = collector::executionVersion(pollingUpdate.devices.front());
+    require(!refreshEngine.matchesExecution(task, *refreshEngine.snapshot()), "new command was encoded by the retiring protocol session");
+    const auto decode = [&](collector::ProtocolEngine& decoder, const collector::ProtocolAction& send) {
+        const auto response = modbusReadResponseForRequest(send.bytes, true);
+        auto decoded = decoder.consume({ .messageId = "reply", .linkId = oldDevice.linkId, .connectionId = task.connectionId, .payload = response });
+        return first(decoded, collector::ProtocolActionKind::PublishParsed).parsed.plan;
+    };
+    // 另一路先排空旧响应；原连接保留在途轮询，检查其刷新不得复用事务 ID。
+    collector::ProtocolEngine draining(sessionFactories());
+    draining.reload(oldSnapshot);
+    const auto pendingPoll = draining.connected({ .connectionId = task.connectionId, .linkId = oldDevice.linkId, .targetId = oldDevice.targetId, .sessionEpoch = 2 });
+    draining.reloadRetainingSessions(refreshEngine.snapshot());
+    const auto originalPlan = decode(draining, first(pendingPoll, collector::ProtocolActionKind::Send));
+    require(originalPlan && originalPlan == oldSnapshot->plans.at(oldDevice.id), "retiring decoder attached a different generation's calculation plan");
     require(pollingPlan.refreshClientSessions.contains({ "client-link", "target-a" }), "changed Modbus target was not selected for refresh");
     const auto refresh = refreshEngine.refreshClientSession("refreshed-connection");
     require(refresh && refresh->connectionId == "refreshed-connection", "changed Modbus target did not rebuild its protocol session");
@@ -3251,6 +3434,9 @@ void testRuntimeReconcile() {
     const auto& refreshedSend = first(refresh->startedActions, collector::ProtocolActionKind::Send);
     require(initialSend.bytes.size() >= 2 && refreshedSend.bytes.size() >= 2 && (initialSend.bytes[0] != refreshedSend.bytes[0] || initialSend.bytes[1] != refreshedSend.bytes[1]), "refreshed Modbus TCP session reused an in-flight transaction id");
     require(refreshEngine.contains("refreshed-connection"), "protocol session refresh discarded the live TCP connection identity");
+    require(refreshEngine.matchesExecution(task, *refreshEngine.snapshot()), "new configuration was not admitted after refresh");
+    const auto updatedPlan = decode(refreshEngine, refreshedSend);
+    require(updatedPlan && updatedPlan != originalPlan && updatedPlan == refreshEngine.snapshot()->plans.at(oldDevice.id), "refreshed decoder retained a previous calculation plan");
 }
 
 void testPollStagger() {
@@ -3377,10 +3563,11 @@ void testTcpServerListenersAreWorkerLocal() {
     const auto noDisconnect = [](std::string, std::string) {
     };
 
+    collector::TcpTargetClaims claims(2);
     service::common::UuidV7State firstWorkerUuids;
-    collector::TcpTransport firstWorker(firstWorkerUuids, io, fixture.scheduler.borrowTcpDeadlines(), 0, 2, onConnection0, noPacket, noDisconnect, {});
+    collector::TcpTransport firstWorker(firstWorkerUuids, io, fixture.scheduler.borrowTcpDeadlines(), 0, claims, onConnection0, noPacket, noDisconnect, {});
     service::common::UuidV7State secondWorkerUuids;
-    collector::TcpTransport secondWorker(secondWorkerUuids, io, fixture.scheduler.borrowTcpDeadlines(), 1, 2, onConnection1, noPacket, noDisconnect, {});
+    collector::TcpTransport secondWorker(secondWorkerUuids, io, fixture.scheduler.borrowTcpDeadlines(), 1, claims, onConnection1, noPacket, noDisconnect, {});
     firstWorker.reload(snapshot);
     secondWorker.reload(snapshot);
 
@@ -3442,7 +3629,8 @@ void testTcpClientTargetReconcile() {
     std::map<std::string, std::vector<std::string>, std::less<>> connectedByTarget;
     std::vector<std::string> disconnected;
     service::common::UuidV7State tcpUuids;
-    collector::TcpTransport tcp(tcpUuids, io, fixture.scheduler.borrowTcpDeadlines(), 0, 1, [&connectedByTarget](collector::ProtocolConnectionInfo info) {
+    collector::TcpTargetClaims claims(1);
+    collector::TcpTransport tcp(tcpUuids, io, fixture.scheduler.borrowTcpDeadlines(), 0, claims, [&connectedByTarget](collector::ProtocolConnectionInfo info) {
         connectedByTarget[info.linkId + "/" + info.targetId].push_back(std::move(info.connectionId));
     },
                                 [](collector::IngressPacket) {
@@ -3481,7 +3669,34 @@ void testTcpClientTargetReconcile() {
     require(first.size() == 1 && first.front() == originalFirst, "Modbus device update reconnected its unchanged TCP Client target");
     require(second.size() == 1 && second.front() == originalSecond, "unchanged sibling target was disconnected");
     require(std::ranges::find(disconnected, originalFirst) == disconnected.end() && std::ranges::find(disconnected, originalSecond) == disconnected.end(), "device-only update emitted a TCP disconnect notification");
+    // 第一帧已准入，第二帧仍在写队列。随后失去归属不能发送第二帧，也不能堵住后续合法帧。
+    bool current = true;
+    std::vector<bool> written;
+    const auto record = [&written](bool sent) {
+        written.push_back(sent);
+    };
+    tcp.send(originalSecond, { 1 }, record);
+    tcp.send(originalSecond, { 2 }, record, [&](const auto&) {
+        return current;
+    });
+    current = false;
+    tcp.send(originalSecond, { 3 }, record);
+    std::array<std::uint8_t, 2> received{};
+    bool read = false;
+    asio::async_read(*secondAccepted.at(0), asio::buffer(received), [&](std::error_code error, std::size_t count) {
+        read = !error && count == received.size();
+    });
+    const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while ((!read || written.size() != 3) && io.run_one_until(limit)) {
+    }
+    require(read && received == std::array<std::uint8_t, 2>{ 1, 3 } && written == std::vector<bool>{ true, false, true }, "queued write used its earlier route or stalled the socket");
+    written.clear();
+    tcp.send(originalFirst, { 1 }, record);
+    tcp.send(originalFirst, { 2 }, record);
     require(tcp.advanceSessionEpoch(originalFirst) != 0, "live TCP connection could not rotate its protocol session epoch");
+    while (written.size() != 2 && io.run_one_until(limit)) {
+    }
+    require(written == std::vector<bool>{ true, false }, "a queued frame escaped into the next protocol generation");
     tcp.close(originalFirst);
     const auto remaining = tcp.linkState("client-link");
     require(disconnected == std::vector{ originalFirst } && remaining && remaining->state == "connected" && remaining->remoteEndpoints.size() == 1 && remaining->targets.size() == 2 && remaining->targets[0].state == "reconnecting" && remaining->targets[1].state == "connected" && tcp.connectionIds("client-link") == second && tcp.connectionIds("sibling") == third, "disconnect lost a sibling or advertised a stale target");
@@ -3512,15 +3727,17 @@ void testTcpClientPendingConnect() {
     std::vector<collector::ProtocolConnectionInfo> connected;
     std::vector<std::string> disconnected;
     service::common::UuidV7State uuid;
-    collector::TcpTransport tcp(uuid, io, fixture.scheduler.borrowTcpDeadlines(), 0, 1, [&](collector::ProtocolConnectionInfo info) {
+    collector::TcpTargetClaims claims(2);
+    const auto onConnect = [&](collector::ProtocolConnectionInfo info) {
         connected.push_back(std::move(info));
-    },
-                                [](collector::IngressPacket) {
-                                },
-                                [&](std::string id, std::string) {
-                                    disconnected.push_back(std::move(id));
-                                },
-                                {});
+    };
+    const auto onDisconnect = [&](std::string id, std::string) {
+        disconnected.push_back(std::move(id));
+    };
+    const auto onPacket = [](collector::IngressPacket) {
+    };
+    collector::TcpTransport tcp(uuid, io, fixture.scheduler.borrowTcpDeadlines(), 0, claims, onConnect, onPacket, onDisconnect, {});
+    collector::TcpTransport other(uuid, io, fixture.scheduler.borrowTcpDeadlines(), 1, claims, onConnect, onPacket, onDisconnect, {});
 
     // 不推进事件循环：旧拨号的完成回调要到停止并重新加载之后才会执行。
     auto snapshot = clientReconcileSnapshot();
@@ -3528,13 +3745,18 @@ void testTcpClientPendingConnect() {
     snapshot.devices.resize(1);
     auto& target = snapshot.links.front().targets.front();
     target.port = oldServer.local_endpoint().port();
+    other.reload(snapshot);
     tcp.reload(snapshot);
-    tcp.stop();
+    require(tcp.linkState("client-link")->targets.empty(), "two Workers started dialing the same pending target");
+    other.stop();
     target.port = server.local_endpoint().port();
     tcp.reload(snapshot);
+    other.reload(snapshot);
     auto renamed = snapshot;
     renamed.links.front().name = "Renamed";
     tcp.reconcile(renamed, collector::ProtocolEngine(sessionFactories()).planReconcile(snapshot, renamed));
+    other.reconcile(renamed, collector::ProtocolEngine(sessionFactories()).planReconcile(snapshot, renamed));
+    require(other.linkState("client-link")->targets.empty(), "metadata update duplicated an active claim");
 
     const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(2);
     while ((connected.empty() || accepted.empty()) && io.run_one_until(limit)) {
@@ -3543,6 +3765,7 @@ void testTcpClientPendingConnect() {
     require(accepted.size() == 1 && connected.size() == 1 && disconnected.empty() && connected.front().remoteAddress == "127.0.0.1:" + std::to_string(target.port), "late TCP completion reopened a stopped target or duplicated its replacement");
     require(tcp.connectionId("client-link", target.id) == connected.front().connectionId && tcp.connectionIds("client-link").size() == 1, "pending reconcile lost the replacement connection");
 
+    other.stop();
     tcp.stop();
     oldServer.close();
     server.close();
@@ -3570,7 +3793,8 @@ void testTcpCloseDuringPendingWrite() {
     std::vector<std::int64_t> published;
     bool detached = false;
     service::common::UuidV7State tcpUuids;
-    collector::TcpTransport tcp(tcpUuids, io, fixture.scheduler.borrowTcpDeadlines(), 0, 1, [&connectionId](collector::ProtocolConnectionInfo info) {
+    collector::TcpTargetClaims claims(1);
+    collector::TcpTransport tcp(tcpUuids, io, fixture.scheduler.borrowTcpDeadlines(), 0, claims, [&connectionId](collector::ProtocolConnectionInfo info) {
         connectionId = std::move(info.connectionId);
     },
                                 [&](collector::IngressPacket packet) {

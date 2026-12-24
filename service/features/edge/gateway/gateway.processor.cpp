@@ -18,12 +18,14 @@
 #include <ruvia/timeout_duration.h>
 
 #include "service/common/database/advisory_lock.h"
+#include "service/common/database/expression.h"
 #include "service/common/edge/edge.message.h"
 #include "service/common/live/change.port.h"
 #include "service/common/live/live.message.h"
 #include "service/common/messaging/envelope.h"
 #include "service/common/types/uuid.h"
 #include "service/common/worker/identity.h"
+#include "service/features/edge/control/control.processor.h"
 #include "service/features/edge/edge.config.h"
 #include "service/features/edge/gateway/gateway.entity.h"
 #include "service/features/edge/node_snapshot/node_snapshot.processor.h"
@@ -37,6 +39,7 @@
 #include "service/modules/device/device.tables.entity.h"
 #include "service/modules/edge_node/edge_node.tables.entity.h"
 #include "service/modules/link/link.tables.entity.h"
+#include "service/modules/vpn/vpn.tables.entity.h"
 
 namespace service::edge::gateway {
 namespace {
@@ -143,6 +146,133 @@ ruvia::task<void> saveNodeResult(ruvia::upgraded_context& c, std::string key, co
     }
 }
 
+ruvia::db_predicate pendingCommand(std::string_view operationId, std::string_view nodeId) {
+    using Operation = service::command::entities::CommandOperationEntity;
+    return Operation::column<"id">() == operationId &&
+        Operation::column<"node_id">() == nodeId &&
+        Operation::column<"sent_at">().is_null() &&
+        Operation::column<"deadline">().to_expr() > ruvia::pg_expr::clock_timestamp() &&
+        Operation::column<"status">().in({ "DISPATCHING", "AWAITING_RESULT" });
+}
+
+bool isTerminal(const pb::Envelope& envelope) {
+    return envelope.has_terminal_open() || envelope.has_terminal_data() || envelope.has_terminal_data_ack() ||
+        envelope.has_terminal_resize() || envelope.has_terminal_close();
+}
+
+bool isNodeIo(const pb::Envelope& envelope) {
+    return envelope.has_command_request() && !envelope.command_request().node_io_channel().empty();
+}
+
+bool isControl(const pb::Envelope& envelope) {
+    return envelope.has_log_request() || envelope.has_log_level_request() || envelope.has_modbus_gateway_request();
+}
+
+bool belongsTo(Queue queue, const pb::Envelope& envelope) {
+    switch (queue) {
+        case Queue::Configuration:
+            return envelope.has_config_begin() || envelope.has_config_item() || envelope.has_config_commit();
+        case Queue::Terminal:
+            return isTerminal(envelope);
+        case Queue::SerialDebug:
+            return envelope.has_serial_debug_request();
+        case Queue::Command:
+            return envelope.has_command_request() && !isNodeIo(envelope) && !envelope.command_request().has_start_before_ms();
+        case Queue::Vpn:
+            return envelope.has_vpn_config_request();
+        case Queue::Task:
+            return isControl(envelope) || isNodeIo(envelope) || envelope.has_firmware_update_request() || envelope.has_network_config_request();
+    }
+    return false;
+}
+
+ruvia::task<void> failUnsentIo(ruvia::web_worker_context& c, std::string_view nodeId, std::string_view lease, const pb::CommandRequest& command) {
+    using Task = service::edge_node::entities::EdgeTaskEntity;
+    using service::common::database::text;
+    const auto body = Task::column<"request">().to_expr();
+    auto failed = db(c).repository<Task>().update_builder();
+    failed.set(Task::column<"status">().set("failed"))
+        .set(Task::column<"result">().set(ruvia::pg_expr::jsonb_build_object({ text("message"), text("控制未发送，连接已失效或发送期限已过") })))
+        .set(Task::column<"updated_at">().set_now())
+        .set(Task::column<"completed_at">().set_now())
+        .where(Task::column<"id">() == service::common::uuidText(command.command_id()))
+        .and_where(Task::column<"node_id">() == nodeId)
+        .and_where(Task::column<"task_type">() == message::edge::kIoTaskType)
+        .and_where(Task::column<"status">() == "running")
+        .and_where(ruvia::pg_expr::json_text_equals(body, "session", lease))
+        .and_where(ruvia::pg_expr::json_text_equals(body, "channel", command.node_io_channel()))
+        .and_where(ruvia::pg_expr::json_get_text(body, "startBeforeMs").cast(ruvia::db_data_type::big_int) == ruvia::db_expr::value(command.start_before_ms()));
+    if ((co_await failed.execute()).affected_rows()) {
+        common::changed(c, message::live::topic::kEdgeIo, nodeId);
+    }
+}
+
+ruvia::task<bool> claimIo(ruvia::upgraded_context& c, const ConnectionIdentity& identity, const pb::CommandRequest& command) {
+    using Task = service::edge_node::entities::EdgeTaskEntity;
+    if (!command.device_id().empty() || !command.external_io() || command.values_size() != 1 ||
+        command.values(0).element_id() != command.node_io_channel() || command.values(0).expected().kind() != pb::VALUE_STRING) {
+        co_return false;
+    }
+    const auto& value = command.values(0).expected().string_value();
+    if (value != "0" && value != "1") {
+        co_return false;
+    }
+    const auto body = Task::column<"request">().to_expr();
+    const auto deadline = ruvia::pg_expr::json_get_text(body, "startBeforeMs").cast(ruvia::db_data_type::big_int);
+    auto claim = db(c).repository<Task>().update_builder();
+    claim.set(Task::column<"status">().set("running"))
+        .set(Task::column<"updated_at">().set_now())
+        .where(Task::column<"id">() == service::common::uuidText(command.command_id()))
+        .and_where(Task::column<"node_id">() == identity.nodeId)
+        .and_where(Task::column<"task_type">() == message::edge::kIoTaskType)
+        .and_where(Task::column<"status">() == "pending")
+        .and_where(ruvia::pg_expr::json_text_equals(body, "session", identity.lease))
+        .and_where(ruvia::pg_expr::json_text_equals(body, "channel", command.node_io_channel()))
+        .and_where(ruvia::pg_expr::json_text_equals(body, "value", value == "1" ? "true" : "false"))
+        .and_where(deadline == ruvia::db_expr::value(command.start_before_ms()))
+        .and_where(deadline > epochMilliseconds(ruvia::pg_expr::clock_timestamp()));
+    try {
+        if (!(co_await claim.execute()).affected_rows()) {
+            co_return false;
+        }
+    } catch (const std::exception&) {
+        // 单语句结果不明：可能已转为 running，结果截止不能只依赖原来的发送截止。
+        common::ioQueued(c);
+        throw;
+    }
+    common::ioQueued(c);
+    common::changed(c, message::live::topic::kEdgeIo, identity.nodeId);
+    co_return true;
+}
+
+// 旧版本的网络和固件任务只把负载存入 Redis；有持久 delivery 的任务由 PG 出队。
+ruvia::task<bool> claimLegacyTask(ruvia::upgraded_context& c, const ConnectionIdentity& identity, const pb::Envelope& envelope) {
+    using Task = service::edge_node::entities::EdgeTaskEntity;
+    const auto& nodeId = identity.nodeId;
+    const bool firmware = envelope.has_firmware_update_request();
+    const auto& request = firmware ? envelope.firmware_update_request().request_id() : envelope.network_config_request().request_id();
+    if (request.size() != 16) {
+        co_return false;
+    }
+    const auto body = Task::column<"request">().to_expr();
+    const auto epoch = service::common::database::text(std::to_string(identity.epoch));
+    auto claim = db(c).repository<Task>().update_builder();
+    claim.set(Task::column<"status">().set("running"))
+        .set(Task::column<"updated_at">().set_now())
+        .set(Task::column<"request">().set(ruvia::pg_expr::jsonb_set(body, { "sessionEpoch" }, ruvia::db_expr::call("to_jsonb", { epoch }))))
+        .where(Task::column<"id">() == service::common::uuidText(request))
+        .and_where(Task::column<"node_id">() == nodeId)
+        .and_where(Task::column<"task_type">() == std::string_view(firmware ? "firmware" : "network"))
+        .and_where(Task::column<"status">() == "pending")
+        .and_where(ruvia::pg_expr::json_get(body, "delivery").is_null())
+        .and_where(ruvia::pg_expr::json_get(body, "sessionEpoch").is_null());
+    if (!(co_await claim.execute()).affected_rows()) {
+        co_return false;
+    }
+    common::changed(c, message::live::topic::kEdge, nodeId);
+    co_return true;
+}
+
 ruvia::task<std::optional<std::int64_t>> claimCommand(
     ruvia::upgraded_context& context,
     std::string_view operationId,
@@ -152,23 +282,15 @@ ruvia::task<std::optional<std::int64_t>> claimCommand(
     const auto deadline = Operation::column<"deadline">().to_expr();
     auto claimBuilder = db(context).repository<Operation>().update_builder();
     claimBuilder.set(Operation::column<"sent_at">().set_now())
-        .where(Operation::column<"id">().to_expr() == ruvia::db_expr::value(operationId).cast(ruvia::db_data_type::uuid))
-        .and_where(Operation::column<"node_id">().to_expr() == ruvia::db_expr::value(nodeId).cast(ruvia::db_data_type::uuid))
-        .and_where(Operation::column<"sent_at">().is_null())
-        .and_where(deadline > ruvia::db_expr::now())
-        .and_where(Operation::column<"status">().in({ "DISPATCHING", "AWAITING_RESULT" }))
+        .where(pendingCommand(operationId, nodeId))
         .returning({ { "deadline_ms", epochMilliseconds(deadline) } });
-    const auto claimed = co_await claimBuilder.get_scalars<std::int64_t>();
-    if (claimed.empty()) {
-        co_return std::nullopt;
-    }
-    co_return claimed.front();
+    co_return co_await claimBuilder.get_scalar<std::int64_t>();
 }
 
 ruvia::task<std::optional<FirmwareSource>> loadFirmwareSource(
     ruvia::upgraded_context& context,
     std::string_view requestId,
-    std::string_view nodeId
+    const ConnectionIdentity& identity
 ) {
     using Firmware = service::edge_node::entities::EdgeFirmwareEntity;
     using Task = service::edge_node::entities::EdgeTaskEntity;
@@ -178,8 +300,9 @@ ruvia::task<std::optional<FirmwareSource>> loadFirmwareSource(
     firmwareBuilder.select({ Firmware::column<"storage_path">("firmware").select(), Firmware::column<"size_bytes">("firmware").select() })
         .join<Firmware>(ruvia::db_join_type::inner, "firmware", Firmware::column<"id">("firmware").to_expr().cast(db_data_type::text) == ruvia::pg_expr::json_get_text(Task::column<"request">("task").to_expr(), "firmware_id"))
         .and_where(Task::column<"id">("task").to_expr() == db_expr::value(requestId).cast(db_data_type::uuid))
-        .and_where(Task::column<"node_id">("task").to_expr() == db_expr::value(nodeId).cast(db_data_type::uuid))
-        .and_where(Task::column<"task_type">("task") == "firmware");
+        .and_where(Task::column<"node_id">("task") == identity.nodeId)
+        .and_where(Task::column<"task_type">("task") == "firmware")
+        .and_where(deliveredControl(Task::column<"status">("task"), Task::column<"request">("task").to_expr(), identity.epoch));
     auto row = co_await firmwareBuilder.get_first<Firmware>();
     if (!row || row->get<"storage_path">().empty() || row->get<"size_bytes">() <= 0) {
         co_return std::nullopt;
@@ -218,8 +341,11 @@ GatewayProcessor::ConnectionRegistration::~ConnectionRegistration() {
 }
 
 ruvia::task<Enrollment> GatewayProcessor::acceptHello(ruvia::upgraded_context& c, const pb::Hello& hello) {
-    co_await projection::NodeSnapshotProjection::saveHello(c, hello, service::message::utcNowMilliseconds());
-    co_return co_await loadEnrollment(c, hello.imei());
+    auto enrollment = co_await projection::NodeSnapshotProjection::saveHello(c, hello, service::message::utcNowMilliseconds());
+    if (enrollment.nodeId.empty()) {
+        co_return co_await loadEnrollment(c, hello.imei());
+    }
+    co_return enrollment;
 }
 
 ConnectionIdentity GatewayProcessor::connectionIdentity(ruvia::upgraded_context& c, std::string nodeId, std::uint64_t epoch) {
@@ -245,9 +371,7 @@ ruvia::task<projection::Projected> GatewayProcessor::acceptPayload(
     ruvia::upgraded_context& c,
     const ConnectionIdentity& identity,
     acquisition::NodeAcquisition& node,
-    const pb::Envelope& input,
-    bool capabilitySeen,
-    std::uint64_t configSentAtMs
+    const pb::Envelope& input
 ) {
     using projection::EdgeProjector;
     const terminal_state::ConnectionIdentity terminalIdentity{
@@ -256,14 +380,6 @@ ruvia::task<projection::Projected> GatewayProcessor::acceptPayload(
         identity.workerIndex
     };
     switch (input.payload_case()) {
-        case pb::Envelope::kHeartbeat: {
-            constexpr std::uint64_t retryIntervalMs = 30000;
-            (void)co_await EdgeProjector::project(c, identity, node, input);
-            if (capabilitySeen && (configSentAtMs == 0 || service::message::utcNowMilliseconds() - configSentAtMs >= retryIntervalMs)) {
-                co_await EdgeProjector::recoverConfiguration(c, node);
-            }
-            break;
-        }
         case pb::Envelope::kRawPacket:
             if (input.raw_packet().packet_id().size() == 16) {
                 co_await storeDebugPacket(c, identity.nodeId, input.raw_packet());
@@ -313,10 +429,25 @@ bool GatewayProcessor::queuedEnvelopeIsCurrent(
     const ConnectionIdentity& identity,
     std::uint64_t now
 ) {
-    return !(envelope.has_serial_debug_request() || (envelope.has_command_request() && !envelope.command_request().node_io_channel().empty())) ||
-        (envelope.session_epoch() == identity.epoch &&
-         envelope.protocol_version() == service::message::edge::kProtocolVersion &&
-         envelope.created_at_ms() <= now && now - envelope.created_at_ms() <= 15000);
+    if (!isTerminal(envelope) && !isControl(envelope) && !isNodeIo(envelope) && !envelope.has_serial_debug_request()) {
+        return true;
+    }
+    if (envelope.session_epoch() == 0 || envelope.session_epoch() != identity.epoch ||
+        envelope.protocol_version() != message::edge::kProtocolVersion) {
+        return false;
+    }
+    if (isTerminal(envelope)) {
+        return true;
+    }
+    if (envelope.created_at_ms() <= 0 || static_cast<std::uint64_t>(envelope.created_at_ms()) > now) {
+        return false;
+    }
+    if (isNodeIo(envelope)) {
+        const auto deadline = envelope.command_request().start_before_ms();
+        return deadline > 0 && now < static_cast<std::uint64_t>(deadline);
+    }
+    const auto age = now - static_cast<std::uint64_t>(envelope.created_at_ms());
+    return envelope.has_serial_debug_request() ? age <= 15000 : age < 10000;
 }
 
 EgressQueues GatewayProcessor::egressQueues(std::string_view nodeId) {
@@ -330,18 +461,55 @@ EgressQueues GatewayProcessor::egressQueues(std::string_view nodeId) {
     };
 }
 
+ruvia::task<GatewayProcessor::CommandHead> GatewayProcessor::commandHead(
+    ruvia::upgraded_context& c,
+    const ConnectionIdentity& identity,
+    std::string_view key
+) {
+    const auto head = co_await ruvia::redis(c).lindex(key, 0);
+    if (!head) {
+        co_return CommandHead::Empty;
+    }
+    pb::Envelope envelope;
+    if (protocol::decode(*head, envelope) && belongsTo(Queue::Command, envelope) &&
+        envelope.command_request().command_id().size() == 16) {
+        using Operation = service::command::entities::CommandOperationEntity;
+        const auto id = service::common::uuidText(envelope.command_request().command_id());
+        auto query = db(c).repository<Operation>().query_builder();
+        query.where(pendingCommand(id, identity.nodeId));
+        if (co_await query.get_exists()) {
+            co_return CommandHead::Ready;
+        }
+    }
+    static const ruvia::redis_script script{ kDiscardCommandHeadScript };
+    const std::string_view keys[]{ identity.sessionKey, key };
+    const std::string_view args[]{ identity.lease, *head };
+    const auto removed = co_await ruvia::redis(c).eval_script(script, keys, args);
+    if (!removed.is_integer()) {
+        infra::redis::throwReplyError("discard obsolete edge command", removed);
+    }
+    if (removed.integer() < 0) {
+        throw std::runtime_error("edge session superseded before command probe");
+    }
+    co_return CommandHead::Discarded;
+}
+
 // One pop per call preserves the bounded drain's treatment of invalid and
 // stale entries. Device commands claim their persisted attempt exactly once.
 ruvia::task<std::optional<QueuedEnvelope>> GatewayProcessor::takeQueuedEnvelope(
     ruvia::upgraded_context& c,
     const ConnectionIdentity& identity,
-    std::string_view key
+    std::string_view key,
+    Queue queue
 ) {
     static const ruvia::redis_script script{ kTakeQueuedScript };
     const std::string_view keys[]{ identity.sessionKey, key };
     const std::string_view args[]{ identity.lease };
     auto wire = co_await ruvia::redis(c).eval_script(script, keys, args);
     if (wire.is_null()) {
+        if (queue == Queue::Task) {
+            co_return co_await NodeCommandDispatcher::takeDurableTask(c, identity);
+        }
         co_return std::nullopt;
     }
     if (wire.is_integer()) {
@@ -351,7 +519,8 @@ ruvia::task<std::optional<QueuedEnvelope>> GatewayProcessor::takeQueuedEnvelope(
         infra::redis::throwReplyError("take edge task", wire);
     }
     QueuedEnvelope result{ std::move(wire).take_string() };
-    if (!protocol::decode(result.wire, result.envelope) ||
+    if (!protocol::decode(result.wire, result.envelope) || !belongsTo(queue, result.envelope) ||
+        (result.envelope.has_command_request() && result.envelope.command_request().command_id().size() != 16) ||
         !queuedEnvelopeIsCurrent(result.envelope, identity, service::message::utcNowMilliseconds())) {
         co_return result;
     }
@@ -364,8 +533,14 @@ ruvia::task<std::optional<QueuedEnvelope>> GatewayProcessor::takeQueuedEnvelope(
         const auto id = service::common::uuidText(request.request_id());
         const auto epoch = std::to_string(identity.epoch);
         const auto version = std::to_string(request.config_version());
-        const auto body = Task::column<"request">().to_expr();
-        auto claim = ruvia::db(c).repository<Task>().update_builder();
+        using Peer = service::vpn::entities::VpnPeerEntity;
+        const auto body = Task::column<"request">("task").to_expr();
+        ruvia::db_query peer;
+        peer.select(Peer::column<"config_revision">("peer").to_expr())
+            .from(Peer::table_name(), "peer")
+            .where(Peer::column<"edge_node_id">("peer") == identity.nodeId)
+            .and_where(Peer::column<"id">("peer").to_expr().cast(ruvia::db_data_type::text) == ruvia::pg_expr::json_get_text(body, "peerId"));
+        auto claim = ruvia::db(c).repository<Task>().update_builder("task");
         // An offline queue may contain superseded revisions. Record the session
         // that actually receives the request, not the one that scheduled it.
         claim.set(Task::column<"status">().set("running"))
@@ -375,22 +550,18 @@ ruvia::task<std::optional<QueuedEnvelope>> GatewayProcessor::takeQueuedEnvelope(
             .and_where(Task::column<"node_id">() == identity.nodeId)
             .and_where(Task::column<"task_type">() == "vpn")
             .and_where(ruvia::pg_expr::json_text_equals(body, "configVersion", version))
+            .and_where(ruvia::db_expr::subquery(peer).cast(ruvia::db_data_type::text) == ruvia::db_expr::value(version))
             .and_where((Task::column<"status">() == "pending") || ((Task::column<"status">() == "running") && (ruvia::pg_expr::json_get_text(body, "sessionEpoch") != ruvia::db_expr::value(epoch))));
         if (!(co_await claim.execute()).affected_rows()) {
             co_return result;
         }
         common::changed(c, message::live::topic::kEdge, identity.nodeId);
-    } else if (result.envelope.has_command_request() && !result.envelope.command_request().node_io_channel().empty()) {
-        using Task = service::edge_node::entities::EdgeTaskEntity;
-        auto claim = ruvia::db(c).repository<Task>().update_builder();
-        const auto id = service::common::uuidText(result.envelope.command_request().command_id());
-        const auto deadline = ruvia::pg_expr::json_get_text(Task::column<"request">().to_expr(), "startBeforeMs").cast(ruvia::db_data_type::big_int);
-        const auto now = ruvia::pg_expr::extract(ruvia::pg_date_part::epoch, ruvia::pg_expr::clock_timestamp()) * ruvia::db_expr::value(std::int64_t{ 1000 });
-        claim.set(Task::column<"status">().set("running")).set(Task::column<"updated_at">().set_now()).where((Task::column<"id">() == id && Task::column<"node_id">() == identity.nodeId && Task::column<"task_type">() == service::message::edge::kIoTaskType && Task::column<"status">() == std::string_view("pending"))).and_where(deadline > now);
-        if (!(co_await claim.execute()).affected_rows()) {
-            co_return result;
-        }
-        common::changed(c, message::live::topic::kEdgeIo, identity.nodeId);
+    } else if (isNodeIo(result.envelope)) {
+        result.deliver = co_await claimIo(c, identity, result.envelope.command_request());
+        co_return result;
+    } else if (result.envelope.has_firmware_update_request() || result.envelope.has_network_config_request()) {
+        result.deliver = co_await claimLegacyTask(c, identity, result.envelope);
+        co_return result;
     } else if (result.envelope.has_command_request()) {
         const auto id = service::common::uuidText(result.envelope.command_request().command_id());
         const auto deadlineMs = co_await claimCommand(c, id, identity.nodeId);
@@ -405,22 +576,33 @@ ruvia::task<std::optional<QueuedEnvelope>> GatewayProcessor::takeQueuedEnvelope(
 
 ruvia::task<void> GatewayProcessor::returnUndelivered(
     ruvia::upgraded_context& c,
-    std::string_view nodeId,
-    std::string_view key,
-    const QueuedEnvelope& item
+    const ConnectionIdentity& identity,
+    QueuedEnvelope item,
+    bool writeStarted
 ) {
-    // Physical commands cannot be replayed after claiming transmission;
-    // serial requests belong to a short-lived session. Other tasks retain
-    // their existing reconnect/retry contract and original unbound bytes.
-    if (!item.envelope.has_command_request() && !item.envelope.has_serial_debug_request()) {
-        // 新会话可能已完成首次排空。
-        (void)co_await dispatch::writeQueue(c, nodeId, ruvia::redis(c).lpush(key, item.wire));
+    // WebSocket 一旦接手，物理操作就不能重发。IO 仍由认领时登记的结果截止保护。
+    // 配置只能从完整快照恢复，绝不向新代次的队列塞回单个旧帧。
+    const bool vpn = item.envelope.has_vpn_config_request();
+    if (!vpn && (writeStarted || !(isNodeIo(item.envelope) || item.envelope.has_network_config_request() || item.envelope.has_firmware_update_request()))) {
+        co_return;
     }
+    // 连接可能已经取消。只把善后交给同一个 Worker 的独立生命周期，不借用旧连接。
+    auto cleanup = [identity, item = std::move(item)](ruvia::web_worker_context& worker) -> ruvia::task<void> {
+        if (isNodeIo(item.envelope)) {
+            co_await failUnsentIo(worker, identity.nodeId, identity.lease, item.envelope.command_request());
+        } else if (item.envelope.has_vpn_config_request()) {
+            const auto key = message::edge::vpnQueueKey(identity.nodeId);
+            (void)co_await dispatch::writeQueue(worker, identity.nodeId, ruvia::redis(worker).lpush(key, item.wire), Queue::Vpn);
+        } else {
+            co_await NodeCommandDispatcher::returnDurableTask(worker, identity, item.envelope);
+        }
+    };
+    co_await c.worker_state<ruvia::web_worker_ref>().call(std::move(cleanup));
 }
 
 ruvia::task<pb::FirmwareChunk> GatewayProcessor::firmwareChunk(
     ruvia::upgraded_context& c,
-    std::string_view nodeId,
+    const ConnectionIdentity& identity,
     FirmwareTransfer& transfer,
     const pb::FirmwareChunkRequest& request
 ) {
@@ -431,7 +613,7 @@ ruvia::task<pb::FirmwareChunk> GatewayProcessor::firmwareChunk(
         transfer.path.clear();
         transfer.size = 0;
         const auto requestId = service::common::uuidText(request.request_id());
-        if (const auto source = co_await loadFirmwareSource(c, requestId, nodeId)) {
+        if (const auto source = co_await loadFirmwareSource(c, requestId, identity)) {
             std::memcpy(transfer.requestId.data(), request.request_id().data(), 16);
             transfer.path = std::filesystem::path(source->storagePath);
             transfer.size = source->sizeBytes;
@@ -464,7 +646,8 @@ ruvia::task<Enrollment> GatewayProcessor::loadEnrollment(ruvia::upgraded_context
     auto query = db(c).repository<Node>().query_builder();
     query.select({ Node::column<"id">().select(), Node::column<"enrollment_status">().select() })
         .where(Node::column<"platform_id">() == std::string_view(c.worker_state<service::edge::config::PlatformIdentity>().id))
-        .and_where(Node::column<"imei">() == imei);
+        .and_where(Node::column<"imei">() == imei)
+        .lock({ .mode_ = ruvia::db_row_lock::share });
     const auto row = co_await query.get_first();
     if (!row) {
         co_return Enrollment{};

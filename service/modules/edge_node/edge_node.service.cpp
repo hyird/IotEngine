@@ -25,6 +25,8 @@
 #include "service/common/http/http.h"
 #include "service/common/live/change.port.h"
 #include "service/common/types/uuid.h"
+#include "service/common/vpn/vpn.message.h"
+#include "service/infra/database/commit.h"
 #include "service/infra/logging/log.h"
 #include "service/middleware/auth.h"
 #include "service/modules/edge_node/access/access.service.h"
@@ -181,7 +183,15 @@ ruvia::task<std::vector<std::string>> reorderSlots(ruvia::db_transaction& transa
 
 ruvia::task<void> EdgeNodeService::syncNode(service::middleware::RequestContext& c, std::string_view nodeId) {
     co_await EdgeAccessService::requireNodeAccess(c, nodeId, "control");
-    const auto eventId = co_await service::common::stageEdgeSnapshot(c, db(c), nodeId, c.userId, true);
+    std::string eventId;
+    try {
+        eventId = co_await service::common::stageEdgeSnapshot(c, db(c), nodeId, c.userId, true);
+    } catch (const ruvia::db_error&) {
+        if (infra::database::commitUncertain(std::current_exception())) {
+            common::outboxReady(c);
+        }
+        throw;
+    }
     common::outboxReady(c);
     (void)co_await service::common::queueEdgeSnapshot(c, eventId);
 }
@@ -220,7 +230,7 @@ ruvia::task<void> EdgeNodeService::setEnrollment(service::middleware::RequestCon
     }
     const std::string name = body.get<"name">() ? std::string(body.get<"name">()->view()) : std::string{};
     try {
-        const auto [eventId, links] = co_await db(c).in_transaction([&c, id, &status, &name](ruvia::db_transaction& transaction) -> ruvia::task<std::pair<std::string, std::string>> {
+        const auto result = co_await infra::database::commitAndNotify(db(c), [&c, id, &status, &name](ruvia::db_transaction& transaction) -> ruvia::task<std::pair<std::string, std::string>> {
             auto updateBuilder = transaction.repository<entities::EdgeNodeEntity>().update_builder();
             updateBuilder.set(entities::EdgeNodeEntity::column<"enrollment_status">().set(status)).set(entities::EdgeNodeEntity::column<"name">().set_null_if_empty(name)).set(entities::EdgeNodeEntity::column<"approved_by">().set(c.userId)).set(entities::EdgeNodeEntity::column<"approved_at">().set_now()).set(entities::EdgeNodeEntity::column<"updated_at">().set_now()).where(entities::EdgeNodeEntity::column<"id">() == id);
             updateBuilder.returning({ { "links", linkedIds(id) } });
@@ -237,20 +247,23 @@ ruvia::task<void> EdgeNodeService::setEnrollment(service::middleware::RequestCon
             );
             auto event = co_await service::common::stageEdgeSnapshot(c, transaction, id, c.userId);
             co_return std::pair{ std::move(event), std::move(*linkIds) };
-        });
-        common::outboxReady(c);
-        common::changed(c, message::live::topic::kAuth);
-        nodeChanged(c, id, links);
+        },
+                                                                      [&](const auto& approved) {
+                                                                          c.worker_state<common::ChangePort>().enrollment(id);
+                                                                          common::outboxReady(c);
+                                                                          common::changed(c, message::vpn::kHubReleaseTopic);
+                                                                          common::changed(c, message::live::topic::kAuth);
+                                                                          nodeChanged(c, id, approved.second);
+                                                                      });
         try {
             // Approval must be useful without a second manual click. Queue the
             // current device snapshot immediately; the gateway will deliver it
             // as soon as the pending WebSocket becomes an enrolled session.
-            (void)co_await service::common::queueEdgeSnapshot(c, eventId);
+            (void)co_await service::common::queueEdgeSnapshot(c, result.first);
         } catch (const std::exception& error) {
             // A node may be approved before its first capability projection or
             // before it has any configurable devices. Approval itself must not
-            // fail in those compatible/empty cases; the existing heartbeat retry
-            // and manual sync endpoint remain available.
+            // fail in those cases; capability changes and manual sync can retry.
             LOG_WARN << "edge enrollment initial config sync skipped: node_id=" << id
                      << " error=" << error.what();
         } catch (...) {
@@ -277,11 +290,21 @@ ruvia::db_write_query_builder<entities::EdgeNodeEntity> pendingEnrollmentRemoval
 
 ruvia::task<void> EdgeNodeService::removeEnrollment(service::middleware::RequestContext& c, std::string_view id) {
     auto nodes = db(c).repository<Node>();
+    const auto notify = [&] {
+        // 删除节点会级联删除 edge_task；不依赖 Redis 清理结果。
+        c.worker_state<common::ChangePort>().enrollment(id);
+        FirmwareService::scheduleFirmwareCleanup(c, "remove-enrollment");
+        common::changed(c, message::vpn::kHubReleaseTopic);
+        common::changed(c, message::live::topic::kEdge, id);
+    };
     bool removed = false;
     try {
         removed = (co_await pendingEnrollmentRemoval(nodes, id).execute()).affected_rows() != 0;
     } catch (const ruvia::db_error& error) {
         if (error.kind() != ruvia::db_error_kind::foreign_key_violation) {
+            if (infra::database::commitUncertain(std::current_exception())) {
+                notify();
+            }
             throw;
         }
         service::common::fail(17008, "注册申请仍被采集链路引用，无法删除", 409);
@@ -294,9 +317,7 @@ ruvia::task<void> EdgeNodeService::removeEnrollment(service::middleware::Request
         }
         service::common::fail(17008, "只能删除待处理的注册申请", 409);
     }
-    // 删除节点会级联删除 edge_task；提交后立即通知，不依赖 Redis 清理结果。
-    FirmwareService::scheduleFirmwareCleanup(c, "remove-enrollment");
-    common::changed(c, message::live::topic::kEdge, id);
+    notify();
     (void)co_await redis(c).del(
         service::message::edge::sessionKey(id),
         service::message::edge::egressKey(id),

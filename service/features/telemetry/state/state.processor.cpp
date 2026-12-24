@@ -10,6 +10,7 @@
 #include <ruvia/json_codec.h>
 
 #include "service/features/telemetry/state/state.entity.h"
+#include "service/modules/sync/sync.tables.entity.h"
 
 namespace service::telemetry {
 namespace {
@@ -215,7 +216,8 @@ ruvia::task<DeviceStates> loadStates(ruvia::db_executor database, LayoutCache& l
             layoutIds.push_back(frame.get<"layout_id">());
         }
     }
-    co_await layouts.load(database, layoutIds);
+    // 重放游标查询可能挂起；尾帧引用的布局也要一直保留到重放结束。
+    const auto pinned = co_await layouts.load(database, layoutIds);
 
     DeviceStates states;
     std::vector<std::string_view> replay;
@@ -370,7 +372,8 @@ void SnapshotBatch::add(std::string_view deviceId, const DeviceState& state, std
         rows_.push_back(',');
     }
     rows_.append(R"({"device_id":)");
-    ruvia::append_json(rows_, ruvia::uuid{ deviceId });
+    const ruvia::uuid id{ deviceId };
+    ruvia::append_json(rows_, id);
     rows_.append(R"(,"latest":[)");
     appendLatest(rows_, state);
     rows_.append(R"(],"anchors":{)");
@@ -395,6 +398,7 @@ void SnapshotBatch::add(std::string_view deviceId, const DeviceState& state, std
     }
     if (sources) {
         rows_.append(R"(,"sync_sources":)").append(sources->view());
+        syncDevices_.push_back(id);
     }
     rows_.push_back('}');
 }
@@ -423,8 +427,32 @@ void SnapshotBatch::append(const ruvia::db_executor& database, ruvia::db_pipelin
     };
     auto insert = database.repository<State>().insert_builder();
     insert.insert_from({ "device_id", "latest", "anchors", "recent", "last_report_at_ms", "online_until_ms", "derived", "derived_due_ms", "sync_sources" }, batch.query())
-        .on_conflict({ .conflict_target_ = key, .update_set_ = updates });
+        .on_conflict(ruvia::db_do_update{ ruvia::db_conflict_columns{ key }, { .update_set_ = updates } });
     pipeline.execute(insert.query());
+    if (syncDevices_.empty()) {
+        return;
+    }
+
+    // 必须在快照行已加锁后的下一条语句复核。若旧批次等待改绑提交，READ COMMITTED
+    // 此时能看到新版本；若采集先写入，改绑方随后会从同一行删除旧键。无需锁规则行。
+    using Rule = sync::entities::DataSyncRuleEntity;
+    const auto device = State::column<"device_id">("s").to_expr();
+    const auto sources = State::column<"sync_sources">("s").to_expr();
+    const auto rule = Expr::table_column("e", "key");
+    const auto revision = ruvia::pg_expr::json_get_text(Expr::table_column("e", "value"), "revision");
+    ruvia::pg_query obsolete;
+    obsolete.select({ device, { "keys", Expr::aggregate("array_agg", { rule }) } })
+        .from(State::table_name(), "s")
+        .join_function(ruvia::pg_join_type::cross, Expr::call("jsonb_each", { sources }), "e", {}, { .lateral_ = true })
+        .join(ruvia::db_join_type::left, Rule::table_name(), "r", (Rule::column<"source_device_id">("r").to_expr() == device) && (Rule::column<"id">("r").to_expr() == rule.cast(Type::uuid)) && (Rule::column<"status">("r") == "enabled") && Rule::column<"deleted_at">("r").is_null() && (Rule::column<"updated_at">("r").to_expr() == revision.cast(Type::timestamp_tz)))
+        .where(State::column<"device_id">("s").in(syncDevices_))
+        .and_where(Rule::column<"id">("r").is_null())
+        .add_group_by({ device });
+    const auto kept = ruvia::pg_expr::binary(sources, ruvia::pg_binary_operator::json_delete, Expr::table_column("o", "keys"));
+    auto prune = database.repository<State>().update_builder("s");
+    prune.with("obsolete", obsolete.query()).set(State::column<"sync_sources">().set(Expr::null_if(kept, Expr::value("{}").cast(Type::jsonb))));
+    ruvia::pg_write_query_builder(prune).update_from_cte("obsolete", "o").builder().where(device == Expr::table_column("o", "device_id"));
+    pipeline.execute(prune.query());
 }
 
 std::int64_t nextSnapshot(std::string_view deviceId, std::int64_t nowMs) {

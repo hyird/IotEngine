@@ -1,12 +1,13 @@
 #include "service/modules/gb28181/gb28181.service.h"
 
 #include <algorithm>
-#include <cctype>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
+#include <ruvia/borrowed_text.h>
 #include <ruvia/http_client.h>
 #include <ruvia/streaming.h>
 #include <ruvia/url_encoding.h>
@@ -41,32 +42,44 @@ ruvia::task<ControlResult> callControl(service::middleware::RequestContext& c, C
     throw ruvia::http_client_error(failure.code(), failure.message(), failure.status(), failure.connection_info(), failure.request_written(), failure.redirect_hops());
 }
 
-std::string lower(std::string value) {
-    std::transform(value.begin(), value.end(), value.begin(), [](unsigned char ch) {
-        return static_cast<char>(std::tolower(ch));
-    });
-    return value;
-}
-
 bool forwardedResponseHeader(std::string_view name) noexcept {
-    return name == "content-type" || name == "cache-control" ||
-        name == "content-range" || name == "accept-ranges" || name == "etag" ||
-        name == "last-modified" || name == "access-control-allow-origin" ||
-        name == "access-control-expose-headers" || name == "location";
+    constexpr std::string_view allowed[]{
+        "content-type",
+        "cache-control",
+        "content-range",
+        "accept-ranges",
+        "etag",
+        "last-modified",
+        "access-control-allow-origin",
+        "access-control-expose-headers",
+        "location"
+    };
+    return std::ranges::any_of(allowed, [name](std::string_view candidate) {
+        return ruvia::http_ascii_equals_ignore_case(name, candidate);
+    });
 }
 
-std::string queryString(const ruvia::context_request& request) {
-    std::string result;
-    std::string storage;
-    for (const auto& field : request.query_fields()) {
-        if (!result.empty()) {
-            result.push_back('&');
-        }
-        result.append(ruvia::percent_encode_url_component(field.name(), storage));
-        result.push_back('=');
-        result.append(ruvia::percent_encode_url_component(field.value(), storage));
+std::size_t appendQuery(std::string& target, const ruvia::context_request& request) {
+    const auto& fields = request.query_fields();
+    if (fields.empty()) {
+        return target.size();
     }
-    return result;
+    target.push_back('?');
+    const auto start = target.size();
+    std::string storage;
+    const auto append = [&](ruvia::borrowed_text component) {
+        // Unchanged text borrows the field; escaped text borrows storage.
+        target.append(ruvia::percent_encode_url_component(component, storage));
+    };
+    for (const auto& field : fields) {
+        if (target.size() != start) {
+            target.push_back('&');
+        }
+        append(field.name());
+        target.push_back('=');
+        append(field.value());
+    }
+    return start;
 }
 
 } // namespace
@@ -156,7 +169,7 @@ bool MediaProxyService::mediaStarted(ruvia::context& c) {
     return common::requirePort<common::Gb28181ControlPort>(c, "GB28181 control port is not registered").mediaStarted(c);
 }
 
-ruvia::task<void> MediaProxyService::forward(ruvia::context& context) {
+ruvia::task<void> MediaProxyService::forward(ruvia::stream_context& context) {
     const auto request = context.request();
     const auto path = request.path();
     if (!path.starts_with("/media")) {
@@ -167,12 +180,9 @@ ruvia::task<void> MediaProxyService::forward(ruvia::context& context) {
         service::common::fail(kNotFoundErrorCode, "媒体资源不存在", 404);
     }
 
-    const auto query = queryString(request);
+    const bool playlist = upstreamPath.ends_with(".m3u8");
     std::string target(upstreamPath);
-    if (!query.empty()) {
-        target.push_back('?');
-        target.append(query);
-    }
+    const auto queryStart = appendQuery(target, request);
     auto upstreamRequest = context.http_client("gb-media").request(request.method(), target);
     upstreamRequest.redirects(0);
     for (const auto name : { "Content-Type", "Accept", "Range" }) {
@@ -193,37 +203,37 @@ ruvia::task<void> MediaProxyService::forward(ruvia::context& context) {
     if (upstream.status().value() < 200 || upstream.status().value() > 599) {
         service::common::fail(kBadGatewayErrorCode, "媒体服务返回了无效状态", 502);
     }
-    std::vector<ruvia::http_header_view> headers;
-    for (const auto& header : upstream.headers()) {
-        if (forwardedResponseHeader(lower(std::string(header.name())))) {
-            headers.emplace_back(header.name(), header.value());
-        }
-    }
-
     // Upstream failures before the head commits still become error responses.
-    auto& writer = context.stream({ .status_ = upstream.status(), .headers_ = headers });
-    if (upstream.ok() && upstreamPath.ends_with(".m3u8")) {
+    std::optional<std::string> rewritten;
+    if (upstream.ok() && playlist) {
         auto playlistResult = co_await upstream.bytes(2U * 1024U * 1024U);
         if (!playlistResult) {
             throwUpstreamFailure(playlistResult.error());
         }
-        const auto& playlist = *playlistResult;
-        auto rewritten = rewriteHlsPlaylist(playlist.text(), query);
-        if (co_await writer.commit() == ruvia::stream_commit_result::completed) {
-            co_return;
+        rewritten = rewriteHlsPlaylist(playlistResult->text(), std::string_view(target).substr(queryStart));
+    }
+    std::vector<ruvia::http_header_view> headers;
+    for (const auto& header : upstream.headers()) {
+        if (forwardedResponseHeader(header.name())) {
+            headers.push_back(header);
         }
-        co_await writer.write(std::move(rewritten));
+    }
+    auto head = context.stream({ .status_ = upstream.status(), .headers_ = headers });
+    auto committed = co_await std::move(head).commit();
+    if (!committed) {
+        co_return;
+    }
+    auto& writer = *committed;
+    if (rewritten) {
+        co_await writer.write(std::move(*rewritten));
     } else {
-        if (co_await writer.commit() == ruvia::stream_commit_result::completed) {
-            co_return;
-        }
         auto pipeResult = co_await upstream.body().pipe_to(writer);
         if (!pipeResult) {
             throwUpstreamFailure(pipeResult.error());
         }
     }
     if (!writer.aborted()) {
-        co_await writer.finish();
+        co_await std::move(writer).finish();
     }
 }
 

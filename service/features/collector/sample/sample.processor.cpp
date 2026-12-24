@@ -6,18 +6,9 @@
 
 namespace service::collector {
 
-void CollectorSampleProcessor::complete(message::ParsedDeviceMessage& sample, std::uint64_t sessionEpoch) const {
-    sample.sessionEpoch = sessionEpoch;
-    if (snapshot_ && !snapshot_->plans.empty()) {
-        if (const auto plan = snapshot_->plans.find(sample.deviceId); plan != snapshot_->plans.end()) {
-            sample.plan = plan->second;
-        }
-    }
-}
-
 void CollectorSampleProcessor::offer(std::span<message::ParsedDeviceMessage> samples, std::uint64_t sessionEpoch) {
     for (auto& sample : samples) {
-        complete(sample, sessionEpoch);
+        sample.sessionEpoch = sessionEpoch;
     }
     const auto rejected = buffer_.offer(samples);
     if (!rejected) {
@@ -33,7 +24,7 @@ void CollectorSampleProcessor::offer(std::span<message::ParsedDeviceMessage> sam
 
 telemetry::Receipt CollectorSampleProcessor::submit(std::span<message::ParsedDeviceMessage> samples, std::uint64_t sessionEpoch) {
     for (auto& sample : samples) {
-        complete(sample, sessionEpoch);
+        sample.sessionEpoch = sessionEpoch;
         sample.deduplicate = true;
     }
     return buffer_.submit(samples);

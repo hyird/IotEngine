@@ -8,9 +8,4 @@ ruvia::task<void> reconcileHub(service::middleware::RequestContext& c) {
     (void)co_await port.reconcile(service::common::connectionContext(c));
 }
 
-ruvia::task<void> queueEdgeConfig(service::middleware::RequestContext& c, std::string_view peerId) {
-    return service::common::requirePort<service::common::VpnControlPort>(c, "VPN control port is not registered")
-        .queueEdgeConfig(service::common::connectionContext(c), peerId, c.userId);
-}
-
 } // namespace service::vpn

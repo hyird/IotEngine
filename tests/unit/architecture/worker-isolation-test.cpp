@@ -2,11 +2,16 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
+
+#include <ruvia/task_combinators.h>
+#include <ruvia/worker_pool.h>
 
 #include "service/common/edge/edge.message.h"
 #include "service/common/messaging/redis_scope.h"
 #include "service/features/live/hub/hub.processor.h"
+#include "service/features/live/session/session.processor.h"
 
 namespace {
 
@@ -31,6 +36,50 @@ void verifyDirectedAddresses() {
                 service::message::serial_debug::eventTopic(otherScope, "node", "session-a"),
         "directed operation channels overlap"
     );
+}
+
+ruvia::task<void> verifyDirectedLiveScope(ruvia::worker_ref owner, ruvia::worker_ref peer) {
+    using service::common::LiveSessionRef;
+    constexpr LiveSessionRef session{ "first", "alice", "device" };
+    const auto directory = std::make_shared<service::live::session::Directory>();
+    std::vector<std::string> accepted;
+    const auto receive = [&](std::string scope) {
+        require(owner.is_current(), "scope applied outside its connection Worker");
+        accepted.push_back(std::move(scope));
+        return true;
+    };
+    auto active = directory->open(owner, session, receive);
+    const auto sibling = directory->open(owner, { "second", "alice", "device" }, [](std::string) -> bool {
+        throw std::runtime_error("scope leaked to another connection");
+    });
+    const auto remote = [directory, owner, peer](LiveSessionRef address, std::string scope) {
+        return ruvia::call_on(owner, peer, [directory, peer, address, scope = std::move(scope)]() mutable {
+            return directory->publishScope(peer, address, std::move(scope), {});
+        });
+    };
+
+    require(!co_await remote({ session.id, "bob", session.endpoint }, "wrong user"), "different user changed a live scope");
+    require(!co_await remote({ session.id, session.userId, "link" }, "wrong endpoint"), "different endpoint changed a live scope");
+    auto delayed = directory->publishScope(owner, session, "older", {});
+    require(co_await remote(session, "newer"), "cross-Worker scope was not acknowledged");
+    require(!co_await std::move(delayed), "delayed scope overwrote a newer replacement");
+
+    auto stale = directory->publishScope(owner, session, "stale", {});
+    active.reset();
+    require(!co_await remote(session, "closed"), "closed connection still accepted updates");
+    active = directory->open(owner, session, receive);
+    require(!co_await std::move(stale), "an old update crossed connection generations");
+    require(co_await directory->publishScope(owner, session, "local", {}), "local scope failed after rebinding");
+    require(accepted == std::vector<std::string>{ "newer", "local" }, "a rejected scope reached the listener");
+}
+
+void verifyLiveScopeWorkers() {
+    ruvia::worker_pool pool({ .loop_count_ = 2 });
+    pool.start();
+    const auto owner = pool.loop(0);
+    const auto peer = pool.loop(1);
+    owner.submit(verifyDirectedLiveScope(owner.worker(), peer.worker())).take_value().take_value();
+    pool.join();
 }
 
 // Verifies LiveHub's per-channel single-in-flight state machine prevents
@@ -169,6 +218,7 @@ void verifyLiveUnbindDuringDispatch() {
 int main() {
     try {
         verifyDirectedAddresses();
+        verifyLiveScopeWorkers();
         verifyLiveHubDynamicStateMachine();
         verifyLiveUnbindDuringDispatch();
         std::cout << "worker isolation tests passed\n";

@@ -26,7 +26,7 @@ class TelemetryRuntime final {
     Policies& policies_;
     Fanout fanout_;
     Owner owner_;
-    infra::WorkerTaskGroup<4> tasks_;
+    infra::WorkerTaskGroup<3 + Policies::kSources> tasks_;
 };
 
 } // namespace service::telemetry

@@ -26,7 +26,7 @@ class RoleController final {
     RUVIA_ROUTES_END
 
   private:
-    ruvia::task<ruvia::http_response> list(ruvia::context& c, const RoleListQuery& query) {
+    ruvia::task<ruvia::http_response> list(ruvia::buffered_context& c, const RoleListQuery& query) {
         const auto keyword = query.get<"keyword">()
             ? std::optional<std::string_view>(query.get<"keyword">()->view())
             : std::nullopt;
@@ -36,23 +36,23 @@ class RoleController final {
         co_return c.json(service::common::ok<RolePageResponse>(co_await RoleService::list(c, query.get<"page">(), query.get<"pageSize">(), keyword, status)));
     }
 
-    ruvia::task<ruvia::http_response> options(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> options(ruvia::buffered_context& c) {
         co_return c.json(service::common::ok<RoleOptionsResponse>(co_await RoleService::options(c)));
     }
 
-    ruvia::task<ruvia::http_response> create(ruvia::context& c, const CreateRoleBody& body) {
+    ruvia::task<ruvia::http_response> create(ruvia::buffered_context& c, const CreateRoleBody& body) {
         const auto principal = service::middleware::requireAuth(c);
         co_await RoleService::create(c, body, principal.userId);
         co_return c.json(service::common::operation("创建成功"));
     }
 
-    ruvia::task<ruvia::http_response> update(ruvia::context& c, const RoleIdParams& params, const UpdateRoleBody& body) {
+    ruvia::task<ruvia::http_response> update(ruvia::buffered_context& c, const RoleIdParams& params, const UpdateRoleBody& body) {
         const auto principal = service::middleware::requireAuth(c);
         co_await RoleService::update(c, params.get<"id">().view(), body, principal.userId);
         co_return c.json(service::common::operation("更新成功"));
     }
 
-    ruvia::task<ruvia::http_response> remove(ruvia::context& c, const RoleIdParams& params) {
+    ruvia::task<ruvia::http_response> remove(ruvia::buffered_context& c, const RoleIdParams& params) {
         const auto principal = service::middleware::requireAuth(c);
         co_await RoleService::remove(c, params.get<"id">().view(), principal.userId);
         co_return c.json(service::common::operation("删除成功"));

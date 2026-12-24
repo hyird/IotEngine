@@ -1,16 +1,16 @@
 #pragma once
 
-#include <optional>
+#include <functional>
+#include <memory>
 #include <string>
 #include <string_view>
 
 #include <ruvia/context.h>
-#include <ruvia/stop_token.h>
 #include <ruvia/task.h>
 
 namespace service::common {
 
-// Borrowed from the request for the duration of initialize or publishScope.
+// Borrowed only while registering a stream or addressing a scope update.
 struct LiveSessionRef final {
     std::string_view id;
     std::string_view userId;
@@ -18,16 +18,19 @@ struct LiveSessionRef final {
 };
 
 struct LiveSessionPort final {
-    ruvia::task<void> (*initialize)(ruvia::context&, LiveSessionRef, ruvia::stop_token){};
-    ruvia::task<std::optional<std::string>> (*loadScope)(ruvia::context&, std::string_view sessionId, ruvia::stop_token){};
-    ruvia::task<bool> (*renew)(ruvia::context&, std::string_view sessionId, ruvia::stop_token){};
-    ruvia::task<void> (*close)(ruvia::context&, std::string_view sessionId){};
-    // A PUT may arrive on a different Worker. Only notify an existing session
-    // whose owner and endpoint both match the authenticated request.
+    // Owned by the stream. Destruction withdraws the route before its callback
+    // or any connection-bound state can be released.
+    struct Registration {
+        virtual ~Registration() = default;
+    };
+
+    using AcceptScope = std::function<bool(std::string)>;
+    std::shared_ptr<Registration> (*open)(ruvia::context&, LiveSessionRef, AcceptScope){};
+    // Success means this exact connection accepted the replacement scope.
     ruvia::task<bool> (*publishScope)(ruvia::context&, LiveSessionRef, std::string scopeJson){};
 
     [[nodiscard]] explicit operator bool() const noexcept {
-        return initialize && loadScope && renew && close && publishScope;
+        return open && publishScope;
     }
 };
 

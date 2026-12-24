@@ -25,7 +25,8 @@ class DeviceExternalIoService final {
         }
     }
 
-    static ruvia::task<std::optional<DeviceExternalIoBody>> load(ruvia::db_repository<entities::ExternalIoSourceEntity> sources, std::string_view id);
+    template <typename Executor>
+    static ruvia::task<std::optional<DeviceExternalIoBody>> load(ruvia::db_repository<entities::ExternalIoSourceEntity, Executor> sources, std::string_view id);
 
     static ruvia::task<void> clear(ruvia::db_transaction& transaction, std::string_view id);
 

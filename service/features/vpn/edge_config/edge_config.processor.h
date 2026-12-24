@@ -21,12 +21,9 @@ namespace service::vpn::edge_config {
 // remain available to desktop discovery and the next enabled client.
 ruvia::task<void> applyConfigResult(ruvia::web_worker_context& context, const service::message::vpn::EdgeConfigResult& result);
 
-// Optional explicit delivery in the same claimed snapshot as the automatic
-// demand transitions. A manual request forces resend; reconnects are fenced
-// by the reporting session and the latest database capability.
+// Reconnects are fenced by the reporting session and the latest database
+// capability. Explicit configuration requests live on the peer until queued.
 struct Delivery final {
-    std::string_view peerId{};
-    std::string_view actorId{};
     std::span<const std::string> activated{};
     std::string_view sessionEpoch{};
 };

@@ -15,6 +15,7 @@ RUVIA_MODEL(
     LocalDelivery,
     RUVIA_REQUIRED_FIELD(instanceId, ruvia::model_string),
     RUVIA_REQUIRED_FIELD(connectionId, ruvia::model_string),
+    RUVIA_REQUIRED_FIELD(executionVersion, ruvia::model_string),
     RUVIA_REQUIRED_FIELD(sessionEpoch, std::uint64_t),
     RUVIA_REQUIRED_FIELD(linkId, ruvia::model_string),
     RUVIA_REQUIRED_FIELD(transport, ruvia::model_string),

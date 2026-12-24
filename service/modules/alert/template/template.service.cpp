@@ -16,6 +16,7 @@
 #include "service/common/http/http.h"
 #include "service/common/live/change.port.h"
 #include "service/common/types/uuid.h"
+#include "service/infra/database/commit.h"
 #include "service/infra/worker/uuid_v7.h"
 #include "service/modules/alert/alert.entity.h"
 #include "service/modules/alert/alert.error.h"
@@ -246,28 +247,30 @@ ruvia::task<ApplyTemplateResult> AlertTemplateService::apply(service::middleware
         .join(ruvia::db_join_type::inner, Device::table_name(), Device::column<"id">("device").to_expr() == ruvia::db_expr::table_column("requested", "device_id"))
         .and_where(Device::column<"deleted_at">("device").is_null())
         .and_where(!ruvia::db_predicate::exists(existing));
-    auto created = co_await db(c).in_transaction([&c, &source, &selected, &requested](ruvia::db_transaction& transaction) -> ruvia::task<std::vector<std::string>> {
+    rule::Changes changes;
+    co_await infra::database::commitAndNotify(db(c), [&](ruvia::db_transaction& transaction) -> ruvia::task<void> {
         auto createdBuilder = transaction.repository<Rule>().insert_builder();
         createdBuilder.insert_from(rule::kInsertColumns, source)
             .with("selected", selected)
             .with("requested", requested)
-            .returning({ { "id", Rule::column<"id">().to_expr().cast(Type::text) } });
-        auto ids = co_await createdBuilder.get_scalars<std::string>();
-        for (const auto& id : ids) {
+            .on_conflict(ruvia::db_do_nothing{})
+            .returning({ Rule::column<"id">().select(), Rule::column<"device_id">().select() });
+        for (auto& created : co_await createdBuilder.get_many()) {
+            changes.rules.push_back(std::move(created).take<"id">());
+            changes.devices.push_back(std::move(created).take<"device_id">());
             co_await service::auth::ResourceAcl::grantCreatorManage(
                 transaction,
                 c.worker_state<service::common::UuidV7State>(),
                 c.userId,
                 "alert_rule",
-                id
+                changes.rules.back()
             );
         }
-        co_return ids;
-    });
-    if (!created.empty()) {
-        common::changed(c, message::live::topic::kAuth);
-        common::changed(c, message::live::topic::kAlertRule, message::live::joinIds(created));
-    }
+    },
+                                              [&] {
+                                                  changes.notify(c, true);
+                                              });
+    auto& created = changes.rules;
     ruvia::model_array<ruvia::model_string> createdIds;
     createdIds.reserve(created.size());
     for (auto& id : created) {

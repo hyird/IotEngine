@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <exception>
 #include <utility>
 #include <vector>
 
@@ -17,6 +18,7 @@
 #include "service/common/types/uuid.h"
 #include "service/common/vpn/vpn.message.h"
 #include "service/common/vpn/wireguard.h"
+#include "service/infra/database/commit.h"
 #include "service/infra/worker/uuid_v7.h"
 #include "service/modules/edge_node/edge_node.tables.entity.h"
 #include "service/modules/system/audit/audit.service.h"
@@ -131,10 +133,10 @@ ruvia::task<VpnDesktopConfig> VpnDesktopService::enroll(service::middleware::Req
         co_return Enrollment{ std::move(id), std::move(networkId), true };
     });
     common::changed(c, message::live::topic::kVpn, networkId);
+    co_await reconcileHub(c);
     if (created) {
         co_await service::audit::recordSuccess(db(c), c.worker_state<service::common::UuidV7State>(), c.userId, "vpn.desktop.enroll", "vpn_peer", id);
     }
-    co_await reconcileHub(c);
     auto config = co_await VpnDesktopConfigService::config(c, id);
     co_return std::move(config.document);
 }
@@ -174,8 +176,8 @@ ruvia::task<VpnDesktopConfig> VpnDesktopService::updateSelection(service::middle
         co_return std::move(*networkId);
     });
     common::changed(c, message::live::topic::kVpn, changedNetwork);
-    co_await service::audit::recordSuccess(db(c), c.worker_state<service::common::UuidV7State>(), c.userId, "vpn.desktop.select", "vpn_peer", id);
     co_await reconcileHub(c);
+    co_await service::audit::recordSuccess(db(c), c.worker_state<service::common::UuidV7State>(), c.userId, "vpn.desktop.select", "vpn_peer", id);
     auto config = co_await VpnDesktopConfigService::config(c, id);
     co_return std::move(config.document);
 }
@@ -187,7 +189,7 @@ ruvia::task<void> VpnDesktopService::revoke(service::middleware::RequestContext&
                                         Pending,
                                         Confirmed };
     std::string networkId;
-    const auto release = co_await db(c).in_transaction([&c, id, &networkId](ruvia::db_transaction& tx) -> ruvia::task<Release> {
+    const auto revoke = [&c, id, &networkId](ruvia::db_transaction& tx) -> ruvia::task<Release> {
         auto existingBuilder = tx.repository<Peer>().query_builder();
         existingBuilder
             .select({ Peer::column<"status">().select(), Peer::column<"release_id">().select(), Peer::column<"network_id">().select() })
@@ -212,15 +214,25 @@ ruvia::task<void> VpnDesktopService::revoke(service::middleware::RequestContext&
         (void)co_await updateBuilder.execute();
         networkId = std::move(*peer).take<"network_id">();
         co_return Release::Started;
-    });
-    if (release == Release::Started) {
-        common::changed(c, message::vpn::kHubReleaseTopic);
-        common::changed(c, message::live::topic::kVpn, networkId);
-        co_await service::audit::recordSuccess(db(c), c.worker_state<service::common::UuidV7State>(), c.userId, "vpn.desktop.revoke", "vpn_peer", id);
+    };
+    Release release;
+    try {
+        release = co_await db(c).in_transaction(revoke);
+    } catch (...) {
+        if (!networkId.empty() && infra::database::commitUncertain(std::current_exception())) {
+            common::changed(c, message::vpn::kHubReleaseTopic);
+        }
+        throw;
     }
-    (void)co_await redis(c).del(service::message::vpn::desktopSessionKey(id));
+    if (release == Release::Started) {
+        common::changed(c, message::live::topic::kVpn, networkId);
+    }
     if (release != Release::Confirmed) {
         co_await reconcileHub(c);
+    }
+    (void)co_await redis(c).del(service::message::vpn::desktopSessionKey(id));
+    if (release == Release::Started) {
+        co_await service::audit::recordSuccess(db(c), c.worker_state<service::common::UuidV7State>(), c.userId, "vpn.desktop.revoke", "vpn_peer", id);
     }
 }
 

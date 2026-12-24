@@ -9,14 +9,12 @@ import {
     apiBase,
     databaseUrl,
     fixtureDirectory,
-    redisUrl,
 } from '../../fixtures/integration/architecture-fixture';
 import {
     ADMIN_USER_ID,
     issueAccessToken,
     until,
 } from '../../fixtures/integration/integration-helpers-fixture';
-import { watchTopic } from '../../fixtures/live/topic.fixture';
 
 const engine = Bun.env.IOT_TEST_ENGINE;
 assert(engine, 'IOT_TEST_ENGINE is required; run through CTest');
@@ -357,6 +355,7 @@ try {
         }, `station ${code} was not accepted`);
     }
     const offlineRule = `${tag}-offline`;
+    const rule = crypto.randomUUID();
     for (const [round, signal] of (['SIGKILL', 'SIGTERM'] as const).entries()) {
         // 最新值来自不同的帧；最后一帧观测时间更早，只补历史。
         const minute = observed + round * 600000;
@@ -426,6 +425,13 @@ try {
         assert.equal(Date.parse(before[2].reportTime ?? ''), minute + 120000);
         const anchor = history[1].at(-1)?.at ?? 0;
         spacedFrames = history[1].length;
+
+        if (signal === 'SIGTERM') {
+            // 只读目标不能通过管理 API 新建。模拟已有的历史规则，由启动恢复读取。
+            await db`INSERT INTO data_sync_rule(id,name,source_device_id,source_point_id,
+                target_device_id,target_point_id,created_by)
+                VALUES(${rule},${tag},${stationDevice},${levelPoint},${plainDevice},${counterPoint},${ADMIN_USER_ID})`;
+        }
 
         // 停机时正在途中的上报：未确认就由测站重发，历史只应有一条。
         const interrupted = stationFrame(2, ++sequence, minute, levelField('0100'));
@@ -521,18 +527,6 @@ try {
     console.log('PASS history is complete and spaced across both restarts');
 
     // 规则锁阻止下发，但不能阻止测站的持久化确认。重启后测站不再上报。
-    const rule = crypto.randomUUID();
-    const changes = await watchTopic(redisUrl, 'device');
-    try {
-        await db`INSERT INTO data_sync_rule(id,name,source_device_id,source_point_id,
-            target_device_id,target_point_id,created_by)
-            VALUES(${rule},${tag},${stationDevice},${levelPoint},${plainDevice},${counterPoint},${ADMIN_USER_ID})`;
-        // 只读目标不能通过规则 API 创建；真实设备配置变更使已持久化的路由重新生效。
-        await request('PUT', `/v1/devices/${plainDevice}/debug`, { enabled: true });
-        await changes.changed();
-    } finally {
-        await changes.close();
-    }
     await db.begin(async (tx) => {
         await tx`SELECT id FROM data_sync_rule WHERE id=${rule} FOR UPDATE`;
         await report(stationFrame(1, ++sequence, observed + 1800000, levelField('2345')));

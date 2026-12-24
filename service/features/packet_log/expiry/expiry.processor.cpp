@@ -18,6 +18,7 @@
 #include "service/common/live/change.port.h"
 #include "service/common/packet_log/packet_log.message.h"
 #include "service/features/packet_log/expiry/expiry.entity.h"
+#include "service/infra/database/commit.h"
 #include "service/modules/device/device.tables.entity.h"
 #include "service/modules/edge_node/edge_node.tables.entity.h"
 #include "service/modules/link/link.tables.entity.h"
@@ -89,27 +90,36 @@ ruvia::task<void> expireDebug(ruvia::web_worker_context& context, std::string_vi
         }
         co_return;
     }
-    const auto result = co_await ruvia::db(context).in_transaction([&context, eventId, claimId, kind, id](ruvia::db_transaction& tx) -> ruvia::task<Expiry> {
-        co_await ruvia::pg_transaction(tx).advisory_lock(message::lock::kAcquisitionConfiguration);
-        auto claim = tx.repository<Outbox>().query_builder();
-        claim.select({ Outbox::column<"id">().select() })
-            .where(Outbox::column<"id">() == eventId && Outbox::column<"claim_id">() == claimId)
-            .and_where(Outbox::column<"available_at">().to_expr() > ruvia::pg_expr::clock_timestamp())
-            .lock({ .mode_ = ruvia::db_row_lock::update });
-        if (!co_await claim.get_scalar<std::string>()) {
-            co_return Expiry::stale;
+    (void)co_await infra::database::commitAndNotify(
+        ruvia::db(context),
+        [&context, eventId, claimId, kind, id](ruvia::db_transaction& tx) -> ruvia::task<Expiry> {
+            co_await ruvia::pg_transaction(tx).advisory_lock(message::lock::kAcquisitionConfiguration);
+            auto claim = tx.repository<Outbox>().query_builder();
+            claim.select({ Outbox::column<"id">().select() })
+                .where(Outbox::column<"id">() == eventId && Outbox::column<"claim_id">() == claimId)
+                .and_where(Outbox::column<"available_at">().to_expr() > ruvia::pg_expr::clock_timestamp())
+                .lock({ .mode_ = ruvia::db_row_lock::update });
+            if (!co_await claim.get_scalar<std::string>()) {
+                co_return Expiry::stale;
+            }
+            if (kind == "device") {
+                co_return co_await disable<Device>(context, tx, id);
+            }
+            co_return co_await disable<Link>(context, tx, id);
+        },
+        [&](Expiry result) {
+            if (result == Expiry::stale) {
+                return;
+            }
+            common::outboxPublished(context);
+            if (result == Expiry::snapshot) {
+                common::outboxReady(context);
+            } else {
+                common::configurationChanged(context);
+            }
+            common::changed(context, kind == "device" ? message::live::topic::kDevice : message::live::topic::kLink, id);
         }
-        if (kind == "device") {
-            co_return co_await disable<Device>(context, tx, id);
-        }
-        co_return co_await disable<Link>(context, tx, id);
-    });
-    if (result != Expiry::stale) {
-        common::changed(context, kind == "device" ? message::live::topic::kDevice : message::live::topic::kLink, id);
-    }
-    if (result == Expiry::snapshot) {
-        common::outboxReady(context);
-    }
+    );
 }
 
 } // namespace service::packet_log

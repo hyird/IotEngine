@@ -20,7 +20,7 @@ namespace service::device {
 // The request coroutine owns this query until serveLiveDynamic has stopped using its channels.
 class DeviceLiveQuery final {
   public:
-    ruvia::task<void> serve(ruvia::context& c, const DeviceEventsQuery& events) &;
+    ruvia::task<void> serve(ruvia::stream_context& c, const DeviceEventsQuery& events) &;
 
     static ruvia::task<void> updateScope(ruvia::context& c, const DeviceSessionParams& params, const DeviceEventsScopeBody& body);
 
@@ -37,8 +37,8 @@ class DeviceLiveQuery final {
 
 class ModbusDeviceLiveQuery final {
   public:
-    static ruvia::task<void> serve(ruvia::context& c, const ModbusDevicesQuery& query);
-    static ruvia::task<void> serveCommands(ruvia::context& c, const service::command::ModbusCommandEventsQuery& query);
+    static ruvia::task<void> serve(ruvia::stream_context& c, const ModbusDevicesQuery& query);
+    static ruvia::task<void> serveCommands(ruvia::stream_context& c, const service::command::ModbusCommandEventsQuery& query);
 };
 
 } // namespace service::device

@@ -37,7 +37,7 @@ std::vector<ruvia::json_value> sourceValues(std::span<const std::string_view> so
     return result;
 }
 
-message::CalculationPlan compile(std::string configuration, std::string key, bool separate, std::vector<common::DerivedPoint> definitions) {
+message::CalculationPlan compile(std::string configuration, std::string key, bool separate, std::vector<common::DerivedPoint> definitions, std::string_view snapshotContent) {
     std::set<std::string, std::less<>> inputs;
     for (const auto& definition : definitions) {
         for (const auto& [alias, id] : definition.inputs) {
@@ -47,17 +47,17 @@ message::CalculationPlan compile(std::string configuration, std::string key, boo
     for (const auto& definition : definitions) {
         inputs.erase(definition.id);
     }
-    return std::make_shared<const DeviceCalculation>(std::move(configuration), std::move(key), Calculation(std::move(definitions)), std::move(inputs), separate);
+    return std::make_shared<const DeviceCalculation>(std::move(configuration), std::move(key), Calculation(std::move(definitions)), std::move(inputs), separate, std::string(snapshotContent));
 }
 
-message::CalculationPlan loadPlan(std::string_view wire) {
+message::CalculationPlan loadPlan(std::string_view wire, std::string_view snapshotContent) {
     const auto value = ruvia::json_value::parse(wire).value();
     const auto header = value.get<PlanHeader>().value();
     auto definitions = pointPort().decode(value);
     if (definitions.empty()) {
         throw std::invalid_argument("empty derived plan");
     }
-    return compile(std::string(wire), std::string(header.get<"key">().view()), header.get<"separate">(), std::move(definitions));
+    return compile(std::string(wire), std::string(header.get<"key">().view()), header.get<"separate">(), std::move(definitions), snapshotContent);
 }
 
 void addPoints(message::ReportedPoints& fields, const DeviceCalculation& device, const Samples& values) {
@@ -96,9 +96,12 @@ Input derivedMessage(const DeviceCalculation& device, const Input& input, const 
     return result;
 }
 
-Trigger triggerFor(const Input& input, std::string_view key, std::int64_t at) {
+Trigger triggerFor(const Input& input, const DeviceCalculation& device, std::int64_t at) {
     Trigger trigger;
-    trigger.set<"device">(input.deviceId).set<"link">(input.linkId).set<"model">(input.modelId).set<"code">(input.deviceCode).set<"protocol">(input.protocol).set<"connection">(input.connectionId).set<"session">(input.sessionEpoch).set<"policy">(input.storagePolicy).set<"interval">(input.storageIntervalSeconds).set<"onlineWindow">(input.onlineWindowMs).set<"digest">(input.configurationDigest).set<"key">(key).set<"record">(input.acquisitionId).set<"at">(at);
+    trigger.set<"device">(input.deviceId).set<"link">(input.linkId).set<"model">(input.modelId).set<"code">(input.deviceCode).set<"protocol">(input.protocol).set<"connection">(input.connectionId).set<"session">(input.sessionEpoch).set<"policy">(input.storagePolicy).set<"interval">(input.storageIntervalSeconds).set<"onlineWindow">(input.onlineWindowMs).set<"digest">(input.configurationDigest).set<"key">(device.stateKey).set<"record">(input.acquisitionId).set<"at">(at);
+    if (!device.snapshotContent.empty()) {
+        trigger.set<"content">(device.snapshotContent);
+    }
     return trigger;
 }
 } // namespace
@@ -157,7 +160,7 @@ message::CalculationPlan DerivedPointProcessor::project(std::string_view deviceI
     for (const auto& point : definitions) {
         ordered.push_back(std::move(byId.at(point.id)));
     }
-    return compile(ruvia::to_json(plan), std::move(key), separate, std::move(definitions));
+    return compile(ruvia::to_json(plan), std::move(key), separate, std::move(definitions), snapshotDigest);
 }
 
 void Checkpoint::restore(std::string_view json) {
@@ -166,7 +169,8 @@ void Checkpoint::restore(std::string_view json) {
         return;
     }
     auto stored = ruvia::parse_json<persistence::StoredCalculation>(json).value();
-    program_ = loadPlan(stored.get<"plan">().view());
+    const auto& content = stored.get<"trigger">().get<"content">();
+    program_ = loadPlan(stored.get<"plan">().view(), content ? content->view() : std::string_view{});
     state_ = StateCodec::decode(stored.get<"state">().view());
     trigger_ = std::move(stored).take<"trigger">();
     due_ = program_->calculation.nextDeadline(state_, trigger_->get<"at">());
@@ -231,7 +235,13 @@ std::optional<Input> Checkpoint::advance(Input& input) {
     // 重连或从检查点恢复时对象地址会变化，配置身份不变就保留窗口。
     if (program_ != input.plan) {
         if (program_ && program_->stateKey != input.plan->stateKey) {
-            *this = {};
+            // 升级前仅有报文摘要。只有同一节点、同一设备、同一不可变快照可原地迁移。
+            const bool sameLegacySnapshot = !trigger_->get<"content">() && !input.plan->snapshotContent.empty() && !input.configurationDigest.empty() &&
+                trigger_->get<"digest">().view() == input.configurationDigest && trigger_->get<"device">().view() == input.deviceId &&
+                trigger_->get<"connection">().view() == input.connectionId;
+            if (!sameLegacySnapshot) {
+                *this = {};
+            }
         }
         program_ = input.plan;
     }
@@ -258,7 +268,7 @@ std::optional<Input> Checkpoint::advance(Input& input) {
         now = (std::max)(now, trigger_->get<"at">());
     }
     const auto outputs = device.calculation.advance(state_, incoming, now);
-    trigger_ = triggerFor(input, device.stateKey, now);
+    trigger_ = triggerFor(input, device, now);
     due_ = device.calculation.nextDeadline(state_, now);
     if (device.multipleSources) {
         if (!outputs.empty()) {

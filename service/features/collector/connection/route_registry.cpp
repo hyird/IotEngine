@@ -10,9 +10,14 @@ namespace service::collector {
 RouteRegistry::RouteRegistry(Directory& directory, const common::WorkerIdentity& identity, const ConnectionRegistry& connections)
     : directory_(directory), workerIndex_(identity.index), index_(connections) {}
 
+bool RouteRegistry::current(std::string_view deviceId, std::string_view connectionId, std::uint64_t epoch) const {
+    return !stopping_ && index_.connections_.live(connectionId, epoch) &&
+        directory_.owns(deviceId, workerIndex_, connectionId, epoch);
+}
+
 bool RouteRegistry::bind(const ProtocolAction& action, std::uint64_t epoch) {
     const auto active = [&] {
-        return !stopping_ && index_.connections_.live(action.connectionId, epoch) && index_.connections_.session(action.connectionId) == epoch;
+        return !stopping_ && index_.connections_.live(action.connectionId, epoch);
     };
     if (!active() || !directory_.bind(action.deviceId, workerIndex_, action.connectionId, epoch)) {
         return false;

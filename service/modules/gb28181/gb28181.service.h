@@ -85,7 +85,7 @@ class MediaProxyService final {
         return output;
     }
 
-    static ruvia::task<void> forward(ruvia::context& context);
+    static ruvia::task<void> forward(ruvia::stream_context& context);
 };
 
 } // namespace service::gb28181

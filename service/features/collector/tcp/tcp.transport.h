@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -17,6 +18,8 @@
 #include <system_error>
 #include <utility>
 #include <vector>
+
+#include <ruvia/move_only_function.h>
 
 #include "service/common/types/uuid.h"
 #include "service/infra/worker/uuid_v7.h"
@@ -38,10 +41,11 @@ class TcpTransport final {
     // 在所属 Worker 上合并同一链路的变化，回调中读取当前状态。
     using StateHandler = std::function<void(const std::string&)>;
     using WriteHandler = std::function<void(bool)>;
+    using WriteAdmission = ruvia::move_only_function<bool(const ProtocolConnectionInfo&)>;
 
-    TcpTransport(service::common::UuidV7State& uuidState, asio::io_context& ioContext, TcpDeadlineCallbacks deadlines, std::size_t workerIndex, std::size_t workerCount, ConnectedHandler onConnected, PacketHandler onPacket, DisconnectedHandler onDisconnected, StateHandler onState)
+    TcpTransport(service::common::UuidV7State& uuidState, asio::io_context& ioContext, TcpDeadlineCallbacks deadlines, std::size_t workerIndex, TcpTargetClaims& targets, ConnectedHandler onConnected, PacketHandler onPacket, DisconnectedHandler onDisconnected, StateHandler onState)
         : uuidState_(uuidState), ioContext_(ioContext), deadlines_(std::move(deadlines)), workerIndex_(workerIndex),
-          workerCount_(workerCount), onConnected_(std::move(onConnected)),
+          targets_(targets), onConnected_(std::move(onConnected)),
           onPacket_(std::move(onPacket)), onDisconnected_(std::move(onDisconnected)),
           onState_(std::move(onState)) {}
 
@@ -60,7 +64,7 @@ class TcpTransport final {
 
     [[nodiscard]] std::uint64_t advanceSessionEpoch(std::string_view connectionId);
 
-    void send(std::string_view connectionId, std::vector<std::uint8_t> bytes, WriteHandler onDone = {}) {
+    void send(std::string_view connectionId, std::vector<std::uint8_t> bytes, WriteHandler onDone = {}, WriteAdmission admit = {}) {
         const auto current = connections_.find(connectionId);
         if (current == connections_.end()) {
             if (onDone) {
@@ -70,7 +74,7 @@ class TcpTransport final {
         }
         // 发送失败回调可以同步关闭并摘掉该连接。
         auto connection = current->second;
-        connection->send(std::move(bytes), std::move(onDone));
+        connection->send(std::move(bytes), std::move(onDone), std::move(admit));
     }
 
     [[nodiscard]] std::optional<LinkState> linkState(std::string_view linkId) const;
@@ -105,7 +109,7 @@ class TcpTransport final {
 
         void close(std::string reason) { finish(std::move(reason)); }
 
-        void send(std::vector<std::uint8_t> bytes, WriteHandler handler) {
+        void send(std::vector<std::uint8_t> bytes, WriteHandler handler, WriteAdmission admit) {
             constexpr std::size_t kMaxWriteQueueSize = 512;
             if (closed_ || writes_.size() >= kMaxWriteQueueSize) {
                 if (handler) {
@@ -116,7 +120,7 @@ class TcpTransport final {
                 }
                 return;
             }
-            writes_.push_back({ std::move(bytes), std::move(handler) });
+            writes_.push_back({ std::move(bytes), std::move(handler), std::move(admit), info_.sessionEpoch });
             if (!writing_) {
                 writeNext();
             }
@@ -126,6 +130,8 @@ class TcpTransport final {
         struct PendingWrite {
             std::vector<std::uint8_t> bytes;
             WriteHandler handler;
+            WriteAdmission admit;
+            std::uint64_t epoch;
         };
 
         void read() {
@@ -149,11 +155,24 @@ class TcpTransport final {
         }
 
         void writeNext() {
+            writing_ = true;
+            // 入队不等于已发送。前一帧写完后，旧代次及已失去归属的命令不能再进 socket。
+            while (!closed_ && !writes_.empty()) {
+                auto& next = writes_.front();
+                auto admit = std::move(next.admit);
+                if (next.epoch == info_.sessionEpoch && (!admit || admit(info_))) {
+                    break;
+                }
+                auto handler = std::move(next.handler);
+                writes_.pop_front();
+                if (handler) {
+                    handler(false);
+                }
+            }
             if (closed_ || writes_.empty()) {
                 writing_ = false;
                 return;
             }
-            writing_ = true;
             asio::async_write(socket_, asio::buffer(writes_.front().bytes), [self = shared_from_this()](const std::error_code& error, std::size_t) {
                 if (self->closed_) {
                     return;
@@ -304,11 +323,14 @@ class TcpTransport final {
         }
 
         void stop() {
-            stopped = true;
+            if (std::exchange(stopped, true)) {
+                return;
+            }
             cancelConnect();
             if (!connectionId.empty()) {
                 owner.close(std::exchange(connectionId, {}), "local_closed");
             }
+            owner.targets_.release(linkId, target.id);
         }
 
         void connect() {
@@ -444,8 +466,7 @@ class TcpTransport final {
     };
 
     void startServer(const LinkDefinition& link, LinkRuntime& runtime);
-    [[nodiscard]] bool ownsTarget(std::string_view link, const LinkTargetDefinition& target) const noexcept;
-    void startDefinition(const LinkDefinition& link);
+    std::size_t startDefinition(const LinkDefinition& link, std::size_t allowance = std::numeric_limits<std::size_t>::max());
     void startClient(const LinkDefinition& link, LinkRuntime& runtime, const LinkTargetDefinition& target);
     void reconcileClientTargets(const LinkDefinition& link, LinkRuntime& runtime, const std::set<ClientTargetKey>& restartClientTargets);
     void addConnection(std::string linkId, std::string targetId, std::string id, std::string remote, asio::ip::tcp::socket socket);
@@ -466,7 +487,7 @@ class TcpTransport final {
     asio::io_context& ioContext_;
     TcpDeadlineCallbacks deadlines_;
     std::size_t workerIndex_ = 0;
-    std::size_t workerCount_ = 1;
+    TcpTargetClaims& targets_;
     ConnectedHandler onConnected_;
     PacketHandler onPacket_;
     DisconnectedHandler onDisconnected_;

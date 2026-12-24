@@ -107,8 +107,8 @@ void CollectorRuntime::registerSdkRoute() {
     media::SdkSupervisor::CollectorCallbacks callbacks;
     callbacks.onStreamChanged = [this](std::string app, std::string stream, std::string schema, bool online, int readerCount) {
         if (!stopping_ && !directory_->streamDevice(stream).empty()) {
-            streams_.updateStreamChanged(app, stream, schema, online, readerCount);
-            sip_->markStreamOnline(stream, online);
+            const bool streamOnline = streams_.updateStreamChanged(app, stream, schema, online, readerCount);
+            sip_->markStreamOnline(stream, streamOnline);
         }
     };
     callbacks.onRtpDetached = [this](std::string stream) {
@@ -144,6 +144,9 @@ ruvia::task<void> CollectorRuntime::initialize() {
                                                     // Failures in earlier background cleanup are not its receipt.
                                                     lastSipBarrierSequence_ = projectionQueue_.sequence();
                                                     return !stopping_ && !projectionQueue_.barriersFull() && projectionQueue_.size() < 2 * kProjectionBarrierCapacity;
+                                                },
+                                                [this](const std::string& id, std::uint64_t generation) {
+                                                    return directory_->owns(id, { index_, generation });
                                                 });
         sip_->setAcknowledgementHandler([this](ProjectionCompletion completion) {
             enqueueBarrier(std::move(completion), lastSipBarrierSequence_);
@@ -268,8 +271,8 @@ ruvia::task<void> CollectorRuntime::drainProjection(ruvia::lane_lease lease) {
         if (const auto* barrier = std::get_if<ProjectionBarrier>(&event)) {
             barrier->complete(!projectionQueue_.failedBetween(barrier->after, barrier->through));
         } else {
-            const auto* device = std::get_if<DeviceProjection>(&event);
-            const auto sequences = device ? device->sequences : std::get<StreamProjection>(event).sequences;
+            auto* device = std::get_if<DeviceProjection>(&event);
+            auto sequences = std::move(device ? device->sequences : std::get<StreamProjection>(event).sequences);
             bool persisted = false;
             try {
                 persisted = co_await projector_.submit(event, projectionScope_.token());
@@ -277,7 +280,7 @@ ruvia::task<void> CollectorRuntime::drainProjection(ruvia::lane_lease lease) {
                 LOG_WARN << "[GB28181] projection not confirmed: " << error.what();
             }
             if (!persisted) {
-                projectionQueue_.recordFailure(sequences);
+                projectionQueue_.recordFailure(std::move(sequences));
             }
         }
         projectionQueue_.pruneFailures(std::min(lastSipBarrierSequence_, activeControlProjection_.value_or(projectionQueue_.sequence())));
@@ -295,9 +298,20 @@ ruvia::task<void> CollectorRuntime::controlLoop() {
         try {
             const auto before = projectionQueue_.sequence();
             activeControlProjection_ = before;
-            auto result = execute(item->payload);
-            if (projectionQueue_.sequence() != before && !(co_await waitForProjection(before))) {
-                throw std::runtime_error("GB28181 projection was not durably confirmed");
+            auto& command = item->payload;
+            sip::SipServer::Control control{ command.owner.generation, command.deadline, command.stop };
+            auto result = execute(command, control);
+            const bool persisted = projectionQueue_.sequence() == before || co_await waitForProjection(before);
+            bool sent = true;
+            if (control.written) {
+                auto write = co_await control.written->wait({ .timeout_ = ruvia::operation_timeout(control.deadline), .stop_token_ = control.stop });
+                sent = write.has_value() && std::move(write).take_value() && directory_->owns(command.request.deviceId, command.owner);
+            }
+            if (!sent || !persisted) {
+                if (const auto* preview = std::get_if<message::gb28181::PreviewStart>(&result)) {
+                    (void)sip_->stopPreview(std::string(preview->get<"sessionId">()->view()));
+                }
+                throw std::runtime_error(sent ? "GB28181 projection was not durably confirmed" : "GB28181 SIP write was not confirmed");
             }
             item->settle(std::move(result));
         } catch (...) {
@@ -307,8 +321,9 @@ ruvia::task<void> CollectorRuntime::controlLoop() {
     }
 }
 
-message::gb28181::ControlResult CollectorRuntime::execute(Command& command) {
-    if (stopping_ || projectionQueue_.barriersFull() || command.owner.collector != index_ || !directory_->executable(command)) {
+message::gb28181::ControlResult CollectorRuntime::execute(Command& command, sip::SipServer::Control& control) {
+    if (stopping_ || projectionQueue_.barriersFull() || command.owner.collector != index_ ||
+        !devices_.registered(command.request.deviceId, command.owner.generation) || !directory_->executable(command)) {
         throw std::runtime_error("GB28181 command expired, cancelled or lost its owner");
     }
     auto& request = command.request;
@@ -317,7 +332,7 @@ message::gb28181::ControlResult CollectorRuntime::execute(Command& command) {
     using Operation = message::gb28181::Operation;
     switch (request.operation) {
         case Operation::Catalog:
-            if (sip_->queryCatalog(id)) {
+            if (sip_->queryCatalog(id, &control)) {
                 return {};
             }
             break;
@@ -332,7 +347,7 @@ message::gb28181::ControlResult CollectorRuntime::execute(Command& command) {
             }
             break;
         case Operation::PreviewStart: {
-            const auto preview = sip_->startPreview(id, channel);
+            const auto preview = sip_->startPreview(id, channel, &control);
             if (!preview) {
                 break;
             }
@@ -343,7 +358,7 @@ message::gb28181::ControlResult CollectorRuntime::execute(Command& command) {
             return control_protocol::previewStart(*preview);
         }
         case Operation::PreviewStop:
-            if (const auto result = sip_->stopPreview(request.sessionId)) {
+            if (const auto result = sip_->stopPreview(request.sessionId, &control)) {
                 return control_protocol::previewStop(*result);
             }
             break;
@@ -353,12 +368,12 @@ message::gb28181::ControlResult CollectorRuntime::execute(Command& command) {
             }
             break;
         case Operation::Ptz:
-            if (sip_->sendPtzControl(id, channel, request.action, request.speed)) {
+            if (sip_->sendPtzControl(id, channel, request.action, request.speed, &control)) {
                 return {};
             }
             break;
         case Operation::PtzPosition:
-            if (sip_->sendPtzPreciseControl(id, channel, request.pan, request.tilt, request.zoom)) {
+            if (sip_->sendPtzPreciseControl(id, channel, request.pan, request.tilt, request.zoom, &control)) {
                 return {};
             }
             break;

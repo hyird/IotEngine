@@ -143,6 +143,12 @@ void testNodeConfiguration() {
     const std::vector<std::string> channels{ "" };
     require(build({}, deviceModel("Modbus"), channels).rejection.find("DTU") != std::string::npos, "a node without transparent transmission accepted its channels");
     require(build(R"({"dtu":true})", deviceModel("Modbus"), channels).rejection.empty(), "a declared transparent transmission was rejected");
+    std::vector<std::string> full(512);
+    const auto limit = ConfigSnapshotCodec::configuration(R"({"dtu":true})", full, {});
+    require(limit.rejection.empty() && limit.items.size() == 512, "the last valid DTU item was rejected");
+    full.emplace_back();
+    const auto overflow = ConfigSnapshotCodec::configuration(R"({"dtu":true})", full, {});
+    require(overflow.rejection.find("512") != std::string::npos && overflow.content.empty() && overflow.items.empty(), "a partial snapshot was allowed past the firmware limit");
 }
 
 void testStorageInterval() {

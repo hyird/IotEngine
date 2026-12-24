@@ -2,9 +2,14 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <exception>
 #include <memory>
+#include <optional>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -19,6 +24,7 @@
 #include <ruvia/worker_timer.h>
 
 #include "service/common/command/command.message.h"
+#include "service/common/database/advisory_lock.h"
 #include "service/common/live/change.port.h"
 #include "service/common/types/uuid.h"
 #include "service/common/worker/identity.h"
@@ -27,6 +33,7 @@
 #include "service/features/command/dispatch/command_dispatcher.internal.h"
 #include "service/features/command/result/result_projector.h"
 #include "service/features/edge/session/session.processor.h"
+#include "service/infra/database/commit.h"
 #include "service/infra/logging/log.h"
 #include "service/infra/redis/commands.h"
 #include "service/infra/worker/work_signal.h"
@@ -39,29 +46,85 @@ using Operation = entities::CommandOperationEntity;
 using Type = ruvia::db_data_type;
 
 using detail::DispatchOutcome;
+using Clock = std::chrono::steady_clock;
+using Deadline = std::optional<Clock::time_point>;
+using Local = collector::Commands::Local;
+using namespace std::chrono_literals;
+
+constexpr std::size_t kClaimBatch = 16;
+constexpr std::size_t kExpiryBatch = 256;
+constexpr auto kContention = 25ms;
+constexpr auto kRetry = 250ms;
+
+auto& commandsFor(ruvia::web_worker_context& context) {
+    return *context.worker_state<std::shared_ptr<collector::Commands>>();
+}
+
+Local& localFor(ruvia::web_worker_context& context) {
+    return commandsFor(context).local(context.worker_state<std::optional<common::WorkerIdentity>>().value().index);
+}
+
+auto databaseFor(ruvia::web_worker_context& context, ruvia::stop_token stop) {
+    return db(context).with_options({ .timeout_ = 2s, .stop_token_ = std::move(stop) });
+}
 
 // deadline 只存在于有投递信息的操作；无投递记录的状态行不参与认领、过期或唤醒。
-auto activeDeliveries(ruvia::db_repository<Operation> operations) {
+template <typename Executor>
+auto activeDeliveries(ruvia::db_repository<Operation, Executor> operations) {
     auto builder = operations.query_builder("o");
     builder.where(Operation::column<"completed_at">("o").is_null())
         .and_where(Operation::column<"deadline">("o").is_not_null());
     return builder;
 }
 
-auto pendingDelivery() {
-    return (Operation::column<"status">("o") == "ACCEPTED") && Operation::column<"claimed_at">("o").is_null();
+// 每台设备只取队首。SKIP LOCKED 不能绕过同设备正在认领的前项；
+// 提交认领后 DISPATCHING 继续保护移交顺序，其他设备可同时前进。
+auto candidates(ruvia::db_repository<Operation> operations) {
+    const auto before = Operation::column<"created_at">("p").to_expr() < Operation::column<"created_at">("o").to_expr() ||
+        ((Operation::column<"created_at">("p") == Operation::column<"created_at">("o")) &&
+         (Operation::column<"id">("p").to_expr() < Operation::column<"id">("o").to_expr()));
+    auto prior = operations.query_builder("p");
+    prior.select({ Operation::column<"id">("p").select() })
+        .where(Operation::column<"device_id">("p") == Operation::column<"device_id">("o"))
+        .and_where(Operation::column<"completed_at">("p").is_null())
+        .and_where(Operation::column<"deadline">("p").is_not_null())
+        .and_where((Operation::column<"status">("p") == "DISPATCHING") || ((Operation::column<"status">("p") == "ACCEPTED") && Operation::column<"claimed_at">("p").is_null() && before));
+
+    auto pending = activeDeliveries(operations);
+    pending.select({ Operation::column<"id">("o").select() })
+        .and_where(Operation::column<"status">("o") == "ACCEPTED")
+        .and_where(Operation::column<"claimed_at">("o").is_null())
+        .and_where(Operation::column<"deadline">("o").to_expr() > ruvia::db_expr::now())
+        .and_where(prior.not_exists());
+    return pending;
+}
+
+// 空批之后可能有新提交。只有实际观察到行锁冲突才退避，不能把新积压当成竞争。
+ruvia::task<Deadline> afterEmptyClaim(ruvia::db_executor database) {
+    auto pending = candidates(database.repository<Operation>());
+    pending.order_by(Operation::column<"created_at">("o").asc())
+        .add_order_by(Operation::column<"id">("o").asc())
+        .lock({ .mode_ = ruvia::db_row_lock::update, .wait_ = ruvia::db_row_lock_wait::nowait });
+    try {
+        if (co_await pending.get_scalar<ruvia::uuid>()) {
+            co_return Clock::now();
+        }
+        co_return std::nullopt;
+    } catch (const ruvia::db_error& error) {
+        if (error.sqlstate() != "55P03") {
+            throw;
+        }
+    }
+    co_return ruvia::deadline_after(kContention);
 }
 
 // 一次原子认领，先按创建顺序锁定候选键，写入后再排序（RETURNING 不保证顺序）。
 auto claimCommandsQuery(ruvia::db_repository<Operation> operations) {
-    auto pending = activeDeliveries(operations);
-    pending.select({ Operation::column<"id">("o").select() })
-        .and_where(pendingDelivery())
-        .and_where(Operation::column<"deadline">("o").to_expr() > ruvia::db_expr::now())
-        .order_by(Operation::column<"created_at">("o").asc())
+    auto pending = candidates(operations);
+    pending.order_by(Operation::column<"created_at">("o").asc())
         .add_order_by(Operation::column<"id">("o").asc())
-        .lock({ .mode_ = ruvia::db_row_lock::update, .skip_locked_ = true })
-        .limit(16);
+        .lock({ .mode_ = ruvia::db_row_lock::update, .wait_ = ruvia::db_row_lock_wait::skip_locked })
+        .limit(kClaimBatch);
 
     auto claim = operations.update_builder("o");
     claim.set(Operation::column<"claimed_at">().set_now())
@@ -102,7 +165,8 @@ auto claimCommandsQuery(ruvia::db_repository<Operation> operations) {
     return result;
 }
 
-auto outcomeOperationsUpdate(ruvia::db_repository<Operation> operations, const std::vector<DispatchOutcome>& outcomes) {
+template <typename Executor>
+auto outcomeOperationsUpdate(ruvia::db_repository<Operation, Executor> operations, const std::vector<DispatchOutcome>& outcomes) {
     ruvia::db_query incoming;
     for (const auto& outcome : outcomes) {
         incoming.values({
@@ -115,33 +179,40 @@ auto outcomeOperationsUpdate(ruvia::db_repository<Operation> operations, const s
     const auto status = ruvia::db_expr::table_column("incoming", "status");
     const auto published = status == ruvia::db_expr::value("AWAITING_RESULT");
     const auto dispatching = Operation::column<"status">("o") == "DISPATCHING";
+    // 即使 Redis 回包丢失，也可能在过期清理之后才完成 RPUSH。
+    const auto expiredDuringPush = (status == ruvia::db_expr::value("UNKNOWN")) &&
+        (Operation::column<"queue_kind">("o") == "list") &&
+        (Operation::column<"status">("o") == "REJECTED") &&
+        (Operation::column<"reason">("o") == "dispatch_deadline_expired");
     // 入队与记录结果之间可能已有回执或超时。此时只补投递时间，不覆盖终态。
     auto builder = operations.update_builder("o");
     builder.with("incoming", incoming, { .columns_ = columns })
         .set(Operation::column<"status">().set(ruvia::db_expr::case_when({ { dispatching, status } }, Operation::column<"status">("o").to_expr())))
         .set(Operation::column<"reason">().set(ruvia::db_expr::case_when({ { dispatching, ruvia::db_expr::table_column("incoming", "reason") } }, Operation::column<"reason">("o").to_expr())))
-        .set(Operation::column<"completed_at">().set(ruvia::db_expr::case_when({ { published, Operation::column<"completed_at">("o").to_expr() } }, ruvia::db_expr::now())))
+        .set(Operation::column<"completed_at">().set(ruvia::db_expr::case_when({ { published || expiredDuringPush, Operation::column<"completed_at">("o").to_expr() } }, ruvia::db_expr::now())))
         .set(Operation::column<"dispatched_at">().set(ruvia::db_expr::case_when({ { published, ruvia::db_expr::coalesce({ Operation::column<"dispatched_at">("o").to_expr(), ruvia::db_expr::now() }) } }, Operation::column<"dispatched_at">("o").to_expr())));
     ruvia::pg_write_query_builder(builder)
         .update_from_cte("incoming")
         .builder()
         .where(Operation::column<"id">("o").to_expr() == ruvia::db_expr::table_column("incoming", "id"))
-        .and_where(dispatching || (published && Operation::column<"dispatched_at">("o").is_null()));
+        .and_where(dispatching || (published && Operation::column<"dispatched_at">("o").is_null()) || expiredDuringPush);
     return builder;
 }
 
 auto overdueOperationsUpdate(ruvia::db_transaction& expiry) {
     auto due = activeDeliveries(expiry.repository<Operation>());
-    due.select({ Operation::column<"id">("o").select(), Operation::column<"claimed_at">("o").select() })
+    due.select({ Operation::column<"id">("o").select() })
         .and_where(Operation::column<"deadline">("o").to_expr() <= ruvia::db_expr::now())
         .order_by(Operation::column<"deadline">("o").asc())
         .add_order_by(Operation::column<"id">("o").asc())
-        .lock({ .mode_ = ruvia::db_row_lock::update, .skip_locked_ = true })
-        .limit(256);
+        .lock({ .mode_ = ruvia::db_row_lock::update, .wait_ = ruvia::db_row_lock_wait::skip_locked })
+        .limit(kExpiryBatch);
 
-    const auto unclaimed = Operation::column<"claimed_at">("due").is_null();
-    const auto status = ruvia::db_expr::case_when({ { unclaimed, ruvia::db_expr::value(CommandDispatcher::expiredState(false)) } }, ruvia::db_expr::value(CommandDispatcher::expiredState(true)));
-    const auto reason = ruvia::db_expr::case_when({ { unclaimed, ruvia::db_expr::value("dispatch_deadline_expired") } }, ruvia::db_expr::value("result_not_confirmed"));
+    // 直连移交后可能已写；Edge 还须在发出前独占 sent_at，故该字段为空可证明未发。
+    const auto unsent = Operation::column<"claimed_at">("o").is_null() ||
+        ((Operation::column<"queue_kind">("o") == "list") && Operation::column<"sent_at">("o").is_null());
+    const auto status = ruvia::db_expr::case_when({ { unsent, ruvia::db_expr::value(CommandDispatcher::expiredState(false)) } }, ruvia::db_expr::value(CommandDispatcher::expiredState(true)));
+    const auto reason = ruvia::db_expr::case_when({ { unsent, ruvia::db_expr::value("dispatch_deadline_expired") } }, ruvia::db_expr::value("result_not_confirmed"));
     auto builder = expiry.repository<Operation>().update_builder("o");
     builder.set(Operation::column<"status">().set(status))
         .set(Operation::column<"reason">().set(reason))
@@ -149,15 +220,14 @@ auto overdueOperationsUpdate(ruvia::db_transaction& expiry) {
     ruvia::pg_write_query_builder(builder)
         .update_from(due, "due")
         .builder()
-        .where(Operation::column<"id">("o") == Operation::column<"id">("due"))
-        .returning({ { "id", Operation::column<"id">("o").to_expr().cast(Type::text) } });
+        .where(Operation::column<"id">("o") == Operation::column<"id">("due"));
     return builder;
 }
 
 void deliverLocal(collector::Commands& commands, std::string_view instanceId, const persistence::ClaimedCommand& row, DispatchOutcome& outcome) {
     const auto worker = ruvia::parse_integer<std::size_t>(row.get<"queue_key">());
     const auto delivery = ruvia::parse_json<persistence::LocalDelivery>(row.get<"payload">());
-    if (!worker || !delivery || delivery->get<"connectionId">().empty() || delivery->get<"sessionEpoch">() == 0) {
+    if (!worker || !delivery || delivery->get<"executionVersion">().empty() || delivery->get<"connectionId">().empty() || delivery->get<"sessionEpoch">() == 0) {
         outcome.status = "REJECTED";
         outcome.failure = "command_invalid";
         return;
@@ -180,6 +250,7 @@ void deliverLocal(collector::Commands& commands, std::string_view instanceId, co
     task.protocol = row.get<"protocol">();
     task.kind = "command";
     task.connectionId = delivery->get<"connectionId">().view();
+    task.executionVersion = delivery->get<"executionVersion">().view();
     task.sessionEpoch = delivery->get<"sessionEpoch">();
     task.createdAtMs = delivery->get<"createdAtMs">();
     task.linkId = delivery->get<"linkId">().view();
@@ -193,67 +264,116 @@ void deliverLocal(collector::Commands& commands, std::string_view instanceId, co
     outcome.status = outcome.failure.empty() ? "AWAITING_RESULT" : "REJECTED";
 }
 
-ruvia::task<void> persistDispatchOutcomes(ruvia::web_worker_context& context, const std::vector<DispatchOutcome>& outcomes, std::string_view claimedIds) {
-    std::vector<std::string_view> unpublishedOpIds;
-    for (const auto& outcome : outcomes) {
-        if (outcome.status != "AWAITING_RESULT") {
-            unpublishedOpIds.push_back(outcome.id);
-        }
-    }
-    const auto database = db(context);
-    if (unpublishedOpIds.empty()) {
-        // 正常入队只需一次写入，不回传 ID，也不生成终态事件。
-        const auto update = outcomeOperationsUpdate(database.repository<Operation>(), outcomes);
-        if ((co_await update.execute()).affected_rows() != 0) {
-            common::changed(context, message::live::topic::kCommand, claimedIds);
-        }
-        co_return;
-    }
-    const auto updated = co_await database.in_transaction([&](ruvia::db_transaction& update) -> ruvia::task<std::vector<std::string>> {
-        auto outcomeBuilder = outcomeOperationsUpdate(update.repository<Operation>(), outcomes);
-        // 只为本次确实改变了状态的命令写终态事件。
-        outcomeBuilder.returning({ { "id", Operation::column<"id">("o").to_expr().cast(Type::text) } });
-        auto changed = co_await outcomeBuilder.get_scalars<std::string>();
-        std::erase_if(unpublishedOpIds, [&changed](std::string_view id) {
-            return std::ranges::find(changed, id) == changed.end();
+struct Settlement {
+    std::vector<DispatchOutcome> outcomes;
+    std::string ids;
+    bool edge{};
+    Clock::time_point retryAt{};
+};
+
+// 派发失败和到期都以 UPDATE RETURNING 为准。并发回执可先行完成；补写
+// dispatched_at 不能再发一份终态事件，但要覆盖过期与 Redis 入队交错的清理。
+ruvia::task<std::size_t> commitTransitions(ruvia::web_worker_context& context, ruvia::db_executor database, const Settlement* batch) {
+    auto& uuid = context.worker_state<common::UuidV7State>();
+    std::string changed;
+    bool discard{};
+    bool reports{};
+    std::size_t count{};
+    try {
+        co_await database.in_transaction([&](ruvia::db_transaction& tx) -> ruvia::task<void> {
+            auto update = batch ? outcomeOperationsUpdate(tx.repository<Operation>(), batch->outcomes) : overdueOperationsUpdate(tx);
+            const auto remove = (Operation::column<"queue_kind">("o") == "list") && Operation::column<"sent_at">("o").is_null() &&
+                ((Operation::column<"reason">("o") == "dispatch_deadline_expired") || (Operation::column<"status">("o") == "UNKNOWN"));
+            update.returning({
+                { "id", Operation::column<"id">("o").to_expr().cast(Type::text) },
+                { "discard", remove },
+                Operation::column<"status">("o").select(),
+            });
+            const auto rows = co_await update.get_raw_many();
+            std::vector<std::string_view> terminal;
+            std::vector<std::string_view> stale;
+            terminal.reserve(rows.size());
+            changed.reserve(rows.size() * (ruvia::uuid::text_size + 1));
+            for (const auto row : rows) {
+                const auto id = row[0].raw_text().value();
+                if (!changed.empty()) {
+                    changed.push_back(',');
+                }
+                changed += id;
+                if (!batch) {
+                    terminal.push_back(id);
+                } else {
+                    const auto outcome = std::ranges::find(batch->outcomes, id, &DispatchOutcome::id);
+                    if (outcome->status != "AWAITING_RESULT" && outcome->status == row[2].raw_text().value()) {
+                        terminal.push_back(id);
+                    }
+                }
+                if (row[1].as<bool>().value()) {
+                    stale.push_back(id);
+                }
+            }
+            if (!terminal.empty()) {
+                co_await appendUpdatedEvents(tx, uuid, terminal);
+                reports = true;
+            }
+            if (!stale.empty()) {
+                co_await appendDiscardEvents(tx, uuid, stale);
+                discard = true;
+            }
+            count = rows.size();
         });
-        if (!unpublishedOpIds.empty()) {
-            co_await appendUpdatedEvents(update, context.worker_state<common::UuidV7State>(), unpublishedOpIds);
+    } catch (...) {
+        if (count && infra::database::commitUncertain(std::current_exception())) {
+            localFor(context).recheck({ .ids = std::move(changed), .discard = discard });
         }
-        co_return changed;
-    });
-    if (!updated.empty()) {
-        common::changed(context, message::live::topic::kCommand, message::live::joinIds(updated));
+        throw;
+    }
+    if (count) {
+        common::changed(context, message::live::topic::kCommand, changed);
+        if (reports) {
+            common::reportsReady(context);
+        }
+        if (discard) {
+            common::outboxReady(context);
+        }
+    }
+    co_return count;
+}
+
+ruvia::task<void> persistDispatchOutcomes(ruvia::web_worker_context& context, ruvia::db_executor database, const Settlement& batch) {
+    if (!batch.edge && std::ranges::all_of(batch.outcomes, [](const auto& outcome) {
+            return outcome.status == "AWAITING_RESULT";
+        })) {
+        const auto update = outcomeOperationsUpdate(database.repository<Operation>(), batch.outcomes);
+        if ((co_await update.execute()).affected_rows() != 0 || batch.retryAt != Clock::time_point{}) {
+            common::changed(context, message::live::topic::kCommand, batch.ids);
+        }
+    } else {
+        (void)co_await commitTransitions(context, database, &batch);
     }
 }
 
-ruvia::task<void> expireOverdue(ruvia::web_worker_context& context) {
-    const auto updated = co_await db(context).in_transaction([&context](ruvia::db_transaction& expiry) -> ruvia::task<std::vector<std::string>> {
-        auto overdueBuilder = overdueOperationsUpdate(expiry);
-        auto expired = co_await overdueBuilder.get_scalars<std::string>();
-        if (!expired.empty()) {
-            const std::vector<std::string_view> expiredIds(expired.begin(), expired.end());
-            co_await appendUpdatedEvents(expiry, context.worker_state<common::UuidV7State>(), expiredIds);
-        }
-        co_return expired;
-    });
-    if (!updated.empty()) {
-        common::changed(context, message::live::topic::kCommand, message::live::joinIds(updated));
-    }
+ruvia::task<std::optional<std::int64_t>> expiryDelay(ruvia::db_executor database) {
+    auto nearest = activeDeliveries(database.repository<Operation>());
+    const auto delayMs = ruvia::pg_expr::extract(ruvia::pg_date_part::epoch, Operation::column<"deadline">("o").to_expr() - ruvia::pg_expr::clock_timestamp()) * 1000;
+    nearest.select(ruvia::db_expr::call("ceil", { delayMs }).cast(Type::big_int), "delay")
+        .order_by(Operation::column<"deadline">("o").asc())
+        .limit(1);
+    co_return co_await nearest.get_scalar<std::int64_t>();
 }
 
-auto dispatchDelayQuery(ruvia::web_worker_context& context) {
-    // 只有最近截止时间已到才开过期事务。待认领命令缩短休眠，不掩盖已过期的命令。
-    const auto operations = db(context).repository<Operation>();
-    auto pending = activeDeliveries(operations);
-    pending.select({ Operation::column<"id">("o").select() }).and_where(pendingDelivery());
-    auto nearest = activeDeliveries(operations);
-    nearest.select({ Operation::column<"deadline">("o").select() }).order_by(Operation::column<"deadline">("o").asc()).limit(1);
-    const auto delayMs = ruvia::pg_expr::extract(ruvia::pg_date_part::epoch, nearest.subquery() - ruvia::pg_expr::clock_timestamp()) * 1000;
-    auto builder = operations.query_builder();
-    const auto retry = ruvia::db_expr::case_when({ { pending.exists(), ruvia::db_expr::value(25).cast(Type::big_int) } }, ruvia::db_expr::null());
-    builder.from_nothing().select(ruvia::db_expr::least({ ruvia::db_expr::call("ceil", { delayMs }).cast(Type::big_int), retry }), "delay");
-    return builder;
+std::string edgeFrame(std::string_view payload) {
+    auto values = ruvia::parse_json<ruvia::model_array<ruvia::model_string>>(payload);
+    if (!values || values->size() != 1) {
+        return {};
+    }
+    auto wire = std::move((*values)[0]).take_string();
+    const auto size = ruvia::decode_hex(wire, std::as_writable_bytes(std::span(wire)));
+    if (!size) {
+        return {};
+    }
+    wire.resize(*size);
+    return wire;
 }
 
 } // namespace
@@ -296,18 +416,11 @@ ruvia::task<detail::DispatchResult> detail::deliverClaimedCommands(const ruvia::
         args.reserve(end - first + 1);
         for (; first < end; ++first) {
             const auto position = edge[first].second;
-            auto values = ruvia::parse_json<ruvia::model_array<ruvia::model_string>>(claimed[position].get<"payload">());
-            if (!values || values->size() != 1) {
-                result.outcomes[position].failure = "invalid command list payload";
-                continue;
-            }
-            auto wire = std::move((*values)[0]).take_string();
-            const auto size = ruvia::decode_hex(wire, std::as_writable_bytes(std::span(wire)));
-            if (!size || *size == 0) {
+            auto wire = edgeFrame(claimed[position].get<"payload">());
+            if (wire.empty()) {
                 result.outcomes[position].failure = "invalid command payload";
                 continue;
             }
-            wire.resize(*size);
             args.push_back(storage.emplace_back(std::move(wire)));
             valid.push_back(position);
         }
@@ -352,135 +465,279 @@ std::string_view CommandDispatcher::expiredState(bool claimPersisted) noexcept {
     return claimPersisted ? "UNKNOWN" : "REJECTED";
 }
 
-// 先提交认领，再移交所有权。进程重启或提交响应不确定时，已认领命令只参与过期处理。
-ruvia::task<std::optional<std::chrono::milliseconds>> CommandDispatcher::dispatch(ruvia::web_worker_context& context, ruvia::stop_token stop) {
-    const auto claim = claimCommandsQuery(db(context).repository<Operation>());
+ruvia::task<void> CommandDispatcher::discard(ruvia::web_worker_context& context, std::string_view id) {
+    auto query = db(context).repository<Operation>().query_builder();
+    query.select({
+                     Operation::column<"queue_key">().select(),
+                     { "payload", Operation::column<"payload">().to_expr().cast(Type::text) },
+                 })
+        .where(Operation::column<"id">() == id)
+        .and_where(Operation::column<"queue_kind">() == "list")
+        .and_where(Operation::column<"sent_at">().is_null())
+        .and_where(Operation::column<"completed_at">().is_not_null());
+    const auto rows = co_await query.get_raw_many();
+    if (rows.empty()) {
+        co_return;
+    }
+    const auto row = rows.front();
+    const auto frame = edgeFrame(row[1].raw_text().value());
+    if (!frame.empty()) {
+        // 只按原始字节删除本命令。与网关取件并发、重复处理和清空队列都安全。
+        (void)co_await redis(context).lrem(row[0].raw_text().value(), 0, frame);
+    }
+}
+
+namespace {
+
+ruvia::task<Settlement> claimAndDeliver(ruvia::web_worker_context& context, ruvia::db_executor database, ruvia::stop_token stop) {
+    Settlement batch;
+    const auto claim = claimCommandsQuery(database.repository<Operation>());
     const auto claimed = co_await claim.get_many<persistence::ClaimedCommand>();
-    if (!claimed.empty()) {
-        std::string claimedIds;
-        claimedIds.reserve(claimed.size() * (ruvia::uuid::text_size + 1));
-        for (const auto& row : claimed) {
-            if (!claimedIds.empty()) {
-                claimedIds.push_back(',');
-            }
-            claimedIds += row.get<"id">();
+    if (claimed.empty() || stop.stop_requested()) {
+        co_return batch;
+    }
+    // 认领已持久化才允许移交。即使响应丢失也不重新执行 DISPATCHING。
+    batch.ids.reserve(claimed.size() * (ruvia::uuid::text_size + 1));
+    for (const auto& row : claimed) {
+        if (!batch.ids.empty()) {
+            batch.ids.push_back(',');
         }
-        common::changed(context, message::live::topic::kCommand, claimedIds);
-        if (stop.stop_requested()) {
-            co_return std::nullopt;
-        }
-        const auto& identity = context.worker_state<std::optional<common::WorkerIdentity>>().value();
-        auto& commands = *context.worker_state<std::shared_ptr<collector::Commands>>();
-        const auto result = co_await detail::deliverClaimedCommands(redis(context), commands, identity.instanceId, claimed.rows());
-        if (!context.worker().accepting()) {
-            co_return std::nullopt;
-        }
+        batch.ids += row.get<"id">();
+        batch.edge |= row.get<"queue_kind">() == "list";
+    }
+    common::changed(context, message::live::topic::kCommand, batch.ids);
+    const auto& identity = context.worker_state<std::optional<common::WorkerIdentity>>().value();
+    const auto client = redis(context).with_options({ .timeout_ = 2s, .stop_token_ = stop });
+    auto result = co_await detail::deliverClaimedCommands(client, commandsFor(context), identity.instanceId, claimed.rows());
+    if (!stop.stop_requested()) {
         for (const auto node : result.wakeNodes) {
-            edge::dispatch::notifyNode(context, node);
+            edge::dispatch::notifyNode(context, node, edge::Queue::Command);
         }
-        // 此后仅重试幂等的数据库结算，保留原条目和顺序，不能回到物理下发。
-        for (;;) {
-            try {
-                co_await persistDispatchOutcomes(context, result.outcomes, claimedIds);
+    }
+    batch.outcomes = std::move(result.outcomes);
+    co_return batch;
+}
+
+ruvia::task<void> verifyCommit(ruvia::web_worker_context& context, ruvia::db_executor database, const collector::Commands::Verification& check) {
+    // 新插入的行在 COMMIT 完成前不可见，先等原幂等事务退出。更新则以行锁为界；
+    // 不在 WHERE 中过滤旧状态，否则 MVCC 可能在等待提交前就把它略过。
+    const auto ids = message::live::splitIds(check.ids);
+    const auto persisted = co_await database.in_transaction([&](ruvia::db_transaction& tx) -> ruvia::task<ruvia::db_rows> {
+        if (!check.idempotencyLock.empty()) {
+            co_await ruvia::pg_transaction(tx).advisory_lock(check.idempotencyLock, message::lock::kCommandIdempotencySeed);
+        }
+        auto query = tx.repository<Operation>().query_builder();
+        query.select({ Operation::column<"status">().select() })
+            .where(Operation::column<"id">().in(ids))
+            .order_by(Operation::column<"id">().asc())
+            .lock({ .mode_ = ruvia::db_row_lock::share });
+        co_return co_await query.get_raw_many();
+    });
+    if (persisted.empty()) {
+        co_return;
+    }
+    if (!check.idempotencyLock.empty()) {
+        commandsFor(context).expiry.request();
+    }
+    // 确认前项终结后，后继也可能已解除顺序约束。
+    if (std::ranges::any_of(persisted, [](const auto& row) {
+            return row[0].raw_text().value() != "DISPATCHING";
+        })) {
+        localFor(context).dispatch.notify();
+    }
+    common::changed(context, message::live::topic::kCommand, check.ids);
+    common::reportsReady(context);
+    if (check.discard) {
+        common::outboxReady(context);
+    }
+}
+
+} // namespace
+
+ruvia::task<void> CommandDispatcher::verify(ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop) {
+    auto& local = localFor(context);
+    const auto wake = local.verify.listen(context.worker());
+    const auto database = databaseFor(context, stop);
+    ready.markReady();
+    while (!stop.stop_requested()) {
+        const auto first = local.uncertain.begin();
+        if (first == local.uncertain.end() || first->first > Clock::now()) {
+            ruvia::operation_options wait{ .stop_token_ = stop };
+            if (first != local.uncertain.end()) {
+                wait.timeout_.emplace(first->first);
+            }
+            const auto status = co_await wake->wait(std::move(wait));
+            if (status != ruvia::wait_status::value && status != ruvia::wait_status::timed_out) {
                 break;
-            } catch (const std::exception& error) {
-                if (stop.stop_requested()) {
-                    throw;
+            }
+            continue;
+        }
+        try {
+            co_await verifyCommit(context, database, first->second);
+            local.uncertain.erase(first);
+        } catch (const std::exception& error) {
+            if (stop.stop_requested() || infra::workerCancelled(context, error)) {
+                break;
+            }
+            LOG_ERROR << "command commit verification failed: " << error.what();
+            auto retry = local.uncertain.extract(first);
+            retry.key() = ruvia::deadline_after(kRetry);
+            local.uncertain.insert(std::move(retry));
+        }
+    }
+}
+
+ruvia::task<void> CommandDispatcher::settle(ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop) {
+    auto& local = localFor(context);
+    const auto wake = local.receipts.listen(context.worker());
+    ready.markReady();
+    while (context.worker().accepting()) {
+        auto results = local.takeResults(Clock::now());
+        if (results.empty()) {
+            ruvia::operation_options options{ .stop_token_ = stop };
+            if (const auto retry = local.nextRetry()) {
+                options.timeout_.emplace(*retry);
+            }
+            const auto status = co_await wake->wait(std::move(options));
+            if (status != ruvia::wait_status::value && status != ruvia::wait_status::timed_out) {
+                break;
+            }
+            continue;
+        }
+        // 组件单独停止时排空已到达的回执；Worker 关闭会取消在途 I/O。
+        const bool draining = stop.stop_requested();
+        try {
+            co_await ResultProjector::project(context, results, draining ? ruvia::stop_token{} : stop);
+            commandsFor(context).settled(results);
+        } catch (const std::exception& error) {
+            local.retry(std::move(results), Clock::now());
+            if (stop.stop_requested() || infra::workerCancelled(context, error)) {
+                break;
+            }
+            LOG_ERROR << "command receipt settlement failed: " << error.what();
+        }
+    }
+}
+
+ruvia::task<void> CommandDispatcher::expire(ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop) {
+    auto& commands = commandsFor(context);
+    infra::WorkSignal::Waiter work(commands.expiry, context.worker());
+    const auto database = databaseFor(context, stop);
+    Deadline deadline;
+    ready.markReady();
+    while (co_await work.next(stop, deadline)) {
+        try {
+            auto delay = co_await expiryDelay(database);
+            if (delay && *delay <= 0) {
+                const auto count = co_await commitTransitions(context, database, nullptr);
+                if (count) {
+                    localFor(context).dispatch.notify();
                 }
-                LOG_ERROR << "command dispatch settlement failed: " << error.what();
+                if (count == kExpiryBatch) {
+                    deadline = Clock::now();
+                    continue;
+                }
+                delay = co_await expiryDelay(database);
+                if (!count && delay && *delay <= 0) {
+                    deadline = ruvia::deadline_after(kContention);
+                    continue;
+                }
             }
-            if (co_await ruvia::sleep_for(context.worker(), std::chrono::milliseconds(250), stop) != ruvia::sleep_status::elapsed) {
-                co_return std::nullopt;
+            deadline = delay ? Deadline(ruvia::deadline_after(std::chrono::milliseconds(*delay))) : std::nullopt;
+        } catch (const std::exception& error) {
+            if (stop.stop_requested() || infra::workerCancelled(context, error)) {
+                commands.expiry.request();
+                break;
             }
+            LOG_ERROR << "command expiry failed: " << error.what();
+            deadline = ruvia::deadline_after(kRetry);
         }
     }
-    if (stop.stop_requested()) {
-        co_return std::nullopt;
-    }
-    auto delayQueryBuilder = dispatchDelayQuery(context);
-    auto delay = co_await delayQueryBuilder.get_scalar<std::int64_t>();
-    if (delay && *delay <= 0 && !stop.stop_requested()) {
-        co_await expireOverdue(context);
-        if (!stop.stop_requested()) {
-            delay = co_await delayQueryBuilder.get_scalar<std::int64_t>();
-        }
-    }
-    if (!delay) {
-        co_return std::nullopt;
-    }
-    co_return std::chrono::milliseconds(std::max<std::int64_t>(25, *delay));
 }
 
 ruvia::task<void> CommandDispatcher::run(ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop) {
-    auto& commands = *context.worker_state<std::shared_ptr<collector::Commands>>();
-    auto& uuidState = context.worker_state<common::UuidV7State>();
-    auto& work = commands.dispatch;
-    infra::WorkSignal::Waiter waiter(work.signal, context.worker());
+    auto& commands = commandsFor(context);
+    auto& local = localFor(context);
+    const auto wake = local.dispatch.listen(context.worker());
+    const auto database = databaseFor(context, stop);
+    constexpr std::size_t kMaxDeferred = 256;
+    std::deque<Settlement> deferred;
+    Deadline claimAt;
+    bool freshFirst{};
+    if (commands.recover()) {
+        claimAt = Clock::now();
+    }
     ready.markReady();
 
-    std::optional<std::chrono::steady_clock::time_point> deadline;
-    // 组件单独停止时仍可排空回执；Worker 关闭后，已认领但未确认的命令由原截止时间收口。
-    while (co_await waiter.next(stop, deadline) || (stop.stop_requested() && context.worker().accepting() && waiter.tryTake())) {
-        // 挂起结算期间提交的新请求由触发它的 Worker 在下一批认领。
-        const bool requested = commands.takeDispatchRequest();
-        auto& results = work.receipts;
-        if (results.empty()) {
-            results = commands.takeResults();
-        }
-        while (!results.empty()) {
-            std::string ids;
-            for (;;) {
-                try {
-                    ids = co_await ResultProjector::project(ruvia::db(context), uuidState, results);
+    while (!stop.stop_requested()) {
+        const auto now = Clock::now();
+        Settlement batch;
+        const bool capacity = deferred.size() + kClaimBatch <= kMaxDeferred;
+        const bool canClaim = claimAt && *claimAt <= now && capacity;
+        if (!deferred.empty() && deferred.front().retryAt <= now && !(freshFirst && canClaim)) {
+            batch = std::move(deferred.front());
+            deferred.pop_front();
+            freshFirst = true;
+        } else if (canClaim) {
+            freshFirst = false;
+            try {
+                batch = co_await claimAndDeliver(context, database, stop);
+                if (stop.stop_requested()) {
                     break;
-                } catch (const std::exception& error) {
-                    if (infra::workerCancelled(context, error)) {
-                        commands.notifyDispatch();
-                        co_return;
-                    }
-                    LOG_ERROR << "command receipt settlement failed: " << error.what();
                 }
-                if (co_await ruvia::sleep_for(context.worker(), std::chrono::milliseconds(250), stop) != ruvia::sleep_status::elapsed) {
-                    commands.notifyDispatch();
-                    co_return;
+                if (batch.outcomes.empty()) {
+                    claimAt = co_await afterEmptyClaim(database);
+                    continue;
                 }
+            } catch (const std::exception& error) {
+                if (stop.stop_requested() || infra::workerCancelled(context, error)) {
+                    break;
+                }
+                LOG_ERROR << "command claim failed: " << error.what();
+                claimAt = ruvia::deadline_after(kRetry);
+                continue;
             }
-            commands.settled(results);
-            results.clear();
-            if (!ids.empty()) {
-                common::changed(context, message::live::topic::kCommand, ids);
+        } else {
+            ruvia::operation_options options{ .stop_token_ = stop };
+            auto next = capacity ? claimAt : std::nullopt;
+            if (!deferred.empty() && (!next || deferred.front().retryAt < *next)) {
+                next = deferred.front().retryAt;
             }
-            if (!stop.stop_requested() || !context.worker().accepting()) {
+            if (next) {
+                options.timeout_.emplace(*next);
+            }
+            const auto status = co_await wake->wait(std::move(options));
+            if (status == ruvia::wait_status::value) {
+                claimAt = Clock::now();
+            } else if (status != ruvia::wait_status::timed_out) {
                 break;
             }
-            results = commands.takeResults();
+            continue;
         }
-        if (stop.stop_requested()) {
-            if (requested) {
-                commands.notifyDispatch();
-            } else if (work.deadline) {
-                work.signal.request();
+        // 只保留结算事实。失败不重放下行，也不占用其他 Worker 的认领权或超时处理。
+        try {
+            co_await persistDispatchOutcomes(context, database, batch);
+            // 满批及同设备解锁后直接继续，不以固定间隔分片。
+            claimAt = Clock::now();
+        } catch (const std::exception& error) {
+            if (stop.stop_requested() || infra::workerCancelled(context, error)) {
+                break;
             }
-            co_return;
-        }
-
-        deadline = work.deadline;
-        if (requested || (deadline && std::chrono::steady_clock::now() >= *deadline)) {
-            try {
-                const auto delay = co_await dispatch(context, stop);
-                deadline = delay ? std::optional(ruvia::deadline_after(*delay)) : std::nullopt;
-            } catch (const std::exception& error) {
-                if (infra::workerCancelled(context, error)) {
-                    commands.notifyDispatch();
-                    co_return;
+            LOG_ERROR << "command dispatch settlement failed: " << error.what();
+            const auto retryAt = ruvia::deadline_after(kRetry);
+            if (batch.outcomes.size() == 1) {
+                batch.retryAt = retryAt;
+                deferred.push_back(std::move(batch));
+            } else {
+                // 同批不同设备，一条有故障不能让其余设备一直卡在 DISPATCHING。
+                for (auto& outcome : batch.outcomes) {
+                    auto& retry = deferred.emplace_back();
+                    retry.ids = outcome.id;
+                    retry.edge = batch.edge;
+                    retry.retryAt = retryAt;
+                    retry.outcomes.push_back(std::move(outcome));
                 }
-                LOG_ERROR << "command processing failed: " << error.what();
-                deadline = ruvia::deadline_after(std::chrono::milliseconds(250));
             }
-            if (stop.stop_requested()) {
-                commands.notifyDispatch();
-            }
-            work.deadline = deadline;
         }
     }
 }

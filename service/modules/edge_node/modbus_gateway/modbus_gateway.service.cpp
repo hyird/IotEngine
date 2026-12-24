@@ -33,6 +33,7 @@ namespace {
 using Type = ruvia::db_data_type;
 
 ruvia::task<module_pb::ModbusGatewayResult> requestGateway(service::middleware::RequestContext& c, std::string_view nodeId, module_pb::ModbusGatewayRequest request) {
+    const auto session = co_await redis(c).get(service::message::edge::sessionKey(nodeId));
     const auto capability = ruvia::db_expr::column(entities::EdgeNodeEntity::column_name<"capability">());
     auto node = db(c).repository<entities::EdgeNodeEntity>().query_builder();
     node.select({ entities::EdgeNodeEntity::column<"enrollment_status">().select(), { "gateway", booleanText(ruvia::pg_expr::json_get_text(capability, "modbusGateway")) }, { "config", booleanText(ruvia::pg_expr::json_get_text(capability, "modbusGatewayConfig")) } })
@@ -61,7 +62,7 @@ ruvia::task<module_pb::ModbusGatewayResult> requestGateway(service::middleware::
             service::common::fail(17003, "监听接口必须是节点已存在的 OpenWrt 逻辑接口", 400);
         }
     }
-    if (!co_await redis(c).get(service::message::edge::sessionKey(nodeId))) {
+    if (!session) {
         service::common::fail(17019, "节点当前离线", 409);
     }
     const auto requestId = service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>());
@@ -70,7 +71,7 @@ ruvia::task<module_pb::ModbusGatewayResult> requestGateway(service::middleware::
         service::common::fail(17025, "网关请求 ID 无效", 500);
     }
     request.set_request_id(EdgeOperationService::binary(bytes, sizeof(bytes)));
-    const auto payload = co_await EdgeOperationService::requestNodeResult(c, nodeId, service::message::edge::NodeOperation::ModbusGateway, request, service::message::edge::modbusGatewayResultKey(c.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, nodeId, requestId));
+    const auto payload = co_await EdgeOperationService::requestNodeResult(c, nodeId, *session, service::message::edge::NodeOperation::ModbusGateway, request, service::message::edge::modbusGatewayResultKey(c.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, nodeId, requestId));
     if (!payload) {
         service::common::fail(17027, "网关配置请求超时，请重新读取节点配置确认结果", 504);
     }

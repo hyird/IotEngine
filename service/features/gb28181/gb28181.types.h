@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <functional>
 #include <variant>
+#include <vector>
 
 #include "service/features/gb28181/device/device.types.h"
 #include "service/features/gb28181/media/media.types.h"
@@ -17,10 +18,20 @@ struct Owner final {
     friend bool operator==(Owner, Owner) = default;
 };
 
-// Inclusive range of local projection sequences carried by one queued event.
+// Consecutive changes need no allocation. A gap belongs to other aggregates,
+// even if their changes were queued between two snapshots of this one.
 struct ProjectionSequenceRange final {
+    struct Gap {
+        std::uint64_t first;
+        std::uint64_t last;
+    };
+
     std::uint64_t first{ 0 };
     std::uint64_t last{ 0 };
+    std::vector<Gap> gaps{};
+
+    void append(std::uint64_t sequence);
+    [[nodiscard]] bool overlaps(std::uint64_t after, std::uint64_t through) const;
 };
 
 struct DeviceProjection final {

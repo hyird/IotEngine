@@ -7,6 +7,8 @@
 #include <string_view>
 
 #include <ruvia/db_query.h>
+#include <ruvia/db_transaction.h>
+#include <ruvia/function_ref.h>
 #include <ruvia/model_json.h>
 #include <ruvia/task.h>
 
@@ -30,6 +32,16 @@ ruvia::model_array<ruvia::model_string> accessStrings(const Range& values) {
 
 ruvia::db_predicate activeTarget(std::string_view kind, std::string_view id);
 ruvia::task<void> ensureTargetNameAvailable(service::middleware::RequestContext& c, std::string_view kind, std::string_view accessKeyId, std::string_view name, std::optional<std::string_view> except);
+
+struct TargetChange final {
+    std::string_view keyId;
+    std::string_view previousKeyId{};
+    bool grants{};
+};
+
+ruvia::task<std::string> boundDeviceIds(ruvia::db_transaction& tx, std::string_view keyId, std::string_view previousKeyId = {});
+void invalidateTargets(service::middleware::RequestContext& c, std::string_view deviceIds);
+ruvia::task<void> writeTarget(service::middleware::RequestContext& c, TargetChange change, ruvia::function_ref<ruvia::task<void>(ruvia::db_transaction&)> write);
 ruvia::task<void> removeTarget(service::middleware::RequestContext& c, std::string_view kind, std::string_view id, std::string_view accessKeyId);
 
 } // namespace service::open_access

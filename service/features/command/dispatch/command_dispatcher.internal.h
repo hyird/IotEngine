@@ -14,12 +14,12 @@
 namespace service::command::detail {
 
 struct DispatchOutcome final {
-    std::string_view id;
+    std::string id;
     std::string_view status{ "UNKNOWN" };
     std::string failure;
 };
 
-// 命令和节点标识借用已落盘的认领行，结算及唤醒结束前由派发方持有。
+// 节点只借用到唤醒结束；命令 ID 随结算结果持有，重试不携带物理帧。
 struct DispatchResult final {
     std::vector<DispatchOutcome> outcomes;
     std::vector<std::string_view> wakeNodes;

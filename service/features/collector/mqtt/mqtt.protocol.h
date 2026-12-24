@@ -3,7 +3,9 @@
 #include <chrono>
 #include <deque>
 #include <map>
+#include <optional>
 #include <set>
+#include <span>
 #include <string_view>
 #include <utility>
 
@@ -57,6 +59,57 @@ inline Bytes acknowledgement(std::uint8_t header, std::uint16_t id) {
     return packet(header, body);
 }
 
+// 订阅顺序与该目标下的 MQTT 设备一致。规则不保存设备指针，可跨重连复用。
+class TargetRules final {
+  public:
+    TargetRules(const LinkTargetDefinition& target, std::span<const DeviceDefinition* const> devices);
+
+  private:
+    friend class Session;
+
+    struct Mapping {
+        std::string id, name;
+        std::vector<std::pair<std::string, std::string>> enums;
+    };
+
+    struct Response {
+        std::string topic, codeField;
+        std::vector<std::string> matchFields;
+        std::int64_t successCode = 0, timeoutMs = 10000;
+    };
+
+    struct CompiledCommand {
+        std::string topic;
+        service::utils::JsonValueTemplate payload;
+        std::set<std::string, std::less<>> topicTokens;
+        std::optional<Response> response;
+    };
+
+    struct Report {
+        std::string topic;
+        std::string identifier;
+        std::uint8_t qos;
+        service::common::MqttReportLayout layout;
+    };
+
+    struct Subscription {
+        std::vector<Report> reports;
+        std::string commandTopic;
+        service::utils::JsonValueTemplate::Values parameters;
+        std::vector<Mapping> points;
+        std::optional<service::utils::JsonValueTemplate> commandTemplate;
+        std::map<std::string, CompiledCommand, std::less<>> commands;
+    };
+
+    Connection connection_;
+    std::string brokerIdentity_;
+    std::int64_t keepAlive_;
+    std::vector<Subscription> subscriptions_;
+    std::map<std::string, std::uint8_t> topics_;
+};
+
+void compileTargets(RuntimeSnapshot& snapshot);
+
 class Session final : public ProtocolSession, public CommandCapabilitySession, public DeadlineCapabilitySession {
   public:
     Session(const LinkDefinition& link, std::string connectionId, std::string_view targetId, std::shared_ptr<const RuntimeSnapshot> snapshot, std::vector<const DeviceDefinition*> devices);
@@ -65,7 +118,7 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
 
     [[nodiscard]] DeadlineCapabilitySession* deadlineCapability() noexcept override { return this; }
 
-    [[nodiscard]] SessionIdentity identity() const noexcept { return { brokerIdentity_, binding_, connectionId_ }; }
+    [[nodiscard]] SessionIdentity identity() const noexcept { return { rules_->brokerIdentity_, binding_, connectionId_ }; }
 
     // A different target must retire the previous binding's broker session before it subscribes.
     [[nodiscard]] bool restore(SessionFields fields);
@@ -146,42 +199,6 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
         }
     };
 
-    struct Mapping {
-        std::string id, name;
-        std::vector<std::pair<std::string, std::string>> enums;
-    };
-
-    struct Response {
-        std::string topic, codeField;
-        std::vector<std::string> matchFields;
-        std::int64_t successCode = 0, timeoutMs = 10000;
-    };
-
-    struct CompiledCommand {
-        std::string topic;
-        service::utils::JsonValueTemplate payload;
-        std::set<std::string, std::less<>> topicTokens;
-        std::optional<Response> response;
-    };
-
-    struct Report {
-        const DeviceDefinition* device;
-        std::string topic;
-        std::string identifier;
-        std::uint8_t qos;
-        service::common::MqttReportLayout layout;
-    };
-
-    struct Subscription {
-        const DeviceDefinition* device;
-        std::vector<Report> reports;
-        std::string commandTopic;
-        service::utils::JsonValueTemplate::Values parameters;
-        std::vector<Mapping> points;
-        std::optional<service::utils::JsonValueTemplate> commandTemplate;
-        std::map<std::string, CompiledCommand, std::less<>> commands;
-    };
-
     struct Inbound {
         std::uint8_t qos;
         bool released = false;
@@ -199,7 +216,7 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
 
     struct PublicationBatch {
         std::uint16_t id;
-        std::vector<CommandResult> results;
+        std::optional<CommandResult> result;
         std::size_t remaining = 0;
     };
 
@@ -211,13 +228,14 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
         std::string commandId, deviceId;
         std::uint8_t qos;
         bool released;
-        std::optional<Response> response;
-        std::vector<std::pair<std::string, service::utils::PayloadScalar>> matches;
+        const TargetRules::Response* response = nullptr;
+        std::vector<std::pair<std::string_view, service::utils::PayloadScalar>> matches;
         bool brokerAcknowledged = false;
         ReplyState reply = ReplyState::Waiting;
     };
 
-    static constexpr std::uint64_t kHandshake = 1, kKeepAlive = 2, kPing = 3, kCommandBase = 65536;
+    static constexpr std::uint64_t kHandshake = 1, kKeepAlive = 2, kPing = 3, kRecovery = 4, kCommandBase = 65536;
+    static constexpr std::int64_t kHandshakeTimeoutMs = 10000;
 
     ProtocolAction send(Bytes bytes) const { return { .kind = ProtocolActionKind::Send, .connectionId = connectionId_, .bytes = std::move(bytes) }; }
 
@@ -243,10 +261,10 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
 
     void publish(Inbound& message, std::uint16_t id, std::vector<ProtocolAction>& actions);
 
-    void publishRecord(const Report& item, const service::common::MqttReportRecord& record, Inbound& message, PublicationBatch* batch, std::vector<ProtocolAction>& actions);
+    void publishRecord(const DeviceDefinition& device, const TargetRules::Report& item, const service::common::MqttReportRecord& record, Inbound& message, PublicationBatch* batch, std::vector<ProtocolAction>& actions);
     void completeBatches(std::vector<ProtocolAction>& actions, std::uint64_t token);
 
-    std::string linkId_, connectionId_, brokerIdentity_, binding_;
+    std::string linkId_, connectionId_, binding_;
     SessionFields restored_;
     SessionChanges changes_;
     std::chrono::steady_clock::time_point refreshAt_;
@@ -255,9 +273,8 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
 
     std::map<std::uint16_t, SavedDelivery> deliveries_;
     std::shared_ptr<const RuntimeSnapshot> snapshot_;
-    Connection connection_;
-    std::vector<Subscription> subscriptions_;
-    std::map<std::string, std::uint8_t> topics_;
+    std::vector<const DeviceDefinition*> devices_;
+    std::shared_ptr<const TargetRules> rules_;
     Bytes buffer_;
     std::map<std::uint16_t, Inbound> inbound_;
     std::map<std::uint16_t, Outbound> outbound_;
@@ -268,7 +285,6 @@ class Session final : public ProtocolSession, public CommandCapabilitySession, p
     std::uint16_t packetId_ = 0, subscribeId_ = 0, unsubscribeId_ = 0;
     std::uint64_t publicationId_ = 0;
     std::uint64_t acquisitionSequence_ = 0;
-    std::int64_t keepAlive_ = 60;
     bool connack_ = false, ready_ = false, closed_ = false, retiring_ = false;
 };
 

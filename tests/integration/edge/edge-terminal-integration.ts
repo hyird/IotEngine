@@ -165,6 +165,31 @@ try {
                     ).length > 0,
                 'terminal capability missing'
             );
+            // A new node session must not inherit any queued terminal frame.
+            // Enqueue stale bytes without notifying; the real open behind them
+            // is both the wake and a barrier proving that the queue was drained.
+            const retired = bytes(crypto.randomUUID());
+            const stale = [70, 71, 72, 73, 77].map((tag) =>
+                Buffer.concat([
+                    field(1, version),
+                    field(2, bytes(crypto.randomUUID())),
+                    field(3, bytes(node)),
+                    field(4, bytes(platform)),
+                    field(5, epoch === 1n ? 2n : 1n),
+                    field(6, Date.now()),
+                    field(tag, field(1, retired)),
+                ]).toString('hex')
+            );
+            await redis.send('EVAL', [
+                `for _,hex in ipairs(ARGV) do
+                    local wire=hex:gsub('..',function(pair) return string.char(tonumber(pair,16)) end)
+                    redis.call('RPUSH',KEYS[1],wire)
+                 end
+                 return #ARGV`,
+                '1',
+                `iot:edge:terminal:in:${node}`,
+                ...stale,
+            ]);
             const opened = await channel.request<{ id: string }>('edge.terminal.open', {
                 id: node,
                 columns: 100,
@@ -175,6 +200,7 @@ try {
                 async () => commands.some((c) => c.tag === 70),
                 'terminal open not delivered'
             );
+            assert(!commands.some((c) => (c.fields.get(1) as Buffer).equals(retired)));
             const open = commands.find((c) => c.tag === 70)!.fields;
             assert.equal(open.get(3), 100n);
             assert.equal(open.get(4), 30n);

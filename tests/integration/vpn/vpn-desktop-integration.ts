@@ -206,6 +206,8 @@ async function connectEdge() {
         sequence = 1n;
     const configurations: { version: bigint; target: string }[] = [];
     let targets: string[] = [];
+    let virtualCidrs: string[] = [];
+    let lastAck: (() => void) | undefined;
     let release: ((error?: string) => void) | undefined;
     let hold = false;
     const envelope = (tag: number, payload: Buffer) =>
@@ -246,8 +248,12 @@ async function connectEdge() {
             }
             if (incoming.has(84)) {
                 targets = [];
+                virtualCidrs = [];
                 const request = wireFields(incoming.get(84) as Buffer, (tag, value) => {
-                    if (tag === 7) targets.push(String(wireFields(value).get(3)));
+                    if (tag !== 7) return;
+                    const route = wireFields(value);
+                    virtualCidrs.push(String(route.get(2)));
+                    targets.push(String(route.get(3)));
                 });
                 const version = request.get(2) as bigint;
                 configurations.push({ version, target: targets.at(-1) ?? '' });
@@ -266,6 +272,7 @@ async function connectEdge() {
                     hold = false;
                     release = acknowledge;
                 } else {
+                    lastAck = acknowledge;
                     acknowledge();
                 }
             }
@@ -284,6 +291,13 @@ async function connectEdge() {
         },
         get targets() {
             return targets;
+        },
+        get virtualCidrs() {
+            return virtualCidrs;
+        },
+        repeatAck() {
+            assert.ok(lastAck);
+            lastAck();
         },
         report(address: string, options: { dhcp?: boolean; extra?: string } = {}) {
             const bridge = (name: string, ip: string, dhcp = false) =>
@@ -321,12 +335,25 @@ async function waitForVpn(predicate: () => Promise<boolean>, description: string
     assert.fail(description);
 }
 
-// Hold a real SQL read after the demand snapshot. Role commits wake the Hub
-// on the Worker that served the request, independently of Redis Pub/Sub.
+async function otherEdgeAccess(enabled: boolean) {
+    check(
+        await request(
+            'PUT',
+            `/v1/users/${other}`,
+            {
+                role_ids: enabled ? [roleVpn, roleEdge] : [roleVpn],
+            },
+            adminToken
+        )
+    );
+}
+
+// Hold the SQL read after a real change to the other VPN user's Edge access.
+// The first user's demand must still be visible in the blocked snapshot.
 async function holdDemandSnapshot(change: () => Promise<void>) {
     await db.begin(async (tx) => {
         await tx`LOCK TABLE edge_task IN ACCESS EXCLUSIVE MODE`;
-        await permissions(roleEdge, ['iot:edge:query']);
+        await otherEdgeAccess(false);
         await waitForVpn(async () => {
             const [state] = await tx`SELECT EXISTS(
               SELECT 1 FROM pg_locks WHERE relation='edge_task'::regclass AND NOT granted
@@ -406,7 +433,7 @@ async function trailingDemand() {
     await holdDemandSnapshot(async () => {
         await db`INSERT INTO vpn_peer(id,network_id,peer_type,user_id,name,public_key,assigned_ipv4,status,client_managed,created_at,updated_at)
             VALUES(${stale},${network},'windows',${user},'Trailing demand',${publicKey()},'100.96.0.31'::inet,'active',TRUE,NOW()-INTERVAL '60 seconds',NOW()-INTERVAL '60 seconds')`;
-        await permissions(roleEdge, ['iot:edge:query']);
+        await otherEdgeAccess(true);
         const [row] = await db`SELECT count(*)::int AS waiting FROM pg_locks
             WHERE relation='edge_task'::regclass AND NOT granted AND mode='AccessShareLock'
               AND database=(SELECT oid FROM pg_database WHERE datname=current_database())`;
@@ -701,8 +728,8 @@ try {
         const payload = { data: { nodeId: edgeA, publicKey: key, sessionEpoch } };
         await db`INSERT INTO outbox_event(id,event_type,aggregate_type,aggregate_id,action,schema_version,payload)
             VALUES(${id},'edge-capability','vpn',${edgeA},'notify',1,${payload}::jsonb)`;
-        const isolated = await issueAccessToken(db, admin, { sessionId: randomUUID() });
-        check(await request('POST', '/v1/auth/logout', {}, isolated));
+        // A duplicate terminal receipt activates only the VPN outbox.
+        reconnected.repeatAck();
         await waitForConfig(async () =>
             Boolean(
                 (await db`SELECT published_at FROM outbox_event WHERE id=${id}`)[0]?.published_at
@@ -743,17 +770,31 @@ try {
     const retriedVersion = ++version;
     await waitForConfig(() => reconnected.configurations.at(-1)!.version === retriedVersion);
     assert.equal((await db`SELECT status FROM edge_task WHERE id=${pending}`)[0].status, 'running');
+    // Hub configuration is disabled in this fixture, but only a real Hub
+    // reconciliation can acknowledge a release. No desktop RPC triggers it.
+    const stalePeer = randomUUID();
+    await db`INSERT INTO vpn_peer(id,network_id,peer_type,user_id,name,public_key,assigned_ipv4,status,client_managed,updated_at)
+        VALUES (${stalePeer},${network},'windows',${user},'Pending route change',${publicKey()},'100.96.0.30'::inet,'active',TRUE,NOW()-INTERVAL '60 seconds')`;
     reconnected.acknowledge('apply rejected');
-    await waitForConfig(async () => {
+    await waitForVpn(async () => {
+        const [removed] = await db`SELECT status,release_id FROM vpn_peer WHERE id=${stalePeer}`;
         const [, lan] = await routesA();
-        return lan.status === 'error' && lan.last_error === 'apply rejected';
-    });
+        return (
+            removed.status === 'revoked' &&
+            !removed.release_id &&
+            lan.status === 'error' &&
+            lan.last_error === 'apply rejected'
+        );
+    }, 'the rejected route did not reach Hub reconciliation');
+    assert.deepEqual((await deviceA()).virtualCidrs, []);
+    assert.equal(reconnected.configurations.at(-1)?.version, retriedVersion);
     reconnected.report('192.168.1.1', { extra });
     await nextTargets(['192.168.1.0/24']);
     await waitForConfig(async () => {
         const [, lan] = await routesA();
         return lan.status === 'active' && lan.last_error === '';
     });
+    assert.deepEqual((await deviceA()).virtualCidrs, [lanCidr]);
     assert.equal((await routesA())[0].enabled, false);
     console.log(
         'PASS fenced replay, lost dispatch recovery and unchanged report after apply failure'
@@ -790,6 +831,7 @@ try {
     // close or an HTTP reconcile. The second auth event lands after the first
     // snapshot was taken and must withdraw actual device access.
     const sessionKey = `iot:vpn:desktop:sessions:${peer}`;
+    await permissions(roleEdge, []);
     await presence.send('ZADD', [sessionKey, String(Date.now() + 30000), 'auth-fixture']);
     await presence.send('PEXPIRE', [sessionKey, '30000']);
     await permissions(roleEdge, ['iot:edge:query']);
@@ -803,6 +845,7 @@ try {
         return task?.enabled === 'false' && task.status === 'succeeded';
     }, 'permission revocation lost behind an in-flight Hub snapshot');
     await presence.del(sessionKey);
+    await otherEdgeAccess(true);
     await permissions(roleVpn, ['iot:vpn:query', 'iot:vpn:enroll']);
     console.log('PASS trailing permission revocation stops a real Edge without a desktop RPC');
     // A durable desktop session without an SSE connection models a client whose
@@ -1061,6 +1104,9 @@ try {
     console.log('PASS validation, ownership, empty selection and concurrent replacement');
     const live = await openStream(`/v1/vpn/desktop/peers/${peer}/config/events`);
     await live.next();
+    await requestedState(true);
+    const beforePatch = reconnected.configurations.at(-1)?.version;
+    assert(beforePatch !== undefined);
     check(
         await request(
             'PATCH',
@@ -1069,6 +1115,9 @@ try {
             adminToken
         )
     );
+    await waitForConfig(() => reconnected.virtualCidrs.includes('172.31.11.0/24'));
+    await requestedState(true);
+    assert.equal(reconnected.configurations.at(-1)?.version, beforePatch + 1n);
     const changed = await live.next((x) => x.data?.allowedRoutes.includes('172.31.11.0/24'));
     assert.deepEqual(changed.data.edgeNodeIds, [edgeA]);
     assert.ok(!changed.data.allowedRoutes.includes('172.31.10.0/24'));

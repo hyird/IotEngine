@@ -194,11 +194,11 @@ void verifyLiveInterests() {
         "a,b",
         "b"
     };
-    auto history = hub->subscribe({ "history" }, {}, {}, {}, {});
+    auto history = hub->subscribe({ "history" }, {}, {}, {});
     const auto onlyHistory = endpoint.audience(batch);
     require(onlyHistory.history && !onlyHistory.realtime && !onlyHistory.generation, "history reader requested realtime frames");
     require(endpoint.audience({ {}, "*", {} }).empty(), "realtime-only commit woke history reader");
-    auto realtime = hub->subscribe({ "realtime" }, {}, "user", "session", {});
+    auto realtime = hub->subscribe({ "realtime" }, "user", "session", {});
     const auto both = endpoint.audience(batch);
     require(both.realtime && both.history && !both.generation, "SSE before visible-device registration lost a topic or requested frames");
     history.reset();
@@ -261,8 +261,8 @@ void verifyLiveInterests() {
 
 ruvia::task<void> verifyOverflow(ruvia::worker_ref worker, ruvia::worker_ref peer) {
     auto hub = std::make_shared<service::live::LiveHub>();
-    const auto realtime = hub->subscribe({ "realtime" }, {}, {}, {}, {});
-    const auto history = hub->subscribe({ "history" }, {}, {}, {}, {});
+    const auto realtime = hub->subscribe({ "realtime" }, {}, {}, {});
+    const auto history = hub->subscribe({ "history" }, {}, {}, {});
     latest::LiveView view;
     const auto subscription = view.subscribe();
     const std::string_view ids[]{ "a" };

@@ -90,19 +90,6 @@ ruvia::task<bool> VpnHubProcessor::claim(const ruvia::worker_ref& worker, ruvia:
     service::common::fail(21005, "VPN Hub reconciliation unavailable", 503);
 }
 
-ruvia::task<void> VpnHubProcessor::queueEdgeConfig(ruvia::context& context, std::string_view peerId, std::string_view actorId, ruvia::stop_token stop) {
-    if (stop.stop_requested()) {
-        service::common::fail(service::common::kServiceUnavailableErrorCode, "VPN background operation cancelled", 503);
-    }
-    if (!ruvia::uuid::try_parse(peerId) || !ruvia::uuid::try_parse(actorId)) {
-        service::common::fail(10002, "VPN Edge 配置请求无效", 400);
-    }
-    const auto result = co_await reconcile(context, stop, { .peerId = peerId, .actorId = actorId });
-    if (result.supported && !result.configured && result.code != "hub_config_missing") {
-        service::common::fail(21005, "VPN Hub reconciliation failed: " + result.message, 503);
-    }
-}
-
 ruvia::task<void> VpnHubProcessor::syncEdgeRoutes(ruvia::context& context, const service::message::vpn::EdgeRouteSync& request, ruvia::stop_token stop) {
     if (stop.stop_requested()) {
         service::common::fail(service::common::kServiceUnavailableErrorCode, "VPN background operation cancelled", 503);
@@ -118,9 +105,8 @@ ruvia::task<void> VpnHubProcessor::syncEdgeRoutes(ruvia::context& context, const
 
 template <typename Context>
 ruvia::task<service::message::vpn::RuntimeStatus> VpnHubProcessor::reconcileStatus(Context& context, ruvia::stop_token stop) {
-    if (stop.stop_requested()) {
-        service::common::fail(service::common::kServiceUnavailableErrorCode, "VPN background operation cancelled", 503);
-    }
+    // Even if the request was cancelled just after commit, claim() hands
+    // the outstanding change to the local waiter instead of dropping it.
     const auto result = co_await reconcile(context, stop);
     if (result.supported && !result.configured && result.code != "hub_config_missing") {
         service::common::fail(21005, "VPN Hub reconciliation failed: " + result.message, 503);
@@ -261,9 +247,6 @@ VpnHubProcessor& requireVpnHub(Context& context) {
 
 common::VpnControlPort controlPort() {
     return common::VpnControlPort{
-        .queueEdgeConfig = [](ruvia::context& c, std::string_view peerId, std::string_view actorId) {
-            return requireVpnHub(c).queueEdgeConfig(c, peerId, actorId, c.stop_token());
-        },
         .syncEdgeRoutes = [](ruvia::context& c, const message::vpn::EdgeRouteSync& req) {
             return requireVpnHub(c).syncEdgeRoutes(c, req, c.stop_token());
         },

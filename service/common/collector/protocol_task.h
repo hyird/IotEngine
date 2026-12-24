@@ -20,6 +20,7 @@ struct ProtocolTask {
     std::string deviceId;
     std::string deviceCode;
     std::string connectionId;
+    std::string executionVersion;
     std::string payload;
     std::string readbackPayload;
     std::string expectedReadbackData;

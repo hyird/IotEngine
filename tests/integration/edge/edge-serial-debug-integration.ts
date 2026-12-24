@@ -388,9 +388,35 @@ try {
         id: node,
         path: '/dev/ttyS1',
     });
-    await channel.request('edge.serial.close', { id: node, sessionId: explicit.id });
+    await until(
+        async () =>
+            commands.some((command) => (command.get(1) as Buffer).equals(bytes(explicit.id))),
+        'second serial session did not open'
+    );
+    const queue = `iot:edge:serial:input:${node}`;
+    await redis.send('RPUSH', [queue, ...Array(64).fill('invalid-envelope')]);
+    await Promise.all([
+        channel.request('edge.serial.close', { id: node, sessionId: explicit.id }),
+        channel.request('edge.serial.close', { id: node, sessionId: explicit.id }),
+    ]);
     await channel.request('edge.serial.close', { id: node, sessionId: explicit.id });
     await until(async () => closed(explicit.id), 'explicit close did not reach the owning node');
+    const closes = commands.filter(
+        (command) =>
+            (command.get(1) as Buffer).equals(bytes(explicit.id)) &&
+            (command.get(3) as Buffer).toString() === 'close'
+    );
+    assert.equal(closes.length, 1, 'concurrent cleanup duplicated the close');
+    assert.equal(closes[0].get(2), 2n, 'backpressure consumed an extra request sequence');
+    assert.equal(
+        await redis.send('EXISTS', [
+            `iot:edge:serial:session:${node}:${explicit.id}`,
+            `iot:edge:serial:browser:${explicit.id}`,
+            `iot:edge:serial:sequence:${explicit.id}`,
+        ]),
+        0,
+        'backpressured cleanup retained a stopped binding'
+    );
     await rejected(
         channel.request('edge.serial.command', {
             id: node,

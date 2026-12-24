@@ -29,12 +29,13 @@ namespace service::device {
 
 namespace sql = service::common::database;
 
-ruvia::task<std::optional<DeviceExternalIoBody>> DeviceExternalIoService::load(ruvia::db_repository<entities::ExternalIoSourceEntity> sources, std::string_view id) {
+template <typename Executor>
+ruvia::task<std::optional<DeviceExternalIoBody>> DeviceExternalIoService::load(ruvia::db_repository<entities::ExternalIoSourceEntity, Executor> sources, std::string_view id) {
     using Source = entities::ExternalIoSourceEntity;
     auto builder = sources.query_builder();
     builder.select({ { "protocol_config_id", sql::text(Source::column<"protocol_config_id">().to_expr()) }, Source::column<"derived_config">().select() })
         .where(Source::column<"device_id">() == id);
-    const auto source = co_await builder.get_first();
+    const std::optional<Source> source = co_await builder.get_first();
     if (!source) {
         co_return std::nullopt;
     }
@@ -46,6 +47,9 @@ ruvia::task<std::optional<DeviceExternalIoBody>> DeviceExternalIoService::load(r
     }
     co_return result;
 }
+
+template ruvia::task<std::optional<DeviceExternalIoBody>> DeviceExternalIoService::load(ruvia::db_repository<entities::ExternalIoSourceEntity>, std::string_view);
+template ruvia::task<std::optional<DeviceExternalIoBody>> DeviceExternalIoService::load(ruvia::db_repository<entities::ExternalIoSourceEntity, ruvia::db_transaction_operations>, std::string_view);
 
 ruvia::task<void> DeviceExternalIoService::clear(ruvia::db_transaction& transaction, std::string_view id) {
     using Source = entities::ExternalIoSourceEntity;

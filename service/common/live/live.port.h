@@ -2,7 +2,6 @@
 
 #include <functional>
 #include <memory>
-#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -22,7 +21,6 @@ struct LivePort {
         virtual ~Subscription() = default;
         [[nodiscard]] virtual bool revoked() const noexcept = 0;
         [[nodiscard]] virtual bool consumeOverflow() noexcept = 0;
-        [[nodiscard]] virtual bool consumeScopeChanged() noexcept = 0;
         [[nodiscard]] virtual std::vector<std::pair<std::string, std::string>> drain() = 0;
     };
 
@@ -39,7 +37,6 @@ struct LivePort {
 
     [[nodiscard]] virtual std::shared_ptr<Subscription> subscribe(
         std::vector<std::string> channels,
-        std::optional<std::string> sessionChannel,
         std::string userId,
         std::string sessionId,
         std::function<void()> wake

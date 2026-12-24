@@ -1,5 +1,7 @@
 #pragma once
 
+#include <string_view>
+
 #include <ruvia/context.h>
 #include <ruvia/task.h>
 
@@ -9,7 +11,7 @@
 namespace service::common {
 
 struct AccessControlPort final {
-    ruvia::task<void> (*refresh)(ruvia::context&){};
+    ruvia::task<void> (*refresh)(ruvia::context&, std::string_view eventId){};
     ruvia::task<void> (*audit)(ruvia::context&, const service::message::access::AuditRequest&){};
 
     [[nodiscard]] explicit operator bool() const noexcept {

@@ -68,6 +68,12 @@ void Directory::disconnect(const std::string& id, Owner owner) {
     }
 }
 
+bool Directory::owns(const std::string& id, Owner owner) const {
+    const std::lock_guard lock(mutex_);
+    const auto it = devices_.find(id);
+    return it != devices_.end() && it->second.online && it->second.owner == owner;
+}
+
 bool Directory::current(const ProjectionEvent& event) const {
     const std::lock_guard lock(mutex_);
     if (const auto* device = std::get_if<DeviceProjection>(&event)) {

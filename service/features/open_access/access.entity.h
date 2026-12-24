@@ -24,7 +24,7 @@ return previous or ''
 
 RUVIA_DB_PROJECTION(SessionSnapshot, RUVIA_DB_COLUMN(access_key_hash, std::string), RUVIA_DB_COLUMN(id, std::string), RUVIA_DB_COLUMN(name, std::string), RUVIA_DB_COLUMN(status, std::string), RUVIA_DB_COLUMN(expires_at_ms, std::string), RUVIA_DB_COLUMN(scopes, std::string), RUVIA_DB_COLUMN(device_ids, std::string));
 
-// 本轮投递窗口排除在途设备和重试事件；重启时从已提交进度继续，不需要租约。
+// 首投按设备排除，重试按 (事件, 目标) 排除；重启时从已提交进度继续，不需要租约。
 // Ruvia 构造器不能组合两个有界队首、每设备横向限量和同快照的撤权结算。
 inline constexpr std::string_view kDueDeliveries = R"sql(
 WITH pending AS MATERIALIZED (
@@ -41,8 +41,11 @@ WITH pending AS MATERIALIZED (
      ORDER BY aggregate_id, available_at, occurred_at, id
 ), retries AS MATERIALIZED (
     SELECT event_id, target_id, access_key_id, kind, attempts, retry_at, expires_at, body
-      FROM open_delivery_progress
-     WHERE retry_at IS NOT NULL AND event_id <> ALL($2::uuid[])
+      FROM open_delivery_progress p
+     WHERE retry_at IS NOT NULL AND NOT EXISTS (
+         SELECT FROM unnest($2::uuid[], $7::uuid[]) busy(event_id, target_id)
+          WHERE (busy.event_id, busy.target_id) = (p.event_id, p.target_id)
+     )
      ORDER BY retry_at, event_id, target_id LIMIT $4::int
 ), due AS (
     -- 先取每台设备的队首，再按空闲名额截断，避免反复为本轮发不出的设备查授权。
@@ -107,8 +110,11 @@ WITH pending AS MATERIALIZED (
 )
 SELECT b.*, summary.* FROM (
     SELECT (SELECT count(*) FROM published) AS published, (SELECT count(*) FROM retired) AS retired,
-           ceil(extract(epoch FROM least((SELECT min(available_at) FROM pending),
-                                         (SELECT min(retry_at) FROM retries)) - now()) * 1000)::bigint AS delay
+           (SELECT count(*) = 256 FROM pending) AS full_page,
+           -- 本轮已到期的行不能盖住后续截止。选中但字节不足的行等在途归还容量。
+           ceil(extract(epoch FROM least((SELECT min(available_at) FROM pending WHERE available_at > now()),
+                                         (SELECT min(retry_at) FROM retries WHERE retry_at > now()))
+                                  - clock_timestamp()) * 1000)::bigint AS delay
 ) summary LEFT JOIN batch b ON true ORDER BY b.due_at, b.event_id, b.target_id
 )sql";
 

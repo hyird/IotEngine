@@ -143,10 +143,10 @@ std::shared_ptr<debug::TerminalSession> terminalSession(debug::EventContext& c, 
     return session;
 }
 
-std::shared_ptr<debug::SerialSession> serialSession(debug::EventContext& c, std::string_view node, std::string_view id) {
+std::shared_ptr<debug::SerialSession> serialSession(debug::EventContext& c, std::string_view node, std::string_view id, bool closing = false) {
     const auto found = c.resources.find("serial:" + std::string(id));
     const auto session = found == c.resources.end() ? nullptr : std::dynamic_pointer_cast<debug::SerialSession>(found->second);
-    if (!session || session->owner != c.userId || session->node != node || session->lifetime.stop_requested()) {
+    if (!session || session->owner != c.userId || session->node != node || (!closing && session->lifetime.stop_requested())) {
         throw debug::EventError(kSerialConflictErrorCode, "串口会话已结束或不属于当前连接");
     }
     return session;
@@ -366,7 +366,7 @@ ruvia::task<debug::EventResult> DebugSessionService::closeSerial(debug::EventCon
     if (!c.resources.contains(key)) {
         co_return debug::EventResult{};
     }
-    const auto session = serialSession(c, body.get<"id">().view(), body.get<"sessionId">().view());
+    const auto session = serialSession(c, body.get<"id">().view(), body.get<"sessionId">().view(), true);
     session->lifetime.request_stop();
     co_await session->close(c);
     c.resources.erase(key);
@@ -392,9 +392,6 @@ ruvia::task<debug::EventResult> DebugSessionService::openTerminal(debug::EventCo
         }
         if (node->get<"enrollment_status">() != "approved" || !node->get<"capability">()) {
             service::common::fail(17022, "节点未检测到 ttyd", 409);
-        }
-        if (!co_await redis(c).get(service::message::edge::sessionKey(session->node))) {
-            service::common::fail(17019, "节点当前离线", 409);
         }
         const auto reply = co_await terminalOperation(c, session->node, session->id, session->connection, "terminal-open", [&session](service::message::terminal::Request& request) {
             request.set<"columns">(session->columns).set<"rows">(session->rows);

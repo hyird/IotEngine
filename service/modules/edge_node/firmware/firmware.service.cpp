@@ -30,7 +30,6 @@
 #include "service/common/edge/edge.message.h"
 #include "service/common/edge/operations.port.h"
 #include "service/common/http/http.h"
-#include "service/common/live/change.port.h"
 #include "service/common/types/uuid.h"
 #include "service/infra/logging/log.h"
 #include "service/infra/worker/uuid_v7.h"
@@ -50,7 +49,7 @@ using Type = ruvia::db_data_type;
 
 RUVIA_MODEL(FirmwareTaskRequest, RUVIA_REQUIRED_FIELD(firmware_id, ruvia::model_string));
 
-ruvia::task<module_pb::FirmwareUpdateRequest> createFirmwareTask(
+ruvia::task<bool> createFirmwareTask(
     service::middleware::RequestContext& c,
     ruvia::db_transaction& transaction,
     std::string_view nodeId,
@@ -84,10 +83,8 @@ ruvia::task<module_pb::FirmwareUpdateRequest> createFirmwareTask(
     request.set_keep_settings(keepSettings);
     FirmwareTaskRequest metadata;
     metadata.set<"firmware_id">(firmwareId);
-    entities::EdgeTaskEntity task;
-    task.set<"id">(taskId).set<"node_id">(nodeId).set<"task_type">("firmware").set<"request">(ruvia::to_json(metadata)).set<"created_by">(c.userId);
-    (void)co_await transaction.repository<entities::EdgeTaskEntity>().insert(task);
-    co_return request;
+    co_await EdgeOperationService::stageTask(c, transaction, message::edge::NodeOperation::QueueFirmware, nodeId, taskId, ruvia::to_json(metadata), request);
+    co_return true;
 }
 
 ruvia::task<void> lockFirmwareStorage(ruvia::db_transaction& transaction) {
@@ -128,7 +125,7 @@ ruvia::task<std::string> findReusableFirmwareOnDisk(service::middleware::Request
         .take_value();
 }
 
-ruvia::task<std::optional<module_pb::FirmwareUpdateRequest>> createReusableFirmwareTask(
+ruvia::task<bool> createReusableFirmwareTask(
     service::middleware::RequestContext& c,
     ruvia::db_transaction& transaction,
     std::string_view nodeId,
@@ -140,7 +137,7 @@ ruvia::task<std::optional<module_pb::FirmwareUpdateRequest>> createReusableFirmw
     options.where_ = ruvia::db_expr::column(entities::EdgeFirmwareEntity::column_name<"id">()) == ruvia::db_expr::value(firmwareId).cast(Type::uuid);
     if (!co_await transaction.repository<entities::EdgeFirmwareEntity>().exists(options)) {
         co_await transaction.rollback();
-        co_return std::nullopt;
+        co_return false;
     }
     co_return co_await createFirmwareTask(c, transaction, nodeId, firmwareId, keepSettings);
 }
@@ -206,13 +203,12 @@ ruvia::task<void> finishFirmwareUpload(
     bool stored = false;
     std::exception_ptr failure;
     try {
-        std::optional<module_pb::FirmwareUpdateRequest> request;
         if (!reusableId.empty()) {
-            request = co_await db(c).in_transaction([&c, nodeId, &reusableId, &body](ruvia::db_transaction& transaction) {
+            stored = co_await EdgeOperationService::commitTask(c, nodeId, [&c, nodeId, &reusableId, &body](ruvia::db_transaction& transaction) {
                 return createReusableFirmwareTask(c, transaction, nodeId, reusableId, body.get<"keepSettings">());
             });
         }
-        if (!request) {
+        if (!stored) {
             const bool renamed = (co_await ruvia::run_blocking_joined(
                                       c.worker(),
                                       [source, destination]() {
@@ -228,7 +224,7 @@ ruvia::task<void> finishFirmwareUpload(
             }
             stored = true;
             // 提交结果不确定时保留文件，由后台在确认无引用且超过保留期后回收。
-            request = co_await db(c).in_transaction([&c, nodeId, &body, &newStorageId, &destination, hash, bytes](ruvia::db_transaction& transaction) -> ruvia::task<module_pb::FirmwareUpdateRequest> {
+            (void)co_await EdgeOperationService::commitTask(c, nodeId, [&c, nodeId, &body, &newStorageId, &destination, hash, bytes](ruvia::db_transaction& transaction) -> ruvia::task<bool> {
                 co_await lockFirmwareStorage(transaction);
                 const auto fileName = std::filesystem::path(std::string(body.get<"fileName">().view())).filename().string();
                 const auto storagePath = destination.string();
@@ -241,9 +237,6 @@ ruvia::task<void> finishFirmwareUpload(
                 co_return co_await createFirmwareTask(c, transaction, nodeId, newStorageId, body.get<"keepSettings">());
             });
         }
-        stored = true;
-        common::changed(c, message::live::topic::kEdge, nodeId);
-        co_await EdgeOperationService::queueControl(c, nodeId, service::message::edge::NodeOperation::QueueFirmware, *request);
     } catch (...) {
         failure = std::current_exception();
     }
@@ -292,15 +285,9 @@ ruvia::task<bool> FirmwareService::reuseFirmware(service::middleware::RequestCon
     if (candidateId.empty()) {
         co_return false;
     }
-    const auto request = co_await db(c).in_transaction([&c, nodeId, &candidateId, &body](ruvia::db_transaction& transaction) {
+    co_return co_await EdgeOperationService::commitTask(c, nodeId, [&c, nodeId, &candidateId, &body](ruvia::db_transaction& transaction) {
         return createReusableFirmwareTask(c, transaction, nodeId, candidateId, body.get<"keepSettings">());
     });
-    if (!request) {
-        co_return false;
-    }
-    common::changed(c, message::live::topic::kEdge, nodeId);
-    co_await EdgeOperationService::queueControl(c, nodeId, service::message::edge::NodeOperation::QueueFirmware, *request);
-    co_return true;
 }
 
 ruvia::task<void> FirmwareService::uploadFirmware(service::middleware::RequestContext& c, std::string_view nodeId, const FirmwareUploadBody& configuration) {

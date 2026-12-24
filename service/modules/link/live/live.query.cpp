@@ -152,16 +152,15 @@ ruvia::task<void> LinkLiveQuery::updateScope(service::middleware::RequestContext
     co_await service::middleware::updateLiveScope(request.connection(), { sessionId, request.userId, "link" }, body);
 }
 
-ruvia::task<void> LinkLiveQuery::serve(service::middleware::RequestContext& request, const LinkListQuery& query, const LinkEventsQuery& eventsQuery) {
+ruvia::task<void> LinkLiveQuery::serve(ruvia::stream_context& c, const LinkListQuery& query, const LinkEventsQuery& eventsQuery) {
     // 所有回调仅由本次 serveLiveDynamic 借用，连接结束即释放本页可见集和调试授权。
     LinkLiveQuery live(query);
-    auto& c = request.connection();
     auto sessionId = service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>());
     std::vector<std::string> extraTopics{ std::string(topic::kPacketDebug) };
     auto initial = live.channels(text(eventsQuery.get<"debugLinkId">()));
     co_await service::middleware::serveLiveDynamic(
         service::middleware::EventStreamRequest{ c },
-        request.userId,
+        service::middleware::requireAuth(c).userId,
         std::move(sessionId),
         "link",
         std::move(extraTopics),

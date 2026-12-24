@@ -21,6 +21,7 @@
 #include "service/common/http/http.h"
 #include "service/common/live/change.port.h"
 #include "service/common/types/uuid.h"
+#include "service/infra/database/commit.h"
 #include "service/modules/device/device.tables.entity.h"
 #include "service/modules/edge_node/access/access.service.h"
 #include "service/modules/edge_node/edge_node.entity.h"
@@ -163,7 +164,8 @@ ruvia::task<TaskDto> IoService::controlIo(service::middleware::RequestContext& c
     const auto io = co_await redis(c).mget(sessionKey, service::message::edge::ioStateKey(nodeId));
     TaskDto answer{};
     answer.set<"id">(id).set<"taskType">(service::message::edge::kIoTaskType);
-    const auto deadline = co_await db(c).in_transaction([&c, nodeId, &body, id, channel, &preLease, &io, &answer](ruvia::db_transaction& transaction) -> ruvia::task<std::optional<std::int64_t>> {
+    std::optional<std::int64_t> deadline;
+    const auto stage = [&](ruvia::db_transaction& transaction) -> ruvia::task<void> {
         co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kAcquisitionConfiguration);
         ruvia::db_find_options existing;
         existing.where_ = Task::column<"id">() == id;
@@ -176,7 +178,7 @@ ruvia::task<TaskDto> IoService::controlIo(service::middleware::RequestContext& c
                 service::common::fail(17006, "该操作标识已被其他请求使用", 409);
             }
             answer.set<"status">(previous->get<"status">());
-            co_return std::nullopt;
+            co_return;
         }
         const auto state = co_await loadIoState(transaction, nodeId, io[0], io[1]);
         if (!state.get<"online">() || !state.get<"current">() || !state.get<"controlSupported">()) {
@@ -205,12 +207,17 @@ ruvia::task<TaskDto> IoService::controlIo(service::middleware::RequestContext& c
         Task task;
         task.set<"id">(id).set<"node_id">(nodeId).set<"task_type">(service::message::edge::kIoTaskType).set<"created_by">(c.userId).set<"request">(std::string_view(json.data(), json.size()));
         (void)co_await transaction.repository<Task>().insert(task);
-        co_return startBefore;
+        deadline = startBefore;
+    };
+    co_await infra::database::commitAndNotify(db(c), stage, [&] {
+        if (deadline) {
+            common::ioQueued(c);
+            common::changed(c, message::live::topic::kEdgeIo, nodeId);
+        }
     });
     if (!deadline) {
         co_return answer;
     }
-    common::changed(c, message::live::topic::kEdgeIo, nodeId);
     module_pb::CommandRequest command;
     std::uint8_t bytes[16]{};
     (void)service::common::uuidBytes(id, bytes);

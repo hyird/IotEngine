@@ -117,7 +117,7 @@ ruvia::task<service::common::DataResponse<ruvia::json_value>> AccessLiveQuery::s
 }
 
 // The coroutine frame owns one query and its authorization for the full request.
-ruvia::task<void> AccessLiveQuery::serve(ruvia::context& context, View view) {
+ruvia::task<void> AccessLiveQuery::serve(ruvia::stream_context& context, View view) {
     const auto mediaType = context.request().negotiate(ruvia::context_request::negotiable_field::media_type, { "application/json", "text/event-stream" });
     if (!mediaType) {
         service::common::fail(service::common::kNotAcceptableErrorCode, "This query requires text/event-stream", 406);

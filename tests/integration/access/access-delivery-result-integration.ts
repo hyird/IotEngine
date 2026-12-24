@@ -17,6 +17,8 @@ const first = crypto.randomUUID(),
     next = crypto.randomUUID(),
     other = crypto.randomUUID();
 const expired = crypto.randomUUID();
+const blocked = crypto.randomUUID(),
+    staggered = crypto.randomUUID();
 const secret = crypto.randomUUID();
 const slow = Promise.withResolvers<void>();
 const arrivals: { id: string; path: string; body: string; signature: string | null }[] = [];
@@ -165,6 +167,50 @@ try {
         assert.equal(payload.data.command.id, 'C1');
         assert.equal(payload.data.command.status, 'SUCCEEDED');
     }
+    // Freeze the first network writeback, not queue selection. Both future retries
+    // must start on their own deadlines even while a sibling's result is in flight.
+    const saved = JSON.stringify({ ...JSON.parse(copies[0].body), deliveryId: staggered });
+    await db.begin(async (tx) => {
+        await tx`LOCK TABLE open_access_log IN SHARE MODE`;
+        await db.begin(async (seed) => {
+            await seed`INSERT INTO outbox_event(id,event_type,aggregate_type,aggregate_id,action,schema_version,payload,published_at)
+                VALUES(${blocked},'device.command.updated','command',${device},'updated',2,${command}::text::jsonb,NULL),
+                      (${staggered},'device.command.updated','command',${device},'updated',2,${command}::text::jsonb,now())`;
+            await seed`INSERT INTO open_delivery_progress(event_id,target_id,access_key_id,kind,attempts,retry_at,expires_at,body)
+                VALUES(${staggered},${slowTarget},${key},'webhook',1,now()+interval '400 milliseconds',now()+interval '1 minute',${saved}),
+                      (${staggered},${retry},${key},'webhook',1,now()+interval '1300 milliseconds',now()+interval '1 minute',${saved})`;
+        });
+        await request('PUT', `webhooks/${retry}`, { timeoutSeconds: 6 });
+        await until(async () => {
+            const rows = await tx`SELECT 1 FROM pg_locks WHERE relation='open_access_log'::regclass
+                AND NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid))`;
+            return rows.length > 0 && arrivals.some((a) => a.id === blocked);
+        }, 'first delivery did not reach the writeback barrier');
+        await until(
+            () => arrivals.filter((a) => a.id === staggered).length >= 2,
+            'another target or a blocked writeback swallowed the next retry deadline',
+            5000
+        );
+        assert.equal(await published(blocked), false);
+        assert.deepEqual(
+            arrivals.filter((a) => a.id === staggered).map((a) => [a.path, a.body]),
+            [
+                ['/slow', saved],
+                ['/retry', saved],
+            ]
+        );
+    });
+    await until(
+        async () =>
+            (await published(blocked)) &&
+            (
+                await db`SELECT 1 FROM open_delivery_progress WHERE event_id=${staggered}
+                AND attempts=2 AND retry_at IS NULL AND body IS NULL`
+            ).length === 2,
+        'unblocked settlements did not release each target exactly once'
+    );
+    assert.equal(arrivals.filter((a) => a.id === staggered).length, 2);
+
     // Expiry and retention use distinct clocks: pruning the parent must not silently discard a pending retry.
     await db.begin(async (tx) => {
         await tx`INSERT INTO outbox_event(id,event_type,aggregate_type,aggregate_id,action,schema_version,payload,published_at)
@@ -191,7 +237,7 @@ try {
 } finally {
     slow.resolve();
     receiver.stop(true);
-    await db`DELETE FROM outbox_event WHERE id IN (${first},${next},${other},${expired})`;
+    await db`DELETE FROM outbox_event WHERE id IN (${first},${next},${other},${expired},${blocked},${staggered})`;
     if (key) {
         await db`DELETE FROM open_access_log WHERE access_key_id=${key}`;
         await db`UPDATE open_delivery_target SET deleted_at=now() WHERE access_key_id=${key}`;

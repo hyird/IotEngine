@@ -23,12 +23,9 @@ const node = crypto.randomUUID(),
     task = crypto.randomUUID(),
     peerNode = crypto.randomUUID();
 const authorization = `Bearer ${signAccessToken(admin)}`;
+type ApiReply = { code: unknown; id: string };
 // Returns the code of an API reply and the id in its data, if any.
-async function apiCall(
-    method: string,
-    path: string,
-    body?: unknown
-): Promise<{ code: unknown; id: string }> {
+async function apiCall(method: string, path: string, body?: unknown): Promise<ApiReply> {
     const response = await fetch(`${apiBase}/v1${path}`, {
         method,
         headers: { Authorization: authorization, 'Content-Type': 'application/json' },
@@ -307,7 +304,7 @@ try {
         1
     );
     const [otherMapping] =
-        await db`SELECT virtual_cidr FROM vpn_route WHERE edge_peer_id=${created.id}`;
+        await db`SELECT id,virtual_cidr FROM vpn_route WHERE edge_peer_id=${created.id}`;
     reportBridge(otherMapping.virtual_cidr.replace('.0/24', '.1'));
     await expectSuspended(/重叠/, 21002);
     reportBridge('192.168.77.1');
@@ -331,8 +328,59 @@ try {
     assert.equal(forced.route_write, previous.route_write);
     console.log('PASS manual sync resends an unchanged configuration without rewriting its LAN');
 
+    // The node is offline with no desktop demand. Changing its LAN must
+    // publish one new revision even though both requests are disabled.
+    const tasks = async () => db`SELECT request->>'enabled' AS enabled,
+        request->>'configVersion' AS version,created_by FROM edge_task
+        WHERE node_id=${peerNode} AND task_type='vpn'
+        ORDER BY (request->>'configVersion')::bigint`;
+    const beforePatch = await tasks();
+    assert.equal(beforePatch.at(-1).enabled, 'false');
+    const nextVersion = BigInt(beforePatch.at(-1).version) + 1n;
+    let patch!: Promise<ApiReply>;
+    await db.begin(async (tx) => {
+        await tx`LOCK TABLE security_audit_log IN ACCESS EXCLUSIVE MODE`;
+        // Stop reconciliation at its demand read. A fresh process must be
+        // able to discover the new revision and actor from SQL alone.
+        await tx`SAVEPOINT before_demand`;
+        await tx`LOCK TABLE edge_task IN ACCESS EXCLUSIVE MODE`;
+        patch = apiCall('PATCH', `/vpn/routes/${otherMapping.id}`, {
+            virtualCidr: '172.28.78.0/24',
+        });
+        await until(
+            async () => {
+                const [row] = await tx`SELECT p.config_pending_by,p.config_revision::text AS version
+                FROM vpn_peer p JOIN vpn_route r ON r.edge_peer_id=p.id
+                WHERE r.id=${otherMapping.id} AND r.virtual_cidr='172.28.78.0/24'`;
+                return row?.config_pending_by === admin && BigInt(row.version) === nextVersion;
+            },
+            'the committed route had no durable delivery intent',
+            5000
+        );
+        await tx`ROLLBACK TO SAVEPOINT before_demand`;
+        await until(
+            async () => {
+                const [row] = await tx`SELECT p.config_pending_by FROM vpn_peer p JOIN edge_task t
+                ON t.node_id=p.edge_node_id AND t.request->>'configVersion'=p.config_revision::text
+                WHERE p.id=${created.id} AND p.config_revision=${nextVersion}
+                  AND t.task_type='vpn' AND t.request->>'enqueued'='true'`;
+                return row?.config_pending_by === null;
+            },
+            'the audit write delayed VPN delivery',
+            5000
+        );
+    });
+    assert.equal((await patch).code, 0);
+    const afterPatch = await tasks();
+    assert.equal(afterPatch.length, beforePatch.length + 1);
+    assert.equal(afterPatch.at(-1).enabled, 'false');
+    assert.equal(afterPatch.at(-1).created_by, admin);
     assert.equal((await apiCall('POST', `/vpn/peers/${created.id}/revoke`)).code, 0);
     assert.equal((await peerRow()).status, 'revoked');
+    const revoked = await tasks();
+    assert.equal(revoked.length, afterPatch.length + 1, 'one persistent stop per revocation');
+    assert.equal(BigInt(revoked.at(-1).version), nextVersion + 1n);
+    assert.equal(revoked.at(-1).enabled, 'false');
     const reactivated = await apiCall('POST', '/vpn/peers', {
         ...createBody,
         name: 'Reactivated edge',

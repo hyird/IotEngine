@@ -6,9 +6,13 @@ namespace {
 #ifdef IOT_ENGINE_TESTING
 constexpr auto kProbeInterval = std::chrono::milliseconds(1200);
 constexpr auto kPongTimeout = std::chrono::milliseconds(240);
+constexpr auto kConfigurationTimeout = std::chrono::milliseconds(1500);
+constexpr auto kVpnInFlightTimeout = std::chrono::milliseconds(600);
 #else
 constexpr auto kProbeInterval = std::chrono::seconds(300);
 constexpr auto kPongTimeout = std::chrono::seconds(60);
+constexpr auto kConfigurationTimeout = std::chrono::seconds(30);
+constexpr auto kVpnInFlightTimeout = std::chrono::seconds(60);
 #endif
 
 constexpr auto kLifecycle = ruvia::websocket_lifecycle_options{
@@ -26,6 +30,14 @@ static_assert(
 
 std::chrono::milliseconds probeInterval() noexcept {
     return kProbeInterval;
+}
+
+std::chrono::milliseconds configurationTimeout() noexcept {
+    return kConfigurationTimeout;
+}
+
+std::chrono::milliseconds vpnInFlightTimeout() noexcept {
+    return kVpnInFlightTimeout;
 }
 
 ruvia::websocket_route_config webSocketOptions() {

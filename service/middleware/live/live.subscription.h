@@ -1,6 +1,5 @@
 #pragma once
 
-#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -33,16 +32,22 @@ class LiveSubscription final {
     LiveSubscription(
         ruvia::context& context,
         std::vector<std::string> topics,
-        ruvia::stop_token cancellation,
-        std::optional<std::string> sessionChannel = std::nullopt
+        ruvia::stop_token cancellation
     );
 
     [[nodiscard]] bool ready();
     [[nodiscard]] const ruvia::stop_token& stop_token() const;
     [[nodiscard]] std::uint64_t generation() const;
-    ruvia::task<LiveWait> wait(ruvia::operation_timeout timeout);
+    ruvia::task<LiveWait> wait(std::optional<ruvia::operation_timeout> timeout = std::nullopt);
     [[nodiscard]] service::message::live::ChangeSet take();
-    [[nodiscard]] bool takeScopeChanged();
+
+    // Scope replacements are complete, not deltas. Keep only the latest one,
+    // independently of the Pub/Sub queue, including during recovery.
+    [[nodiscard]] bool replaceScope(std::string scope);
+
+    [[nodiscard]] bool scopePending() const noexcept { return pendingScope_.has_value(); }
+
+    [[nodiscard]] std::optional<std::string> takeScope() { return std::exchange(pendingScope_, std::nullopt); }
 
     AuthorizationCache authorization;
 
@@ -58,24 +63,11 @@ class LiveSubscription final {
     ruvia::stop_token stopToken_;
     service::infra::WakeLatch wake_;
     service::message::live::ChangeSet pending_;
-    bool scopeChanged_ = false;
+    std::optional<std::string> pendingScope_;
     bool ready_ = false;
     bool connectedOnce_ = false;
     // Unregister the callback before destroying the wake latch it borrows.
     std::shared_ptr<service::common::LivePort::Subscription> subscriber_;
 };
-
-template <typename Serve>
-ruvia::task<void> withLiveSubscription(ruvia::context& context, std::vector<std::string> topics, ruvia::stop_token cancellation, Serve serve, std::optional<std::string> sessionChannel = std::nullopt) {
-    LiveSubscription subscription(context, std::move(topics), std::move(cancellation), std::move(sessionChannel));
-    while (!subscription.ready() && !subscription.stop_token().stop_requested()) {
-        if (co_await subscription.wait(std::chrono::seconds(15)) == LiveWait::Stopped) {
-            co_return;
-        }
-    }
-    if (!subscription.stop_token().stop_requested()) {
-        co_await serve(subscription);
-    }
-}
 
 } // namespace service::middleware

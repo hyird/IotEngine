@@ -25,7 +25,7 @@ RUVIA_DB_PROJECTION(DeviceRealtime, RUVIA_DB_COLUMN(id, std::string), RUVIA_DB_C
 
 RUVIA_DB_PROJECTION(DeviceOption, RUVIA_DB_COLUMN(id, std::string), RUVIA_DB_COLUMN(name, std::string), RUVIA_DB_COLUMN(device_code, std::string), RUVIA_DB_COLUMN(remote_control, bool), RUVIA_DB_COLUMN(access_rank, std::int64_t));
 
-RUVIA_DB_PROJECTION(DeviceConnection, RUVIA_DB_COLUMN(link_id, std::string), RUVIA_DB_COLUMN(edge_node_id, std::string), RUVIA_DB_COLUMN(protocol_config_id, std::string), RUVIA_DB_COLUMN(execution, std::string), RUVIA_DB_COLUMN(has_io, bool));
+RUVIA_DB_PROJECTION(DeviceConnection, RUVIA_DB_COLUMN(link_id, std::string), RUVIA_DB_COLUMN(edge_node_id, std::string), RUVIA_DB_COLUMN(protocol_config_id, std::string), RUVIA_DB_COLUMN(execution, std::string), RUVIA_DB_COLUMN(has_io, bool), RUVIA_DB_COLUMN(status, std::string), RUVIA_DB_COLUMN(device_code, std::string), RUVIA_DB_COLUMN(debug_enabled, bool));
 
 RUVIA_DB_PROJECTION(ExternalIoNode, RUVIA_DB_COLUMN(node, std::string), RUVIA_DB_COLUMN(capability, std::string), RUVIA_DB_COLUMN(model, std::string));
 

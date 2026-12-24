@@ -1,7 +1,5 @@
 #pragma once
 
-#include <chrono>
-#include <optional>
 #include <string_view>
 
 #include <ruvia/stop_token.h>
@@ -15,11 +13,11 @@ namespace service::command {
 class CommandDispatcher final {
   public:
     static ruvia::task<void> run(ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop);
+    static ruvia::task<void> settle(ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop);
+    static ruvia::task<void> expire(ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop);
+    static ruvia::task<void> verify(ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop);
+    static ruvia::task<void> discard(ruvia::web_worker_context& context, std::string_view id);
     [[nodiscard]] static std::string_view expiredState(bool claimPersisted) noexcept;
-
-  private:
-    // 认领、投递、过期处理后返回下轮等待时长；没有在途命令时只等唤醒。
-    static ruvia::task<std::optional<std::chrono::milliseconds>> dispatch(ruvia::web_worker_context& context, ruvia::stop_token stop);
 };
 
 } // namespace service::command

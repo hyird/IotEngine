@@ -6,18 +6,17 @@
 
 namespace service::gb28181::device {
 
-void DeviceRegistry::upsertRegistration(const std::string& deviceId, const std::string& remoteAddress, const std::string& source) {
-    const auto existing = devices_.find(deviceId);
-    const bool newSession =
-        existing == devices_.end() || !existing->second.online ||
-        existing->second.remoteAddress != remoteAddress;
+void DeviceRegistry::upsertRegistration(const std::string& deviceId, const std::string& remoteAddress, Registration registration) {
     auto& device = devices_[deviceId];
+    const bool newSession = !device.online || device.remoteAddress != remoteAddress ||
+        device.registration.tcpConnectionId != registration.tcpConnectionId ||
+        device.registration.expiresAt <= std::chrono::steady_clock::now();
     device.id = deviceId;
     if (device.name.empty()) {
         device.name = deviceId;
     }
     device.remoteAddress = remoteAddress;
-    device.registrationSource = source;
+    device.registration = registration;
     device.online = true;
     device.lastSeen = std::chrono::system_clock::now();
     if (newSession) {
@@ -32,23 +31,20 @@ void DeviceRegistry::upsertRegistration(const std::string& deviceId, const std::
     notify(device, newSession ? DeviceChange::Registration : DeviceChange::Status);
 }
 
+bool DeviceRegistry::registered(const std::string& deviceId, std::uint64_t generation) const {
+    const auto it = devices_.find(deviceId);
+    return it != devices_.end() && it->second.online && it->second.sessionGeneration == generation &&
+        std::chrono::steady_clock::now() < it->second.registration.expiresAt;
+}
+
 bool DeviceRegistry::updateKeepaliveAndNeedsCatalog(
     const std::string& deviceId,
-    const std::string& remoteAddress
+    std::chrono::steady_clock::time_point expiresAt
 ) {
-    const auto iter = devices_.find(deviceId);
-    const auto needsCatalog =
-        iter == devices_.end() || iter->second.channels.empty();
-
-    auto& device = devices_[deviceId];
-    device.id = deviceId;
-    if (device.name.empty()) {
-        device.name = deviceId;
-    }
-    device.remoteAddress = remoteAddress;
-    device.registrationSource = "sip";
-    device.online = true;
+    auto& device = devices_.at(deviceId);
+    device.registration.expiresAt = expiresAt;
     device.lastSeen = std::chrono::system_clock::now();
+    const bool needsCatalog = device.channels.empty();
     notify(device, DeviceChange::Status);
     return needsCatalog;
 }
@@ -77,10 +73,10 @@ void DeviceRegistry::updateCatalog(const std::string& deviceId, std::vector<Chan
     notify(device, DeviceChange::Catalog);
 }
 
-std::vector<std::string> DeviceRegistry::onlineDeviceIds(std::string_view remoteAddress) const {
+std::vector<std::string> DeviceRegistry::onlineDeviceIds(std::optional<std::uint64_t> tcpConnectionId) const {
     std::vector<std::string> result;
     for (const auto& [id, device] : devices_) {
-        if (device.online && (remoteAddress.empty() || device.remoteAddress == remoteAddress)) {
+        if (device.online && (!tcpConnectionId || device.registration.tcpConnectionId == tcpConnectionId)) {
             result.push_back(id);
         }
     }
@@ -107,6 +103,7 @@ DeviceRegistry::findRouteSnapshot(const std::string& deviceId, const std::string
     DeviceRouteSnapshot snapshot;
     snapshot.online = device.online;
     snapshot.sessionGeneration = device.sessionGeneration;
+    snapshot.registration = device.registration;
     snapshot.remoteAddress = device.remoteAddress;
     snapshot.hasChannels = !device.channels.empty();
     if (!channelId.empty()) {

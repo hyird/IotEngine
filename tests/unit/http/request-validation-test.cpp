@@ -39,7 +39,7 @@ class ValidationRoutes final {
     RUVIA_ROUTES_END
 
   private:
-    ruvia::task<ruvia::http_response> typedResponse(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> typedResponse(ruvia::buffered_context& c) {
         service::middleware::RequestContext request(c, "test-user");
         service::middleware::RequestContext snapshot(c, "test-user");
         (void)request;
@@ -49,50 +49,50 @@ class ValidationRoutes final {
         co_return c.json(response, { .status_ = ruvia::http_status::created });
     }
 
-    ruvia::task<ruvia::http_response> createDevice(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> createDevice(ruvia::buffered_context& c) {
 
         co_return c.text("accepted");
     }
 
-    ruvia::task<ruvia::http_response> updateDevice(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> updateDevice(ruvia::buffered_context& c) {
 
         co_return c.text("accepted");
     }
 
-    ruvia::task<ruvia::http_response> submitCommand(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> submitCommand(ruvia::buffered_context& c) {
         co_return c.text("accepted");
     }
 
-    ruvia::task<ruvia::http_response> network(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> network(ruvia::buffered_context& c) {
 
         co_return c.text("accepted");
     }
 
-    ruvia::task<ruvia::http_response> gateway(ruvia::context& c, const service::edge_node::ModbusGatewayBody& body) {
+    ruvia::task<ruvia::http_response> gateway(ruvia::buffered_context& c, const service::edge_node::ModbusGatewayBody& body) {
         co_return c.json(body);
     }
 
-    ruvia::task<ruvia::http_response> createUser(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> createUser(ruvia::buffered_context& c) {
 
         co_return c.text("accepted");
     }
 
-    ruvia::task<ruvia::http_response> device(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> device(ruvia::buffered_context& c) {
 
         co_return c.text("accepted");
     }
 
-    ruvia::task<ruvia::http_response> channel(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> channel(ruvia::buffered_context& c) {
 
         co_return c.text("accepted");
     }
 
-    ruvia::task<ruvia::http_response> debug(ruvia::context& c, const service::device::DeviceDebugBody& body) {
+    ruvia::task<ruvia::http_response> debug(ruvia::buffered_context& c, const service::device::DeviceDebugBody& body) {
 
         co_return c.text(std::string_view(body.get<"enabled">() ? "on" : "off"));
     }
 
-    ruvia::task<ruvia::http_response> query(ruvia::context& c, const service::user::UserListQuery& body) {
+    ruvia::task<ruvia::http_response> query(ruvia::buffered_context& c, const service::user::UserListQuery& body) {
         const auto page = std::to_string(body.get<"page">());
         co_return c.text(std::string_view(page));
     }

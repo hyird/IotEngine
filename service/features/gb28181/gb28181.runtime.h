@@ -89,7 +89,7 @@ class CollectorRuntime final {
     void startProjectionDrain();
     [[nodiscard]] ruvia::task<void> drainProjection(ruvia::lane_lease lease);
     [[nodiscard]] ruvia::task<void> controlLoop();
-    [[nodiscard]] message::gb28181::ControlResult execute(Command& command);
+    [[nodiscard]] message::gb28181::ControlResult execute(Command& command, sip::SipServer::Control& control);
     void enqueueDeviceProjection(const device::Device& device, device::DeviceChange change);
     void enqueueStreamProjection(const media::StreamStatus& stream);
     void registerSdkRoute();

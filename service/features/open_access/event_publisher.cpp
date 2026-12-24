@@ -55,7 +55,7 @@ void ReportBatch::append(ruvia::db_executor database, ruvia::db_pipeline& pipeli
     ruvia::pg_query source;
     source.select({ Expr::column("id"), Expr::column("event"), sql::text("telemetry"), Expr::column("device"), sql::text("reported"), sql::integer(1), Expr::column("payload"), telemetry::persistence::timestamp(Expr::column("at")) }).from_function(telemetry::persistence::records(rows_), "batch", { .columns_ = columns });
     auto insert = database.repository<system::entities::OutboxEventEntity>().insert_builder();
-    insert.insert_from({ "id", "event_type", "aggregate_type", "aggregate_id", "action", "schema_version", "payload", "occurred_at" }, source.query()).on_conflict({ .do_nothing_ = true });
+    insert.insert_from({ "id", "event_type", "aggregate_type", "aggregate_id", "action", "schema_version", "payload", "occurred_at" }, source.query()).on_conflict(ruvia::db_do_nothing{});
     pipeline.execute(insert.query());
 }
 

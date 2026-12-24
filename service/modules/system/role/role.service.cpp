@@ -19,6 +19,8 @@
 #include "service/common/http/http.h"
 #include "service/common/live/change.port.h"
 #include "service/common/types/uuid.h"
+#include "service/common/vpn/vpn.message.h"
+#include "service/infra/database/commit.h"
 #include "service/infra/worker/uuid_v7.h"
 #include "service/modules/system/dept/dept.service.h"
 #include "service/modules/system/identity/identity.service.h"
@@ -97,9 +99,25 @@ void ensurePermissionsGrantable(const Authority& held, const ruvia::model_array<
     }
 }
 
-ruvia::task<void> verifyRoleChange(ruvia::db_transaction& tx, std::string_view id, std::string_view operatorId, const UpdateRoleBody* body) {
+// 与 vpn_desktop_user_authorized 的三项授权保持一致。角色显示信息不影响路由。
+auto vpnPermissions(const ruvia::model_array<ruvia::model_string>& permissions) {
+    std::array<bool, 3> result{};
+    for (const auto& entry : permissions) {
+        const auto code = entry.view();
+        if (code == "*") {
+            result.fill(true);
+            break;
+        }
+        result[0] |= code == "iot:vpn:query";
+        result[1] |= code == "iot:vpn:enroll";
+        result[2] |= code == "iot:edge:query";
+    }
+    return result;
+}
+
+ruvia::task<bool> verifyRoleChange(ruvia::db_transaction& tx, std::string_view id, std::string_view operatorId, const UpdateRoleBody* body) {
     auto query = tx.repository<Role>().query_builder();
-    query.select({ { "code" }, { "permissions" } })
+    query.select({ { "code" }, { "permissions" }, { "status" } })
         .where(sql::activeId<Role>(id))
         .lock({ .mode_ = ruvia::db_row_lock::update });
     const auto role = co_await query.get_first();
@@ -110,10 +128,19 @@ ruvia::task<void> verifyRoleChange(ruvia::db_transaction& tx, std::string_view i
         service::common::fail(13003, body ? "内置超级管理员角色不能修改" : "内置超级管理员角色不能删除", 400);
     }
     const auto held = co_await RoleService::authority(tx, operatorId);
-    ensurePermissionsGrantable(held, parsePermissions(role->get<"permissions">()));
-    if (body && body->get<"permissionCodes">()) {
-        ensurePermissionsGrantable(held, *body->get<"permissionCodes">());
+    const auto current = parsePermissions(role->get<"permissions">());
+    ensurePermissionsGrantable(held, current);
+    if (!body) {
+        co_return false;
     }
+    const auto& permissions = body->get<"permissionCodes">();
+    if (permissions) {
+        ensurePermissionsGrantable(held, *permissions);
+    }
+    const auto before = role->get<"status">() == "enabled" ? vpnPermissions(current) : std::array<bool, 3>{};
+    const auto& status = body->get<"status">();
+    const bool enabled = status ? status->view() == "enabled" : role->get<"status">() == "enabled";
+    co_return before != (enabled ? vpnPermissions(permissions ? *permissions : current) : std::array<bool, 3>{});
 }
 
 ruvia::task<void> ensureCodeAvailable(
@@ -308,21 +335,30 @@ ruvia::task<void> RoleService::update(ruvia::context& c, std::string_view id, co
         changes.push_back(Role::column<"permissions">().set(ruvia::db_expr::value(permissionsJson(body.get<"permissionCodes">())).cast(ruvia::db_data_type::jsonb)));
     }
     const bool changed = !changes.empty();
-    co_await ruvia::db(c).in_transaction([id, operatorId, &body, &changes, changed](ruvia::db_transaction& tx) -> ruvia::task<void> {
-        co_await verifyRoleChange(tx, id, operatorId, &body);
-        if (changed) {
-            changes.push_back(Role::column<"updated_at">().set_now());
-            (void)co_await tx.repository<Role>().update(Role::column<"id">() == id, changes);
+    (void)co_await infra::database::commitAndNotify(
+        ruvia::db(c),
+        [id, operatorId, &body, &changes, changed](ruvia::db_transaction& tx) -> ruvia::task<bool> {
+            const bool vpnChanged = co_await verifyRoleChange(tx, id, operatorId, &body);
+            if (changed) {
+                changes.push_back(Role::column<"updated_at">().set_now());
+                (void)co_await tx.repository<Role>().update(Role::column<"id">() == id, changes);
+            }
+            co_return vpnChanged;
+        },
+        [&](bool vpnChanged) {
+            if (vpnChanged) {
+                common::changed(c, message::vpn::kHubReleaseTopic);
+            }
+            if (changed) {
+                common::changed(c, message::live::topic::kAuth);
+            }
         }
-    });
-    if (changed) {
-        common::changed(c, message::live::topic::kAuth);
-    }
+    );
 }
 
 ruvia::task<void> RoleService::remove(ruvia::context& c, std::string_view id, std::string_view operatorId) {
     co_await ruvia::db(c).in_transaction([id, operatorId](ruvia::db_transaction& tx) -> ruvia::task<void> {
-        co_await verifyRoleChange(tx, id, operatorId, nullptr);
+        (void)co_await verifyRoleChange(tx, id, operatorId, nullptr);
         if (co_await identity::hasRoleMembers(tx, id)) {
             service::common::fail(13004, "角色仍有用户使用，不能删除", 409);
         }

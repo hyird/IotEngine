@@ -9,6 +9,8 @@
 #include "service/common/http/http.h"
 #include "service/common/live/change.port.h"
 #include "service/common/types/uuid.h"
+#include "service/common/vpn/vpn.message.h"
+#include "service/infra/database/commit.h"
 #include "service/infra/security/password.h"
 #include "service/infra/worker/uuid_v7.h"
 #include "service/modules/system/auth/auth.service.h"
@@ -151,8 +153,10 @@ ruvia::task<void> UserService::update(ruvia::context& c, std::string_view id, co
         changes.departmentId = fieldValue(body.get<"departmentId">()).value_or("");
     }
     const bool changed = changes.nickname || changes.phone || changes.email || changes.status || changes.passwordHash || changes.departmentId;
-    const auto revoked = co_await ruvia::db(c).in_transaction([&c, id, operatorId, &changes, changed, &body](ruvia::db_transaction& tx) -> ruvia::task<std::vector<std::string>> {
+    bool accessChanged = false;
+    const auto revoked = co_await infra::database::commitAndNotify(ruvia::db(c), [&c, id, operatorId, &changes, changed, &body, &accessChanged](ruvia::db_transaction& tx) -> ruvia::task<std::vector<std::string>> {
         auto target = co_await identity::lockAccount(tx, id);
+        accessChanged = body.get<"roleIds">() || (changes.status && *changes.status != target.status);
         const auto actor = co_await writer(tx, operatorId, "system:user:edit");
         co_await ensureTargetManageable(tx, actor, target);
         if (target.username == "admin" && changes.status && *changes.status != "enabled") {
@@ -174,18 +178,25 @@ ruvia::task<void> UserService::update(ruvia::context& c, std::string_view id, co
             co_return co_await auth::AuthService::revokeUserSessions(tx, c.worker_state<service::common::UuidV7State>(), target.id);
         }
         co_return std::vector<std::string>{};
-    });
+    },
+                                                                   [&](const auto& sessions) {
+                                                                       if (!sessions.empty()) {
+                                                                           common::outboxReady(c);
+                                                                       }
+                                                                       if (accessChanged) {
+                                                                           common::changed(c, message::vpn::kHubReleaseTopic);
+                                                                       }
+                                                                       if (changed || body.get<"roleIds">()) {
+                                                                           common::changed(c, message::live::topic::kAuth);
+                                                                       }
+                                                                   });
     if (!revoked.empty()) {
         auth::AuthService::invalidateLocal(c, revoked);
-        common::outboxReady(c);
-    }
-    if (changed || body.get<"roleIds">()) {
-        common::changed(c, message::live::topic::kAuth);
     }
 }
 
 ruvia::task<void> UserService::remove(ruvia::context& c, std::string_view id, std::string_view operatorId) {
-    const auto revoked = co_await ruvia::db(c).in_transaction([&c, id, operatorId](ruvia::db_transaction& tx) -> ruvia::task<std::vector<std::string>> {
+    const auto revoked = co_await infra::database::commitAndNotify(ruvia::db(c), [&c, id, operatorId](ruvia::db_transaction& tx) -> ruvia::task<std::vector<std::string>> {
         auto target = co_await identity::lockAccount(tx, id);
         if (target.id == operatorId) {
             service::common::fail(12004, "不能删除当前登录用户", 400);
@@ -197,12 +208,17 @@ ruvia::task<void> UserService::remove(ruvia::context& c, std::string_view id, st
         co_await ensureTargetManageable(tx, actor, target);
         co_await identity::deleteAccount(tx, target.id);
         co_return co_await auth::AuthService::revokeUserSessions(tx, c.worker_state<service::common::UuidV7State>(), target.id);
-    });
+    },
+                                                                   [&](const auto& sessions) {
+                                                                       if (!sessions.empty()) {
+                                                                           common::outboxReady(c);
+                                                                       }
+                                                                       common::changed(c, message::vpn::kHubReleaseTopic);
+                                                                       common::changed(c, message::live::topic::kAuth);
+                                                                   });
     if (!revoked.empty()) {
         auth::AuthService::invalidateLocal(c, revoked);
-        common::outboxReady(c);
     }
-    common::changed(c, message::live::topic::kAuth);
 }
 
 } // namespace service::user

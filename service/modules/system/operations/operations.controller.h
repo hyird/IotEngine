@@ -41,21 +41,21 @@ class OperationsController final {
         service::common::fail(service::common::kPermissionDeniedErrorCode, "禁止外部访问内部端点", 403);
     }
 
-    ruvia::task<ruvia::http_response> live(ruvia::context& context) {
+    ruvia::task<ruvia::http_response> live(ruvia::buffered_context& context) {
         requireInternalAccess(context);
         OperationsLiveness result;
         result.set<"status">("alive");
         co_return context.json(result);
     }
 
-    ruvia::task<ruvia::http_response> ready(ruvia::context& context) {
+    ruvia::task<ruvia::http_response> ready(ruvia::buffered_context& context) {
         requireInternalAccess(context);
         const auto result = co_await OperationsService::readiness(context);
         const auto status = result.get<"status">().view() == "not_ready" ? ruvia::http_status::service_unavailable : ruvia::http_status::ok;
         co_return context.json(result, { .status_ = status });
     }
 
-    ruvia::task<ruvia::http_response> metrics(ruvia::context& context) {
+    ruvia::task<ruvia::http_response> metrics(ruvia::buffered_context& context) {
         requireInternalAccess(context);
         auto response = context.response_body(OperationsService::metrics(context));
         response.header("Content-Type", "text/plain; version=0.0.4; charset=UTF-8");

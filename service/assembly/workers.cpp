@@ -34,6 +34,7 @@
 #include "service/features/configuration/configuration.processor.h"
 #include "service/features/configuration/configuration.runtime.h"
 #include "service/features/edge/gateway/firmware_cleanup.runtime.h"
+#include "service/features/edge/session/session.processor.h"
 #include "service/features/edge/session/session.runtime.h"
 #include "service/features/gb28181/gb28181.runtime.h"
 #include "service/features/gb28181/projection/device_projection.h"
@@ -161,42 +162,49 @@ struct WorkerComponents final {
         });
     }
 
-    common::ChangePort changePort() {
+    common::ChangePort changePort(ruvia::web_worker_context& context) {
         auto& signals = *intake.links.signals;
         auto& queues = *intake.links.outbox;
         return {
-            .publish = [this, &signals, &queues](std::string_view name, std::string_view ids) {
-                namespace topic = message::live::topic;
+            .publish = [this](std::string_view name, std::string_view ids) {
                 if (name == message::vpn::kHubReleaseTopic) {
                     vpnHub->request();
                     return;
                 }
-                intake.links.policies->changed(name);
-                if (name == topic::kDevice || name == topic::kLink || name == topic::kProtocol) {
-                    signals.configuration.request();
-                }
-                if (name == topic::kAuth) {
-                    vpnHub->request();
-                }
-                if (name == topic::kEdgeIo) {
-                    signals.io.request();
-                }
-                if (name == topic::kAlert || name == topic::kCommand || name == topic::kDeliveryTarget) {
-                    queues.reportsReady();
-                }
                 liveChanges.changed(name, ids);
+            },
+            .configuration = [&signals, owners = context.worker_state<std::shared_ptr<telemetry::WriteDirectory>>(), nodes = context.worker_state<std::shared_ptr<edge::SessionDirectory>>()](std::string_view devices) {
+                signals.configuration.request();
+                if (!devices.empty()) {
+                    owners->invalidate(devices);
+                    nodes->configurationChanged(devices);
+                }
+            },
+            .policies = [this](std::string_view topic, std::string_view devices) {
+                intake.links.policies->changed(topic, devices);
             },
             .outbox = [&queues] {
                 queues.business.signal.request();
+                queues.metrics.request();
+            },
+            .vpnOutbox = [&queues] {
                 queues.vpn.signal.request();
                 queues.metrics.request();
-                queues.retention.requestIfUnarmed();
+            },
+            .published = [this] {
+                outboxRuntime.published();
+            },
+            .io = [&signals] {
+                signals.io.request();
             },
             .reports = [&queues] {
                 queues.reportsReady();
             },
             .sessionOpened = [&signals] {
                 signals.sessions.requestIfUnarmed();
+            },
+            .enrollment = [nodes = context.worker_state<std::shared_ptr<edge::SessionDirectory>>()](std::string_view id) {
+                nodes->enrollmentChanged(id);
             }
         };
     }
@@ -274,7 +282,7 @@ void prepareWorkers(const Workers& owners, std::span<const ruvia::web_worker_ref
                     context.worker_state<telemetry::latest::LiveView>().setInterests(interests);
                     context.worker_state<std::shared_ptr<service::auth::AuthSessionCache>>() = owner->authSessionCache;
                     context.worker_state<std::shared_ptr<service::vpn::VpnHubProcessor>>() = owner->vpnHub;
-                    context.worker_state<common::ChangePort>() = owner->changePort();
+                    context.worker_state<common::ChangePort>() = owner->changePort(context);
                     if (!loading.test_and_set()) {
                         co_await configuration::reloadRuntimeSnapshot(context);
                         co_await access::session::refresh(context);

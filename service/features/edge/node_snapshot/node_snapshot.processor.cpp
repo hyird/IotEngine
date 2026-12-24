@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <exception>
 #include <google/protobuf/util/json_util.h>
 #include <optional>
 #include <set>
@@ -29,13 +30,11 @@
 #include "service/common/types/uuid.h"
 #include "service/common/vpn/vpn.message.h"
 #include "service/common/vpn/wireguard.h"
-#include "service/common/worker/identity.h"
 #include "service/features/edge/config_snapshot/config_snapshot.entity.h"
 #include "service/features/edge/config_snapshot/status.internal.h"
 #include "service/features/edge/edge.config.h"
 #include "service/features/edge/node_snapshot/node_snapshot.entity.h"
 #include "service/features/edge/task_result/task_result.processor.h"
-#include "service/features/live/live.processor.h"
 #include "service/infra/database/commit.h"
 #include "service/infra/logging/log.h"
 #include "service/infra/redis/commands.h"
@@ -253,7 +252,7 @@ ruvia::task<InventoryChanges> syncInventory(ruvia::db_transaction& transaction, 
         const std::array<ruvia::borrowed_text, 3> target{ node.name(), kind.name(), key.name() };
         auto insert = transaction.repository<Resource>().insert_builder();
         insert.values(std::span<const Resource>(resources))
-            .on_conflict({ .conflict_target_ = target, .skip_update_if_no_values_changed_ = true })
+            .on_conflict(ruvia::db_do_update{ ruvia::db_conflict_columns{ target }, { .skip_update_if_no_values_changed_ = true } })
             .returning({ kind.select() });
         changes.record(co_await insert.get_scalars<std::string>());
     }
@@ -283,11 +282,8 @@ ruvia::task<void> NodeSnapshotProjection::saveDtuStatus(ruvia::upgraded_context&
     }
 }
 
-ruvia::task<void> NodeSnapshotProjection::saveHello(ruvia::upgraded_context& context, const pb::Hello& hello, std::int64_t receivedAtMs) {
+ruvia::task<gateway::Enrollment> NodeSnapshotProjection::saveHello(ruvia::upgraded_context& context, const pb::Hello& hello, std::int64_t receivedAtMs) {
     using Node = service::edge_node::entities::EdgeNodeEntity;
-    if (!protocol::validImei(hello.imei())) {
-        co_return;
-    }
     const auto candidate = service::infra::nextUuidV7(context.template worker_state<service::common::UuidV7State>());
     using service::common::database::boolean;
     using service::common::database::text;
@@ -327,41 +323,48 @@ ruvia::task<void> NodeSnapshotProjection::saveHello(ruvia::upgraded_context& con
     const auto capabilityUpdate = ruvia::pg_expr::json_concat(currentCapabilities, reportedCapabilities);
     const auto statusWithLog = ruvia::pg_expr::jsonb_set(existingStatus, { "log" }, ruvia::db_expr::coalesce({ ruvia::pg_expr::json_get(existingStatus, "log"), ruvia::db_expr::value(ruvia::json_object{}.take_string()).cast(ruvia::db_data_type::jsonb) }));
     const auto statusWithLevel = ruvia::pg_expr::jsonb_set(statusWithLog, { "log", "level" }, ruvia::db_expr::call("to_jsonb", { config::detail::textDefault(text(hello.log_level()), "info") }));
-    const auto statusUpdate = ruvia::pg_expr::jsonb_set(statusWithLevel, { "config", "activeVersion" }, ruvia::db_expr::call("to_jsonb", { integer(hello.last_applied_config_version()) }));
-    ruvia::db_conflict_options conflict;
-
-    const std::array<ruvia::borrowed_text, 2> conflictColumns1{ { Node::column<"platform_id">().name(), Node::column<"imei">().name() } };
-    conflict.conflict_target_ = conflictColumns1;
-    const std::array<ruvia::db_assignment, 10> conflictUpdates2{ { Node::column<"model">().set_excluded(),
-                                                                   Node::column<"software_version">().set_excluded(),
-                                                                   Node::column<"hostname">().set_excluded(),
-                                                                   Node::column<"architecture">().set_excluded(),
-                                                                   Node::column<"openwrt_release">().set_excluded(),
-                                                                   Node::column<"capability">().set(capabilityUpdate),
-                                                                   Node::column<"mobile">().set(mobileUpdate),
-                                                                   Node::column<"status">().set(statusUpdate),
-                                                                   Node::column<"last_seen_at">().set_excluded(),
-                                                                   Node::column<"updated_at">().set_now() } };
-    const std::array<ruvia::borrowed_text, 10> updatedColumns3{ { Node::column<"model">().name(), Node::column<"software_version">().name(), Node::column<"hostname">().name(), Node::column<"architecture">().name(), Node::column<"openwrt_release">().name(), Node::column<"capability">().name(), Node::column<"mobile">().name(), Node::column<"status">().name(), Node::column<"last_seen_at">().name(), Node::column<"updated_at">().name() } };
-    conflict.update_columns_ = updatedColumns3;
-    conflict.update_set_ = conflictUpdates2;
+    auto statusUpdate = ruvia::pg_expr::jsonb_set(statusWithLevel, { "config", "activeVersion" }, ruvia::db_expr::call("to_jsonb", { integer(hello.last_applied_config_version()) }));
+    if (hello.last_applied_config_version() == 0) {
+        statusUpdate = ruvia::pg_expr::jsonb_set(statusUpdate, { "config", "lastActiveVersion" }, ruvia::db_expr::call("to_jsonb", { config::detail::lastActiveVersion(existingStatus) }));
+    }
+    const std::array<ruvia::borrowed_text, 2> target{ Node::column<"platform_id">().name(), Node::column<"imei">().name() };
+    const std::array<ruvia::borrowed_text, 6> reported{
+        Node::column<"model">().name(),
+        Node::column<"software_version">().name(),
+        Node::column<"hostname">().name(),
+        Node::column<"architecture">().name(),
+        Node::column<"openwrt_release">().name(),
+        Node::column<"last_seen_at">().name()
+    };
+    const std::array<ruvia::db_assignment, 4> merged{
+        Node::column<"capability">().set(capabilityUpdate),
+        Node::column<"mobile">().set(mobileUpdate),
+        Node::column<"status">().set(statusUpdate),
+        Node::column<"updated_at">().set_now()
+    };
     const auto lastSeen = Node::column<"last_seen_at">("edge_node");
-    conflict.update_where_ = lastSeen.is_null() || lastSeen.to_expr() <= Node::column<"last_seen_at">().excluded();
+    const ruvia::db_do_update conflict{
+        ruvia::db_conflict_columns{ target },
+        { .update_columns_ = reported, .update_set_ = merged, .update_where_ = lastSeen.is_null() || lastSeen.to_expr() <= Node::column<"last_seen_at">().excluded() }
+    };
 
     queryBuilder.insert_from(queryColumns, queryValues.query()).on_conflict(conflict).returning({ Node::column<"id">().select(), Node::column<"enrollment_status">().select() });
-    const auto node = co_await queryBuilder.get_first();
+    auto node = co_await queryBuilder.get_first();
     if (!node) {
-        co_return;
+        co_return gateway::Enrollment{};
     }
     common::changed(context, message::live::topic::kEdge, node->get<"id">());
-    if (node->get<"enrollment_status">() == "approved") {
+    const bool approved = node->get<"enrollment_status">() == "approved";
+    if (approved) {
         // Configuration restoration follows the capability report so a
         // changed firmware is validated against its current protocol set.
         co_await TaskResultProjection::confirmFirmwareReboot(context, node->get<"id">(), hello.software_version());
     }
+    co_return gateway::Enrollment{ std::move(*node).take<"id">(), approved };
 }
 
-ruvia::task<void> NodeSnapshotProjection::saveHeartbeat(ruvia::upgraded_context& context, std::string_view nodeId, const pb::Heartbeat& heartbeat, std::int64_t receivedAtMs) {
+ruvia::task<void> NodeSnapshotProjection::saveHeartbeat(ruvia::upgraded_context& context, const gateway::ConnectionIdentity& identity, const pb::Heartbeat& heartbeat, std::int64_t receivedAtMs) {
+    const std::string_view nodeId = identity.nodeId;
     using Node = service::edge_node::entities::EdgeNodeEntity;
     using service::common::database::boolean;
     using service::common::database::text;
@@ -373,7 +376,10 @@ ruvia::task<void> NodeSnapshotProjection::saveHeartbeat(ruvia::upgraded_context&
     const auto desiredVersion = config::detail::configVersion(status, "desiredVersion");
     const auto receivedVersion = integer(heartbeat.active_config_version());
     const auto applied = (desiredVersion == receivedVersion) && (receivedVersion > integer(0));
-    const auto config = ruvia::pg_expr::jsonb_build_object({ text("activeVersion"), receivedVersion, text("desiredVersion"), desiredVersion, text("state"), ruvia::db_expr::case_when({ { applied, text("applied") } }, config::detail::configState(status)), text("message"), ruvia::db_expr::case_when({ { applied, text(std::string_view{}) } }, ruvia::db_expr::coalesce({ ruvia::pg_expr::json_path_text(status, { "config", "message" }), ruvia::db_expr::value(std::string_view{}) })) });
+    auto config = ruvia::pg_expr::jsonb_build_object({ text("activeVersion"), receivedVersion, text("desiredVersion"), desiredVersion, text("state"), ruvia::db_expr::case_when({ { applied, text("applied") } }, config::detail::configState(status)), text("message"), ruvia::db_expr::case_when({ { applied, text(std::string_view{}) } }, ruvia::db_expr::coalesce({ ruvia::pg_expr::json_path_text(status, { "config", "message" }), ruvia::db_expr::value(std::string_view{}) })) });
+    if (heartbeat.active_config_version() == 0) {
+        config = ruvia::pg_expr::jsonb_set(config, { "lastActiveVersion" }, ruvia::db_expr::call("to_jsonb", { config::detail::lastActiveVersion(status) }));
+    }
     const auto signal = ruvia::pg_expr::jsonb_build_object({ text("csq"), integer(heartbeat.signal_csq()), text("rssiDbm"), integer(heartbeat.signal_rssi_dbm()), text("percent"), integer(heartbeat.signal_percent()) });
     const auto existingMobile = Node::column<"mobile">().to_expr();
     const auto apn = ruvia::db_expr::coalesce({ ruvia::db_expr::null_if(text(heartbeat.apn()), ruvia::db_expr::value(std::string_view{})), ruvia::pg_expr::json_get_text(existingMobile, "apn"), ruvia::db_expr::value(std::string_view{}) });
@@ -427,7 +433,8 @@ ruvia::task<void> NodeSnapshotProjection::saveHeartbeat(ruvia::upgraded_context&
     const auto configuration = ruvia::pg_expr::json_get(status, "config");
     const auto log = ruvia::pg_expr::json_get(status, "log");
     ruvia::db_query previous;
-    previous.select({ Node::column<"id">().as("node_id"), modem.as("old_modem"), connection.as("old_connection"), configuration.as("old_config"), log.as("old_log") })
+    const auto confirmed = applied && (config::detail::configState(status) != "applied" || config::detail::configVersion(status, "activeVersion") != receivedVersion);
+    previous.select({ Node::column<"id">().as("node_id"), modem.as("old_modem"), connection.as("old_connection"), configuration.as("old_config"), log.as("old_log"), { "confirmed", confirmed } })
         .from(Node::table_name())
         .where(Node::column<"id">().to_expr() == uuid(nodeId))
         .and_where(Node::column<"last_seen_at">().is_null() || Node::column<"last_seen_at">().to_expr() <= receivedAt)
@@ -438,6 +445,16 @@ ruvia::task<void> NodeSnapshotProjection::saveHeartbeat(ruvia::upgraded_context&
         log.is_distinct_from(Expr::table_column("previous", "old_log"));
     auto queryBuilder = ruvia::db(context).repository<Node>().update_builder();
     queryBuilder.with("previous", previous);
+    if (heartbeat.active_config_version() != 0) {
+        // 仅在已锁定的节点行确认一次版本跃迁，回执和节点状态必须一同提交。
+        using Revision = service::edge::persistence::EdgeConfigRevisionEntity;
+        auto revision = ruvia::db(context).repository<Revision>().update_builder("revision");
+        revision.set(Revision::column<"status">().set(std::string_view{ "applied" }))
+            .set(Revision::column<"message">().set(std::string_view{}))
+            .set(Revision::column<"completed_at">().set(Expr::coalesce({ Revision::column<"completed_at">("revision").to_expr(), Expr::now() })));
+        ruvia::pg_write_query_builder(revision).update_from_cte("previous").builder().where(Expr::table_column("previous", "confirmed") == boolean(true)).and_where(Revision::column<"node_id">("revision").to_expr() == Expr::table_column("previous", "node_id")).and_where(Revision::column<"revision">("revision").to_expr() == receivedVersion);
+        queryBuilder.with("confirmed_revision", revision.query());
+    }
     queryBuilder.set(Node::column<"status">().set(ruvia::pg_expr::jsonb_build_object({ text("config"), config, text("outbox"), ruvia::pg_expr::jsonb_build_object({ text("records"), integer(heartbeat.outbox_records()), text("bytes"), integer(heartbeat.outbox_bytes()) }), text("tcpTraffic"), tcpTraffic, text("vpnTraffic"), vpnTraffic, text("log"), ruvia::pg_expr::jsonb_build_object({ text("level"), config::detail::textDefault(text(heartbeat.log_level()), "info") }) })))
         .set(Node::column<"mobile">().set(mobile))
         .set(Node::column<"capability">().set(ruvia::pg_expr::jsonb_set(Node::column<"capability">().to_expr(), { "modemControl" }, ruvia::db_expr::call("to_jsonb", { boolean(heartbeat.supports_modem_control()) }))))
@@ -457,27 +474,9 @@ ruvia::task<void> NodeSnapshotProjection::saveHeartbeat(ruvia::upgraded_context&
     if (nodeChanged) {
         common::changed(context, message::live::topic::kEdge, nodeId);
     }
-    if (heartbeat.active_config_version() != 0) {
-        using Revision = service::edge::persistence::EdgeConfigRevisionEntity;
-        auto revisionBuilder = ruvia::db(context).template repository<Revision>().update_builder("revision");
-        ruvia::pg_write_query_builder(revisionBuilder.set(Revision::column<"status">().set(std::string_view{ "applied" }))
-                                          .set(Revision::column<"message">().set(std::string_view{}))
-                                          .set(Revision::column<"completed_at">().set(ruvia::db_expr::coalesce({ Revision::column<"completed_at">("revision").to_expr(), ruvia::db_expr::now() }))))
-            .template update_from<Node>("node")
-            .builder()
-            .where(Revision::column<"node_id">("revision") == Node::column<"id">("node"))
-            .and_where(Node::column<"id">("node").to_expr() == uuid(nodeId))
-            .and_where(Revision::column<"revision">("revision").to_expr() == receivedVersion)
-            .and_where(config::detail::configVersion(Node::column<"status">("node"), "desiredVersion") == receivedVersion)
-            .and_where(Revision::column<"status">("revision") != "applied" || Revision::column<"message">("revision") != "" || Revision::column<"completed_at">("revision").is_null());
-        const auto appliedRevision = co_await revisionBuilder.execute();
-        if (!nodeChanged && appliedRevision.affected_rows() != 0) {
-            common::changed(context, message::live::topic::kEdge, nodeId);
-        }
-    }
 }
 
-ruvia::task<void> NodeSnapshotProjection::saveCapabilities(ruvia::upgraded_context& context, const gateway::ConnectionIdentity& identity, const pb::CapabilityReport& report, std::int64_t receivedAtMs) {
+ruvia::task<bool> NodeSnapshotProjection::saveCapabilities(ruvia::upgraded_context& context, const gateway::ConnectionIdentity& identity, const pb::CapabilityReport& report, std::int64_t receivedAtMs) {
     using Node = service::edge_node::entities::EdgeNodeEntity;
     const std::string_view nodeId = identity.nodeId;
     const auto vpnPublicKey = report.has_vpn() && service::common::wireguard::validManagedKey(report.vpn().public_key())
@@ -486,10 +485,12 @@ ruvia::task<void> NodeSnapshotProjection::saveCapabilities(ruvia::upgraded_conte
 
     struct Outcome {
         bool nodeChanged{};
-        bool enqueued{};
+        bool configurationChanged{};
     };
 
-    const auto outcome = co_await ruvia::db(context).in_transaction([&context, nodeId, &report, &identity, receivedAtMs, vpnPublicKey](ruvia::db_transaction& transaction) -> ruvia::task<Outcome> {
+    bool enqueued = false;
+    const auto project = [&context, nodeId, &report, &identity, receivedAtMs, vpnPublicKey, &enqueued](ruvia::db_transaction& transaction) -> ruvia::task<Outcome> {
+        enqueued = false;
         using ruvia::db_expr;
         using ruvia::db_data_type;
         const auto capabilityColumn = Node::column<"capability">().to_expr();
@@ -589,7 +590,8 @@ ruvia::task<void> NodeSnapshotProjection::saveCapabilities(ruvia::upgraded_conte
 
         const auto inventory = co_await syncInventory(transaction, nodeId, report);
         const bool changed = delta->get<"changed">();
-        if (changed || delta->get<"new_session">()) {
+        const bool configurationChanged = changed || delta->get<"new_session">();
+        if (configurationChanged) {
             auto update = transaction.repository<Node>().update_builder();
             update.set(Node::column<"capability">().set(ruvia::pg_expr::json_concat(changed ? proposed : capabilityColumn, ruvia::pg_expr::jsonb_build_object({ text("reportEpoch"), text(epoch) }))))
                 .where(Node::column<"id">() == nodeId);
@@ -605,14 +607,25 @@ ruvia::task<void> NodeSnapshotProjection::saveCapabilities(ruvia::upgraded_conte
             capability.set<"nodeId">(nodeId).set<"publicKey">(vpnPublicKey).set<"sessionEpoch">(epoch);
             co_await VpnTaskEvents::enqueueVpn(context, transaction, nodeId, service::message::vpn::kEdgeCapabilityOperation, ruvia::to_json(capability));
         }
-        co_return Outcome{ changed || inventory.any, notifyVpn };
-    });
-    if (outcome.enqueued) {
-        common::outboxReady(context);
+        enqueued = notifyVpn;
+        co_return Outcome{ changed || inventory.any, configurationChanged };
+    };
+    Outcome outcome;
+    try {
+        outcome = co_await ruvia::db(context).in_transaction(project);
+    } catch (...) {
+        if (enqueued && infra::database::commitUncertain(std::current_exception())) {
+            common::vpnOutboxReady(context);
+        }
+        throw;
+    }
+    if (enqueued) {
+        common::vpnOutboxReady(context);
     }
     if (outcome.nodeChanged) {
         common::changed(context, message::live::topic::kEdge, nodeId);
     }
+    co_return outcome.configurationChanged;
 }
 
 ruvia::task<void> NodeSnapshotProjection::saveIoState(ruvia::upgraded_context& context, const gateway::ConnectionIdentity& identity, std::uint64_t sequence, const pb::ExternalIoStatus& status) {
@@ -651,25 +664,28 @@ ruvia::task<void> NodeSnapshotProjection::saveIoState(ruvia::upgraded_context& c
     snapshot.set<"channels">(std::move(channels));
     const auto json = ruvia::to_json(snapshot);
     const auto key = service::message::edge::ioStateKey(nodeId);
-    const auto leaseKey = service::message::edge::sessionKey(nodeId);
-    const auto topic = service::message::live::channel(context.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, service::message::live::topic::kEdgeIo);
-    const auto timestamp = std::to_string(status.observed_at_ms());
     service::edge_node::entities::IoStateEntity stored;
     stored.set<"sequence">(std::to_string(sequence)).set<"node_id">(nodeId).set<"session">(identity.lease).set<"observed_at_ms">(status.observed_at_ms()).set<"snapshot">(std::string_view(json.data(), json.size()));
     const auto document = ruvia::to_json(stored);
-    const std::string_view keys[]{ key, leaseKey, topic };
+    const std::string_view keys[]{ key, identity.sessionKey };
     const auto order = std::to_string(sequence);
-    const std::string_view args[]{ nodeId, identity.lease, timestamp, std::string_view(json.data(), json.size()), std::string_view(document.data(), document.size()), order };
+    const std::string_view args[]{ identity.lease, std::string_view(json.data(), json.size()), std::string_view(document.data(), document.size()), order };
     static const ruvia::redis_script script{ persistence::kSaveIoStateScript };
     const auto saved = co_await ruvia::redis(context).eval_script(script, keys, args);
     if (!saved.is_integer()) {
         service::infra::redis::throwReplyError("save edge IO snapshot", saved);
     }
+    if (saved.integer() != 0) {
+        common::changed(context, message::live::topic::kEdgeIo, nodeId);
+    }
 }
 
-ruvia::task<void> NodeSnapshotProjection::saveDeviceStatus(ruvia::upgraded_context& context, std::string_view nodeId, const pb::DeviceStatusReport& report) {
+ruvia::task<void> NodeSnapshotProjection::saveDeviceStatus(ruvia::upgraded_context& context, const gateway::ConnectionIdentity& identity, std::uint64_t sequence, const pb::DeviceStatusReport& report) {
     auto redis = ruvia::redis(context);
-    std::vector<std::string> updated;
+    const std::string_view nodeId = identity.nodeId;
+    const auto order = std::to_string(sequence);
+    const auto received = std::to_string(service::message::utcNowMilliseconds());
+    std::string updated;
     static const ruvia::redis_script script{ persistence::kSaveDeviceStatusScript };
     for (const auto& status : report.devices()) {
         if (status.device_id().size() != 16) {
@@ -686,19 +702,21 @@ ruvia::task<void> NodeSnapshotProjection::saveDeviceStatus(ruvia::upgraded_conte
         const auto key = service::message::edge::deviceStatusKey(nodeId, deviceId);
         const auto count = std::to_string(status.client_count());
         const auto activity = std::to_string(status.last_activity_at_ms());
-        const auto received = std::to_string(service::message::utcNowMilliseconds());
-        const std::string_view keys[]{ key };
-        const std::string_view args[]{ nodeId, deviceId, status.state(), status.reason(), count, clients, activity, received };
+        const std::string_view keys[]{ key, identity.sessionKey };
+        const std::string_view args[]{ nodeId, deviceId, status.state(), status.reason(), count, clients, activity, received, identity.lease, order };
         const auto saved = co_await redis.eval_script(script, keys, args);
         if (!saved.is_integer()) {
             service::infra::redis::throwReplyError("save edge device status", saved);
         }
         if (saved.integer() != 0) {
-            updated.push_back(std::move(deviceId));
+            if (!updated.empty()) {
+                updated.push_back(',');
+            }
+            updated += deviceId;
         }
     }
     if (!updated.empty()) {
-        co_await service::live::publish(redis, context.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, service::message::live::topic::kDeviceState, updated);
+        common::changed(context, message::live::topic::kDeviceState, updated);
     }
 }
 

@@ -108,11 +108,12 @@ ctest --test-dir build --build-config Release --output-on-failure
 Linux 默认使用 `x64-linux-musl` triplet 与 `ports/cmake/llvm.cmake` 链式加载工具链，Windows 默认使用与静态 MSVC 运行库匹配的 `x64-windows-static` triplet。
 首次配置会编译全部 vcpkg 端口，耗时较长；设置 `VCPKG_DEFAULT_BINARY_CACHE` 可复用二进制包，启用 `ccache` 可缓存编译单元。
 
-当前固定 Ruvia [v2.0.0 正式版](https://github.com/hyird/Ruvia/releases/tag/v2.0.0)（提交 `c2ab2dd`），不应用本地补丁。服务端链接 `ruvia::db` 并显式注册 PostgreSQL 与 Redis；不依赖数据层的目标继续链接对应的 Ruvia 组件。
+当前固定 Ruvia [v2.0.0 正式版](https://github.com/hyird/Ruvia/releases/tag/v2.0.0)重发后的提交 `18357d1`。构建按提交下载并校验 SHA256，不依赖可移动的标签，不应用本地补丁。服务端链接 `ruvia::db` 并显式注册 PostgreSQL 与 Redis；不依赖数据层的目标继续链接对应的 Ruvia 组件。
 数据库从 `0001_initial` 安装，`0002_binary_packets` 将新采集的原文改为二进制存储，不重写旧历史分块。`0003_outbox_wake` 让普通业务和 VPN 分别唤醒。`0004_single_process` 删除采集归属代次和逐批加锁函数。`0005_local_reports` 取消采集批次、投递结果和审计日志的多余通知。`0006_local_delivery` 保存开放投递的目标进度与重试，`0007_local_commands` 切换直连命令，`0008_local_gb` 删除旧国标租约表和流游标。`0009_local_changes` 卸载业务通知触发器和旧离线复核队列；告警记录保留，截止时间从规则与已提交的设备活动重建。Ruvia 核对 `sys_schema_migrations` 中全部已应用 ID 和校验和。`telemetry_frame` 的运行策略不写迁移历史。迁移后在持有 advisory lock 的单个事务中比对 TimescaleDB 的分块间隔与压缩作业，仅在不一致时调整，失败整体回滚，已匹配时保留原压缩作业。
+同基线升级继续按顺序应用 `0010_policy_recovery`（结清改绑前遗留的告警、清退过期同步源）、`0011_vpn_config_intent`（保留尚未下发的配置版本和操作人）、`0012_edge_task_delivery`（索引待下发任务及 IO 回执截止）和 `0013_command_order`（同设备在途命令顺序）。旧告警按原设备生成恢复通知，不改写已确认的历史。
 额外的取消源通过地址稳定的 `ruvia::stop_group` / `linked_operation_options` 组合，其寿命覆盖使用其 token 的等待与 join。`with_options` 替换用户取消源而非累加；请求作用域的数据库、Redis 和 HTTP 能力仍保留框架绑定的请求取消，不能被覆盖。
 桌面 VPN 的 SSE 断开后，租约清理在接收连接的同一 Worker 上使用独立的 `web_worker_context`，不继承已取消的 HTTP 请求；正常断开只移除该连接的租约，Worker 停机时仍由租约过期回收。
-响应状态、首部和 Cookie 显式传给响应 Builder 的 `response_options`；流式与 SSE 首部传给 `stream()` / `stream_sse()`。流式处理器先 `co_await commit()`，返回 `completed`（HEAD/304）时正常结束而不生产正文，其他情况下写完后调用 `finish()`；提交前失败仍转为原 HTTP/JSON 错误。
+普通路由使用 `buffered_context&`，流式路由使用 `stream_context&`。响应状态、首部和 Cookie 显式传给 `response_options`；流式与 SSE 首部传给 `stream()` / `stream_sse()`。`co_await commit()` 返回空值时（HEAD/304）正常结束，不生产正文；否则使用返回的 writer，写完调用 `co_await std::move(*writer).finish()`。提交前失败仍转为原 HTTP/JSON 错误。
 需要 SSE 的接口按 HTTP `Accept` 协商：仅提供事件流的接口可接受 `*/*` 或缺失的 `Accept`；同时提供 JSON 和 SSE 的开放查询按权重选择，同权或缺失时优先 JSON。若所有可用表示均被排除（例如 `q=0`），返回 406，不建立订阅或 VPN 租约。
 Redis Pub/Sub 的 `read()` 返回恰为确认或消息之一的类型化事件：确认名称为 `optional`（缺省为 nil 退订确认），消息的 `pattern()` 有值即模式投递。WebSocket 关闭码使用受检 `websocket_close_code`，Edge 网关的 1002/1008/1011 与压缩参数（`deflater_.compression_level_ = 9`、启用 context takeover）保持不变。
 Ruvia 使用 Asio 的公开运行时配置与 disposition API，与 `ports/vcpkg/asio` 固定的 `1.38.2` 配套。
@@ -120,7 +121,8 @@ Ruvia 使用 Asio 的公开运行时配置与 disposition API，与 `ports/vcpkg
 应用在事务提交后直接激活配置更新、命令和投递，按实际变更通知页面。审计日志和投递结果不触发重新鉴权。页面刷新不写 Outbox。服务不监听 PostgreSQL 通知，也不轮询数据库寻找变化。运行中请通过管理 API 修改配置和授权；直接写库不会主动刷新内存、推送视图或唤醒投递。
 频道由实际 `REDIS_DATABASE` 显式派生，DB0 也不使用裸频道；Redis `SELECT` 本身不隔离 Pub/Sub。SSE 的权限缓存只属于当前连接，收到 auth 或丢失订阅时失效，恢复后只发送一次完整快照。终端输出一直保留到浏览器序号 ACK，取消订阅后仍能重放未确认帧。开发代理在 SSE 上游 close/error 时结束下游，浏览器仅在真实断流时有界退避重连。
 重订阅全部确认后、连接重新就绪前再次清空权限缓存并推进 generation，防止断线期间在途查询重填旧授权。第三方 SSE 在首帧提交前的认证、范围及查询错误保留原 HTTP 状态和 JSON；已建连后的撤权才使用 SSE error 并结束连接。终端刷新令牌不会丢弃待渲染帧：已接收但未渲染的重放不提前 ACK，已渲染帧重放会重发可确认序号，原 ACK 或重放 ACK 首次成功只推进一次渲染队列。
-链路、设备和协议变更直接唤醒配置读取者。同一 PostgreSQL 只读快照生成一个不可变运行版本，完整校验和建索引后通知 Collector 和实时视图。重载失败继续使用原版本。Collector 不再按点位读写 Redis。
+接入配置变更直接唤醒读取者。同一 PostgreSQL 只读快照生成一个不可变运行版本，完整校验和建索引后通知 Collector 和实时视图。重载失败继续使用原版本。排序、分组和备注不触发重载。设备及模型按实际引用通知采集方和持有相关设备的 Edge 会话，不借页面主题重读配置。
+SSE 可见范围的修改直接送到持有连接的 Worker，校验会话身份后确认。查询挂起期间范围再次变化，旧结果不会发往新范围。调试租约按自身截止续期，不依赖页面是否持续有增量。
 
 Collector 和 Service 是同一组 Worker 上的两类业务。直连与 Edge 的采集由接入 Worker 解析、攒批、计算派生值和告警、判定存储间隔并提交 PostgreSQL，不按设备 UUID 再分片，不经 Redis 或其他 Worker 转交样本和确认。Service 负责管理 API、查询、SSE 与外部投递。
 
@@ -134,7 +136,9 @@ Collector 和 Service 是同一组 Worker 上的两类业务。直连与 Edge �
 
 `telemetry_state` 按需写入。普通帧只写历史，快照按设备错峰约 30 秒一次，累计 256 帧也会触发保存。间隔过滤、乱序、派生窗口等历史推不出的变化与样本一起保存。首次处理、设备配置失效或事务失败后，从快照及后续历史恢复。
 
-设备重连到其他 Worker 时，原 Worker 停止接纳该设备的新样本，处理完此前接纳的批次并清理本地状态，新 Worker 再从库中接手。Edge 会话用一个在途名额等待交接，等待期间仍能响应紧随其后的 Ping、识别重传，下一条新样本不能抢先入队。正常采集只查本地归属，不逐批加锁。
+设备换 Worker 时，只等该设备已经接纳的样本和在途到期操作，不等其他设备。若接管取消，原归属继续保留责任；若已完成移交，新归属主动恢复派生、离线截止和同步待办，不依赖首报是新样本。Edge 会话用一个在途名额等待交接，仍能响应 Ping、识别重传，下一条新样本不能抢先入队。正常采集只查本地归属，不逐批加锁。
+
+告警规则、同步路由和投递订阅按来源独立更新。配置提交后，仅受影响设备的样本和到期操作在本地暂留，仍计入容量；同批其他设备照常提交。读取失败保留旧快照并退避重试，不能把未知的订阅当作无订阅提前确认。新版本生效后按设备原顺序继续。
 
 每个 Worker 的采集缓冲总额为 128 MiB，含已取出但尚未处理完的批次。积压达到 48 MiB 时，暂停本 Worker 的新一轮周期轮询，每秒退让一次，不拖延握手、命令和应答超时。恢复后按设备相位继续，错过的周期不补采。轮询最多占 64 MiB；接收推送时为在途轮询留出 16 MiB（不超过轮询剩余额度）。超限的推送不确认，超限的轮询结果丢弃并计数。进程崩溃会丢失尚未提交的轮询样本。数据库瞬时错误持续重试，内容被数据库拒绝的样本单独隔离、记录且不确认，不影响同批其他设备。
 
@@ -160,6 +164,7 @@ HTTP、设备 SSE 和开放接口共用 Live View。只有活跃订阅保留授�
 - 初始表、约束、索引、触发器与种子直接编入服务端，部署时无需附带脚本。`--migrate-only` 从 `0001_initial` 按序应用未安装的迁移，核对已安装版本的校验和并协调存储策略。
 - `telemetry_frame` 按设备分段压缩，按时间和采集 ID 排序。边缘迟到数据按采样时的配置版本解析，只补历史。
 - `outbox_event` 保存可靠外部动作。普通动作和 VPN 分开处理，上批结算与下批认领一起提交，认领期 60 秒。`OUTBOX_RETENTION_DAYS` 控制已发布事件保留期（默认 30 天，`0` 关闭），不清理待发、重试或死信。清理按最早可回收记录的截止时间进行，没有候选时等待发布或重试结束。
+- 普通待办、VPN 和外部报告分别由自己的提交事件或最近截止唤醒。密钥同步首投、Edge 快照直接确认、调试续期或关闭直接更新维护状态，不靠下一次派发刷新指标。调试到期项计入积压条数，不计入最老待办年龄。年龄跨阈值只触发一次采样；队列空闲时没有周期查询。
 - 开放接入按空闲名额取各设备队首并复核授权。首投全进程最多 128 个并发、同设备每轮最多 4 个，重试另有 4 个名额。投递正文和目标参数总预算 4 MiB，超大单条独占一批。每轮发出后最多等 5 ms 合并回执，不等慢目标全部完成。只剩一个首投目标时，成功日志和父事件一起提交，不再另存成功进度。部分完成的事件按目标续投；失败目标保留原正文、到期时间和事件 ID。通知重投不会重新执行设备命令。
 - 网络投递成功后若结算失败，保留回执和原日志 ID，只重试写回，不重新发送。进程停机时不再向关闭中的连接池补写。外部接收方可能在重启后再次收到同一个 `deliveryId`，应按该 ID 去重；结果不明的已认领设备命令不重发。
 - 开放接入投递每次都复核授权。普通数据首投复用已应用对应事件的 Live View，增量尚未到达或重启后从数据库恢复。仅更新最后使用时间或 IP 不刷新全局权限；停用、轮换、过期时间与授权范围变更仍触发刷新。凭据撤权保留可靠待办，防止缓存刷新失败后旧密钥继续生效。
@@ -173,7 +178,7 @@ Redis 稳态连接预算为 `WORKERS × (REDIS_POOL_SIZE_PER_WORKER + 1)`，默�
 `db_query` 组装通用语句并通过 `compile(driver, mode)` 编译；需要 `DISTINCT ON` 等方言子句时用 `pg_query`，保留参数绑定与事务边界。
 业务读写使用实体 `repository().query_builder()` 与写 Builder。单条查询使用仓储 `find_first()` 或 Builder `get_first()`，无匹配时返回空值。
 `db_find_options`、CTE、窗口与 upsert 的 span 参数使用具名容器，覆盖 Builder 导入前的借用期；
-实体 Builder 的冲突更新通过 `db_conflict_options::update_columns_` 显式限定默认更新列，并由 `update_set_` 覆盖自定义赋值，保持原有状态和操作员自定义字段；只提供 `update_set_` 而不限定 `update_columns_` 仍会默认更新其余已插入列。直接调用 `db_query::on_conflict()` 时，两组赋值列不得重复。
+使用 `db_do_update` 明确指定冲突目标和 `db_conflict_update` 更新规则，用 `db_do_nothing` 跳过冲突行。实体 Builder 通过 `update_columns_` 限定默认更新列，`update_set_` 指定自定义赋值，保留状态和操作员自定义字段。直接调用 `db_query::on_conflict()` 时，两组赋值列不得重复。
 读写 Builder 的 `query()` 视图用于组合事务 CTE，调用方先保存具名 Builder；导入时克隆 AST 与参数，覆盖源 Builder 的借用期。
 复杂查询使用公开的无实体 LATERAL JOIN 与 `db_selection::star()`，保持关联条件、星号展开和原子提交边界。
 Ruvia 的 mimalloc 依赖由根 `vcpkg.json` 统一提供；仅在非 Windows 平台启用 `override`，并由 Ruvia 整体链接静态库以替换进程的 `malloc` / `new`。Windows 保持原有分配器集成。
@@ -234,10 +239,12 @@ runtime 在原 Worker 持有连接生命周期并经 protocol 解码、交所属
 
 ## 连接状态与下行
 
-TCP Client 按链路和目标分配给唯一的 Worker，同一网关的设备保持原顺序。TCP Server 在各 Worker 保留接入配置。路由按设备登记，管理查询只读取当前连接的身份副本。替换时通知原 Worker 关闭旧连接；断开时核对 Worker、连接和会话代次，迟到的断开不会删除新路由。
+TCP Client 创建主动目标时由处理配置事件的 Worker 认领。同一目标只有一个拨号方，重连保留归属；其他目标变化不迁移现有连接。TCP Server 在各 Worker 保留接入配置。路由按设备登记，管理查询只读取当前连接的身份副本。替换时通知原 Worker 关闭旧连接；断开时核对 Worker、连接和会话代次，迟到的断开不会删除新路由。
 链路诊断按链路合并各 Worker 的状态。单个目标断开时，该目标显示重连中，仍有其他连接的链路保持已连接。最后上报时间、在线超时和最新指标从快照和后续历史恢复，不依赖 Redis 路由。
 
-直连命令先持久化并认领，再移入目标 Collector 的有界信箱；回执触发有序批量结算，结算重试不重复操作设备。Edge 下行仍写节点队列，已认领但无法确定是否送达的命令不重新入队。
+直连命令持久化后按设备保证顺序，交给连接所属 Worker。编码和实际写入前复核路由、连接代次和执行配置。回执在收到它的 Worker 上批量结算，写回重试不重复操作设备。确定未发送可按失败结算；可能已经执行的非幂等命令保留不确定结果，不自动重发。
+
+Edge 配置、终端、串口、命令、VPN 和任务分别唤醒持有会话的 Worker。心跳不扫队列，不轮询配置版本。未确认的配置按截止恢复，相同内容重新下发不重置派生窗口；候选被拒绝时，仍按节点已应用的有效版本解码。网络和固件待办持久化后再下发，只有确定未发送时才重新排队。切换网络可能导致断线，同一节点重连后可按原任务 ID 回报结果，不重发网络操作。短期控制不跨连接代次。
 
 第三方许可证随制品打包：
 

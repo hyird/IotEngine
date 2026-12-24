@@ -142,19 +142,19 @@ bool samePeer(const SipServer::SipPeer& expected, const SipServer::SipPeer& actu
         expected.port != actual.port) {
         return false;
     }
-    if (expected.transport == SipServer::SipTransport::Tcp && expected.tcp && actual.tcp &&
-        expected.tcp != actual.tcp) {
-        return false;
-    }
-    return true;
+    return expected.transport == SipServer::SipTransport::Udp ||
+        (expected.tcp && expected.tcp == actual.tcp);
 }
 
-bool registeredRemoteMatches(const device::DeviceRegistry& deviceRegistry, const std::string& deviceId, const SipServer::SipPeer& remote) {
-    if (deviceId.empty()) {
-        return false;
+std::optional<std::uint64_t> connectionId(const SipServer::SipPeer& remote) {
+    if (remote.transport == SipServer::SipTransport::Tcp) {
+        return remote.tcp->id;
     }
-    const auto device = deviceRegistry.findRouteSnapshot(deviceId);
-    return device && device->online && device->remoteAddress == peerToString(remote);
+    return std::nullopt;
+}
+
+bool withinControlWindow(const SipServer::Control* control, std::uint64_t generation) {
+    return !control || (control->generation == generation && !control->stop.stop_requested() && std::chrono::steady_clock::now() < control->deadline);
 }
 
 std::string lower(std::string value) {
@@ -401,7 +401,7 @@ void enablePortReuse(Socket& socket, std::error_code& error) {
 
 } // namespace
 
-SipServer::SipServer(service::common::UuidV7State& uuidState, SipConfig sipConfig, MediaConfig mediaConfig, device::DeviceRegistry& deviceRegistry, std::shared_ptr<media::ZlmSdk> zlmSdk, ruvia::event_loop_ref ioLoop, ViewerCountObserver viewerCountObserver, media::ZlmSdk::OwnerIndex owner, std::shared_ptr<DigestReplay> replay, std::function<bool()> admit)
+SipServer::SipServer(service::common::UuidV7State& uuidState, SipConfig sipConfig, MediaConfig mediaConfig, device::DeviceRegistry& deviceRegistry, std::shared_ptr<media::ZlmSdk> zlmSdk, ruvia::event_loop_ref ioLoop, ViewerCountObserver viewerCountObserver, media::ZlmSdk::OwnerIndex owner, std::shared_ptr<DigestReplay> replay, std::function<bool()> admit, OwnsRegistration owns)
     : uuidState_(uuidState),
       sipConfig_(std::move(sipConfig)),
       mediaConfig_(std::move(mediaConfig)),
@@ -409,7 +409,7 @@ SipServer::SipServer(service::common::UuidV7State& uuidState, SipConfig sipConfi
       zlmSdk_(std::move(zlmSdk)),
       viewerCountObserver_(std::move(viewerCountObserver)),
       owner_(owner),
-      ioLoop_(std::move(ioLoop)), replay_(std::move(replay)), admit_(std::move(admit)) {}
+      ioLoop_(std::move(ioLoop)), replay_(std::move(replay)), admit_(std::move(admit)), owns_(std::move(owns)) {}
 
 void SipServer::setAcknowledgementHandler(
     std::function<void(std::function<void(bool)>)> handler
@@ -651,6 +651,9 @@ void SipServer::stopInLoop() {
         if (!connection) {
             continue;
         }
+        for (auto& write : connection->writes) {
+            write.receipt.reset();
+        }
         connection->socket.cancel(error);
         connection->socket.shutdown(asio::ip::tcp::socket::shutdown_both, error);
         connection->socket.close(error);
@@ -784,7 +787,13 @@ void SipServer::acceptTcp() {
             self->acceptTcp();
             return;
         }
+        if (const auto found = self->tcpConnections_.find(key); found != self->tcpConnections_.end()) {
+            // Retire the previous socket while it still owns the idle timer.
+            const auto previous = found->second;
+            self->removeTcpConnection(previous);
+        }
         auto connection = std::make_shared<TcpConnection>(std::move(socket));
+        connection->id = self->nextTcpConnectionId_++;
         connection->key = key;
         connection->address = endpoint.address().to_string();
         connection->port = endpoint.port();
@@ -816,7 +825,7 @@ void SipServer::readTcp(const TcpConnectionPtr& connection) {
         asio::buffer(writable.data(), std::min(writable.size(), limit)),
         [weak, connection](const std::error_code& error, std::size_t size) {
             const auto self = weak.lock();
-            if (!self || !self->running() || !connection->socket.is_open()) {
+            if (!self || !self->running() || !self->currentConnection(connection)) {
                 return;
             }
             if (error) {
@@ -836,26 +845,48 @@ void SipServer::readTcp(const TcpConnectionPtr& connection) {
     );
 }
 
+bool SipServer::currentConnection(const TcpConnectionPtr& connection) const {
+    if (!connection || !connection->socket.is_open()) {
+        return false;
+    }
+    const auto found = tcpConnections_.find(connection->key);
+    return found != tcpConnections_.end() && found->second == connection;
+}
+
+bool SipServer::registered(const std::string& deviceId, std::uint64_t generation) const {
+    return deviceRegistry_.registered(deviceId, generation) && (!owns_ || owns_(deviceId, generation));
+}
+
+bool SipServer::registeredRemoteMatches(const std::string& deviceId, const SipPeer& remote) const {
+    const auto route = deviceRegistry_.findRouteSnapshot(deviceId);
+    return route && (remote.transport != SipTransport::Tcp || currentConnection(remote.tcp)) &&
+        route->registration.tcpConnectionId == connectionId(remote) && route->remoteAddress == peerToString(remote) &&
+        registered(deviceId, route->sessionGeneration);
+}
+
 void SipServer::removeTcpConnection(const TcpConnectionPtr& connection) {
     if (!connection) {
         return;
     }
     std::error_code ignored;
     connection->socket.close(ignored);
-    bool removed = false;
-    const auto found = tcpConnections_.find(connection->key);
-    if (found != tcpConnections_.end() && found->second == connection) {
-        tcpConnections_.erase(found);
-        removed = true;
+    // The in-flight front buffer is borrowed by Asio until its callback.
+    for (auto& write : connection->writes) {
+        write.receipt.reset();
     }
-    if (!removed) {
+    const auto found = tcpConnections_.find(connection->key);
+    if (found == tcpConnections_.end() || found->second != connection) {
         return;
     }
+    tcpConnections_.erase(found);
     cancelDeadline(DeadlineKind::TcpIdle, connection->key);
 
     LOG_DEBUG << "[GB28181][SIP] TCP disconnected from " << connection->key;
-    for (const auto& deviceId : deviceRegistry_.onlineDeviceIds(connection->key)) {
-        invalidateDeviceInLoop(deviceId, "tcp_connection_closed", false);
+    for (const auto& deviceId : deviceRegistry_.onlineDeviceIds(connection->id)) {
+        const auto route = deviceRegistry_.findRouteSnapshot(deviceId);
+        if (route && route->online && route->registration.tcpConnectionId == connection->id) {
+            invalidateDeviceInLoop(deviceId, "tcp_connection_closed", false);
+        }
     }
 }
 
@@ -925,9 +956,7 @@ void SipServer::processTcpPending(const TcpConnectionPtr& connection) {
         peer.address = connection->address;
         peer.port = connection->port;
         handlePacket(packet, peer);
-        const auto current = tcpConnections_.find(connection->key);
-        if (current == tcpConnections_.end() || current->second != connection ||
-            !connection->socket.is_open()) {
+        if (!currentConnection(connection)) {
             return;
         }
     }
@@ -1006,7 +1035,7 @@ void SipServer::handleResponse(const SipMessage& message, const SipPeer& remote)
             std::optional<std::string> sessionToStop;
             for (const auto& [sessionId, session] : previewSessions_) {
                 if (session.callId == callId && session.inviteCseq == cseq->number &&
-                    samePeer(session.remote, remote)) {
+                    samePeer(session.remote, remote) && registered(session.deviceId, session.generation)) {
                     sessionToStop = sessionId;
                     break;
                 }
@@ -1055,7 +1084,8 @@ void SipServer::handleInviteOk(const SipMessage& message, const SipPeer& remote)
                  << ", cseq=\"" << message.header("CSeq") << "\"";
         return;
     }
-    if (session->inviteCseq != cseq->number || !samePeer(session->remote, remote)) {
+    if (session->inviteCseq != cseq->number || !samePeer(session->remote, remote) ||
+        !registered(session->deviceId, session->generation)) {
         LOG_WARN << "[GB28181][Invite] 200 OK correlation mismatch, session="
                  << session->sessionId
                  << ", call_id=" << callId
@@ -1112,7 +1142,9 @@ void SipServer::handleInviteOk(const SipMessage& message, const SipPeer& remote)
         .contact = true,
     };
 
-    sendRequest(ack.serialize({}), remote);
+    if (!sendRequest(ack.serialize({}), remote, session->deviceId, session->generation)) {
+        return;
+    }
     LOG_DEBUG << "[GB28181][Invite] ACK sent, session=" << session->sessionId
               << ", device=" << session->deviceId
               << ", channel=" << session->channelId
@@ -1180,12 +1212,12 @@ void SipServer::handleRegister(const SipMessage& message, const SipPeer& remote)
 
     const auto expires = registrationExpires(message);
     if (expires && *expires == 0) {
-        if (!registeredRemoteMatches(deviceRegistry_, deviceId, remote)) {
+        if (!registeredRemoteMatches(deviceId, remote)) {
             sendResponse(message, remote, 403, "Forbidden");
             return;
         }
         invalidateDeviceInLoop(deviceId, "device_unregistered", false);
-        acknowledge(message, remote);
+        acknowledge(message, remote, deviceId);
         LOG_INFO << "[GB28181][Register] Device unregistered, device=" << deviceId
                  << ", remote=" << transportName(remote.transport) << " "
                  << peerToString(remote);
@@ -1193,15 +1225,18 @@ void SipServer::handleRegister(const SipMessage& message, const SipPeer& remote)
     }
 
     const auto remoteAddress = peerToString(remote);
-    if (const auto previous = deviceRegistry_.findRouteSnapshot(deviceId);
-        previous && previous->online && previous->remoteAddress != remoteAddress) {
-        invalidateDeviceInLoop(deviceId, "registration_remote_changed", true);
+    const auto tcpId = connectionId(remote);
+    if (const auto previous = deviceRegistry_.findRouteSnapshot(deviceId); previous && previous->online) {
+        const bool moved = previous->remoteAddress != remoteAddress || previous->registration.tcpConnectionId != tcpId;
+        if (moved || !registered(deviceId, previous->sessionGeneration)) {
+            // A fresh REGISTER may win back a displaced socket before the
+            // previous handoff callback arrives. Keep the socket, not its epoch.
+            invalidateDeviceInLoop(deviceId, "registration_replaced", moved);
+        }
     }
-    deviceRegistry_.upsertRegistration(deviceId, remoteAddress);
-    const auto lifetime =
-        expires ? std::min(*expires, sipConfig_.registrationTimeoutSeconds)
-                : sipConfig_.registrationTimeoutSeconds;
-    scheduleDeadline(DeadlineKind::Registration, deviceId, std::chrono::seconds(std::max(1, lifetime)));
+    const auto lifetime = std::chrono::seconds(std::min(expires.value_or(sipConfig_.registrationTimeoutSeconds), sipConfig_.registrationTimeoutSeconds));
+    deviceRegistry_.upsertRegistration(deviceId, remoteAddress, { tcpId, ruvia::deadline_after(lifetime) });
+    scheduleDeadline(DeadlineKind::Registration, deviceId, lifetime);
     LOG_INFO << "[GB28181][Register] Device registered, device=" << deviceId
              << ", remote=" << transportName(remote.transport) << " " << peerToString(remote)
              << ", contact=\"" << message.header("Contact") << "\""
@@ -1209,7 +1244,7 @@ void SipServer::handleRegister(const SipMessage& message, const SipPeer& remote)
              << ", call_id=" << message.header("Call-ID")
              << ", cseq=\"" << message.header("CSeq") << "\"";
 
-    acknowledge(message, remote);
+    acknowledge(message, remote, deviceId);
 
     scheduleCatalogQuery(deviceId);
 }
@@ -1245,7 +1280,7 @@ void SipServer::handleMessage(const SipMessage& message, const SipPeer& remote) 
 
     auto rejectUnexpectedRemote = [&](std::string_view context,
                                       const std::string& targetDeviceId) {
-        if (registeredRemoteMatches(deviceRegistry_, targetDeviceId, remote)) {
+        if (registeredRemoteMatches(targetDeviceId, remote)) {
             return false;
         }
         LOG_WARN << "[GB28181][" << context
@@ -1264,12 +1299,9 @@ void SipServer::handleMessage(const SipMessage& message, const SipPeer& remote) 
         const auto status = xmlText(root, "Status");
         bool shouldQueryCatalog = false;
         if (statusOnline(status)) {
-            shouldQueryCatalog = deviceRegistry_.updateKeepaliveAndNeedsCatalog(deviceId, peerToString(remote));
-            scheduleDeadline(
-                DeadlineKind::Registration,
-                deviceId,
-                std::chrono::seconds(sipConfig_.registrationTimeoutSeconds)
-            );
+            const auto lifetime = std::chrono::seconds(sipConfig_.registrationTimeoutSeconds);
+            shouldQueryCatalog = deviceRegistry_.updateKeepaliveAndNeedsCatalog(deviceId, ruvia::deadline_after(lifetime));
+            scheduleDeadline(DeadlineKind::Registration, deviceId, lifetime);
             if (shouldQueryCatalog) {
                 scheduleCatalogQuery(deviceId);
             }
@@ -1281,7 +1313,7 @@ void SipServer::handleMessage(const SipMessage& message, const SipPeer& remote) 
                   << ", online=" << statusOnline(status)
                   << ", catalog_scheduled=" << shouldQueryCatalog
                   << ", remote=" << transportName(remote.transport) << " " << peerToString(remote);
-        acknowledge(message, remote);
+        acknowledge(message, remote, deviceId);
         return;
     }
 
@@ -1319,7 +1351,7 @@ void SipServer::handleMessage(const SipMessage& message, const SipPeer& remote) 
                   << ", channels=" << channelCount
                   << ", online_channels=" << onlineCount
                   << ", remote=" << transportName(remote.transport) << " " << peerToString(remote);
-        acknowledge(message, remote);
+        acknowledge(message, remote, deviceId);
         return;
     }
 
@@ -1330,7 +1362,10 @@ void SipServer::handleMessage(const SipMessage& message, const SipPeer& remote) 
     sendResponse(message, remote, 200, "OK");
 }
 
-bool SipServer::queryCatalog(const std::string& deviceId) {
+bool SipServer::queryCatalog(const std::string& deviceId, Control* control) {
+    if (!running() || !ioLoop_.worker().is_current()) {
+        return false;
+    }
     LOG_DEBUG << "[GB28181][Catalog] Query requested, device=" << deviceId;
 
     const auto route = deviceRegistry_.findRouteSnapshot(deviceId);
@@ -1341,15 +1376,7 @@ bool SipServer::queryCatalog(const std::string& deviceId) {
         return false;
     }
 
-    const auto endpoint = parseRemoteEndpoint(route->remoteAddress);
-    if (!endpoint.has_value()) {
-        LOG_WARN << "[GB28181][Catalog] Query skipped, device=" << deviceId
-                 << ", reason=invalid_remote_address"
-                 << ", remote_address=" << route->remoteAddress;
-        return false;
-    }
-
-    auto remote = peerFromAddress(route->remoteAddress);
+    const auto remote = registeredPeer(*route);
     if (!remote.has_value()) {
         LOG_WARN << "[GB28181][Catalog] Query skipped, device=" << deviceId
                  << ", reason=peer_unavailable"
@@ -1375,8 +1402,8 @@ bool SipServer::queryCatalog(const std::string& deviceId) {
     const SipRequestHead request{
         .method = "MESSAGE",
         .targetUser = deviceId,
-        .targetHost = endpoint->host,
-        .targetPort = endpoint->port,
+        .targetHost = remote->address,
+        .targetPort = remote->port,
         .transport = transportName(remote->transport),
         .platformId = sipConfig_.id,
         .platformHost = publicHost,
@@ -1389,7 +1416,9 @@ bool SipServer::queryCatalog(const std::string& deviceId) {
         .contentType = "Application/MANSCDP+xml",
     };
 
-    sendRequest(request.serialize(bodyText), *remote);
+    if (!sendRequest(request.serialize(bodyText), *remote, deviceId, route->sessionGeneration, control)) {
+        return false;
+    }
     LOG_DEBUG << "[GB28181][Catalog] Query sent, device=" << deviceId
               << ", sn=" << sn
               << ", call_id=" << callId
@@ -1399,7 +1428,10 @@ bool SipServer::queryCatalog(const std::string& deviceId) {
     return true;
 }
 
-bool SipServer::sendPtzControl(const std::string& deviceId, const std::string& channelId, const std::string& action, uint8_t speed) {
+bool SipServer::sendPtzControl(const std::string& deviceId, const std::string& channelId, const std::string& action, uint8_t speed, Control* control) {
+    if (!running() || !ioLoop_.worker().is_current()) {
+        return false;
+    }
     LOG_DEBUG << "[GB28181][PTZ] Control requested, device=" << deviceId
               << ", channel=" << channelId
               << ", action=" << action
@@ -1415,17 +1447,7 @@ bool SipServer::sendPtzControl(const std::string& deviceId, const std::string& c
         return false;
     }
 
-    const auto endpoint = parseRemoteEndpoint(route->remoteAddress);
-    if (!endpoint.has_value()) {
-        LOG_WARN << "[GB28181][PTZ] Control skipped, device=" << deviceId
-                 << ", channel=" << channelId
-                 << ", action=" << action
-                 << ", reason=invalid_remote_address"
-                 << ", remote_address=" << route->remoteAddress;
-        return false;
-    }
-
-    auto remote = peerFromAddress(route->remoteAddress);
+    const auto remote = registeredPeer(*route);
     if (!remote.has_value()) {
         LOG_WARN << "[GB28181][PTZ] Control skipped, device=" << deviceId
                  << ", channel=" << channelId
@@ -1458,8 +1480,8 @@ bool SipServer::sendPtzControl(const std::string& deviceId, const std::string& c
     const SipRequestHead request{
         .method = "MESSAGE",
         .targetUser = channelId,
-        .targetHost = endpoint->host,
-        .targetPort = endpoint->port,
+        .targetHost = remote->address,
+        .targetPort = remote->port,
         .transport = transportName(remote->transport),
         .platformId = sipConfig_.id,
         .platformHost = publicHost,
@@ -1472,7 +1494,9 @@ bool SipServer::sendPtzControl(const std::string& deviceId, const std::string& c
         .contentType = "Application/MANSCDP+xml",
     };
 
-    sendRequest(request.serialize(bodyText), *remote);
+    if (!sendRequest(request.serialize(bodyText), *remote, deviceId, route->sessionGeneration, control)) {
+        return false;
+    }
     LOG_DEBUG << "[GB28181][PTZ] Control sent, device=" << deviceId
               << ", channel=" << channelId
               << ", action=" << action
@@ -1491,8 +1515,12 @@ bool SipServer::sendPtzPreciseControl(
     const std::string& channelId,
     double pan,
     double tilt,
-    double zoom
+    double zoom,
+    Control* control
 ) {
+    if (!running() || !ioLoop_.worker().is_current()) {
+        return false;
+    }
     LOG_DEBUG << "[GB28181][PTZ] Precise control requested, device=" << deviceId
               << ", channel=" << channelId
               << ", pan=" << pan
@@ -1508,16 +1536,7 @@ bool SipServer::sendPtzPreciseControl(
         return false;
     }
 
-    const auto endpoint = parseRemoteEndpoint(route->remoteAddress);
-    if (!endpoint.has_value()) {
-        LOG_WARN << "[GB28181][PTZ] Precise control skipped, device=" << deviceId
-                 << ", channel=" << channelId
-                 << ", reason=invalid_remote_address"
-                 << ", remote_address=" << route->remoteAddress;
-        return false;
-    }
-
-    auto remote = peerFromAddress(route->remoteAddress);
+    const auto remote = registeredPeer(*route);
     if (!remote.has_value()) {
         LOG_WARN << "[GB28181][PTZ] Precise control skipped, device=" << deviceId
                  << ", channel=" << channelId
@@ -1551,8 +1570,8 @@ bool SipServer::sendPtzPreciseControl(
     const SipRequestHead request{
         .method = "MESSAGE",
         .targetUser = channelId,
-        .targetHost = endpoint->host,
-        .targetPort = endpoint->port,
+        .targetHost = remote->address,
+        .targetPort = remote->port,
         .transport = transportName(remote->transport),
         .platformId = sipConfig_.id,
         .platformHost = publicHost,
@@ -1565,7 +1584,9 @@ bool SipServer::sendPtzPreciseControl(
         .contentType = "Application/MANSCDP+xml",
     };
 
-    sendRequest(request.serialize(bodyText), *remote);
+    if (!sendRequest(request.serialize(bodyText), *remote, deviceId, route->sessionGeneration, control)) {
+        return false;
+    }
     LOG_DEBUG << "[GB28181][PTZ] Precise control sent, device=" << deviceId
               << ", channel=" << channelId
               << ", pan=" << pan
@@ -1580,8 +1601,8 @@ bool SipServer::sendPtzPreciseControl(
 }
 
 std::optional<SipPreviewStartResult>
-SipServer::startPreview(const std::string& deviceId, const std::string& channelId) {
-    if (!running()) {
+SipServer::startPreview(const std::string& deviceId, const std::string& channelId, Control* control) {
+    if (!running() || !ioLoop_.worker().is_current()) {
         return std::nullopt;
     }
     // Every SDK call made by this SIP actor is attributed to the Collector
@@ -1607,17 +1628,8 @@ SipServer::startPreview(const std::string& deviceId, const std::string& channelI
         return std::nullopt;
     }
 
-    const auto endpoint = parseRemoteEndpoint(route->remoteAddress);
-    if (!endpoint.has_value()) {
-        LOG_WARN << "[GB28181][Preview] Start skipped, device=" << deviceId
-                 << ", channel=" << channelId
-                 << ", reason=invalid_remote_address"
-                 << ", remote_address=" << route->remoteAddress;
-        return std::nullopt;
-    }
-
-    auto remote = peerFromAddress(route->remoteAddress);
-    if (!remote.has_value()) {
+    const auto remote = registeredPeer(*route);
+    if (!remote || !registered(deviceId, route->sessionGeneration) || !withinControlWindow(control, route->sessionGeneration)) {
         LOG_WARN << "[GB28181][Preview] Start skipped, device=" << deviceId
                  << ", channel=" << channelId
                  << ", reason=peer_unavailable"
@@ -1629,7 +1641,8 @@ SipServer::startPreview(const std::string& deviceId, const std::string& channelI
     const auto now = std::chrono::steady_clock::now();
     for (auto& [_, session] : previewSessions_) {
         if (session.deviceId == deviceId && session.channelId == channelId) {
-            if (!session.mediaOnline && now >= session.inviteExpiresAt) {
+            if (session.generation != route->sessionGeneration || !samePeer(session.remote, *remote) ||
+                (!session.mediaOnline && now >= session.inviteExpiresAt)) {
                 staleSessionIds.push_back(session.sessionId);
                 continue;
             }
@@ -1718,8 +1731,8 @@ SipServer::startPreview(const std::string& deviceId, const std::string& channelI
     const SipRequestHead invite{
         .method = "INVITE",
         .targetUser = channelId,
-        .targetHost = endpoint->host,
-        .targetPort = endpoint->port,
+        .targetHost = remote->address,
+        .targetPort = remote->port,
         .transport = transportName(remote->transport),
         .platformId = sipConfig_.id,
         .platformHost = publicHost,
@@ -1754,6 +1767,10 @@ SipServer::startPreview(const std::string& deviceId, const std::string& channelI
 
     const auto viewerId = makeToken("viewer");
 
+    if (!sendRequest(invite.serialize(bodyText), *remote, deviceId, session.generation, control)) {
+        (void)zlmSdk_->closeRtpServer(session.streamId);
+        return std::nullopt;
+    }
     previewSessions_.emplace(sessionId, session);
     previewViewers_.emplace(viewerId, sessionId);
     scheduleDeadline(DeadlineKind::Invite, sessionId, std::chrono::seconds(sipConfig_.inviteTimeoutSeconds));
@@ -1764,7 +1781,6 @@ SipServer::startPreview(const std::string& deviceId, const std::string& channelI
               << ", call_id=" << callId
               << ", cseq=" << cseq;
 
-    sendRequest(invite.serialize(bodyText), *remote);
     notifyViewerCountChanged(session.streamId, session.viewerCount);
     LOG_DEBUG << "[GB28181][Preview] INVITE sent, device=" << deviceId
               << ", channel=" << channelId
@@ -1811,7 +1827,10 @@ void SipServer::markStreamOnline(const std::string& streamId, bool online) {
 }
 
 std::optional<SipPreviewStopResult>
-SipServer::stopPreview(const std::string& sessionId) {
+SipServer::stopPreview(const std::string& sessionId, Control* control) {
+    if (!ioLoop_.worker().is_current()) {
+        return std::nullopt;
+    }
     media::ZlmSdk::OwnerScope sdkOwner(owner_);
     LOG_DEBUG << "[GB28181][Preview] Stop requested, session=" << sessionId;
 
@@ -1822,9 +1841,6 @@ SipServer::stopPreview(const std::string& sessionId) {
     const bool viewerRequest = viewerIter != previewViewers_.end();
     if (viewerRequest) {
         streamSessionId = viewerIter->second;
-        closedSessionIds.push_back(sessionId);
-        cancelDeadline(DeadlineKind::ViewerLease, sessionId);
-        previewViewers_.erase(viewerIter);
     }
 
     const auto iter = previewSessions_.find(streamSessionId);
@@ -1835,6 +1851,14 @@ SipServer::stopPreview(const std::string& sessionId) {
         return std::nullopt;
     }
 
+    if (control && (!registered(iter->second.deviceId, iter->second.generation) || !withinControlWindow(control, iter->second.generation))) {
+        return std::nullopt;
+    }
+    if (viewerRequest) {
+        closedSessionIds.push_back(sessionId);
+        cancelDeadline(DeadlineKind::ViewerLease, sessionId);
+        previewViewers_.erase(viewerIter);
+    }
     if (viewerRequest && iter->second.viewerCount > 0) {
         --iter->second.viewerCount;
         if (iter->second.viewerCount > 0) {
@@ -1884,6 +1908,7 @@ SipServer::stopPreview(const std::string& sessionId) {
               << ", viewers=" << session.viewerCount;
 
     bool byeSent = false;
+    bool admitted;
     if (session.established) {
         const auto cseq = cseq_.fetch_add(1);
         const auto publicHost = sipConfig_.publicIp.empty() || sipConfig_.publicIp == "YOUR_PUBLIC_SERVER_IP" ? sipConfig_.host : sipConfig_.publicIp;
@@ -1907,9 +1932,9 @@ SipServer::stopPreview(const std::string& sessionId) {
             .contact = true,
         };
 
-        sendRequest(bye.serialize({}), session.remote);
-        byeSent = true;
-        LOG_DEBUG << "[GB28181][Preview] BYE sent, session=" << streamSessionId
+        admitted = sendRequest(bye.serialize({}), session.remote, session.deviceId, session.generation, control);
+        byeSent = admitted;
+        LOG_DEBUG << "[GB28181][Preview] BYE admitted=" << admitted << ", session=" << streamSessionId
                   << ", stream_id=" << session.streamId
                   << ", call_id=" << session.callId
                   << ", cseq=" << cseq
@@ -1935,8 +1960,8 @@ SipServer::stopPreview(const std::string& sessionId) {
             .callId = session.callId,
             .cseq = session.inviteCseq,
         };
-        sendRequest(cancel.serialize({}), session.remote);
-        LOG_DEBUG << "[GB28181][Preview] CANCEL sent for pending session, session="
+        admitted = sendRequest(cancel.serialize({}), session.remote, session.deviceId, session.generation, control);
+        LOG_DEBUG << "[GB28181][Preview] CANCEL admitted=" << admitted << ", session="
                   << streamSessionId << ", stream_id=" << session.streamId
                   << ", call_id=" << session.callId;
     }
@@ -1948,6 +1973,9 @@ SipServer::stopPreview(const std::string& sessionId) {
               << ", closed=" << rtpServerClosed
               << ", bye_sent=" << byeSent;
 
+    if (control && !admitted) {
+        return std::nullopt;
+    }
     return SipPreviewStopResult{
         sessionId,
         session.streamId,
@@ -1957,6 +1985,9 @@ SipServer::stopPreview(const std::string& sessionId) {
 }
 
 bool SipServer::renewPreview(const std::string& sessionId) {
+    if (!running() || !ioLoop_.worker().is_current()) {
+        return false;
+    }
     const auto viewer = previewViewers_.find(sessionId);
     if (viewer == previewViewers_.end()) {
         LOG_DEBUG << "[GB28181][Preview] Viewer lease renewal skipped, viewer_session="
@@ -1969,6 +2000,9 @@ bool SipServer::renewPreview(const std::string& sessionId) {
         previewViewers_.erase(viewer);
         LOG_WARN << "[GB28181][Preview] Orphan viewer lease removed, viewer_session="
                  << sessionId;
+        return false;
+    }
+    if (!registered(session->second.deviceId, session->second.generation)) {
         return false;
     }
     scheduleDeadline(DeadlineKind::ViewerLease, sessionId, std::chrono::seconds(sipConfig_.viewerLeaseTimeoutSeconds));
@@ -1999,7 +2033,7 @@ SipServer::stopPreviewByStream(const std::string& streamId) {
     return stopPreview(sessionId);
 }
 
-void SipServer::sendResponse(const SipMessage& request, const SipPeer& remote, int statusCode, const std::string& reason, const std::string& extraHeaders) {
+void SipServer::sendResponse(const SipMessage& request, const SipPeer& remote, int statusCode, const std::string& reason, const std::string& extraHeaders, const std::string& deviceId, std::uint64_t generation) {
     std::ostringstream response;
     response << "SIP/2.0 " << statusCode << ' ' << reason << "\r\n";
 
@@ -2029,9 +2063,7 @@ void SipServer::sendResponse(const SipMessage& request, const SipPeer& remote, i
     response << extraHeaders;
     response << "Content-Length: 0\r\n\r\n";
 
-    const auto data = response.str();
-    sendRequest(data, remote);
-    if (sipConfig_.logging) {
+    if (sendRequest(std::move(response).str(), remote, deviceId, generation) && sipConfig_.logging) {
         LOG_DEBUG << "[GB28181][SIP] Response sent, status=" << statusCode
                   << ", reason=\"" << reason << "\""
                   << ", remote=" << transportName(remote.transport) << " " << peerToString(remote)
@@ -2040,50 +2072,48 @@ void SipServer::sendResponse(const SipMessage& request, const SipPeer& remote, i
     }
 }
 
-void SipServer::acknowledge(const SipMessage& request, const SipPeer& remote) {
+void SipServer::acknowledge(const SipMessage& request, const SipPeer& remote, const std::string& deviceId) {
     const auto handler = acknowledgementHandler_;
+    const auto route = deviceRegistry_.findRouteSnapshot(deviceId);
     if (!handler) {
-        sendResponse(request, remote, 200, "OK");
+        if (route->online) {
+            sendResponse(request, remote, 200, "OK", {}, deviceId, route->sessionGeneration);
+        } else {
+            sendResponse(request, remote, 200, "OK");
+        }
         return;
     }
 
     const auto completed = std::make_shared<std::atomic_bool>(false);
     const auto weak = weak_from_this();
-    auto completion = [weak, request, remote, completed](bool persisted) mutable {
+    auto completion = [weak, response = SipMessage{ .headers = request.headers }, remote, deviceId = std::string(deviceId), generation = route->sessionGeneration, online = route->online, completed](bool persisted) mutable {
         if (completed->exchange(true)) {
             return;
         }
-
         const auto self = weak.lock();
-        if (!self || !self->ioLoop_.valid() || !self->running()) {
+        if (!self || !self->running()) {
             return;
         }
-
-        if (self->ioLoop_.worker().is_current()) {
-            if (persisted) {
-                self->sendResponse(request, remote, 200, "OK");
+        auto respond = [weak, response = std::move(response), remote = std::move(remote), deviceId = std::move(deviceId), generation, online, persisted] {
+            const auto owner = weak.lock();
+            if (!owner || !owner->running()) {
+                return;
+            }
+            const auto current = owner->deviceRegistry_.findRouteSnapshot(deviceId);
+            if (!persisted || !current || current->sessionGeneration != generation || current->online != online ||
+                (online && !owner->registered(deviceId, generation))) {
+                owner->sendResponse(response, remote, 503, "Service Unavailable");
+            } else if (online) {
+                owner->sendResponse(response, remote, 200, "OK", {}, deviceId, generation);
             } else {
-                self->sendResponse(request, remote, 503, "Service Unavailable");
+                owner->sendResponse(response, remote, 200, "OK");
             }
-            return;
-        }
-
-        const auto posted = self->ioLoop_.worker().post(
-            [weak, request, remote, persisted]() mutable {
-                const auto self = weak.lock();
-                if (!self || !self->running()) {
-                    return;
-                }
-                if (persisted) {
-                    self->sendResponse(request, remote, 200, "OK");
-                } else {
-                    self->sendResponse(request, remote, 503, "Service Unavailable");
-                }
-            }
-        );
-        if (!posted.accepted()) {
-            LOG_WARN << "[GB28181][SIP] Acknowledgement response rejected by Ruvia worker, remote="
-                     << transportName(remote.transport) << " " << peerToString(remote);
+        };
+        const auto& worker = self->ioLoop_.worker();
+        if (worker.is_current()) {
+            respond();
+        } else if (!worker.defer_completion(std::move(respond))) {
+            LOG_WARN << "[GB28181][SIP] Acknowledgement lost its Worker";
         }
     };
 
@@ -2107,153 +2137,149 @@ void SipServer::acknowledge(const SipMessage& request, const SipPeer& remote) {
     }
 }
 
-void SipServer::sendRequest(const std::string& request, const SipPeer& remote) {
+bool SipServer::sendRequest(std::string request, const SipPeer& remote, const std::string& deviceId, std::uint64_t generation, Control* control) {
+    if (!running() || !ioLoop_.worker().is_current() || !ioLoop_.worker().accepting()) {
+        return false;
+    }
     if (sipConfig_.logging) {
         logSipSend(request, remote, true);
     }
-
-    auto data = std::make_shared<std::string>(request);
-    const auto weak = weak_from_this();
-    if (remote.transport == SipTransport::Tcp) {
-        if (!remote.tcp) {
-            LOG_WARN << "[GB28181][SIP] TCP send failed: connection is closed, remote="
-                     << peerToString(remote);
-            return;
+    const bool tcp = remote.transport == SipTransport::Tcp;
+    if (tcp ? !currentConnection(remote.tcp) : (!udpSocket_ || !udpSocket_->is_open())) {
+        return false;
+    }
+    if (!withinControlWindow(control, generation)) {
+        return false;
+    }
+    if (tcp && !remote.tcp->writes.empty()) {
+        // Only valid requests can consume queue capacity or force a
+        // disconnect. Recheck the same ownership when this frame becomes first.
+        if (!deviceId.empty() && !registered(deviceId, generation)) {
+            return false;
         }
-        const auto connection = remote.tcp;
-        const auto posted = ioLoop_.worker().post(
-            [weak, connection, data] {
-                if (const auto self = weak.lock()) {
-                    self->writeTcp(connection, data);
-                }
-            }
-        );
-        if (!posted.accepted()) {
-            LOG_WARN << "[GB28181][SIP] TCP send rejected by Ruvia worker, remote="
-                     << peerToString(remote);
+        constexpr std::size_t kMaxTcpWriteQueueSize = 256;
+        if (remote.tcp->writes.size() >= kMaxTcpWriteQueueSize) {
+            LOG_WARN << "[GB28181][SIP] Dropping overloaded TCP connection " << remote.tcp->key;
+            removeTcpConnection(remote.tcp);
+            return false;
         }
-        return;
     }
 
-    if (!ioLoop_.valid()) {
-        LOG_WARN << "[GB28181][SIP] UDP send failed: socket is not ready, remote="
-                 << peerToString(remote);
-        return;
+    std::optional<infra::WorkerCompletionSender<bool>> receipt;
+    if (control) {
+        auto [sender, receiver] = infra::makeWorkerCompletion<bool>(ioLoop_.worker());
+        control->written.emplace(std::move(receiver));
+        receipt.emplace(std::move(sender));
+    }
+    if (tcp) {
+        const auto& connection = remote.tcp;
+        connection->writes.push_back({
+            std::move(request),
+            deviceId,
+            generation,
+            control ? control->deadline : std::chrono::steady_clock::time_point::max(),
+            control ? control->stop : ruvia::stop_token{},
+            std::move(receipt),
+        });
+        return connection->writes.size() > 1 || continueTcpWrite(connection);
     }
 
-    const auto posted = ioLoop_.worker().post([weak, data, remoteAddress = remote.udp]() {
-        const auto self = weak.lock();
-        if (!self || !self->running() || !self->udpSocket_ ||
-            !self->udpSocket_->is_open()) {
-            return;
-        }
-        self->udpSocket_->async_send_to(
-            asio::buffer(*data),
-            remoteAddress,
-            [weak, data](const std::error_code& error, std::size_t sent) {
-                const auto self = weak.lock();
-                if (!self) {
-                    return;
-                }
-                if (error) {
-                    if (error != asio::error::operation_aborted) {
-                        LOG_WARN << "[GB28181][SIP] UDP send failed: "
-                                 << error.message();
-                    }
-                } else if (self->sipConfig_.logging) {
-                    LOG_DEBUG << "[GB28181][SIP][UDP_TX] bytes=" << sent;
-                }
-            }
-        );
-    });
-    if (!posted.accepted()) {
-        LOG_WARN << "[GB28181][SIP] UDP send rejected by Ruvia worker, remote="
-                 << peerToString(remote);
+    auto data = std::make_shared<std::string>(std::move(request));
+    if ((!deviceId.empty() && !registered(deviceId, generation)) || !withinControlWindow(control, generation)) {
+        return false;
     }
-}
-
-void SipServer::writeTcp(const TcpConnectionPtr& connection, std::shared_ptr<std::string> data) {
-    if (!running() || !connection || !connection->socket.is_open()) {
-        return;
-    }
-    constexpr std::size_t kMaxTcpWriteQueueSize = 256;
-    if (connection->writes.size() >= kMaxTcpWriteQueueSize) {
-        LOG_WARN << "[GB28181][SIP] Dropping overloaded TCP connection " << connection->key
-                 << ", queued_writes=" << connection->writes.size();
-        connection->writes.clear();
-        connection->writeInProgress = false;
-        removeTcpConnection(connection);
-        return;
-    }
-    connection->writes.push_back(std::move(data));
-    if (!connection->writeInProgress) {
-        continueTcpWrite(connection);
-    }
-}
-
-void SipServer::continueTcpWrite(const TcpConnectionPtr& connection) {
-    if (!connection || !connection->socket.is_open() || connection->writes.empty()) {
-        if (connection) {
-            connection->writeInProgress = false;
-        }
-        return;
-    }
-    connection->writeInProgress = true;
-    const auto data = connection->writes.front();
-    const auto weak = weak_from_this();
-    asio::async_write(
-        connection->socket,
+    udpSocket_->async_send_to(
         asio::buffer(*data),
-        [weak, connection, data](const std::error_code& error, std::size_t sent) {
-            const auto self = weak.lock();
-            if (!self) {
-                return;
+        remote.udp,
+        [weak = weak_from_this(), data, receipt = std::move(receipt)](const std::error_code& error, std::size_t sent) mutable {
+            if (receipt) {
+                (void)receipt->complete(!error && sent == data->size());
             }
-            if (error) {
-                if (error != asio::error::operation_aborted) {
-                    LOG_WARN << "[GB28181][SIP] TCP send failed to "
-                             << connection->key << ": " << error.message();
-                }
-                connection->writes.clear();
-                connection->writeInProgress = false;
-                self->removeTcpConnection(connection);
-                return;
+            if (error && error != asio::error::operation_aborted) {
+                LOG_WARN << "[GB28181][SIP] UDP send failed: " << error.message();
+            } else if (const auto self = weak.lock(); !error && self && self->sipConfig_.logging) {
+                LOG_DEBUG << "[GB28181][SIP][UDP_TX] bytes=" << sent;
             }
-            connection->writes.pop_front();
-            if (self->sipConfig_.logging) {
-                LOG_DEBUG << "[GB28181][SIP][TCP_TX] remote=" << connection->key
-                          << ", bytes=" << sent;
-            }
-            self->continueTcpWrite(connection);
         }
     );
+    return true;
 }
 
-std::optional<SipServer::SipPeer> SipServer::peerFromAddress(const std::string& remoteAddress) const {
-    const auto endpoint = parseRemoteEndpoint(remoteAddress);
-    if (!endpoint.has_value()) {
-        return std::nullopt;
+bool SipServer::continueTcpWrite(const TcpConnectionPtr& connection) {
+    if (!running() || !currentConnection(connection)) {
+        return false;
     }
+    // Only the front is in flight. The deque and its front buffer remain
+    // alive through the handler even when this socket is displaced.
+    auto& writes = connection->writes;
+    while (!writes.empty()) {
+        auto& write = writes.front();
+        if ((!write.device.empty() && !registered(write.device, write.generation)) ||
+            write.stop.stop_requested() || std::chrono::steady_clock::now() >= write.deadline) {
+            if (write.receipt) {
+                (void)write.receipt->complete(false);
+            }
+            writes.pop_front();
+            continue;
+        }
+        asio::async_write(
+            connection->socket,
+            asio::buffer(write.packet),
+            [weak = weak_from_this(), connection](const std::error_code& error, std::size_t sent) {
+                const auto self = weak.lock();
+                if (!self || !self->currentConnection(connection)) {
+                    return;
+                }
+                auto& write = connection->writes.front();
+                if (write.receipt) {
+                    (void)write.receipt->complete(!error && sent == write.packet.size());
+                }
+                connection->writes.pop_front();
+                if (error) {
+                    if (error != asio::error::operation_aborted) {
+                        LOG_WARN << "[GB28181][SIP] TCP send failed to " << connection->key << ": " << error.message();
+                    }
+                    self->removeTcpConnection(connection);
+                    return;
+                }
+                if (self->sipConfig_.logging) {
+                    LOG_DEBUG << "[GB28181][SIP][TCP_TX] remote=" << connection->key << ", bytes=" << sent;
+                }
+                (void)self->continueTcpWrite(connection);
+            }
+        );
+        return true;
+    }
+    return false;
+}
 
+std::optional<SipServer::SipPeer> SipServer::registeredPeer(const device::DeviceRouteSnapshot& route) const {
     SipPeer peer;
-    peer.address = endpoint->host;
-    peer.port = endpoint->port;
-    const auto iter = tcpConnections_.find(remoteAddress);
-    if (iter != tcpConnections_.end() && iter->second) {
+    if (const auto tcpId = route.registration.tcpConnectionId) {
+        const auto iter = tcpConnections_.find(route.remoteAddress);
+        if (iter == tcpConnections_.end() || iter->second->id != *tcpId || !iter->second->socket.is_open()) {
+            return std::nullopt;
+        }
         peer.transport = SipTransport::Tcp;
         peer.tcp = iter->second;
+        peer.address = peer.tcp->address;
+        peer.port = peer.tcp->port;
         return peer;
     }
-    if (lower(sipConfig_.transport) == "tcp") {
+    if (!udpSocket_ || !udpSocket_->is_open()) {
         return std::nullopt;
     }
-
-    peer.transport = SipTransport::Udp;
+    auto endpoint = parseRemoteEndpoint(route.remoteAddress);
+    if (!endpoint) {
+        return std::nullopt;
+    }
     std::error_code error;
-    const auto address = asio::ip::make_address(peer.address, error);
+    const auto address = asio::ip::make_address(endpoint->host, error);
     if (error) {
         return std::nullopt;
     }
+    peer.address = std::move(endpoint->host);
+    peer.port = endpoint->port;
     peer.udp = asio::ip::udp::endpoint(address, peer.port);
     return peer;
 }
@@ -2383,24 +2409,6 @@ void SipServer::closeDeviceSessions(const std::string& deviceId) {
     }
 }
 
-void SipServer::closeDeviceTransport(const std::string& deviceId, const std::string& remoteAddress) {
-    if (remoteAddress.empty()) {
-        return;
-    }
-
-    std::vector<TcpConnectionPtr> connections;
-    for (const auto& [key, connection] : tcpConnections_) {
-        if (key == remoteAddress && connection) {
-            connections.push_back(connection);
-        }
-    }
-    for (const auto& connection : connections) {
-        removeTcpConnection(connection);
-        LOG_DEBUG << "[GB28181][SIP] Device TCP session closed, device="
-                  << deviceId << ", remote=" << remoteAddress;
-    }
-}
-
 void SipServer::invalidateDeviceInLoop(const std::string& deviceId, std::string reason, bool closeTransport) {
     if (!ioLoop_.worker().is_current()) {
         LOG_WARN << "[GB28181][SIP] Device invalidation ignored outside owning loop, device="
@@ -2410,10 +2418,15 @@ void SipServer::invalidateDeviceInLoop(const std::string& deviceId, std::string 
 
     const auto device = deviceRegistry_.findRouteSnapshot(deviceId);
     cancelDeadline(DeadlineKind::Registration, deviceId);
+    cancelDeadline(DeadlineKind::Catalog, deviceId);
     deviceRegistry_.markOffline(deviceId);
     closeDeviceSessions(deviceId);
-    if (closeTransport && device) {
-        closeDeviceTransport(deviceId, device->remoteAddress);
+    if (closeTransport && device && device->registration.tcpConnectionId) {
+        const auto found = tcpConnections_.find(device->remoteAddress);
+        if (found != tcpConnections_.end() && found->second->id == *device->registration.tcpConnectionId) {
+            const auto connection = found->second;
+            removeTcpConnection(connection);
+        }
     }
 
     LOG_INFO << "[GB28181][SIP] Device session invalidated, device=" << deviceId

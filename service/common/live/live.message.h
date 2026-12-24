@@ -54,9 +54,6 @@ inline constexpr std::string_view kDeliveryTarget{ "delivery-target" };
 } // namespace topic
 
 inline std::string joinIds(std::span<const std::string> ids) {
-    if (ids.size() > kMaximumIds) {
-        return {};
-    }
     std::string joined;
     for (const auto& id : ids) {
         if (id.empty()) {
@@ -122,18 +119,6 @@ struct ChangeSet final {
         }
     }
 };
-
-inline std::string sessionKey(std::string_view sessionId) {
-    return "iot:live:session:" + std::string(sessionId);
-}
-
-inline std::string sessionChannel(const RedisChannelScope& scope, std::string_view sessionId) {
-    return scope.name({ "live:session:", sessionId });
-}
-
-inline std::string sessionChannelPattern(const RedisChannelScope& scope) {
-    return scope.name({ "live:session:*" });
-}
 
 inline std::string authRevokeChannel(const RedisChannelScope& scope) {
     return scope.name({ "auth:revoke" });

@@ -29,8 +29,8 @@ class ConfigSnapshotPublisher final {
     // current 只用来判断是否需要恢复，生成时在事务内重新读取。返回是否发现偏差。
     static ruvia::task<bool> recover(ruvia::upgraded_context& c, std::string_view nodeId, const NodeConfiguration& current);
 
-    // 一次一致读取的节点当前配置。
-    static ruvia::task<NodeConfiguration> currentConfiguration(ruvia::upgraded_context& c, std::string_view nodeId);
+    // 在同一只读快照中核对候选、节点拒绝回执及必要的恢复版本。
+    static ruvia::task<DecoderConfiguration> currentConfiguration(ruvia::upgraded_context& c, std::string_view nodeId, bool hasDecoder);
 
     static ruvia::task<std::optional<AcquisitionSnapshot>> loadSnapshotByDigest(ruvia::db_executor database, std::string_view nodeId, std::string_view digest);
 
@@ -48,7 +48,7 @@ class ConfigSnapshotPublisher final {
 
     static ruvia::task<void> lockNode(ruvia::db_transaction& transaction, std::string_view nodeId);
 
-    static ruvia::task<NodeConfiguration> loadConfiguration(ruvia::db_transaction& transaction, std::string_view nodeId);
+    static ruvia::task<NodeConfiguration> loadConfiguration(ruvia::db_transaction& transaction, std::string_view nodeId, std::string_view capability);
 
     static ruvia::task<std::string> insertRequest(ruvia::db_statement_runner database, service::common::UuidV7State& ids, std::string_view nodeId, const SnapshotRequest& request);
 

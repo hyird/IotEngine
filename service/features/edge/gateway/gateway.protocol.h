@@ -33,7 +33,7 @@ class GatewayProtocol final {
         std::uint64_t epoch{};
         std::uint64_t inboundSequence{};
         std::uint64_t outboundSequence{};
-        std::uint64_t configSentAtMs{};
+        std::uint64_t activeRevision{};
 
         struct OutboundFrame {
             std::string wire;

@@ -44,7 +44,7 @@ class GatewayProcessor final {
         const ConnectionIdentity& identity_;
     };
 
-    // Hello 落库后才查询注册状态，待审批的节点也一样。
+    // 优先使用 Hello 写回的注册状态；过时的 Hello 不会覆盖更新的节点快照。
     static ruvia::task<Enrollment> acceptHello(ruvia::upgraded_context& c, const pb::Hello& hello);
 
     static ruvia::task<Enrollment> loadEnrollment(ruvia::upgraded_context& c, std::string_view imei);
@@ -64,9 +64,7 @@ class GatewayProcessor final {
         ruvia::upgraded_context& c,
         const ConnectionIdentity& identity,
         acquisition::NodeAcquisition& node,
-        const pb::Envelope& input,
-        bool capabilitySeen,
-        std::uint64_t configSentAtMs
+        const pb::Envelope& input
     );
 
     static bool queuedEnvelopeIsCurrent(
@@ -77,24 +75,30 @@ class GatewayProcessor final {
 
     static EgressQueues egressQueues(std::string_view nodeId);
 
+    enum class CommandHead { Empty,
+                             Discarded,
+                             Ready };
+    static ruvia::task<CommandHead> commandHead(ruvia::upgraded_context& c, const ConnectionIdentity& identity, std::string_view key);
+
     // One pop per call preserves the bounded drain's treatment of invalid and
     // stale entries. Device commands claim their persisted attempt exactly once.
     static ruvia::task<std::optional<QueuedEnvelope>> takeQueuedEnvelope(
         ruvia::upgraded_context& c,
         const ConnectionIdentity& identity,
-        std::string_view key
+        std::string_view key,
+        Queue queue
     );
 
     static ruvia::task<void> returnUndelivered(
         ruvia::upgraded_context& c,
-        std::string_view nodeId,
-        std::string_view key,
-        const QueuedEnvelope& item
+        const ConnectionIdentity& identity,
+        QueuedEnvelope item,
+        bool writeStarted
     );
 
     static ruvia::task<pb::FirmwareChunk> firmwareChunk(
         ruvia::upgraded_context& c,
-        std::string_view nodeId,
+        const ConnectionIdentity& identity,
         FirmwareTransfer& transfer,
         const pb::FirmwareChunkRequest& request
     );

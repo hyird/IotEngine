@@ -8,43 +8,146 @@
 
 namespace service::edge {
 
-void SessionDirectory::notify(SessionDispatcher& origin, std::string_view nodeId) {
-    ruvia::worker_ref worker;
-    std::weak_ptr<infra::WakeLatch> wake;
-    {
-        std::unique_lock lock(mutex_);
-        const auto route = routes_.find(nodeId);
-        if (route == routes_.end()) {
-            // 离线或 Hello 尚未完成；注册成功后总会主动排空该节点的队列。
-            return;
-        }
-        auto& target = *route->second.inbox;
-        if (&target == &origin.inbox_) {
-            lock.unlock();
-            origin.deliver(nodeId);
-            return;
-        }
-        if (target.all || target.nodes.contains(nodeId)) {
-            return;
-        }
-        if (target.nodes.size() == Inbox::kLimit) {
-            target.all = true;
-            target.nodes.clear();
-            return;
-        }
-        target.nodes.emplace(nodeId);
-        if (target.nodes.size() != 1) {
-            return;
-        }
-        worker = target.worker;
-        wake = target.wake;
+SessionDirectory::Pending& SessionDirectory::Inbox::post(std::string_view nodeId, std::uint64_t epoch) {
+    const auto position = nodes.lower_bound(nodeId);
+    if (position != nodes.end() && position->first == nodeId) {
+        return position->second;
     }
-    // 完成通道不会被普通 post 队列挤满；停止后的弱引用不能唤醒下一轮运行。
-    (void)worker.defer_completion([wake = std::move(wake)] {
-        if (const auto signal = wake.lock()) {
-            signal->notify();
+    const auto added = nodes.emplace_hint(position, nodeId, Pending{ epoch, {}, false });
+    if (nodes.size() == 1) {
+        // 只投递完成通知；不在目录锁中执行任何会话回调。
+        (void)worker.defer_completion([latch = wake] {
+            if (const auto signal = latch.lock()) {
+                signal->notify();
+            }
+        });
+    }
+    return added->second;
+}
+
+void SessionDirectory::notify(SessionDispatcher& origin, std::string_view nodeId, Queue queue) {
+    std::unique_lock lock(mutex_);
+    const auto route = routes_.find(nodeId);
+    if (route == routes_.end()) {
+        // 离线或 Hello 尚未完成；注册后主动恢复该节点的队列。
+        return;
+    }
+    const auto epoch = route->second.epoch;
+    auto& target = *route->second.inbox;
+    if (&target == &origin.inbox_) {
+        lock.unlock();
+        origin.deliver(nodeId, { epoch, QueueSet{}.set(queueIndex(queue)), false });
+    } else {
+        target.post(nodeId, epoch).queues.set(queueIndex(queue));
+    }
+}
+
+SessionDirectory::EnrollmentWatch::EnrollmentWatch(SessionDirectory& directory, const std::string& nodeId) : directory_(directory) {
+    const std::lock_guard lock(directory_.mutex_);
+    // 覆盖写入 Hello 与登记之间已经完成的审批。
+    entry_ = directory_.enrollments_.emplace(nodeId, true);
+}
+
+SessionDirectory::EnrollmentWatch::~EnrollmentWatch() {
+    const std::lock_guard lock(directory_.mutex_);
+    directory_.enrollments_.erase(entry_);
+}
+
+bool SessionDirectory::EnrollmentWatch::changed() {
+    const std::lock_guard lock(directory_.mutex_);
+    return std::exchange(entry_->second, false);
+}
+
+void SessionDirectory::enrollmentChanged(std::string_view nodeId) {
+    const std::lock_guard lock(mutex_);
+    auto [first, last] = enrollments_.equal_range(nodeId);
+    for (; first != last; ++first) {
+        first->second = true;
+    }
+}
+
+SessionDirectory::ConfigurationRead::ConfigurationRead(SessionDirectory& directory) : directory_(directory) {
+    std::lock_guard lock(directory_.mutex_);
+    start_ = directory_.readers_.insert(directory_.generation_);
+}
+
+SessionDirectory::ConfigurationRead::~ConfigurationRead() {
+    std::lock_guard lock(directory_.mutex_);
+    directory_.readers_.erase(start_);
+    auto& changes = directory_.changes_;
+    while (!changes.empty() && (directory_.readers_.empty() || changes.front().first <= *directory_.readers_.begin())) {
+        changes.pop_front();
+    }
+}
+
+bool SessionDirectory::ConfigurationRead::index(std::string_view nodeId, std::uint64_t epoch, const std::set<std::string, std::less<>>& references) {
+    std::lock_guard lock(directory_.mutex_);
+    const auto route = directory_.routes_.find(nodeId);
+    if (route == directory_.routes_.end() || route->second.epoch != epoch) {
+        throw std::runtime_error("edge session superseded during configuration read");
+    }
+    for (auto it = directory_.changes_.rbegin(); it != directory_.changes_.rend() && it->first > *start_; ++it) {
+        if (it->second.empty() || references.contains(it->second)) {
+            return false;
         }
-    });
+    }
+    auto& target = route->second;
+    directory_.unindex(nodeId, target);
+    if (!references.empty()) {
+        target.references.reserve(references.size() + 1);
+        const auto add = [&](const std::string& id) {
+            const auto entry = directory_.index_.try_emplace(id).first;
+            target.references.push_back(entry);
+            entry->second.insert(route->first);
+        };
+        add({});
+        for (const auto& id : references) {
+            if (!id.empty()) {
+                add(id);
+            }
+        }
+    }
+    return true;
+}
+
+void SessionDirectory::unindex(std::string_view nodeId, Route& route) noexcept {
+    for (const auto entry : route.references) {
+        entry->second.erase(nodeId);
+        if (entry->second.empty()) {
+            index_.erase(entry);
+        }
+    }
+    route.references.clear();
+}
+
+void SessionDirectory::configurationChanged(std::string_view ids) {
+    std::lock_guard lock(mutex_);
+    const auto invalidate = [&](std::string_view id) {
+        if (!readers_.empty()) {
+            changes_.emplace_back(++generation_, id);
+        }
+        const auto found = index_.find(id);
+        if (found != index_.end()) {
+            for (const auto nodeId : found->second) {
+                const auto& route = routes_.find(nodeId)->second;
+                route.inbox->post(nodeId, route.epoch).changed = true;
+            }
+        }
+    };
+    if (ids.empty()) {
+        invalidate({});
+        return;
+    }
+    while (!ids.empty()) {
+        const auto comma = ids.find(',');
+        if (comma != 0) {
+            invalidate(ids.substr(0, comma));
+        }
+        if (comma == std::string_view::npos) {
+            break;
+        }
+        ids.remove_prefix(comma + 1);
+    }
 }
 
 void SessionDispatcher::activate(SessionDirectory& directory, ruvia::worker_ref worker, const std::shared_ptr<infra::WakeLatch>& wake) {
@@ -85,7 +188,11 @@ std::uint64_t SessionDispatcher::tryRegisterSession(const std::string& nodeId, s
             }
         }
         target.callbacks = std::make_shared<SessionCallbacks>(std::move(callbacks));
-        directory_->routes_.insert_or_assign(nodeId, SessionDirectory::Route{ &inbox_, epoch, target.callbacks });
+        if (route != directory_->routes_.end()) {
+            directory_->unindex(nodeId, route->second);
+            route->second.inbox->nodes.erase(nodeId);
+        }
+        directory_->routes_.insert_or_assign(nodeId, SessionDirectory::Route{ &inbox_, epoch, target.callbacks, {} });
     }
     if (const auto [current, inserted] = sessions_.try_emplace(nodeId, std::move(target)); !inserted) {
         std::swap(current->second, target);
@@ -110,6 +217,8 @@ void SessionDispatcher::unregisterSession(std::string_view nodeId, std::uint64_t
         std::lock_guard lock(directory_->mutex_);
         const auto route = directory_->routes_.find(nodeId);
         if (route != directory_->routes_.end() && route->second.epoch == epoch && route->second.inbox == &inbox_) {
+            directory_->unindex(nodeId, route->second);
+            inbox_.nodes.erase(route->first);
             directory_->routes_.erase(route);
         }
     }
@@ -121,30 +230,27 @@ void SessionDispatcher::unregisterSession(std::string_view nodeId, std::uint64_t
 
 void SessionDispatcher::drain() {
     decltype(inbox_.nodes) nodes;
-    bool all;
     {
         std::lock_guard lock(directory_->mutex_);
         nodes.swap(inbox_.nodes);
-        all = std::exchange(inbox_.all, false);
     }
-    if (all) {
-        for (const auto& [nodeId, target] : sessions_) {
-            deliver(nodeId);
-        }
-    } else {
-        for (const auto& nodeId : nodes) {
-            deliver(nodeId);
-        }
+    for (const auto& [nodeId, pending] : nodes) {
+        deliver(nodeId, pending);
     }
 }
 
-void SessionDispatcher::deliver(std::string_view nodeId) {
+void SessionDispatcher::deliver(std::string_view nodeId, const SessionDirectory::Pending& pending) {
     const auto current = sessions_.find(nodeId);
-    if (current == sessions_.end()) {
+    if (current == sessions_.end() || current->second.epoch != pending.epoch) {
         return;
     }
     try {
-        current->second.callbacks->wake();
+        if (pending.changed) {
+            current->second.callbacks->changed();
+        }
+        if (pending.queues.any()) {
+            current->second.callbacks->wake(pending.queues);
+        }
     } catch (const std::exception& error) {
         LOG_WARN << "edge session wake failed: node=" << nodeId << " error=" << error.what();
         // 无法启动写任务的连接不能继续占着队列，重连会重新读取未发送内容。
@@ -166,12 +272,6 @@ ruvia::task<std::optional<std::chrono::milliseconds>> session_state::expireDueSe
         co_return std::nullopt;
     }
     co_return std::chrono::milliseconds(reply.integer());
-}
-
-void SessionDispatcher::notifyChanged(std::span<const std::string_view> ids) const {
-    for (const auto& [nodeId, target] : sessions_) {
-        target.callbacks->changed(ids);
-    }
 }
 
 } // namespace service::edge

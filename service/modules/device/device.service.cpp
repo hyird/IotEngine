@@ -32,6 +32,7 @@
 #include "service/common/telemetry/defaults.h"
 #include "service/common/types/uuid.h"
 #include "service/common/worker/port.h"
+#include "service/infra/database/commit.h"
 #include "service/infra/worker/uuid_v7.h"
 #include "service/modules/device/device.entity.h"
 #include "service/modules/device/external_io/external_io.service.h"
@@ -99,7 +100,7 @@ DeviceProtocolParameters protocolParameters(const Body& body, bool edge) {
     if (const auto& heartbeat = body.template get<"heartbeat">(); creating || heartbeat) {
         params.set<"heartbeat">(storedPacket(heartbeat));
     }
-    if (const auto& registration = body.template get<"registration">(); creating || edge || registration) {
+    if (const auto& registration = body.template get<"registration">(); creating || registration) {
         params.set<"registration">(edge ? storedPacket() : storedPacket(registration));
     }
     if (const auto& parameters = body.template get<"parameters">()) {
@@ -107,8 +108,10 @@ DeviceProtocolParameters protocolParameters(const Body& body, bool edge) {
     } else if constexpr (creating) {
         params.set<"parameters">(ruvia::json_object{});
     }
-    if (const auto sort = body.template get<"sortOrder">()) {
-        params.set<"sort_order">(*sort);
+    if constexpr (creating) {
+        if (const auto sort = body.template get<"sortOrder">()) {
+            params.set<"sort_order">(*sort);
+        }
     }
     return params;
 }
@@ -136,6 +139,10 @@ ruvia::task<void> requireEdgeDerivedFunctions(const common::DerivedPointPort& ru
 
 struct DeviceWrite final {
     bool device{};
+    bool configuration{};
+    bool statusChanged{};
+    bool codeChanged{};
+    bool retiredDebug{};
     std::string links;
     std::string ioNodes;
     std::array<std::string, 2> snapshots;
@@ -150,7 +157,17 @@ struct DeviceWrite final {
         ids.append(id);
     }
 
-    ruvia::task<void> publish(middleware::RequestContext& c, std::string_view id) const {
+    void notify(middleware::RequestContext& c, std::string_view id) const {
+        namespace topic = message::live::topic;
+        if (statusChanged || codeChanged) {
+            common::policiesChanged(c, statusChanged ? topic::kDevice : topic::kAlertRule, id);
+        }
+        if (configuration) {
+            common::configurationChanged(c, id);
+        }
+        if (retiredDebug) {
+            common::outboxPublished(c);
+        }
         if (device) {
             common::changed(c, message::live::topic::kDevice, id);
         }
@@ -162,10 +179,13 @@ struct DeviceWrite final {
         }
         if (!snapshots[0].empty() || !snapshots[1].empty()) {
             common::outboxReady(c);
-            for (const auto& eventId : snapshots) {
-                if (!eventId.empty()) {
-                    (void)co_await common::queueEdgeSnapshot(c, eventId);
-                }
+        }
+    }
+
+    ruvia::task<void> deliver(middleware::RequestContext& c) const {
+        for (const auto& eventId : snapshots) {
+            if (!eventId.empty()) {
+                (void)co_await common::queueEdgeSnapshot(c, eventId);
             }
         }
     }
@@ -178,7 +198,8 @@ ruvia::task<entities::DeviceConnection> currentConnection(ruvia::db_transaction&
     ruvia::db_query io;
     io.select(sql::integer(1)).from(Source::table_name()).where(Source::column<"device_id">() == id);
     auto query = transaction.repository<Device>().query_builder("d");
-    query.select({ { "link_id", sql::text(Device::column<"link_id">("d").to_expr()) }, Link::column<"edge_node_id">("l").coalesce_text(), { "protocol_config_id", sql::text(Device::column<"protocol_config_id">("d").to_expr()) }, Link::column<"execution">("l").select(), { "has_io", ruvia::db_predicate::exists(io) } })
+    const auto code = ruvia::pg_expr::json_get_text(Device::column<"protocol_params">("d").to_expr(), "device_code");
+    query.select({ { "link_id", sql::text(Device::column<"link_id">("d").to_expr()) }, Link::column<"edge_node_id">("l").coalesce_text(), { "protocol_config_id", sql::text(Device::column<"protocol_config_id">("d").to_expr()) }, Link::column<"execution">("l").select(), { "has_io", ruvia::db_predicate::exists(io) }, Device::column<"status">("d").select(), { "device_code", ruvia::db_expr::coalesce({ code, sql::text("") }) }, Device::column<"debug_enabled">("d").select() })
         .join<Link>(ruvia::db_join_type::inner, "l", Link::column<"id">("l") == Device::column<"link_id">("d"))
         .where(Device::column<"id">("d") == id && Device::column<"deleted_at">("d").is_null());
     auto current = co_await query.get_first<entities::DeviceConnection>();
@@ -188,7 +209,7 @@ ruvia::task<entities::DeviceConnection> currentConnection(ruvia::db_transaction&
     co_return std::move(*current);
 }
 
-ruvia::db_query_builder<service::link::entities::LinkEntity> linkProtocolQuery(ruvia::db_transaction& transaction, std::string_view linkId, std::string_view configId) {
+auto linkProtocolQuery(ruvia::db_transaction& transaction, std::string_view linkId, std::string_view configId) {
     using Link = service::link::entities::LinkEntity;
     using Model = service::protocol::entities::ProtocolConfigEntity;
     auto query = transaction.repository<Link>().query_builder("l");
@@ -495,7 +516,7 @@ ruvia::task<void> ensureUnique(ruvia::db_transaction& transaction, std::string_v
 
 ruvia::task<void> DeviceService::create(service::middleware::RequestContext& c, const CreateDeviceBody& input) {
     const auto id = service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>());
-    const auto result = co_await db(c).in_transaction([&c, &input, &id](ruvia::db_transaction& transaction) -> ruvia::task<DeviceWrite> {
+    const auto result = co_await infra::database::commitAndNotify(db(c), [&c, &input, &id](ruvia::db_transaction& transaction) -> ruvia::task<DeviceWrite> {
         DeviceWrite write;
         co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kAcquisitionConfiguration);
         const auto& body = input;
@@ -538,6 +559,7 @@ ruvia::task<void> DeviceService::create(service::middleware::RequestContext& c, 
         }
         (void)co_await transaction.repository<entities::DeviceEntity>().insert(device);
         write.device = true;
+        write.configuration = true;
         const auto& derivedRules = common::requirePort<common::DerivedPointPort>(c, "Derived point port is not registered");
         if (channel->get<"protocol">() == "ExternalIO") {
             DeviceExternalIoBody io{};
@@ -559,9 +581,12 @@ ruvia::task<void> DeviceService::create(service::middleware::RequestContext& c, 
         );
         write.snapshots[0] = co_await service::common::stageEdgeSnapshot(c, transaction, edgeNodeId, c.userId);
         co_return write;
-    });
-    common::changed(c, message::live::topic::kAuth);
-    co_await result.publish(c, id);
+    },
+                                                                  [&](const DeviceWrite& write) {
+                                                                      write.notify(c, id);
+                                                                      common::changed(c, message::live::topic::kAuth);
+                                                                  });
+    co_await result.deliver(c);
 }
 
 ruvia::task<void> DeviceService::reorder(service::middleware::RequestContext& c, const ReorderDevicesBody& body) {
@@ -648,7 +673,7 @@ ruvia::task<void> DeviceService::reorder(service::middleware::RequestContext& c,
 ruvia::task<void> DeviceService::update(service::middleware::RequestContext& c, std::string_view id, const UpdateDeviceBody& input) {
     const auto& body = input;
     co_await DeviceAccessService::require(c, id, DeviceAccessLevel::owner);
-    const auto result = co_await db(c).in_transaction([&c, id, &body](ruvia::db_transaction& transaction) -> ruvia::task<DeviceWrite> {
+    const auto result = co_await infra::database::commitAndNotify(db(c), [&c, id, &body](ruvia::db_transaction& transaction) -> ruvia::task<DeviceWrite> {
         DeviceWrite write;
         std::string resolvedLinkId = str(body.get<"linkId">());
         co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kAcquisitionConfiguration);
@@ -720,8 +745,12 @@ ruvia::task<void> DeviceService::update(service::middleware::RequestContext& c, 
         const auto& group = body.get<"groupId">();
         const auto patch = ruvia::to_json(protocolParameters(body, targetEdge));
         const bool hasPatch = patch != "{}";
+        const auto sort = body.get<"sortOrder">();
         const bool clearTarget = connectionChanged && !body.get<"targetId">();
-        if (changes.is_dirty() || group || hasPatch || clearTarget) {
+        write.statusChanged = body.get<"status">() && body.get<"status">()->view() != current.get<"status">();
+        write.codeChanged = body.get<"deviceCode">() && body.get<"deviceCode">()->view() != current.get<"device_code">();
+        write.configuration = connectionChanged || ioChanged || hasPatch || write.statusChanged || body.get<"name">() || !write.links.empty();
+        if (changes.is_dirty() || group || sort || hasPatch || clearTarget) {
             auto updateBuilder = transaction.repository<Device>().update_builder();
             if (changes.is_dirty()) {
                 updateBuilder.set(changes);
@@ -729,7 +758,7 @@ ruvia::task<void> DeviceService::update(service::middleware::RequestContext& c, 
             if (group) {
                 updateBuilder.set(Device::column<"group_id">().set_null_if_empty(group->view()));
             }
-            if (clearTarget || hasPatch) {
+            if (clearTarget || hasPatch || sort) {
                 // 只替换提交的顶层字段；parameters 内的 null 属于业务数据。
                 auto params = Device::column<"protocol_params">().to_expr();
                 if (clearTarget) {
@@ -737,6 +766,10 @@ ruvia::task<void> DeviceService::update(service::middleware::RequestContext& c, 
                 }
                 if (hasPatch) {
                     params = ruvia::pg_expr::json_concat(params, ruvia::db_expr::value(patch).cast(ruvia::db_data_type::jsonb));
+                }
+                if (sort) {
+                    const auto value = ruvia::db_expr::value(*sort).cast(ruvia::db_data_type::big_int);
+                    params = ruvia::pg_expr::jsonb_set(params, { "sort_order" }, ruvia::db_expr::call("to_jsonb", { value }));
                 }
                 updateBuilder.set(Device::column<"protocol_params">().set(params));
             }
@@ -754,18 +787,24 @@ ruvia::task<void> DeviceService::update(service::middleware::RequestContext& c, 
         if (connectionChanged && currentExecution == "edge" && co_await service::link::LinkEndpointService::retireUnused(transaction, currentLinkId)) {
             DeviceWrite::add(write.links, currentLinkId);
         }
-        write.snapshots[0] = co_await service::common::stageEdgeSnapshot(c, transaction, currentEdgeNodeId, c.userId);
-        if (targetEdgeNodeId != currentEdgeNodeId) {
-            write.snapshots[1] = co_await service::common::stageEdgeSnapshot(c, transaction, targetEdgeNodeId, c.userId);
+        if (write.configuration) {
+            write.device = true;
+            write.snapshots[0] = co_await service::common::stageEdgeSnapshot(c, transaction, currentEdgeNodeId, c.userId);
+            if (targetEdgeNodeId != currentEdgeNodeId) {
+                write.snapshots[1] = co_await service::common::stageEdgeSnapshot(c, transaction, targetEdgeNodeId, c.userId);
+            }
         }
         co_return write;
-    });
-    co_await result.publish(c, id);
+    },
+                                                                  [&](const DeviceWrite& write) {
+                                                                      write.notify(c, id);
+                                                                  });
+    co_await result.deliver(c);
 }
 
 ruvia::task<void> DeviceService::remove(service::middleware::RequestContext& c, std::string_view id) {
     co_await DeviceAccessService::require(c, id, DeviceAccessLevel::owner);
-    const auto result = co_await db(c).in_transaction([&c, id](ruvia::db_transaction& transaction) -> ruvia::task<DeviceWrite> {
+    const auto result = co_await infra::database::commitAndNotify(db(c), [&c, id](ruvia::db_transaction& transaction) -> ruvia::task<DeviceWrite> {
         DeviceWrite write;
         co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kAcquisitionConfiguration);
         const auto current = co_await currentConnection(transaction, id);
@@ -774,6 +813,9 @@ ruvia::task<void> DeviceService::remove(service::middleware::RequestContext& c, 
         auto removeQueryBuilder = transaction.repository<entities::DeviceEntity>().update_builder();
         removeQueryBuilder.set(entities::DeviceEntity::column<"deleted_at">().set_now()).set(entities::DeviceEntity::column<"updated_at">().set_now()).where(ruvia::db_expr::column(entities::DeviceEntity::column_name<"id">()) == sql::uuid(id));
         write.device = (co_await removeQueryBuilder.execute()).affected_rows() != 0;
+        write.configuration = write.device;
+        write.statusChanged = write.device;
+        write.retiredDebug = write.device && current.get<"debug_enabled">();
         if (current.get<"has_io">()) {
             write.ioNodes = edgeNodeId;
         }
@@ -782,8 +824,11 @@ ruvia::task<void> DeviceService::remove(service::middleware::RequestContext& c, 
         }
         write.snapshots[0] = co_await service::common::stageEdgeSnapshot(c, transaction, edgeNodeId, c.userId);
         co_return write;
-    });
-    co_await result.publish(c, id);
+    },
+                                                                  [&](const DeviceWrite& write) {
+                                                                      write.notify(c, id);
+                                                                  });
+    co_await result.deliver(c);
 }
 
 } // namespace service::device

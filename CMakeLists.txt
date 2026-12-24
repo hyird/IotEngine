@@ -74,9 +74,10 @@ set(RUVIA_ENABLE_HTTP2 OFF CACHE BOOL "" FORCE)
 set(RUVIA_ENABLE_HTTP3 OFF CACHE BOOL "" FORCE)
 
 # Ruvia resolves its packages from this project's vcpkg manifest.
+# Ruvia v2.0.0 was reissued. Pin the release commit, not the movable tag.
 FetchContent_Declare(ruvia
-    URL https://github.com/hyird/Ruvia/archive/refs/tags/v2.0.0.tar.gz
-    URL_HASH SHA256=dcc45390a9be057bd79c5cdebb3ff86c739998a19fe7a0b0d7d6a9f886b78d47)
+    URL https://github.com/hyird/Ruvia/archive/18357d1fbc1b512b9e9532321b6220b0900efb11.tar.gz
+    URL_HASH SHA256=ae5c6aed072c9ae1fd96de2a2aaa683716dd1ad1e0876e70dc121b1736efb152)
 FetchContent_MakeAvailable(ruvia)
 
 FetchContent_Declare(nanopb
@@ -312,6 +313,8 @@ add_library(iot-engine-core STATIC
     service/assembly/component_lifecycle.cpp
     service/features/alert/alert.processor.cpp
     service/features/collector/collector.processor.cpp
+    service/features/collector/collector.protocol.cpp
+    service/features/collector/mqtt/mqtt.protocol.cpp
     service/features/configuration/configuration.processor.cpp
     service/features/configuration/configuration.runtime.cpp
     service/features/derived/derived.processor.cpp
@@ -470,7 +473,6 @@ add_library(iot-engine-collector STATIC
     service/features/collector/engine/engine.protocol.cpp
     service/features/collector/ingress/ingress.runtime.cpp
     service/features/collector/modbus/modbus.protocol.cpp
-    service/features/collector/mqtt/mqtt.protocol.cpp
     service/features/collector/mqtt/session_store.processor.cpp
     service/features/collector/packet/packet.processor.cpp
     service/features/collector/s7/s7.protocol.cpp
@@ -944,7 +946,7 @@ iot_engine_add_integration(edge/edge-liveness-integration FIXTURE edge-liveness 
 # Asserts that an idle process performs no outbox dispatch; delayed work left
 # by earlier tests in the shared `api` fixture (e.g. command updates at attempt
 # deadlines) would publish inside that quiet window.
-iot_engine_add_integration_fixture(outbox-notification)
+iot_engine_add_integration_fixture(outbox-notification SETTINGS OUTBOX_PENDING_ALERT_THRESHOLD=1)
 iot_engine_add_integration(system/outbox-notification-integration FIXTURE outbox-notification)
 
 # CLIENT PAUSE affects the whole Redis server, including other fixtures' leases.

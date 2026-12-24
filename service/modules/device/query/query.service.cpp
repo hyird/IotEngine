@@ -9,6 +9,7 @@
 #include <optional>
 #include <set>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -322,33 +323,29 @@ void applyRuntime(Item& item, bool connected, const service::message::telemetry:
     }
 }
 
+// 会话与子设备投影必须在一个原子读中配对。空数组表示新会话尚未报告状态。
+constexpr std::string_view kReadEdgeStatus = R"lua(
+local session=redis.call('GET',KEYS[1])
+if not session then return 0 end
+if redis.call('HGET',KEYS[2],'session') ~= session then return {} end
+return redis.call('HMGET',KEYS[2],'state','reason','client_count','last_activity_at_ms')
+)lua";
+
 template <typename Item>
-void applyEdgeRuntime(
-    Item& item,
-    const ruvia::redis_value& sessionReply,
-    const ruvia::redis_value& reply
-) {
-    const bool nodeOnline =
-        sessionReply.kind() == ruvia::redis_value::kind_type::integer &&
-        sessionReply.integer() > 0;
-    const auto lastActivity = redisArrayField(reply, 3);
-    if (!nodeOnline) {
+void applyEdgeRuntime(Item& item, const ruvia::redis_value& reply) {
+    if (reply.is_integer() && reply.integer() == 0) {
         item.template set<"connected">(false);
         item.template set<"connectionState">("disconnected");
         EdgeStatusDto status{};
         status.set<"state">("offline");
         status.set<"reason">("边缘节点离线");
-        if (!lastActivity.empty()) {
-            const auto milliseconds = toInt(lastActivity);
-            if (milliseconds > 0) {
-                status.set<"lastActivityAt">(
-                    service::common::utcTimestampFromMilliseconds(milliseconds)
-                );
-            }
-        }
         item.template set<"edgeStatus">(std::move(status));
         return;
     }
+    if (reply.kind() != ruvia::redis_value::kind_type::array) {
+        throw std::runtime_error("invalid edge device status reply");
+    }
+    const auto lastActivity = redisArrayField(reply, 3);
     auto state = redisArrayField(reply, 0);
     if (state.empty()) {
         state = "connecting";
@@ -423,8 +420,11 @@ ruvia::task<void> fillLatest(service::middleware::RequestContext& c, Items& item
                 pipeline.emplace(redis(c).pipeline());
             }
             const auto node = item.template get<"edgeNodeId">()->view();
-            pipeline->exists(service::message::edge::sessionKey(node));
-            pipeline->hmget(service::message::edge::deviceStatusKey(node, id), "state", "reason", "client_count", "last_activity_at_ms");
+            const auto session = service::message::edge::sessionKey(node);
+            const auto status = service::message::edge::deviceStatusKey(node, id);
+            const std::string_view keys[]{ session, status };
+            static const ruvia::redis_script script{ kReadEdgeStatus };
+            pipeline->eval_script(script, keys);
         }
     }
     if (subscription) {
@@ -451,8 +451,7 @@ ruvia::task<void> fillLatest(service::middleware::RequestContext& c, Items& item
             applyLatestElements(item, *live);
         }
         if (edgeTcp(item)) {
-            applyEdgeRuntime(item, replies[index], replies[index + 1]);
-            index += 2;
+            applyEdgeRuntime(item, replies[index++]);
         }
     }
 }

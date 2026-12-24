@@ -142,7 +142,7 @@ class PublicIpTestController final {
     RUVIA_GET("/ip", ip);
     RUVIA_ROUTES_END
   private:
-    ruvia::task<ruvia::http_response> ip(ruvia::context& context) {
+    ruvia::task<ruvia::http_response> ip(ruvia::buffered_context& context) {
         const auto owner = std::this_thread::get_id();
         service::middleware::RequestContext request(context, "public-ip-test");
         require(request.worker().is_current(), "public IP request started outside its Worker");
@@ -205,7 +205,7 @@ int main(int argc, char** argv) {
         auto started = ready.get_future();
         app.disable_blocking_pool()
             .use_worker_state<service::link::PublicIpCache>()
-            .append_listener({ .address_ = "127.0.0.1", .http_ = port })
+            .append_listener({ .address_ = "127.0.0.1", .service_ = ruvia::http_service{ .port_ = port } })
             .set_workers({ .worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::external_owner });
         if (origin) {
             const auto upstreamUrl = "http://127.0.0.1:" + std::to_string(origin->port());

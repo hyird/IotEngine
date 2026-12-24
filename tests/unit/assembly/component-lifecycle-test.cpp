@@ -255,7 +255,7 @@ void testOnWorker() {
     auto& app = ruvia::app();
     const auto port = test::reservePort(asio::ip::address_v4::loopback(), true);
     app.disable_blocking_pool()
-        .append_listener({ .address_ = "127.0.0.1", .http_ = port })
+        .append_listener({ .address_ = "127.0.0.1", .service_ = ruvia::http_service{ .port_ = port } })
         .set_workers({ .worker_count_ = 1, .process_signal_handlers_ = ruvia::process_signal_handler_policy::external_owner })
         .use_worker_state<ruvia::stop_token>()
         .add_start_hook([&app] {

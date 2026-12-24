@@ -108,6 +108,34 @@ void testLayoutIdentity() {
     require(ids.size() == variants.size() + 1, "a configuration change reused the previous layout");
 }
 
+void testLayoutLifetime() {
+    test::Decoder decode;
+    const auto input = test::sample("1", 1000, R"({"values":{"a":{"value":42}}})");
+    const auto active = decode(input);
+    telemetry::HistoryBatch writing(decode.layouts);
+    writing.require(active->layout);
+    std::weak_ptr<const telemetry::FrameLayout> unused;
+    std::string old;
+    auto changing = input;
+    for (unsigned i = 0; i < 4096; ++i) {
+        changing.source = std::to_string(i);
+        const auto frame = decode(changing);
+        if (!i) {
+            unused = frame->layout;
+            old = frame->layout->id;
+        }
+    }
+    require(unused.expired() && !decode.layouts.find(old), "unused layouts were kept indefinitely");
+    require(decode.layouts.find(active->layout->id) == active->layout && decode(input)->layout == active->layout, "an in-flight frame lost its shared layout");
+    writing.committed();
+    telemetry::HistoryBatch later(decode.layouts);
+    later.require(active->layout);
+    require(!later.hasNewLayouts(), "eviction lost an in-flight layout commit");
+    changing.source = "0";
+    const auto recovered = decode(changing);
+    require(recovered->layout->id == old && test::reading(recovered, "a").value() == "42", "an evicted layout changed identity or point order");
+}
+
 void testLiterals() {
     test::Decoder decode;
     const auto frame = decode("1", 1000, R"({"values":{
@@ -198,6 +226,7 @@ int main() {
     try {
         testLatestPoints();
         testLayoutIdentity();
+        testLayoutLifetime();
         testLiterals();
         testQuality();
         testRejectedReports();

@@ -38,16 +38,22 @@ void testSessionDispatch() {
     std::array<SessionDispatcher, 2> dispatchers;
     std::array<std::shared_ptr<WakeLatch>, 2> signals;
     std::array<unsigned, 300> deliveries{};
+    std::array<unsigned, 300> changes{};
+    std::array<QueueSet, 300> received{};
     std::array<unsigned, 2> replacements{};
     bool wrongWorker = false;
     const auto callback = [&](std::size_t owner, std::size_t node) {
         const auto loop = pool.loop(owner);
         return SessionCallbacks{
-            .wake = [&, worker = loop.worker(), node] {
+            .wake = [&, worker = loop.worker(), node](QueueSet queues) {
                 wrongWorker |= !worker.is_current();
+                received[node] |= queues;
                 ++deliveries[node];
             },
-            .changed = {},
+            .changed = [&, worker = loop.worker(), node] {
+                wrongWorker |= !worker.is_current();
+                ++changes[node];
+            },
             .replaced = [&, worker = loop.worker(), owner] {
                 if (!worker.is_current()) {
                     throw std::runtime_error("edge replacement ran on the incoming worker");
@@ -81,7 +87,7 @@ void testSessionDispatch() {
     });
     run(0, [&]() -> ruvia::task<void> {
         for (std::size_t i = 0; i < 1000; ++i) {
-            directory.notify(dispatchers[0], "0");
+            directory.notify(dispatchers[0], "0", i % 2 ? Queue::Command : Queue::Terminal);
         }
         co_return;
     });
@@ -89,10 +95,36 @@ void testSessionDispatch() {
     if (deliveries[0] != 1 || std::ranges::count(deliveries, 0U) != std::ssize(deliveries) - 1) {
         throw std::runtime_error("repeated wakes were lost, broadcast or not coalesced");
     }
+    if (received[0].count() != 2 || !received[0].test(queueIndex(Queue::Command)) || !received[0].test(queueIndex(Queue::Terminal))) {
+        throw std::runtime_error("merged edge wake lost its queue kinds or drained unrelated queues");
+    }
+    {
+        auto read = directory.beginConfigurationRead();
+        directory.configurationChanged("link");
+        if (read.index("0", 1, { "link", "model" }) || !read.index("2", 1, { "other" })) {
+            throw std::runtime_error("a configuration change raced the initial reverse index");
+        }
+    }
+    {
+        auto read = directory.beginConfigurationRead();
+        if (!read.index("0", 1, { "link", "model" }) || !read.index("1", 1, { "model" })) {
+            throw std::runtime_error("current configuration could not be indexed");
+        }
+    }
+    directory.configurationChanged("link,model,model");
+    pool.loop(1).submit(drain(1)).take_value().take_value();
+    if (changes[0] != 1 || changes[1] != 1 || std::ranges::count(changes, 0U) != std::ssize(changes) - 2 || deliveries[0] != 1) {
+        throw std::runtime_error("configuration change was broadcast, duplicated or woke the downlink");
+    }
+    directory.configurationChanged({});
+    pool.loop(1).submit(drain(1)).take_value().take_value();
+    if (changes[0] != 2 || changes[1] != 2 || changes[2] != 1 || std::ranges::count(changes, 0U) != std::ssize(changes) - 3) {
+        throw std::runtime_error("global configuration change missed references or touched sessions without any");
+    }
     deliveries.fill(0);
     run(0, [&]() -> ruvia::task<void> {
         for (std::size_t node = 0; node < deliveries.size(); ++node) {
-            directory.notify(dispatchers[0], std::to_string(node));
+            directory.notify(dispatchers[0], std::to_string(node), Queue::Task);
         }
         co_return;
     });
@@ -108,7 +140,7 @@ void testSessionDispatch() {
         if (previous != 1 || dispatchers[0].tryRegisterSession("0", 2, std::move(next), previous)) {
             throw std::runtime_error("replacement lost its callback or bypassed the current epoch");
         }
-        directory.notify(dispatchers[0], "0");
+        directory.notify(dispatchers[0], "0", Queue::Vpn);
         if (deliveries[0] != 2) {
             throw std::runtime_error("worker-local edge wake was not direct");
         }
@@ -119,7 +151,8 @@ void testSessionDispatch() {
             throw std::runtime_error("replaced edge connection kept accepting telemetry");
         }
         dispatchers[1].unregisterSession("0", 1);
-        directory.notify(dispatchers[1], "0");
+        directory.configurationChanged("link");
+        directory.notify(dispatchers[1], "0", Queue::SerialDebug);
         co_return;
     });
     pool.loop(0).submit(drain(0)).take_value().take_value();
@@ -132,7 +165,7 @@ void testSessionDispatch() {
     }
     pool.request_stop();
     pool.join();
-    if (deliveries[0] != 3 || wrongWorker || replacements[0] != 0) {
+    if (deliveries[0] != 3 || changes[0] != 2 || wrongWorker || replacements[0] != 0) {
         throw std::runtime_error("late edge close displaced the new session or ran a callback on a foreign worker");
     }
 }
@@ -167,6 +200,51 @@ int main() {
             envelope.mutable_ping();
             if (!current(115001)) {
                 throw std::runtime_error("ordinary queued task incorrectly acquired serial debug expiry");
+            }
+            envelope.set_protocol_version(service::message::edge::kProtocolVersion);
+            const auto checkEpoch = [&] {
+                envelope.set_session_epoch(0);
+                if (current(100000)) {
+                    throw std::runtime_error("a session-bound operation omitted its epoch");
+                }
+                envelope.set_session_epoch(session.epoch + 1);
+                if (current(100000)) {
+                    throw std::runtime_error("a session-bound operation crossed a reconnect");
+                }
+                envelope.set_session_epoch(session.epoch);
+                if (!current(100000)) {
+                    throw std::runtime_error("the owner could not receive its current operation");
+                }
+            };
+            envelope.mutable_terminal_open();
+            checkEpoch();
+            envelope.mutable_terminal_data();
+            checkEpoch();
+            envelope.mutable_terminal_resize();
+            checkEpoch();
+            envelope.mutable_terminal_close();
+            checkEpoch();
+            envelope.mutable_terminal_data_ack();
+            checkEpoch();
+            const auto checkControl = [&] {
+                checkEpoch();
+                if (current(99999) || !current(109999) || current(110000)) {
+                    throw std::runtime_error("short edge control escaped its 10 second request window");
+                }
+            };
+            envelope.mutable_log_request();
+            checkControl();
+            envelope.mutable_log_level_request();
+            checkControl();
+            envelope.mutable_modbus_gateway_request();
+            checkControl();
+            auto& io = *envelope.mutable_command_request();
+            io.set_external_io(true);
+            io.set_node_io_channel("do0");
+            io.set_start_before_ms(102000);
+            checkEpoch();
+            if (!current(101999) || current(102000)) {
+                throw std::runtime_error("gateway ignored the IO task's actual start deadline");
             }
         }
         {

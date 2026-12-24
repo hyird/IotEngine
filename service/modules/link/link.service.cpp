@@ -19,6 +19,7 @@
 #include "service/common/live/change.port.h"
 #include "service/common/security/secret_key.h"
 #include "service/common/types/uuid.h"
+#include "service/infra/database/commit.h"
 #include "service/infra/worker/uuid_v7.h"
 #include "service/modules/device/device.tables.entity.h"
 #include "service/modules/link/link.entity.h"
@@ -151,85 +152,107 @@ ruvia::task<CollectorLink> prepareLink(service::middleware::RequestContext& c, r
 
 ruvia::task<void> LinkService::create(service::middleware::RequestContext& c, const SaveLinkBody& body) {
     requireCollector(body);
-    const auto linkId = co_await db(c).in_transaction([&c, &body](ruvia::db_transaction& transaction) -> ruvia::task<std::string> {
-        co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kAcquisitionConfiguration);
-        auto [id, name, protocol, endpointJson, status] = co_await prepareLink(c, transaction, body);
-        entities::LinkEntity link;
-        link.set<"id">(id);
-        link.set<"name">(name);
-        link.set<"protocol">(protocol);
-        link.set<"endpoint">(endpointJson);
-        link.set<"status">(status);
-        link.set<"created_by">(c.userId);
-        link.set<"execution">("collector");
-        (void)co_await transaction.repository<entities::LinkEntity>().insert(link);
-        co_await service::auth::ResourceAcl::grantCreatorManage(
-            transaction,
-            c.worker_state<service::common::UuidV7State>(),
-            c.userId,
-            "link",
-            id
-        );
-        co_return std::move(id);
-    });
-    common::changed(c, message::live::topic::kAuth);
-    common::changed(c, message::live::topic::kLink, linkId);
+    (void)co_await infra::database::commitAndNotify(
+        db(c),
+        [&c, &body](ruvia::db_transaction& transaction) -> ruvia::task<std::string> {
+            co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kAcquisitionConfiguration);
+            auto [id, name, protocol, endpointJson, status] = co_await prepareLink(c, transaction, body);
+            entities::LinkEntity link;
+            link.set<"id">(id);
+            link.set<"name">(name);
+            link.set<"protocol">(protocol);
+            link.set<"endpoint">(endpointJson);
+            link.set<"status">(status);
+            link.set<"created_by">(c.userId);
+            link.set<"execution">("collector");
+            (void)co_await transaction.repository<entities::LinkEntity>().insert(link);
+            co_await service::auth::ResourceAcl::grantCreatorManage(
+                transaction,
+                c.worker_state<service::common::UuidV7State>(),
+                c.userId,
+                "link",
+                id
+            );
+            co_return std::move(id);
+        },
+        [&](const std::string& linkId) {
+            common::configurationChanged(c);
+            common::changed(c, message::live::topic::kAuth);
+            common::changed(c, message::live::topic::kLink, linkId);
+        }
+    );
 }
 
 ruvia::task<void> LinkService::update(service::middleware::RequestContext& c, std::string_view id, const SaveLinkBody& body) {
     requireCollector(body);
-    const bool updated = co_await db(c).in_transaction([&c, id, &body](ruvia::db_transaction& transaction) -> ruvia::task<bool> {
-        co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kAcquisitionConfiguration);
-        auto lookupBuilder = transaction.repository<entities::LinkEntity>().query_builder();
-        lookupBuilder.select({ { "mode", ruvia::pg_expr::json_get_text(entities::LinkEntity::column<"endpoint">().to_expr(), "mode") }, entities::LinkEntity::column<"protocol">().select(), { "created_by", sql::text(entities::LinkEntity::column<"created_by">().to_expr()) }, { "endpoint", sql::text(entities::LinkEntity::column<"endpoint">().to_expr()) } }).where(sql::activeId<entities::LinkEntity>(id) && entities::LinkEntity::column<"execution">() == "collector");
-        const auto current = co_await lookupBuilder.get_first<entities::EditableLink>();
-        if (!current) {
-            service::common::fail(kNotFoundErrorCode, "链路不存在", 404);
+    (void)co_await infra::database::commitAndNotify(
+        db(c),
+        [&c, id, &body](ruvia::db_transaction& transaction) -> ruvia::task<bool> {
+            co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kAcquisitionConfiguration);
+            auto lookupBuilder = transaction.repository<entities::LinkEntity>().query_builder();
+            lookupBuilder.select({ { "mode", ruvia::pg_expr::json_get_text(entities::LinkEntity::column<"endpoint">().to_expr(), "mode") }, entities::LinkEntity::column<"protocol">().select(), { "created_by", sql::text(entities::LinkEntity::column<"created_by">().to_expr()) }, { "endpoint", sql::text(entities::LinkEntity::column<"endpoint">().to_expr()) } }).where(sql::activeId<entities::LinkEntity>(id) && entities::LinkEntity::column<"execution">() == "collector");
+            const auto current = co_await lookupBuilder.get_first<entities::EditableLink>();
+            if (!current) {
+                service::common::fail(kNotFoundErrorCode, "链路不存在", 404);
+            }
+            co_await requireLinkAccess(transaction, c.userId, id, current->get<"created_by">(), "write");
+            const auto config = co_await prepareLink(c, transaction, body, &*current, std::string(id));
+            auto queryBuilder = transaction.repository<entities::LinkEntity>().update_builder();
+            queryBuilder.set(entities::LinkEntity::column<"name">().set(config.name)).set(entities::LinkEntity::column<"endpoint">().set(ruvia::db_expr::value(config.endpointJson).cast(ruvia::db_data_type::jsonb))).set(entities::LinkEntity::column<"status">().set(config.status)).set(entities::LinkEntity::column<"updated_at">().set_now()).where(entities::LinkEntity::column<"id">() == config.id && entities::LinkEntity::column<"deleted_at">().is_null() && entities::LinkEntity::column<"execution">() == "collector");
+            const auto nameChanged = entities::LinkEntity::column<"name">().to_expr().is_distinct_from(ruvia::db_expr::value(config.name));
+            const auto endpointChanged = entities::LinkEntity::column<"endpoint">().to_expr().is_distinct_from(ruvia::db_expr::value(config.endpointJson).cast(ruvia::db_data_type::jsonb));
+            const auto statusChanged = entities::LinkEntity::column<"status">().to_expr().is_distinct_from(ruvia::db_expr::value(config.status));
+            queryBuilder.and_where((nameChanged || endpointChanged) || statusChanged);
+            co_return (co_await queryBuilder.execute()).affected_rows() != 0;
+        },
+        [&](bool updated) {
+            if (updated) {
+                common::configurationChanged(c);
+                common::changed(c, message::live::topic::kLink, id);
+            }
         }
-        co_await requireLinkAccess(transaction, c.userId, id, current->get<"created_by">(), "write");
-        const auto config = co_await prepareLink(c, transaction, body, &*current, std::string(id));
-        auto queryBuilder = transaction.repository<entities::LinkEntity>().update_builder();
-        queryBuilder.set(entities::LinkEntity::column<"name">().set(config.name)).set(entities::LinkEntity::column<"endpoint">().set(ruvia::db_expr::value(config.endpointJson).cast(ruvia::db_data_type::jsonb))).set(entities::LinkEntity::column<"status">().set(config.status)).set(entities::LinkEntity::column<"updated_at">().set_now()).where(entities::LinkEntity::column<"id">() == config.id && entities::LinkEntity::column<"deleted_at">().is_null() && entities::LinkEntity::column<"execution">() == "collector");
-        const auto nameChanged = entities::LinkEntity::column<"name">().to_expr().is_distinct_from(ruvia::db_expr::value(config.name));
-        const auto endpointChanged = entities::LinkEntity::column<"endpoint">().to_expr().is_distinct_from(ruvia::db_expr::value(config.endpointJson).cast(ruvia::db_data_type::jsonb));
-        const auto statusChanged = entities::LinkEntity::column<"status">().to_expr().is_distinct_from(ruvia::db_expr::value(config.status));
-        queryBuilder.and_where((nameChanged || endpointChanged) || statusChanged);
-        co_return (co_await queryBuilder.execute()).affected_rows() != 0;
-    });
-    if (updated) {
-        common::changed(c, message::live::topic::kLink, id);
-    }
+    );
 }
 
 ruvia::task<void> LinkService::remove(service::middleware::RequestContext& c, std::string_view id) {
-    co_await db(c).in_transaction([&c, id](ruvia::db_transaction& transaction) -> ruvia::task<void> {
-        co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kAcquisitionConfiguration);
-        ruvia::db_find_options options;
-        options.where_ = entities::LinkEntity::column<"id">() == id && entities::LinkEntity::column<"deleted_at">().is_null();
-        const auto link = co_await transaction.repository<entities::LinkEntity>().find_first(options);
-        if (!link) {
-            service::common::fail(kNotFoundErrorCode, "链路不存在", 404);
+    (void)co_await infra::database::commitAndNotify(
+        db(c),
+        [&c, id](ruvia::db_transaction& transaction) -> ruvia::task<bool> {
+            co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kAcquisitionConfiguration);
+            ruvia::db_find_options options;
+            options.where_ = entities::LinkEntity::column<"id">() == id && entities::LinkEntity::column<"deleted_at">().is_null();
+            const auto link = co_await transaction.repository<entities::LinkEntity>().find_first(options);
+            if (!link) {
+                service::common::fail(kNotFoundErrorCode, "链路不存在", 404);
+            }
+            if (link->get<"execution">() == "edge") {
+                service::common::fail(kInvalidRequestErrorCode, "边缘连接由设备配置管理，不能单独删除", 400);
+            }
+            co_await requireLinkAccess(transaction, c.userId, id, link->get<"created_by">(), "manage");
+            ruvia::db_find_options used;
+            used.where_ = service::device::entities::DeviceEntity::column<"link_id">() == id &&
+                service::device::entities::DeviceEntity::column<"deleted_at">().is_null();
+            if (co_await transaction.repository<service::device::entities::DeviceEntity>().exists(used)) {
+                service::common::fail(kLinkInUseErrorCode, "链路已被设备使用，请先删除关联设备", 409);
+            }
+            const ruvia::db_assignment deletionChanges[]{
+                entities::LinkEntity::column<"deleted_at">().set_now(),
+                entities::LinkEntity::column<"updated_at">().set_now()
+            };
+            (void)co_await transaction.repository<entities::LinkEntity>().update(
+                entities::LinkEntity::column<"id">() == id && entities::LinkEntity::column<"deleted_at">().is_null(),
+                deletionChanges
+            );
+            co_return link->get<"debug_enabled">();
+        },
+        [&](bool debugging) {
+            if (debugging) {
+                common::outboxPublished(c);
+            }
+            common::configurationChanged(c);
+            common::changed(c, message::live::topic::kLink, id);
         }
-        if (link->get<"execution">() == "edge") {
-            service::common::fail(kInvalidRequestErrorCode, "边缘连接由设备配置管理，不能单独删除", 400);
-        }
-        co_await requireLinkAccess(transaction, c.userId, id, link->get<"created_by">(), "manage");
-        ruvia::db_find_options used;
-        used.where_ = service::device::entities::DeviceEntity::column<"link_id">() == id &&
-            service::device::entities::DeviceEntity::column<"deleted_at">().is_null();
-        if (co_await transaction.repository<service::device::entities::DeviceEntity>().exists(used)) {
-            service::common::fail(kLinkInUseErrorCode, "链路已被设备使用，请先删除关联设备", 409);
-        }
-        const ruvia::db_assignment deletionChanges[]{
-            entities::LinkEntity::column<"deleted_at">().set_now(),
-            entities::LinkEntity::column<"updated_at">().set_now()
-        };
-        (void)co_await transaction.repository<entities::LinkEntity>().update(
-            entities::LinkEntity::column<"id">() == id && entities::LinkEntity::column<"deleted_at">().is_null(),
-            deletionChanges
-        );
-    });
-    common::changed(c, message::live::topic::kLink, id);
+    );
 }
 
 } // namespace service::link

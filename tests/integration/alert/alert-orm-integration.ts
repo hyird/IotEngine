@@ -191,6 +191,132 @@ async function checkActivity(offline: string) {
     assert.equal(elements[0].value, '20', 'an empty report erased the current value');
 }
 
+async function raceTransition(
+    id: string,
+    value: number,
+    target: string,
+    change: (tx: Bun.TransactionSQL) => Promise<void>
+) {
+    let pending: Promise<unknown> | undefined;
+    try {
+        await db.begin(async (tx) => {
+            await tx`SELECT id FROM alert_rule WHERE id=${id} FOR UPDATE`;
+            pending = publish(value, target);
+            await until(
+                async () =>
+                    (
+                        await tx`SELECT EXISTS (
+                            SELECT FROM pg_locks WHERE relation='alert_rule'::regclass
+                            AND mode='RowShareLock' AND pg_backend_pid()=ANY(pg_blocking_pids(pid))
+                        ) AS waiting`
+                    )[0].waiting,
+                'alert transition did not recheck the locked rule',
+                5000
+            );
+            await change(tx);
+        });
+    } finally {
+        await pending;
+    }
+}
+
+async function checkRebind() {
+    const condition = { type: 'threshold', elementKey: point, operator: '>', value: 50 };
+    const id = await rule('rebind', condition);
+    await rulesApplied();
+    await publish(99);
+    const [old] =
+        await db`SELECT id,detail FROM alert_record WHERE rule_id=${id} AND status='active'`;
+    assert(old);
+    await request('POST', `/v1/alerts/records/${old.id}/ack`);
+    const settings = {
+        name: `${prefix}-moved`,
+        device_id: peerDevice,
+        severity: 'info',
+        conditions: [condition],
+        silence_duration: 3600,
+        recovery_condition: 'reverse',
+        recovery_wait_seconds: 0,
+    };
+    const resolved = async () =>
+        db`SELECT aggregate_id, payload FROM outbox_event WHERE event_type='device.alert.resolved'
+            AND payload #>> '{data,alert,ruleId}' = ${id} ORDER BY occurred_at,id`;
+    await request('PUT', `/v1/alerts/rules/${id}`, settings);
+    // 不等新设备首报：原设备的确认信息、旧规则内容和恢复事件必须已经一起提交。
+    const [closed] =
+        await db`SELECT device_id,status,resolved_at,acknowledged_by FROM alert_record WHERE id=${old.id}`;
+    assert.equal(closed.device_id, device);
+    assert.equal(closed.status, 'resolved');
+    assert.equal(closed.acknowledged_by, admin);
+    assert(closed.resolved_at);
+    const events = await resolved();
+    assert.equal(events.length, 1);
+    assert.equal(events[0].aggregate_id, device);
+    assert.equal(events[0].payload.device_code, '1');
+    assert.deepEqual(events[0].payload.data.alert, {
+        id: old.id,
+        ruleId: id,
+        ruleName: `${prefix}-rebind`,
+        severity: 'warning',
+        status: 'resolved',
+    });
+    assert.deepEqual(events[0].payload.data.values, old.detail);
+    await rulesApplied();
+    await publish(81, peerDevice);
+    const [active] =
+        await db`SELECT id FROM alert_record WHERE rule_id=${id} AND device_id=${peerDevice} AND status='active'`;
+    assert(active, 'the previous device silenced the first trigger on the new device');
+    await publish(12, device);
+    assert.deepEqual(await statuses(id), ['active', 'resolved']);
+
+    const [before] = await db`SELECT updated_at::text AS version FROM alert_rule WHERE id=${id}`;
+    await request('PUT', `/v1/alerts/rules/${id}`, { ...settings, remark: 'display only' });
+    const [after] = await db`SELECT updated_at::text AS version FROM alert_rule WHERE id=${id}`;
+    assert.equal(after.version, before.version, 'editing a remark revoked the active policy');
+
+    // 让旧版恢复已在途，再使这个样本按新条件仍应告警。旧事务不能解除新版本的活动记录。
+    await raceTransition(id, 20, peerDevice, async (tx) => {
+        await tx`UPDATE alert_rule SET conditions=jsonb_set(conditions,'{0,value}','10'::jsonb),
+            updated_at=clock_timestamp() WHERE id=${id}`;
+    });
+    assert.deepEqual(await statuses(id), ['active', 'resolved']);
+    assert.equal((await resolved()).length, 1, 'a stale recovery leaked an external event');
+    await request('DELETE', `/v1/alerts/rules/${id}`);
+    assert.deepEqual(await statuses(id), ['resolved', 'resolved']);
+    const final = await resolved();
+    assert.equal(final.length, 2);
+    assert.equal(final[1].aggregate_id, peerDevice);
+    assert.equal(final[1].payload.device_code, '2');
+    assert.equal(final[1].payload.data.alert.id, active.id);
+
+    // 同一时间戳也不能把旧设备的值当作新设备告警。只改变绑定以隔离身份检查。
+    const moved = await rule('trigger-race', condition);
+    await rulesApplied();
+    await raceTransition(moved, 99, device, async (tx) => {
+        await tx`UPDATE alert_rule SET device_id=${peerDevice} WHERE id=${moved}`;
+    });
+    assert.deepEqual(await statuses(moved), [], 'a stale trigger crossed the device binding');
+    await request('DELETE', `/v1/alerts/rules/${moved}`);
+
+    // 设备均不再上报，新增和迁移离线规则都必须主动重算本地截止。
+    const offline = { type: 'offline', duration: 1 };
+    const timer = await rule('offline-rebind', offline);
+    await until(async () => (await statuses(timer)).includes('active'), 'missing offline deadline');
+    await request('PUT', `/v1/alerts/rules/${timer}`, {
+        ...settings,
+        name: `${prefix}-offline-moved`,
+        conditions: [offline],
+    });
+    await until(async () => {
+        const [triggered] =
+            await db`SELECT device_id FROM alert_record WHERE rule_id=${timer} AND status='active'`;
+        return triggered?.device_id === peerDevice;
+    }, 'offline deadline did not move without a new report');
+    assert.deepEqual(await statuses(timer), ['active', 'resolved']);
+    await request('DELETE', '/v1/alerts/rules', { ids: [timer] });
+    assert.deepEqual(await statuses(timer), ['resolved', 'resolved']);
+}
+
 async function checkAtomicCommit() {
     const condition = { type: 'threshold', elementKey: point, operator: '>', value: 50 };
     const rules = [await rule('wave-first', condition), await rule('wave-last', condition)];
@@ -536,6 +662,7 @@ try {
     await checkRateOfChange();
     await checkRecoveryWait();
     await checkAtomicCommit();
+    await checkRebind();
     console.log(
         'PASS alert HTTP/SSE: rules/templates CRUD, trigger and acknowledgement pushes, shared records/stats SSE, pagination, thresholds, recovery, rate of change, offline activity, atomic commit and change storage'
     );

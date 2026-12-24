@@ -89,7 +89,8 @@ std::uint16_t port(std::string_view value) noexcept {
     return static_cast<std::uint16_t>(integerInRange(value, 0, (std::numeric_limits<std::uint16_t>::max)(), 0));
 }
 
-void selectDeviceModels(ruvia::db_query_builder<service::device::entities::DeviceEntity>& deviceQueryBuilder) {
+template <typename Executor>
+void selectDeviceModels(ruvia::db_query_builder<service::device::entities::DeviceEntity, Executor>& deviceQueryBuilder) {
     using Type = ruvia::db_data_type;
     using Device = service::device::entities::DeviceEntity;
     using Link = service::link::entities::LinkEntity;
@@ -107,6 +108,9 @@ void selectDeviceModels(ruvia::db_query_builder<service::device::entities::Devic
         .and_where(Device::column<"deleted_at">("d").is_null());
     deviceQueryBuilder.add_order_by(Device::column<"link_id">("d").asc()).add_order_by(Device::column<"id">("d").asc());
 }
+
+template void selectDeviceModels(ruvia::db_query_builder<service::device::entities::DeviceEntity>&);
+template void selectDeviceModels(ruvia::db_query_builder<service::device::entities::DeviceEntity, ruvia::db_transaction_operations>&);
 
 void applyExternalIo(DeviceModel& model) {
     auto parsedIo = ruvia::json_value::parse(model.externalIoConfig);

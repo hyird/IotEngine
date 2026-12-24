@@ -8,6 +8,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include <ruvia/stop_token.h>
 #include <ruvia/task.h>
@@ -234,6 +235,195 @@ ruvia::task<void> testWake() {
     require(co_await fixture.wake.wait({ .timeout_ = 1s }) == ruvia::wait_status::value, "the byte threshold did not wake the worker");
 }
 
+ruvia::task<void> testDeferred() {
+    Fixture fixture;
+    auto& buffer = fixture.buffer;
+    auto poll = sample("poll", 1);
+    require(!buffer.offer({ &poll, 1 }), "poll not admitted");
+    auto input = sample("push");
+    const auto receipt = buffer.submit({ &input, 1 });
+    const auto initial = buffer.backlog();
+    auto batch = buffer.take(2);
+    for (auto& item : batch) {
+        buffer.defer(std::move(item));
+    }
+    buffer.release();
+    require(buffer.bytes() == initial.bytes && !buffer.backlog().samples && !buffer.backlog().bytes && !receipt.ready(), "delayed samples became readable, uncharged or acknowledged");
+    auto other = sample("other", 0, "second");
+    require(!buffer.offer({ &other, 1 }) && buffer.backlog().bytes == buffer.bytes() - initial.bytes, "a delayed delivery counted towards the ready batch");
+    buffer.resume();
+    require(buffer.backlog().since == initial.since && buffer.backlog().bytes == buffer.bytes(), "resuming a batch restarted its linger period");
+    auto resumed = buffer.take(3);
+    require(resumed.size() == 3 && resumed[0].sample.acquisitionId == "poll" && resumed[1].sample.acquisitionId == "push" && resumed[2].sample.acquisitionId == "other", "later samples overtook delayed deliveries");
+    resumed[1].settle(true);
+    buffer.release();
+    require(!buffer.bytes() && (co_await accepted(receipt)), "delayed receipt or charge was lost");
+    auto closing = sample("closing");
+    const auto abandoned = buffer.submit({ &closing, 1 });
+    auto last = buffer.take(1);
+    buffer.defer(std::move(last.front()));
+    buffer.release();
+    buffer.close();
+    require(!buffer.bytes() && abandoned.ready() && !(co_await accepted(abandoned)), "close did not reject a delayed sample");
+}
+
+ruvia::task<void> testIndependentRetirement() {
+    const auto worker = ruvia::worker_ref::current();
+    auto directory = std::make_shared<service::telemetry::WriteDirectory>();
+    service::infra::WakeLatch oldWake(worker), newWake(worker);
+    Buffer old, next;
+    old.open(oldWake, directory);
+    next.open(newWake, directory);
+    const std::string blocked = "busy";
+    const std::string idle = "idle";
+    require(old.claim(idle), "idle registration failed");
+    auto unrelated = std::array{ sample("in-flight", 0, blocked), sample("queued", 0, blocked) };
+    const auto receipt = old.submit(unrelated);
+    auto first = old.take(1);
+    ruvia::task_group waiting(worker);
+    const auto move = [&](const std::string& id) -> ruvia::task<void> {
+        co_await next.waitForTurn(id, {});
+    };
+    waiting.spawn(move(blocked));
+    waiting.spawn(move(idle));
+    std::vector<std::string> retired;
+    const auto forget = [&](const std::string& id) {
+        retired.push_back(id);
+    };
+    old.retireReady(forget);
+    const bool independent = retired.size() == 1 && retired.front() == idle;
+    first.front().settle(true);
+    old.release();
+    old.retireReady(forget);
+    const bool blockedByQueue = retired.size() == 1;
+    auto tail = old.take(1);
+    tail.front().settle(true);
+    old.release();
+    old.retireReady(forget);
+    co_await waiting.join();
+    require(independent && blockedByQueue && retired.size() == 2 && retired.back() == blocked, "an unrelated queue, in-flight sample or earlier retirement blocked an idle device");
+    require(next.claim(idle) && next.claim(blocked) && (co_await accepted(receipt)), "selective handoff lost an owner or its acknowledgement");
+}
+
+ruvia::task<void> testInterruptedHandoff() {
+    const auto worker = ruvia::worker_ref::current();
+    auto directory = std::make_shared<service::telemetry::WriteDirectory>();
+    service::infra::WakeLatch oldWake(worker), newWake(worker);
+    const std::string device = "first";
+    unsigned forgotten = 0;
+    unsigned recovered = 0;
+    Buffer old, next;
+    old.open(oldWake, directory, {}, { .forget = [&](const std::string& id) {
+                 forgotten += id == device;
+             } });
+    next.open(newWake, directory, {}, { .takeover = [&](const std::string& id) {
+                  recovered += id == device;
+              } });
+    require(old.claim(device), "initial ownership failed");
+    const auto cancel = [&](bool afterGrant) -> ruvia::task<void> {
+        old.holdDeadline(device);
+        ruvia::task_group waiting(worker);
+        bool interrupted = false;
+        const auto move = [&]() -> ruvia::task<void> {
+            try {
+                co_await next.waitForTurn(device, waiting.token());
+            } catch (const std::runtime_error&) {
+                interrupted = true;
+            }
+        };
+        waiting.spawn(move());
+        old.release();
+        const bool held = !forgotten && !recovered && !next.claim(device);
+        if (afterGrant) {
+            old.finished(device, 0);
+        }
+        waiting.request_stop();
+        co_await waiting.join();
+        if (!afterGrant) {
+            old.finished(device, 0);
+        }
+        require(held && interrupted && !next.backlog().samples, "a waiting session bypassed a held deadline or submitted after cancellation");
+    };
+    co_await cancel(false);
+    require(!forgotten && !recovered && old.claim(device) && !next.claim(device), "cancellation discarded the original owner's timers or pending work");
+    co_await cancel(true);
+    require(forgotten == 1 && recovered == 1 && !old.claim(device) && next.claim(device), "disconnect after grant left the device without deadline recovery");
+}
+
+ruvia::task<void> testCompetingClaims() {
+    const auto worker = ruvia::worker_ref::current();
+    auto directory = std::make_shared<service::telemetry::WriteDirectory>();
+    service::infra::WakeLatch oldWake(worker), firstWake(worker), secondWake(worker);
+    const std::string device = "first";
+    std::vector<std::string> events;
+    Buffer old, first, second;
+    old.open(oldWake, directory, {}, { .forget = [&](const std::string&) {
+                 events.emplace_back("released");
+             } });
+    first.open(firstWake, directory, {}, { .takeover = [&](const std::string&) {
+                                              events.emplace_back("restored");
+                                          },
+                                           .forget = [&](const std::string&) {
+                                               events.emplace_back("drained");
+                                           } });
+    second.open(secondWake, directory, {}, { .takeover = [&](const std::string&) {
+                    events.emplace_back("final");
+                } });
+    auto input = sample("same");
+    input.deduplicate = true;
+    auto duplicate = input;
+    const auto initial = old.submit({ &input, 1 });
+    auto writing = old.take(1);
+    old.defer(std::move(writing.front()));
+    old.release();
+    ruvia::task_group waiting(worker);
+    const auto retry = [&]() -> ruvia::task<void> {
+        co_await first.waitForTurn(device, {});
+        events.emplace_back("duplicate");
+        const auto receipt = first.submit({ &duplicate, 1 });
+        auto batch = first.take(1);
+        batch.front().settle(true);
+        first.finished(device, 1);
+        first.release();
+        co_await receipt.wait();
+    };
+    waiting.spawn(retry());
+    waiting.spawn(second.waitForTurn(device, {}));
+    const bool deferred = events.empty() && !first.claim(device) && !second.claim(device);
+    old.resume();
+    auto ready = old.take(1);
+    ready.front().settle(true);
+    old.finished(device, 1);
+    old.release();
+    co_await waiting.join();
+    require(deferred && (co_await accepted(initial)), "a pending policy change lost its old writer or receipt");
+    require(events == std::vector<std::string>{ "released", "restored", "duplicate", "drained", "final" }, "contenders bypassed recovery or a duplicate first report delayed it");
+    require(second.claim(device) && !first.claim(device) && !old.claim(device), "the last claimant was not the only writer");
+}
+
+void testInvalidation() {
+    const auto worker = ruvia::worker_ref::current();
+    auto directory = std::make_shared<service::telemetry::WriteDirectory>();
+    service::infra::WakeLatch wake(worker);
+    std::vector<std::string> ids;
+    std::size_t unrelated = 0;
+    Buffer active, idle;
+    active.open(wake, directory, {}, { .invalidate = [&](const std::string& id) {
+                    ids.push_back(id);
+                } });
+    idle.open(wake, directory, {}, { .invalidate = [&](const std::string&) {
+                  ++unrelated;
+              } });
+    require(active.claim("first") && active.claim("second"), "registration failed");
+    directory->invalidate("absent,second");
+    directory->invalidate({});
+    require(ids == std::vector<std::string>{ "second", "" } && !unrelated, "device invalidation reached an idle worker or repeated the whole scope");
+    active.close();
+    require(idle.claim("second") && !unrelated, "a new registration inherited stale invalidations");
+    directory->invalidate("second");
+    require(unrelated == 1 && ids.size() == 2, "invalidation was not redirected to the new owner");
+}
+
 void testHandoff(ruvia::worker_pool& pool) {
     auto directory = std::make_shared<service::telemetry::WriteDirectory>();
     const std::string device = "first";
@@ -310,6 +500,11 @@ ruvia::task<void> run() {
     co_await testClose();
     co_await testInterruptedWait();
     co_await testWake();
+    co_await testDeferred();
+    co_await testIndependentRetirement();
+    co_await testInterruptedHandoff();
+    co_await testCompetingClaims();
+    testInvalidation();
 }
 
 } // namespace

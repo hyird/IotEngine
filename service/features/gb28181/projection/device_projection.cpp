@@ -77,22 +77,18 @@ ruvia::task<void> syncChannels(ruvia::db_transaction& transaction, const device:
     upsert
         .insert_into(Channel::table_name(), { "device_id", "id", "name", "custom_name", "manufacturer", "online", "ptz_type", "updated_at" })
         .insert_from(insertSource);
-    ruvia::pg_conflict_options conflict;
-
     const std::array<ruvia::borrowed_text, 2> conflictKeys{ { "device_id", "id" } };
-    conflict.conflict_target_ = conflictKeys;
 
     const std::array<ruvia::db_assignment, 6> updates{ { Channel::column<"name">().set_excluded(), Channel::column<"custom_name">().set(ruvia::db_expr::coalesce({ Channel::column<"custom_name">().excluded(), Channel::column<"custom_name">("gb28181_channel").to_expr() })), Channel::column<"manufacturer">().set_excluded(), Channel::column<"online">().set_excluded(), Channel::column<"ptz_type">().set_excluded(), Channel::column<"updated_at">().set_now() } };
-    conflict.update_set_ = updates;
-    conflict.update_where_ = (ruvia::db_tuple({
-                                  Channel::column<"name">("gb28181_channel").to_expr(),
-                                  Channel::column<"custom_name">("gb28181_channel").to_expr(),
-                                  Channel::column<"manufacturer">("gb28181_channel").to_expr(),
-                                  Channel::column<"online">("gb28181_channel").to_expr(),
-                                  Channel::column<"ptz_type">("gb28181_channel").to_expr(),
-                              }))
-                                 .is_distinct_from(ruvia::db_tuple({ Channel::column<"name">().excluded(), Channel::column<"custom_name">().excluded(), Channel::column<"manufacturer">().excluded(), Channel::column<"online">().excluded(), Channel::column<"ptz_type">().excluded() }));
-    upsert.on_conflict(conflict)
+    const auto changed = ruvia::db_tuple({
+                                             Channel::column<"name">("gb28181_channel").to_expr(),
+                                             Channel::column<"custom_name">("gb28181_channel").to_expr(),
+                                             Channel::column<"manufacturer">("gb28181_channel").to_expr(),
+                                             Channel::column<"online">("gb28181_channel").to_expr(),
+                                             Channel::column<"ptz_type">("gb28181_channel").to_expr(),
+                                         })
+                             .is_distinct_from(ruvia::db_tuple({ Channel::column<"name">().excluded(), Channel::column<"custom_name">().excluded(), Channel::column<"manufacturer">().excluded(), Channel::column<"online">().excluded(), Channel::column<"ptz_type">().excluded() }));
+    upsert.on_conflict(ruvia::db_do_update{ ruvia::db_conflict_columns(conflictKeys), { .update_set_ = updates, .update_where_ = changed } })
         .returning({ ruvia::db_expr::column(Channel::column_name<"id">()) });
 
     ruvia::db_query incomingIds;
@@ -130,35 +126,28 @@ ruvia::task<bool> applyDevice(ruvia::db_transaction& transaction, const device::
             ruvia::db_expr::now(),
         });
 
-        ruvia::db_conflict_options conflict;
-        std::vector<ruvia::db_assignment> updates;
-        updates.reserve(8);
-
         const std::array<ruvia::borrowed_text, 1> conflictKeys{ Device::column_name<"id">() };
-        conflict.conflict_target_ = conflictKeys;
+        std::array<ruvia::borrowed_text, 8> updates;
+        std::size_t count = 0;
         if (changes.contains(device::DeviceChange::Catalog)) {
-            updates.push_back(Device::column<"name">().set_excluded());
-            updates.push_back(Device::column<"manufacturer">().set_excluded());
+            updates[count++] = Device::column_name<"name">();
+            updates[count++] = Device::column_name<"manufacturer">();
         }
         if (changes.contains(device::DeviceChange::Status) || changes.contains(device::DeviceChange::Catalog)) {
-            updates.push_back(Device::column<"remote_address">().set_excluded());
-            updates.push_back(Device::column<"registration_source">().set_excluded());
-            updates.push_back(Device::column<"online">().set_excluded());
-            updates.push_back(Device::column<"last_seen_at">().set_excluded());
+            updates[count++] = Device::column_name<"remote_address">();
+            updates[count++] = Device::column_name<"registration_source">();
+            updates[count++] = Device::column_name<"online">();
+            updates[count++] = Device::column_name<"last_seen_at">();
         }
         if (changes.contains(device::DeviceChange::DeviceName)) {
-            updates.push_back(Device::column<"custom_name">().set_excluded());
+            updates[count++] = Device::column_name<"custom_name">();
         }
-        updates.push_back(Device::column<"updated_at">().set_now());
-
-        std::array<ruvia::borrowed_text, 8> updateColumns;
-        for (std::size_t index = 0; index < updates.size(); ++index) {
-            updateColumns[index] = updates[index].column_;
-        }
-        conflict.update_columns_ = std::span<const ruvia::borrowed_text>(updateColumns.data(), updates.size());
-        conflict.update_set_ = updates;
+        updates[count++] = Device::column_name<"updated_at">();
         auto builder = transaction.repository<Device>().insert_builder();
-        builder.insert_from(columns, values.query()).on_conflict(conflict);
+        builder.insert_from(columns, values.query()).on_conflict(ruvia::db_do_update{
+            ruvia::db_conflict_columns(conflictKeys),
+            { .update_columns_ = std::span<const ruvia::borrowed_text>(updates.data(), count) },
+        });
         (void)co_await builder.execute();
     }
     if (changes.contains(device::DeviceChange::Catalog)) {
@@ -203,18 +192,13 @@ ruvia::task<bool> applyStream(ruvia::db_transaction& transaction, const media::S
     auto upsertBuilder = transaction.repository<Stream>().insert_builder();
     ruvia::db_values_builder upsertValues(upsertColumns);
     upsertValues.row({ ruvia::db_expr::value(stream.app), ruvia::db_expr::value(stream.stream), ruvia::db_expr::value(stream.schema), ruvia::db_expr::value(stream.online), ruvia::db_expr::value(stream.readerCount), ruvia::db_expr::now() });
-    ruvia::db_conflict_options conflict;
-
     const std::array<ruvia::borrowed_text, 3> conflictKeys{ { "app", "stream", "schema" } };
-    conflict.conflict_target_ = conflictKeys;
-
-    const std::array<ruvia::db_assignment, 3> updates{ { Stream::column<"online">().set_excluded(), Stream::column<"reader_count">().set_excluded(), Stream::column<"updated_at">().set_now() } };
     const std::array<ruvia::borrowed_text, 3> updatedColumns{ { "online", "reader_count", "updated_at" } };
-    conflict.update_columns_ = updatedColumns;
-    conflict.update_set_ = updates;
-
-    conflict.update_where_ = (ruvia::db_tuple({ Stream::column<"online">("gb28181_stream").to_expr(), Stream::column<"reader_count">("gb28181_stream").to_expr() })).is_distinct_from(ruvia::db_tuple({ Stream::column<"online">().excluded(), Stream::column<"reader_count">().excluded() }));
-    upsertBuilder.insert_from(upsertColumns, upsertValues.query()).on_conflict(conflict);
+    const auto changed = ruvia::db_tuple({ Stream::column<"online">("gb28181_stream").to_expr(), Stream::column<"reader_count">("gb28181_stream").to_expr() }).is_distinct_from(ruvia::db_tuple({ Stream::column<"online">().excluded(), Stream::column<"reader_count">().excluded() }));
+    upsertBuilder.insert_from(upsertColumns, upsertValues.query()).on_conflict(ruvia::db_do_update{
+        ruvia::db_conflict_columns(conflictKeys),
+        { .update_columns_ = updatedColumns, .update_where_ = changed },
+    });
     co_return (co_await upsertBuilder.execute()).affected_rows() != 0;
 }
 

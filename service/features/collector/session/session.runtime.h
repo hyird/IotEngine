@@ -5,6 +5,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -31,11 +32,13 @@
 
 namespace service::collector {
 
+class SnapshotStore;
+
 // 每个 Worker 独占一套协议会话及动作分派。网络回调立即更新可路由状态，
 // 协议侧则按入队次序推进；配置刷新一次性切换全部相关代次。
 class SessionRuntime final {
   public:
-    SessionRuntime(ruvia::redis_executor redis, telemetry::Buffer& buffer, common::UuidV7State& uuidState, const common::WorkerIdentity& identity, Directory& directory, Commands& commands, ruvia::worker_ref worker, DeadlineScheduler& scheduler, TcpTransport& tcp);
+    SessionRuntime(ruvia::redis_executor redis, telemetry::Buffer& buffer, common::UuidV7State& uuidState, const common::WorkerIdentity& identity, Directory& directory, Commands& commands, const SnapshotStore& snapshots, ruvia::worker_ref worker, DeadlineScheduler& scheduler, TcpTransport& tcp);
     SessionRuntime(const SessionRuntime&) = delete;
     SessionRuntime& operator=(const SessionRuntime&) = delete;
 
@@ -69,6 +72,7 @@ class SessionRuntime final {
 
     static ProtocolSessionFactoryRegistry protocols();
     ruvia::task<void> refreshClient(std::string connectionId);
+    [[nodiscard]] bool canSend(const message::ProtocolTask& task, std::string_view connectionId, std::uint64_t epoch) const;
     ruvia::task<void> dispatchTarget(message::ProtocolTask& task, bool high, std::string connectionId);
     ruvia::task<void> consumeConnectionEvent(IngressQueue::ConnectionEvent event);
     ruvia::task<void> consumeIngress(IngressPacket packet);
@@ -88,6 +92,7 @@ class SessionRuntime final {
     ruvia::redis_executor redis_;
     common::UuidV7State& uuidState_;
     const common::WorkerIdentity& identity_;
+    const SnapshotStore& snapshots_;
     ruvia::worker_ref worker_;
     ruvia::task_group lanes_;
     TcpTransport& tcp_;
@@ -105,6 +110,8 @@ class SessionRuntime final {
     IngressQueue ingress_;
     SessionDeadlines deadlines_;
     std::map<std::string, EgressLogContext, std::less<>> debugPendingSends_;
+    // MQTT 允许多个命令并行。调试关闭后仍要收尾先前记录的命令，未记录的命令不访问调试存储。
+    std::set<std::string, std::less<>> debugCommands_;
     // 运行中关闭调试仍须终结已经记录的轮次。每连接、每设备至多一个。
     std::map<std::string, std::map<std::string, std::string, std::less<>>, std::less<>> debugPolls_;
     bool stopping_ = false;

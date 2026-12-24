@@ -92,7 +92,7 @@ struct Directory::State {
     std::uint64_t revision{};
 };
 
-Directory::Directory(std::size_t count) : state_(std::make_shared<State>(count)) {}
+Directory::Directory(std::size_t count) : targets(count), state_(std::make_shared<State>(count)) {}
 
 common::CollectorPort Directory::port() const {
     return {
@@ -163,6 +163,12 @@ void Directory::unregisterWorker(std::size_t index) {
         }
         notify_(topic::kLink, message::live::joinIds(links));
     }
+}
+
+bool Directory::owns(std::string_view deviceId, std::size_t index, std::string_view connectionId, std::uint64_t epoch) const {
+    std::shared_lock lock(state_->mutex);
+    const auto* route = state_->lookup(deviceId);
+    return route && route->workerIndex == index && route->connectionId == connectionId && route->sessionEpoch == epoch;
 }
 
 bool Directory::bind(const std::string& deviceId, std::size_t index, const std::string& connectionId, std::uint64_t epoch) {

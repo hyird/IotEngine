@@ -78,8 +78,8 @@ ruvia::task<LogsDto> LogService::logSnapshot(service::middleware::RequestContext
 
 ruvia::task<void> LogService::capture(service::middleware::RequestContext& c, std::string_view nodeId) {
     co_await EdgeAccessService::requireNodeAccess(c, nodeId, "read");
-    co_await EdgeAccessService::requireNodeCapability(c, nodeId, "logs", "节点日志");
     const auto session = co_await redis(c).get(service::message::edge::sessionKey(nodeId));
+    co_await EdgeAccessService::requireNodeCapability(c, nodeId, "logs", "节点日志");
     if (!session) {
         service::common::fail(17019, "节点当前离线", 409);
     }
@@ -92,7 +92,7 @@ ruvia::task<void> LogService::capture(service::middleware::RequestContext& c, st
     }
     request.set_request_id(EdgeOperationService::binary(bytes, sizeof(bytes)));
     request.set_limit(static_cast<std::uint32_t>(kDefaultLogsLimit));
-    const auto payload = co_await EdgeOperationService::requestNodeResult(c, nodeId, service::message::edge::NodeOperation::RequestLogs, request, service::message::edge::logResultKey(c.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, requestId));
+    const auto payload = co_await EdgeOperationService::requestNodeResult(c, nodeId, *session, service::message::edge::NodeOperation::RequestLogs, request, service::message::edge::logResultKey(c.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, requestId));
     if (!payload) {
         service::common::fail(17027, "节点日志请求超时", 504);
     }
@@ -107,8 +107,8 @@ ruvia::task<void> LogService::capture(service::middleware::RequestContext& c, st
 
 ruvia::task<void> LogService::setLogLevel(service::middleware::RequestContext& c, std::string_view nodeId, const LogLevelBody& body) {
     co_await EdgeAccessService::requireNodeAccess(c, nodeId, "control");
-    co_await EdgeAccessService::requireNodeCapability(c, nodeId, "logs", "节点日志");
     const auto session = co_await redis(c).get(service::message::edge::sessionKey(nodeId));
+    co_await EdgeAccessService::requireNodeCapability(c, nodeId, "logs", "节点日志");
     if (!session) {
         service::common::fail(17019, "节点当前离线", 409);
     }
@@ -129,7 +129,7 @@ ruvia::task<void> LogService::setLogLevel(service::middleware::RequestContext& c
     }
     request.set_request_id(EdgeOperationService::binary(bytes, sizeof(bytes)));
     request.set_level(level);
-    const auto payload = co_await EdgeOperationService::requestNodeResult(c, nodeId, service::message::edge::NodeOperation::SetLogLevel, request, service::message::edge::logLevelResultKey(c.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, requestId));
+    const auto payload = co_await EdgeOperationService::requestNodeResult(c, nodeId, *session, service::message::edge::NodeOperation::SetLogLevel, request, service::message::edge::logLevelResultKey(c.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, requestId));
     if (!payload) {
         service::common::fail(17027, "节点日志等级请求超时", 504);
     }

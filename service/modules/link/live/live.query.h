@@ -17,7 +17,7 @@ namespace service::link {
 
 class LinkLiveQuery final {
   public:
-    static ruvia::task<void> serve(service::middleware::RequestContext& request, const LinkListQuery& query, const LinkEventsQuery& eventsQuery);
+    static ruvia::task<void> serve(ruvia::stream_context& c, const LinkListQuery& query, const LinkEventsQuery& eventsQuery);
     static ruvia::task<void> updateScope(service::middleware::RequestContext& request, std::string_view sessionId, const LinkEventsScopeBody& body);
 
   private:

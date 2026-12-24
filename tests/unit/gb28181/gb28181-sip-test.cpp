@@ -6,6 +6,7 @@
 #include <condition_variable>
 #include <deque>
 #include <functional>
+#include <future>
 #include <iomanip>
 #include <iostream>
 #include <memory>
@@ -291,9 +292,15 @@ std::string exchangeUdp(asio::ip::udp::socket& client, const asio::ip::udp::endp
 void verifySipRegistrationGeneration(
     const SipConfig& sip,
     DeviceRegistry& devices,
+    const ruvia::event_loop_ref& loop,
     asio::io_context& clientContext
 ) {
     constexpr std::string_view deviceId{ "34020000001320000009" };
+    const auto snapshot = [&] {
+        return onSipWorker(loop, [&] {
+            return devices.findRouteSnapshot(std::string(deviceId));
+        });
+    };
     const asio::ip::udp::endpoint endpoint(
         asio::ip::address_v4::loopback(),
         sip.port
@@ -323,7 +330,7 @@ void verifySipRegistrationGeneration(
         firstRegistration.starts_with("SIP/2.0 200 OK"),
         "same-peer REGISTER generation registration was rejected"
     );
-    const auto first = devices.findDevice(std::string(deviceId));
+    const auto first = snapshot();
     require(first.has_value(), "same-peer REGISTER did not create a device");
 
     const auto samePeerRegistration = exchangeUdp(
@@ -335,7 +342,7 @@ void verifySipRegistrationGeneration(
         samePeerRegistration.starts_with("SIP/2.0 200 OK"),
         "same-peer REGISTER renewal was rejected"
     );
-    const auto samePeer = devices.findDevice(std::string(deviceId));
+    const auto samePeer = snapshot();
     require(
         samePeer.has_value() &&
             samePeer->sessionGeneration == first->sessionGeneration,
@@ -368,7 +375,7 @@ void verifySipRegistrationGeneration(
         replacementRegistration.starts_with("SIP/2.0 200 OK"),
         "different-peer REGISTER generation registration was rejected"
     );
-    const auto replacement = devices.findDevice(std::string(deviceId));
+    const auto replacement = snapshot();
     require(
         replacement.has_value() &&
             replacement->sessionGeneration != samePeer->sessionGeneration &&
@@ -380,14 +387,14 @@ void verifySipRegistrationGeneration(
     auto renewal = sipRegister(replacementPort, 42, replacementNonce, deviceId, {}, "00000002");
     renewal.replace(renewal.find("Expires: 60"), 11, "Expires: +0");
     require(exchangeUdp(replacementClient, endpoint, renewal).starts_with("SIP/2.0 200 OK"), "REGISTER with an invalid lifetime was rejected instead of using the default");
-    const auto renewed = devices.findDevice(std::string(deviceId));
+    const auto renewed = snapshot();
     require(renewed && renewed->online, "non-decimal Expires unregistered the device");
 
     auto unregister = sipRegister(replacementPort, 43, replacementNonce, deviceId, {}, "00000003");
     unregister.erase(unregister.find("Expires: 60\r\n"), 13);
     unregister.insert(unregister.find("\r\nCall-ID:"), ";EXPIRES=0;other=1");
     require(exchangeUdp(replacementClient, endpoint, unregister).starts_with("SIP/2.0 200 OK"), "REGISTER with a Contact expiry was rejected");
-    const auto offline = devices.findDevice(std::string(deviceId));
+    const auto offline = snapshot();
     require(offline && !offline->online, "zero Contact expiry did not unregister the device");
 }
 
@@ -789,6 +796,173 @@ bool socketClosesWithin(asio::ip::tcp::socket& socket, std::chrono::milliseconds
     return false;
 }
 
+ruvia::task<bool> issueControl(SipServer& server, const std::string& device, std::uint64_t generation, bool cancelQueued = false, bool oversized = false) {
+    ruvia::stop_source cancel;
+    SipServer::Control control{ generation, std::chrono::steady_clock::now() + std::chrono::seconds(3), cancel.token() };
+    if (cancelQueued) {
+        // Both requests run in one turn, so the TCP writer cannot retire
+        // the first frame until the second one has already been cancelled.
+        require(server.queryCatalog(device), "TCP lead frame was not admitted");
+    }
+    const auto channel = oversized ? std::string(70000, 'x') : device;
+    require(server.sendPtzControl(device, channel, "left", 60, &control) && control.written, "control did not return a write receipt");
+    if (cancelQueued) {
+        cancel.request_stop();
+    }
+    auto write = co_await control.written->wait({ .timeout_ = ruvia::operation_timeout(control.deadline) });
+    require(write.has_value(), "SIP write did not settle");
+    co_return std::move(write).take_value();
+}
+
+void verifyMixedTransportOwnership(service::common::UuidV7State& uuidState, SipConfig sip, const MediaConfig& media, const std::shared_ptr<ZlmSdk>& zlm, const ruvia::event_loop_ref& loop, asio::io_context& io) {
+    const std::string moved = "34020000001320000071";
+    const std::string datagram = "34020000001320000072";
+    const auto host = asio::ip::address_v4::loopback();
+    sip.transport = "both";
+    sip.port = reserveLocalPort();
+    DeviceRegistry devices;
+    auto server = std::make_shared<SipServer>(uuidState, sip, media, devices, zlm, loop);
+    server->start();
+    try {
+        const asio::ip::udp::endpoint endpoint(host, sip.port);
+        const auto port = reserveLocalPort();
+        asio::ip::udp::socket udp(io, { host, port });
+        udp.non_blocking(true);
+        asio::ip::tcp::socket tcp(io, { host, port });
+        tcp.connect({ host, sip.port });
+        tcp.non_blocking(true);
+        // A scheduled Catalog can share a read with a response or a PTZ.
+        // Split the byte stream into complete SIP messages before matching.
+        std::string pending;
+        const auto readFrame = [&](auto& buffer, std::error_code& error) -> std::size_t {
+            for (;;) {
+                const auto end = pending.find("\r\n\r\n");
+                if (end != std::string::npos) {
+                    const auto length = SipMessage::tcpBodyLength(std::string_view(pending).substr(0, end));
+                    require(length.has_value(), "TCP response had an invalid length");
+                    const auto size = end + 4 + *length;
+                    require(size <= buffer.size(), "test TCP frame exceeded its buffer");
+                    if (pending.size() >= size) {
+                        pending.copy(buffer.data(), size);
+                        pending.erase(0, size);
+                        return size;
+                    }
+                }
+                const auto bytes = tcp.read_some(asio::buffer(buffer), error);
+                if (error) {
+                    return 0;
+                }
+                pending.append(buffer.data(), bytes);
+            }
+        };
+        const auto tcpExchange = [&](std::string packet) {
+            packet.replace(packet.find("SIP/2.0/UDP"), 11, "SIP/2.0/TCP");
+            asio::write(tcp, asio::buffer(packet));
+            const auto response = receiveSipMatching(readFrame, [](const SipMessage& message) {
+                return message.statusCode != 0;
+            },
+                                                     std::chrono::seconds(3));
+            require(response.has_value(), "mixed transport TCP request had no response");
+            return response->statusCode;
+        };
+        const auto udpExchange = [&](const std::string& packet) {
+            udp.send_to(asio::buffer(packet), endpoint);
+            asio::ip::udp::endpoint remote;
+            const auto message = receiveSipMatching(
+                [&](auto& buffer, std::error_code& error) {
+                    return udp.receive_from(asio::buffer(buffer), remote, 0, error);
+                },
+                [](const SipMessage& response) {
+                    return response.statusCode != 0;
+                },
+                std::chrono::seconds(3)
+            );
+            require(message.has_value(), "mixed transport UDP request had no response");
+            return *message;
+        };
+        const auto challenge = udpExchange(sipRegister(port, 1, {}, moved));
+        const auto nonce = challengeNonce(challenge.header("WWW-Authenticate"));
+        require(challenge.statusCode == 401 && !nonce.empty(), "mixed transport REGISTER had no challenge");
+        require(udpExchange(sipRegister(port, 2, nonce, moved)).statusCode == 200, "UDP REGISTER failed");
+        require(udpExchange(sipRegister(port, 3, nonce, datagram)).statusCode == 200, "second UDP REGISTER failed");
+        require(tcpExchange(sipKeepalive(port, moved)) == 403, "TCP Keepalive impersonated a UDP registration");
+        require(tcpExchange(catalogMessage("2", moved)) == 403, "TCP Catalog impersonated a UDP registration");
+        require(tcpExchange(sipRegister(port, 4, nonce, moved, {}, "00000002", "test-cnonce", 0)) == 403, "TCP unregistered a UDP device");
+        const auto oldGeneration = onSipWorker(loop, [&] {
+            return devices.findRouteSnapshot(moved)->sessionGeneration;
+        });
+        require(loop.submit(issueControl(*server, moved, oldGeneration)).take_value().take_value(), "UDP write was not confirmed");
+        asio::ip::udp::endpoint remote;
+        const auto ptz = receiveSipMatching(
+            [&](auto& buffer, std::error_code& error) {
+                return udp.receive_from(asio::buffer(buffer), remote, 0, error);
+            },
+            [](const SipMessage& packet) {
+                return !xmlValue(packet.body, "PTZCmd").empty();
+            },
+            std::chrono::seconds(3)
+        );
+        require(ptz && ptz->header("Via").starts_with("SIP/2.0/UDP"), "TCP socket captured a UDP command to the same IP and port");
+        require(!loop.submit(issueControl(*server, moved, oldGeneration, false, true)).take_value().take_value(), "failed UDP write was reported as sent");
+
+        const auto held = std::make_shared<std::promise<std::function<void(bool)>>>();
+        auto receipt = held->get_future();
+        server->setAcknowledgementHandler([held](auto completion) {
+            held->set_value(std::move(completion));
+        });
+        udp.send_to(asio::buffer(sipKeepalive(port, moved, 5, "delayed-udp")), endpoint);
+        require(receipt.wait_for(std::chrono::seconds(3)) == std::future_status::ready, "UDP receipt was not held");
+        server->setAcknowledgementHandler({});
+        require(tcpExchange(sipRegister(port, 6, nonce, moved, {}, "00000003")) == 200, "TCP could not replace UDP on the same endpoint");
+        receipt.get()(true);
+        const auto late = receiveSipMatching(
+            [&](auto& buffer, std::error_code& error) {
+                return udp.receive_from(asio::buffer(buffer), remote, 0, error);
+            },
+            [](const SipMessage& packet) {
+                return packet.header("Call-ID") == "delayed-udp";
+            },
+            std::chrono::seconds(3)
+        );
+        require(late && late->statusCode == 503, "late commit confirmed a displaced UDP registration");
+        require(udpExchange(sipKeepalive(port, moved)).statusCode == 403, "UDP Keepalive impersonated a TCP registration");
+        const auto current = onSipWorker(loop, [&] {
+            server->invalidateDevice(moved, oldGeneration);
+            const auto route = devices.findRouteSnapshot(moved);
+            require(route && route->online && route->sessionGeneration != oldGeneration, "stale invalidation removed a replacement on another transport");
+            SipServer::Control stale{ oldGeneration, std::chrono::steady_clock::time_point::max(), {} };
+            SipServer::Control expired{ route->sessionGeneration, std::chrono::steady_clock::time_point::min(), {} };
+            require(!server->sendPtzControl(moved, moved, "left", 1, &stale), "stale PTZ reached the new connection");
+            require(!server->sendPtzPreciseControl(moved, moved, 1, 2, 3, &expired), "expired PTZ was admitted");
+            return route->sessionGeneration;
+        });
+        require(loop.submit(issueControl(*server, moved, current)).take_value().take_value(), "replacement TCP connection rejected its own control");
+        const auto tcpControl = receiveSipMatching(
+            readFrame,
+            [](const SipMessage& packet) {
+                return !xmlValue(packet.body, "PTZCmd").empty();
+            },
+            std::chrono::seconds(3)
+        );
+        require(tcpControl && tcpControl->header("Via").starts_with("SIP/2.0/TCP"), "replacement command reached the wrong transport");
+        require(!loop.submit(issueControl(*server, moved, current, true)).take_value().take_value(), "cancelled TCP queue entry was reported as written");
+        asio::write(tcp, asio::buffer(sipOptions(port, "TCP")));
+        const auto fence = receiveSipMatching(readFrame, [](const SipMessage& packet) {
+            return packet.statusCode != 0 || !xmlValue(packet.body, "PTZCmd").empty();
+        },
+                                              std::chrono::seconds(3));
+        require(fence && fence->statusCode == 405, "cancelled TCP command reached the wire before the next OPTIONS response");
+        onSipWorker(loop, [&] {
+            server->invalidateDevice(moved, current);
+        });
+        require(udpExchange(sipKeepalive(port, datagram)).statusCode == 200, "closing TCP disconnected an unrelated UDP registration on the same endpoint");
+    } catch (...) {
+        server->stop();
+        throw;
+    }
+    server->stop();
+}
+
 std::string inviteOkWithCSeqMethod(const SipMessage& invite, std::string_view cseqMethod) {
     const auto inviteCSeq = invite.header("CSeq");
     const auto space = inviteCSeq.find(' ');
@@ -1182,6 +1356,12 @@ int main() {
         const auto changedPeerGeneration =
             generationRegistry.findDevice("generation-device");
         require(changedPeerGeneration.has_value() && changedPeerGeneration->sessionGeneration != samePeerGeneration->sessionGeneration, "GB28181 different-peer REGISTER did not change the session generation");
+        generationRegistry.upsertRegistration("generation-device", "127.0.0.1:5061", { .tcpConnectionId = 1 });
+        const auto firstTcp = generationRegistry.findRouteSnapshot("generation-device");
+        require(firstTcp && firstTcp->sessionGeneration != changedPeerGeneration->sessionGeneration, "UDP to TCP handoff retained the UDP generation");
+        generationRegistry.upsertRegistration("generation-device", "127.0.0.1:5061", { .tcpConnectionId = 2 });
+        const auto nextTcp = generationRegistry.findRouteSnapshot("generation-device");
+        require(nextTcp && nextTcp->sessionGeneration != firstTcp->sessionGeneration && generationRegistry.onlineDeviceIds(1).empty(), "reused TCP address retained the previous connection identity");
 
         pool.start();
         auto loop = pool.loop(0);
@@ -1272,7 +1452,7 @@ int main() {
             });
         require(registerResponse.starts_with("SIP/2.0 200 OK"), "valid REGISTER digest was rejected");
 
-        verifySipRegistrationGeneration(sip, *devices, clientContext);
+        verifySipRegistrationGeneration(sip, *devices, loop, clientContext);
 
         udp.send_to(asio::buffer(authorizedRegister), serverUdp);
         const auto replayResponse =
@@ -1290,7 +1470,12 @@ int main() {
                 return udp.receive_from(asio::buffer(buffer), udpRemote, 0, error);
             });
         require(spoofedRegisterResponse.starts_with("SIP/2.0 403 Forbidden"), "REGISTER accepted a Digest username that did not match From");
-        require(!devices->findDevice(std::string(spoofedDevice)).has_value(), "REGISTER created a device from an unauthenticated From identity");
+        const auto registeredDevice = [&](std::string_view id) {
+            return onSipWorker(loop, [&] {
+                return devices->findDevice(std::string(id));
+            });
+        };
+        require(!registeredDevice(spoofedDevice), "REGISTER created a device from an unauthenticated From identity");
 
         asio::ip::udp::socket spoofUdp(clientContext, asio::ip::udp::endpoint(asio::ip::udp::v4(), 0));
         spoofUdp.non_blocking(true);
@@ -1308,7 +1493,7 @@ int main() {
                 std::chrono::seconds(3)
             );
         require(spoofKeepaliveAck.has_value(), "GB28181 spoofed Keepalive was not rejected");
-        const auto afterSpoofKeepalive = devices->findDevice("34020000001320000001");
+        const auto afterSpoofKeepalive = registeredDevice("34020000001320000001");
         require(afterSpoofKeepalive.has_value() && afterSpoofKeepalive->remoteAddress == "127.0.0.1:" + std::to_string(udp.local_endpoint().port()), "GB28181 Keepalive from an unexpected remote hijacked registration");
 
         const auto keepalive = sipKeepalive(udp.local_endpoint().port());
@@ -1331,7 +1516,7 @@ int main() {
                 std::chrono::seconds(3)
             );
         require(badCatalogAck.has_value(), "GB28181 malformed Catalog was not acknowledged");
-        auto afterBadCatalog = devices->findDevice("34020000001320000001");
+        auto afterBadCatalog = registeredDevice("34020000001320000001");
         require(afterBadCatalog.has_value() && afterBadCatalog->channels.size() == 1 && afterBadCatalog->channels.front().ptzType == -1, "GB28181 Catalog accepted a non-decimal PTZType");
 
         udp.send_to(asio::buffer(catalogMessage("2")), serverUdp);
@@ -1346,7 +1531,7 @@ int main() {
                 std::chrono::seconds(3)
             );
         require(goodCatalogAck.has_value(), "GB28181 valid Catalog was not acknowledged");
-        auto afterGoodCatalog = devices->findDevice("34020000001320000001");
+        auto afterGoodCatalog = registeredDevice("34020000001320000001");
         require(afterGoodCatalog.has_value() && afterGoodCatalog->channels.size() == 1 && afterGoodCatalog->channels.front().ptzType == 2, "GB28181 valid Catalog PTZType was not stored");
 
         verifyAcknowledgementBarrier(server, sip.port, udp);
@@ -1572,11 +1757,10 @@ int main() {
                     "GB28181 shared preview viewer count did not follow 1-2-1-0");
         }
 
-        devices->upsertRegistration(
-            "bad-port-device",
-            "127.0.0.1:" + std::to_string(udp.local_endpoint().port()) + "x"
-        );
-        require(!server->queryCatalog("bad-port-device"), "GB28181 accepted a remote address with a non-decimal port");
+        onSipWorker(loop, [&] {
+            devices->upsertRegistration("bad-port-device", "127.0.0.1:" + std::to_string(udp.local_endpoint().port()) + "x");
+            require(!server->queryCatalog("bad-port-device"), "GB28181 accepted a remote address with a non-decimal port");
+        });
 
         {
             DeviceRegistry ipv6Devices;
@@ -1601,11 +1785,10 @@ int main() {
             );
             ipv6Client.non_blocking(true);
             asio::ip::udp::endpoint ipv6Remote;
-            ipv6Devices.upsertRegistration(
-                "ipv6-device",
-                "[::1]:" + std::to_string(ipv6Client.local_endpoint().port())
-            );
-            require(ipv6Server->queryCatalog("ipv6-device"), "GB28181 IPv6 UDP route was not resolved");
+            onSipWorker(loop, [&] {
+                ipv6Devices.upsertRegistration("ipv6-device", "[::1]:" + std::to_string(ipv6Client.local_endpoint().port()));
+                require(ipv6Server->queryCatalog("ipv6-device"), "GB28181 IPv6 UDP route was not resolved");
+            });
             const auto ipv6Packet = receiveUntil(
                 [&ipv6Client, &ipv6Remote](auto& buffer, std::error_code& error) {
                     return ipv6Client.receive_from(asio::buffer(buffer), ipv6Remote, 0, error);
@@ -1623,6 +1806,7 @@ int main() {
         server->stop();
         server.reset();
         verifySipDeadlines(uuidState, sip, media, zlm, loop, clientContext);
+        verifyMixedTransportOwnership(uuidState, sip, media, zlm, loop, clientContext);
 
         // Verify XML escaping on outgoing Catalog/PTZ requests.
         {
@@ -1633,8 +1817,10 @@ int main() {
             escapeServer->start();
 
             const std::string specialDevice = "3402&\"'device";
-            escapeDevices.upsertRegistration(specialDevice, "127.0.0.1:" + std::to_string(udp.local_endpoint().port()));
-            require(escapeServer->queryCatalog(specialDevice), "GB28181 queryCatalog failed for special-char device");
+            onSipWorker(loop, [&] {
+                escapeDevices.upsertRegistration(specialDevice, "127.0.0.1:" + std::to_string(udp.local_endpoint().port()));
+                require(escapeServer->queryCatalog(specialDevice), "GB28181 queryCatalog failed for special-char device");
+            });
             const auto escapedCatalog = receiveSipMatching(
                 [&udp, &udpRemote](auto& buffer, std::error_code& error) {
                     return udp.receive_from(asio::buffer(buffer), udpRemote, 0, error);
@@ -1648,8 +1834,10 @@ int main() {
             require(xmlValue(escapedCatalog->body, "DeviceID") == "3402&amp;&quot;&apos;device", "GB28181 outgoing Catalog XML did not escape DeviceID");
 
             const std::string normalDevice = "34020000001320000099";
-            escapeDevices.upsertRegistration(normalDevice, "127.0.0.1:" + std::to_string(udp.local_endpoint().port()));
-            require(escapeServer->sendPtzControl(normalDevice, "3402<ch>&\"'", "left", 60), "GB28181 sendPtzControl failed for special-char channel");
+            onSipWorker(loop, [&] {
+                escapeDevices.upsertRegistration(normalDevice, "127.0.0.1:" + std::to_string(udp.local_endpoint().port()));
+                require(escapeServer->sendPtzControl(normalDevice, "3402<ch>&\"'", "left", 60), "GB28181 sendPtzControl failed for special-char channel");
+            });
             const auto escapedPtz = receiveSipMatching(
                 [&udp, &udpRemote](auto& buffer, std::error_code& error) {
                     return udp.receive_from(asio::buffer(buffer), udpRemote, 0, error);
@@ -1672,8 +1860,8 @@ int main() {
             longLeaseSip.viewerLeaseTimeoutSeconds = 10;
             auto sharedServer = std::make_shared<SipServer>(uuidState, longLeaseSip, media, sharedDevices, zlm, loop);
             sharedServer->start();
-            sharedDevices.upsertRegistration("34020000001320000002", "127.0.0.1:" + std::to_string(udp.local_endpoint().port()));
             const auto viewer1 = onSipWorker(loop, [&] {
+                sharedDevices.upsertRegistration("34020000001320000002", "127.0.0.1:" + std::to_string(udp.local_endpoint().port()));
                 return sharedServer->startPreview("34020000001320000002", "34020000001320000002");
             });
             require(viewer1.has_value(), "GB28181 first shared viewer failed to start");

@@ -287,7 +287,7 @@ std::vector<LiveChannel> DeviceLiveQuery::channels(std::string_view debugDeviceI
     return channels;
 }
 
-ruvia::task<void> DeviceLiveQuery::serve(ruvia::context& c, const DeviceEventsQuery& events) & {
+ruvia::task<void> DeviceLiveQuery::serve(ruvia::stream_context& c, const DeviceEventsQuery& events) & {
     auto userId = service::middleware::requireAuth(c).userId;
     subscription_ = common::requirePort<common::TelemetryPort>(c, "Telemetry port is not registered").subscribe(c);
     std::optional<DevicePageDataDto> firstPage;
@@ -320,7 +320,7 @@ ruvia::task<void> DeviceLiveQuery::serve(ruvia::context& c, const DeviceEventsQu
     );
 }
 
-ruvia::task<void> ModbusDeviceLiveQuery::serve(ruvia::context& c, const ModbusDevicesQuery& query) {
+ruvia::task<void> ModbusDeviceLiveQuery::serve(ruvia::stream_context& c, const ModbusDevicesQuery& query) {
     const auto ids = validatedIds(query.get<"deviceIds">().view(), 128);
     LiveCollection visible;
     std::vector<LiveChannel> channels;
@@ -331,7 +331,7 @@ ruvia::task<void> ModbusDeviceLiveQuery::serve(ruvia::context& c, const ModbusDe
     });
 }
 
-ruvia::task<void> ModbusDeviceLiveQuery::serveCommands(ruvia::context& c, const service::command::ModbusCommandEventsQuery& query) {
+ruvia::task<void> ModbusDeviceLiveQuery::serveCommands(ruvia::stream_context& c, const service::command::ModbusCommandEventsQuery& query) {
     const service::middleware::EventStreamRequest live{ c };
     const auto scope = service::message::live::joinIds(validatedIds(query.get<"commandIds">().view(), 256));
     RequestContext preflight(c, service::middleware::requireAuth(c).userId);

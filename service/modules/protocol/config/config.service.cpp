@@ -16,6 +16,7 @@
 #include "service/common/http/http.h"
 #include "service/common/live/change.port.h"
 #include "service/common/types/uuid.h"
+#include "service/infra/database/commit.h"
 #include "service/infra/worker/uuid_v7.h"
 #include "service/modules/device/device.tables.entity.h"
 #include "service/modules/protocol/config/bindings.internal.h"
@@ -109,22 +110,25 @@ ruvia::task<void> ProtocolConfigService::update(service::middleware::RequestCont
 
     struct Update final {
         internal::BindingChanges bindings;
-        std::vector<std::string> events;
+        internal::Projection projection;
     };
 
-    const auto result = co_await db(c).in_transaction([&c, id, &body, &protocol](ruvia::db_transaction& transaction) -> ruvia::task<Update> {
+    const auto result = co_await infra::database::commitAndNotify(db(c), [&c, id, &body, &protocol](ruvia::db_transaction& transaction) -> ruvia::task<Update> {
         Update update;
         const auto locked = co_await internal::lockConfig(transaction, id);
         if (body.is_null<"config">()) {
             service::common::fail(16004, "config 必须是对象", 400);
         }
-        auto nodeIds = co_await internal::edgeNodeReferences(transaction, id);
         const auto& name = body.get<"name">();
         const auto& remark = body.get<"remark">();
         const auto& config = body.get<"config">();
         const auto& enabled = body.get<"enabled">();
+        internal::References references;
+        if (config || (enabled && *enabled != locked.get<"enabled">())) {
+            references = co_await internal::references(transaction, id);
+        }
         if (config) {
-            update.bindings = co_await internal::validateConfigChange(c, transaction, id, protocol, locked.get<"config">(), *config, nodeIds);
+            update.bindings = co_await internal::validateConfigChange(c, transaction, id, protocol, locked.get<"config">(), *config, references.nodes);
         }
         std::vector<ruvia::db_assignment> changes{ entities::ProtocolConfigEntity::column<"updated_at">().set_now() };
         if (name) {
@@ -140,16 +144,19 @@ ruvia::task<void> ProtocolConfigService::update(service::middleware::RequestCont
         if (body.is_present<"remark">()) {
             changes.push_back(entities::ProtocolConfigEntity::column<"remark">().set(remark && !remark->view().empty() ? ruvia::db_expr::value(remark->view()) : ruvia::db_expr::null()));
         }
-        update.events = co_await internal::stageUpdate(c, transaction, id, changes, std::move(nodeIds));
+        update.projection = co_await internal::stageUpdate(c, transaction, id, changes, std::move(references));
         co_return update;
-    });
-    if (!result.bindings.devices.empty()) {
-        common::changed(c, message::live::topic::kDevice, message::live::joinIds(result.bindings.devices));
-    }
-    if (result.bindings.ioNodes) {
-        common::changed(c, message::live::topic::kEdgeIo, *result.bindings.ioNodes);
-    }
-    co_await internal::publishUpdate(c, id, result.events);
+    },
+                                                                  [&](const Update& update) {
+                                                                      update.projection.notify(c, id);
+                                                                      if (!update.bindings.devices.empty()) {
+                                                                          common::changed(c, message::live::topic::kDevice, message::live::joinIds(update.bindings.devices));
+                                                                      }
+                                                                      if (update.bindings.ioNodes) {
+                                                                          common::changed(c, message::live::topic::kEdgeIo, *update.bindings.ioNodes);
+                                                                      }
+                                                                  });
+    co_await result.projection.deliver(c, id);
 }
 
 ruvia::task<void> ProtocolConfigService::remove(service::middleware::RequestContext& c, std::string_view id) {

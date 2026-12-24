@@ -25,6 +25,7 @@
 #include "service/features/gb28181/media/media.transport.h"
 #include "service/features/gb28181/sip/sip.protocol.h"
 #include "service/features/gb28181/sip/sip.types.h"
+#include "service/infra/worker/completion.h"
 #include "service/infra/worker/uuid_v7.h"
 
 #ifdef GetMessage
@@ -38,7 +39,9 @@ class SipServer : public std::enable_shared_from_this<SipServer> {
     using ViewerCountObserver =
         std::function<void(const std::string& streamId, unsigned int viewerCount)>;
 
-    SipServer(service::common::UuidV7State& uuidState, SipConfig sipConfig, MediaConfig mediaConfig, device::DeviceRegistry& deviceRegistry, std::shared_ptr<media::ZlmSdk> zlmSdk, ruvia::event_loop_ref ioLoop, ViewerCountObserver viewerCountObserver = {}, media::ZlmSdk::OwnerIndex owner = media::ZlmSdk::kUnassignedOwner, std::shared_ptr<DigestReplay> replay = std::make_shared<DigestReplay>(), std::function<bool()> admit = {});
+    using OwnsRegistration = std::function<bool(const std::string&, std::uint64_t)>;
+
+    SipServer(service::common::UuidV7State& uuidState, SipConfig sipConfig, MediaConfig mediaConfig, device::DeviceRegistry& deviceRegistry, std::shared_ptr<media::ZlmSdk> zlmSdk, ruvia::event_loop_ref ioLoop, ViewerCountObserver viewerCountObserver = {}, media::ZlmSdk::OwnerIndex owner = media::ZlmSdk::kUnassignedOwner, std::shared_ptr<DigestReplay> replay = std::make_shared<DigestReplay>(), std::function<bool()> admit = {}, OwnsRegistration owns = {});
     ~SipServer();
 
     void start();
@@ -70,11 +73,20 @@ class SipServer : public std::enable_shared_from_this<SipServer> {
     // invalidate the exact registration they displaced.
     void invalidateDevice(const std::string& deviceId, std::uint64_t generation);
 
-    bool queryCatalog(const std::string& deviceId);
-    bool sendPtzControl(const std::string& deviceId, const std::string& channelId, const std::string& action, uint8_t speed);
-    bool sendPtzPreciseControl(const std::string& deviceId, const std::string& channelId, double pan, double tilt, double zoom);
-    std::optional<SipPreviewStartResult> startPreview(const std::string& deviceId, const std::string& channelId);
-    std::optional<SipPreviewStopResult> stopPreview(const std::string& sessionId);
+    // One command can issue at most one physical request. The caller waits
+    // for its local socket write, not just admission into the TCP queue.
+    struct Control {
+        std::uint64_t generation;
+        std::chrono::steady_clock::time_point deadline;
+        ruvia::stop_token stop;
+        std::optional<infra::WorkerCompletionReceiver<bool>> written{};
+    };
+
+    bool queryCatalog(const std::string& deviceId, Control* control = nullptr);
+    bool sendPtzControl(const std::string& deviceId, const std::string& channelId, const std::string& action, uint8_t speed, Control* control = nullptr);
+    bool sendPtzPreciseControl(const std::string& deviceId, const std::string& channelId, double pan, double tilt, double zoom, Control* control = nullptr);
+    std::optional<SipPreviewStartResult> startPreview(const std::string& deviceId, const std::string& channelId, Control* control = nullptr);
+    std::optional<SipPreviewStopResult> stopPreview(const std::string& sessionId, Control* control = nullptr);
     bool renewPreview(const std::string& sessionId);
     std::optional<SipPreviewStopResult> stopPreviewByStream(const std::string& streamId);
     void markStreamOnline(const std::string& streamId, bool online);
@@ -88,6 +100,16 @@ class SipServer : public std::enable_shared_from_this<SipServer> {
         explicit TcpConnection(asio::ip::tcp::socket value)
             : socket(std::move(value)) {}
 
+        struct Write {
+            std::string packet;
+            std::string device;
+            std::uint64_t generation;
+            std::chrono::steady_clock::time_point deadline;
+            ruvia::stop_token stop;
+            std::optional<infra::WorkerCompletionSender<bool>> receipt;
+        };
+
+        std::uint64_t id{};
         asio::ip::tcp::socket socket;
         std::string key;
         std::string address;
@@ -95,8 +117,7 @@ class SipServer : public std::enable_shared_from_this<SipServer> {
         ruvia::http_io_buffer pending;
         std::size_t headerScanOffset{ 0 };
         std::optional<std::size_t> packetSize;
-        std::deque<std::shared_ptr<std::string>> writes;
-        bool writeInProgress{ false };
+        std::deque<Write> writes;
     };
 
     using TcpConnectionPtr = std::shared_ptr<TcpConnection>;
@@ -174,11 +195,13 @@ class SipServer : public std::enable_shared_from_this<SipServer> {
     asio::ip::udp::endpoint udpRemote_;
     SipUnsupportedRequestGuard unsupportedRequestGuard_;
     std::atomic_uint cseq_{ 1 };
+    std::uint64_t nextTcpConnectionId_{ 1 };
     std::unordered_map<std::string, TcpConnectionPtr> tcpConnections_;
     std::map<std::string, PreviewSession> previewSessions_;
     std::map<std::string, std::string> previewViewers_;
     std::shared_ptr<DigestReplay> replay_;
     std::function<bool()> admit_;
+    OwnsRegistration owns_;
     std::map<Deadline, ruvia::worker_timer_registration, DeadlineLess> deadlines_;
 
     void startInLoop();
@@ -191,24 +214,25 @@ class SipServer : public std::enable_shared_from_this<SipServer> {
     void readTcp(const TcpConnectionPtr& connection);
     void removeTcpConnection(const TcpConnectionPtr& connection);
     void processTcpPending(const TcpConnectionPtr& connection);
-    void writeTcp(const TcpConnectionPtr& connection, std::shared_ptr<std::string> data);
-    void continueTcpWrite(const TcpConnectionPtr& connection);
+    [[nodiscard]] bool currentConnection(const TcpConnectionPtr& connection) const;
+    [[nodiscard]] bool registered(const std::string& deviceId, std::uint64_t generation) const;
+    [[nodiscard]] bool registeredRemoteMatches(const std::string& deviceId, const SipPeer& remote) const;
+    bool continueTcpWrite(const TcpConnectionPtr& connection);
     void handlePacket(std::string_view packet, const SipPeer& remote);
     void handleRegister(const SipMessage& message, const SipPeer& remote);
     void handleMessage(const SipMessage& message, const SipPeer& remote);
     void handleResponse(const SipMessage& message, const SipPeer& remote);
     void handleInviteOk(const SipMessage& message, const SipPeer& remote);
-    void sendResponse(const SipMessage& request, const SipPeer& remote, int statusCode, const std::string& reason, const std::string& extraHeaders = {});
-    void acknowledge(const SipMessage& request, const SipPeer& remote);
-    void sendRequest(const std::string& request, const SipPeer& remote);
-    std::optional<SipPeer> peerFromAddress(const std::string& remoteAddress) const;
+    void sendResponse(const SipMessage& request, const SipPeer& remote, int statusCode, const std::string& reason, const std::string& extraHeaders = {}, const std::string& deviceId = {}, std::uint64_t generation = 0);
+    void acknowledge(const SipMessage& request, const SipPeer& remote, const std::string& deviceId);
+    [[nodiscard]] bool sendRequest(std::string request, const SipPeer& remote, const std::string& deviceId, std::uint64_t generation, Control* control = nullptr);
+    std::optional<SipPeer> registeredPeer(const device::DeviceRouteSnapshot& route) const;
     void scheduleCatalogQuery(const std::string& deviceId);
     void scheduleDeadline(DeadlineKind kind, const std::string& key, std::chrono::milliseconds delay);
     void cancelDeadline(DeadlineKind kind, const std::string& key);
     void expireDeadline(const Deadline& deadline);
     void closeDeviceSessions(const std::string& deviceId);
     void invalidateDeviceInLoop(const std::string& deviceId, std::string reason, bool closeTransport);
-    void closeDeviceTransport(const std::string& deviceId, const std::string& remoteAddress);
 
     std::function<void(std::function<void(bool)>)> acknowledgementHandler_;
     std::function<void(const std::string& sessionId, std::uint64_t)> previewClosedHandler_;

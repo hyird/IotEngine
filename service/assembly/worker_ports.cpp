@@ -88,6 +88,12 @@ void installWorkerState(ruvia::application& app, const config::ProcessConfig& pr
             };
         })
         .use_worker_state<common::ChangePort>()
+        .use_worker_state<std::shared_ptr<live::session::Directory>>([directory = std::make_shared<live::session::Directory>()] {
+            return directory;
+        })
+        .use_worker_state<std::shared_ptr<edge::ControlAdmissions>>([admissions = std::make_shared<edge::ControlAdmissions>()] {
+            return admissions;
+        })
         .use_worker_state<std::shared_ptr<service::auth::AuthSessionCache>>()
         .use_worker_state<std::shared_ptr<service::vpn::VpnHubProcessor>>()
         .use_worker_state<service::common::DerivedPointPort>(&service::derived::pointPort)

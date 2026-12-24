@@ -45,7 +45,11 @@ void verifyRouteHandoff() {
     auto bindFirst = [&]() -> ruvia::task<void> {
         directory.registerWorker(0, owner.worker(), [&, worker = owner.worker()](std::string_view id) {
             const bool rightSocket = id == oldInfo.connectionId && worker.is_current();
-            const bool rejected = rightSocket && !oldRoutes.bind(oldAction, oldInfo.sessionEpoch);
+            // 旧 Worker 的关闭通知尚未执行，socket 和本地协议代次仍在；共享目录已撤销整条连接。
+            const bool rejected = rightSocket && oldSockets.live(id, oldInfo.sessionEpoch) &&
+                !oldRoutes.current("device", id, oldInfo.sessionEpoch) &&
+                !oldRoutes.current("sibling", id, oldInfo.sessionEpoch) &&
+                !oldRoutes.bind(oldAction, oldInfo.sessionEpoch);
             if (rightSocket) {
                 (void)oldSockets.closed(id);
                 oldRoutes.offline(id, oldInfo.sessionEpoch);
@@ -55,6 +59,9 @@ void verifyRouteHandoff() {
         });
         oldSockets.opened(oldInfo);
         require(oldSockets.activate(oldInfo) && oldRoutes.bind(oldAction, oldInfo.sessionEpoch), "first route rejected");
+        auto sibling = oldAction;
+        sibling.deviceId = "sibling";
+        require(oldRoutes.bind(sibling, oldInfo.sessionEpoch) && oldRoutes.current("sibling", oldInfo.connectionId, oldInfo.sessionEpoch), "sibling was not routable on the shared socket");
         co_return;
     };
     auto replace = [&]() -> ruvia::task<void> {
@@ -63,6 +70,7 @@ void verifyRouteHandoff() {
         });
         newSockets.opened(newInfo);
         require(newSockets.activate(newInfo) && newRoutes.bind(newAction, newInfo.sessionEpoch), "replacement rejected");
+        require(newRoutes.current("device", newInfo.connectionId, newInfo.sessionEpoch), "new owner could not admit a send");
         co_return;
     };
     auto retireFirst = [&]() -> ruvia::task<void> {

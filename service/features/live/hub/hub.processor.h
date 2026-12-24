@@ -7,7 +7,6 @@
 #include <map>
 #include <memory>
 #include <mutex>
-#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -41,7 +40,6 @@ class LiveHub final : public common::LivePort, public std::enable_shared_from_th
 
     [[nodiscard]] std::shared_ptr<Subscription> subscribe(
         std::vector<std::string> channels,
-        std::optional<std::string> sessionChannel,
         std::string userId,
         std::string sessionId,
         std::function<void()> wake

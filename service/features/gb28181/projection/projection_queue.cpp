@@ -7,6 +7,23 @@
 
 namespace service::gb28181 {
 
+void ProjectionSequenceRange::append(std::uint64_t sequence) {
+    if (sequence > last + 1) {
+        gaps.push_back({ last + 1, sequence - 1 });
+    }
+    last = sequence;
+}
+
+bool ProjectionSequenceRange::overlaps(std::uint64_t after, std::uint64_t through) const {
+    if (through <= after || through < first || after >= last) {
+        return false;
+    }
+    // A nonempty overlapping window misses the entire projection only if
+    // one gap contains it. Gaps are ordered, disjoint and never touch.
+    const auto gap = std::ranges::lower_bound(gaps, after + 1, {}, &Gap::last);
+    return gap == gaps.end() || gap->first > after + 1 || gap->last < through;
+}
+
 void ProjectionQueue::pushDevice(const device::Device& device, device::DeviceChange change, Owner owner) {
     const auto sequence = ++sequence_;
     auto key = aggregateKey("device", device.id, owner);
@@ -14,7 +31,7 @@ void ProjectionQueue::pushDevice(const device::Device& device, device::DeviceCha
         auto& queued = std::get<DeviceProjection>(*found->second);
         queued.device = device;
         queued.changes.add(change);
-        queued.sequences.last = sequence;
+        queued.sequences.append(sequence);
         return;
     }
     events_.push_back(DeviceProjection{
@@ -32,7 +49,7 @@ void ProjectionQueue::pushStream(const media::StreamStatus& stream, Owner owner)
     if (const auto found = pending_.find(key); found != pending_.end()) {
         auto& queued = std::get<StreamProjection>(*found->second);
         queued.stream = stream;
-        queued.sequences.last = sequence;
+        queued.sequences.append(sequence);
         return;
     }
     events_.push_back(StreamProjection{
@@ -57,7 +74,7 @@ ProjectionEvent ProjectionQueue::pop() {
 
 bool ProjectionQueue::failedBetween(std::uint64_t after, std::uint64_t through) const {
     for (const auto& failure : failures_) {
-        if (failure.last > after && failure.first <= through) {
+        if (failure.overlaps(after, through)) {
             return true;
         }
     }

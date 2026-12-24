@@ -138,7 +138,7 @@ interface Fixture {
 }
 const fixtures: Fixture[] = [];
 const modelIds: string[] = [];
-const linkIds: string[] = [];
+const links: { id: string; execution: 'collector' | 'edge' }[] = [];
 const deviceIds: string[] = [];
 interface CollectorPeer {
     port: number;
@@ -1378,9 +1378,9 @@ try {
                         ];
                     }
                 }
-                linkIds.push(link);
                 await db`INSERT INTO link(id,name,protocol,endpoint,status,execution,edge_node_id,created_by)
                 VALUES(${link},${`${name}-${execution}`},${protocol},${connection}::jsonb,'enabled',${execution},${execution === 'edge' ? node : null}::uuid,${admin})`;
+                links.push({ id: link, execution });
                 const parameters = {
                     device_code:
                         protocol === 'DLT645'
@@ -1582,10 +1582,10 @@ try {
     )!;
     const corrupted = structuredClone(invalidSl651.config);
     corrupted.funcs[0].responseElements[0].position = 'not-an-offset';
+    // Re-enable a historical invalid model. A remark edit is not a model change.
+    await http('PUT', `/v1/protocols/${invalidSl651.model}`, { enabled: false });
     await db`UPDATE protocol_config SET config=${corrupted}::jsonb WHERE id=${invalidSl651.model}`;
-    await http('PUT', `/v1/protocols/${invalidSl651.model}`, {
-        remark: 'invalid historical position',
-    });
+    await http('PUT', `/v1/protocols/${invalidSl651.model}`, { enabled: true });
     const quarantined = await sync();
     const healthySl651 = fixtures.find(
         (fixture) => fixture.protocol === 'SL651' && !fixture.explicit
@@ -1651,8 +1651,13 @@ try {
                 // removal so no Collector listener/session leaks into sibling tests.
                 for (const id of deviceIds)
                     await db`UPDATE device SET deleted_at=NOW(),updated_at=NOW() WHERE id=${id}`;
-                for (const id of linkIds)
-                    await db`UPDATE link SET deleted_at=NOW(),status='disabled',updated_at=NOW() WHERE id=${id}`;
+                for (const { id, execution } of links) {
+                    if (execution === 'collector') {
+                        await http('DELETE', `/v1/links/${id}`);
+                    } else {
+                        await db`UPDATE link SET deleted_at=NOW(),status='disabled',updated_at=NOW() WHERE id=${id}`;
+                    }
+                }
                 if (modelIds.length) {
                     await http('DELETE', `/v1/protocols/${modelIds[0]}`);
                     const remaining = [...peers.values()];

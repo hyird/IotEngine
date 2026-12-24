@@ -25,6 +25,8 @@ void OutboxRuntime::start(const infra::WorkerLaunch& launch) {
                 return access::delivery::dispatch(context, queues_.reports, stop, [this](std::uint64_t count, bool retryFinished) {
                     if (count) {
                         recordPublished(count);
+                    } else if (retryFinished) {
+                        queues_.metrics.request();
                     }
                     // 旧的已发布事件在最后一次重试结束后才可回收，可能早于原有截止。
                     if (retryFinished && policy_.retentionDays > 0) {

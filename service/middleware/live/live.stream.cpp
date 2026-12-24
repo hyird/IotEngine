@@ -7,6 +7,7 @@
 #include <exception>
 #include <iterator>
 #include <map>
+#include <memory>
 #include <system_error>
 
 #include <ruvia/entity_storage.h>
@@ -14,14 +15,13 @@
 #include <ruvia/operation_options.h>
 
 #include "service/common/http/http.h"
-#include "service/common/worker/identity.h"
 #include "service/common/worker/port.h"
 #include "service/infra/logging/log.h"
 #include "service/middleware/auth.h"
 
 namespace service::middleware {
 
-EventStreamRequest::EventStreamRequest(ruvia::context& source) : context(source) {
+EventStreamRequest::EventStreamRequest(ruvia::stream_context& source) : context(source) {
     if (!source.request().negotiate(ruvia::context_request::negotiable_field::media_type, { "text/event-stream" })) {
         service::common::fail(service::common::kNotAcceptableErrorCode, "此接口需要 text/event-stream", 406);
     }
@@ -33,6 +33,7 @@ using service::message::live::ChangeSet;
 using Clock = std::chrono::steady_clock;
 inline constexpr ruvia::http_header_view kSseHeaders[]{ { "X-Accel-Buffering", "no" }, { "Cache-Control", "no-store" }, { "Vary", "Accept" } };
 constexpr auto kKeepaliveInterval = std::chrono::seconds(15);
+constexpr auto kLeaseRenewalInterval = std::chrono::seconds(15);
 
 const service::common::LiveSessionPort& sessionPort(ruvia::context& context) {
     return service::common::requirePort<service::common::LiveSessionPort>(context, "实时订阅会话服务未装配");
@@ -60,7 +61,7 @@ void appendUserChannel(std::vector<LiveChannel>& channels, const AuthenticatedUs
     }
 }
 
-ruvia::sse_writer openStream(ruvia::context& context, const std::optional<std::string>& sessionId) {
+ruvia::sse_head openStream(ruvia::stream_context& context, const std::optional<std::string>& sessionId) {
     if (!sessionId) {
         return context.stream_sse({ .headers_ = kSseHeaders });
     }
@@ -90,11 +91,13 @@ struct PendingEvent final {
 // One committed response on its accepting Worker. A batch borrows channels
 // until all its writes finish; only the next batch can replace the scope.
 struct StreamLoop final {
-    ruvia::context& context;
+    ruvia::stream_context& context;
     live_detail::StreamOptions& options;
     const AuthenticatedUserSnapshot& userSnapshot;
-    const service::common::LiveSessionPort* sessions;
     LiveSubscription& subscription;
+    // No PUT yet: the GET's initial channels remain authoritative. A PUT of
+    // "{}" is a real replacement and must not be mistaken for the initial view.
+    std::optional<std::string> scope{};
     std::optional<ruvia::sse_writer> stream{};
     Clock::time_point expires = options.numbered ? Clock::now() + options.numbered->lifetime : Clock::time_point::max();
     std::uint64_t revision = 0;
@@ -102,6 +105,7 @@ struct StreamLoop final {
     std::map<std::string, SentEvent, std::less<>> sent{};
     std::vector<PendingEvent> batch{};
     Clock::time_point nextKeepalive = Clock::now() + kKeepaliveInterval;
+    Clock::time_point nextRenewal = options.renewLease ? Clock::now() + kLeaseRenewalInterval : Clock::time_point::max();
     bool initial = true;
     bool recoveryPending = false;
 
@@ -117,8 +121,12 @@ struct StreamLoop final {
 };
 
 ruvia::task<bool> StreamLoop::commit() {
-    stream.emplace(openStream(context, options.sessionId));
-    co_return co_await stream->commit() == ruvia::stream_commit_result::body;
+    auto writer = co_await openStream(context, options.sessionId).commit();
+    if (!writer) {
+        co_return false;
+    }
+    stream.emplace(std::move(*writer));
+    co_return true;
 }
 
 ruvia::task<void> StreamLoop::writeNumbered(const PendingEvent& event) {
@@ -139,10 +147,6 @@ ChannelResult StreamLoop::queryFailure(std::string_view operation, const std::ex
 }
 
 ruvia::task<void> StreamLoop::reloadScope() {
-    const auto scope = co_await sessions->loadScope(context, *options.sessionId, subscription.stop_token());
-    if (!scope) {
-        co_return;
-    }
     options.channels = co_await options.resolveChannels(context, *scope);
     appendUserChannel(options.channels, userSnapshot);
     std::erase_if(sent, [this](const auto& entry) {
@@ -187,7 +191,7 @@ ruvia::task<ChannelResult> StreamLoop::execute(const LiveChannel& channel, const
 
 ruvia::task<void> StreamLoop::collect(const ChangeSet& changes, bool resend) {
     for (const auto& channel : options.channels) {
-        if (subscription.stop_token().stop_requested()) {
+        if (subscription.stop_token().stop_requested() || subscription.scopePending()) {
             co_return;
         }
         const auto prev = sent.find(channel.event);
@@ -248,6 +252,10 @@ ruvia::task<bool> StreamLoop::verifySession() {
 
 ruvia::task<bool> StreamLoop::waitForChange(bool connected) {
     auto deadline = (std::min)(expires, nextKeepalive);
+    if (connected) {
+        deadline = (std::min)(deadline, nextRenewal);
+    }
+    const auto generation = subscription.generation();
     std::string failure;
     try {
         if (options.numbered) {
@@ -257,13 +265,19 @@ ruvia::task<bool> StreamLoop::waitForChange(bool connected) {
         if (woke == LiveWait::Stopped || (options.numbered && Clock::now() >= expires)) {
             co_return false;
         }
-        const bool due = Clock::now() >= nextKeepalive;
+        const auto now = Clock::now();
         if (options.numbered) {
             (void)options.numbered->credentialDeadline();
-        } else if (connected || due) {
+        } else if (connected || now >= nextKeepalive) {
             options.checkToken();
         }
-        if (!due) {
+        // Data writes postpone idle comments, never a real lease. Pending
+        // scope/auth changes must pass a fresh authorized batch first.
+        if (connected && now >= nextRenewal && subscription.ready() && generation == subscription.generation() && !subscription.scopePending()) {
+            co_await options.renewLease();
+            nextRenewal = Clock::now() + kLeaseRenewalInterval;
+        }
+        if (Clock::now() < nextKeepalive) {
             co_return true;
         }
     } catch (const common::HttpError& error) {
@@ -276,24 +290,9 @@ ruvia::task<bool> StreamLoop::waitForChange(bool connected) {
         co_await stream->write({ .data_ = failure, .event_ = "error" });
         co_return false;
     }
-    if (!stream) {
-        nextKeepalive = Clock::now() + kKeepaliveInterval;
-        co_return true;
+    if (stream) {
+        co_await stream->write_comment("keepalive");
     }
-    if (connected) {
-        if (!subscription.ready()) {
-            co_return true;
-        }
-        if (sessions) {
-            (void)co_await sessions->renew(context, *options.sessionId, subscription.stop_token());
-        }
-        if (options.asyncKeepalive) {
-            co_await options.asyncKeepalive();
-        } else if (options.keepalive) {
-            options.keepalive();
-        }
-    }
-    co_await context.stream().write(": keepalive\n\n");
     nextKeepalive = Clock::now() + kKeepaliveInterval;
     co_return true;
 }
@@ -313,23 +312,30 @@ ruvia::task<void> StreamLoop::run() {
         }
         batch.clear();
         auto changes = subscription.take();
-        const bool scopeUpdated = subscription.takeScopeChanged();
-        if (sessions && scopeUpdated) {
-            co_await reloadScope();
+        const auto generation = subscription.generation();
+        const auto current = [this, generation] {
+            return subscription.ready() && generation == subscription.generation() && !subscription.scopePending();
+        };
+        const bool scopeUpdated = subscription.scopePending();
+        if (scopeUpdated) {
+            scope = subscription.takeScope();
         }
         recoveryPending = recoveryPending || changes.recovered;
+        if (scope && (scopeUpdated || changes.recovered)) {
+            co_await reloadScope();
+            if (!current()) {
+                refresh = true;
+                continue;
+            }
+        }
         const bool resend = refresh || recoveryPending || changes.find(service::message::live::topic::kAuth);
         refresh = false;
-        const auto generation = subscription.generation();
         co_await collect(changes, resend);
         if (subscription.stop_token().stop_requested()) {
             co_return;
         }
         // Loss or invalidation during any awaited query or write also makes
         // the rest of this batch stale, not just the cached permission facts.
-        const auto current = [this, generation] {
-            return subscription.ready() && generation == subscription.generation();
-        };
         if (!current()) {
             refresh = true;
             continue;
@@ -369,7 +375,8 @@ ruvia::task<void> StreamLoop::run() {
         if (closeStream) {
             co_return;
         }
-        if (refresh) {
+        if (refresh || !current()) {
+            refresh = true;
             continue;
         }
         recoveryPending = false;
@@ -383,19 +390,29 @@ ruvia::task<void> StreamLoop::run() {
 } // namespace
 
 ruvia::task<void> live_detail::publishScope(ruvia::context& context, service::common::LiveSessionRef session, std::string scope) {
-    if (!co_await sessionPort(context).publishScope(context, session, std::move(scope))) {
-        service::common::fail(service::common::kNotFoundErrorCode, "实时订阅会话不存在或已关闭", 404);
+    try {
+        if (!co_await sessionPort(context).publishScope(context, session, std::move(scope))) {
+            common::fail(common::kNotFoundErrorCode, "实时订阅会话不存在或已关闭", 404);
+        }
+    } catch (const std::system_error& error) {
+        if (error.code() == std::errc::timed_out) {
+            common::fail(common::kGatewayTimeoutErrorCode, "实时订阅范围更新超时", 504);
+        }
+        if (error.code() == std::errc::resource_unavailable_try_again || error.code() == std::errc::operation_canceled) {
+            common::fail(common::kServiceUnavailableErrorCode, "实时订阅服务暂不可用", 503);
+        }
+        throw;
     }
 }
 
-ruvia::task<void> serveNumberedSnapshots(ruvia::context& context, LiveChannel channel, SnapshotStream policy) {
+ruvia::task<void> serveNumberedSnapshots(ruvia::stream_context& context, LiveChannel channel, SnapshotStream policy) {
     live_detail::StreamOptions options{};
     options.channels.push_back(std::move(channel));
     options.numbered.emplace(std::move(policy));
     return live_detail::serve(context, std::move(options), {});
 }
 
-ruvia::task<void> live_detail::serve(ruvia::context& context, StreamOptions options, std::vector<std::string> extraTopics) {
+ruvia::task<void> live_detail::serve(ruvia::stream_context& context, StreamOptions options, std::vector<std::string> extraTopics) {
     const auto userSnapshot = options.numbered ? AuthenticatedUserSnapshot{} : context.state().get<AuthenticatedUserSnapshot>();
     appendUserChannel(options.channels, userSnapshot);
     // LiveSubscription deduplicates the combined static and dynamic topics.
@@ -403,40 +420,30 @@ ruvia::task<void> live_detail::serve(ruvia::context& context, StreamOptions opti
     for (const auto& channel : options.channels) {
         extraTopics.insert(extraTopics.end(), channel.topics.begin(), channel.topics.end());
     }
-    std::optional<std::string> sessionChannel;
+    LiveSubscription subscription(context, std::move(extraTopics), context.stop_token());
+    while (!subscription.ready()) {
+        if (co_await subscription.wait() == LiveWait::Stopped) {
+            co_return;
+        }
+    }
+    if (subscription.stop_token().stop_requested()) {
+        co_return;
+    }
+    if (!options.numbered) {
+        options.checkToken();
+    }
+    std::shared_ptr<common::LiveSessionPort::Registration> registration;
     if (options.sessionId) {
-        const auto& scope = context.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels;
-        sessionChannel = service::message::live::sessionChannel(scope, *options.sessionId);
+        registration = sessionPort(context).open(
+            context,
+            { *options.sessionId, options.userId, options.endpointName },
+            [&subscription](std::string scope) {
+                return subscription.replaceScope(std::move(scope));
+            }
+        );
     }
-    const service::common::LiveSessionPort* sessions = nullptr;
-    auto run = [&context, &options, &userSnapshot, &sessions](LiveSubscription& subscription) -> ruvia::task<void> {
-        if (!options.numbered) {
-            options.checkToken();
-        }
-        if (options.sessionId) {
-            const auto& port = sessionPort(context);
-            co_await port.initialize(context, { *options.sessionId, options.userId, options.endpointName }, subscription.stop_token());
-            sessions = &port;
-        }
-        StreamLoop loop{ context, options, userSnapshot, sessions, subscription };
-        co_await loop.run();
-    };
-    std::exception_ptr failure;
-    try {
-        co_await withLiveSubscription(context, std::move(extraTopics), context.stop_token(), std::move(run), std::move(sessionChannel));
-    } catch (...) {
-        failure = std::current_exception();
-    }
-    if (sessions) {
-        try {
-            co_await sessions->close(context, *options.sessionId);
-        } catch (const std::exception& error) {
-            LOG_WARN << "Live session cleanup failed: " << error.what();
-        }
-    }
-    if (failure) {
-        std::rethrow_exception(failure);
-    }
+    StreamLoop loop{ context, options, userSnapshot, subscription };
+    co_await loop.run();
 }
 
 } // namespace service::middleware

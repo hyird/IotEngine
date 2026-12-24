@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <exception>
 #include <optional>
 #include <utility>
 
@@ -19,6 +20,7 @@
 #include "service/common/vpn/vpn.message.h"
 #include "service/features/vpn/routes/routes.entity.h"
 #include "service/features/vpn/routes/routes.protocol.h"
+#include "service/infra/database/commit.h"
 #include "service/infra/logging/log.h"
 #include "service/infra/worker/uuid_v7.h"
 #include "service/modules/edge_node/edge_node.tables.entity.h"
@@ -269,7 +271,8 @@ ruvia::task<bool> syncEdgeBridgeRoutes(ruvia::db_transaction& db, std::string_vi
 } // namespace
 
 ruvia::task<void> syncEdgeRoutes(ruvia::context& context, const service::message::vpn::EdgeRouteSync& request) {
-    const bool changed = co_await db(context).in_transaction([&context, &request](ruvia::db_transaction& transaction) -> ruvia::task<bool> {
+    bool prepared = false;
+    const auto sync = [&context, &request, &prepared](ruvia::db_transaction& transaction) -> ruvia::task<bool> {
         const auto peerId = request.get<"peerId">().view();
         const auto networkId = request.get<"networkId">().view();
         const auto edgeNodeId = request.get<"edgeNodeId">().view();
@@ -293,8 +296,29 @@ ruvia::task<void> syncEdgeRoutes(ruvia::context& context, const service::message
         if (!co_await current.get_first()) {
             service::common::fail(21003, "VPN Peer 不存在或正在撤销", 409);
         }
-        co_return co_await syncEdgeBridgeRoutes(transaction, peerId, networkId, edgeNodeId, actorId, context.template worker_state<service::common::UuidV7State>(), SyncOrigin::Manual);
-    });
+        const bool mapped = co_await syncEdgeBridgeRoutes(transaction, peerId, networkId, edgeNodeId, actorId, context.template worker_state<service::common::UuidV7State>(), SyncOrigin::Manual);
+        if (request.get<"reservationRevision">()) {
+            // Registration reserves its delivery only when the peer becomes live.
+            co_return mapped;
+        }
+        auto reserve = transaction.repository<Peer>().update_builder();
+        reserve.set(Peer::column<"config_revision">().increment(1))
+            .set(Peer::column<"config_pending_by">().set(actorId))
+            .set(Peer::column<"updated_at">().set_now())
+            .where(Peer::column<"id">() == peerId);
+        (void)co_await reserve.execute();
+        prepared = true;
+        co_return true;
+    };
+    bool changed;
+    try {
+        changed = co_await db(context).in_transaction(sync);
+    } catch (...) {
+        if (prepared && infra::database::commitUncertain(std::current_exception())) {
+            common::changed(context, message::vpn::kHubReleaseTopic);
+        }
+        throw;
+    }
     if (changed) {
         common::changed(context, message::live::topic::kVpn, request.get<"networkId">().view());
     }
@@ -325,7 +349,7 @@ ruvia::task<std::vector<std::string>> activateEdgePeers(ruvia::web_worker_contex
             .template join<Node>(ruvia::db_join_type::inner, "e", Node::column<"id">("e") == PeerRow::column<"edge_node_id">("p"))
             .where(PeerRow::column<"peer_type">("p") == "edge")
             .and_where(PeerRow::column<"edge_node_id">("p") == nodeId)
-            .and_where(PeerRow::column<"status">("p") != "revoked")
+            .and_where((PeerRow::column<"status">("p") != "revoked") || PeerRow::column<"revoked_at">("p").is_not_null())
             .and_where(Node::column<"enrollment_status">("e") == "approved")
             .and_where(ruvia::pg_expr::json_text_equals(capability, "reportEpoch", sessionEpoch))
             .and_where(ruvia::pg_expr::json_path_text(capability, { "vpn", "supportsVpn" }) == "true")
@@ -335,6 +359,12 @@ ruvia::task<std::vector<std::string>> activateEdgePeers(ruvia::web_worker_contex
         std::vector<std::string> ids;
         ids.reserve(rows.size());
         for (auto& row : rows) {
+            if (row.template get<"status">() == "revoked") {
+                // Recover a stop lost with the previous connection. Never
+                // reactivate its key or bridge mappings from a capability.
+                ids.push_back(std::move(row).template take<"id">());
+                continue;
+            }
             const auto& id = row.template get<"id">();
             const bool activatePeer = row.template get<"public_key">() != publicKey || row.template get<"status">() != "active";
             if (activatePeer) {

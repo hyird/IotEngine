@@ -6,6 +6,7 @@ import {
     apiBase,
     databaseUrl,
     fixtureDirectory,
+    redisUrl,
 } from '../../fixtures/integration/architecture-fixture';
 import {
     ADMIN_USER_ID,
@@ -14,6 +15,7 @@ import {
 } from '../../fixtures/integration/integration-helpers-fixture';
 
 const db = new Bun.SQL(databaseUrl);
+const redis = new Bun.RedisClient(redisUrl);
 const platform = '00000000-0000-7000-8000-000000000001';
 const admin = ADMIN_USER_ID;
 const token = await issueAccessToken(db, admin);
@@ -92,7 +94,12 @@ const content = Buffer.concat([
     crypto.getRandomValues(new Uint8Array(17000)),
 ]);
 const commands: Map<number, bigint | Buffer>[] = [],
+    networks: Map<number, bigint | Buffer>[] = [],
     chunks: Map<number, bigint | Buffer>[] = [];
+const levels: string[] = [];
+const gatewaySettings: Buffer[] = [];
+const sessionKey = `iot:edge:session:${node}`;
+const queue = `iot:edge:egress:${node}`;
 let socket: WebSocket | undefined,
     sequence = 1n,
     epoch = 0n;
@@ -127,6 +134,76 @@ async function upload(buffer: Buffer, name: string) {
     });
     assert.equal(response.status, 200, await response.text());
 }
+function setLevel(level: string) {
+    return fetch(`${apiBase}/v1/edge-nodes/${node}/logs/level`, {
+        method: 'PUT',
+        headers: { ...authorization, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ level }),
+        signal: AbortSignal.timeout(15000),
+    });
+}
+async function connect() {
+    sequence = 1n;
+    epoch = 0n;
+    const connection = new WebSocket(apiBase.replace('http:', 'ws:') + '/edge/v1/connect');
+    socket = connection;
+    connection.binaryType = 'arraybuffer';
+    await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => reject(Error('Hello timeout')), 10000);
+        connection.onopen = () =>
+            connection.send(
+                envelope(
+                    20,
+                    Buffer.concat([
+                        field(1, identity),
+                        field(2, 'fixture'),
+                        field(3, '0.3.70'),
+                        field(12, 1),
+                        field(15, 1),
+                        field(24, 5),
+                        field(32, 1),
+                        field(34, 1),
+                    ])
+                )
+            );
+        connection.onerror = () => reject(Error('Node WebSocket error'));
+        connection.onmessage = (event) => {
+            const message = decode(Buffer.from(event.data as ArrayBuffer));
+            if (message.has(21)) {
+                epoch = message.get(5) as bigint;
+                clearTimeout(timer);
+                resolve();
+            }
+            if (message.has(80)) connection.send(envelope(81, message.get(80) as Buffer));
+            if (message.has(62)) commands.push(decode(message.get(62) as Buffer));
+            if (message.has(60)) networks.push(decode(message.get(60) as Buffer));
+            if (message.has(79)) chunks.push(decode(message.get(79) as Buffer));
+            if (message.has(91)) gatewaySettings.push(message.get(91) as Buffer);
+            if (message.has(74)) {
+                const request = decode(message.get(74) as Buffer);
+                const level = (request.get(2) as Buffer).toString();
+                levels.push(level);
+                connection.send(
+                    envelope(
+                        75,
+                        Buffer.concat([
+                            field(1, request.get(1) as Buffer),
+                            field(2, 1),
+                            field(3, level),
+                        ])
+                    )
+                );
+            }
+        };
+    });
+    return connection;
+}
+async function disconnect() {
+    assert(socket);
+    socket.close();
+    await until(async () => !(await redis.get(sessionKey)), 'node session did not close');
+    socket = undefined;
+}
 const planted: string[] = [];
 try {
     await until(
@@ -134,36 +211,7 @@ try {
         'Workers not ready'
     );
     await db`INSERT INTO edge_node(id,platform_id,imei,enrollment_status) VALUES(${node},${platform},${identity},'approved')`;
-    socket = new WebSocket(apiBase.replace('http:', 'ws:') + '/edge/v1/connect');
-    socket.binaryType = 'arraybuffer';
-    await new Promise<void>((resolve, reject) => {
-        const timer = setTimeout(() => reject(Error('Hello timeout')), 10000);
-        socket!.onopen = () =>
-            socket!.send(
-                envelope(
-                    20,
-                    Buffer.concat([
-                        field(1, identity),
-                        field(2, 'fixture'),
-                        field(3, '0.3.70'),
-                        field(15, 1),
-                        field(34, 1),
-                    ])
-                )
-            );
-        socket!.onerror = () => reject(Error('Node WebSocket error'));
-        socket!.onmessage = (event) => {
-            const message = decode(Buffer.from(event.data as ArrayBuffer));
-            if (message.has(21)) {
-                epoch = message.get(5) as bigint;
-                clearTimeout(timer);
-                resolve();
-            }
-            if (message.has(80)) socket!.send(envelope(81, message.get(80) as Buffer));
-            if (message.has(62)) commands.push(decode(message.get(62) as Buffer));
-            if (message.has(79)) chunks.push(decode(message.get(79) as Buffer));
-        };
-    });
+    socket = await connect();
     await until(
         async () =>
             (
@@ -247,8 +295,133 @@ try {
     const [activeRecord] =
         await db`SELECT id,storage_path FROM edge_firmware WHERE sha256=${hash(active)}`;
     await until(async () => commands.length === 9, 'Firmware commands not delivered');
-    socket.close();
-    socket = undefined;
+    const lease = await redis.get(sessionKey);
+    assert(lease);
+    await disconnect();
+
+    // A lost process can leave its lease until expiry, but not a Worker that
+    // can drain the queue. An HTTP timeout must revoke this request.
+    await db`UPDATE edge_node SET capability = capability ||
+        '{"modbusGateway":true,"modbusGatewayConfig":true}'::jsonb WHERE id=${node}`;
+    await db`INSERT INTO edge_node_resource(node_id,kind,resource_key,address_mode)
+        VALUES(${node},'network','lan','dhcp')`;
+    await redis.send('SET', [sessionKey, lease, 'EX', '30']);
+    const timedOut = setLevel('silent');
+    await until(
+        async () => Number(await redis.send('LLEN', [queue])) === 1,
+        'control was not staged'
+    );
+    const staged = await redis.send('EVAL', [
+        `local s=redis.call('LINDEX',KEYS[1],0)
+         return (s:gsub('.',function(c) return string.format('%02x',string.byte(c)) end))`,
+        '1',
+        queue,
+    ]);
+    const original = decode(Buffer.from(String(staged), 'hex'));
+    assert.equal(original.get(5), epoch, 'control not bound to the original session');
+    assert(original.has(74));
+    const gateway = fetch(`${apiBase}/v1/edge-nodes/${node}/modbus-gateway`, {
+        method: 'PUT',
+        headers: { ...authorization, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: true, port: 1502, interfaceName: 'lan', unitId: 7 }),
+        signal: AbortSignal.timeout(15000),
+    });
+    await until(
+        async () => Number(await redis.send('LLEN', [queue])) === 2,
+        'Modbus settings were not staged'
+    );
+    for (const reply of await Promise.all([timedOut, gateway])) {
+        assert.equal(reply.status, 504);
+        assert.equal((await reply.json()).code, 17027);
+    }
+    await redis.send('DEL', [sessionKey]);
+
+    // Both commands must survive a disconnected owner and a completed outbox
+    // wake, not merely linger in the lossy Redis queue.
+    assert.equal((await (await reuse(content, false)).json()).reused, true);
+    const network = await fetch(`${apiBase}/v1/edge-nodes/${node}/network`, {
+        method: 'POST',
+        headers: { ...authorization, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+            interfaces: [{ operation: 'delete', name: 'temp_route' }],
+            rollbackTimeoutSec: 73,
+        }),
+    });
+    assert.equal(network.status, 200, await network.text());
+    const pending = await db`SELECT id,task_type,request FROM edge_task
+        WHERE node_id=${node} AND status='pending' ORDER BY task_type`;
+    assert.deepEqual(
+        pending.map((row) => row.task_type),
+        ['firmware', 'network']
+    );
+    for (const row of pending) assert.match(row.request.delivery, /^v1:/);
+    assert(!JSON.stringify(pending).includes('temp_route'));
+    async function waitForWakes(expected: number, failure: string) {
+        await until(async () => {
+            const [row] = await db`SELECT count(*)::int AS count FROM outbox_event
+                WHERE aggregate_id=${node} AND event_type='edge.task' AND published_at IS NOT NULL`;
+            return row.count === expected;
+        }, failure);
+    }
+    await waitForWakes(11, 'offline task wake did not settle');
+    assert.equal(Number(await redis.send('LLEN', [queue])), 2, 'durable tasks leaked into Redis');
+
+    // Hold the database claim long enough to replace the lease *before* the
+    // socket write. This is a definite non-send, unlike a missing response.
+    await db.begin(async (tx) => {
+        await tx`SELECT id FROM edge_task WHERE node_id=${node} AND status='pending' FOR UPDATE`;
+        const first = await connect();
+        await until(
+            async () =>
+                (
+                    await tx`SELECT 1 FROM pg_stat_activity
+                        WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid))`
+                ).length > 0,
+            'the owner did not attempt delivery'
+        );
+        const owner = await redis.get(sessionKey);
+        assert(owner);
+        await redis.send('SET', [
+            sessionKey,
+            owner.replace(/^\d+/, String(epoch + 1n)),
+            'EX',
+            '30',
+        ]);
+        assert.equal(first.readyState, WebSocket.OPEN);
+    });
+    await waitForWakes(12, 'the pre-write failure did not restore the task and commit a new wake');
+    assert.equal(commands.length, 9);
+    assert.equal(networks.length, 0);
+    assert.equal(
+        (
+            await db`SELECT id FROM edge_task WHERE node_id=${node} AND status='pending'
+                AND NOT (request ? 'sessionEpoch')`
+        ).length,
+        2
+    );
+    await redis.send('DEL', [sessionKey]);
+    socket = await connect();
+    await until(
+        async () => commands.length === 10 && networks.length === 1,
+        'reconnect did not recover both durable requests'
+    );
+    assert.deepEqual(commands[9].get(1), bytes(pending[0].id));
+    assert.equal(commands[9].get(6) ?? 0n, 0n);
+    assert.deepEqual(networks[0].get(1), bytes(pending[1].id));
+    assert.equal(networks[0].get(3), 73n);
+    assert.equal((decode(networks[0].get(2) as Buffer).get(10) as Buffer).toString(), 'temp_route');
+    assert.equal((await setLevel('info')).status, 200);
+    assert.deepEqual(levels, ['info'], 'a timed-out control crossed sessions');
+    assert.equal(gatewaySettings.length, 0, 'expired Modbus settings reached a new session');
+    // No results have been sent. A later reconnect is not proof of non-delivery.
+    await disconnect();
+    assert.equal((await (await reuse(content)).json()).reused, true);
+    socket = await connect();
+    await until(async () => commands.length === 11, 'new firmware operation not delivered');
+    const delivered = new Set(commands.map((item) => (item.get(1) as Buffer).toString('hex')));
+    assert.equal(delivered.size, 11, 'an unacknowledged firmware command was replayed');
+    assert.equal(networks.length, 1, 'an unacknowledged network command was replayed');
+    await disconnect();
     const old = new Date(Date.now() - 7200000);
     const orphan = path.join(directory, `${crypto.randomUUID()}.bin`),
         fresh = path.join(directory, `${crypto.randomUUID()}.bin`);
@@ -325,6 +498,8 @@ try {
     );
 } finally {
     socket?.close();
+    await redis.send('DEL', [queue, sessionKey]);
+    redis.close();
     // 夹具目录与其他固件测试共享；上传恢复只在启动时执行一次。
     for (const file of planted)
         await unlink(file).catch((error) => {

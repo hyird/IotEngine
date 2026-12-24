@@ -4,25 +4,21 @@
 #include <chrono>
 #include <exception>
 #include <list>
-#include <memory>
 #include <optional>
+#include <string>
 #include <string_view>
-#include <utility>
 
 #include <ruvia/task_group.h>
 #include <ruvia/worker_timer.h>
 
-#include "service/common/live/live.message.h"
-#include "service/common/live/live.port.h"
 #include "service/common/messaging/envelope.h"
 #include "service/common/types/uuid.h"
-#include "service/common/worker/identity.h"
 #include "service/features/open_access/access_audit.h"
 #include "service/features/open_access/delivery_store.h"
 #include "service/features/open_access/mqtt.transport.h"
 #include "service/features/open_access/outbound.transport.h"
 #include "service/features/open_access/webhook.transport.h"
-#include "service/features/telemetry/latest/latest.processor.h"
+#include "service/infra/database/commit.h"
 #include "service/infra/logging/log.h"
 #include "service/infra/worker/task_group.h"
 #include "service/infra/worker/uuid_v7.h"
@@ -32,18 +28,26 @@ namespace service::access::delivery {
 Capacity Window::capacity() {
     Capacity available;
     // 只拼接来自数据库的规范 UUID。查库期间只能归还名额，结算后会再次唤醒。
-    const std::lock_guard lock(mutex);
-    for (const auto& slot : slots) {
-        if (!slot.event) {
-            continue;
-        }
-        available.bytes += slot.bytes;
-        --(slot.retry ? available.retries : available.initial);
-        auto& busy = slot.retry ? available.busyRetries : available.busyDevices;
+    const auto append = [](std::string& busy, std::string_view id) {
         if (busy.size() > 1) {
             busy.push_back(',');
         }
-        busy.append(slot.retry ? slot.event->id : slot.event->deviceId);
+        busy.append(id);
+    };
+    const std::lock_guard lock(mutex);
+    for (const auto& slot : slots) {
+        if (slot.id.empty()) {
+            continue;
+        }
+        available.bytes += slot.bytes;
+        if (slot.retryTarget.empty()) {
+            --available.initial;
+            append(available.busyDevices, slot.id);
+        } else {
+            --available.retries;
+            append(available.busyRetries, slot.id);
+            append(available.busyRetryTargets, slot.retryTarget);
+        }
     }
     return available;
 }
@@ -53,11 +57,13 @@ void Window::reserve(std::list<Attempt>& attempts) {
     const std::lock_guard lock(mutex);
     std::size_t index = 0;
     for (auto& item : attempts) {
-        while (slots[index].event) {
+        while (!slots[index].id.empty()) {
             ++index;
         }
         item.slot = index;
-        slots[index++] = { item.event, item.bytes(), item.previousAttempts != 0 };
+        slots[index++] = item.previousAttempts
+            ? Slot{ item.event->id, item.target.id, item.bytes() }
+            : Slot{ item.event->deviceId, {}, item.bytes() };
     }
 }
 
@@ -104,7 +110,6 @@ struct LocalSends final {
     ruvia::task_group tasks;
     std::list<Attempt> active;
     std::list<Attempt> completed;
-    std::optional<Clock::time_point> flushAt;
 
     void start(Window& window, OutboundTransport& transport, std::list<Attempt>& attempts, const ruvia::stop_token& stop) {
         window.reserve(attempts);
@@ -117,10 +122,6 @@ struct LocalSends final {
         } catch (...) {
             window.release(attempts);
             throw;
-        }
-        if (!flushAt) {
-            flushAt = Clock::now() + std::chrono::milliseconds(5);
-            wake.notify();
         }
     }
 
@@ -141,22 +142,18 @@ struct LocalSends final {
         while (!stop.stop_requested()) {
             if (completed.empty()) {
                 (void)co_await wake.wait({ .stop_token_ = stop });
-                // 除本协程外都是在途发送。首批的截止时间不因后续发送而延后。
-                while (flushAt && tasks.size() > 1 && !stop.stop_requested() && Clock::now() < *flushAt) {
-                    (void)co_await wake.wait({ .timeout_ = ruvia::operation_timeout(*flushAt), .stop_token_ = stop });
+                // 只在第一张回执到达后合批，后续回执不延长本批截止。
+                const auto flushAt = Clock::now() + std::chrono::milliseconds(5);
+                while (tasks.size() > 1 && !stop.stop_requested() && Clock::now() < flushAt) {
+                    (void)co_await wake.wait({ .timeout_ = ruvia::operation_timeout(flushAt), .stop_token_ = stop });
                 }
             }
             if (stop.stop_requested()) {
                 break;
             }
-            const bool refill = std::exchange(flushAt, std::nullopt).has_value();
             try {
                 collect(context);
                 if (completed.empty()) {
-                    // 慢目标只占自己的设备和名额；到本批截止时补查其他设备一次。
-                    if (refill) {
-                        window.signal.request();
-                    }
                     continue;
                 }
                 const auto count = co_await persist(context, completed);
@@ -175,6 +172,10 @@ struct LocalSends final {
                 if (infra::workerCancelled(context, error)) {
                     break;
                 }
+                // 重交可能只得到 0 行；第一次实际提交的父事件或重试仍须计入维护。
+                if (infra::database::commitUncertain(std::current_exception())) {
+                    settled(0, true);
+                }
                 LOG_WARN << "open access delivery settlement failed: " << error.what();
             }
             // 提交失败仍占有名额，按原日志 ID 重试，不能重发成功的网络请求。
@@ -191,18 +192,6 @@ ruvia::task<void> dispatch(ruvia::web_worker_context& context, Window& window, r
         co_return;
     }
     std::optional<OutboundTransport> transport;
-    // 仅保留已通过投递授权的实时设备。订阅变化时释放，后续按实际事件重新加入。
-    const auto subscription = context.worker_state<telemetry::latest::LiveView>().subscribe();
-    const auto& scope = context.worker_state<std::optional<common::WorkerIdentity>>().value().channels;
-    const auto watcher = context.worker_state<std::shared_ptr<common::LivePort>>()->watch(
-        { message::live::channel(scope, message::live::topic::kDeliveryTarget) },
-        [&subscription](std::string_view, std::string_view) {
-            subscription->updateVisible({});
-        },
-        [&subscription](bool) {
-            subscription->updateVisible({});
-        }
-    );
     LocalSends sends(context.worker());
     const ruvia::stop_group lifetime({ stop, sends.tasks.token() });
     const auto token = lifetime.token();
@@ -213,7 +202,8 @@ ruvia::task<void> dispatch(ruvia::web_worker_context& context, Window& window, r
             deadline.reset();
             try {
                 waiter.consume();
-                auto batch = co_await advance(context, window.capacity(), *subscription);
+                auto batch = co_await advance(context, window.capacity());
+                deadline = batch.deadline;
                 if (batch.published || batch.retired) {
                     settled(batch.published, batch.retired);
                 }
@@ -228,14 +218,14 @@ ruvia::task<void> dispatch(ruvia::web_worker_context& context, Window& window, r
                         sends.tasks.spawn(sends.settle(context, window, settled, token));
                     }
                     sends.start(window, *transport, batch.attempts, token);
-                } else if (batch.published || batch.retired) {
-                    deadline = Clock::now();
-                } else if (batch.delay) {
-                    deadline = Clock::now() + *batch.delay;
                 }
             } catch (const std::exception& error) {
                 if (infra::workerCancelled(context, error)) {
                     break;
+                }
+                // 选取时会同时结算已失去授权的事件，此后可能没有剩余截止。
+                if (infra::database::commitUncertain(std::current_exception())) {
+                    settled(0, true);
                 }
                 LOG_WARN << "open access delivery failed: " << error.what();
                 deadline = Clock::now() + kRetryWrite;

@@ -15,7 +15,7 @@ namespace service::collector {
 
 CollectorWorker::CollectorWorker(ruvia::event_loop_ref loop, common::UuidV7State& uuidState, ruvia::redis_executor redis, const common::WorkerIdentity& identity, Directory& directory, Commands& commands, SnapshotStore& snapshots, telemetry::Buffer& buffer)
     : identity_(identity), directory_(directory), commands_(commands), snapshots_(snapshots), worker_(loop.worker()), wake_(std::make_shared<infra::WakeLatch>(worker_)), scheduler_(loop),
-      tcp_(uuidState, ruvia::asio_context(loop), scheduler_.borrowTcpDeadlines(), identity_.index, identity_.count, [this](ProtocolConnectionInfo info) {
+      tcp_(uuidState, ruvia::asio_context(loop), scheduler_.borrowTcpDeadlines(), identity_.index, directory.targets, [this](ProtocolConnectionInfo info) {
           sessions_.connected(std::move(info));
       },
            [this](IngressPacket packet) {
@@ -29,7 +29,7 @@ CollectorWorker::CollectorWorker(ruvia::event_loop_ref loop, common::UuidV7State
                    directory_.update(std::move(*state));
                }
            }),
-      sessions_(redis.with_options({ .timeout_ = std::chrono::seconds(30) }), buffer, uuidState, identity_, directory_, commands_, worker_, scheduler_, tcp_) {}
+      sessions_(redis.with_options({ .timeout_ = std::chrono::seconds(30) }), buffer, uuidState, identity_, directory_, commands_, snapshots_, worker_, scheduler_, tcp_) {}
 
 void CollectorWorker::initialize() {
     directory_.registerWorker(identity_.index, worker_, [this](std::string_view id) {

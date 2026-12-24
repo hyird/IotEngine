@@ -19,6 +19,7 @@
 #include "service/common/edge/operations.port.h"
 #include "service/common/http/http.h"
 #include "service/common/live/live.port.h"
+#include "service/common/messaging/envelope.h"
 #include "service/infra/logging/log.h"
 #include "service/infra/worker/wake.h"
 
@@ -28,24 +29,41 @@ std::string EdgeOperationService::binary(const std::uint8_t* data, std::size_t s
     return { reinterpret_cast<const char*>(data), size };
 }
 
-ruvia::task<void> EdgeOperationService::queueControl(service::middleware::RequestContext& context, std::string_view nodeId, service::message::edge::NodeOperation operation, const google::protobuf::MessageLite& request) {
-    std::string requestPayload;
-    if (!request.SerializeToString(&requestPayload)) {
-        service::common::fail(17010, "边缘命令编码失败", 500);
+namespace {
+
+std::string encodeRequest(const google::protobuf::MessageLite& request) {
+    std::string payload;
+    if (!request.SerializeToString(&payload)) {
+        common::fail(17010, "边缘命令编码失败", 500);
     }
-    co_await service::common::requirePort<service::common::EdgeNodePort>(context, "Edge operation port is not registered")
-        .executeNodeOperation(service::common::connectionContext(context), operation, nodeId, requestPayload);
+    return payload;
+}
+
+} // namespace
+
+ruvia::task<void> EdgeOperationService::queueControl(service::middleware::RequestContext& context, std::string_view nodeId, message::edge::NodeOperation operation, const google::protobuf::MessageLite& request, common::EdgeControlWindow* window) {
+    const auto payload = encodeRequest(request);
+    co_await common::requirePort<common::EdgeNodePort>(context, "Edge operation port is not registered")
+        .executeNodeOperation(common::connectionContext(context), operation, nodeId, payload, window);
+}
+
+ruvia::task<void> EdgeOperationService::stageTask(service::middleware::RequestContext& c, ruvia::db_transaction& transaction, message::edge::NodeOperation operation, std::string_view nodeId, std::string_view taskId, std::string metadata, const google::protobuf::MessageLite& request) {
+    const auto payload = encodeRequest(request);
+    co_await common::requirePort<common::EdgeNodePort>(c, "Edge operation port is not registered")
+        .stageTask(common::connectionContext(c), transaction, { operation, nodeId, taskId, c.userId, metadata, payload });
 }
 
 // Confirm the reply watcher on this Worker's LiveHub before sending the request.
 // Lost notifications are recovered from the persisted result, never by
 // issuing the control request twice.
-ruvia::task<std::optional<entities::NodeResultRecord>> EdgeOperationService::requestNodeResult(service::middleware::RequestContext& c, std::string_view nodeId, service::message::edge::NodeOperation operation, const google::protobuf::MessageLite& request, const std::string& key) {
+ruvia::task<std::optional<entities::NodeResultRecord>> EdgeOperationService::requestNodeResult(service::middleware::RequestContext& c, std::string_view nodeId, std::string_view session, message::edge::NodeOperation operation, const google::protobuf::MessageLite& request, const std::string& key) {
     const auto hub = c.worker_state<std::shared_ptr<service::common::LivePort>>();
     if (!hub) {
         throw std::runtime_error("edge node result watcher requires the Worker live port");
     }
+    const auto startedAtMs = message::utcNowMilliseconds();
     const ruvia::operation_deadline deadline{ std::chrono::seconds(10) };
+    common::EdgeControlWindow window(session, startedAtMs, deadline, c.stop_token());
     service::infra::WakeLatch wake(c.worker());
     service::infra::WakeLatch confirmWake(c.worker());
     const auto watcher = hub->watch(
@@ -71,7 +89,7 @@ ruvia::task<std::optional<entities::NodeResultRecord>> EdgeOperationService::req
             break;
         }
         if (!requested) {
-            co_await EdgeOperationService::queueControl(c, nodeId, operation, request);
+            co_await EdgeOperationService::queueControl(c, nodeId, operation, request, &window);
             requested = true;
         }
         while (!c.stop_token().stop_requested() && !deadline.expired() && watcher->confirmed()) {

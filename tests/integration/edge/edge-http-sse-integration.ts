@@ -892,12 +892,12 @@ try {
         4,
         'Rejected requests must not create tasks'
     );
-    assert.deepEqual(
-        (
-            await db`SELECT DISTINCT request FROM edge_task WHERE node_id=${node} AND task_type='network'`
-        ).map((row) => row.request),
-        [{ interfaceCount: 1 }]
-    );
+    const networkClaims = await db`SELECT request - 'sessionEpoch' AS metadata,
+        request->>'sessionEpoch' AS owner FROM edge_task
+        WHERE node_id=${node} AND task_type='network' ORDER BY created_at,id`;
+    for (const claim of networkClaims) assert.deepEqual(claim.metadata, { interfaceCount: 1 });
+    assert(networkClaims[0].owner && networkClaims[0].owner !== String(epoch));
+    for (const claim of networkClaims.slice(1)) assert.equal(claim.owner, String(epoch));
     assert.equal(
         (await request('GET', `/v1/edge-nodes/${node}`)).sortOrder,
         persistedCardRank,
@@ -1191,7 +1191,8 @@ try {
             .toString('hex')
             .replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, '$1-$2-$3-$4-$5');
         return (
-            await db`SELECT status, created_by, completed_at, request FROM edge_task WHERE id=${taskId}`
+            await db`SELECT status, created_by, completed_at, request - 'sessionEpoch' AS request,
+                request->>'sessionEpoch' AS owner FROM edge_task WHERE id=${taskId}`
         )[0];
     };
     const networkRequest = await submitManaged(managedBody);
@@ -1201,6 +1202,7 @@ try {
     const requestId = networkRequest.get(1) as Buffer;
     const queued = await networkTask(requestId);
     assert.equal(queued.created_by, admin);
+    assert.equal(queued.owner, String(epoch));
     assert.deepEqual(queued.request, {
         interfaceCount: 0,
         uplinkPreference: 'wired_first',
@@ -1213,13 +1215,17 @@ try {
         'queue acknowledgement must not update reported state'
     );
 
+    const sentBeforeReconnect = networks.length;
     await disconnect();
     await connect(5, true);
+    assert.notEqual(queued.owner, String(epoch));
     sendNetworkResult(requestId);
     await until(
         async () => (await networkTask(requestId)).status === 'succeeded',
         'Reconnected device did not complete the network task'
     );
+    assert.equal((await networkTask(requestId)).owner, queued.owner);
+    assert.equal(networks.length, sentBeforeReconnect, 'reconnecting replayed a network change');
     assert.deepEqual(
         await getManaged(),
         previousManaged,

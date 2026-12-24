@@ -1,5 +1,6 @@
 #include <iostream>
 
+#include "service/features/collector/collector.processor.h"
 #include "service/features/collector/mqtt/mqtt.protocol.h"
 
 using namespace service::collector;
@@ -99,6 +100,43 @@ mqtt::Bytes publication(std::string_view topic, std::string_view payload, unsign
     return mqtt::packet(0x30 | (qos << 1) | (duplicate ? 8 : 0), body);
 }
 
+void testConflictingSnapshot() {
+    Fixture fixture(true);
+    SnapshotStore store(1);
+    unsigned changes = 0;
+    store.setNotify([&] {
+        ++changes;
+    });
+    store.publish(*fixture.snapshot);
+    const auto live = store.current();
+    fixture.session = mqtt::Factory{}.createSession(live->links.front(), "connection", "broker", live);
+    fixture.start();
+
+    auto candidate = *live;
+    const auto reject = [&] {
+        try {
+            store.publish(candidate);
+            throw std::runtime_error("conflicting MQTT identity replaced a live snapshot");
+        } catch (const std::invalid_argument&) {
+            require(store.current() == live && changes == 0, "rejected MQTT target notified readers or changed the snapshot");
+        }
+    };
+    candidate.devices.back().calculationConfig = R"({"identityProperty":"serial","topic":"devices","points":[{"id":"temperature","name":"温度","field":"temperature","dataType":"DOUBLE"}]})";
+    reject();
+    candidate.devices.back().calculationConfig = live->devices.back().calculationConfig;
+    candidate.devices.back().parameters = candidate.devices.front().parameters;
+    reject();
+    const auto report = fixture.receive(publication("devices", R"({"deviceCode":"1","temperature":8})", 1));
+    require(report.size() == 2 && report.front().deviceId == "1", "conflicting candidate interrupted the old MQTT route");
+    const auto ack = fixture.session->parsedPublished(report.front().publicationToken);
+    require(ack.size() == 1 && ack.front().bytes == mqtt::acknowledgement(0x40, 7), "old MQTT session did not acknowledge its committed sample");
+
+    candidate.links.front().targets.push_back({ .id = "other", .ip = "127.0.0.1", .port = 1883, .status = "enabled", .mqttConfig = R"({"clientId":"other"})" });
+    candidate.devices.back().targetId = "other";
+    store.publish(std::move(candidate));
+    require(changes == 1 && store.current()->devices.back().targetId == "other", "independent MQTT targets shared an identity namespace");
+}
+
 void testFramingAndRouting() {
     Fixture fixture(true);
     fixture.start();
@@ -155,7 +193,10 @@ void testPersistentSession() {
     (void)resumed.connected();
     const auto handshake = next.receive({ 0x20, 2, 1, 0 });
     require(handshake.front().bytes == mqtt::acknowledgement(0x62, 2) && std::ranges::count(handshake, ProtocolActionKind::Send, &ProtocolAction::kind) == 1, "recovery should only repeat PUBREL");
-    require(next.receive({ 0x70, 2, 0, 2 }).empty(), "old PUBCOMP resolved a new command");
+    const auto recovery = std::ranges::find(handshake, ProtocolActionKind::ScheduleDeadline, &ProtocolAction::kind);
+    require(recovery != handshake.end() && recovery->deadlineAfter.count() > 0, "recovered PUBREL has no response deadline");
+    const auto finished = next.receive({ 0x70, 2, 0, 2 });
+    require(finished.size() == 1 && finished.front().kind == ProtocolActionKind::CancelDeadline && finished.front().deadlineToken == recovery->deadlineToken && resumed.deadline(recovery->deadlineToken).empty(), "old PUBCOMP resolved a new command or left a recovery deadline active");
     auto duplicate = incoming;
     duplicate[0] |= 8;
     const auto retry = next.receive(duplicate);
@@ -181,6 +222,34 @@ void testPersistentSession() {
     auto& reassigned = dynamic_cast<mqtt::Session&>(*replacement.session);
     require(reassigned.restore(journal) && reassigned.connected().front().bytes.at(9) == 2, "reassigned target inherited another link's offline queue");
     require(replacement.receive({ 0x20, 2, 0, 0 }).front().kind == ProtocolActionKind::Close && reassigned.takeChanges().reset, "retired session accepted traffic");
+}
+
+void testRecoveryTimeout() {
+    Fixture fixture;
+    auto& session = dynamic_cast<mqtt::Session&>(*fixture.session);
+    mqtt::SessionFields journal{ { "binding", "link:broker" }, { "t:devices/0", "2" }, { "s7", "1" }, { "s8", "1" } };
+    require(!session.restore(journal), "recovery retired a live binding");
+    (void)session.connected();
+    const auto actions = fixture.receive({ 0x20, 2, 1, 0 });
+    require(actions.size() >= 3 && actions[0].bytes == mqtt::acknowledgement(0x62, 7) && actions[1].bytes == mqtt::acknowledgement(0x62, 8) && std::ranges::count(actions, ProtocolActionKind::Send, &ProtocolAction::kind) == 2, "recovery replayed a command or omitted PUBREL");
+    const auto due = std::ranges::find(actions, ProtocolActionKind::ScheduleDeadline, &ProtocolAction::kind);
+    require(due != actions.end() && due->deadlineAfter.count() > 0, "recovery did not arm a handshake deadline");
+    require(fixture.receive(mqtt::acknowledgement(0x70, 7)).empty(), "first PUBCOMP cancelled recovery of another command");
+    const auto duplicate = fixture.receive(mqtt::acknowledgement(0x50, 8));
+    require(duplicate.size() == 1 && duplicate.front().bytes == mqtt::acknowledgement(0x62, 8), "duplicate PUBREC replayed the payload or postponed the deadline");
+    const auto expired = session.deadline(due->deadlineToken);
+    require(!expired.empty() && expired.back().kind == ProtocolActionKind::Close && std::ranges::all_of(expired, [](const auto& action) {
+        return action.kind == ProtocolActionKind::Close || action.kind == ProtocolActionKind::CancelDeadline;
+    }),
+            "missing PUBCOMP retained capacity or retried a physical command");
+    const auto changes = session.takeChanges();
+    require(!changes.reset && changes.fields.at("s7").empty() && !changes.fields.contains("s8"), "timeout discarded the unfinished handshake");
+    journal.erase("s7");
+    Fixture retry;
+    require(!dynamic_cast<mqtt::Session&>(*retry.session).restore(std::move(journal)), "reconnect retired the recovery journal");
+    (void)retry.session->connected();
+    const auto resumed = retry.receive({ 0x20, 2, 1, 0 });
+    require(resumed.front().bytes == mqtt::acknowledgement(0x62, 8) && std::ranges::count(resumed, ProtocolActionKind::Send, &ProtocolAction::kind) == 1, "reconnect did not resume only the outstanding PUBREL");
 }
 
 void testCheckpointBoundaries() {
@@ -617,6 +686,42 @@ void testConfiguredCommandResponses() {
     require(missing.size() == 1 && missing.front().kind == ProtocolActionKind::FailCommand && missing.front().reason.find("$param:") != std::string::npos, "missing parameter published an incomplete command");
 }
 
+void testSharedResponseTopic() {
+    Fixture fixture(true);
+    for (auto& device : fixture.snapshot->devices) {
+        device.calculationConfig = R"({
+            "topic":"devices","deviceCodeField":"device","qos":2,
+            "points":[{"id":"temperature","name":"温度","field":"value","dataType":"DOUBLE","writable":true}],
+            "commands":[
+                {"id":"set","name":"设置","topic":"down/{param:serial}","template":"{\"id\":\"$point:温度\"}","requiredPointIds":["temperature"],
+                 "response":{"topic":"devices","matchFields":["id"],"codeField":"/code","successCode":0}},
+                {"id":"extra","name":"扩展","topic":"down/{param:serial}","template":"{\"id\":\"$point:温度\",\"device\":\"$param:serial\"}","requiredPointIds":["temperature"],
+                 "response":{"topic":"devices","matchFields":["/device","/id"],"codeField":"/code","successCode":0}},
+                {"id":"other","name":"其他","topic":"down/{param:serial}","template":"{\"other\":\"$point:温度\"}","requiredPointIds":["temperature"],
+                 "response":{"topic":"devices","matchFields":["/other"],"codeField":"/code","successCode":0}}
+            ]
+        })";
+    }
+    fixture.session = userSession(fixture.snapshot);
+    fixture.start();
+    const auto issue = [&](std::string id, std::string device, std::string message, std::string value) {
+        return fixture.execute({ .id = std::move(id), .deviceId = std::move(device), .elements = { { "temperature", std::move(value) } }, .mqttMessageId = std::move(message) });
+    };
+    require(issue("first", "0", "set", "15").front().kind == ProtocolActionKind::Send, "first shared command was not sent");
+    requireCommandFailure(issue("same", "1", "set", "15"));
+    requireCommandFailure(issue("superset", "1", "extra", "15"));
+    requireCommandFailure(issue("disjoint", "1", "other", "16"));
+    require(issue("second", "1", "extra", "16").front().kind == ProtocolActionKind::Send, "distinct shared field did not permit concurrent commands");
+
+    const auto reports = fixture.receive(publication("devices", R"({"id":15,"device":"1","other":16,"value":8,"code":0})", 1));
+    require(reports.size() == 3 && reports.front().kind == ProtocolActionKind::PublishParsed && reports.front().deviceId == "1" && reports.back().kind == ProtocolActionKind::CancelDeadline, "shared reply bypassed telemetry commit or matched multiple commands");
+    requireCommandFailure(issue("committing", "1", "set", "15"));
+    const auto first = fixture.session->parsedPublished(reports.front().publicationToken);
+    require(first.size() == 3 && first.front().kind == ProtocolActionKind::CompleteCommand && first.front().commandId == "first" && first.front().deviceId == "0" && first[1].kind == ProtocolActionKind::ScheduleDeadline && first.back().bytes == mqtt::acknowledgement(0x40, 7), "shared reply settled another device or failed to ACK after commit");
+    const auto second = fixture.receive(publication("devices", R"({"id":16,"device":"1","code":1})", 1, 8));
+    require(second.size() == 2 && second.front().kind == ProtocolActionKind::FailCommand && second.front().commandId == "second" && second.back().bytes == mqtt::acknowledgement(0x40, 8), "distinct negative reply did not settle exactly its own command");
+}
+
 void testCommandReportCommit() {
     for (const unsigned qos : { 0U, 1U, 2U }) {
         Fixture fixture;
@@ -742,10 +847,13 @@ int main() {
         testUserDefinedIdentity();
         testMultipleReports();
         testConfiguredCommandResponses();
+        testSharedResponseTopic();
+        testConflictingSnapshot();
         testCommandReportCommit();
         testFramingAndRouting();
         testQos2AndCommand();
         testPersistentSession();
+        testRecoveryTimeout();
         testCheckpointBoundaries();
         testDataTimeSelection();
         testIsoReportTime();

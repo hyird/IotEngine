@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <functional>
 #include <mutex>
+#include <string_view>
 
 #include <ruvia/stop_token.h>
 #include <ruvia/task.h>
@@ -17,9 +18,10 @@ namespace service::access::delivery {
 // 只有挑选下一批需要串行。各 Worker 的请求、回执和网络连接始终留在本地。
 struct Window final {
     struct Slot final {
-        std::shared_ptr<const Delivery> event;
+        // 借用在途链表节点中不再修改的 ID，release 在销毁节点前清空槽位。
+        std::string_view id;
+        std::string_view retryTarget;
         std::size_t bytes{};
-        bool retry{};
     };
 
     infra::WorkSignal signal{ true };

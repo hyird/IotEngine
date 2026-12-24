@@ -12,6 +12,7 @@
 #include <utility>
 #include <vector>
 
+#include "service/common/collector/protocol_task.h"
 #include "service/features/collector/collector.protocol.h"
 #include "service/features/collector/collector.types.h"
 #include "service/features/collector/engine/engine.types.h"
@@ -67,6 +68,8 @@ class ProtocolEngine final {
 
     [[nodiscard]] std::vector<ProtocolAction> disconnected(std::string_view connectionId, std::string_view reason);
 
+    [[nodiscard]] bool matchesExecution(const message::ProtocolTask& task, const RuntimeSnapshot& published) const noexcept;
+
     [[nodiscard]] std::vector<ProtocolAction> execute(std::string_view connectionId, ProtocolCommand command);
 
     [[nodiscard]] std::vector<ProtocolAction> deadline(std::string_view connectionId, std::uint64_t token);
@@ -83,6 +86,7 @@ class ProtocolEngine final {
   private:
     struct SessionEntry {
         ProtocolConnectionInfo info;
+        std::shared_ptr<const RuntimeSnapshot> snapshot;
         std::unique_ptr<ProtocolSession> session;
     };
 

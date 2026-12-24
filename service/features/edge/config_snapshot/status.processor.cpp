@@ -38,6 +38,10 @@ ruvia::db_expr configVersion(const ruvia::db_expr& status, std::string_view key)
     );
 }
 
+ruvia::db_expr lastActiveVersion(const ruvia::db_expr& status) {
+    return ruvia::db_expr::coalesce({ ruvia::db_expr::null_if(configVersion(status, "activeVersion"), ruvia::db_expr::value(std::int64_t{ 0 })), configVersion(status, "lastActiveVersion") });
+}
+
 ruvia::db_expr configState(const ruvia::db_expr& status) {
     return ruvia::db_expr::coalesce(
         { ruvia::pg_expr::json_path_text(status, { "config", "state" }),

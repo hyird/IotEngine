@@ -37,6 +37,11 @@ std::string ConfigSnapshotCodec::snapshotDocument(const Snapshot& snapshot) {
     for (const auto& wire : snapshot.wires) {
         wires.emplace_back(ruvia::base64_encode(wire));
     }
+    auto& references = document.ensure<"references">();
+    references.reserve(snapshot.configuration.references.size());
+    for (const auto& id : snapshot.configuration.references) {
+        references.emplace_back(id);
+    }
     auto& calculations = document.ensure<"calculations">();
     calculations.reserve(snapshot.configuration.calculations.size());
     for (const auto& [deviceId, definition] : snapshot.configuration.calculations) {
@@ -122,6 +127,22 @@ ConfigSnapshotCodec::Snapshot ConfigSnapshotCodec::decodeSnapshot(std::string_vi
         }
     }
     configuration.devices = deviceProfiles(configuration);
+    if (const auto& references = document.get<"references">()) {
+        for (const auto& id : *references) {
+            configuration.references.emplace(id.view());
+        }
+    } else {
+        // 早期快照没有保存引用索引。主协议 ID 不在旧版报文中，仍由当前业务配置补全。
+        for (const auto& [id, device] : configuration.devices) {
+            configuration.references.insert(id);
+            configuration.references.insert(device.linkId);
+        }
+        for (const auto& item : configuration.items) {
+            if (item.has_external_io()) {
+                configuration.references.insert(service::common::uuidText(item.external_io().model_id()));
+            }
+        }
+    }
     return snapshot;
 }
 

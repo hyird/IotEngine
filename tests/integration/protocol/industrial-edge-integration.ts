@@ -585,14 +585,32 @@ try {
             console.log(
                 'PASS COMMAND_RESULT actual readings reach history and realtime SSE for success, mismatch and failure; absent/late/replayed results preserve latest'
             );
-            const persisted = await enqueueDatabaseCommand(device, protocol, node);
+            // SQL + RPUSH bypass the in-process signal. Follow the test frame with a real
+            // submission so only the command queue wakes, exactly as for a connected gateway.
+            const deliverNext = async () => {
+                const response = await request(`/v1/devices/${device}/commands`, {
+                    idempotency_key: crypto.randomUUID(),
+                    elements: [{ elementId: point, value: '13' }],
+                });
+                const next = bytes(response.data.command_ids[0]);
+                await until(
+                    async () =>
+                        (received.get(50) ?? []).some((payload) =>
+                            (decode(payload).get(1) as Buffer).equals(next)
+                        ),
+                    'the submission did not activate its connected gateway'
+                );
+            };
             received.clear();
-            sendHeartbeat();
-            await until(
-                async () => (received.get(50)?.length ?? 0) > 0,
-                'database-backed command was not sent'
+            const persisted = await enqueueDatabaseCommand(device, protocol, node);
+            await deliverNext();
+            const head = received.get(50)?.[0];
+            assert(head);
+            const exact = decode(head);
+            assert(
+                (exact.get(1) as Buffer).equals(bytes(persisted.commandId)),
+                'queue head was bypassed'
             );
-            const exact = decode(received.get(50)![0]);
             assert.equal(
                 exact.get(8),
                 BigInt(persisted.deadlineMs),
@@ -617,7 +635,7 @@ try {
                 commandQueue,
                 persisted.wire.toString('hex'),
             ]);
-            sendHeartbeat();
+            await deliverNext();
             await until(
                 async () => Number(await redis.send('LLEN', [commandQueue])) === 0,
                 'duplicate command was not consumed'
@@ -625,8 +643,15 @@ try {
             await Bun.sleep(100);
             assert.equal(
                 received.get(50)?.length ?? 0,
-                observedCount,
+                observedCount + 1,
                 'claimed command was resent'
+            );
+            assert.equal(
+                (received.get(50) ?? []).filter((payload) =>
+                    (decode(payload).get(1) as Buffer).equals(bytes(persisted.commandId))
+                ).length,
+                1,
+                'a duplicate frame repeated the physical command'
             );
             mcFixture = { device, link };
         }
@@ -648,6 +673,9 @@ try {
         async () => Number(await redis.send('EXISTS', [`iot:edge:session:${node}`])) === 0,
         'closed edge session retained its lease'
     );
+    const expired = await enqueueDatabaseCommand(mcFixture.device, 'MC', node);
+    await db`UPDATE command_operation SET deadline=clock_timestamp()-interval '1 second'
+             WHERE id=${expired.commandId}`;
     const recovery = await enqueueDatabaseCommand(mcFixture.device, 'MC', node);
     let recoverySequence = 1n,
         recoveryEpoch = 0n,
@@ -699,6 +727,18 @@ try {
     await until(
         async () => probe !== undefined,
         'pending command did not trigger a connection probe'
+    );
+    assert.equal(
+        Number(await redis.send('LLEN', [`iot:v2:edge:commands:${node}`])),
+        1,
+        'the gateway probed before discarding the expired queue head'
+    );
+    assert.equal(
+        (
+            await db`SELECT sent_at IS NULL AS unsent FROM command_operation WHERE id=${expired.commandId}`
+        )[0].unsent,
+        true,
+        'an expired frame took a send claim'
     );
     const nonce = decode(probe!).get(1) as bigint;
     socket.send(recoveryEnvelope(81, field(1, nonce + 1n)));

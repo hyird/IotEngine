@@ -6,14 +6,16 @@ import {
     apiBase,
     databaseUrl,
     fixtureDirectory,
+    redisUrl,
 } from '../../fixtures/integration/architecture-fixture';
-import { until } from '../../fixtures/integration/integration-helpers-fixture';
+import { issueAccessToken, until } from '../../fixtures/integration/integration-helpers-fixture';
 
 const engine = Bun.env.IOT_TEST_ENGINE;
 assert(engine, 'IOT_TEST_ENGINE is required');
 const executable = join(fixtureDirectory, basename(engine));
 await link(engine, executable).catch(() => copyFile(engine, executable));
 const db = new Bun.SQL(databaseUrl);
+const redis = new Bun.RedisClient(redisUrl);
 const gate = await db.reserve();
 const device = crypto.randomUUID();
 const command = crypto.randomUUID();
@@ -85,6 +87,30 @@ try {
     await until(ready, 'initial startup failed');
     await stop();
     const [{ id: admin }] = await db`SELECT id FROM sys_user WHERE username='admin'`;
+    const other = crypto.randomUUID();
+    const ordered = crypto.randomUUID();
+    const point = crypto.randomUUID();
+    const token = await issueAccessToken(db, admin, { username: 'admin' });
+    const seed = async (target: string) => {
+        const id = crypto.randomUUID();
+        const key = crypto.randomUUID();
+        await db`INSERT INTO command_request(id,actor,idempotency_key,device_id,payload)
+            VALUES(${id},${admin},${key},${target},jsonb_build_array(jsonb_build_array(${point}::text,'1'::text)))`;
+        const replay = async () => {
+            const response = await fetch(`${apiBase}/v1/devices/${target}/commands`, {
+                method: 'POST',
+                headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    idempotency_key: key,
+                    elements: [{ elementId: point, value: '1' }],
+                }),
+            });
+            const text = await response.text();
+            assert.equal(response.status, 200, text);
+            assert.deepEqual(JSON.parse(text).data.command_ids, [id]);
+        };
+        return { id, replay };
+    };
     const protocol = crypto.randomUUID();
     const channel = crypto.randomUUID();
     await db`INSERT INTO protocol_config(id,name,protocol,config,created_by)
@@ -93,7 +119,9 @@ try {
         VALUES(${channel},${channel},'Modbus','collector','disabled',
             '{"transport":"tcp","mode":"TCP Server","ip":"0.0.0.0","port":55291}',${admin})`;
     await db`INSERT INTO device(id,name,link_id,protocol_config_id,protocol_params,created_by)
-        VALUES(${device},${device},${channel},${protocol},'{"device_code":"D1","slave_id":1,"modbus_mode":"TCP"}',${admin})`;
+        VALUES(${device},${device},${channel},${protocol},'{"device_code":"D1","slave_id":1,"modbus_mode":"TCP"}',${admin}),
+              (${other},${other},${channel},${protocol},'{"device_code":"D2","slave_id":2,"modbus_mode":"TCP","remote_control":true}',${admin}),
+              (${ordered},${ordered},${channel},${protocol},'{"device_code":"D3","slave_id":3,"modbus_mode":"TCP"}',${admin})`;
     await db`INSERT INTO open_access_key(id,name,access_key_prefix,access_key_hash,scopes,created_by)
         VALUES(${key},${key},'test',${key},'["device:command"]',${admin})`;
     await db`INSERT INTO open_access_key_device(access_key_id,device_id) VALUES(${key},${device})`;
@@ -106,6 +134,19 @@ try {
             queue_key,queue_kind,payload,max_length,claimed_at,deadline)
         VALUES(${command},${command},0,${device},'D1','Modbus','AWAITING_RESULT','0','local','{}',100,now(),now())`;
 
+    // The first device has a locked queue head. SKIP LOCKED may bypass that
+    // device, not promote its second operation. Unlocking does not publish a wake.
+    const first = crypto.randomUUID();
+    const second = crypto.randomUUID();
+    await db`INSERT INTO command_request(id,actor,idempotency_key,device_id,payload)
+        VALUES(${first},${admin},gen_random_uuid(),${ordered},'[]')`;
+    await db`INSERT INTO command_operation(id,request_id,ordinal,device_id,device_code,protocol,status,
+            queue_key,queue_kind,payload,max_length,created_at,deadline)
+        VALUES(${first},${first},0,${ordered},'D3','Modbus','ACCEPTED','0','local','{}',
+                   100,now()-interval '1 second',now()+interval '1 minute'),
+              (${second},${first},1,${ordered},'D3','Modbus','ACCEPTED','0','local','{}',
+                   100,now(),now()+interval '1 minute')`;
+
     // Hold only the command event insert. Other startup work must be able to
     // claim and clean up outbox rows without exhausting the connection pools.
     await db.unsafe(`CREATE FUNCTION test_hold_command_event() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -115,12 +156,54 @@ try {
         END $$`);
     try {
         await db.unsafe(`CREATE TRIGGER test_hold_command_event BEFORE INSERT ON outbox_event
-            FOR EACH ROW WHEN (NEW.aggregate_type = 'command')
+            FOR EACH ROW WHEN (NEW.aggregate_type = 'command' AND NEW.aggregate_id = '${device}')
             EXECUTE FUNCTION test_hold_command_event()`);
         await gate`BEGIN`;
         await gate`SELECT pg_advisory_xact_lock(hashtextextended('test_hold_command_event', 0))`;
+        await gate`SAVEPOINT locked_head`;
+        await gate`SELECT id FROM command_operation WHERE id=${first} FOR UPDATE`;
         running = launch();
         await until(ready, 'expiry recovery startup failed');
+        await waitForWrite('outbox_event');
+
+        // The ACCEPTED write committed after startup, but the original reply and wake
+        // were lost. The old payload has all transport fields except executionVersion.
+        const pending = await seed(other);
+        await db`INSERT INTO command_operation(id,request_id,ordinal,device_id,device_code,protocol,status,
+                queue_key,queue_kind,payload,max_length,deadline)
+            VALUES(${pending.id},${pending.id},0,${other},'D2','Modbus','ACCEPTED','0','local',
+                jsonb_build_object('instanceId','old','connectionId','socket','sessionEpoch',1,
+                    'linkId',${channel}::text,'transport','tcp','mqttMessageId','','createdAtMs',
+                    floor(extract(epoch FROM now())*1000)::bigint,'high',false),
+                100,now()+interval '30 seconds')`;
+        await pending.replay();
+        await until(async () => {
+            const [row] =
+                await db`SELECT status,reason FROM command_operation WHERE id=${pending.id}`;
+            return row.status === 'REJECTED' && row.reason === 'command_invalid';
+        }, 'blocked expiry prevented replay recovery or an unversioned command reached a device');
+        await pending.replay();
+        const terminal =
+            await db`SELECT id FROM outbox_event WHERE event_type='device.command.updated'
+            AND payload->'data'->>'commandId'=${pending.id}`;
+        assert.equal(terminal.length, 1, 'replay duplicated the terminal event');
+        const blocked = await db`SELECT status FROM command_operation WHERE request_id=${first}`;
+        assert.deepEqual(
+            blocked.map((row) => row.status),
+            ['ACCEPTED', 'ACCEPTED'],
+            'a locked queue head was bypassed by the same device'
+        );
+        await gate`ROLLBACK TO SAVEPOINT locked_head`;
+        await until(async () => {
+            const pair =
+                await db`SELECT status,completed_at<=lead(claimed_at) OVER (ORDER BY ordinal) AS in_order
+                FROM command_operation WHERE request_id=${first} ORDER BY ordinal`;
+            return (
+                pair.length === 2 &&
+                pair[0].in_order &&
+                pair.every((row) => row.status === 'REJECTED')
+            );
+        }, 'unlock without a new submission lost or reordered the waiting commands');
         await waitForWrite('outbox_event');
         await stop();
         await abortBlockedWrites();
@@ -177,12 +260,72 @@ try {
     console.log(
         'PASS restart redelivers the original event; write failure only retries settlement'
     );
+
+    // Restore a committed terminal report whose process died before signalling delivery.
+    const done = await seed(device);
+    const report = crypto.randomUUID();
+    await db`INSERT INTO command_operation(id,request_id,ordinal,device_id,device_code,protocol,status,
+            reason,completed_at)
+        VALUES(${done.id},${done.id},0,${device},'D1','Modbus','REJECTED','command_invalid',now())`;
+    await db`INSERT INTO outbox_event(id,event_type,aggregate_type,aggregate_id,action,schema_version,payload)
+        SELECT ${report},event_type,aggregate_type,aggregate_id,action,schema_version,
+            jsonb_set(jsonb_set(payload,'{data,commandId}',to_jsonb(${done.id}::text)),
+                '{data,status}','"REJECTED"'::jsonb)
+        FROM outbox_event WHERE id=${event}`;
+    await done.replay();
+    await until(
+        () => deliveries.some((body) => JSON.parse(body).deliveryId === report),
+        'idempotent replay did not activate the existing terminal report'
+    );
+
+    // A live timer must use the database deadline, not a reconnect or a heartbeat.
+    // No gateway is registered; cleanup must match the original frame including NUL.
+    const queued = await seed(other);
+    const node = crypto.randomUUID();
+    const queue = `iot:v2:edge:commands:${node}`;
+    await redis.send('RPUSH', [queue, 'before']);
+    await db`INSERT INTO command_operation(id,request_id,ordinal,device_id,device_code,protocol,status,
+            queue_key,queue_kind,payload,node_id,max_length,deadline)
+        VALUES(${queued.id},${queued.id},0,${other},'D2','Modbus','ACCEPTED',
+            ${queue},'list','["410042"]',${node},100,clock_timestamp()+interval '2 seconds')`;
+    await queued.replay();
+    await until(async () => {
+        const [row] = await db`SELECT status FROM command_operation WHERE id=${queued.id}`;
+        return row.status === 'AWAITING_RESULT';
+    }, 'replaying a committed request left the operation unclaimed');
+    assert.equal(
+        Number(
+            await redis.send('EVAL', [
+                "return redis.call('LINDEX',KEYS[1],1)==string.char(65,0,66) and 1 or 0",
+                '1',
+                queue,
+            ])
+        ),
+        1,
+        'recovered queue frame changed bytes'
+    );
+    await redis.send('RPUSH', [queue, 'after']);
+    await queued.replay();
+    assert.equal(Number(await redis.send('LLEN', [queue])), 3, 'replay requeued a claimed frame');
+    await until(async () => {
+        const [row] = await db`SELECT status,reason,completed_at>=deadline AS due,sent_at
+            FROM command_operation WHERE id=${queued.id}`;
+        if (row.status !== 'REJECTED') return false;
+        assert.equal(row.reason, 'dispatch_deadline_expired');
+        assert.equal(row.due, true, 'the command expired before its deadline');
+        assert.equal(row.sent_at, null, 'cleanup acquired a send claim');
+        return Number(await redis.send('LLEN', [queue])) === 2;
+    }, 'an unsent command remained in the offline node queue past its deadline');
+    assert.deepEqual(await redis.send('LRANGE', [queue, '0', '-1']), ['before', 'after']);
+    await redis.send('DEL', [queue]);
+    console.log('PASS replay recovers committed work, unsent frames expire without a gateway');
 } finally {
     try {
         if (running.child.exitCode === null) await stop();
     } finally {
         gate.release();
         receiver.stop(true);
+        redis.close();
         await db.close();
     }
 }

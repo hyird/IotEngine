@@ -31,8 +31,6 @@ class VpnHubProcessor final {
     void request();
     ruvia::task<void> maintain(ruvia::web_worker_context& context, ruvia::stop_token stop);
 
-    ruvia::task<void> queueEdgeConfig(ruvia::context& context, std::string_view peerId, std::string_view actorId, ruvia::stop_token stop = {});
-
     ruvia::task<void> syncEdgeRoutes(ruvia::context& context, const service::message::vpn::EdgeRouteSync& request, ruvia::stop_token stop = {});
 
     template <typename Context>

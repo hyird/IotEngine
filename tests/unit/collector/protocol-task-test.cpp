@@ -5,14 +5,12 @@
 #include <exception>
 #include <iostream>
 #include <memory>
-#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
 
 #include <ruvia/event_loop_ref.h>
-#include <ruvia/stop_token.h>
 #include <ruvia/task.h>
 #include <ruvia/worker_pool.h>
 
@@ -21,7 +19,6 @@
 #include "service/features/collector/command/inbox.h"
 #include "service/features/command/result/result_projector.h"
 #include "service/infra/worker/wake.h"
-#include "service/infra/worker/work_signal.h"
 
 namespace {
 
@@ -43,6 +40,7 @@ ProtocolTask command(std::string id) {
     task.linkId = "broker";
     task.protocol = "MQTT";
     task.connectionId = "socket";
+    task.executionVersion = "validated-writer";
     task.sessionEpoch = 17;
     task.mqttMessageId = "switch";
     task.elements.emplace_back("state", "1");
@@ -50,7 +48,7 @@ ProtocolTask command(std::string id) {
     return task;
 }
 
-// Each loop can own the next dispatch turn; only loop 0 owns the device.
+// Both loops may dispatch and settle independently. Only loop 0 starts with a device.
 class Fixture final {
   public:
     Fixture() {
@@ -60,28 +58,28 @@ class Fixture final {
             consumer = std::make_shared<WakeLatch>(loop.worker());
             commands.bind(0, loop.worker(), consumer);
         });
-        for (std::size_t i = 0; i < waiters_.size(); ++i) {
+        for (std::size_t i = 0; i < dispatch.size(); ++i) {
             on(i, [&] {
                 const auto loop = pool_.loop(i);
-                waiters_[i].emplace(commands.dispatch.signal, loop.worker());
+                dispatch[i] = commands.local(i).dispatch.listen(loop.worker());
+                receipts[i] = commands.local(i).receipts.listen(loop.worker());
             });
         }
     }
 
     ~Fixture() {
-        stop_.request_stop();
-        for (std::size_t i = 0; i < waiters_.size(); ++i) {
-            if (pending_[i]) {
-                pending_[i]->wait();
-            }
+        for (std::size_t i = 0; i < dispatch.size(); ++i) {
             on(i, [&] {
-                waiters_[i].reset();
+                commands.unbind(i);
+                dispatch[i].reset();
+                receipts[i].reset();
+                if (i == 0) {
+                    consumer.reset();
+                } else {
+                    other_.reset();
+                }
             });
         }
-        on(0, [&] {
-            commands.unbind(0);
-            consumer.reset();
-        });
         pool_.request_stop();
         pool_.join();
     }
@@ -96,20 +94,22 @@ class Fixture final {
         require(result == ruvia::wait_status::value, "a cross-worker notification was lost");
     }
 
-    void listen(std::size_t index) {
-        pending_[index].emplace(pool_.loop(index).submit(waiters_[index]->next(stop_.token())).take_value());
+    void expectIdle(std::size_t index, WakeLatch& latch) {
+        const auto result = pool_.loop(index).submit(wait(latch, std::chrono::milliseconds(1))).take_value().take_value();
+        require(result == ruvia::wait_status::timed_out, "unexpected activation of an idle lane");
     }
 
-    void expectDispatch(std::size_t index) {
-        auto& pending = pending_[index];
-        require(pending->wait_for(std::chrono::seconds(2)), "the Worker that triggered the command did not acquire the next turn");
-        auto turn = std::move(*pending);
-        pending.reset();
-        require(std::move(turn).take_value(), "command dispatch was cancelled");
-        require(!pending_[1 - index] || !pending_[1 - index]->ready(), "two Workers acquired the same command turn");
+    void bindOther() {
+        on(1, [&] {
+            const auto loop = pool_.loop(1);
+            other_ = std::make_shared<WakeLatch>(loop.worker());
+            commands.bind(1, loop.worker(), other_);
+        });
     }
 
     Commands commands{ 2 };
+    std::array<std::shared_ptr<WakeLatch>, 2> dispatch;
+    std::array<std::shared_ptr<WakeLatch>, 2> receipts;
     std::shared_ptr<WakeLatch> consumer;
 
   private:
@@ -119,23 +119,18 @@ class Fixture final {
         co_return;
     }
 
-    static ruvia::task<ruvia::wait_status> wait(WakeLatch& latch) {
-        co_return co_await latch.wait({ .timeout_ = std::chrono::seconds(2) });
+    static ruvia::task<ruvia::wait_status> wait(WakeLatch& latch, std::chrono::milliseconds timeout = std::chrono::seconds(2)) {
+        co_return co_await latch.wait({ .timeout_ = timeout });
     }
 
     ruvia::worker_pool pool_{ { .loop_count_ = 2 } };
-    ruvia::stop_source stop_;
-    std::array<std::optional<service::infra::WorkSignal::Waiter>, 2> waiters_;
-    std::array<std::optional<ruvia::root_task<bool>>, 2> pending_;
+    std::shared_ptr<WakeLatch> other_;
 };
 
 void testPriorityAndSettlement() {
     Fixture f;
     auto& box = f.commands;
-    f.listen(1);
-    f.expectDispatch(1);
-    require(box.takeDispatchRequest(), "startup did not recover previously committed rows");
-    f.listen(0);
+    require(box.recover() && !box.recover(), "startup must recover previously committed rows exactly once");
     require(box.enqueue(1, true, command("unbound"), 2) == "stale_session_epoch", "unbound slot took ownership");
     require(box.enqueue(2, true, command("outside"), 2) == "stale_session_epoch", "invalid slot was redirected");
     require(box.enqueue(0, false, command("normal"), 1).empty(), "normal command rejected");
@@ -149,7 +144,7 @@ void testPriorityAndSettlement() {
         auto first = box.take(0, true, 1);
         require(first.size() == 1 && first[0].messageId == "first", "high-priority FIFO or batch bound violated");
         auto& task = first.front();
-        require(task.sessionEpoch == 17 && task.mqttMessageId == "switch" && task.elements == overflow.elements, "the route generation or selected control message changed in transit");
+        require(task.sessionEpoch == 17 && task.executionVersion == "validated-writer" && task.mqttMessageId == "switch" && task.elements == overflow.elements, "the validated configuration, route generation or selected control message changed in transit");
         require(!task.expired(159999) && task.expired(160000), "the last permitted send instant changed");
         processor.track(std::move(task));
         require(processor.startSend("first", 159999) && processor.startSend("first", 160001), "crossing the deadline blocked verification of an already-written command");
@@ -163,31 +158,34 @@ void testPriorityAndSettlement() {
         box.unbind(0);
         require(box.take(0, false, 1).empty(), "detached commands may be delivered on a new socket");
     });
-    f.listen(1);
-    f.expectDispatch(0);
-    require(!box.takeDispatchRequest(), "a receipt triggered a new command claim");
-    const auto results = box.takeResults();
-    require(results.size() == 3 && results[0].commandId == "first" && results[0].deviceId == "motor" && results[0].success, "a late failure replaced or duplicated the confirmed result");
-    require(results[1].commandId == "second" && !results[1].success && results[1].reason == "dispatch_deadline_expired", "the reason for an unsent command was discarded");
-    require(results[2].commandId == "normal" && !results[2].success && results[2].reason == "engine_device_offline", "shutdown lost a queued command");
-    require(box.takeResults().empty(), "failed transaction can be retried by two consumers");
-    box.settled(results);
+    f.expectWake(0, *f.receipts[0]);
+    f.expectIdle(0, *f.dispatch[0]);
+    f.expectIdle(1, *f.receipts[1]);
+    f.on(0, [&] {
+        auto& local = box.local(0);
+        const auto results = local.takeResults({});
+        require(results.size() == 3 && results[0].commandId == "first" && results[0].deviceId == "motor" && results[0].success, "a late failure replaced or duplicated the confirmed result");
+        require(results[1].commandId == "second" && !results[1].success && results[1].reason == "dispatch_deadline_expired", "the reason for an unsent command was discarded");
+        require(results[2].commandId == "normal" && !results[2].success && results[2].reason == "engine_device_offline", "shutdown lost a queued command");
+        require(local.takeResults({}).empty(), "failed transaction can be retried by two consumers");
+        box.settled(results);
+    });
 }
 
 void testOfflineRecoveryAndBatching() {
     Fixture f;
     auto& box = f.commands;
-    f.listen(0);
-    f.expectDispatch(0);
-    require(box.takeDispatchRequest(), "startup did not recover previously committed rows");
-    f.listen(1);
+    require(box.recover(), "startup did not recover previously committed rows");
     f.on(1, [&] {
-        box.notifyDispatch();
-        box.notifyDispatch();
+        box.local(1).dispatch.notify();
+        box.local(1).dispatch.notify();
     });
-    f.listen(0);
-    f.expectDispatch(1);
-    require(box.takeDispatchRequest() && !box.takeDispatchRequest(), "duplicate wakes were not coalesced");
+    f.on(0, [&] {
+        box.local(0).dispatch.notify();
+    });
+    f.expectWake(1, *f.dispatch[1]);
+    f.expectWake(0, *f.dispatch[0]);
+    f.expectIdle(1, *f.dispatch[1]);
     auto large = command("large");
     large.payload.assign(256 * 1024, 'x');
     require(box.enqueue(0, false, std::move(large), 3).empty(), "one large legal task cannot make progress");
@@ -195,7 +193,7 @@ void testOfflineRecoveryAndBatching() {
     auto batch = box.take(0, false, 3);
     require(batch.size() == 1 && batch[0].messageId == "large", "byte-bounded handoff consumed another task");
     f.on(0, [&] {
-        box.complete(std::move(batch[0]), true, "");
+        box.complete(0, std::move(batch[0]), true, "");
     });
     auto tail = box.take(0, false, 3);
     require(tail.size() == 1 && tail[0].messageId == "tail", "batch truncation dropped a following task");
@@ -211,19 +209,89 @@ void testOfflineRecoveryAndBatching() {
     f.on(0, [&] {
         box.unbind(0);
     });
-    f.listen(1);
-    f.expectDispatch(0);
-    const auto head = box.takeResults();
-    require(head.size() == 256 && head.front().commandId == "large", "the first settlement exceeded its window or lost FIFO order");
-    require(service::command::ResultProjector::collectorState(head[1].success, head[1].reason) == "UNKNOWN", "a session change after writing was treated as a definite rejection");
+    f.expectWake(0, *f.receipts[0]);
     f.on(0, [&] {
+        const auto head = box.local(0).takeResults({});
+        require(head.size() == 256 && head.front().commandId == "large", "the first settlement exceeded its window or lost FIFO order");
+        require(service::command::ResultProjector::collectorState(head[1].success, head[1].reason) == "UNKNOWN", "a session change after writing was treated as a definite rejection");
         box.settled(head);
+        const auto last = box.local(0).takeResults({});
+        require(last.size() == 1 && last.front().commandId == "254", "a burst of shutdown results was dropped or reordered across settlement batches");
+        box.settled(last);
     });
-    f.listen(0);
-    f.expectDispatch(0);
-    const auto last = box.takeResults();
-    require(last.size() == 1 && last.front().commandId == "254", "a burst of shutdown results was dropped or reordered across settlement batches");
-    box.settled(last);
+}
+
+void testReceiptCapacity() {
+    Fixture f;
+    auto& box = f.commands;
+    constexpr std::size_t queueLimit = 20000;
+    std::size_t admitted{};
+    for (; admitted < queueLimit; ++admitted) {
+        if (!box.enqueue(0, false, command(std::to_string(admitted)), queueLimit).empty()) {
+            break;
+        }
+    }
+    require(admitted > 0 && admitted < queueLimit, "in-flight admission has no independent bound");
+    f.on(0, [&] {
+        auto head = box.take(0, false, 1);
+        require(head.size() == 1, "full queue lost its head");
+        box.complete(0, std::move(head.front()), true, "");
+        auto& local = box.local(0);
+        auto first = local.takeResults({});
+        local.retry(std::move(first), {});
+        require(box.enqueue(0, true, command("overflow"), 1) == "queue_capacity_exceeded", "failed settlement freed its reserved slot");
+        const auto retry = local.takeResults(local.nextRetry().value());
+        box.settled(retry);
+        require(box.enqueue(0, true, command("replacement"), 1).empty(), "settled receipt did not release capacity");
+    });
+}
+
+void testIndependentSettlement() {
+    Fixture f;
+    f.bindOther();
+    auto& box = f.commands;
+    const auto now = Commands::Time{};
+    const auto finish = [&](std::size_t index, std::string id, std::string device) {
+        auto task = command(std::move(id));
+        task.deviceId = std::move(device);
+        require(box.enqueue(index, true, std::move(task), 1).empty(), "independent command could not enter its device queue");
+        f.on(index, [&] {
+            auto tasks = box.take(index, true, 1);
+            require(tasks.size() == 1, "missing device command");
+            box.complete(index, std::move(tasks.front()), true, "");
+        });
+    };
+    finish(0, "failed", "A");
+    finish(0, "unrelated", "B");
+    f.on(0, [&] {
+        auto& local = box.local(0);
+        auto mixed = local.takeResults(now);
+        require(mixed.size() == 2, "initial receipt batch lost a result");
+        local.retry(std::move(mixed), now);
+        auto isolated = local.takeResults(now);
+        require(isolated.size() == 1 && isolated.front().commandId == "failed", "failed batch did not isolate the first device");
+        local.retry(std::move(isolated), now);
+    });
+    finish(0, "successor", "A");
+    finish(1, "remote", "C");
+    f.expectWake(1, *f.receipts[1]);
+    f.on(1, [&] {
+        auto remote = box.local(1).takeResults(now);
+        require(remote.size() == 1 && remote.front().commandId == "remote", "a different Worker owned or stalled local receipts");
+        box.settled(remote);
+    });
+    f.on(0, [&] {
+        auto& local = box.local(0);
+        const auto unrelated = local.takeResults(now);
+        require(unrelated.size() == 1 && unrelated.front().commandId == "unrelated", "a failed device delayed another device or its own successor overtook it");
+        box.settled(unrelated);
+        const auto retry = local.nextRetry();
+        require(retry && *retry > now && local.takeResults(*retry - std::chrono::nanoseconds(1)).empty(), "receipt retried before its deadline");
+        const auto restored = local.takeResults(*retry);
+        require(restored.size() == 2 && restored[0].commandId == "failed" && restored[1].commandId == "successor", "same-device retry order changed");
+        box.settled(restored);
+        require(!local.nextRetry() && local.takeResults(*retry).empty(), "settled receipt left an active retry");
+    });
 }
 
 } // namespace
@@ -232,6 +300,8 @@ int main() {
     try {
         testPriorityAndSettlement();
         testOfflineRecoveryAndBatching();
+        testIndependentSettlement();
+        testReceiptCapacity();
         std::cout << "protocol task tests passed\n";
         return EXIT_SUCCESS;
     } catch (const std::exception& error) {

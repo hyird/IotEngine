@@ -26,7 +26,7 @@ class DeptController final {
     RUVIA_ROUTES_END
 
   private:
-    ruvia::task<ruvia::http_response> list(ruvia::context& c, const DeptListQuery& query) {
+    ruvia::task<ruvia::http_response> list(ruvia::buffered_context& c, const DeptListQuery& query) {
         const auto keyword = query.get<"keyword">()
             ? std::optional<std::string_view>(query.get<"keyword">()->view())
             : std::nullopt;
@@ -39,21 +39,21 @@ class DeptController final {
         co_return c.json(service::common::ok<DeptPageResponse>(co_await DeptService::list(c, query.get<"page">(), query.get<"pageSize">(), keyword, status, parentId)));
     }
 
-    ruvia::task<ruvia::http_response> options(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> options(ruvia::buffered_context& c) {
         co_return c.json(service::common::ok<DeptOptionsResponse>(co_await DeptService::options(c)));
     }
 
-    ruvia::task<ruvia::http_response> create(ruvia::context& c, const CreateDeptBody& body) {
+    ruvia::task<ruvia::http_response> create(ruvia::buffered_context& c, const CreateDeptBody& body) {
         co_await DeptService::create(c, body);
         co_return c.json(service::common::operation("创建成功"));
     }
 
-    ruvia::task<ruvia::http_response> update(ruvia::context& c, const DeptIdParams& params, const UpdateDeptBody& body) {
+    ruvia::task<ruvia::http_response> update(ruvia::buffered_context& c, const DeptIdParams& params, const UpdateDeptBody& body) {
         co_await DeptService::update(c, params.get<"id">().view(), body);
         co_return c.json(service::common::operation("更新成功"));
     }
 
-    ruvia::task<ruvia::http_response> remove(ruvia::context& c, const DeptIdParams& params) {
+    ruvia::task<ruvia::http_response> remove(ruvia::buffered_context& c, const DeptIdParams& params) {
         co_await DeptService::remove(c, params.get<"id">().view());
         co_return c.json(service::common::operation("删除成功"));
     }

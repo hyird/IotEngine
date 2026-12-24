@@ -192,7 +192,7 @@ int main() {
         auto& app = ruvia::app();
         std::exception_ptr failure;
         app.disable_blocking_pool()
-            .append_listener({ .address_ = "127.0.0.1", .http_ = port })
+            .append_listener({ .address_ = "127.0.0.1", .service_ = ruvia::http_service{ .port_ = port } })
             .set_workers({ .worker_count_ = 1 })
             .install(ruvia::use_http_client({ .alias_ = "probe", .base_url_ = url, .request_timeout_ = std::chrono::seconds(5) }))
             .use_worker_state<service::common::UuidV7State>()

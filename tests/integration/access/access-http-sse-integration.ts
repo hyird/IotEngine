@@ -7,13 +7,13 @@ import {
     signAccessToken,
     until,
 } from '../../fixtures/integration/integration-helpers-fixture';
-import { sharedChannel } from '../../fixtures/redis/redis_channel.fixture';
 
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
 const admin = ADMIN_USER_ID;
 const tag = `access_http_${crypto.randomUUID()}`;
 const point = crypto.randomUUID();
+const peer = crypto.randomUUID();
 let model = '',
     link = '',
     device = '',
@@ -156,8 +156,6 @@ async function publicFrames(path: string, accessKey: string) {
         },
     };
 }
-const publishChange = (topic: string, ids: string[]) =>
-    redis.send('PUBLISH', [sharedChannel(redisUrl, `live:topic:${topic}`), ids.join(',')]);
 try {
     await ensureAuthSession(db, admin);
     await request('GET', '/v1/open-access/keys', undefined, 11004, null);
@@ -222,6 +220,66 @@ try {
     });
     key = created.id;
     assert.match(created.accessKey, /^ak_[0-9a-f]{48}$/);
+    const active = 'iot:open-access:session:active';
+    const [creation] = await db`SELECT id, attempts, published_at, claim_id FROM outbox_event
+        WHERE aggregate_type='access_key' AND aggregate_id=${key} AND action='created'`;
+    assert(creation.published_at, 'successful key creation left an unsettled refresh');
+    assert.equal(creation.attempts, 1);
+    assert.equal(creation.claim_id, null);
+    const version = await redis.get(active);
+    assert(version?.startsWith(`${creation.id}:`), 'key projection lost its event identity');
+    const prefix = 'iot:open-access:session:version:';
+    let cursor = '0';
+    const snapshots = new Set<string>();
+    do {
+        const [next, keys] = (await redis.send('SCAN', [
+            cursor,
+            'MATCH',
+            `${prefix}${creation.id}:*`,
+            'COUNT',
+            '200',
+        ])) as [string, string[]];
+        for (const id of keys) snapshots.add(id);
+        cursor = String(next);
+    } while (cursor !== '0');
+    assert.deepEqual(
+        [...snapshots],
+        [prefix + version],
+        'one key mutation built duplicate snapshots'
+    );
+
+    // Reopen only the settlement, as when the Redis activation reply is lost.
+    // A compensating delivery must not even need a second database snapshot.
+    const sessionId = crypto.randomUUID();
+    const { tokenVersion } = await ensureAuthSession(db, admin, { sessionId });
+    try {
+        await db.begin(async (tx) => {
+            await tx`LOCK TABLE open_access_key_device IN ACCESS EXCLUSIVE MODE`;
+            await db`UPDATE outbox_event SET published_at=NULL,available_at=now() WHERE id=${creation.id}`;
+            const logout = await fetch(`${apiBase}/v1/auth/logout`, {
+                method: 'POST',
+                headers: {
+                    Authorization: `Bearer ${signAccessToken(admin, { sessionId, tokenVersion })}`,
+                },
+                signal: AbortSignal.timeout(5000),
+            });
+            assert.equal(logout.status, 200);
+            await logout.arrayBuffer();
+            await until(
+                async () => {
+                    const [event] = await tx`SELECT published_at,claim_id,attempts FROM outbox_event
+                    WHERE id=${creation.id}`;
+                    return event.published_at && event.claim_id === null && event.attempts === 2;
+                },
+                'compensation tried to rebuild the already active access snapshot',
+                5000
+            );
+            assert.equal(await redis.get(active), version);
+        });
+    } finally {
+        await db`DELETE FROM outbox_event WHERE event_type='auth.revoked' AND aggregate_id=${sessionId}`;
+        await db`DELETE FROM sys_auth_session WHERE id=${sessionId}`;
+    }
     assert(
         (await request('GET', '/v1/open-access/keys')).some((row: { id: string }) => row.id === key)
     );
@@ -342,40 +400,6 @@ try {
         if (ready) break;
         assert(Date.now() < enabledDeadline, 'enabled AccessKey projection did not recover');
         await Bun.sleep(25);
-    }
-    // Entity-level trigger: a change of another device is not this key's
-    // snapshot; the next change of the requested device is revision 2. The
-    // realtime view reads the asynchronously published runtime projection.
-    const projected = Date.now() + 15000;
-    while (
-        (
-            await fetch(`${apiBase}/open-api/device/realtime?deviceId=${device}`, {
-                headers: { 'X-Access-Key': rotated.accessKey, Accept: 'application/json' },
-            })
-        ).status !== 200
-    ) {
-        assert(Date.now() < projected, 'device realtime projection was not published');
-        await Bun.sleep(50);
-    }
-    const frames = await publicFrames(
-        `/open-api/device/realtime?deviceId=${device}`,
-        rotated.accessKey
-    );
-    try {
-        await ensureAuthSession(db, admin);
-        const initial = await frames.next();
-        assert.equal(initial.event, 'snapshot');
-        assert.equal(initial.id, '1');
-        await publishChange('device.realtime', [crypto.randomUUID()]);
-        await publishChange('device.state', [crypto.randomUUID()]);
-        await publishChange('device.realtime', [device]);
-        let frame = await frames.next();
-        while (frame.event === 'heartbeat') frame = await frames.next();
-        assert.equal(frame.event, 'snapshot');
-        assert.equal(frame.id, '2', 'unrelated device changes must not resend the snapshot');
-        assert.equal(JSON.parse(frame.data).code, 0);
-    } finally {
-        frames.close();
     }
     const webhooks = () => request('GET', `/v1/open-access/webhooks?accessKeyId=${key}`);
     assert.deepEqual(await webhooks(), []);
@@ -532,9 +556,12 @@ try {
     );
     await request('DELETE', `/v1/open-access/webhooks/${webhook}`);
     assert.deepEqual(await webhooks(), []);
+    await request('PUT', `/v1/devices/${device}`, { status: 'enabled' });
+    await db`INSERT INTO device(id,name,link_id,protocol_config_id,protocol_params,created_by)
+        VALUES(${peer},${peer},${link},${model},'{"device_code":"D002","slave_id":2,"modbus_mode":"TCP"}'::jsonb,${admin})`;
     const source = await openTelemetrySource(db);
     try {
-        await source.attach(device);
+        await source.attach(device, peer);
         await request('PUT', `/v1/open-access/keys/${key}`, {
             scopes: ['device:realtime', 'device:history'],
         });
@@ -565,6 +592,39 @@ try {
             }
         } finally {
             history.close();
+        }
+        // Use real commits on both devices. Only the granted device advances
+        // the stream; its revision must carry the newly committed value.
+        const realtime = `/open-api/device/realtime?deviceId=${device}`;
+        await until(
+            async () => {
+                const response = await fetch(apiBase + realtime, {
+                    headers: { 'X-Access-Key': rotated.accessKey, Accept: 'application/json' },
+                });
+                await response.arrayBuffer();
+                return response.ok;
+            },
+            'device realtime projection was not published',
+            15000
+        );
+        const frames = await publicFrames(realtime, rotated.accessKey);
+        try {
+            const initial = await frames.next();
+            assert.equal(initial.event, 'snapshot');
+            assert.equal(initial.id, '1');
+            await source.report([{ device: peer, values: { [point]: 77 } }]);
+            // Keep the subject's update out of the peer's SSE coalescing window.
+            await Bun.sleep(400);
+            await source.report([{ device, values: { [point]: 39 } }]);
+            let frame = await frames.next();
+            while (frame.event === 'heartbeat') frame = await frames.next();
+            assert.equal(frame.event, 'snapshot');
+            assert.equal(frame.id, '2', 'unrelated device changes must not resend the snapshot');
+            const payload = JSON.parse(frame.data);
+            assert.equal(payload.code, 0);
+            assert.equal(payload.data.points[0].value, 39);
+        } finally {
+            frames.close();
         }
     } finally {
         await source.close();
@@ -612,7 +672,7 @@ try {
         await db`DELETE FROM open_access_key_device WHERE access_key_id=${key}`;
         await db`UPDATE open_access_key SET deleted_at=NOW() WHERE id=${key}`;
     }
-    if (device) await db`UPDATE device SET deleted_at=NOW() WHERE id=${device}`;
+    if (device) await db`UPDATE device SET deleted_at=NOW() WHERE id IN (${device},${peer})`;
     if (link) await db`UPDATE link SET status='disabled',deleted_at=NOW() WHERE id=${link}`;
     if (model) await db`UPDATE protocol_config SET deleted_at=NOW() WHERE id=${model}`;
     await db`DELETE FROM sys_user_role WHERE user_id IN (SELECT id FROM sys_user WHERE username=${tag})`;

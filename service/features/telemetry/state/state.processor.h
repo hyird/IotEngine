@@ -100,6 +100,7 @@ class SnapshotBatch final {
 
   private:
     std::string rows_{ "[" };
+    std::vector<ruvia::uuid> syncDevices_;
     std::size_t count_{};
 };
 

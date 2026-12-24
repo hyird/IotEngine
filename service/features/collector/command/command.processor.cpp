@@ -122,13 +122,13 @@ void CollectorCommandProcessor::finish(std::string_view commandId, bool success,
         {},
         reason
     );
-    commands_.complete(std::move(task), success, reason);
+    commands_.complete(workerIndex_, std::move(task), success, reason);
     pending_.erase(current);
 }
 
 void CollectorCommandProcessor::failUndeliverable(message::ProtocolTask&& task, std::string_view reason, std::string_view remoteAddress) {
     service::packet_log::write(service::packet_log::Level::Warn, "COMMAND_FAILED", logContext(task, remoteAddress), {}, reason);
-    commands_.complete(std::move(task), false, reason);
+    commands_.complete(workerIndex_, std::move(task), false, reason);
 }
 
 service::packet_log::Context CollectorCommandProcessor::logContext(const message::ProtocolTask& task, std::string_view remoteAddress) const noexcept {

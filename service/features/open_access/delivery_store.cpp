@@ -110,24 +110,28 @@ ruvia::task<std::uint64_t> persist(ruvia::web_worker_context& context, const std
     co_return static_cast<std::uint64_t>(result.front().at("published").as<std::int64_t>().value());
 }
 
-ruvia::task<Batch> advance(ruvia::web_worker_context& context, Capacity capacity, common::LiveSubscription& subscription) {
-    auto& [initial, retries, bytes, busyDevices, busyRetries] = capacity;
+ruvia::task<Batch> advance(ruvia::web_worker_context& context, Capacity capacity) {
+    auto& [initial, retries, bytes, busyDevices, busyRetries, busyRetryTargets] = capacity;
     Batch batch;
     if (bytes >= kDeliveryBytes || (!initial && !retries)) {
         co_return batch;
     }
     const bool empty = initial == kInitialLimit && retries == kRetryLimit;
+    const int initialSlots = initial;
     busyDevices.push_back('}');
     busyRetries.push_back('}');
-    const auto rows = co_await ruvia::db(context).query(persistence::kDueDeliveries, std::move(busyDevices), std::move(busyRetries), initial, retries, static_cast<std::int64_t>(kDeliveryBytes - bytes), empty);
+    busyRetryTargets.push_back('}');
+    const auto rows = co_await ruvia::db(context).query(persistence::kDueDeliveries, std::move(busyDevices), std::move(busyRetries), initial, retries, static_cast<std::int64_t>(kDeliveryBytes - bytes), empty, std::move(busyRetryTargets));
     const auto first = rows.front();
     batch.published = static_cast<std::uint64_t>(first.at("published").as<std::int64_t>().value());
     batch.retired = first.at("retired").as<std::int64_t>().value() != 0;
+    // 在装载实时视图前记下截止，不等网络和写回。只有本轮确实推进了队首才立即续取。
+    if (batch.published || batch.retired) {
+        batch.deadline = std::chrono::steady_clock::now();
+    } else if (const auto delay = first.at("delay").as<std::int64_t>()) {
+        batch.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(*delay);
+    }
     if (first.at("event_id").is_null()) {
-        // 已到期但没有足够字节时等在途结果归还容量，不能空转。
-        if (const auto delay = first.at("delay").as<std::int64_t>(); delay && (*delay > 0 || empty)) {
-            batch.delay = std::chrono::milliseconds(std::max<std::int64_t>(1, *delay));
-        }
         co_return batch;
     }
     Catalog devices;
@@ -147,7 +151,6 @@ ruvia::task<Batch> advance(ruvia::web_worker_context& context, Capacity capacity
             }
         }
     }
-    subscription.include(realtimeIds);
     const auto realtime = co_await loadRealtimeDataBatch(context, realtimeIds, devices);
     const auto masterKey = common::masterSecretKey(context);
     for (const auto row : rows) {
@@ -171,7 +174,14 @@ ruvia::task<Batch> advance(ruvia::web_worker_context& context, Capacity capacity
             break;
         }
         bytes += size;
+        if (!item.previousAttempts) {
+            --initial;
+        }
         batch.attempts.push_back(std::move(item));
+    }
+    // 整页都可能来自少数设备。新占位后才能看到被遮挡的其他设备，不能等慢目标回执。
+    if (first.at("full_page").as<bool>().value() && initial > 0 && initial < initialSlots && bytes < kDeliveryBytes) {
+        batch.deadline = std::chrono::steady_clock::now();
     }
     co_return batch;
 }

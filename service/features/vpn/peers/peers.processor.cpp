@@ -215,9 +215,12 @@ ruvia::task<DesktopDemand> reclaimUnusedPeers(Context& context) {
         ruvia::pg_transaction locks(transaction);
         co_await locks.advisory_lock(service::message::lock::kVpnReconciliation);
         co_await locks.advisory_lock(service::message::lock::kVpnAddressAllocation);
+        // Only abandoned registrations expire here. A revoked Edge reserves
+        // its identity for reactivation and may still owe a stop receipt.
         auto stale = transaction.repository<Peer>().delete_builder();
         stale.where(Peer::column<"peer_type">() == "edge")
             .and_where(Peer::column<"status">() == "revoked")
+            .and_where(Peer::column<"revoked_at">().is_null())
             .and_where(Peer::column<"release_id">().is_null())
             .and_where(updatedIdleMs >= ruvia::db_expr::value(service::message::vpn::kDesktopSessionLeaseMs));
         stale.returning({ Peer::column<"network_id">().select() });

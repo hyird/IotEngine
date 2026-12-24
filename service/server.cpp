@@ -308,7 +308,7 @@ void configureServer(
         .on_error(&handleError)
         .append_listener(ruvia::listen_config{
             .address_ = process.host,
-            .http_ = process.port,
+            .service_ = ruvia::http_service{ .port_ = process.port },
         })
         .set_workers(ruvia::application_worker_config{
             .worker_count_ = components->budget.count,

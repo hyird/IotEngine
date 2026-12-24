@@ -30,7 +30,7 @@ class FirmwareDownloadRoutes final {
     RUVIA_ROUTES_END
 
   private:
-    ruvia::task<ruvia::http_response> download(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> download(ruvia::buffered_context& c) {
         // The response must keep its file after this local path is destroyed.
         const auto path = c.worker_state<std::filesystem::path>();
         const ruvia::http_header_view headers[]{ { "Content-Disposition", "attachment; filename=firmware.bin" } };
@@ -91,7 +91,7 @@ void serveAndVerify(const std::filesystem::path& path, const std::string& conten
     auto started = ready.get_future();
     // Linux file reads use the same asynchronous I/O pool as the application.
     app.set_blocking_pool({ .thread_count_ = 1 })
-        .append_listener({ .address_ = "127.0.0.1", .http_ = port })
+        .append_listener({ .address_ = "127.0.0.1", .service_ = ruvia::http_service{ .port_ = port } })
         .set_workers({ .worker_count_ = 1, .process_signal_handlers_ = ruvia::process_signal_handler_policy::external_owner })
         .use_worker_state<std::filesystem::path>([path] {
             return path;

@@ -1,9 +1,11 @@
 #pragma once
 
+#include <bitset>
 #include <chrono>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <exception>
 #include <functional>
 #include <map>
@@ -11,10 +13,10 @@
 #include <mutex>
 #include <optional>
 #include <set>
-#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include <ruvia/redis_executor.h>
 #include <ruvia/task.h>
@@ -28,12 +30,24 @@
 
 namespace service::edge {
 
+enum class Queue { Configuration,
+                   Terminal,
+                   SerialDebug,
+                   Command,
+                   Vpn,
+                   Task };
+
+constexpr std::size_t queueIndex(Queue queue) noexcept {
+    return static_cast<std::size_t>(queue);
+}
+
+using QueueSet = std::bitset<queueIndex(Queue::Task) + 1>;
+
 // 会话在所属 Worker 上同步收到的通知。
 struct SessionCallbacks final {
-    // 下行队列有新内容。
-    std::function<void()> wake;
-    // 配置对象发生变化；为空表示范围未知。
-    std::function<void(std::span<const std::string_view>)> changed;
+    std::function<void(QueueSet)> wake;
+    // 目录已按设备、链路和协议模型筛选。
+    std::function<void()> changed;
     // 同一节点已有新会话。只在被替换的会话所属 Worker 上执行。
     std::function<void()> replaced;
 };
@@ -43,28 +57,78 @@ class SessionDispatcher;
 // 目录只路由提示，不持有连接或任务。真实下行内容及授权仍由节点队列和会话租约决定。
 class SessionDirectory final {
   public:
-    void notify(SessionDispatcher& origin, std::string_view nodeId);
+    void notify(SessionDispatcher& origin, std::string_view nodeId, Queue queue);
+    void configurationChanged(std::string_view ids);
+    void enrollmentChanged(std::string_view nodeId);
+
+    // 待注册连接依协议在下一次心跳升级。只在注册窗口和审批变更后核对节点。
+    class EnrollmentWatch final {
+      public:
+        EnrollmentWatch(SessionDirectory& directory, const std::string& nodeId);
+        EnrollmentWatch(const EnrollmentWatch&) = delete;
+        EnrollmentWatch& operator=(const EnrollmentWatch&) = delete;
+        ~EnrollmentWatch();
+        [[nodiscard]] bool changed();
+
+      private:
+        SessionDirectory& directory_;
+        std::multimap<std::string, bool, std::less<>>::iterator entry_;
+    };
+
+    // 首次加载和引用集合变化时，读事务期间新引用的失效事件不能漏掉。
+    class ConfigurationRead final {
+      public:
+        explicit ConfigurationRead(SessionDirectory& directory);
+        ConfigurationRead(const ConfigurationRead&) = delete;
+        ConfigurationRead& operator=(const ConfigurationRead&) = delete;
+        ~ConfigurationRead();
+
+        [[nodiscard]] bool index(std::string_view nodeId, std::uint64_t epoch, const std::set<std::string, std::less<>>& references);
+
+      private:
+        SessionDirectory& directory_;
+        std::multiset<std::uint64_t>::iterator start_;
+    };
+
+    [[nodiscard]] ConfigurationRead beginConfigurationRead() { return ConfigurationRead(*this); }
 
   private:
     friend class SessionDispatcher;
 
-    // 每个 Worker 最多一个待处理唤醒。超出定向提示容量时合并为该 Worker 全部会话。
+    struct Pending final {
+        std::uint64_t epoch{};
+        QueueSet queues;
+        bool changed{};
+    };
+
+    // 每个在线节点最多一条待处理通知，每个 Worker 最多一次唤醒。
     struct Inbox final {
-        static constexpr std::size_t kLimit = 256;
         ruvia::worker_ref worker;
         std::weak_ptr<infra::WakeLatch> wake;
-        std::set<std::string, std::less<>> nodes;
-        bool all{};
+        std::map<std::string, Pending, std::less<>> nodes;
+
+        Pending& post(std::string_view nodeId, std::uint64_t epoch);
     };
+
+    // nodeId 借用 routes_ 的键，删除路由前移除引用。空键只索引持有引用的会话。
+    using Index = std::map<std::string, std::set<std::string_view>, std::less<>>;
 
     struct Route final {
         Inbox* inbox;
         std::uint64_t epoch;
         std::weak_ptr<SessionCallbacks> callbacks;
+        std::vector<Index::iterator> references;
     };
+
+    void unindex(std::string_view nodeId, Route& route) noexcept;
 
     std::mutex mutex_;
     std::map<std::string, Route, std::less<>> routes_;
+    std::multimap<std::string, bool, std::less<>> enrollments_;
+    Index index_;
+    std::uint64_t generation_{};
+    std::multiset<std::uint64_t> readers_;
+    std::deque<std::pair<std::uint64_t, std::string>> changes_;
 };
 
 class SessionDispatcher final {
@@ -80,11 +144,9 @@ class SessionDispatcher final {
 
     void drain();
 
-    void notifyChanged(std::span<const std::string_view> ids) const;
-
   private:
     friend class SessionDirectory;
-    void deliver(std::string_view nodeId);
+    void deliver(std::string_view nodeId, const SessionDirectory::Pending& pending);
 
     struct Target final {
         std::uint64_t epoch;
@@ -138,19 +200,19 @@ ruvia::task<void> release(const Redis& redis, const service::message::RedisChann
 namespace service::edge::dispatch {
 
 template <typename Context>
-void notifyNode(Context& context, std::string_view nodeId) {
+void notifyNode(Context& context, std::string_view nodeId, Queue queue) {
     auto& directory = *context.template worker_state<std::shared_ptr<SessionDirectory>>();
-    directory.notify(context.template worker_state<SessionDispatcher>(), nodeId);
+    directory.notify(context.template worker_state<SessionDispatcher>(), nodeId, queue);
 }
 
 // 脚本正数表示队列有工作。写后断线时结果不确定，仍唤醒检查队列，绝不重发写入。
 template <typename Context, typename Reply>
-ruvia::task<Reply> writeQueue(Context& context, std::string_view nodeId, ruvia::task<Reply> write) {
+ruvia::task<Reply> writeQueue(Context& context, std::string_view nodeId, ruvia::task<Reply> write, Queue queue) {
     Reply reply;
     try {
         reply = co_await std::move(write);
     } catch (const std::exception&) {
-        notifyNode(context, nodeId);
+        notifyNode(context, nodeId, queue);
         throw;
     }
     if constexpr (std::same_as<Reply, ruvia::redis_value>) {
@@ -158,19 +220,19 @@ ruvia::task<Reply> writeQueue(Context& context, std::string_view nodeId, ruvia::
             co_return reply;
         }
     }
-    notifyNode(context, nodeId);
+    notifyNode(context, nodeId, queue);
     co_return reply;
 }
 
 template <typename Context>
-ruvia::task<void> enqueue(Context& context, std::string_view nodeId, std::string key, std::string_view wire) {
+ruvia::task<void> enqueue(Context& context, std::string_view nodeId, std::string key, std::string_view wire, Queue queue) {
     if (nodeId.empty() || wire.empty()) {
         co_return;
     }
     static const ruvia::redis_script script{ session_state::kEnqueueScript };
     const std::string_view keys[]{ key };
     const std::string_view args[]{ wire };
-    const auto reply = co_await writeQueue(context, nodeId, redis(context).eval_script(script, keys, args));
+    const auto reply = co_await writeQueue(context, nodeId, redis(context).eval_script(script, keys, args), queue);
     if (!reply.is_integer()) {
         infra::redis::throwReplyError("enqueue edge task", reply);
     }

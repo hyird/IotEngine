@@ -35,6 +35,7 @@ interface LinkSnapshot {
     delta?: { upsert: LinkItem[]; remove: string[] };
 }
 interface SnapshotStream {
+    readonly sessionId: string;
     next(): Promise<LinkSnapshot>;
     close(): Promise<void>;
 }
@@ -62,10 +63,13 @@ async function open(path: string): Promise<SnapshotStream> {
         signal: controller.signal,
     });
     assert.equal(response.status, 200, `API ${port} returned ${response.status}`);
+    const sessionId = response.headers.get('X-SSE-Session');
+    assert(sessionId, 'dynamic SSE did not expose its session id');
     assert(response.body);
     const reader = response.body.getReader();
     let pending = '';
     return {
+        sessionId,
         async next() {
             const deadline = Date.now() + 10000;
             for (;;) {
@@ -167,7 +171,7 @@ async function api(method: string, path: string, body?: unknown, bearer = token(
     });
     const reply = await response.json();
     assert.equal(response.status, status, `${method} ${path} on ${port}: ${reply.message}`);
-    assert.equal(reply.code, status === 401 ? 11006 : 0, reply.message);
+    assert.equal(reply.code, status === 401 ? 11006 : status === 404 ? 10003 : 0, reply.message);
     return reply.data;
 }
 
@@ -367,6 +371,132 @@ const endpoint = (targets: number) => ({
     mode: 'TCP Client',
     targets: Array.from({ length: targets }, (_, index) => target(index)),
 });
+
+async function dynamicScopes() {
+    const redis = new Bun.RedisClient(redisUrl);
+    const lease = `iot:debug:lease:link:${linkId}`;
+    const initial = await open(`${eventsPath}&debugLinkId=${linkId}`);
+    let filtered: SnapshotStream | undefined;
+    const expectDebug = async () => {
+        assert.equal(linkView(await initial.next())?.id, linkId);
+        const packets = await initial.next();
+        assert.equal(packets.code, 0);
+        assert(Array.isArray(packets.data), 'GET debug scope was lost before the first PUT');
+    };
+    try {
+        await expectDebug();
+        filtered = await open(eventsPath);
+        assert.notEqual(filtered.sessionId, initial.sessionId);
+        assert.equal(linkView(await filtered.next())?.id, linkId);
+        const address = `/v1/links/events/${filtered.sessionId}`;
+        await api('PUT', `/v1/devices/events/${filtered.sessionId}`, {}, token(), 404);
+        // Supersede a scope while its snapshot is suspended. Only the final
+        // scope may be delivered, even if both PUTs have been acknowledged.
+        await db.begin(async (tx) => {
+            await tx`LOCK TABLE link IN ACCESS EXCLUSIVE MODE`;
+            await api('PUT', address, { pageSize: 1 });
+            await until(
+                async () => {
+                    const [row] = await db`SELECT EXISTS (
+                    SELECT 1 FROM pg_locks WHERE relation='link'::regclass AND NOT granted
+                    AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
+                ) AS waiting`;
+                    return Boolean(row.waiting);
+                },
+                'scope snapshot never reached the query barrier',
+                5000
+            );
+            await api('PUT', address, { keyword: `${marker}-absent` });
+        });
+        assert.deepEqual((await filtered.next()).data?.list, []);
+        assert.equal(
+            Number(
+                await redis.send('PUBLISH', [
+                    sharedChannel(redisUrl, `live:session:${filtered.sessionId}`),
+                    '',
+                ])
+            ),
+            0,
+            'scope updates must not have a Redis audience'
+        );
+
+        // Recover both a GET-only scope and a later PUT scope from the same
+        // subscription outage. Only kill multiplexers in this fixture's DB.
+        const database = Number(new URL(redisUrl).pathname.slice(1) || '0');
+        const clients = String(await redis.send('CLIENT', ['LIST', 'TYPE', 'PUBSUB']));
+        const workers = clients.split('\n').flatMap((line) => {
+            if (
+                !line.includes(` db=${database} `) ||
+                Number(line.match(/ sub=(\d+)/)?.[1] ?? 0) < 2
+            )
+                return [];
+            const id = line.match(/(?:^| )id=(\d+)(?: |$)/)?.[1];
+            return id ? [id] : [];
+        });
+        assert(workers.length >= 2, 'missing multi-Worker LiveHub subscriptions');
+        for (const id of workers) {
+            assert.equal(Number(await redis.send('CLIENT', ['KILL', 'ID', id])), 1);
+        }
+        await expectDebug();
+        assert.deepEqual((await filtered.next()).data?.list, [], 'recovery lost the last PUT');
+
+        // Busy link deltas postpone idle comments, but must not postpone the
+        // independent renewal of the packet subscription on this same stream.
+        assert.equal(Number(await redis.send('PEXPIRE', [lease, '60000'])), 1);
+        let revision = 0;
+        await until(
+            async () => {
+                const name = `${marker}-${++revision}`;
+                await db`UPDATE link SET name=${name} WHERE id=${linkId}`;
+                await redis.send('PUBLISH', [sharedChannel(redisUrl, 'live:topic:link'), linkId]);
+                const delta = await initial.next();
+                assert.equal(delta.delta?.upsert[0]?.name, name);
+                return Number(await redis.send('PTTL', [lease])) > 60000;
+            },
+            'link deltas starved the authorized debug lease',
+            22000,
+            1000
+        );
+
+        // An explicit empty scope removes the GET debug subscription. A
+        // recovery snapshot must not fetch packets or extend its lease again.
+        await api('PUT', `/v1/links/events/${initial.sessionId}`, {});
+        assert.equal(Number(await redis.send('PEXPIRE', [lease, '60000'])), 1);
+        await redis.send('PUBLISH', [sharedChannel(redisUrl, 'auth:revoke'), `user:${admin}`]);
+        assert.equal(linkView(await initial.next())?.id, linkId);
+        const remaining = Number(await redis.send('PTTL', [lease]));
+        assert(remaining > 0 && remaining <= 60000, 'removed debug scope renewed its lease');
+        assert.deepEqual((await filtered.next()).data?.list, []);
+        await api('PUT', address, {});
+        assert.equal(
+            linkView(await filtered.next())?.id,
+            linkId,
+            'empty PUT did not restore defaults'
+        );
+        await filtered.close();
+        filtered = undefined;
+        await until(async () => {
+            const response = await fetch(apiBase + address, {
+                method: 'PUT',
+                headers: { Authorization: `Bearer ${token()}`, 'Content-Type': 'application/json' },
+                body: '{}',
+                signal: AbortSignal.timeout(5000),
+            });
+            const body = await response.json();
+            if (response.status === 200) return false;
+            assert.equal(response.status, 404);
+            assert.equal(body.code, 10003);
+            return true;
+        }, 'closed SSE retained a routable scope');
+        console.log('PASS directed SSE scope, recovery, debug renewal and session teardown');
+    } finally {
+        await initial.close();
+        await filtered?.close();
+        redis.close();
+        await db`UPDATE link SET name=${marker} WHERE id=${linkId}`;
+    }
+}
+
 let streams: SnapshotStream[] = [];
 let raw: PausedStream | undefined;
 try {
@@ -401,6 +531,7 @@ try {
 
     await Promise.all(streams.map((stream) => stream.close()));
     streams = [];
+    await dynamicScopes();
     // About 4 MiB of targets: one snapshot exceeds the application receive buffer.
     const targetCount = 10000;
     await db`UPDATE link SET endpoint=${endpoint(targetCount)}::jsonb WHERE id=${linkId}`;

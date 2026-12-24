@@ -14,6 +14,7 @@
 
 #include "service/common/http/http.h"
 #include "service/common/types/uuid.h"
+#include "service/infra/database/commit.h"
 #include "service/infra/worker/uuid_v7.h"
 #include "service/modules/protocol/config/write.internal.h"
 #include "service/modules/protocol/protocol.tables.entity.h"
@@ -64,7 +65,7 @@ ruvia::json_value appendPoint(std::string_view previous, std::string_view pointI
 
 ruvia::task<void> ProtocolPointService::createDlt645Point(service::middleware::RequestContext& c, std::string_view id, const CreateDlt645PointBody& body) {
     (void)co_await internal::ownedProtocol(c, id);
-    const auto events = co_await db(c).in_transaction([&c, id, &body](ruvia::db_transaction& transaction) -> ruvia::task<std::vector<std::string>> {
+    const auto result = co_await infra::database::commitAndNotify(db(c), [&c, id, &body](ruvia::db_transaction& transaction) -> ruvia::task<internal::Projection> {
         const auto configuration = co_await internal::lockConfig(transaction, id);
         if (configuration.get<"protocol">() != "DLT645") {
             service::common::fail(16004, "此点位接口仅支持 DL/T645", 400);
@@ -77,8 +78,11 @@ ruvia::task<void> ProtocolPointService::createDlt645Point(service::middleware::R
             entities::ProtocolConfigEntity::column<"updated_at">().set_now()
         };
         co_return co_await internal::stageUpdate(c, transaction, id, configurationChanges);
-    });
-    co_await internal::publishUpdate(c, id, events);
+    },
+                                                                  [&](const internal::Projection& projection) {
+                                                                      projection.notify(c, id);
+                                                                  });
+    co_await result.deliver(c, id);
 }
 
 } // namespace service::protocol

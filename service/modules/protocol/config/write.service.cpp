@@ -14,6 +14,7 @@
 #include "service/modules/link/link.tables.entity.h"
 #include "service/modules/protocol/config/write.internal.h"
 #include "service/modules/protocol/derived/derived.service.h"
+#include "service/modules/protocol/protocol.entity.h"
 #include "service/modules/protocol/protocol.error.h"
 #include "service/modules/protocol/protocol.tables.entity.h"
 #include "service/modules/protocol/validation/validation.service.h"
@@ -23,10 +24,9 @@ namespace service::protocol::internal {
 
 // 更新与加点在事务前检查所有权，删除则在取得配置锁后的事务内检查。
 ruvia::task<std::string> ownedProtocol(middleware::RequestContext& c, std::string_view id, ruvia::db_transaction* transaction) {
-    auto configs = transaction ? transaction->repository<entities::ProtocolConfigEntity>() : db(c).repository<entities::ProtocolConfigEntity>();
     ruvia::db_find_options options;
     options.where_ = common::database::activeId<entities::ProtocolConfigEntity>(id);
-    const auto existing = co_await configs.find_first(options);
+    const auto existing = co_await (transaction ? transaction->repository<entities::ProtocolConfigEntity>().find_first(options) : db(c).repository<entities::ProtocolConfigEntity>().find_first(options));
     if (!existing) {
         common::fail(kNotFoundErrorCode, "协议配置不存在", 404);
     }
@@ -56,50 +56,64 @@ ruvia::task<entities::ProtocolConfigEntity> lockConfig(ruvia::db_transaction& tr
     co_return std::move(*locked);
 }
 
-ruvia::task<std::vector<std::string>> edgeNodeReferences(ruvia::db_transaction& transaction, std::string_view configId) {
+ruvia::task<References> references(ruvia::db_transaction& transaction, std::string_view configId) {
     using Device = service::device::entities::DeviceEntity;
     using Link = service::link::entities::LinkEntity;
     using Source = service::device::entities::ExternalIoSourceEntity;
     const auto edgeNodeId = common::database::text(Link::column<"edge_node_id">("l").to_expr());
     auto query = transaction.repository<Device>().query_builder("d");
-    query.select({ { "value0", edgeNodeId } })
+    query.select({ Device::column<"id">("d").coalesce_text("", "device"), Link::column<"edge_node_id">("l").coalesce_text("", "node") })
         .join<Link>(ruvia::db_join_type::inner, "l", Link::column<"id">("l") == Device::column<"link_id">("d"))
         .join<Source>(ruvia::db_join_type::left, "io", Source::column<"device_id">("io") == Device::column<"id">("d"))
         .where((Device::column<"protocol_config_id">("d").to_expr() == common::database::uuid(configId)) || (Source::column<"protocol_config_id">("io").to_expr() == common::database::uuid(configId)))
         .and_where(Device::column<"deleted_at">("d").is_null())
-        .and_where(Link::column<"execution">("l").to_expr() == "edge")
         .and_where(Link::column<"deleted_at">("l").is_null())
-        .and_where(Link::column<"edge_node_id">("l").is_not_null())
-        .distinct()
         .order_by(edgeNodeId);
-    return query.get_scalars<std::string>();
+    References result;
+    for (auto rows = co_await query.get_many<entities::ConfigBinding>(); auto& row : rows) {
+        if (!result.devices.empty()) {
+            result.devices.push_back(',');
+        }
+        result.devices.append(row.get<"device">());
+        const auto& node = row.get<"node">();
+        if (!node.empty() && (result.nodes.empty() || result.nodes.back() != node)) {
+            result.nodes.push_back(std::move(row).take<"node">());
+        }
+    }
+    co_return result;
 }
 
-ruvia::task<std::vector<std::string>> stageUpdate(
+ruvia::task<Projection> stageUpdate(
     middleware::RequestContext& c,
     ruvia::db_transaction& transaction,
     std::string_view id,
     std::span<const ruvia::db_assignment> changes,
-    std::optional<std::vector<std::string>> nodeIds
+    std::optional<References> bindings
 ) {
     (void)co_await transaction.repository<entities::ProtocolConfigEntity>().update(
         service::common::database::activeId<entities::ProtocolConfigEntity>(id),
         changes
     );
-    if (!nodeIds) {
-        nodeIds = co_await edgeNodeReferences(transaction, id);
+    if (!bindings) {
+        bindings = co_await references(transaction, id);
     }
-    for (auto& nodeId : *nodeIds) {
+    for (auto& nodeId : bindings->nodes) {
         nodeId = co_await common::stageEdgeSnapshot(c, transaction, nodeId, c.userId);
     }
-    co_return std::move(*nodeIds);
+    co_return Projection{ std::move(bindings->devices), std::move(bindings->nodes) };
 }
 
-ruvia::task<void> publishUpdate(middleware::RequestContext& c, std::string_view id, const std::vector<std::string>& events) {
-    common::changed(c, message::live::topic::kProtocol, id);
+void Projection::notify(middleware::RequestContext& c, std::string_view id) const {
+    if (!devices.empty()) {
+        common::configurationChanged(c, devices);
+    }
     if (!events.empty()) {
         common::outboxReady(c);
     }
+    common::changed(c, message::live::topic::kProtocol, id);
+}
+
+ruvia::task<void> Projection::deliver(middleware::RequestContext& c, std::string_view id) const {
     for (const auto& eventId : events) {
         try {
             (void)co_await service::common::queueEdgeSnapshot(c, eventId);

@@ -155,10 +155,14 @@ void CollectorPacketProcessor::deadlineUnresolved(std::string_view connectionId)
 }
 
 ruvia::task<void> CollectorPacketProcessor::completeAcquisition(const ruvia::redis_executor& redis, const message::RedisChannelScope& scope, const ProtocolAction& action) {
-    if (action.kind == ProtocolActionKind::FinishAcquisition) {
-        co_await packet_log::DebugPacketProcessor::finishAcquisition(redis, scope, action.acquisitionId, action.reason);
-    } else if (!action.commandId.empty()) {
-        co_await packet_log::DebugPacketProcessor::finishAcquisition(redis, scope, action.commandId, action.kind == ProtocolActionKind::CompleteCommand ? "success" : "failed");
+    try {
+        if (action.kind == ProtocolActionKind::FinishAcquisition) {
+            co_await packet_log::DebugPacketProcessor::finishAcquisition(redis, scope, action.acquisitionId, action.reason);
+        } else if (!action.commandId.empty()) {
+            co_await packet_log::DebugPacketProcessor::finishAcquisition(redis, scope, action.commandId, action.kind == ProtocolActionKind::CompleteCommand ? "success" : "failed");
+        }
+    } catch (const std::exception& error) {
+        LOG_WARN << "[Collector] debug_completion_failed: " << error.what();
     }
 }
 

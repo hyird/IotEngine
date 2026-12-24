@@ -40,7 +40,8 @@ std::uint16_t port(std::string_view value) noexcept;
 
 ruvia::db_expr defaultText(const ruvia::db_expr& object, std::string_view key, std::string_view fallback = "");
 
-void selectDeviceModels(ruvia::db_query_builder<service::device::entities::DeviceEntity>& deviceQueryBuilder);
+template <typename Executor>
+void selectDeviceModels(ruvia::db_query_builder<service::device::entities::DeviceEntity, Executor>& deviceQueryBuilder);
 
 } // namespace detail
 

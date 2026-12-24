@@ -18,6 +18,7 @@
 #include "service/features/edge/gateway/commit_window.h"
 #include "service/features/edge/gateway/gateway.protocol.h"
 #include "service/features/edge/gateway/gateway.types.h"
+#include "service/features/edge/session/session.processor.h"
 
 namespace service::edge::gateway {
 
@@ -25,6 +26,7 @@ class GatewayRuntime final {
   private:
     struct InFlight {
         std::string id;
+        std::uint64_t version{};
         std::uint64_t generation{};
         ruvia::worker_timer_registration timer;
 
@@ -43,10 +45,17 @@ class GatewayRuntime final {
         const ruvia::stop_token workerStop{ context.worker_stop_token() };
         acquisition::NodeAcquisition acquisition;
         CommitWindow commits;
-        bool flushPending{};
-        // Redis 队列可能有新内容。只有确认要发时不必读队列。
-        bool queuesPending{};
+        const EgressQueues queues;
+        QueueSet queuesPending;
         bool flushing{};
+        // 定向失效和配置超时与入站投影共用一份解码配置，不能并发替换。
+        infra::WakeLatch projectionFinished;
+        bool projecting{};
+        bool configurationChanged{};
+        bool configurationPending{};
+        std::uint64_t sendingRevision{};
+        InFlight configuration;
+        bool vpnExpired{};
         std::uint64_t commandProbeNonce{};
         bool commandProbeReady{};
         std::chrono::steady_clock::time_point commandProbeConfirmedAt{};
@@ -61,7 +70,6 @@ class GatewayRuntime final {
     };
 
     static constexpr auto kProtocolError = ruvia::websocket_close_code(1002);
-    static constexpr auto kPolicyViolation = ruvia::websocket_close_code(1008);
 
   public:
     static ruvia::task<void> runConnection(ruvia::upgraded_context& c, ruvia::websocket& socket);
@@ -80,7 +88,11 @@ class GatewayRuntime final {
     // worker's ordinary pool; no callback or socket crosses worker boundaries.
     static void requestFlush(const std::shared_ptr<LiveSession>& live);
 
-    static void requestDrain(const std::shared_ptr<LiveSession>& live);
+    static void requestDrain(const std::shared_ptr<LiveSession>& live, Queue queue);
+
+    static void requestConfigurationCheck(const std::shared_ptr<LiveSession>& live);
+    static ruvia::task<void> checkConfiguration(std::shared_ptr<LiveSession> live);
+    static void observeConfiguration(const std::shared_ptr<LiveSession>& live, const pb::Envelope& input);
 
     static void armTimer(
         const std::shared_ptr<LiveSession>& live,
@@ -99,7 +111,10 @@ class GatewayRuntime final {
 
     static ruvia::task<void> flushEgress(std::shared_ptr<LiveSession> live, ruvia::lane_lease lease);
 
-    static ruvia::task<int> drainQueue(const std::shared_ptr<LiveSession>& live, std::string_view key, int limit, InFlight* slot = nullptr);
+    static ruvia::task<void> flushReplies(LiveSession& live);
+    static ruvia::task<void> drainCommands(const std::shared_ptr<LiveSession>& live);
+    static ruvia::task<void> drainVpn(const std::shared_ptr<LiveSession>& live);
+    static ruvia::task<void> drainQueue(const std::shared_ptr<LiveSession>& live, Queue queue, std::string_view key, InFlight* slot = nullptr);
 
     static ruvia::task<void> handle(const std::shared_ptr<LiveSession>& live, const pb::Envelope& input);
 
@@ -110,11 +125,7 @@ class GatewayRuntime final {
     // 样本已提交：回收分片上传，登记回执并确认。
     static ruvia::task<void> confirm(std::shared_ptr<LiveSession> live, std::string completedUpload, pb::Envelope reply);
 
-    static ruvia::task<void> sendFirmwareChunk(
-        ruvia::upgraded_context& c,
-        GatewayProtocol::Session& session,
-        const pb::FirmwareChunkRequest& request
-    );
+    static ruvia::task<void> sendFirmwareChunk(LiveSession& live, const pb::FirmwareChunkRequest& request);
 };
 
 } // namespace service::edge::gateway

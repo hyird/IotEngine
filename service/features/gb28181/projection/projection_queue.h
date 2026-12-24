@@ -9,6 +9,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "service/features/gb28181/gb28181.types.h"
@@ -18,12 +19,12 @@ namespace service::gb28181 {
 // Ordered projection queue of one Collector actor.
 //
 // State projections are coalesced per aggregate and registration: a later
-// snapshot replaces the queued one in place and
-// widens its sequence range.  The number of queued state projections is
+// snapshot replaces the queued one in place and retains its exact sequence
+// coverage. The number of queued state projections is
 // therefore bounded by the aggregates this actor owns.  Barriers are bounded by
 // `barrierCapacity`; a rejected barrier is reported to the caller, which fails
 // the waiting SIP transaction or control command instead of queueing it.
-// A failed coalesced projection fails every barrier that overlaps its range.
+// A failed write affects only barriers containing a sequence it carried.
 class ProjectionQueue final {
   public:
     explicit ProjectionQueue(std::size_t barrierCapacity) : barrierCapacity_(barrierCapacity) {}
@@ -45,7 +46,7 @@ class ProjectionQueue final {
 
     [[nodiscard]] ProjectionEvent pop();
 
-    void recordFailure(ProjectionSequenceRange range) { failures_.push_back(range); }
+    void recordFailure(ProjectionSequenceRange range) { failures_.push_back(std::move(range)); }
 
     [[nodiscard]] bool failedBetween(std::uint64_t after, std::uint64_t through) const;
 

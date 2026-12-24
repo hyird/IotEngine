@@ -16,15 +16,18 @@ class StreamRegistry {
     explicit StreamRegistry(Observer observer = {})
         : observer_(std::move(observer)) {}
 
-    void updateStreamChanged(const std::string& app, const std::string& stream, const std::string& schema, bool online, int readerCount);
+    // Projects the individual schema and returns the whole stream's liveness.
+    bool updateStreamChanged(const std::string& app, const std::string& stream, const std::string& schema, bool online, int readerCount);
     void updateViewerCount(const std::string& stream, int viewerCount);
     void closeStream(const std::string& stream);
 
   private:
-    static std::string keyFor(const std::string& app, const std::string& stream, const std::string& schema);
+    struct Stream {
+        int viewers{};
+        std::unordered_map<std::string, StreamStatus> schemas;
+    };
 
-    std::unordered_map<std::string, StreamStatus> streams_;
-    std::unordered_map<std::string, int> viewerCounts_;
+    std::unordered_map<std::string, Stream> streams_;
     Observer observer_;
 };
 

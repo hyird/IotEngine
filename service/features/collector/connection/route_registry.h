@@ -19,6 +19,7 @@ class RouteRegistry final {
 
     [[nodiscard]] const RouteIndex& index() const noexcept { return index_; }
 
+    [[nodiscard]] bool current(std::string_view deviceId, std::string_view connectionId, std::uint64_t sessionEpoch) const;
     bool bind(const ProtocolAction& action, std::uint64_t sessionEpoch);
     void refresh(const ProtocolSessionRefresh& refresh);
     // EOF 立即撤下命令路由；排空已入队报文后再释放协议匹配信息。

@@ -90,12 +90,12 @@ class AuthProbeController final {
     RUVIA_ROUTES_END
 
   private:
-    ruvia::task<ruvia::http_response> me(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> me(ruvia::buffered_context& c) {
         const auto user = service::middleware::requireAuth(c);
         co_return c.text(std::string_view(user.userId));
     }
 
-    ruvia::task<ruvia::http_response> snapshot(ruvia::context& c) {
+    ruvia::task<ruvia::http_response> snapshot(ruvia::buffered_context& c) {
         const auto* user = &c.state().get<service::middleware::AuthenticatedUserSnapshot>();
         if (user->query == nullptr) {
             co_return c.text(std::string_view("none"));
@@ -648,7 +648,6 @@ void requireAuthSessionCacheAndLiveHub() {
     int wakes = 0;
     const auto subA = port.subscribe(
         { "topic:device" },
-        std::optional<std::string>{ "live:session:" + sessionA1 },
         userA,
         sessionA1,
         [&] {
@@ -657,7 +656,6 @@ void requireAuthSessionCacheAndLiveHub() {
     );
     const auto subB = port.subscribe(
         { "topic:device" },
-        std::nullopt,
         userB,
         sessionB1,
         [&] {
@@ -675,14 +673,15 @@ void requireAuthSessionCacheAndLiveHub() {
     }
     require(subA->consumeOverflow() && subA->drain().empty(), "overflow beyond kMaxQueueDepth must collapse queue to overflow");
 
+    const auto beforeScope = wakes;
     hub->dispatch("live:session:" + sessionA1, "scope");
-    require(subA->consumeScopeChanged() && !subB->consumeScopeChanged(), "session channel must toggle scopeChanged only for matching subscriber");
+    require(wakes == beforeScope && subA->drain().empty() && subB->drain().empty(), "a Pub/Sub message must not impersonate a directed scope update");
 
     hub->onSubscriptionReady(true);
     require(fixed->confirmed() && staticConfirmations == 1 && lastRevokeKind == "invalidate" && subA->consumeOverflow(), "recovered Pub/Sub subscription must trigger channel, auth and overflow recovery");
 
     require(subB->consumeOverflow(), "recovery skipped the other subscriber");
-    const auto sibling = port.subscribe({}, std::nullopt, userA, sessionA2, {});
+    const auto sibling = port.subscribe({}, userA, sessionA2, {});
     int debugRechecks = 0;
     const auto debugWatcher = port.watch({ "auth:revoke" }, [&](std::string_view, std::string_view payload) {
         if (service::message::live::decodeAuthRevoke(payload).matches(userA, sessionA1)) {

@@ -141,7 +141,7 @@ class OperationMemoryController final {
     RUVIA_ROUTES_END
 
   private:
-    ruvia::task<ruvia::http_response> probe(ruvia::context& connection) {
+    ruvia::task<ruvia::http_response> probe(ruvia::buffered_context& connection) {
         std::array<std::byte, 64 * 1024> buffer{};
         std::pmr::monotonic_buffer_resource arena(buffer.data(), buffer.size());
         for (int index = 0; index != 2000; ++index) {
@@ -206,7 +206,7 @@ void requestStorageSurvives() {
     auto& app = ruvia::app();
     std::promise<void> ready;
     auto started = ready.get_future();
-    app.append_listener({ .address_ = "127.0.0.1", .http_ = port })
+    app.append_listener({ .address_ = "127.0.0.1", .service_ = ruvia::http_service{ .port_ = port } })
         .set_workers({ .worker_count_ = 1, .process_signal_handlers_ = ruvia::process_signal_handler_policy::external_owner })
         .install(ruvia::use_db(databaseConfig))
         .install(ruvia::use_redis(redisConfig))

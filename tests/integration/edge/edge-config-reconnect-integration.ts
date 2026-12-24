@@ -376,11 +376,8 @@ async function repairSnapshots(legacy: bigint) {
         device = uuid();
     const deviceStatusKey = `iot:runtime:edge:${node}:device:${device}`;
     let connection: Awaited<ReturnType<typeof openNode>> | undefined;
-    const links = await watchTopic(redisUrl, 'link');
-    // 模拟设备写入已提交但未生成快照。节点改名会刷新关联链路，不会代替心跳生成版本。
-    async function changeWithoutSnapshot(name: string) {
-        await db`UPDATE device SET name=${name} WHERE id=${device}`;
-        const response = await fetch(`${apiBase}/v1/edge-nodes/${node}/name`, {
+    async function renameDevice(name: string) {
+        const response = await fetch(`${apiBase}/v1/devices/${device}`, {
             method: 'PUT',
             headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
             body: JSON.stringify({ name }),
@@ -388,7 +385,6 @@ async function repairSnapshots(legacy: bigint) {
         });
         assert.equal(response.status, 200);
         assert.equal((await response.json()).code, 0);
-        await links.changed();
     }
     async function connect(applied: bigint) {
         connection?.close();
@@ -408,7 +404,7 @@ async function repairSnapshots(legacy: bigint) {
         send(26, Buffer.alloc(0));
         async function heartbeat(revision: bigint, marker: number) {
             send(24, Buffer.concat([field(2, revision), field(5, marker), field(26, marker)]));
-            // Wait for both gateway requeue and ordered projection, even if no config is sent.
+            // Wait for both the correlated acknowledgement and ordered projection.
             await until(
                 async () =>
                     current.heartbeatAck() === BigInt(marker) &&
@@ -485,8 +481,8 @@ async function repairSnapshots(legacy: bigint) {
             'unchanged heartbeat recovery created a new version'
         );
 
-        // A fresh socket has no send cooldown. Complete capability projection
-        // before creating the first device, then report loss of the local config.
+        // No reference exists on this session yet. A real device write must
+        // publish the first snapshot without waiting for another node report.
         const firstDevice = await connect(empty.revision);
         await firstDevice.heartbeat(empty.revision, 8);
         assert.deepEqual(firstDevice.commits, []);
@@ -522,8 +518,14 @@ async function repairSnapshots(legacy: bigint) {
             await tx`INSERT INTO outbox_event(id,event_type,aggregate_type,aggregate_id,action,schema_version,payload,available_at)
                 VALUES(${writer},'edge.snapshot','edge_node',${node},'sync',1,${{ actorId: admin }}::jsonb,now()+interval '1 hour')`;
         });
-        await firstDevice.heartbeat(0n, 9);
-        await until(() => firstDevice.commits.length > 0, 'heartbeat missed the first device');
+        await firstDevice.heartbeat(empty.revision, 9);
+        assert.deepEqual(
+            firstDevice.commits,
+            [],
+            'unchanged heartbeat discovered a SQL-only device'
+        );
+        await renameDevice(`configured ${device}`);
+        await until(() => firstDevice.commits.length > 0, 'device update missed the first device');
         const original = firstDevice.commits[0];
         const initial = original.revision;
         assert(initial > empty.revision, 'first device replaced an empty revision in place');
@@ -572,15 +574,23 @@ async function repairSnapshots(legacy: bigint) {
         const live = await connect(initial);
         await live.heartbeat(initial, 1);
         assert.deepEqual(live.commits, [], 'a current snapshot was replayed');
-        await changeWithoutSnapshot(`reconfigured ${device}`);
-        await applied(initial);
+        // Simulate a historic write with a missing publication. A stable
+        // status report must leave SQL-only state alone. Actual loss of the
+        // applied version must still compare content, not replay stale bytes.
+        await db`UPDATE device SET name=${`reconfigured ${device}`} WHERE id=${device}`;
         await live.heartbeat(initial, 2);
+        await live.projectThrough('no configuration change');
+        await applied(initial);
+        assert.deepEqual(live.commits, [], 'unchanged heartbeat polled the configuration');
+        await live.heartbeat(0n, 15);
         await until(
             () => live.commits.length > 0,
-            'heartbeat did not repair the stale applied snapshot',
+            'version loss did not repair the stale applied snapshot',
             15000
         );
         const repaired = live.commits[0];
+        await live.heartbeat(initial, 16);
+        assert.deepEqual(live.commits, [repaired], 'an old version restarted a pending delivery');
         assert(repaired.revision > initial, 'stale revision was replayed rather than replaced');
         assert.notDeepEqual(repaired.digest, original.digest);
         const badDigest = Buffer.from(repaired.digest);
@@ -631,9 +641,9 @@ async function repairSnapshots(legacy: bigint) {
         await current.heartbeat(repaired.revision, 3);
         assert.deepEqual(current.commits, [], 'the repaired snapshot was replayed');
 
-        await changeWithoutSnapshot(`rejected ${device}`);
-        await current.heartbeat(repaired.revision, 4);
+        await renameDevice(`rejected ${device}`);
         await until(() => current.commits.length > 0, 'updated snapshot not sent', 15000);
+        await current.heartbeat(repaired.revision, 4);
         const rejected = current.commits[0];
         assert(rejected.revision > repaired.revision);
         current.send(
@@ -663,14 +673,14 @@ async function repairSnapshots(legacy: bigint) {
             'an unchanged rejection was superseded'
         );
 
-        await changeWithoutSnapshot(`recovered ${device}`);
-        await retry.heartbeat(repaired.revision, 6);
+        await renameDevice(`recovered ${device}`);
         await until(
             () => retry.commits.length > 0,
             'a changed configuration did not supersede a rejected snapshot',
             15000
         );
         const recovered = retry.commits[0];
+        await retry.heartbeat(repaired.revision, 6);
         assert(
             recovered.revision > rejected.revision,
             'the rejected revision was replayed rather than replaced'
@@ -694,7 +704,7 @@ async function repairSnapshots(legacy: bigint) {
             ].map(([revision, commit, state]) => [
                 revision.toString(),
                 commit.digest.toString('hex'),
-                null,
+                revision === repaired.revision ? null : admin,
                 state,
             ])
         );
@@ -705,7 +715,6 @@ async function repairSnapshots(legacy: bigint) {
         );
     } finally {
         connection?.close();
-        await links.close();
         await redis.send('DEL', [
             `iot:edge:config:${node}`,
             `iot:edge:config-revision:${node}`,
@@ -771,9 +780,13 @@ async function recoverCapability() {
 
         // Delivery fails after the recovery event commits. The report is not
         // acknowledged, only its session is closed, and the outbox owns the retry.
+        // The previous socket consumed only ConfigBegin. Its successor must
+        // not send the remaining ConfigCommit outside a complete transfer.
+        await redis.send('LTRIM', [queue, '1', '-1']);
         await redis.send('SET', [generation, 'corrupt']);
         const failed = await connect();
         assert.equal(await failed.closed, 1011, 'a failed report kept its session');
+        assert.deepEqual(failed.commits, [], 'a reconnect forwarded an orphaned ConfigCommit');
         await until(
             async () => (await requests()).some((row) => row.attempts > 0 && row.last_error),
             'failed report did not reach outbox recovery'

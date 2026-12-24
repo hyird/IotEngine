@@ -294,7 +294,7 @@ ruvia::task<void> replaceRoles(
                 .set<"user_id">(userId)
                 .set<"role_id">(roleId.view());
         }
-        (void)co_await memberships.upsert(std::span<const Membership>{ bindings }, { .do_nothing_ = true });
+        (void)co_await memberships.upsert(std::span<const Membership>{ bindings }, ruvia::db_do_nothing{});
         remaining = remaining.subspan(batch.size());
     }
 }

@@ -1,6 +1,7 @@
 #include "service/features/edge/config_snapshot/config_snapshot.processor.h"
 
 #include <array>
+#include <exception>
 #include <type_traits>
 #include <utility>
 
@@ -22,6 +23,7 @@
 #include "service/features/edge/config_snapshot/revision.processor.h"
 #include "service/features/edge/edge.config.h"
 #include "service/features/edge/session/session.processor.h"
+#include "service/infra/database/commit.h"
 #include "service/infra/redis/commands.h"
 #include "service/infra/worker/uuid_v7.h"
 #include "service/modules/device/device.tables.entity.h"
@@ -117,14 +119,23 @@ ruvia::task<bool> ConfigSnapshotPublisher::recover(ruvia::upgraded_context& c, s
         co_return false;
     }
     Delivery delivery;
-    const auto eventId = co_await db(c).in_transaction(
-        [&c, nodeId, &delivery](ruvia::db_transaction& transaction) {
-            delivery = {};
-            delivery.nodeId = nodeId;
-            return prepareRecovery(c, transaction, delivery);
-        },
-        snapshotTransaction()
-    );
+    std::string eventId;
+    try {
+        co_await db(c).in_transaction(
+            [&c, nodeId, &delivery, &eventId](ruvia::db_transaction& transaction) -> ruvia::task<void> {
+                delivery = {};
+                delivery.nodeId = nodeId;
+                eventId.clear();
+                eventId = co_await prepareRecovery(c, transaction, delivery);
+            },
+            snapshotTransaction()
+        );
+    } catch (...) {
+        if (!eventId.empty() && infra::database::commitUncertain(std::current_exception())) {
+            common::outboxReady(c);
+        }
+        throw;
+    }
     if (delivery.revisionChanged) {
         common::changed(c, message::live::topic::kEdge, delivery.nodeId);
     }
@@ -142,7 +153,7 @@ ruvia::task<std::string> ConfigSnapshotPublisher::prepareRecovery(ruvia::upgrade
     if (!desired) {
         co_return std::string{};
     }
-    auto configuration = co_await loadConfiguration(transaction, delivery.nodeId);
+    auto configuration = co_await loadConfiguration(transaction, delivery.nodeId, desired->get<"capability">());
     const auto plan = config::detail::planRecovery(*desired, configuration);
     if (plan == Recovery::None) {
         co_return std::string{};
@@ -192,11 +203,10 @@ ruvia::task<std::string> ConfigSnapshotPublisher::insertRequest(ruvia::db_statem
         Outbox::column_name<"payload">(),
         Outbox::column_name<"available_at">()
     };
-    ruvia::db_values_builder values(columns);
-    values.row({ db_expr::value(eventId).cast(db_data_type::uuid), db_expr::value(service::common::kEdgeSnapshotEvent), db_expr::value("edge_node"), db_expr::value(nodeId), db_expr::value("sync"), db_expr::value(1), db_expr::value(payload).cast(db_data_type::jsonb), ruvia::pg_expr::clock_timestamp() + ruvia::pg_expr::call("make_interval", {}, delay) });
-    auto insert = ruvia::db_repository<Outbox>(std::move(database)).insert_builder();
-    insert.insert_from(columns, values.query());
-    (void)co_await insert.execute();
+    ruvia::db_query insert;
+    insert.insert_into(Outbox::table_name(), columns)
+        .values({ db_expr::value(eventId).cast(db_data_type::uuid), db_expr::value(service::common::kEdgeSnapshotEvent), db_expr::value("edge_node"), db_expr::value(nodeId), db_expr::value("sync"), db_expr::value(1), db_expr::value(payload).cast(db_data_type::jsonb), ruvia::pg_expr::clock_timestamp() + ruvia::pg_expr::call("make_interval", {}, delay) });
+    (void)co_await database.execute(insert);
     co_return eventId;
 }
 
@@ -290,7 +300,7 @@ ruvia::task<void> ConfigSnapshotPublisher::prepare(Context& c, ruvia::db_transac
     if (!desired) {
         delivery.errorCode = 17011;
     } else {
-        auto configuration = co_await loadConfiguration(transaction, delivery.nodeId);
+        auto configuration = co_await loadConfiguration(transaction, delivery.nodeId, desired->get<"capability">());
         if (!request.get<"manual">().value_or(false) && !desired->is_null<"content_sha256">() && desired->get<"content_sha256">() == configuration.content) {
             // Another writer or heartbeat already covered this content.
             delivery.revision = desired->get<"desired_revision">();
@@ -324,7 +334,18 @@ ruvia::task<void> ConfigSnapshotPublisher::deliver(Context& c, std::string_view 
             .and_where(Outbox::column<"claim_id">().is_null())
             .and_where(Outbox::column<"published_at">().is_null())
             .and_where(Outbox::column<"dead_lettered_at">().is_null());
-        (void)co_await ack.execute();
+        bool published;
+        try {
+            published = (co_await ack.execute()).affected_rows() != 0;
+        } catch (...) {
+            if (infra::database::commitUncertain(std::current_exception())) {
+                common::outboxPublished(c);
+            }
+            throw;
+        }
+        if (published) {
+            common::outboxPublished(c);
+        }
     }
 }
 
@@ -402,7 +423,7 @@ ruvia::task<void> ConfigSnapshotPublisher::replaceQueue(Context& c, std::string_
         values.push_back(wire);
     }
     static const ruvia::redis_script script{ persistence::kReplaceQueueScript };
-    const auto reply = co_await dispatch::writeQueue(c, nodeId, redis(c).eval_script(script, keys, values));
+    const auto reply = co_await dispatch::writeQueue(c, nodeId, redis(c).eval_script(script, keys, values), Queue::Configuration);
     if (!reply.is_integer()) {
         service::infra::redis::throwReplyError("replace edge configuration queue", reply);
     }
@@ -421,20 +442,46 @@ ruvia::task<std::optional<AcquisitionSnapshot>> ConfigSnapshotPublisher::loadSna
     co_return ConfigSnapshotCodec::decodeSnapshot(nodeId, static_cast<std::uint64_t>(row->get<"revision">()), digest, row->get<"content_sha256">(), row->get<"payload">());
 }
 
-ruvia::task<NodeConfiguration> ConfigSnapshotPublisher::currentConfiguration(ruvia::upgraded_context& c, std::string_view nodeId) {
+ruvia::task<DecoderConfiguration> ConfigSnapshotPublisher::currentConfiguration(ruvia::upgraded_context& c, std::string_view nodeId, bool hasDecoder) {
     co_return co_await db(c).in_transaction(
-        [nodeId](ruvia::db_transaction& transaction) {
-            return loadConfiguration(transaction, nodeId);
+        [nodeId, hasDecoder](ruvia::db_transaction& transaction) -> ruvia::task<DecoderConfiguration> {
+            DecoderConfiguration result;
+            const auto desired = co_await config::detail::desiredQuery(transaction, nodeId).get_first<persistence::DesiredConfiguration>();
+            if (desired) {
+                result.candidate = co_await loadConfiguration(transaction, nodeId, desired->get<"capability">());
+                result.declined = desired->get<"state">() == "rejected" && desired->get<"active_revision">() != desired->get<"desired_revision">() &&
+                    !desired->is_null<"content_sha256">() && desired->get<"content_sha256">() == result.candidate.content;
+            } else {
+                result.candidate.rejection = "边缘节点未批准或不支持设备配置";
+            }
+            if (!result.rejected() || (hasDecoder && !result.declined)) {
+                co_return result;
+            }
+
+            // Hello 报告的实际版本优先（可能尚无回执）；仅在找不到时选最后确认过的版本。
+            // 不能把排队中的版本或恰好先补传的历史摘要当作当前配置。
+            using Node = service::edge_node::entities::EdgeNodeEntity;
+            const auto active = config::detail::lastActiveVersion(Node::column<"status">("n").to_expr());
+            const auto matches = Revision::column<"revision">("r").to_expr() == active;
+            auto query = transaction.repository<Revision>().query_builder("r");
+            query.select({ Revision::column<"revision">("r").select(), Revision::column<"sha256">("r").select(), Revision::column<"content_sha256">("r").select(), Revision::column<"payload">("r").select() })
+                .join<Node>(ruvia::db_join_type::inner, "n", Node::column<"id">("n") == Revision::column<"node_id">("r"))
+                .where(Revision::column<"node_id">("r") == nodeId)
+                .and_where(matches || Revision::column<"status">("r") == "applied")
+                .order_by(ruvia::db_expr::case_when({ { matches, ruvia::db_expr::value(1) } }, ruvia::db_expr::value(0)), ruvia::order_direction::desc)
+                .add_order_by(Revision::column<"revision">("r").desc())
+                .limit(1);
+            if (const auto row = co_await query.get_first()) {
+                auto snapshot = ConfigSnapshotCodec::decodeSnapshot(nodeId, static_cast<std::uint64_t>(row->get<"revision">()), row->get<"sha256">(), row->get<"content_sha256">(), row->get<"payload">());
+                result.applied = std::move(snapshot.configuration);
+            }
+            co_return result;
         },
         ruvia::db_transaction_options{ .isolation_ = ruvia::db_transaction_isolation::repeatable_read, .access_mode_ = ruvia::db_transaction_access_mode::read_only }
     );
 }
 
-ruvia::task<NodeConfiguration> ConfigSnapshotPublisher::loadConfiguration(ruvia::db_transaction& transaction, std::string_view nodeId) {
-    using Node = service::edge_node::entities::EdgeNodeEntity;
-    auto node = transaction.repository<Node>().query_builder();
-    node.select({ Node::column<"capability">().select() }).where(Node::column<"id">() == nodeId);
-    const auto capability = co_await node.get_scalar<std::string>();
+ruvia::task<NodeConfiguration> ConfigSnapshotPublisher::loadConfiguration(ruvia::db_transaction& transaction, std::string_view nodeId, std::string_view capability) {
     using Dtu = service::edge_node::entities::EdgeDtuEntity;
     auto dtu = transaction.repository<Dtu>().query_builder();
     dtu.select({ Dtu::column<"wire_hex">().select() }).where(Dtu::column<"node_id">() == nodeId).order_by(Dtu::column<"channel_id">().asc());
@@ -449,7 +496,7 @@ ruvia::task<NodeConfiguration> ConfigSnapshotPublisher::loadConfiguration(ruvia:
     std::string invalid;
     try {
         const auto devices = co_await service::configuration::loadDeviceModels(transaction, selection);
-        co_return ConfigSnapshotCodec::configuration(capability.value_or(std::string{}), channels, devices);
+        co_return ConfigSnapshotCodec::configuration(capability, channels, devices);
     } catch (const std::invalid_argument& error) {
         // 已保存的模型无法解析：与固件不支持一样拒绝下发，不反复重试。
         invalid = error.what();

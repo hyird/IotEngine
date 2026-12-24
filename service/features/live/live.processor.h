@@ -32,7 +32,7 @@ ruvia::task<void> publishAuthRevoke(
 template <typename Redis>
 ruvia::task<void> publish(const Redis& redis, const service::message::RedisChannelScope& scope, std::string_view topic, std::span<const std::string> ids = {}) {
     const auto channel = service::message::live::channel(scope, topic);
-    const auto joined = service::message::live::joinIds(ids);
+    const auto joined = ids.size() > message::live::kMaximumIds ? std::string{} : message::live::joinIds(ids);
     (void)co_await redis.publish(channel, joined);
 }
 

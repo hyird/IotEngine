@@ -46,6 +46,14 @@ struct Queues final {
 };
 
 class OutboxProcessor {
+  public:
+    void published() {
+        queues_.metrics.request();
+        if (policy_.retentionDays > 0) {
+            queues_.retention.requestIfUnarmed();
+        }
+    }
+
   protected:
     using Clock = std::chrono::steady_clock;
     using Deadline = std::optional<Clock::time_point>;

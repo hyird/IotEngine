@@ -56,6 +56,7 @@ auto desiredQuery(Database&& database, std::string_view nodeId) {
     const auto desired = configVersion(status, "desiredVersion");
     auto query = database.template repository<Node>().query_builder("node");
     query.select({
+                     Node::column<"capability">("node").select(),
                      { "desired_revision", desired },
                      { "active_revision", configVersion(status, "activeVersion") },
                      { "state", configState(status) },

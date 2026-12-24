@@ -15,9 +15,8 @@ inline constexpr std::int64_t kDeviceDataStoragePolicy{ 5282804697543808078 };
 // Two-key form pg_advisory_xact_lock(int4, int4) guarding firmware storage.
 inline constexpr std::int32_t kFirmwareStorageClass{ 17011 };
 inline constexpr std::int32_t kFirmwareStorageObject{ 1 };
-// Seeds for hashtextextended(<resource>, seed), which derives per-resource lock keys.
-inline constexpr std::int64_t kVpnEdgeConfigSeed{ 5282804697543808072 };
 inline constexpr std::int64_t kAcquisitionConfiguration{ 5282804697543808077 };
+// Seed for hashtextextended(<resource>, seed), which derives per-resource lock keys.
 inline constexpr std::int64_t kCommandIdempotencySeed{ 0 };
 // 数据同步规则写入（名称唯一与成环校验串行化）。
 inline constexpr std::int64_t kDataSyncRuleWrite{ 734625 };

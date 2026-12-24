@@ -1,6 +1,23 @@
 #include "service/features/collector/engine/engine.protocol.h"
 
+#include <algorithm>
+
 namespace service::collector {
+namespace {
+
+// 解析、截止和轮次收尾都可能产生样本。返回给异步运行层前，按该协议会话的版本固定计划。
+std::vector<ProtocolAction> prepared(const RuntimeSnapshot& snapshot, std::vector<ProtocolAction> actions) {
+    if (!snapshot.plans.empty()) {
+        for (auto& action : actions) {
+            if (action.kind == ProtocolActionKind::PublishParsed) {
+                snapshot.bindPlan(action.parsed);
+            }
+        }
+    }
+    return actions;
+}
+
+} // namespace
 
 void ProtocolSessionFactoryRegistry::add(std::unique_ptr<ProtocolSessionFactory> factory) {
     if (!factory) {
@@ -173,9 +190,10 @@ std::optional<ProtocolSessionRefresh> ProtocolEngine::refreshClientSession(std::
     const auto& factory = registry_.require(link->protocol);
     auto next = factory.createSession(*link, current->first, entry.info.targetId, snapshot_);
     next->inheritTransportState(*entry.session);
-    auto started = next->connected();
-    auto retired = entry.session->disconnected("configuration_reloaded");
+    auto started = prepared(*snapshot_, next->connected());
+    auto retired = prepared(*entry.snapshot, entry.session->disconnected("configuration_reloaded"));
     entry.session = std::move(next);
+    entry.snapshot = snapshot_;
     return ProtocolSessionRefresh{ .connectionId = current->first, .retiredActions = std::move(retired), .startedActions = std::move(started) };
 }
 
@@ -189,9 +207,9 @@ std::vector<ProtocolAction> ProtocolEngine::connected(ProtocolConnectionInfo inf
     const auto& factory = registry_.require(link->protocol);
     auto session =
         factory.createSession(*link, info.connectionId, info.targetId, snapshot_);
-    auto actions = session->connected();
+    auto actions = prepared(*snapshot_, session->connected());
     auto connectionId = info.connectionId;
-    sessions_.insert_or_assign(std::move(connectionId), SessionEntry{ std::move(info), std::move(session) });
+    sessions_.insert_or_assign(std::move(connectionId), SessionEntry{ std::move(info), snapshot_, std::move(session) });
     return actions;
 }
 
@@ -208,7 +226,7 @@ std::vector<ProtocolAction> ProtocolEngine::consume(const IngressPacket& packet)
                          .remoteAddress = packet.remoteAddress,
                          .receivedAtMs = packet.occurredAtMs,
                          .bytes = packet.payload };
-    return current->second.session->consume(input);
+    return prepared(*current->second.snapshot, current->second.session->consume(input));
 }
 
 std::vector<ProtocolAction> ProtocolEngine::disconnected(std::string_view connectionId, std::string_view reason) {
@@ -216,9 +234,47 @@ std::vector<ProtocolAction> ProtocolEngine::disconnected(std::string_view connec
     if (current == sessions_.end()) {
         return {};
     }
-    auto actions = current->second.session->disconnected(reason);
+    auto actions = prepared(*current->second.snapshot, current->second.session->disconnected(reason));
     sessions_.erase(current);
     return actions;
+}
+
+bool ProtocolEngine::matchesExecution(const message::ProtocolTask& task, const RuntimeSnapshot& published) const noexcept {
+    const auto current = sessions_.find(task.connectionId);
+    if (current == sessions_.end() || task.executionVersion.empty()) {
+        return false;
+    }
+    const auto& entry = current->second;
+    const auto& active = *entry.snapshot;
+    const auto bound = active.deviceIndexes.find(task.deviceId);
+    if (bound == active.deviceIndexes.end() || bound->second.executionVersion != task.executionVersion) {
+        return false;
+    }
+    const auto& device = active.devices[bound->second.position];
+    if (device.linkId != entry.info.linkId || device.targetId != entry.info.targetId ||
+        device.linkId != task.linkId || device.protocol != task.protocol || device.code != task.deviceCode) {
+        return false;
+    }
+    if (&active == &published) {
+        return true;
+    }
+    // 新快照可能已经发布，但所属 Worker 还在排空旧会话。无关目标或调试开关不阻塞本设备。
+    const auto latest = published.deviceIndexes.find(task.deviceId);
+    if (latest == published.deviceIndexes.end() || latest->second.executionVersion != task.executionVersion) {
+        return false;
+    }
+    const auto* before = active.findLink(device.linkId);
+    const auto* after = published.findLink(device.linkId);
+    if (!after || after->status != "enabled" || before->mode != after->mode || before->protocol != after->protocol) {
+        return false;
+    }
+    if (before->mode == "TCP Server") {
+        return before->ip == after->ip && before->port == after->port;
+    }
+    const auto oldTarget = std::ranges::find(before->targets, entry.info.targetId, &LinkTargetDefinition::id);
+    const auto newTarget = std::ranges::find(after->targets, entry.info.targetId, &LinkTargetDefinition::id);
+    return oldTarget != before->targets.end() && newTarget != after->targets.end() &&
+        newTarget->status == "enabled" && sameEndpoint(*oldTarget, *newTarget);
 }
 
 std::vector<ProtocolAction> ProtocolEngine::execute(std::string_view connectionId, ProtocolCommand command) {
@@ -229,7 +285,7 @@ std::vector<ProtocolAction> ProtocolEngine::execute(std::string_view connectionI
                    .commandId = std::move(command.id),
                    .reason = "engine_device_offline" } };
     }
-    const auto* link = snapshot_->findLink(current->second.info.linkId);
+    const auto* link = current->second.snapshot->findLink(current->second.info.linkId);
     if (!link || (!command.protocol.empty() && link->protocol != command.protocol)) {
         return { { .kind = ProtocolActionKind::FailCommand,
                    .connectionId = std::string(connectionId),
@@ -252,7 +308,7 @@ std::vector<ProtocolAction> ProtocolEngine::execute(std::string_view connectionI
                    .commandId = std::move(command.id),
                    .reason = "protocol_command_not_supported" } };
     }
-    return capability->execute(std::move(command));
+    return prepared(*current->second.snapshot, capability->execute(std::move(command)));
 }
 
 std::vector<ProtocolAction> ProtocolEngine::deadline(std::string_view connectionId, std::uint64_t token) {
@@ -261,13 +317,13 @@ std::vector<ProtocolAction> ProtocolEngine::deadline(std::string_view connection
         return {};
     }
     const auto capability = current->second.session->deadlineCapability();
-    return capability ? capability->deadline(token) : std::vector<ProtocolAction>{};
+    return capability ? prepared(*current->second.snapshot, capability->deadline(token)) : std::vector<ProtocolAction>{};
 }
 
 std::vector<ProtocolAction> ProtocolEngine::parsedPublished(std::string_view connectionId, std::uint64_t publicationToken) {
     const auto current = sessions_.find(connectionId);
     return current == sessions_.end() ? std::vector<ProtocolAction>{}
-                                      : current->second.session->parsedPublished(publicationToken);
+                                      : prepared(*current->second.snapshot, current->second.session->parsedPublished(publicationToken));
 }
 
 bool ProtocolEngine::contains(std::string_view connectionId) const noexcept {
@@ -285,8 +341,11 @@ bool ProtocolEngine::targetAllowsSessionRefresh(const RuntimeSnapshot& snapshot,
 void ProtocolEngine::addChangedDeviceTransport(RuntimeReconcilePlan& plan, const RuntimeSnapshot& snapshot, const DeviceDefinition& device) const {
     plan.affectedLinks.insert(device.linkId);
     const auto* link = snapshot.findLink(device.linkId);
-    if (!link || link->mode != "TCP Client" || device.targetId.empty()) {
+    if (!link || link->mode != "TCP Client") {
         plan.restartLinks.insert(device.linkId);
+        return;
+    }
+    if (device.targetId.empty()) {
         return;
     }
     if (registry_.require(device.protocol).canRefreshTransport(device)) {

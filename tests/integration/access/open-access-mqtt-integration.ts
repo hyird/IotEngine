@@ -403,7 +403,7 @@ try {
     await request('PUT', `/v1/protocols/${model}`, { config: modelConfig });
     const telemetry = await openTelemetrySource(db);
     source = telemetry;
-    await telemetry.attach(device);
+    await telemetry.attach(device, peer);
     const report = async (point: string, value: number) =>
         (await telemetry.report([{ device, values: { [point]: value } }]))[0];
     // The first point must come from the device state, not the delivery's partial report.
@@ -435,7 +435,7 @@ try {
         await request('POST', '/v1/open-access/keys', {
             name,
             scopes: ['device:realtime', 'device:command', 'alert:read'],
-            deviceIds: [device, peer],
+            deviceIds: [device],
         })
     ).id;
     const config = {
@@ -454,20 +454,9 @@ try {
         { ...config, brokerUrl: 'http://example.com' },
         400
     );
-    // A device commit starts one policy read. Hold it after the alert query,
-    // then change subscriptions. The next report must wait for the newer read.
-    let firstReport: Promise<void> | undefined;
-    let confirmed = false;
+    // Adding subscriptions must not reload unrelated synchronization routes.
     await db.begin(async (tx) => {
         await tx`LOCK TABLE data_sync_rule IN ACCESS EXCLUSIVE MODE`;
-        await request('PUT', `/v1/devices/${peer}/debug`, { enabled: true });
-        await until(async () => {
-            const rows = await tx`SELECT 1 FROM pg_locks s JOIN pg_locks a USING (pid, database)
-                WHERE s.relation='data_sync_rule'::regclass AND NOT s.granted
-                  AND a.relation='alert_rule'::regclass AND a.granted
-                  AND pg_backend_pid() = ANY(pg_blocking_pids(s.pid))`;
-            return rows.length > 0;
-        }, 'the first shared policy read did not reach its sync routes');
         await request('POST', '/v1/open-access/mqtt-configs', config);
         webhook = (
             await request('POST', '/v1/open-access/webhooks', {
@@ -477,14 +466,8 @@ try {
                 eventTypes: config.eventTypes,
             })
         ).id;
-        firstReport = report(writePoint, 30).then(() => {
-            confirmed = true;
-        });
-        await Bun.sleep(500);
-        assert.equal(confirmed, false, 'the new subscription was skipped before ACK');
+        await report(writePoint, 30);
     });
-    await firstReport;
-    await request('PUT', `/v1/devices/${peer}/debug`, { enabled: false });
     // Compare authorization views only after delivery has finished updating the target.
     await until(async () => {
         const [row] =
@@ -608,6 +591,60 @@ try {
             ).length > 0,
         'MQTT success was not persisted'
     );
+    // Hold the new binding's subscription read. The already subscribed device
+    // must continue to commit while the newly bound peer waits for its first ACK.
+    let firstReport: Promise<void> | undefined;
+    let confirmed = false;
+    await db.begin(async (tx) => {
+        await tx`LOCK TABLE open_delivery_target IN ACCESS EXCLUSIVE MODE`;
+        await request('PUT', `/v1/open-access/keys/${key}`, { deviceIds: [device, peer] });
+        const [holder] = await tx`SELECT pg_backend_pid() AS pid`;
+        // Interrupt only the subscription reader. The sender may also be
+        // waiting for this relation but its CTE is independent of the snapshot.
+        const blockedReader = () => db`SELECT a.pid, a.query_start::text AS started
+            FROM pg_stat_activity a JOIN pg_locks l ON a.pid=l.pid
+            WHERE a.datname=current_database() AND a.usename=current_user
+              AND l.relation='open_delivery_target'::regclass AND NOT l.granted
+              AND ${holder.pid}::int=ANY(pg_blocking_pids(a.pid))
+              AND upper(ltrim(a.query)) LIKE 'SELECT DISTINCT%'`;
+        await until(
+            async () => (await blockedReader()).length === 1,
+            'the changed subscription did not reach its read barrier'
+        );
+        const [reader] = await blockedReader();
+        const [cancel] = await db`SELECT pg_cancel_backend(pid) AS cancelled
+            FROM pg_stat_activity WHERE pid=${reader.pid} AND datname=current_database()
+              AND query_start=${reader.started}::timestamptz
+              AND ${holder.pid}::int=ANY(pg_blocking_pids(pid))`;
+        assert.equal(cancel?.cancelled, true, 'the subscription reader did not fail');
+        await report(writePoint, 29);
+        firstReport = telemetry.report([{ device: peer, values: { [readPoint]: 27 } }]).then(() => {
+            confirmed = true;
+        });
+        await until(async () => {
+            const [retry] = await blockedReader();
+            return retry && retry.started !== reader.started;
+        }, 'failed subscription read was not retried');
+        assert.equal(confirmed, false, 'a failed subscription refresh allowed a premature ACK');
+    });
+    await firstReport;
+    let peerEvent = '';
+    let unaffectedEvent = '';
+    await until(() => {
+        const peerReport = webhookBodies.find((body) =>
+            body.data.points?.some((point) => point.id === readPoint && point.value === 27)
+        );
+        if (!peerReport) return false;
+        peerEvent = peerReport.deliveryId;
+        return true;
+    }, 'the first report after binding a new device did not reach its target');
+    await until(() => {
+        const unaffected = published(29);
+        if (!unaffected) return false;
+        unaffectedEvent = unaffected.body.deliveryId;
+        return true;
+    }, 'the unaffected device lost its report');
+    await Promise.all([waitForPublication(peerEvent), waitForPublication(unaffectedEvent)]);
     // A device-supplied acquisition ID may coincide with an existing Outbox ID.
     const blockedId = event;
     let pending: Promise<string[]> | undefined;

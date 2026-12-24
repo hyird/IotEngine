@@ -1,5 +1,6 @@
 #include "service/modules/vpn/route/route.service.h"
 
+#include <exception>
 #include <utility>
 
 #include <ruvia/db_executor.h>
@@ -12,6 +13,7 @@
 #include "service/common/live/change.port.h"
 #include "service/common/types/uuid.h"
 #include "service/common/vpn/vpn.message.h"
+#include "service/infra/database/commit.h"
 #include "service/modules/system/audit/audit.service.h"
 #include "service/modules/system/auth/auth.service.h"
 #include "service/modules/vpn/control.internal.h"
@@ -61,7 +63,8 @@ ruvia::task<void> VpnRouteService::update(
         }
         co_await requireNetworkAccess(c, *networkId, "write");
     }
-    const auto [edgePeerId, networkId] = co_await db(c).in_transaction([id, &payload](ruvia::db_transaction& transaction) -> ruvia::task<std::pair<std::string, std::string>> {
+    std::string networkId;
+    const auto change = [id, &payload, &c, &networkId](ruvia::db_transaction& transaction) -> ruvia::task<void> {
         co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kVpnAddressAllocation);
         auto currentBuilder = transaction.repository<entities::VpnRouteEntity>().query_builder();
         currentBuilder.select({ entities::VpnRouteEntity::column<"edge_peer_id">().select(), entities::VpnRouteEntity::column<"lan_interface">().select(), entities::VpnRouteEntity::column<"target_cidr">().select(), entities::VpnRouteEntity::column<"virtual_cidr">().select(), entities::VpnRouteEntity::column<"mode">().select(), entities::VpnRouteEntity::column<"enabled">().select() }).where(ruvia::db_expr::column(entities::VpnRouteEntity::column_name<"id">()) == ruvia::db_expr::value(id).cast(ruvia::db_data_type::uuid));
@@ -98,6 +101,10 @@ ruvia::task<void> VpnRouteService::update(
         if (currentMode != "nat" || !currentEnabled) {
             service::common::fail(kStateConflictErrorCode, "VPN 自动映射只能保持启用的 NAT 模式", 409);
         }
+        const auto virtualCidr = virtualNetwork->text();
+        if (virtualCidr == currentVirtual) {
+            co_return;
+        }
         auto conflictsQueryBuilder = transaction.repository<entities::VpnRouteEntity>().query_builder();
         conflictsQueryBuilder.select({ entities::VpnRouteEntity::column<"target_cidr">().select(), entities::VpnRouteEntity::column<"virtual_cidr">().select() }).where(ruvia::db_expr::column(entities::VpnRouteEntity::column_name<"id">()) != ruvia::db_expr::value(id).cast(ruvia::db_data_type::uuid));
         const auto conflicts = co_await conflictsQueryBuilder.get_many();
@@ -109,18 +116,39 @@ ruvia::task<void> VpnRouteService::update(
                 service::common::fail(kAddressConflictErrorCode, "虚拟网段与全局已有网段重叠", 409);
             }
         }
-        const auto virtualCidr = virtualNetwork->text();
         auto updateBuilder = transaction.repository<entities::VpnRouteEntity>().update_builder();
         updateBuilder.set(entities::VpnRouteEntity::column<"virtual_cidr">().set(virtualCidr)).set(entities::VpnRouteEntity::column<"updated_at">().set_now()).where(ruvia::db_expr::column(entities::VpnRouteEntity::column_name<"id">()) == ruvia::db_expr::value(id).cast(ruvia::db_data_type::uuid));
         const auto updated = co_await updateBuilder.execute();
         if (updated.affected_rows() == 0) {
             service::common::fail(kNotFoundErrorCode, "VPN 路由不存在", 404);
         }
-        co_return std::pair{ std::move(*current).take<"edge_peer_id">(), std::move(*current).take<"network_id">() };
-    });
-    common::changed(c, message::live::topic::kVpn, networkId);
+        // Fence ACKs for the old mapping now, not after an audit or Hub RPC.
+        // A reserved revision has no task yet, even if demand is unchanged.
+        using Peer = entities::VpnPeerEntity;
+        auto reserve = transaction.repository<Peer>().update_builder();
+        reserve.set(Peer::column<"config_revision">().increment(1))
+            .set(Peer::column<"config_pending_by">().set(c.userId))
+            .set(Peer::column<"updated_at">().set_now())
+            .where(Peer::column<"id">() == current->get<"edge_peer_id">())
+            .and_where(Peer::column<"status">() != "revoked");
+        if (!(co_await reserve.execute()).affected_rows()) {
+            service::common::fail(kStateConflictErrorCode, "VPN Peer 已撤销", 409);
+        }
+        networkId = std::move(*current).take<"network_id">();
+    };
+    try {
+        co_await db(c).in_transaction(change);
+    } catch (...) {
+        if (!networkId.empty() && infra::database::commitUncertain(std::current_exception())) {
+            common::changed(c, message::vpn::kHubReleaseTopic);
+        }
+        throw;
+    }
+    if (!networkId.empty()) {
+        common::changed(c, message::live::topic::kVpn, networkId);
+        co_await reconcileHub(c);
+    }
     co_await service::audit::recordSuccess(db(c), c.worker_state<service::common::UuidV7State>(), c.userId, "vpn.route.update", "vpn_route", id);
-    co_await queueEdgeConfig(c, edgePeerId);
 }
 
 } // namespace service::vpn

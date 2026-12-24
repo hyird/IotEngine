@@ -18,6 +18,7 @@
 #include "service/common/http/http.h"
 #include "service/common/live/live.message.h"
 #include "service/common/packet_log/packet_log.message.h"
+#include "service/infra/database/commit.h"
 #include "service/modules/debug/debug.service.h"
 #include "service/modules/device/device.entity.h"
 #include "service/modules/device_access/device_access.service.h"
@@ -39,7 +40,7 @@ ruvia::task<ruvia::model_boxed_array<service::debug::DebugAcquisitionDto>> Devic
 
 ruvia::task<void> DeviceDebugService::setEnabled(service::middleware::RequestContext& c, std::string_view id, bool enabled) {
     co_await DeviceAccessService::require(c, id, DeviceAccessLevel::owner);
-    const auto write = co_await db(c).in_transaction([&c, id, enabled](ruvia::db_transaction& transaction) -> ruvia::task<debug::DebugWrite> {
+    const auto write = co_await infra::database::commitAndNotify(db(c), [&c, id, enabled](ruvia::db_transaction& transaction) -> ruvia::task<debug::DebugWrite> {
         co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kAcquisitionConfiguration);
         using Link = service::link::entities::LinkEntity;
         using Device = entities::DeviceEntity;
@@ -67,8 +68,10 @@ ruvia::task<void> DeviceDebugService::setEnabled(service::middleware::RequestCon
             result.snapshot = co_await common::stageEdgeSnapshot(c, transaction, node, c.userId);
         }
         co_return result;
-    });
-    write.publish(c, message::live::topic::kDevice, id, enabled);
+    },
+                                                                 [&](const debug::DebugWrite& pending) {
+                                                                     pending.publish(c, message::live::topic::kDevice, id, enabled);
+                                                                 });
     co_await service::debug::setLease(redis(c), message::packet_log::leaseKey("device", id), enabled);
     if (!write.snapshot.empty()) {
         (void)co_await common::queueEdgeSnapshot(c, write.snapshot);

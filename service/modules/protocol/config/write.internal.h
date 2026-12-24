@@ -23,17 +23,28 @@ void validateNewConfig(middleware::RequestContext& c, std::string_view protocol,
 
 ruvia::task<entities::ProtocolConfigEntity> lockConfig(ruvia::db_transaction& transaction, std::string_view id);
 
-ruvia::task<std::vector<std::string>> edgeNodeReferences(ruvia::db_transaction& transaction, std::string_view configId);
+struct References final {
+    std::string devices;
+    std::vector<std::string> nodes;
+};
+
+ruvia::task<References> references(ruvia::db_transaction& transaction, std::string_view configId);
+
+struct Projection final {
+    std::string devices;
+    std::vector<std::string> events;
+
+    void notify(middleware::RequestContext& c, std::string_view id) const;
+    ruvia::task<void> deliver(middleware::RequestContext& c, std::string_view id) const;
+};
 
 // 只在事务内更新并暂存事件；提交成功后再投影遥测和派发边缘快照。
-ruvia::task<std::vector<std::string>> stageUpdate(
+ruvia::task<Projection> stageUpdate(
     middleware::RequestContext& c,
     ruvia::db_transaction& transaction,
     std::string_view id,
     std::span<const ruvia::db_assignment> changes,
-    std::optional<std::vector<std::string>> nodeIds = std::nullopt
+    std::optional<References> bindings = std::nullopt
 );
-
-ruvia::task<void> publishUpdate(middleware::RequestContext& c, std::string_view id, const std::vector<std::string>& events);
 
 } // namespace service::protocol::internal

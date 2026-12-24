@@ -5,6 +5,7 @@
 #include <deque>
 #include <map>
 #include <optional>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -13,6 +14,7 @@
 #include <vector>
 
 #include <ruvia/context.h>
+#include <ruvia/function_ref.h>
 #include <ruvia/redis_executor.h>
 #include <ruvia/task.h>
 
@@ -88,7 +90,16 @@ class NodeAcquisition final {
 
     [[nodiscard]] const std::string& nodeId() const noexcept { return nodeId_; }
 
+    [[nodiscard]] std::uint64_t sessionEpoch() const noexcept { return sessionEpoch_; }
+
+    [[nodiscard]] bool hasDecoder() const noexcept { return current_.has_value(); }
+
     [[nodiscard]] const NodeConfiguration& configuration() const { return current_.value().configuration(); }
+
+    [[nodiscard]] const NodeConfiguration& candidate() const { return rejected_ ? *rejected_ : configuration(); }
+
+    using References = std::set<std::string, std::less<>>;
+    [[nodiscard]] const References& references() const;
 
     // 下次使用前重新读取当前配置。
     void invalidate() noexcept { ++changes_; }
@@ -96,12 +107,12 @@ class NodeAcquisition final {
     // ids 是发生变化的对象，为空表示范围未知。新增设备不在已知引用中，由随后的配置下发触发重读。
     void invalidate(std::span<const std::string_view> ids);
 
-    [[nodiscard]] bool stale() const noexcept { return !current_ || loaded_ != changes_; }
+    [[nodiscard]] bool stale() const noexcept { return (!current_ && !rejected_) || loaded_ != changes_; }
 
     [[nodiscard]] std::uint64_t changes() const noexcept { return changes_; }
 
-    // changes 是开始读取前的 changes()。
-    void adopt(NodeConfiguration configuration, std::uint64_t changes);
+    // 读前代次与目录中的引用同时有效，才能在接入 Worker 发布。
+    void adopt(DecoderConfiguration update, std::uint64_t changes, ruvia::function_ref<bool(const References&)> index = {});
     void adopt(AcquisitionSnapshot snapshot);
 
     [[nodiscard]] SampleDecoder* snapshot(std::string_view digest);
@@ -114,6 +125,7 @@ class NodeAcquisition final {
     std::string nodeId_;
     std::uint64_t sessionEpoch_;
     std::optional<SampleDecoder> current_;
+    std::optional<NodeConfiguration> rejected_;
     std::deque<SampleDecoder> snapshots_;
     std::uint64_t changes_{};
     std::uint64_t loaded_{};

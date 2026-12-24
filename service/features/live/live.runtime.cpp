@@ -63,7 +63,6 @@ ruvia::task<void> LiveChangeRuntime::run(ruvia::web_worker_context& context, inf
     const auto& scope = context.worker_state<std::optional<common::WorkerIdentity>>().value().channels;
     auto staticChannels = message::live::allTopicChannels(scope);
     const auto revoke = message::live::authRevokeChannel(scope);
-    const auto sessionPattern = message::live::sessionChannelPattern(scope);
     staticChannels.push_back(revoke);
     auto& hub = hub_;
     hub->configureChannels(revoke, staticChannels);
@@ -83,13 +82,9 @@ ruvia::task<void> LiveChangeRuntime::run(ruvia::web_worker_context& context, inf
                     co_await subscription.subscribe(channels);
                 }
             }
-            bool patternConfirmed = false;
-            const std::string_view patterns[]{ sessionPattern };
-            co_await subscription.psubscribe(patterns);
-
             std::set<std::string_view> pendingStatic(staticChannels.begin(), staticChannels.end());
-            const auto markReady = [&pendingStatic, &patternConfirmed, &hub, &connectedOnce, &ready] {
-                if (!hub->ready() && pendingStatic.empty() && patternConfirmed) {
+            const auto markReady = [&pendingStatic, &hub, &connectedOnce, &ready] {
+                if (!hub->ready() && pendingStatic.empty()) {
                     hub->onSubscriptionReady(std::exchange(connectedOnce, true));
                     if (!ready.signalled()) {
                         ready.markReady();
@@ -123,9 +118,6 @@ ruvia::task<void> LiveChangeRuntime::run(ruvia::web_worker_context& context, inf
                             if (conf->kind() == ruvia::redis_pubsub_confirmation_kind::subscribed) {
                                 pendingStatic.erase(name);
                                 hub->onChannelConfirmed(name);
-                                markReady();
-                            } else if (conf->kind() == ruvia::redis_pubsub_confirmation_kind::pattern_subscribed && name == sessionPattern) {
-                                patternConfirmed = true;
                                 markReady();
                             } else if (conf->kind() == ruvia::redis_pubsub_confirmation_kind::unsubscribed) {
                                 hub->onChannelUnsubscribed(name);

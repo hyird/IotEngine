@@ -16,6 +16,7 @@ struct DeviceCalculation final {
     derived::Calculation calculation;
     std::set<std::string, std::less<>> inputIds;
     bool multipleSources = false;
+    std::string snapshotContent;
 };
 
 } // namespace service::message

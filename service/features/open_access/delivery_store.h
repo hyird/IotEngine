@@ -11,7 +11,6 @@
 #include <ruvia/task.h>
 #include <ruvia/web_worker.h>
 
-#include "service/common/telemetry/telemetry.port.h"
 #include "service/features/open_access/access.types.h"
 
 namespace service::access::delivery {
@@ -41,7 +40,7 @@ struct Batch final {
     std::list<Attempt> attempts;
     std::uint64_t published{};
     bool retired{};
-    std::optional<std::chrono::milliseconds> delay;
+    std::optional<std::chrono::steady_clock::time_point> deadline;
 };
 
 // 选批时只需在途标识和剩余名额，不借用发送方的请求或互斥量。
@@ -51,9 +50,10 @@ struct Capacity final {
     std::size_t bytes{};
     std::string busyDevices{ "{" };
     std::string busyRetries{ "{" };
+    std::string busyRetryTargets{ "{" };
 };
 
-ruvia::task<Batch> advance(ruvia::web_worker_context& context, Capacity capacity, common::LiveSubscription& subscription);
+ruvia::task<Batch> advance(ruvia::web_worker_context& context, Capacity capacity);
 ruvia::task<std::uint64_t> persist(ruvia::web_worker_context& context, const std::list<Attempt>& completed);
 std::chrono::milliseconds retryDelay(std::int64_t attempts);
 

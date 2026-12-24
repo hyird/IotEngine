@@ -119,7 +119,7 @@ async function verifySubscriptionRaceAndRecovery() {
     const marker = `${tag}_subscription_race`;
     const latest = `${marker}_committed`;
     const workerSubscriptions = (await pubsubClients()).filter(
-        (client) => Number(client.psub) >= 1
+        (client) => Number(client.sub) > 1 && Number(client.psub) === 0
     );
     assert(
         workerSubscriptions.length >= 1,

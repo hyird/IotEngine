@@ -111,7 +111,8 @@ ruvia::task<std::set<std::string, std::less<>>> stillConfigured(ruvia::db_execut
         const auto digest = trigger.get<"digest">().view();
         const auto& node = row.get<"node_id">();
         const bool sameSource = row.get<"link_id">() == trigger.get<"link">().view() && (node.empty() ? digest.empty() : node == trigger.get<"connection">().view());
-        if (sameSource && trigger.get<"key">().view() == currentIdentity(row, digest)) {
+        const auto& content = trigger.get<"content">();
+        if (sameSource && trigger.get<"key">().view() == currentIdentity(row, content ? content->view() : digest)) {
             result.insert(row.get<"device_id">());
         }
     }

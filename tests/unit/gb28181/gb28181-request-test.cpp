@@ -25,22 +25,22 @@ class GbRequestRoutes final {
     RUVIA_ROUTES_END
 
   private:
-    ruvia::task<ruvia::http_response> name(ruvia::context& c, const GbNameBody& body) {
+    ruvia::task<ruvia::http_response> name(ruvia::buffered_context& c, const GbNameBody& body) {
         const auto name = service::utils::trim(body.get<"name">().view());
         co_return c.text(std::string_view(name));
     }
 
-    ruvia::task<ruvia::http_response> channelName(ruvia::context& c, const GbNameBody& body) {
+    ruvia::task<ruvia::http_response> channelName(ruvia::buffered_context& c, const GbNameBody& body) {
         const auto name = service::utils::trim(body.get<"name">().view());
         co_return c.text(std::string_view(name));
     }
 
-    ruvia::task<ruvia::http_response> ptz(ruvia::context& c, const GbPtzParams&, const GbPtzBody& body) {
+    ruvia::task<ruvia::http_response> ptz(ruvia::buffered_context& c, const GbPtzParams&, const GbPtzBody& body) {
         const auto speed = std::to_string(body.get<"speed">().value_or(80));
         co_return c.text(std::string_view(speed));
     }
 
-    ruvia::task<ruvia::http_response> position(ruvia::context& c, const GbPositionBody& input) {
+    ruvia::task<ruvia::http_response> position(ruvia::buffered_context& c, const GbPositionBody& input) {
         if (input.get<"pan">() < 0 || input.get<"tilt">() < -30 || input.get<"zoom">() < 1) {
             throw std::runtime_error("invalid position reached handler");
         }

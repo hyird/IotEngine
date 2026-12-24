@@ -7,6 +7,7 @@
 #include <stdexcept>
 #include <terminal.pb.h>
 #include <utility>
+#include <vector>
 
 #include <ruvia/model_json.h>
 #include <ruvia/redis_executor.h>
@@ -39,9 +40,8 @@ ruvia::task<void> enqueueBrowserInput(ruvia::upgraded_context& c, const Terminal
     const auto sequenceKey = TerminalBrowserRecord::inputSequenceKey(id), inputAckKey = TerminalSessionRecord::terminalInputAckKey(binding.nodeId, id);
     const auto outputAckKey = TerminalBrowserRecord::outputAckKey(id), outputSequenceKey = TerminalSessionRecord::terminalOutputSequenceKey(binding.nodeId, id), readyKey = TerminalBrowserRecord::readyKey(id);
     const auto encoded = protocol::encode(envelope), owner = binding.encode();
-    const auto kind = envelope.has_terminal_close() ? "close" : envelope.has_terminal_data() ? "input"
-        : envelope.has_terminal_data_ack()                                                   ? "ack"
-                                                                                             : "control";
+    const auto kind = envelope.has_terminal_data() ? "input" : envelope.has_terminal_data_ack() ? "ack"
+                                                                                                : "control";
     const auto sequence = std::to_string(envelope.has_terminal_data() ? envelope.terminal_data().sequence() : envelope.has_terminal_data_ack() ? envelope.terminal_data_ack().sequence()
                                                                                                                                                : 0);
     const auto outputKey = service::message::terminal::terminalOutputKey(binding.nodeId, id);
@@ -61,22 +61,18 @@ ruvia::task<void> enqueueBrowserInput(ruvia::upgraded_context& c, const Terminal
     const std::string_view keys[]{ currentKey, ownerKey, browserKey, closedKey, queueKey, sequenceKey, inputAckKey, outputAckKey, outputSequenceKey, readyKey, outputKey };
     const std::string_view args[]{ binding.nodeSession, owner, encoded, kind, sequence, acknowledged };
     static const ruvia::redis_script enqueueScript{ kEnqueueBrowserInputScript };
-    const auto result = co_await dispatch::writeQueue(c, binding.nodeId, redis(c).eval_script(enqueueScript, keys, args));
+    const auto result = co_await dispatch::writeQueue(c, binding.nodeId, redis(c).eval_script(enqueueScript, keys, args), Queue::Terminal);
     if (result.kind() != ruvia::redis_value::kind_type::integer || result.integer() != 1) {
         service::common::fail(17022, "终端已关闭、尚未就绪或指令队列已满", 409);
     }
 }
 
 ruvia::task<InputAckStatus> inputAckStatus(ruvia::upgraded_context& c, std::string_view nodeId, std::string_view terminalId, std::string_view nodeSession, std::uint64_t sequence) {
-    const auto value = co_await redis(c).get(TerminalSessionRecord::terminalInputAckKey(nodeId, terminalId));
-    if (value && *value == std::to_string(sequence)) {
-        co_return InputAckStatus::Acknowledged;
-    }
-    const auto owner = co_await redis(c).get(TerminalSessionRecord::terminalSessionKey(nodeId, terminalId));
-    if (!owner || *owner != nodeSession) {
+    const auto values = co_await redis(c).mget(message::edge::sessionKey(nodeId), TerminalSessionRecord::terminalSessionKey(nodeId, terminalId), TerminalSessionRecord::terminalInputAckKey(nodeId, terminalId));
+    if (!values[0] || *values[0] != nodeSession || !values[1] || *values[1] != nodeSession) {
         co_return InputAckStatus::OwnershipLost;
     }
-    co_return InputAckStatus::Pending;
+    co_return values[2] && *values[2] == std::to_string(sequence) ? InputAckStatus::Acknowledged : InputAckStatus::Pending;
 }
 
 ruvia::task<std::int64_t> refreshSession(ruvia::upgraded_context& c, std::string_view nodeId, std::string_view terminalId, std::string_view nodeSession) {
@@ -95,7 +91,7 @@ ruvia::task<std::int64_t> refreshSession(ruvia::upgraded_context& c, std::string
     co_return result.integer();
 }
 
-ruvia::task<void> enqueueInput(ruvia::upgraded_context& c, std::string_view nodeId, const pb::Envelope& envelope) {
+ruvia::task<void> enqueueInput(ruvia::upgraded_context& c, std::string_view nodeId, std::string_view session, const pb::Envelope& envelope) {
     const auto wire = protocol::encode(envelope);
     if (wire.empty()) {
         throw std::runtime_error("edge terminal envelope encode failed");
@@ -105,10 +101,11 @@ ruvia::task<void> enqueueInput(ruvia::upgraded_context& c, std::string_view node
     // whose terminal_open it never saw. Overflow here drops the newest envelope
     // instead, so whatever the node does receive stays a valid prefix.
     const auto key = service::message::terminal::terminalInputKey(nodeId);
-    const std::string_view keys[]{ key };
-    const std::string_view arguments[]{ wire, "4096", "120" };
+    const auto current = message::edge::sessionKey(nodeId);
+    const std::string_view keys[]{ key, current };
+    const std::string_view arguments[]{ wire, "4096", "120", session };
     static const ruvia::redis_script script{ kEnqueueInputScript };
-    const auto reply = co_await dispatch::writeQueue(c, nodeId, redis(c).eval_script(script, keys, arguments));
+    const auto reply = co_await dispatch::writeQueue(c, nodeId, redis(c).eval_script(script, keys, arguments), Queue::Terminal);
     if (reply.kind() != ruvia::redis_value::kind_type::integer) {
         service::infra::redis::throwReplyError("enqueue edge terminal input", reply);
     }
@@ -117,17 +114,41 @@ ruvia::task<void> enqueueInput(ruvia::upgraded_context& c, std::string_view node
     }
 }
 
-ruvia::task<void> releaseTerminalSession(ruvia::upgraded_context& c, std::string_view nodeId, std::string_view terminalId, std::string_view nodeSession) {
-    const auto ownershipKey = TerminalSessionRecord::terminalSessionKey(nodeId, terminalId);
-    const auto outputKey = service::message::terminal::terminalOutputKey(nodeId, terminalId);
-    const auto inputAckKey = TerminalSessionRecord::terminalInputAckKey(nodeId, terminalId);
-    const auto outputSequenceKey = TerminalSessionRecord::terminalOutputSequenceKey(nodeId, terminalId);
-    const std::string_view keys[]{ ownershipKey, outputKey, inputAckKey, outputSequenceKey };
-    const std::string_view arguments[]{ nodeSession };
-    static const ruvia::redis_script script{ kReleaseTerminalSessionScript };
-    const auto reply = co_await redis(c).eval_script(script, keys, arguments);
-    if (reply.kind() != ruvia::redis_value::kind_type::integer) {
-        service::infra::redis::throwReplyError("release edge terminal session", reply);
+ruvia::task<void> closeTerminal(ruvia::web_worker_context& c, std::string_view node, std::string_view id, std::string_view user, std::string_view connection) {
+    const auto browserKey = TerminalBrowserRecord::key(id);
+    const auto closedKey = TerminalBrowserRecord::closedKey(id);
+    const auto stored = co_await redis(c).get(browserKey);
+    if (!stored) {
+        (void)co_await redis(c).set(closedKey, "1", { .expiration_ = ruvia::redis_set_expiration::expires_after(std::chrono::seconds(600)) });
+        co_return;
+    }
+    const auto binding = TerminalBrowserRecord::decode(*stored);
+    if (!binding || binding->userId != user || binding->connectionId != connection || binding->nodeId != node) {
+        common::fail(17022, "终端不属于当前连接或已结束", 409);
+    }
+    const auto state = session_state::parse(binding->nodeSession);
+    if (!state) {
+        common::fail(17022, "终端节点状态无效", 409);
+    }
+    auto close = protocol::outbound(infra::nextUuidV7(c.worker_state<common::UuidV7State>()), message::utcNowMilliseconds(), c.worker_state<config::PlatformIdentity>().id, node, state->epoch);
+    const auto terminal = ruvia::uuid::try_parse(id);
+    close.mutable_terminal_close()->set_terminal_id(terminal->bytes().data(), terminal->bytes().size());
+    close.mutable_terminal_close()->set_reason("browser closed");
+    const auto wire = protocol::encode(close);
+    const auto nodeKey = message::edge::sessionKey(node), ownerKey = TerminalSessionRecord::terminalSessionKey(node, id);
+    const auto queueKey = message::terminal::terminalInputKey(node), outputKey = message::terminal::terminalOutputKey(node, id);
+    const auto ackKey = TerminalSessionRecord::terminalInputAckKey(node, id), sequenceKey = TerminalSessionRecord::terminalOutputSequenceKey(node, id);
+    const auto readyKey = TerminalBrowserRecord::readyKey(id), inputSequence = TerminalBrowserRecord::inputSequenceKey(id);
+    const auto outputAck = TerminalBrowserRecord::outputAckKey(id), remoteClosed = TerminalBrowserRecord::remoteClosedKey(id);
+    const std::string_view keys[]{ nodeKey, ownerKey, browserKey, closedKey, queueKey, outputKey, ackKey, sequenceKey, readyKey, inputSequence, outputAck, remoteClosed };
+    const std::string_view arguments[]{ binding->nodeSession, *stored, wire };
+    static const ruvia::redis_script script{ kCloseTerminalScript };
+    const auto reply = co_await dispatch::writeQueue(c, node, redis(c).eval_script(script, keys, arguments), Queue::Terminal);
+    if (!reply.is_integer()) {
+        infra::redis::throwReplyError("close edge terminal", reply);
+    }
+    if (reply.integer() < 0) {
+        common::fail(17022, "终端指令队列已满", 409);
     }
 }
 
@@ -149,7 +170,8 @@ ruvia::task<void> failTerminal(ruvia::upgraded_context& c, const ConnectionIdent
     const auto& identity = c.worker_state<std::optional<service::common::WorkerIdentity>>().value();
     const auto epoch = session_state::value(session.epoch, session.workerIndex, identity.instanceId);
     const auto topic = service::message::terminal::terminalEventTopic(identity.channels, session.nodeId, terminalId), ackTopic = service::message::terminal::terminalAckTopic(identity.channels, session.nodeId, terminalId);
-    const std::string_view keys[]{ owner, output, inputAck, outputSequence };
+    const auto current = message::edge::sessionKey(session.nodeId);
+    const std::string_view keys[]{ owner, output, inputAck, outputSequence, current };
     const std::string_view args[]{ epoch, wire, topic, ackTopic };
     static const ruvia::redis_script script{ kFailScript };
     const auto result = co_await redis(c).eval_script(script, keys, args);
@@ -157,12 +179,12 @@ ruvia::task<void> failTerminal(ruvia::upgraded_context& c, const ConnectionIdent
         service::infra::redis::throwReplyError("close failed terminal", result);
     }
     if (result.integer() == 1) {
-        auto close = service::edge::protocol::outbound(service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>()), service::message::utcNowMilliseconds(), c.worker_state<service::edge::config::PlatformIdentity>().id, session.nodeId);
+        auto close = service::edge::protocol::outbound(service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>()), service::message::utcNowMilliseconds(), c.worker_state<service::edge::config::PlatformIdentity>().id, session.nodeId, session.epoch);
         close.mutable_terminal_close()->set_terminal_id(
             protocol::bytes(terminalBytes.data(), terminalBytes.size())
         );
         close.mutable_terminal_close()->set_reason(std::string(reason));
-        co_await enqueueInput(c, session.nodeId, close);
+        co_await enqueueInput(c, session.nodeId, epoch, close);
     }
 }
 
@@ -178,7 +200,8 @@ ruvia::task<void> saveTerminalFrame(ruvia::upgraded_context& c, const Connection
     const std::string ttl = "120";
     const auto readyKey = TerminalBrowserRecord::readyKey(terminalId), remoteClosedKey = TerminalBrowserRecord::remoteClosedKey(terminalId);
     const auto topic = service::message::terminal::terminalEventTopic(identity.channels, session.nodeId, terminalId), ackTopic = service::message::terminal::terminalAckTopic(identity.channels, session.nodeId, terminalId);
-    const std::string_view keys[]{ ownershipKey, outputKey, readyKey, remoteClosedKey };
+    const auto current = message::edge::sessionKey(session.nodeId);
+    const std::string_view keys[]{ ownershipKey, outputKey, readyKey, remoteClosedKey, current };
     const std::string_view arguments[]{ epoch, wire, ttl, frame.has_ready() ? "ready" : frame.has_close() ? "close"
                                                                                                           : "data",
                                         topic,
@@ -196,13 +219,19 @@ ruvia::task<void> saveTerminalFrame(ruvia::upgraded_context& c, const Connection
 } // namespace
 
 ruvia::task<std::string> TerminalProcessor::executeBrowserOperation(ruvia::upgraded_context& c, std::string_view operation, const service::message::terminal::Request& input, ruvia::stop_token stop) {
-    if (stop.stop_requested()) {
-        service::common::fail(17022, "终端操作已取消", 409);
-    }
-
     const auto node = std::string(input.get<"nodeId">().view()), id = std::string(input.get<"sessionId">().view()), user = std::string(input.get<"userId">().view()), connection = std::string(input.get<"connectionId">().view());
     if (!ruvia::uuid::try_parse(node) || !ruvia::uuid::try_parse(id) || !ruvia::uuid::try_parse(user) || !ruvia::uuid::try_parse(connection)) {
         service::common::fail(17018, "终端会话身份无效", 400);
+    }
+    if (operation == "terminal-close") {
+        auto cleanup = [node, id, user, connection](ruvia::web_worker_context& worker) {
+            return closeTerminal(worker, node, id, user, connection);
+        };
+        co_await c.worker_state<ruvia::web_worker_ref>().call(std::move(cleanup));
+        co_return ruvia::json_object{}.take_string();
+    }
+    if (stop.stop_requested()) {
+        common::fail(17022, "终端操作已取消", 409);
     }
     const auto bindingKey = TerminalBrowserRecord::key(id);
     const auto closedKey = TerminalBrowserRecord::closedKey(id);
@@ -220,8 +249,8 @@ ruvia::task<std::string> TerminalProcessor::executeBrowserOperation(ruvia::upgra
     std::array<std::uint8_t, 16> bytes{};
     (void)service::common::uuidBytes(id, bytes);
     const auto terminalBytes = protocol::bytes(bytes.data(), bytes.size());
-    const auto envelope = [&] {
-        return protocol::outbound(service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>()), service::message::utcNowMilliseconds(), c.worker_state<service::edge::config::PlatformIdentity>().id, node);
+    const auto envelope = [&](std::uint64_t epoch) {
+        return protocol::outbound(service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>()), service::message::utcNowMilliseconds(), c.worker_state<service::edge::config::PlatformIdentity>().id, node, epoch);
     };
     if (operation == "terminal-open") {
         const auto [columns, rows] = dimensions();
@@ -239,7 +268,7 @@ ruvia::task<std::string> TerminalProcessor::executeBrowserOperation(ruvia::upgra
         if (registered.kind() != ruvia::redis_value::kind_type::integer || registered.integer() != 1) {
             service::common::fail(17022, "终端打开已取消或节点已重连", 409);
         }
-        auto open = envelope();
+        auto open = envelope(state->epoch);
         auto* message = open.mutable_terminal_open();
         message->set_terminal_id(terminalBytes);
         message->set_columns(columns);
@@ -250,10 +279,6 @@ ruvia::task<std::string> TerminalProcessor::executeBrowserOperation(ruvia::upgra
         co_return ruvia::to_json(reply);
     }
     const auto stored = co_await ruvia::redis(c).get(bindingKey);
-    if (!stored && operation == "terminal-close") {
-        (void)co_await ruvia::redis(c).set(closedKey, "1", { .expiration_ = ruvia::redis_set_expiration::expires_after(std::chrono::seconds(600)) });
-        co_return ruvia::json_object{}.take_string();
-    }
     const auto binding = stored ? TerminalBrowserRecord::decode(*stored) : std::nullopt;
     if (!binding || binding->userId != user || binding->connectionId != connection || binding->nodeId != node) {
         service::common::fail(17022, "终端不属于当前连接或已结束", 409);
@@ -261,24 +286,6 @@ ruvia::task<std::string> TerminalProcessor::executeBrowserOperation(ruvia::upgra
     const auto state = session_state::parse(binding->nodeSession);
     if (!state) {
         service::common::fail(17022, "终端节点状态无效", 409);
-    }
-    if (operation == "terminal-close") {
-        (void)co_await ruvia::redis(c).set(closedKey, "1", { .expiration_ = ruvia::redis_set_expiration::expires_after(std::chrono::seconds(600)) });
-        auto reads = ruvia::redis(c).pipeline();
-        reads.get(nodeKey).get(ownerKey).get(TerminalBrowserRecord::remoteClosedKey(id));
-        using Reply = std::optional<std::string>;
-        const auto [current, owner, remoteClosed] = co_await std::move(reads).exec_as<Reply, Reply, Reply>();
-        if (!remoteClosed && current && owner && std::string_view(*current) == binding->nodeSession && std::string_view(*owner) == binding->nodeSession) {
-            auto close = envelope();
-            close.mutable_terminal_close()->set_terminal_id(terminalBytes);
-            close.mutable_terminal_close()->set_reason("browser closed");
-            co_await enqueueBrowserInput(c, *binding, id, close);
-        }
-        co_await releaseTerminalSession(c, node, id, binding->nodeSession);
-        const auto inputSequence = TerminalBrowserRecord::inputSequenceKey(id), outputAck = TerminalBrowserRecord::outputAckKey(id);
-        const auto remoteClosedKey = TerminalBrowserRecord::remoteClosedKey(id);
-        (void)co_await ruvia::redis(c).del(bindingKey, readyKey, inputSequence, outputAck, remoteClosedKey);
-        co_return ruvia::json_object{}.take_string();
     }
     if (operation == "terminal-events") {
         ruvia::model_boxed_array<service::message::terminal::Event> events;
@@ -291,7 +298,12 @@ ruvia::task<std::string> TerminalProcessor::executeBrowserOperation(ruvia::upgra
             service::common::fail(17018, "终端输出游标无效", 400);
         }
         bool more = false;
-        const auto items = co_await ruvia::redis(c).lrange(outputKey, 0, -1);
+        auto reads = ruvia::redis(c).multi();
+        reads.get(nodeKey).lrange(outputKey, 0, -1);
+        const auto [current, items] = co_await std::move(reads).exec_as<std::optional<std::string>, std::vector<std::string>>();
+        if (!current || *current != binding->nodeSession) {
+            service::common::fail(17019, "节点已断开或重新连接", 409);
+        }
         for (const auto& storedFrame : items) {
             const std::string_view wire(storedFrame);
             webpb::WebTerminalFrame frame;
@@ -338,7 +350,7 @@ ruvia::task<std::string> TerminalProcessor::executeBrowserOperation(ruvia::upgra
         reply.set<"acknowledged">(status == InputAckStatus::Acknowledged);
         co_return ruvia::to_json(reply);
     }
-    auto command = envelope();
+    auto command = envelope(state->epoch);
     if (operation == "terminal-write") {
         std::string content;
         try {
@@ -416,7 +428,8 @@ ruvia::task<void> TerminalProcessor::saveTerminalData(ruvia::upgraded_context& c
     const auto sequence = std::to_string(data.sequence());
     const std::string ttl = "120";
     const auto topic = service::message::terminal::terminalEventTopic(identity.channels, session.nodeId, id);
-    const std::string_view keys[]{ ownershipKey, outputKey, sequenceKey };
+    const auto current = message::edge::sessionKey(session.nodeId);
+    const std::string_view keys[]{ ownershipKey, outputKey, sequenceKey, current };
     const std::string_view arguments[]{ epoch, wire, sequence, ttl, topic };
     static const ruvia::redis_script script{ kSaveTerminalDataScript };
     const auto reply = co_await ruvia::redis(c).eval_script(script, keys, arguments);
@@ -448,7 +461,8 @@ ruvia::task<void> TerminalProcessor::saveTerminalDataAck(
     const auto sequence = std::to_string(ack.sequence());
     const std::string ttl = "120";
     const auto topic = service::message::terminal::terminalAckTopic(identity.channels, session.nodeId, id);
-    const std::string_view keys[]{ ownershipKey, ackKey };
+    const auto current = message::edge::sessionKey(session.nodeId);
+    const std::string_view keys[]{ ownershipKey, ackKey, current };
     const std::string_view arguments[]{ epoch, sequence, ttl, topic };
     static const ruvia::redis_script script{ kSaveTerminalAckScript };
     const auto reply = co_await ruvia::redis(c).eval_script(script, keys, arguments);

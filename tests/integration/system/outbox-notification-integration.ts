@@ -1,5 +1,6 @@
 // Only the disposable architecture fixture, never a deployed database.
 import assert from 'node:assert/strict';
+import { connectProbe, field, seedNode } from '../../fixtures/edge/session-probe.fixture';
 import { apiBase, databaseUrl, redisUrl } from '../../fixtures/integration/architecture-fixture';
 import {
     ADMIN_USER_ID,
@@ -45,7 +46,7 @@ async function request(method: string, path: string, body?: object, token = admi
 }
 
 // SQL only prepares queue boundaries. A real session revocation commits a new
-// business event and asks both delivery lanes to reconsider their deadlines.
+// business event and reconsiders only the ordinary delivery deadline.
 async function logout() {
     const sessionId = crypto.randomUUID();
     logouts.push(sessionId);
@@ -80,17 +81,135 @@ async function checks() {
     return matches.reduce((sum, match) => sum + Number(match[1]), 0);
 }
 
+async function pending(count: number) {
+    const text = await metrics();
+    const values = [...text.matchAll(/^iot_engine_outbox_pending\{[^}]*\}\s+(\d+)/gm)];
+    assert.equal(values.length, 1, 'expected a single process-wide pending gauge');
+    return Number(values[0][1]) === count && readAlert(text, 'outbox_pending') === count > 0;
+}
+
 async function alertActive(name: string) {
+    return readAlert(await metrics(), name);
+}
+
+function readAlert(text: string, name: string) {
     const pattern = new RegExp(
         `^iot_engine_alert_active\\{[^}]*alert="${name}"[^}]*\\} (\\d+)`,
         'gm'
     );
-    const states = [...(await metrics()).matchAll(pattern)];
+    const states = [...text.matchAll(pattern)];
     assert.equal(states.length, 1, `expected exactly one queue alert metric: ${name}`);
     return states[0][1] === '1';
 }
 
+async function seedCollector(protocol: string, link: string, device: string) {
+    await db`INSERT INTO protocol_config(id,name,protocol,config,created_by)
+        VALUES(${protocol},${protocol},'Modbus','{"registers":[],"storagePolicy":"report"}'::jsonb,${ADMIN_USER_ID})`;
+    await db`INSERT INTO link(id,name,protocol,endpoint,created_by,execution,status)
+        VALUES(${link},${link},'Modbus','{"transport":"tcp","mode":"TCP Server","ip":"0.0.0.0","port":55291}'::jsonb,${ADMIN_USER_ID},'collector','disabled')`;
+    await db`INSERT INTO device(id,name,link_id,protocol_config_id,protocol_params,created_by)
+        VALUES(${device},${device},${link},${protocol},'{"device_code":"D001","slave_id":1,"modbus_mode":"TCP"}'::jsonb,${ADMIN_USER_ID})`;
+}
+
+async function debugRetirements() {
+    const protocol = crypto.randomUUID();
+    const link = crypto.randomUUID();
+    const device = crypto.randomUUID();
+    try {
+        await seedCollector(protocol, link, device);
+        for (const [kind, id] of [
+            ['device', device],
+            ['link', link],
+        ]) {
+            const path = `/v1/${kind}s/${id}`;
+            const enable = async () => {
+                const before = await checks();
+                await request('PUT', `${path}/debug`, { enabled: true });
+                await until(async () => (await checks()) > before, 'missing debug expiry deadline');
+                await until(() => pending(1), `${kind} debug was not counted`);
+                const rows = await db`SELECT id FROM outbox_event
+                    WHERE aggregate_id=${id} AND event_type='debug.expire'
+                    AND published_at IS NULL AND dead_lettered_at IS NULL`;
+                assert.equal(rows.length, 1, 'duplicate debug deadline');
+                return rows[0].id as string;
+            };
+            const first = await enable();
+            const renewed = await enable();
+            assert.notEqual(first, renewed);
+            assert(await published(first), 'renewal did not retire the previous deadline');
+            for (const remove of [false, true]) {
+                const event = remove ? await enable() : renewed;
+                const before = await checks();
+                if (remove) await request('DELETE', path);
+                else await request('PUT', `${path}/debug`, { enabled: false });
+                assert(await published(event), `${path} did not retire its deadline`);
+                await until(() => pending(0), `${path} left the pending alert active`);
+                assert.equal(
+                    await checks(),
+                    before,
+                    'retiring a deadline dispatched unrelated work'
+                );
+            }
+        }
+    } finally {
+        await db`DELETE FROM device WHERE id=${device}`;
+        await db`DELETE FROM link WHERE id=${link}`;
+        await db`DELETE FROM protocol_config WHERE id=${protocol}`;
+        await db`DELETE FROM outbox_event WHERE event_type='debug.expire' AND aggregate_id IN (${device},${link})`;
+        await redis.send('DEL', [
+            `iot:debug:lease:device:${device}`,
+            `iot:debug:lease:link:${link}`,
+        ]);
+    }
+}
+
+async function directSnapshot() {
+    const { node } = await seedNode(db);
+    try {
+        await db`UPDATE edge_node SET capability='{"deviceConfig":true}' WHERE id=${node}`;
+        // Let the metric reader observe the committed event before the HTTP path can ACK it.
+        const locked = Promise.withResolvers<void>();
+        const blocker = db.begin(async (tx) => {
+            await tx`LOCK TABLE edge_config_revision IN ACCESS EXCLUSIVE MODE`;
+            locked.resolve();
+            await until(() => pending(1), 'unsettled snapshot was not counted');
+        });
+        await Promise.race([locked.promise, blocker]);
+        await Promise.all([blocker, request('POST', `/v1/edge-nodes/${node}/sync`)]);
+        const events = await db`SELECT published_at,attempts,claim_id FROM outbox_event
+            WHERE aggregate_id=${node} AND event_type='edge.snapshot'`;
+        assert.equal(events.length, 1);
+        assert(events[0].published_at);
+        assert.equal(events[0].attempts, 1);
+        assert.equal(events[0].claim_id, null);
+        await until(() => pending(0), 'direct snapshot ACK did not clear the alert');
+    } finally {
+        await db`DELETE FROM outbox_event WHERE aggregate_id=${node} AND event_type='edge.snapshot'`;
+        await db`DELETE FROM edge_node WHERE id=${node}`;
+        await redis.send('DEL', [
+            `iot:edge:config:${node}`,
+            `iot:edge:config-revision:${node}`,
+            `iot:edge:config-delivery:${node}`,
+            `iot:edge:config-generation:${node}`,
+        ]);
+    }
+}
+
+const vpnSeed = await seedNode(db);
+const vpnNode = vpnSeed.node;
+const vpnProbe = connectProbe(vpnSeed, true);
+async function vpnCapability() {
+    const key = crypto.getRandomValues(Buffer.alloc(32)).toString('base64');
+    vpnProbe.send(26, field(6, Buffer.concat([field(1, 1), field(4, key)])));
+    await until(async () => {
+        const [row] = await db`SELECT published_at FROM outbox_event WHERE aggregate_id=${vpnNode}
+            AND event_type='edge-capability' AND payload#>>'{data,publicKey}'=${key}`;
+        return !!row?.published_at;
+    }, 'a changed VPN capability did not wake its own queue');
+}
+
 try {
+    await vpnProbe.expectOpen(vpnProbe.helloAck, 'VPN capability Hello', 5000);
     await until(
         async () =>
             (
@@ -119,12 +238,9 @@ try {
         if (error !== rollback) throw error;
     }
     assert.equal((await db`SELECT id FROM outbox_event WHERE id=${rolledBack}`).length, 0);
-    const immediate = await insert();
-    await Bun.sleep(500);
-    assert.equal(await checks(), idle, 'raw SQL woke delivery');
-    assert.equal(await published(immediate), false);
-
-    // Give the first real settlement a backlog larger than one cleanup turn.
+    // Direct retirement is the first settlement. No dispatch ACK or old cleanup
+    // deadline can mask a missing notification.
+    let immediate: string;
     const expiredTopic = `expired-${crypto.randomUUID()}`;
     try {
         await db.begin(async (tx) => {
@@ -138,15 +254,23 @@ try {
                 WHERE aggregate_type=${expiredTopic}`;
             assert.equal(remaining.n, 1002, 'one cleanup must remove only a bounded batch');
         });
-        const revocation = await logout();
-        await until(() => published(immediate), 'logout commit did not drain the queued event');
-        await until(() => published(revocation), 'logout revocation was not delivered');
-        assert((await checks()) > idle, 'commit did not dispatch');
+        await debugRetirements();
         await until(async () => {
             const [remaining] = await db`SELECT count(*)::int AS n FROM outbox_event
                 WHERE aggregate_type=${expiredTopic}`;
             return remaining.n === 1;
-        }, 'dispatcher did not resume expired events without another delivery');
+        }, 'debug retirement did not start and resume bounded cleanup');
+        const quiet = await checks();
+        immediate = await insert();
+        await Bun.sleep(500);
+        assert.equal(await checks(), quiet, 'raw SQL woke delivery');
+        assert.equal(await published(immediate), false);
+        const revocation = await logout();
+        await until(() => published(immediate), 'logout commit did not drain the queued event');
+        await until(() => published(revocation), 'logout revocation was not delivered');
+        assert((await checks()) > quiet, 'commit did not dispatch');
+        await until(() => pending(0), 'logout ACK was not counted');
+        await directSnapshot();
         const health = await fetch(`${apiBase}/internal/health/ready`, {
             signal: AbortSignal.timeout(5000),
         });
@@ -175,12 +299,7 @@ try {
     });
     let key = '';
     try {
-        await db`INSERT INTO protocol_config(id,name,protocol,config,created_by)
-            VALUES(${protocol},${protocol},'Modbus','{"registers":[],"storagePolicy":"report"}'::jsonb,${ADMIN_USER_ID})`;
-        await db`INSERT INTO link(id,name,protocol,endpoint,created_by,execution,status)
-            VALUES(${link},${link},'Modbus','{"transport":"tcp","mode":"TCP Server","ip":"0.0.0.0","port":55291}'::jsonb,${ADMIN_USER_ID},'collector','disabled')`;
-        await db`INSERT INTO device(id,name,link_id,protocol_config_id,protocol_params,created_by)
-            VALUES(${device},${device},${link},${protocol},'{"device_code":"D001","slave_id":1,"modbus_mode":"TCP"}'::jsonb,${ADMIN_USER_ID})`;
+        await seedCollector(protocol, link, device);
         const created = await request('POST', '/v1/open-access/keys', {
             name: device,
             scopes: ['device:realtime', 'alert:read'],
@@ -242,7 +361,10 @@ try {
         await request('POST', '/v1/alerts/records/batch-ack', { ids: [second, first, second] });
         await alerts.changed();
         assert.deepEqual(alerts.payloads, [`${first},${second}`]);
-        await until(() => published(alertReport), 'alert change did not resume reporting');
+        assert.equal(await published(alertReport), false, 'a page-only ACK activated reporting');
+        await request('PUT', `/v1/open-access/webhooks/${hook.id}`, { name: `${device}-updated` });
+        await targets.changed();
+        await until(() => published(alertReport), 'target update did not resume reporting');
         assert.deepEqual(arrivals, [targetReport, alertReport]);
         const [target] =
             await db`SELECT last_triggered_at FROM open_delivery_target WHERE id=${hook.id}`;
@@ -287,8 +409,19 @@ try {
 
         await request('PUT', path, { status: 'disabled' });
         await Promise.all([auth.changed(), access.changed(), targets.changed()]);
-        await until(() => published(ordinary), 'key revocation did not wake ordinary delivery');
         await until(() => keyPublished('updated'), 'key revocation was not delivered');
+        await until(() => pending(1), 'the direct key ACK was not reflected in pending work');
+        assert.equal(
+            await published(ordinary),
+            false,
+            'successful key activation woke ordinary delivery'
+        );
+        assert.equal(await checks(), quiet, 'direct key activation dispatched unrelated work');
+        await logout();
+        await until(
+            () => published(ordinary),
+            'a real revocation did not resume ordinary delivery'
+        );
         const denied = await publicList();
         assert.equal(denied.status, 403);
         assert.equal((await denied.json()).code, 19011);
@@ -426,7 +559,7 @@ try {
             await db`INSERT INTO outbox_event
                 (id,event_type,aggregate_type,aggregate_id,action,schema_version,attempts)
                 VALUES(${vpn},'edge-capability','vpn',${vpn},'test',1,19)`;
-            await logout();
+            await vpnCapability();
             await until(
                 async () => {
                     const [row] =
@@ -458,8 +591,8 @@ try {
         subscriber.close();
     }
 
-    // One application commit must arm both lanes. The next must replace
-    // the VPN lane's old timer when a fixture moves its deadline forward.
+    // A business event cannot discover VPN rows. A capability change must
+    // advance the VPN deadline without picking up an unrelated ordinary row.
     const future = crypto.randomUUID();
     const vpnFirst = crypto.randomUUID();
     const vpnFuture = crypto.randomUUID();
@@ -473,8 +606,11 @@ try {
     await logout();
     await Bun.sleep(500);
     assert.equal(await published(future), false, 'future event published before its deadline');
-    await until(() => published(vpnFirst), 'commit did not wake the first VPN deadline');
     await until(() => published(future), 'future event stranded without a new notification');
+    assert.equal(await published(vpnFirst), false, 'logout activated VPN delivery');
+    const isolated = await insert();
+    await vpnCapability();
+    await until(() => published(vpnFirst), 'capability did not resume pending VPN work');
     for (const event of deadlines) {
         if (event.id === vpnFuture) continue;
         const [row] = await db`SELECT published_at >= ${event.due}::timestamptz AS on_time
@@ -489,13 +625,16 @@ try {
     const [advanced] =
         await db`UPDATE outbox_event SET available_at=clock_timestamp()+interval '1 second'
         WHERE id=${vpnFuture} RETURNING available_at::text AS due`;
-    await logout();
+    await vpnCapability();
     await until(() => published(vpnFuture), 'advanced VPN deadline did not wake its own lane');
     const [delivered] = await db`SELECT published_at >= ${advanced.due}::timestamptz AS on_time,
         attempts,claim_id FROM outbox_event WHERE id=${vpnFuture}`;
     assert.equal(delivered.on_time, true, 'VPN event published before its updated deadline');
     assert.equal(delivered.attempts, 1);
     assert.equal(delivered.claim_id, null);
+    assert.equal(await published(isolated), false, 'VPN activity dispatched ordinary work');
+    await logout();
+    await until(() => published(isolated), 'logout did not resume the isolated row');
     console.log('PASS business and VPN deadlines wake independently after a committed write');
 
     const locked = await insert(1);
@@ -582,6 +721,10 @@ try {
     console.log('PASS publish retry, exponential backoff, recovery and dead-letter boundary');
 } finally {
     await restoreSessionKey();
+    vpnProbe.socket.terminate();
+    await vpnProbe.closed;
+    await db`DELETE FROM outbox_event WHERE aggregate_id=${vpnNode}`;
+    await db`DELETE FROM edge_node WHERE id=${vpnNode}`;
     if (ids.length) await db`DELETE FROM outbox_event WHERE id IN ${db(ids)}`;
     if (logouts.length) await db`DELETE FROM sys_auth_session WHERE id IN ${db(logouts)}`;
     await db.close();

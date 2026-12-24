@@ -9,8 +9,8 @@
 #include <mutex>
 #include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -76,22 +76,37 @@ class Delivery final {
     std::size_t bytes_;
 };
 
-// 仅首次接入和换 Worker 时访问。目录不持有样本、连接或提交结果。
+// 只在登记、交接和配置变化时访问。目录不持有样本、连接或提交结果。
 class WriteDirectory final {
+  public:
+    // 空范围表示所有已有归属，不为尚未接入的设备保存失效标记。
+    void invalidate(std::string_view csvIds);
+
+  private:
     friend class Buffer;
-    using Retire = std::function<void(std::string)>;
-    using Review = std::function<void(const std::string&)>;
+    enum class Action { Retire,
+                        Review,
+                        Invalidate };
+    using Notify = std::function<void(Action, const std::string&)>;
+
+    struct Target {
+        ruvia::worker_ref worker;
+        std::weak_ptr<Notify> notify;
+        void send(Action action, const std::string& device) const;
+    };
 
     struct Waiter {
         ruvia::worker_ref worker;
         std::weak_ptr<infra::WakeLatch> wake;
+        ruvia::stop_token stop;
+        void resume() const;
     };
 
     struct Entry {
-        ruvia::worker_ref worker;
-        std::weak_ptr<Retire> retire;
-        std::weak_ptr<Review> review;
+        Target owner;
         std::vector<Waiter> waiting;
+        // 旧方排空后只放行队首。即使连接此时取消，也由其 Worker 接下恢复责任。
+        bool granted{};
     };
 
     std::mutex mutex_;
@@ -118,8 +133,16 @@ class Buffer final {
 
     ~Buffer() { close(); }
 
+    using DeviceAction = std::function<void(const std::string&)>;
+
+    struct Hooks {
+        DeviceAction takeover;
+        DeviceAction invalidate;
+        DeviceAction forget;
+    };
+
     // wake 借用至 close。关闭时拒绝排队样本；在途批次仍由提交方结算、释放。
-    void open(infra::WakeLatch& wake, std::shared_ptr<WriteDirectory> directory, std::function<void(const std::string&)> review = {});
+    void open(infra::WakeLatch& wake, std::shared_ptr<WriteDirectory> directory, DeviceAction review = {}, Hooks hooks = {});
 
     void close() noexcept;
 
@@ -128,17 +151,23 @@ class Buffer final {
     // 规则变化：无归属则就地接手，否则只通知当前归属方重算截止。
     void review(const std::string& device);
     [[nodiscard]] ruvia::task<void> waitForTurn(const std::string& device, ruvia::stop_token stop);
-    // 仅由消费协程在两批间调用。先清理本地状态，再放行新连接。
-    void retireReady(const std::function<void(const std::string&)>& forget);
+    // 只移交已排空的设备。没有绑定 forget 的调用方在消费边界显式完成移交。
+    void retireReady(const DeviceAction& forget);
 
     void demand(std::size_t count, std::size_t bytes = kCapacity) noexcept {
         demand_ = count;
         byteDemand_ = bytes;
     }
 
-    [[nodiscard]] Backlog backlog() const noexcept { return { .samples = items_.size(), .bytes = bytes_ - heldBytes_, .since = since_ }; }
+    [[nodiscard]] Backlog backlog() const noexcept { return { .samples = items_.size(), .bytes = bytes_ - heldBytes_ - delayedBytes_, .since = since_ }; }
 
     [[nodiscard]] std::vector<Delivery> take(std::size_t limit, std::size_t byteLimit = kCapacity);
+    // 策略切换暂留的交付继续计费、阻止设备交接，但不参与攒批或触发空转。
+    void defer(Delivery&& delivery);
+    void resume();
+    // 纯到期批次也有写入责任。拆批时按实际结算的设备释放写入权，整批结束再归还容量。
+    void holdDeadline(const std::string& device);
+    void finished(const std::string& device, std::size_t samples);
     void release() noexcept;
 
     // 轮询开始前退让，留出四分之一额度给已发出请求的应答。
@@ -164,19 +193,30 @@ class Buffer final {
   private:
     std::size_t push(std::span<message::ParsedDeviceMessage> samples, const Receipt& receipt);
 
-    void relinquish(const std::string& device) noexcept;
+    struct Device {
+        std::size_t queued{};
+        std::size_t held{};
+        std::size_t slot{};
+        bool deadline{};
+        bool retiring{};
 
-    struct Retirement {
-        std::string device;
-        std::uint64_t through;
+        [[nodiscard]] bool busy() const noexcept { return queued || held || deadline; }
     };
 
+    using Devices = std::unordered_map<std::string, Device>;
+    void retire(const std::string& device, Device& state, const DeviceAction& forget);
+
     std::shared_ptr<WriteDirectory> directory_;
-    std::shared_ptr<WriteDirectory::Retire> retire_;
-    std::shared_ptr<WriteDirectory::Review> review_;
-    std::unordered_set<std::string> owned_;
-    std::deque<Retirement> retiring_;
+    std::shared_ptr<WriteDirectory::Notify> notify_;
+    Hooks hooks_;
+    Devices owned_;
+    std::vector<std::string> retiring_;
+    // 节点地址不随 rehash 改变；设备结束在途计费后从此表摘除，才能移交。
+    std::vector<Devices::value_type*> held_;
     std::deque<Delivery> items_;
+    std::deque<Delivery> delayed_;
+    std::size_t delayedBytes_{};
+    std::chrono::steady_clock::time_point delayedSince_{};
     infra::WakeLatch* wake_{};
     std::size_t demand_{ 1 };
     std::size_t byteDemand_{ kCapacity };
@@ -185,7 +225,6 @@ class Buffer final {
     std::size_t pollBytes_{};
     std::size_t heldBytes_{};
     std::size_t heldPollBytes_{};
-    std::uint64_t submitted_{};
     std::uint64_t deferred_{};
     std::uint64_t rejected_{};
 };

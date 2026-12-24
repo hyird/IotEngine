@@ -73,13 +73,11 @@ struct LiveHub::ChannelWatcher final : Watcher {
 struct LiveHub::Subscriber final : Subscription {
     std::weak_ptr<LiveHub> hub;
     std::vector<std::string> channels;
-    std::optional<std::string> sessionChannel;
     std::string userId;
     std::string sessionId;
     std::function<void()> wake;
     std::vector<std::pair<std::string, std::string>> queue;
     bool overflowed{};
-    bool scopeChanged{};
     bool isRevoked{};
     std::vector<std::shared_ptr<std::atomic_size_t>> readers;
 
@@ -101,19 +99,12 @@ struct LiveHub::Subscriber final : Subscription {
 
     [[nodiscard]] bool consumeOverflow() noexcept override { return std::exchange(overflowed, false); }
 
-    [[nodiscard]] bool consumeScopeChanged() noexcept override { return std::exchange(scopeChanged, false); }
-
     [[nodiscard]] std::vector<std::pair<std::string, std::string>> drain() override {
         return std::exchange(queue, {});
     }
 
     void acceptMessage(std::string_view channel, std::string_view payload) {
-        if (isRevoked) {
-            return;
-        }
-        if (sessionChannel && channel == *sessionChannel) {
-            scopeChanged = true;
-        } else if (std::ranges::find(channels, channel) == channels.end()) {
+        if (isRevoked || std::ranges::find(channels, channel) == channels.end()) {
             return;
         } else if (queue.size() >= kMaxQueueDepth) {
             markOverflow();
@@ -193,7 +184,6 @@ void LiveHub::unregisterWatcher(const std::vector<std::string>& channels) noexce
 
 std::shared_ptr<common::LivePort::Subscription> LiveHub::subscribe(
     std::vector<std::string> channels,
-    std::optional<std::string> sessionChannel,
     std::string userId,
     std::string sessionId,
     std::function<void()> wake
@@ -201,7 +191,6 @@ std::shared_ptr<common::LivePort::Subscription> LiveHub::subscribe(
     auto subscriber = std::make_shared<Subscriber>();
     subscriber->hub = shared_from_this();
     subscriber->channels = std::move(channels);
-    subscriber->sessionChannel = std::move(sessionChannel);
     subscriber->userId = std::move(userId);
     subscriber->sessionId = std::move(sessionId);
     subscriber->wake = std::move(wake);

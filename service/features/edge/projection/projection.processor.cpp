@@ -17,19 +17,20 @@
 namespace service::edge::projection {
 
 ruvia::task<bool> EdgeProjector::ownsSession(ruvia::upgraded_context& context, const gateway::ConnectionIdentity& identity) {
-    const auto lease = co_await ruvia::redis(context).get(service::message::edge::sessionKey(identity.nodeId));
-    co_return !lease || *lease == identity.lease;
+    const auto lease = co_await ruvia::redis(context).get(identity.sessionKey);
+    co_return lease && *lease == identity.lease;
 }
 
 ruvia::task<void> EdgeProjector::recoverConfiguration(ruvia::upgraded_context& context, acquisition::NodeAcquisition& node) {
     co_await acquisition::AcquisitionProcessor::refresh(context, node);
-    if (co_await ConfigSnapshotPublisher::recover(context, node.nodeId(), node.configuration())) {
+    if (co_await ConfigSnapshotPublisher::recover(context, node.nodeId(), node.candidate())) {
         node.invalidate();
     }
 }
 
-ruvia::task<Projected> EdgeProjector::projectTelemetry(ruvia::upgraded_context& context, acquisition::NodeAcquisition& node, std::int64_t receivedAtMs, const pb::TelemetryRecord& record) {
+ruvia::task<Projected> EdgeProjector::projectTelemetry(ruvia::upgraded_context& context, const gateway::ConnectionIdentity& identity, acquisition::NodeAcquisition& node, std::int64_t receivedAtMs, const pb::Envelope& envelope) {
     using acquisition::TelemetryUploads;
+    const auto& record = envelope.telemetry_batch().records(0);
     Projected result;
     try {
         std::optional<pb::TelemetryRecord> assembled;
@@ -57,7 +58,7 @@ ruvia::task<Projected> EdgeProjector::projectTelemetry(ruvia::upgraded_context& 
     if (!result.sample->historyOnly && record.has_device_status() && record.device_status().device_id() == record.device_id()) {
         pb::DeviceStatusReport report;
         *report.add_devices() = record.device_status();
-        co_await NodeSnapshotProjection::saveDeviceStatus(context, node.nodeId(), report);
+        co_await NodeSnapshotProjection::saveDeviceStatus(context, identity, envelope.sequence(), report);
     }
     co_return result;
 }
@@ -66,7 +67,9 @@ ruvia::task<Projected> EdgeProjector::projectCommandResult(ruvia::upgraded_conte
     Projected result;
     const auto& command = envelope.command_result();
     if (!command.node_io_channel().empty()) {
-        co_await TaskResultProjection::saveIoResult(context, identity.nodeId, command);
+        if (co_await ownsSession(context, identity)) {
+            co_await TaskResultProjection::saveIoResult(context, identity, command);
+        }
         co_return result;
     }
     if (command.device_id().size() != 16) {
@@ -85,12 +88,12 @@ ruvia::task<Projected> EdgeProjector::project(ruvia::upgraded_context& context, 
         // 心跳和能力整份替换节点状态，已被新会话取代的连接不得覆盖新会话的上报。
         case pb::Envelope::kHeartbeat:
             if (co_await ownsSession(context, identity)) {
-                co_await NodeSnapshotProjection::saveHeartbeat(context, nodeId, envelope.heartbeat(), receivedAtMs);
+                co_await NodeSnapshotProjection::saveHeartbeat(context, identity, envelope.heartbeat(), receivedAtMs);
             }
             break;
         case pb::Envelope::kCapabilityReport:
-            if (co_await ownsSession(context, identity)) {
-                co_await NodeSnapshotProjection::saveCapabilities(context, identity, envelope.capability_report(), receivedAtMs);
+            if (co_await ownsSession(context, identity) &&
+                co_await NodeSnapshotProjection::saveCapabilities(context, identity, envelope.capability_report(), receivedAtMs)) {
                 // 下发内容取决于固件能力，须按本次上报重新比较。
                 node.invalidate();
                 co_await recoverConfiguration(context, node);
@@ -103,16 +106,20 @@ ruvia::task<Projected> EdgeProjector::project(ruvia::upgraded_context& context, 
             co_await NodeSnapshotProjection::saveIoState(context, identity, envelope.sequence(), envelope.external_io_status());
             break;
         case pb::Envelope::kDeviceStatusReport:
-            co_await NodeSnapshotProjection::saveDeviceStatus(context, nodeId, envelope.device_status_report());
+            co_await NodeSnapshotProjection::saveDeviceStatus(context, identity, envelope.sequence(), envelope.device_status_report());
             break;
         case pb::Envelope::kNetworkConfigResult:
-            co_await TaskResultProjection::saveNetworkResult(context, nodeId, envelope.network_config_result());
+            if (co_await ownsSession(context, identity)) {
+                co_await TaskResultProjection::saveNetworkResult(context, nodeId, envelope.network_config_result());
+            }
             break;
         case pb::Envelope::kVpnConfigResult:
-            co_await TaskResultProjection::saveVpnResult(context, nodeId, envelope.vpn_config_result());
+            co_await TaskResultProjection::saveVpnResult(context, identity, envelope.vpn_config_result());
             break;
         case pb::Envelope::kFirmwareUpdateResult:
-            co_await TaskResultProjection::saveFirmwareResult(context, nodeId, envelope.firmware_update_result());
+            if (co_await ownsSession(context, identity)) {
+                co_await TaskResultProjection::saveFirmwareResult(context, identity, envelope.firmware_update_result());
+            }
             break;
         case pb::Envelope::kModemControlResult:
             co_await TaskResultProjection::saveModemResult(context, nodeId, envelope.modem_control_result());
@@ -127,7 +134,7 @@ ruvia::task<Projected> EdgeProjector::project(ruvia::upgraded_context& context, 
             co_await TaskResultProjection::saveConfigRejected(context, nodeId, envelope.config_rejected());
             break;
         case pb::Envelope::kTelemetryBatch:
-            co_return co_await projectTelemetry(context, node, receivedAtMs, envelope.telemetry_batch().records(0));
+            co_return co_await projectTelemetry(context, identity, node, receivedAtMs, envelope);
         case pb::Envelope::kCommandResult:
             co_return co_await projectCommandResult(context, identity, node, receivedAtMs, envelope);
         default:

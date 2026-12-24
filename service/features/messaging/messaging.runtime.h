@@ -10,6 +10,8 @@ class OutboxRuntime final : private OutboxProcessor {
     OutboxRuntime(observability::RuntimeDiagnostics& diagnostics, Queues& queues, Policy policy)
         : OutboxProcessor(diagnostics, queues, policy) {}
 
+    using OutboxProcessor::published;
+
     void start(const infra::WorkerLaunch& launch);
 
     void stop() noexcept { tasks_.stop(); }

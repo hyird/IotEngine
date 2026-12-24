@@ -9,6 +9,8 @@
 namespace service::edge::gateway::transport {
 
 std::chrono::milliseconds probeInterval() noexcept;
+std::chrono::milliseconds configurationTimeout() noexcept;
+std::chrono::milliseconds vpnInFlightTimeout() noexcept;
 
 // The assembly binds exactly this connection entry, not a component plugin or
 // cross-Worker dispatcher. The binding is immutable for the Worker's lifetime.

@@ -13,7 +13,7 @@ void TelemetryRuntime::start(const infra::WorkerLaunch& launch) {
             case 2:
                 return owner_.consume(context, ready, stop);
             default:
-                return policies_.maintain(context, ready, stop);
+                return policies_.maintain(context, ready, stop, task - 3);
         }
     });
 }

@@ -4,7 +4,6 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
-#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -16,10 +15,8 @@
 #include <ruvia/db_repository.h>
 #include <ruvia/redis_executor.h>
 
-#include "service/common/messaging/envelope.h"
+#include "service/common/live/change.port.h"
 #include "service/common/types/uuid.h"
-#include "service/common/worker/identity.h"
-#include "service/features/live/live.processor.h"
 #include "service/features/open_access/access.entity.h"
 #include "service/features/open_access/access_audit.h"
 #include "service/infra/redis/commands.h"
@@ -30,9 +27,17 @@ namespace service::access {
 
 namespace session {
 template <typename Context>
-static ruvia::task<void> refresh(Context& context) {
+static ruvia::task<void> refresh(Context& context, std::string_view eventId) {
+    // 同一事件的补偿可识别已激活的版本。每次构建仍写独立候选，避免旧请求覆盖
+    // 正在使用的 Hash，或使并发发布的版本比较出现 ABA。
+    const auto prefix = eventId.empty() ? std::string{} : std::string(eventId) + ':';
     for (int attempt = 0; attempt < 4; ++attempt) {
         const auto expected = (co_await redis(context).get(service::message::access::session::kActiveVersionKey)).value_or("");
+        if (!prefix.empty() && expected.starts_with(prefix)) {
+            // Redis 激活成功后也可能丢回包，不能因此漏掉已打开的 SSE 撤权。
+            common::changed(context, message::live::topic::kAccess);
+            co_return;
+        }
         const auto expiresAtMs = (ruvia::db_expr::coalesce({ (ruvia::pg_expr::extract(ruvia::pg_date_part::epoch, (service::open_access::entities::OpenAccessKeyEntity::column<"expires_at">("key").to_expr())) * ruvia::db_expr::value(std::int64_t{ 1000 })).cast(ruvia::db_data_type::big_int), ruvia::db_expr::value(std::int64_t{ 0 }) })).cast(ruvia::db_data_type::text);
         const std::array bindingOrder{
             service::open_access::entities::OpenAccessKeyDeviceEntity::column<"device_id">("binding").asc()
@@ -46,7 +51,7 @@ static ruvia::task<void> refresh(Context& context) {
         snapshotBuilder.select({ service::open_access::entities::OpenAccessKeyEntity::column<"access_key_hash">("key").select(), { "id", (service::open_access::entities::OpenAccessKeyEntity::column<"id">("key").to_expr()).cast(ruvia::db_data_type::text) }, service::open_access::entities::OpenAccessKeyEntity::column<"name">("key").select(), { "status", (service::open_access::entities::OpenAccessKeyEntity::column<"status">("key").to_expr()).cast(ruvia::db_data_type::text) }, { "expires_at_ms", expiresAtMs }, { "scopes", (service::open_access::entities::OpenAccessKeyEntity::column<"scopes">("key").to_expr()).cast(ruvia::db_data_type::text) }, { "device_ids", (bindingIdsOrEmpty).cast(ruvia::db_data_type::text) } }).template join<service::open_access::entities::OpenAccessKeyDeviceEntity>(ruvia::db_join_type::left, "binding", service::open_access::entities::OpenAccessKeyDeviceEntity::column<"access_key_id">("binding") == service::open_access::entities::OpenAccessKeyEntity::column<"id">("key")).where(service::open_access::entities::OpenAccessKeyEntity::column<"deleted_at">("key").is_null()).group_by({ service::open_access::entities::OpenAccessKeyEntity::column<"id">("key").to_expr() }).order_by(service::open_access::entities::OpenAccessKeyEntity::column<"id">("key").asc());
         const auto rows = co_await snapshotBuilder.template get_many<persistence::SessionSnapshot>();
 
-        const auto version = service::infra::nextUuidV7(context.template worker_state<service::common::UuidV7State>());
+        const auto version = prefix + service::infra::nextUuidV7(context.template worker_state<service::common::UuidV7State>());
         const auto versionKey = std::string(service::message::access::session::kVersionPrefix) + version;
         constexpr std::size_t chunkSize = 128;
         for (std::size_t offset = 0; offset < std::max<std::size_t>(rows.size(), 1); offset += chunkSize) {
@@ -80,14 +85,16 @@ static ruvia::task<void> refresh(Context& context) {
         if (!reply.is_string()) {
             service::infra::redis::throwReplyError("activate access-session projection", reply);
         }
-        co_await service::live::publish(redis(context), context.template worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, service::message::live::topic::kAccess);
+        if (!eventId.empty()) {
+            common::changed(context, message::live::topic::kAccess);
+        }
         co_return;
     }
     throw std::runtime_error("access sessions changed repeatedly during publication");
 }
 
-ruvia::task<void> refresh(ruvia::web_worker_context& context) {
-    return refresh<ruvia::web_worker_context>(context);
+ruvia::task<void> refresh(ruvia::web_worker_context& context, std::string_view eventId) {
+    return refresh<ruvia::web_worker_context>(context, eventId);
 }
 } // namespace session
 

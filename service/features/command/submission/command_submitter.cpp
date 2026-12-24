@@ -5,9 +5,11 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <map>
 #include <memory>
 #include <stdexcept>
+#include <system_error>
 #include <utility>
 
 #include <ruvia/context.h>
@@ -28,10 +30,11 @@
 #include "service/features/collector/command/inbox.h"
 #include "service/features/command/command.entity.h"
 #include "service/features/command/command_events.h"
+#include "service/features/command/dispatch/command_dispatcher.h"
 #include "service/features/command/result/result_projector.h"
 #include "service/features/configuration/configuration.processor.h"
 #include "service/features/edge/edge.protocol.h"
-#include "service/infra/redis/commands.h"
+#include "service/infra/database/commit.h"
 #include "service/infra/worker/uuid_v7.h"
 #include "service/modules/command/command.tables.entity.h"
 #include "service/modules/edge_node/edge_node.tables.entity.h"
@@ -106,6 +109,7 @@ ruvia::task<std::vector<std::string>> appendPrepared(service::common::UuidV7Stat
             persistence::LocalDelivery delivery;
             delivery.set<"instanceId">(instanceId)
                 .set<"connectionId">(task.connectionId)
+                .set<"executionVersion">(task.executionVersion)
                 .set<"sessionEpoch">(task.sessionEpoch)
                 .set<"linkId">(task.linkId)
                 .set<"transport">(task.transport)
@@ -151,6 +155,8 @@ ruvia::task<std::vector<std::string>> appendPrepared(service::common::UuidV7Stat
             ruvia::db_expr::table_column("incoming", "device_code"),
             ruvia::db_expr::table_column("incoming", "protocol"),
             ruvia::db_expr::value("ACCEPTED"),
+            // 设备行锁已经取得；不能用可能早于前一笔提交的事务开始时刻。
+            ruvia::db_expr::call("statement_timestamp"),
             ruvia::db_expr::table_column("incoming", "elements"),
             modelId,
             ruvia::db_expr::value(prepared.queue),
@@ -162,7 +168,7 @@ ruvia::task<std::vector<std::string>> appendPrepared(service::common::UuidV7Stat
         })
         .from("incoming", "incoming")
         .join(ruvia::db_join_type::inner, Device::table_name(), "d", Device::column<"id">("d").to_expr() == (ruvia::db_expr::value(submission.deviceId)).cast(Type::uuid));
-    const std::array<std::string_view, 15> operationColumns{
+    const std::array<std::string_view, 16> operationColumns{
         Operation::column<"id">().name(),
         Operation::column<"request_id">().name(),
         Operation::column<"ordinal">().name(),
@@ -170,6 +176,7 @@ ruvia::task<std::vector<std::string>> appendPrepared(service::common::UuidV7Stat
         Operation::column<"device_code">().name(),
         Operation::column<"protocol">().name(),
         Operation::column<"status">().name(),
+        Operation::column<"created_at">().name(),
         Operation::column<"elements">().name(),
         Operation::column<"model_id">().name(),
         Operation::column<"queue_key">().name(),
@@ -190,8 +197,8 @@ ruvia::task<std::vector<std::string>> appendPrepared(service::common::UuidV7Stat
     co_return commandIds;
 }
 
-ruvia::db_query_builder<service::device::entities::DeviceEntity> edgeRouteQuery(ruvia::db_transaction& transaction, std::string_view deviceId) {
-    // 在提交事务内读取：调用方已持有设备共享锁。
+auto edgeRouteQuery(ruvia::db_transaction& transaction, std::string_view deviceId) {
+    // 在提交事务内读取：调用方已持有设备行锁及配置共享锁。
 
     using Type = ruvia::db_data_type;
     using Device = service::device::entities::DeviceEntity;
@@ -226,14 +233,9 @@ ruvia::db_query_builder<service::device::entities::DeviceEntity> edgeRouteQuery(
     return routeQueryBuilder;
 }
 
-ruvia::task<Prepared> compileCollectorDevice(service::common::UuidV7State& uuidState, std::string_view deviceId, std::vector<service::collector::CommandElementValue> requested, ruvia::db_transaction& transaction, std::string_view mqttMessageId, const CommandSubmitter::PrefetchedTarget& prefetched) {
-    auto devices = co_await service::configuration::loadDeviceDefinitions(transaction, deviceId);
-    if (devices.empty()) {
-        service::common::fail(24003, "设备、链路或协议配置未启用", 409);
-    }
-    const auto device = devices.begin();
+Prepared compileCollectorDevice(service::common::UuidV7State& uuidState, const collector::DeviceDefinition& device, std::vector<service::collector::CommandElementValue> requested, std::string_view mqttMessageId, const CommandSubmitter::PrefetchedTarget& prefetched) {
     try {
-        (void)service::collector::command::resolve(*device, requested, mqttMessageId);
+        (void)service::collector::command::resolve(device, requested, mqttMessageId);
     } catch (const std::invalid_argument& error) {
         service::common::fail(24001, error.what(), 400);
     }
@@ -242,7 +244,8 @@ ruvia::task<Prepared> compileCollectorDevice(service::common::UuidV7State& uuidS
     if (!route) {
         service::common::fail(24003, "设备离线或没有可用的南桥连接", 409);
     }
-    const auto& definition = service::collector::protocolDefinition(device->protocol);
+    const auto& definition = service::collector::protocolDefinition(device.protocol);
+    const auto version = collector::executionVersion(device);
     auto tasks = service::collector::command::groupElements(definition, std::move(requested));
 
     std::vector<PendingDispatch> dispatches;
@@ -251,15 +254,16 @@ ruvia::task<Prepared> compileCollectorDevice(service::common::UuidV7State& uuidS
         PendingDispatch dispatch;
         auto& task = dispatch.task;
         task.messageId = service::infra::nextUuidV7(uuidState);
-        task.protocol = device->protocol;
+        task.protocol = device.protocol;
+        task.executionVersion = version;
         task.transport = definition.commandTransport == service::collector::CommandTransport::DeviceConfigured
-            ? device->modbusMode
+            ? device.modbusMode
             : "RAW";
         task.kind = "command";
         task.mqttMessageId = mqttMessageId;
-        task.linkId = device->linkId;
-        task.deviceId = device->id;
-        task.deviceCode = device->code;
+        task.linkId = device.linkId;
+        task.deviceId = device.id;
+        task.deviceCode = device.code;
         task.connectionId = route->connectionId;
         task.sessionEpoch = route->sessionEpoch;
         task.createdAtMs = message::utcNowMilliseconds();
@@ -268,37 +272,26 @@ ruvia::task<Prepared> compileCollectorDevice(service::common::UuidV7State& uuidS
         }
         dispatches.push_back(std::move(dispatch));
     }
-    co_return Prepared{
+    return Prepared{
         .queue = std::to_string(route->workerIndex),
         .dispatches = std::move(dispatches),
         .maximum = 10000
     };
 }
 
-ruvia::task<Prepared> compileEdgeDevice(service::common::UuidV7State& uuidState, std::string_view platformId, std::string_view deviceId, std::vector<service::collector::CommandElementValue> requested, std::string_view nodeId, bool remoteControl, ruvia::db_transaction& transaction, const CommandSubmitter::PrefetchedTarget& prefetched) {
+ruvia::task<Prepared> compileEdgeDevice(service::common::UuidV7State& uuidState, std::string_view platformId, const configuration::DeviceModel& model, std::vector<service::collector::CommandElementValue> requested, std::string_view nodeId, bool remoteControl, ruvia::db_transaction& transaction, const CommandSubmitter::PrefetchedTarget& prefetched) {
     if (!remoteControl) {
         service::common::fail(18005, "设备未开启远程控制", 403);
+    }
+    if (prefetched.routeError) {
+        std::rethrow_exception(prefetched.routeError);
     }
     if (!prefetched.edgeOnline || prefetched.edgeNodeId != nodeId) {
         service::common::fail(24003, "边缘节点离线，无法下发设备命令", 409);
     }
 
-    using Device = service::device::entities::DeviceEntity;
-    using Link = service::link::entities::LinkEntity;
-    auto query = service::configuration::deviceModelsQuery(transaction);
-    query.and_where(Device::column<"id">("d").to_expr() == (ruvia::db_expr::value(deviceId)).cast(ruvia::db_data_type::uuid))
-        .and_where(Link::column<"execution">("l") == "edge")
-        .and_where(Link::column<"edge_node_id">("l").to_expr() == (ruvia::db_expr::value(nodeId)).cast(ruvia::db_data_type::uuid))
-        .and_where(Link::column<"deleted_at">("l").is_null());
-    auto models = co_await service::configuration::loadDeviceModels(transaction, query);
-    if (models.empty()) {
-        service::common::fail(24001, "边缘设备协议配置不可用", 400);
-    }
-    if (models.front().configurationInvalid) {
-        service::common::fail(24001, "边缘设备 SL651 协议配置无效", 400);
-    }
-    const auto& device = models.front().device;
-    const auto& ioPoints = models.front().externalIo;
+    const auto& device = model.device;
+    const auto& ioPoints = model.externalIo;
     const auto ioPoint = std::find_if(ioPoints.begin(), ioPoints.end(), [&](const auto& point) {
         return std::ranges::any_of(requested, [&](const auto& value) {
             return value.elementId == point.id;
@@ -468,10 +461,6 @@ ruvia::task<message::command::SubmitResult> submitRequest(ruvia::context& contex
     }
     CommandSubmitter submitter(context, stop);
     auto accepted = co_await submitter.submit(submission);
-    if (accepted.created) {
-        context.worker_state<std::shared_ptr<collector::Commands>>()->notifyDispatch();
-        common::changed(context, message::live::topic::kCommand, message::live::joinIds(accepted.ids));
-    }
     ruvia::model_array<ruvia::model_string> ids;
     ids.reserve(accepted.ids.size());
     for (auto& id : accepted.ids) {
@@ -485,7 +474,7 @@ ruvia::task<message::command::SubmitResult> submitRequest(ruvia::context& contex
 } // namespace
 
 common::CommandDispatchPort dispatchPort() {
-    return { .submit = &submitRequest, .project = &ResultProjector::project };
+    return { .submit = &submitRequest, .project = &ResultProjector::project, .discard = &CommandDispatcher::discard };
 }
 
 ruvia::task<std::vector<CommandSubmitter::PrefetchedTarget>> CommandSubmitter::prefetchTargets(std::span<const std::string_view> deviceIds) const {
@@ -516,40 +505,106 @@ ruvia::task<std::vector<CommandSubmitter::PrefetchedTarget>> CommandSubmitter::p
         }
     }
     if (!sessions.empty()) {
-        auto batch = redis_.pipeline();
+        auto batch = redis_.with_options({ .timeout_ = std::chrono::seconds(2), .stop_token_ = stop_ }).pipeline();
         std::size_t slot = 0;
         for (auto& [node, offset] : sessions) {
             offset = slot++;
             batch.get(message::edge::sessionKey(node));
         }
-        const auto replies = co_await std::move(batch).exec();
-        infra::redis::requirePipelineSuccess("read edge command routes", replies);
-        for (auto& target : targets) {
-            if (!target.edgeNodeId.empty()) {
-                target.edgeOnline = !replies[sessions.at(target.edgeNodeId)].is_null();
+        // 会话只约束新下发。Redis 不可用时仍能命中旧请求、复查原命令及报告。
+        try {
+            const auto replies = co_await std::move(batch).exec();
+            for (auto& target : targets) {
+                if (!target.edgeNodeId.empty()) {
+                    const auto& reply = replies[sessions.at(target.edgeNodeId)];
+                    if (reply.is_error()) {
+                        target.routeError = std::make_exception_ptr(ruvia::redis_error(ruvia::backend_error_code::command_failed, reply.error()));
+                    } else {
+                        target.edgeOnline = !reply.is_null();
+                    }
+                }
+            }
+        } catch (const std::system_error&) {
+            if (stop_.stop_requested()) {
+                throw;
+            }
+            for (auto& target : targets) {
+                if (!target.edgeNodeId.empty()) {
+                    target.routeError = std::current_exception();
+                }
             }
         }
     }
     co_return targets;
 }
 
+void CommandSubmitter::announce(std::string_view ids) const {
+    commands_.local(identity_.value().index).dispatch.notify();
+    commands_.expiry.request();
+    changes_.publish(message::live::topic::kCommand, ids);
+    changes_.reports();
+}
+
+void CommandSubmitter::uncertain(std::string ids, std::string idempotencyLock) const {
+    commands_.local(identity_.value().index).recheck({ std::move(ids), std::move(idempotencyLock) });
+}
+
 ruvia::task<CommandSubmitter::Accepted> CommandSubmitter::submit(const CommandSubmission& submission) {
     validateSubmission(submission);
     const std::string_view deviceIds[]{ submission.deviceId };
     const auto prefetched = co_await prefetchTargets(deviceIds);
-    co_return co_await database_.in_transaction([this, &submission, &prefetched](ruvia::db_transaction& transaction) {
-        return submitInTransaction(transaction, submission, prefetched.front());
-    });
+    Accepted accepted;
+    try {
+        co_await database_.in_transaction([&](ruvia::db_transaction& transaction) -> ruvia::task<void> {
+            accepted = co_await submitInTransaction(transaction, submission, prefetched.front());
+        });
+    } catch (...) {
+        if (!accepted.ids.empty() && infra::database::commitUncertain(std::current_exception())) {
+            uncertain(message::live::joinIds(accepted.ids), std::move(accepted.idempotencyLock));
+        }
+        throw;
+    }
+    // 幂等命中同样复查持久待办；只有尚未认领的操作能再次进入派发。
+    announce(message::live::joinIds(accepted.ids));
+    co_return accepted;
 }
 
-ruvia::task<CommandSubmitter::Accepted> CommandSubmitter::submitInTransaction(ruvia::db_transaction& transaction, const CommandSubmission& submission, const PrefetchedTarget& prefetched) const {
+ruvia::task<configuration::DeviceModel> CommandSubmitter::lockTarget(ruvia::db_transaction& transaction, std::string_view deviceId) const {
+    using Device = service::device::entities::DeviceEntity;
+    using Link = service::link::entities::LinkEntity;
+    using Model = service::device::entities::DeviceModelEntity;
+    // 只串行化同一设备的提交；共享链路或协议的不同设备仍可并行。
+    // 先锁定设备再共享读取配置，避免两个提交互相升级 SHARE。
+    auto target = transaction.repository<Device>().query_builder("target");
+    target.select({ Device::column<"id">("target").select() })
+        .where(Device::column<"id">("target") == deviceId)
+        .and_where(Device::column<"deleted_at">("target").is_null());
+    ruvia::pg_query_builder(target).lock({ .mode_ = ruvia::pg_row_lock::no_key_update });
+    auto query = configuration::deviceModelsQuery(transaction);
+    query.with("ordered_device", target)
+        .join_cte(ruvia::db_join_type::inner, "ordered_device", "ordered_device", Device::column<"id">("d") == Device::column<"id">("ordered_device"))
+        .and_where(Device::column<"id">("d") == deviceId)
+        .and_where(Link::column<"deleted_at">("l").is_null())
+        .and_where(Model::column<"deleted_at">("p").is_null())
+        .lock({ .mode_ = ruvia::db_row_lock::share });
+    auto models = co_await configuration::loadDeviceModels(transaction, query);
+    if (!models.empty() && models.front().configurationInvalid && models.front().execution == "edge") {
+        common::fail(24001, "边缘设备 SL651 协议配置无效", 400);
+    }
+    if (models.empty() || !models.front().enabled) {
+        common::fail(24003, "设备、链路或协议配置未启用", 409);
+    }
+    co_return std::move(models.front());
+}
+
+ruvia::task<CommandSubmitter::Accepted> CommandSubmitter::submitInTransaction(ruvia::db_transaction& transaction, const CommandSubmission& submission, const PrefetchedTarget& prefetched, const configuration::DeviceModel* locked) const {
     using Type = ruvia::db_data_type;
     using Request = persistence::CommandRequestEntity;
     using Operation = service::command::entities::CommandOperationEntity;
-    using Device = service::device::entities::DeviceEntity;
     validateSubmission(submission);
     const auto requestPayload = requestPayloadJson(submission);
-    co_await ruvia::pg_transaction(transaction).advisory_lock(submission.actor + ":" + submission.idempotencyKey, service::message::lock::kCommandIdempotencySeed);
+    auto key = submission.actor + ":" + submission.idempotencyKey;
+    co_await ruvia::pg_transaction(transaction).advisory_lock(key, service::message::lock::kCommandIdempotencySeed);
 
     const auto sameRequest = (Request::column<"device_id">().to_expr() == (ruvia::db_expr::value(submission.deviceId)).cast(Type::uuid)) && (Request::column<"payload">().to_expr() == (ruvia::db_expr::value(requestPayload)).cast(Type::jsonb));
     auto priorBuilder = transaction.repository<Request>().query_builder();
@@ -564,33 +619,33 @@ ruvia::task<CommandSubmitter::Accepted> CommandSubmitter::submitInTransaction(ru
         acceptedBuilder.select({ { "id", (Operation::column<"id">().to_expr()).cast(Type::text) } })
             .where(Operation::column<"request_id">().to_expr() == ruvia::db_expr::value(prior->get<"id">()).cast(Type::uuid))
             .order_by(Operation::column<"ordinal">().asc());
-        co_return Accepted{ .ids = co_await acceptedBuilder.get_scalars<std::string>(), .created = false };
+        co_return Accepted{ .ids = co_await acceptedBuilder.get_scalars<std::string>(), .idempotencyLock = std::move(key) };
     }
 
-    // 设备共享锁与编译读取同属本事务：配置写入方的排他锁会等待命令提交完成。
-    auto deviceLockBuilder = transaction.repository<Device>().query_builder();
-    deviceLockBuilder.select({ Device::column<"id">().select() })
-        .where(Device::column<"id">().to_expr() == (ruvia::db_expr::value(submission.deviceId)).cast(Type::uuid))
-        .lock({ .mode_ = ruvia::db_row_lock::share });
-    (void)co_await deviceLockBuilder.get_scalar<ruvia::uuid>();
+    std::optional<configuration::DeviceModel> loaded;
+    if (!locked) {
+        locked = &loaded.emplace(co_await lockTarget(transaction, submission.deviceId));
+    }
 
     std::vector<service::collector::CommandElementValue> requested;
     requested.reserve(submission.elements.size());
     for (const auto& [elementId, value] : submission.elements) {
         requested.push_back({ elementId, value });
     }
-    auto routeQueryBuilder = edgeRouteQuery(transaction, submission.deviceId);
-    const auto edge = co_await routeQueryBuilder.get_first<persistence::EdgeRoute>();
-    const bool edgeDevice = edge && !edge->get<"edge_node_id">().empty();
-    if (edgeDevice) {
+    Prepared prepared;
+    if (locked->execution == "edge") {
+        auto routeQueryBuilder = edgeRouteQuery(transaction, submission.deviceId);
+        const auto edge = co_await routeQueryBuilder.get_first<persistence::EdgeRoute>();
         if (!submission.mqttMessageId.empty()) {
             service::common::fail(24001, "MQTT 消息选择不适用于边缘协议", 400);
         }
-        if (!edge->get<"applied">()) {
+        if (!edge || !edge->get<"applied">()) {
             service::common::fail(24003, "边缘节点设备配置尚未生效", 409);
         }
+        prepared = co_await compileEdgeDevice(uuidState_, platformId_, *locked, std::move(requested), edge->get<"edge_node_id">(), edge->get<"remote_control">(), transaction, prefetched);
+    } else {
+        prepared = compileCollectorDevice(uuidState_, locked->device, std::move(requested), submission.mqttMessageId, prefetched);
     }
-    const auto prepared = co_await (edgeDevice ? compileEdgeDevice(uuidState_, platformId_, submission.deviceId, std::move(requested), edge->get<"edge_node_id">(), edge->get<"remote_control">(), transaction, prefetched) : compileCollectorDevice(uuidState_, submission.deviceId, std::move(requested), transaction, submission.mqttMessageId, prefetched));
 
     const auto requestId = service::infra::nextUuidV7(uuidState_);
     const std::array<std::string_view, 5> requestColumns{ Request::column<"id">().name(), Request::column<"actor">().name(), Request::column<"idempotency_key">().name(), Request::column<"device_id">().name(), Request::column<"payload">().name() };
@@ -604,7 +659,7 @@ ruvia::task<CommandSubmitter::Accepted> CommandSubmitter::submitInTransaction(ru
     if (stop_.stop_requested()) {
         common::fail(service::common::kServiceUnavailableErrorCode, "Command submission cancelled", 503);
     }
-    co_return Accepted{ .ids = std::move(commandIds), .created = true };
+    co_return Accepted{ .ids = std::move(commandIds), .idempotencyLock = std::move(key) };
 }
 
 } // namespace service::command

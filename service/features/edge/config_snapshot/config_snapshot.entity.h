@@ -61,6 +61,7 @@ RUVIA_DB_ENTITY(
 // content_sha256 为空表示目标版本没有快照：构建曾被拒绝，或版本来自旧平台。
 RUVIA_DB_PROJECTION(
     DesiredConfiguration,
+    RUVIA_DB_COLUMN(capability, std::string),
     RUVIA_DB_COLUMN(desired_revision, std::uint64_t),
     RUVIA_DB_COLUMN(active_revision, std::uint64_t),
     RUVIA_DB_COLUMN(state, std::string),

@@ -54,13 +54,18 @@ class Controls final {
         std::weak_ptr<Reply> reply;
 
         void settle(Result result, std::exception_ptr failure = {}) {
-            (void)origin.defer_completion([receiver = std::move(reply), result = std::move(result), failure = std::move(failure)]() mutable {
+            auto deliver = [receiver = std::move(reply), result = std::move(result), failure = std::move(failure)]() mutable {
                 if (const auto target = receiver.lock()) {
                     target->result = std::move(result);
                     target->failure = std::move(failure);
                     target->ready.notify();
                 }
-            });
+            };
+            if (origin.is_current()) {
+                deliver();
+            } else {
+                (void)origin.defer_completion(std::move(deliver));
+            }
         }
     };
 
@@ -95,7 +100,7 @@ class Controls final {
         {
             const std::lock_guard lock(mutex_);
             // One item can be in flight in addition to the waiting items.
-            if (!worker_.valid() || pending_.size() >= 1023) {
+            if (!worker_.accepting() || pending_.size() >= 1023) {
                 throw std::runtime_error("GB28181 Worker unavailable or overloaded");
             }
             if (pending_.empty()) {
@@ -104,12 +109,17 @@ class Controls final {
             }
             pending_.push_back({ std::move(payload), origin, reply });
         }
-        if (worker.valid() && !worker.defer_completion([wake] {
+        if (worker.valid()) {
+            auto notify = [wake] {
                 if (const auto target = wake.lock()) {
                     target->notify();
                 }
-            })) {
-            throw std::runtime_error("GB28181 Worker detached");
+            };
+            if (worker.is_current()) {
+                notify();
+            } else if (!worker.defer_completion(std::move(notify))) {
+                throw std::runtime_error("GB28181 Worker detached");
+            }
         }
         if (co_await reply->ready.wait(std::move(options)) != ruvia::wait_status::value) {
             throw std::runtime_error("GB28181 operation cancelled or timed out");
@@ -159,6 +169,7 @@ class Directory final {
 
     void registerDevice(const std::string& id, Owner owner);
     void disconnect(const std::string& id, Owner owner);
+    [[nodiscard]] bool owns(const std::string& id, Owner owner) const;
     [[nodiscard]] bool current(const ProjectionEvent& event) const;
     [[nodiscard]] bool committed(const ProjectionEvent& event);
 

@@ -1,8 +1,21 @@
 // Real WebSocket probes against the disposable fixture; no firmware is changed.
 import assert from 'node:assert/strict';
 import WebSocket from 'ws'; // Bun's built-in client exposes native Ping and allows disabling auto-Pong.
-import { connectProbe, seedNode, within } from '../../fixtures/edge/session-probe.fixture';
-import { databaseUrl, redisUrl } from '../../fixtures/integration/architecture-fixture';
+import {
+    bytes,
+    connectProbe,
+    decode,
+    field,
+    platform,
+    seedNode,
+    within,
+} from '../../fixtures/edge/session-probe.fixture';
+import { apiBase, databaseUrl, redisUrl } from '../../fixtures/integration/architecture-fixture';
+import {
+    ADMIN_USER_ID,
+    issueAccessToken,
+    until,
+} from '../../fixtures/integration/integration-helpers-fixture';
 
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
@@ -10,6 +23,74 @@ const deadlinesKey = 'iot:edge:session-deadlines';
 const seed = () => seedNode(db);
 type Probe = ReturnType<typeof connectProbe>;
 const probes: Probe[] = [];
+
+async function enrollmentChange() {
+    const identity = await seed();
+    await db`UPDATE edge_node SET enrollment_status='pending' WHERE id=${identity.node}`;
+    const probe = connectProbe(identity, true);
+    probes.push(probe);
+    await probe.expectOpen(probe.pending, 'waiting for pending enrollment', 4000);
+    await probe.heartbeat(11n);
+    await db.begin(async (tx) => {
+        await tx`LOCK TABLE edge_node IN ACCESS EXCLUSIVE MODE`;
+        await probe.heartbeat(12n);
+    });
+    assert.equal(probe.acknowledged, false);
+    const response = await fetch(`${apiBase}/v1/edge-nodes/${identity.node}/enrollment`, {
+        method: 'PUT',
+        headers: {
+            Authorization: `Bearer ${await issueAccessToken(db)}`,
+            'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ status: 'approved' }),
+        signal: AbortSignal.timeout(5000),
+    });
+    assert.equal((await response.json()).code, 0);
+    probe.send(24, field(26, 13n));
+    await probe.expectOpen(probe.helloAck, 'approval did not reach the pending connection', 4000);
+    await probe.heartbeat(14n);
+}
+
+async function configurationExpiry() {
+    const node = await seed();
+    // An approved, pre-snapshot installation whose node lost its local config.
+    await db`UPDATE edge_node SET capability='{"deviceConfig":true}',
+        status='{"config":{"desiredVersion":1,"activeVersion":1,"state":"applied"}}'
+        WHERE id=${node.node}`;
+    const probe = connectProbe(node, true, 6, [field(23, 1)]);
+    probes.push(probe);
+    const commits: Buffer[] = [];
+    probe.socket.on('message', (data: ArrayBuffer) => {
+        const frame = decode(Buffer.from(data));
+        if (frame.has(32)) commits.push(frame.get(32) as Buffer);
+    });
+    await probe.expectOpen(probe.helloAck, 'waiting for configuration HelloAck', 4000);
+    probe.send(26, Buffer.alloc(0));
+    await until(() => commits.length === 1, 'missing initial configuration', 4000);
+    const commit = decode(commits[0]);
+    const revision = commit.get(1) as bigint;
+    const digest = Buffer.from(commit.get(2) as Buffer);
+    digest[0] ^= 1;
+    probe.send(33, Buffer.concat([field(1, revision), field(2, digest)]));
+    // No further node traffic: only the unacknowledged commit's own deadline can recover it.
+    await until(() => commits.length === 2, 'wrong digest cancelled configuration recovery', 4500);
+    assert.deepEqual(commits[1], commits[0], 'deadline created a different snapshot');
+    probe.send(33, commits[1]);
+    await until(
+        async () =>
+            (
+                await db`SELECT 1 FROM edge_config_revision WHERE node_id=${node.node}
+                AND revision=${revision.toString()}::bigint AND status='applied'`
+            ).length === 1,
+        'a matching acknowledgement did not settle the retry',
+        4000
+    );
+    // A native Ping depends on socket activity, not on the 1500ms configuration
+    // deadline. Cross that deadline without node traffic, then check this session.
+    await Bun.sleep(1800);
+    await probe.heartbeat(15n, revision);
+    assert.equal(commits.length, 2, 'confirmed configuration was replayed');
+}
 
 async function lease(probe: Probe) {
     const [owner, ttl, score] = await Promise.all([
@@ -24,6 +105,66 @@ async function lease(probe: Probe) {
     );
     assert(score !== null && Number.isFinite(Number(score)), 'routing deadline is absent');
     return { owner, deadline: Number(score) };
+}
+
+async function vpnExpiry() {
+    const identity = await seed();
+    const { node } = identity;
+    const key = crypto.getRandomValues(Buffer.alloc(32)).toString('base64');
+    const network = '00000000-0000-7000-8000-000000000004';
+    await db`UPDATE edge_node SET approved_by=${ADMIN_USER_ID},approved_at=NOW() WHERE id=${node}`;
+    await db`INSERT INTO vpn_peer(id,network_id,peer_type,edge_node_id,name,public_key,assigned_ipv4,status)
+        VALUES(${node},${network},'edge',${node},'VPN deadline',${key},'100.96.0.20'::inet,'active')`;
+    const probe = connectProbe(identity, true);
+    probes.push(probe);
+    try {
+        type Request = { id: Buffer; version: bigint };
+        const initial = Promise.withResolvers<Request>();
+        const retry = Promise.withResolvers<Request>();
+        let received = 0;
+        probe.socket.on('message', (data: ArrayBuffer) => {
+            const message = decode(Buffer.from(data));
+            if (!message.has(84)) return;
+            const request = decode(message.get(84) as Buffer);
+            const next = ++received === 1 ? initial : retry;
+            next.resolve({ id: request.get(1) as Buffer, version: request.get(2) as bigint });
+        });
+        const acknowledge = ({ id, version }: Request) =>
+            probe.send(85, Buffer.concat([field(1, id), field(2, version), field(3, 1)]));
+        await probe.expectOpen(probe.helloAck, 'waiting for VPN HelloAck', 4000);
+        probe.send(26, field(6, Buffer.concat([field(1, 1), field(4, key)])));
+        const first = await probe.expectOpen(initial.promise, 'waiting for VPN task', 4000);
+        // A matching ID alone cannot settle the task or disarm its timer.
+        // No application heartbeat, capability replay or API call follows.
+        acknowledge({ ...first, version: first.version + 1n });
+        const next = await probe.expectOpen(retry.promise, 'waiting for VPN expiry retry', 4000);
+        assert.notDeepEqual(next.id, first.id);
+        assert.equal(next.version, first.version + 1n);
+        acknowledge(first);
+        acknowledge(next);
+        await until(
+            async () => {
+                const rows = await db`SELECT status,result->>'errorCode' AS error,
+                request->>'enabled' AS enabled FROM edge_task
+                WHERE task_type='vpn' AND node_id=${node}
+                ORDER BY (request->>'configVersion')::bigint`;
+                return (
+                    rows.length === 2 &&
+                    rows[0].status === 'failed' &&
+                    rows[0].error === 'timeout' &&
+                    rows[0].enabled === rows[1].enabled &&
+                    rows[1].status === 'succeeded'
+                );
+            },
+            'late VPN receipt displaced the retry or the timed-out task',
+            4000
+        );
+        assert.equal(received, 2);
+    } finally {
+        probe.socket.terminate();
+        await probe.closed;
+        await db`DELETE FROM edge_node WHERE id=${node}`;
+    }
 }
 
 async function verifySilentPeer(probe: Probe) {
@@ -58,6 +199,8 @@ async function verifySilentPeer(probe: Probe) {
 }
 
 try {
+    await enrollmentChange();
+    await vpnExpiry();
     for (const version of [2, 5]) {
         const probe = connectProbe(await seed(), true, version);
         probes.push(probe);
@@ -119,20 +262,80 @@ try {
             'responsive session disconnected despite native Pong'
         );
     }
+    // Only a real enqueue notification or connection recovery may activate
+    // these queues. The orphaned command must not even elicit a probe.
+    const { node } = nodes[1];
+    const queues = [
+        `iot:edge:config:${node}`,
+        `iot:edge:terminal:in:${node}`,
+        `iot:edge:serial:input:${node}`,
+        `iot:v2:edge:commands:${node}`,
+        `iot:edge:vpn:${node}`,
+        `iot:edge:egress:${node}`,
+    ];
+    const ownerEpoch = String(after.owner).match(/^\d+/);
+    assert(ownerEpoch);
+    const epoch = BigInt(ownerEpoch[0]);
+    const stale = [70, 70, 86, 50, 70, 68].map((tag) =>
+        Buffer.concat([
+            field(1, 6),
+            field(2, bytes(crypto.randomUUID())),
+            field(3, bytes(node)),
+            field(4, bytes(platform)),
+            field(5, epoch),
+            field(6, Date.now()),
+            field(tag, field(1, bytes(crypto.randomUUID()))),
+        ]).toString('hex')
+    );
+    await redis.send('EVAL', [
+        `for i,hex in ipairs(ARGV) do
+            local wire=hex:gsub('..',function(pair) return string.char(tonumber(pair,16)) end)
+            redis.call('RPUSH',KEYS[i],wire)
+         end
+         return #ARGV`,
+        String(queues.length),
+        ...queues,
+        ...stale,
+    ]);
+    await pongOnly.heartbeat(0x20_0000_0000_0012n);
+    await pongOnly.heartbeat(0x20_0000_0000_0013n);
+    assert.equal(
+        Number(await redis.send('EXISTS', queues)),
+        queues.length,
+        'status heartbeat swept idle downlink queues'
+    );
+
     // A replaced but still responsive peer must stop on its next renewal.
     // Its late cleanup must neither release nor renew the new owner's lease.
     const replacement = connectProbe(nodes[1], true);
+    const unexpected: number[] = [];
+    replacement.socket.on('message', (data: ArrayBuffer) => {
+        const frame = decode(Buffer.from(data));
+        for (const tag of [50, 68, 70, 80, 86]) if (frame.has(tag)) unexpected.push(tag);
+    });
     probes.push(replacement);
     await replacement.expectOpen(replacement.helloAck, 'waiting for replacement HelloAck', 4000);
     const claimed = await lease(replacement);
     assert.notEqual(claimed.owner, after.owner, 'reconnect reused the old session identity');
     await within(pongOnly.closed, 4000, 'replaced session kept renewing despite losing ownership');
+    await until(
+        async () => Number(await redis.send('EXISTS', queues)) === 0,
+        'reconnect missed queued work',
+        4000
+    );
     await replacement.heartbeat(0x20_0000_0000_0022n);
+    assert.deepEqual(
+        unexpected,
+        [],
+        'a retired operation or orphaned command reached the new session'
+    );
+    assert.ifError(replacement.failure);
     assert.equal(
         (await lease(replacement)).owner,
         claimed.owner,
         'old session disturbed its successor'
     );
+    await configurationExpiry();
     console.log(
         'PASS protocol v6 status reports, correlated HeartbeatAck, native Ping/Pong lease renewal, replacement and silent-peer expiry'
     );

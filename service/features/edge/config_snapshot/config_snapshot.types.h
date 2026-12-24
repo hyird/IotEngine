@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <edge.pb.h>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -15,7 +16,7 @@
 namespace service::edge {
 
 RUVIA_MODEL(SnapshotCalculation, RUVIA_REQUIRED_FIELD(deviceId, ruvia::model_string), RUVIA_REQUIRED_FIELD(config, ruvia::model_string), RUVIA_REQUIRED_FIELD(sources, ruvia::model_array<ruvia::model_string>));
-RUVIA_MODEL(SnapshotDocument, RUVIA_REQUIRED_FIELD(wires, ruvia::model_array<ruvia::model_string>), RUVIA_REQUIRED_FIELD(calculations, ruvia::model_array<SnapshotCalculation>));
+RUVIA_MODEL(SnapshotDocument, RUVIA_REQUIRED_FIELD(wires, ruvia::model_array<ruvia::model_string>), RUVIA_REQUIRED_FIELD(calculations, ruvia::model_array<SnapshotCalculation>), RUVIA_OPTIONAL_FIELD(references, ruvia::model_array<ruvia::model_string>));
 
 // Events refer to immutable frames by revision and order retries by generation.
 RUVIA_MODEL(
@@ -48,6 +49,15 @@ struct NodeConfiguration final {
     std::map<std::string, DeviceProfile, std::less<>> devices;
     // 配置引用的设备、链路和协议模型。
     std::set<std::string, std::less<>> references;
+};
+
+// 发版判断始终使用数据库候选。候选不可用时，只有节点实际使用过的配置能恢复解码。
+struct DecoderConfiguration final {
+    NodeConfiguration candidate;
+    std::optional<NodeConfiguration> applied{};
+    bool declined{};
+
+    [[nodiscard]] bool rejected() const noexcept { return declined || !candidate.rejection.empty(); }
 };
 
 // 已持久化的下发版本。wires 是逐字节重发的报文。

@@ -14,6 +14,7 @@ namespace service::access::delivery {
 namespace {
 
 namespace sql = service::common::database;
+using Key = service::open_access::entities::OpenAccessKeyEntity;
 using Binding = service::open_access::entities::OpenAccessKeyDeviceEntity;
 using Entity = service::open_access::entities::OpenDeliveryTargetEntity;
 
@@ -25,7 +26,12 @@ ruvia::task<BoundDevices> loadBoundDevices(ruvia::db_transaction& database) {
     query.select({ { "device_id", sql::text(Binding::column<"device_id">("binding").to_expr()) } })
         .distinct()
         .join<Binding>(ruvia::db_join_type::inner, "binding", Binding::column<"access_key_id">("binding") == Entity::column<"access_key_id">("t"))
-        .where(Entity::column<"deleted_at">("t").is_null())
+        .join<Key>(ruvia::db_join_type::inner, "key", Key::column<"id">("key") == Binding::column<"access_key_id">("binding"))
+        .where(Key::column<"deleted_at">("key").is_null())
+        .and_where(Key::column<"status">("key") == "enabled")
+        .and_where(Key::column<"expires_at">("key").is_null() || Key::column<"expires_at">("key").to_expr() > ruvia::db_expr::now())
+        .and_where(ruvia::pg_column<Key, "scopes">("key").json_contains(R"(["device:realtime"])"))
+        .and_where(Entity::column<"deleted_at">("t").is_null())
         .and_where(Entity::column<"status">("t") == "enabled")
         .and_where(events.json_contains(R"(["device.data.reported"])") || events.json_contains(R"(["device.image.reported"])"));
     auto ids = co_await query.get_scalars<std::string>();

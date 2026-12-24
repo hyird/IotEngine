@@ -163,15 +163,32 @@ struct EgressLogContext {
 using RealtimePointDefinition = service::message::realtime::Point;
 using RealtimeDeviceDefinition = service::message::realtime::Device;
 
+namespace mqtt {
+class TargetRules;
+}
+
+[[nodiscard]] std::string executionVersion(const DeviceDefinition& device);
+
+inline bool sameEndpoint(const LinkTargetDefinition& before, const LinkTargetDefinition& after) noexcept {
+    return before.ip == after.ip && before.port == after.port && before.mqttConfig == after.mqttConfig;
+}
+
 struct RuntimeSnapshot {
+    struct DeviceIndex {
+        std::size_t position;
+        std::string executionVersion;
+    };
+
     std::vector<LinkDefinition> links;
     std::vector<DeviceDefinition> devices;
     std::vector<RealtimeDeviceDefinition> realtimeDevices;
     std::map<std::string, std::size_t, std::less<>> linkIndexes;
-    std::map<std::string, std::size_t, std::less<>> deviceIndexes;
+    std::map<std::string, DeviceIndex, std::less<>> deviceIndexes;
     std::map<std::string, std::size_t, std::less<>> realtimeDeviceIndexes;
     using Targets = std::map<std::string, std::vector<std::size_t>, std::less<>>;
     std::map<std::string, Targets, std::less<>> devicesByLink;
+    using MqttTargets = std::map<std::string, std::shared_ptr<const mqtt::TargetRules>, std::less<>>;
+    std::map<std::string, MqttTargets, std::less<>> mqttTargets;
     std::map<std::string, message::CalculationPlan, std::less<>> plans;
     std::set<std::string, std::less<>> debugLinks;
     std::size_t indexedLinkCount{ 0 };
@@ -183,6 +200,7 @@ struct RuntimeSnapshot {
         deviceIndexes.clear();
         realtimeDeviceIndexes.clear();
         devicesByLink.clear();
+        mqttTargets.clear();
         debugLinks.clear();
         for (std::size_t index = 0; index < links.size(); ++index) {
             const auto& link = links[index];
@@ -193,7 +211,7 @@ struct RuntimeSnapshot {
         }
         for (std::size_t index = 0; index < devices.size(); ++index) {
             const auto& device = devices[index];
-            deviceIndexes.insert_or_assign(device.id, index);
+            deviceIndexes.insert_or_assign(device.id, DeviceIndex{ index, executionVersion(device) });
             devicesByLink[device.linkId][device.targetId].push_back(index);
             if (device.debugEnabled) {
                 debugLinks.insert(device.linkId);
@@ -249,8 +267,8 @@ struct RuntimeSnapshot {
     [[nodiscard]] const DeviceDefinition* findDevice(std::string_view deviceId) const noexcept {
         if (indexedDeviceCount == devices.size() && (!devices.empty() || deviceIndexes.empty())) {
             const auto current = deviceIndexes.find(deviceId);
-            if (current != deviceIndexes.end() && current->second < devices.size() && devices[current->second].id == deviceId) {
-                return &devices[current->second];
+            if (current != deviceIndexes.end() && current->second.position < devices.size() && devices[current->second.position].id == deviceId) {
+                return &devices[current->second.position];
             }
             return nullptr;
         }
@@ -260,6 +278,12 @@ struct RuntimeSnapshot {
             }
         }
         return nullptr;
+    }
+
+    void bindPlan(message::ParsedDeviceMessage& sample) const {
+        if (const auto plan = plans.find(sample.deviceId); plan != plans.end()) {
+            sample.plan = plan->second;
+        }
     }
 
     [[nodiscard]] const RealtimeDeviceDefinition* findRealtimeDevice(std::string_view deviceId) const noexcept {

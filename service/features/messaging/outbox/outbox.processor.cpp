@@ -26,6 +26,8 @@
 #include <ruvia/timeout_duration.h>
 #include <ruvia/web_worker.h>
 
+#include "service/common/command/command.port.h"
+#include "service/common/edge/operations.port.h"
 #include "service/common/edge/snapshot.port.h"
 #include "service/common/live/live.message.h"
 #include "service/common/messaging/envelope.h"
@@ -39,6 +41,7 @@
 #include "service/features/observability/runtime_diagnostics.h"
 #include "service/features/open_access/access_control.h"
 #include "service/features/packet_log/expiry/expiry.processor.h"
+#include "service/infra/database/commit.h"
 #include "service/infra/logging/log.h"
 #include "service/infra/worker/uuid_v7.h"
 #include "service/modules/system/outbox/outbox.tables.entity.h"
@@ -96,6 +99,14 @@ ruvia::task<void> publishEvent(ruvia::web_worker_context& context, ruvia::db_row
         (void)co_await common::queueEdgeSnapshot(context, eventId);
         co_return;
     }
+    if (eventType == common::kEdgeTaskEvent && aggregate == "edge_node") {
+        co_await common::requirePort<common::EdgeNodePort>(context, "Edge operation port is not registered").deliverTask(context, aggregateId);
+        co_return;
+    }
+    if (eventType == common::kDiscardEdgeCommand && aggregate == "edge_command") {
+        co_await context.worker_state<common::CommandDispatchPort>().discard(context, aggregateId);
+        co_return;
+    }
     if (eventType == message::live::kAuthRevoked) {
         if (!ruvia::uuid::try_parse(aggregateId)) {
             throw std::invalid_argument("invalid revocation target");
@@ -130,7 +141,7 @@ ruvia::task<void> publishEvent(ruvia::web_worker_context& context, ruvia::db_row
     }
     // 旧的配置通知已由启动快照覆盖。外部凭据撤权仍须确保 Redis 更新成功。
     if (aggregate == "access_key") {
-        co_await access::session::refresh(context);
+        co_await access::session::refresh(context, eventId);
     }
 }
 
@@ -139,10 +150,7 @@ ruvia::task<void> publishEvent(ruvia::web_worker_context& context, ruvia::db_row
 void OutboxProcessor::recordPublished(std::uint64_t count) {
     observability_.incrementCounter("iot_engine_outbox_published_total", count);
     observability_.setGauge("iot_engine_outbox_last_batch_size", static_cast<std::int64_t>(count));
-    queues_.metrics.request();
-    if (policy_.retentionDays > 0) {
-        queues_.retention.requestIfUnarmed();
-    }
+    published();
 }
 
 ruvia::task<OutboxProcessor::Batch> OutboxProcessor::advance(ruvia::web_worker_context& context, Lane lane, Acknowledgements& previous, bool admit) {
@@ -206,9 +214,17 @@ ruvia::task<void> OutboxProcessor::publish(ruvia::web_worker_context& context, B
         if (failure) {
             auto retry = retryOutboxUpdate(database, id, *failure);
             retry.and_where(ownsClaim(published.claimId));
-            if ((co_await retry.execute()).affected_rows()) {
-                observability_.incrementCounter("iot_engine_outbox_publish_retries_total");
-                queues_.metrics.request();
+            try {
+                if ((co_await retry.execute()).affected_rows()) {
+                    observability_.incrementCounter("iot_engine_outbox_publish_retries_total");
+                    queues_.metrics.request();
+                }
+            } catch (...) {
+                // 最后一次失败可能已写成死信，此后再也没有派发截止。
+                if (infra::database::commitUncertain(std::current_exception())) {
+                    queues_.metrics.request();
+                }
+                throw;
             }
         } else {
             append(published.ids, id);

@@ -5,6 +5,7 @@
 
 #include "service/common/telemetry/derived_point.h"
 #include "service/features/collector/collector.config.h"
+#include "service/features/collector/mqtt/mqtt.protocol.h"
 #include "service/features/derived/derived.processor.h"
 #include "service/infra/logging/log.h"
 
@@ -25,6 +26,7 @@ void ProtocolDefinition::validateLink(const LinkDefinition& link) const {
 
 std::shared_ptr<const RuntimeSnapshot> makeRuntimeSnapshot(RuntimeSnapshot snapshot) {
     snapshot.buildIndexes();
+    mqtt::compileTargets(snapshot);
     snapshot.plans.clear();
     for (const auto& device : snapshot.devices) {
         if (device.calculationConfig.empty()) {
