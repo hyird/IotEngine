@@ -101,40 +101,27 @@ std::vector<message::ProtocolTask> Commands::take(std::size_t index, bool high, 
 }
 
 void Commands::complete(message::ProtocolTask&& task, bool success, std::string_view reason) {
-    Receiver receiver;
+    bool first;
     message::CommandResult result{ .commandId = std::move(task.messageId), .deviceId = std::move(task.deviceId), .success = success, .reason = std::string(reason) };
     {
         const std::lock_guard lock(mutex_);
-        if (results_.empty()) {
-            receiver = dispatcher_;
-        }
+        first = results_.empty();
         results_.push_back(std::move(result));
         bytes_ = bytes_ - task.reservedBytes + footprint(results_.back());
     }
-    receiver.notify();
-}
-
-void Commands::bindDispatch(ruvia::worker_ref worker, std::weak_ptr<infra::WakeLatch> wake) {
-    const std::lock_guard lock(mutex_);
-    dispatcher_ = { std::move(worker), std::move(wake) };
-    requested_ = true;
-}
-
-void Commands::unbindDispatch() {
-    const std::lock_guard lock(mutex_);
-    dispatcher_ = {};
+    if (first) {
+        dispatch.signal.request();
+    }
 }
 
 void Commands::notifyDispatch() {
-    Receiver receiver;
     {
         const std::lock_guard lock(mutex_);
         if (std::exchange(requested_, true)) {
             return;
         }
-        receiver = dispatcher_;
     }
-    receiver.notify();
+    dispatch.signal.request();
 }
 
 bool Commands::takeDispatchRequest() {
@@ -165,9 +152,16 @@ void Commands::settled(std::span<const message::CommandResult> results) {
     for (const auto& result : results) {
         bytes += footprint(result);
     }
-    const std::lock_guard lock(mutex_);
-    reserved_ -= results.size();
-    bytes_ -= bytes;
+    bool more;
+    {
+        const std::lock_guard lock(mutex_);
+        reserved_ -= results.size();
+        bytes_ -= bytes;
+        more = !results_.empty();
+    }
+    if (more) {
+        dispatch.signal.request();
+    }
 }
 
 } // namespace service::collector

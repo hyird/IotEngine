@@ -15,6 +15,7 @@
 #include "service/features/gb28181/gb28181.config.h"
 #include "service/features/messaging/messaging.config.h"
 #include "service/features/vpn/vpn.config.h"
+#include "service/infra/worker/work_signal.h"
 
 namespace ruvia {
 class application;
@@ -26,8 +27,12 @@ class Directory;
 class SnapshotStore;
 } // namespace service::collector
 
-namespace service::edge::gateway {
-class FirmwareCleanupSignal;
+namespace service::telemetry {
+class Policies;
+}
+
+namespace service::messaging::outbox {
+struct Queues;
 }
 
 namespace service::gb28181 {
@@ -53,7 +58,17 @@ struct WorkerLinks final {
     std::shared_ptr<collector::Directory> routes;
     std::shared_ptr<collector::SnapshotStore> snapshots;
     std::shared_ptr<collector::Commands> commands;
-    std::shared_ptr<edge::gateway::FirmwareCleanupSignal> firmware;
+    std::shared_ptr<telemetry::Policies> policies;
+
+    struct Signals final {
+        infra::WorkSignal configuration;
+        infra::WorkSignal firmware{ true };
+        infra::WorkSignal sessions{ true };
+        infra::WorkSignal io{ true };
+    };
+
+    std::shared_ptr<Signals> signals = std::make_shared<Signals>();
+    std::shared_ptr<messaging::outbox::Queues> outbox;
     std::shared_ptr<gb28181::Directory> gb;
     std::shared_ptr<std::vector<observability::RuntimeDiagnostics>> diagnostics;
 };
@@ -66,9 +81,7 @@ struct WorkerComponents;
 using Workers = std::vector<std::shared_ptr<WorkerComponents>>;
 
 [[nodiscard]] Workers createWorkers(
-    const config::ProcessConfig& process,
     const config::WorkerBudget& budget,
-    const std::string& instanceId,
     const edge::config::Config& edgeConfig,
     const vpn::config::Config& vpnConfig,
     const gb28181::Config& gbConfig,

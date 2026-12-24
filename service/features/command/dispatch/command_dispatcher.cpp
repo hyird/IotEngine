@@ -19,6 +19,7 @@
 #include <ruvia/worker_timer.h>
 
 #include "service/common/command/command.message.h"
+#include "service/common/live/change.port.h"
 #include "service/common/types/uuid.h"
 #include "service/common/worker/identity.h"
 #include "service/features/command/command.entity.h"
@@ -28,6 +29,7 @@
 #include "service/features/edge/session/session.processor.h"
 #include "service/infra/logging/log.h"
 #include "service/infra/redis/commands.h"
+#include "service/infra/worker/work_signal.h"
 #include "service/modules/command/command.tables.entity.h"
 
 namespace service::command {
@@ -191,7 +193,7 @@ void deliverLocal(collector::Commands& commands, std::string_view instanceId, co
     outcome.status = outcome.failure.empty() ? "AWAITING_RESULT" : "REJECTED";
 }
 
-ruvia::task<void> persistDispatchOutcomes(ruvia::web_worker_context& context, const std::vector<DispatchOutcome>& outcomes) {
+ruvia::task<void> persistDispatchOutcomes(ruvia::web_worker_context& context, const std::vector<DispatchOutcome>& outcomes, std::string_view claimedIds) {
     std::vector<std::string_view> unpublishedOpIds;
     for (const auto& outcome : outcomes) {
         if (outcome.status != "AWAITING_RESULT") {
@@ -202,32 +204,42 @@ ruvia::task<void> persistDispatchOutcomes(ruvia::web_worker_context& context, co
     if (unpublishedOpIds.empty()) {
         // 正常入队只需一次写入，不回传 ID，也不生成终态事件。
         const auto update = outcomeOperationsUpdate(database.repository<Operation>(), outcomes);
-        (void)co_await update.execute();
+        if ((co_await update.execute()).affected_rows() != 0) {
+            common::changed(context, message::live::topic::kCommand, claimedIds);
+        }
         co_return;
     }
-    co_await database.in_transaction([&](ruvia::db_transaction& update) -> ruvia::task<void> {
+    const auto updated = co_await database.in_transaction([&](ruvia::db_transaction& update) -> ruvia::task<std::vector<std::string>> {
         auto outcomeBuilder = outcomeOperationsUpdate(update.repository<Operation>(), outcomes);
         // 只为本次确实改变了状态的命令写终态事件。
         outcomeBuilder.returning({ { "id", Operation::column<"id">("o").to_expr().cast(Type::text) } });
-        const auto changed = co_await outcomeBuilder.get_scalars<std::string>();
+        auto changed = co_await outcomeBuilder.get_scalars<std::string>();
         std::erase_if(unpublishedOpIds, [&changed](std::string_view id) {
             return std::ranges::find(changed, id) == changed.end();
         });
         if (!unpublishedOpIds.empty()) {
             co_await appendUpdatedEvents(update, context.worker_state<common::UuidV7State>(), unpublishedOpIds);
         }
+        co_return changed;
     });
+    if (!updated.empty()) {
+        common::changed(context, message::live::topic::kCommand, message::live::joinIds(updated));
+    }
 }
 
 ruvia::task<void> expireOverdue(ruvia::web_worker_context& context) {
-    co_await db(context).in_transaction([&context](ruvia::db_transaction& expiry) -> ruvia::task<void> {
+    const auto updated = co_await db(context).in_transaction([&context](ruvia::db_transaction& expiry) -> ruvia::task<std::vector<std::string>> {
         auto overdueBuilder = overdueOperationsUpdate(expiry);
         auto expired = co_await overdueBuilder.get_scalars<std::string>();
         if (!expired.empty()) {
             const std::vector<std::string_view> expiredIds(expired.begin(), expired.end());
             co_await appendUpdatedEvents(expiry, context.worker_state<common::UuidV7State>(), expiredIds);
         }
+        co_return expired;
     });
+    if (!updated.empty()) {
+        common::changed(context, message::live::topic::kCommand, message::live::joinIds(updated));
+    }
 }
 
 auto dispatchDelayQuery(ruvia::web_worker_context& context) {
@@ -344,10 +356,19 @@ std::string_view CommandDispatcher::expiredState(bool claimPersisted) noexcept {
 ruvia::task<std::optional<std::chrono::milliseconds>> CommandDispatcher::dispatch(ruvia::web_worker_context& context, ruvia::stop_token stop) {
     const auto claim = claimCommandsQuery(db(context).repository<Operation>());
     const auto claimed = co_await claim.get_many<persistence::ClaimedCommand>();
-    if (stop.stop_requested()) {
-        co_return std::nullopt;
-    }
     if (!claimed.empty()) {
+        std::string claimedIds;
+        claimedIds.reserve(claimed.size() * (ruvia::uuid::text_size + 1));
+        for (const auto& row : claimed) {
+            if (!claimedIds.empty()) {
+                claimedIds.push_back(',');
+            }
+            claimedIds += row.get<"id">();
+        }
+        common::changed(context, message::live::topic::kCommand, claimedIds);
+        if (stop.stop_requested()) {
+            co_return std::nullopt;
+        }
         const auto& identity = context.worker_state<std::optional<common::WorkerIdentity>>().value();
         auto& commands = *context.worker_state<std::shared_ptr<collector::Commands>>();
         const auto result = co_await detail::deliverClaimedCommands(redis(context), commands, identity.instanceId, claimed.rows());
@@ -360,7 +381,7 @@ ruvia::task<std::optional<std::chrono::milliseconds>> CommandDispatcher::dispatc
         // 此后仅重试幂等的数据库结算，保留原条目和顺序，不能回到物理下发。
         for (;;) {
             try {
-                co_await persistDispatchOutcomes(context, result.outcomes);
+                co_await persistDispatchOutcomes(context, result.outcomes, claimedIds);
                 break;
             } catch (const std::exception& error) {
                 if (stop.stop_requested()) {
@@ -393,58 +414,75 @@ ruvia::task<std::optional<std::chrono::milliseconds>> CommandDispatcher::dispatc
 ruvia::task<void> CommandDispatcher::run(ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop) {
     auto& commands = *context.worker_state<std::shared_ptr<collector::Commands>>();
     auto& uuidState = context.worker_state<common::UuidV7State>();
-    const auto wake = std::make_shared<infra::WakeLatch>(context.worker());
-    commands.bindDispatch(context.worker(), wake);
+    auto& work = commands.dispatch;
+    infra::WorkSignal::Waiter waiter(work.signal, context.worker());
     ready.markReady();
 
-    std::optional<std::chrono::steady_clock::time_point> dispatchAt;
-    std::vector<message::CommandResult> results;
+    std::optional<std::chrono::steady_clock::time_point> deadline;
     // 组件单独停止时仍可排空回执；Worker 关闭后，已认领但未确认的命令由原截止时间收口。
-    while (!stop.stop_requested() || context.worker().accepting()) {
+    while (co_await waiter.next(stop, deadline) || (stop.stop_requested() && context.worker().accepting() && waiter.tryTake())) {
+        // 挂起结算期间提交的新请求由触发它的 Worker 在下一批认领。
+        const bool requested = commands.takeDispatchRequest();
+        auto& results = work.receipts;
         if (results.empty()) {
             results = commands.takeResults();
         }
-        try {
-            const bool settling = !results.empty();
-            if (settling) {
-                // 结算失败时整批留在本 Worker，不能让后到的回执越过它。
-                co_await ResultProjector::project(ruvia::db(context), uuidState, results);
-                commands.settled(results);
-                results.clear();
-            }
-            if (stop.stop_requested()) {
-                if (settling) {
-                    continue;
+        while (!results.empty()) {
+            std::string ids;
+            for (;;) {
+                try {
+                    ids = co_await ResultProjector::project(ruvia::db(context), uuidState, results);
+                    break;
+                } catch (const std::exception& error) {
+                    if (infra::workerCancelled(context, error)) {
+                        commands.notifyDispatch();
+                        co_return;
+                    }
+                    LOG_ERROR << "command receipt settlement failed: " << error.what();
                 }
-                break;
-            }
-            if (commands.takeDispatchRequest() || (dispatchAt && std::chrono::steady_clock::now() >= *dispatchAt)) {
-                const auto delay = co_await dispatch(context, stop);
-                dispatchAt = delay ? std::optional(ruvia::deadline_after(*delay)) : std::nullopt;
-                continue;
-            }
-            if (!settling) {
-                ruvia::operation_options wait{ .stop_token_ = stop };
-                if (dispatchAt) {
-                    wait.timeout_.emplace(*dispatchAt);
+                if (co_await ruvia::sleep_for(context.worker(), std::chrono::milliseconds(250), stop) != ruvia::sleep_status::elapsed) {
+                    commands.notifyDispatch();
+                    co_return;
                 }
-                (void)co_await wake->wait(std::move(wait));
             }
-            continue;
-        } catch (const std::exception& error) {
-            if (infra::workerCancelled(context, error)) {
+            commands.settled(results);
+            results.clear();
+            if (!ids.empty()) {
+                common::changed(context, message::live::topic::kCommand, ids);
+            }
+            if (!stop.stop_requested() || !context.worker().accepting()) {
                 break;
             }
-            LOG_ERROR << "command processing failed: " << error.what();
-            if (stop.stop_requested()) {
-                break;
-            }
+            results = commands.takeResults();
         }
-        if (co_await ruvia::sleep_for(context.worker(), std::chrono::milliseconds(250), stop) == ruvia::sleep_status::elapsed) {
-            commands.notifyDispatch();
+        if (stop.stop_requested()) {
+            if (requested) {
+                commands.notifyDispatch();
+            } else if (work.deadline) {
+                work.signal.request();
+            }
+            co_return;
+        }
+
+        deadline = work.deadline;
+        if (requested || (deadline && std::chrono::steady_clock::now() >= *deadline)) {
+            try {
+                const auto delay = co_await dispatch(context, stop);
+                deadline = delay ? std::optional(ruvia::deadline_after(*delay)) : std::nullopt;
+            } catch (const std::exception& error) {
+                if (infra::workerCancelled(context, error)) {
+                    commands.notifyDispatch();
+                    co_return;
+                }
+                LOG_ERROR << "command processing failed: " << error.what();
+                deadline = ruvia::deadline_after(std::chrono::milliseconds(250));
+            }
+            if (stop.stop_requested()) {
+                commands.notifyDispatch();
+            }
+            work.deadline = deadline;
         }
     }
-    commands.unbindDispatch();
 }
 
 } // namespace service::command

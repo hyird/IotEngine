@@ -23,6 +23,7 @@
 #include "service/common/edge/edge.message.h"
 #include "service/common/edge/snapshot.port.h"
 #include "service/common/http/http.h"
+#include "service/common/live/change.port.h"
 #include "service/common/types/uuid.h"
 #include "service/infra/logging/log.h"
 #include "service/middleware/auth.h"
@@ -30,6 +31,7 @@
 #include "service/modules/edge_node/edge_node.entity.h"
 #include "service/modules/edge_node/enrollment.internal.h"
 #include "service/modules/edge_node/firmware/firmware.service.h"
+#include "service/modules/link/link.tables.entity.h"
 #include "service/modules/system/auth/auth.service.h"
 
 namespace service::edge_node {
@@ -41,6 +43,24 @@ namespace {
 using Node = entities::EdgeNodeEntity;
 using Expr = ruvia::db_expr;
 namespace sql = service::common::database;
+
+// 链路展示名和访问范围都依赖所属节点。与更名/批准同一条语句取回受影响的链路。
+Expr linkedIds(std::string_view nodeId) {
+    using Link = service::link::entities::LinkEntity;
+    ruvia::db_query links;
+    links.select(Expr::aggregate("string_agg", { sql::text(Link::column<"id">().to_expr()), sql::text(",") }))
+        .from(Link::table_name())
+        .where(Link::column<"edge_node_id">() == nodeId)
+        .and_where(Link::column<"deleted_at">().is_null());
+    return Expr::coalesce({ Expr::subquery(links), sql::text("") });
+}
+
+void nodeChanged(service::middleware::RequestContext& c, std::string_view id, std::string_view links) {
+    common::changed(c, message::live::topic::kEdge, id);
+    if (!links.empty()) {
+        common::changed(c, message::live::topic::kLink, links);
+    }
+}
 
 // Equal ranks would be sorted by created_at and id again. Stop renumbering at
 // the first gap that can absorb the ties without moving the next card.
@@ -86,7 +106,7 @@ ruvia::task<ruvia::db_query> normalizedSlots(ruvia::db_transaction& transaction,
     co_return slots;
 }
 
-ruvia::task<void> reorderSlots(ruvia::db_transaction& transaction, const std::vector<std::string>& ids) {
+ruvia::task<std::vector<std::string>> reorderSlots(ruvia::db_transaction& transaction, const std::vector<std::string>& ids) {
     co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kEdgeNodeOrder);
     auto nodes = transaction.repository<Node>();
     ruvia::db_query peer;
@@ -112,7 +132,7 @@ ruvia::task<void> reorderSlots(ruvia::db_transaction& transaction, const std::ve
         }
     }
     if (!changed) {
-        co_return;
+        co_return std::vector<std::string>{};
     }
 
     ruvia::db_query incoming;
@@ -148,10 +168,13 @@ ruvia::task<void> reorderSlots(ruvia::db_transaction& transaction, const std::ve
     ruvia::pg_write_query_builder(update).update_from_cte("locked");
     update.where(Node::column<"id">("target").to_expr() == Expr::table_column("locked", "id"))
         .and_where(Node::column<"sort_order">("target").to_expr() != next)
-        .and_where(Expr::subquery(count) == Expr::value(static_cast<std::int64_t>(ids.size())));
-    if ((co_await update.execute()).affected_rows() == 0) {
+        .and_where(Expr::subquery(count) == Expr::value(static_cast<std::int64_t>(ids.size())))
+        .returning({ Node::column<"id">("target").select() });
+    auto reordered = co_await update.get_scalars<std::string>();
+    if (reordered.empty()) {
         service::common::fail(17001, "排序节点不存在", 404);
     }
+    co_return reordered;
 }
 
 } // namespace
@@ -159,6 +182,7 @@ ruvia::task<void> reorderSlots(ruvia::db_transaction& transaction, const std::ve
 ruvia::task<void> EdgeNodeService::syncNode(service::middleware::RequestContext& c, std::string_view nodeId) {
     co_await EdgeAccessService::requireNodeAccess(c, nodeId, "control");
     const auto eventId = co_await service::common::stageEdgeSnapshot(c, db(c), nodeId, c.userId, true);
+    common::outboxReady(c);
     (void)co_await service::common::queueEdgeSnapshot(c, eventId);
 }
 
@@ -177,9 +201,12 @@ ruvia::task<void> EdgeNodeService::reorderNodes(service::middleware::RequestCont
             service::common::fail(17003, "节点排序列表包含无效或重复的节点 ID", 400);
         }
     }
-    co_await db(c).in_transaction([&ids](ruvia::db_transaction& transaction) {
+    const auto reordered = co_await db(c).in_transaction([&ids](ruvia::db_transaction& transaction) {
         return reorderSlots(transaction, ids);
     });
+    if (!reordered.empty()) {
+        common::changed(c, message::live::topic::kEdge, message::live::joinIds(reordered));
+    }
 }
 
 ruvia::task<void> EdgeNodeService::setEnrollment(service::middleware::RequestContext& c, std::string_view id, const EnrollmentBody& body) {
@@ -193,10 +220,12 @@ ruvia::task<void> EdgeNodeService::setEnrollment(service::middleware::RequestCon
     }
     const std::string name = body.get<"name">() ? std::string(body.get<"name">()->view()) : std::string{};
     try {
-        const auto eventId = co_await db(c).in_transaction([&c, id, &status, &name](ruvia::db_transaction& transaction) -> ruvia::task<std::string> {
+        const auto [eventId, links] = co_await db(c).in_transaction([&c, id, &status, &name](ruvia::db_transaction& transaction) -> ruvia::task<std::pair<std::string, std::string>> {
             auto updateBuilder = transaction.repository<entities::EdgeNodeEntity>().update_builder();
             updateBuilder.set(entities::EdgeNodeEntity::column<"enrollment_status">().set(status)).set(entities::EdgeNodeEntity::column<"name">().set_null_if_empty(name)).set(entities::EdgeNodeEntity::column<"approved_by">().set(c.userId)).set(entities::EdgeNodeEntity::column<"approved_at">().set_now()).set(entities::EdgeNodeEntity::column<"updated_at">().set_now()).where(entities::EdgeNodeEntity::column<"id">() == id);
-            if ((co_await updateBuilder.execute()).affected_rows() == 0) {
+            updateBuilder.returning({ { "links", linkedIds(id) } });
+            auto linkIds = co_await updateBuilder.get_scalar<std::string>();
+            if (!linkIds) {
                 service::common::fail(17001, "边缘节点不存在", 404);
             }
             co_await service::auth::ResourceAcl::grantCreatorManage(
@@ -206,8 +235,12 @@ ruvia::task<void> EdgeNodeService::setEnrollment(service::middleware::RequestCon
                 "edge_node",
                 id
             );
-            co_return co_await service::common::stageEdgeSnapshot(c, transaction, id, c.userId);
+            auto event = co_await service::common::stageEdgeSnapshot(c, transaction, id, c.userId);
+            co_return std::pair{ std::move(event), std::move(*linkIds) };
         });
+        common::outboxReady(c);
+        common::changed(c, message::live::topic::kAuth);
+        nodeChanged(c, id, links);
         try {
             // Approval must be useful without a second manual click. Queue the
             // current device snapshot immediately; the gateway will deliver it
@@ -263,6 +296,7 @@ ruvia::task<void> EdgeNodeService::removeEnrollment(service::middleware::Request
     }
     // 删除节点会级联删除 edge_task；提交后立即通知，不依赖 Redis 清理结果。
     FirmwareService::scheduleFirmwareCleanup(c, "remove-enrollment");
+    common::changed(c, message::live::topic::kEdge, id);
     (void)co_await redis(c).del(
         service::message::edge::sessionKey(id),
         service::message::edge::egressKey(id),
@@ -282,8 +316,10 @@ ruvia::task<void> EdgeNodeService::renameNode(service::middleware::RequestContex
     auto update = nodes.update_builder();
     update.set(Node::column<"name">().set(nameValue.view()))
         .set(Node::column<"updated_at">().set_now())
-        .where(Node::column<"id">() == id && Node::column<"name">().to_expr().is_distinct_from(nameValue.view()));
-    if ((co_await update.execute()).affected_rows() != 0) {
+        .where(Node::column<"id">() == id && Node::column<"name">().to_expr().is_distinct_from(nameValue.view()))
+        .returning({ { "links", linkedIds(id) } });
+    if (const auto links = co_await update.get_scalar<std::string>()) {
+        nodeChanged(c, id, *links);
         co_return;
     }
     auto existing = nodes.query_builder();

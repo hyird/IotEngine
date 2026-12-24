@@ -5,6 +5,7 @@
 
 #include "service/common/database/expression.h"
 #include "service/common/http/http.h"
+#include "service/common/live/change.port.h"
 #include "service/modules/open_access/catalog/catalog.internal.h"
 #include "service/modules/open_access/open_access.error.h"
 #include "service/modules/open_access/open_access.tables.entity.h"
@@ -64,6 +65,7 @@ ruvia::task<void> removeTarget(service::middleware::RequestContext& c, std::stri
     if ((co_await update.execute()).affected_rows() == 0) {
         common::fail(kNotFoundErrorCode, kind == "mqtt" ? "MQTT 配置不存在" : "Webhook 不存在", 404);
     }
+    common::changed(c, message::live::topic::kDeliveryTarget);
 }
 
 } // namespace service::open_access

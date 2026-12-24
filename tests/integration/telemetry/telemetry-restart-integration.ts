@@ -356,6 +356,7 @@ try {
             return acknowledgements === 1;
         }, `station ${code} was not accepted`);
     }
+    const offlineRule = `${tag}-offline`;
     for (const [round, signal] of (['SIGKILL', 'SIGTERM'] as const).entries()) {
         // 最新值来自不同的帧；最后一帧观测时间更早，只补历史。
         const minute = observed + round * 600000;
@@ -390,6 +391,26 @@ try {
                     String(served.get(spaced)?.at(-1)),
             'the live view did not reach the last sample'
         );
+        // 让同一设备的离线与派生窗口同时跨越重启。第二轮还需从上轮告警恢复。
+        if (!round) {
+            await request('POST', '/v1/alerts/rules', {
+                name: offlineRule,
+                device_id: timedDevice,
+                severity: 'warning',
+                conditions: [{ type: 'offline', duration: kDerivedAgeMs / 1000 }],
+                recovery_condition: 'reverse',
+                recovery_wait_seconds: 0,
+                silence_duration: 0,
+            });
+        }
+        const offlineEvents =
+            () => db`SELECT a.status, extract(epoch FROM a.triggered_at)*1000 AS at
+            FROM alert_record a JOIN alert_rule r ON r.id=a.rule_id
+            WHERE r.name=${offlineRule} ORDER BY a.triggered_at`;
+        const timedReport = Date.parse((await view(timedDevice)).reportTime ?? '');
+        const previous = await offlineEvents();
+        assert.equal(previous.length, round);
+        assert(previous.every((event) => event.status === 'resolved'));
         const before = await Promise.all(devices.map(view));
         const history = await Promise.all(devices.map((device) => historyFrames(db, device)));
         assert.deepEqual(
@@ -431,6 +452,12 @@ try {
             'the expired input lost its last value'
         );
         assert.equal(expirations(await historyFrames(db, timedDevice)), round + 1);
+        await until(async () => {
+            const events = await offlineEvents();
+            return events.length === round + 1 && events.at(-1)?.status === 'active';
+        }, 'the offline deadline was lost on restart');
+        const triggeredAt = Number((await offlineEvents()).at(-1)?.at);
+        assert(triggeredAt >= timedReport + kDerivedAgeMs, 'offline alert triggered early');
 
         await connectStation(stationPort);
         await report(rain, interrupted);
@@ -468,7 +495,8 @@ try {
             `online window changed across restart: ${offline} ms`
         );
         silent.clear();
-        console.log(`PASS ${signal}: latest values, online window, anchors and derived deadline`);
+        assert.equal((await offlineEvents()).length, round + 1, 'offline deadline fired twice');
+        console.log(`PASS ${signal}: latest values, online window, anchors and device deadlines`);
     }
 
     await until(
@@ -494,11 +522,13 @@ try {
 
     // 规则锁阻止下发，但不能阻止测站的持久化确认。重启后测站不再上报。
     const rule = crypto.randomUUID();
-    const changes = await watchTopic(redisUrl, 'sync');
+    const changes = await watchTopic(redisUrl, 'device');
     try {
         await db`INSERT INTO data_sync_rule(id,name,source_device_id,source_point_id,
             target_device_id,target_point_id,created_by)
             VALUES(${rule},${tag},${stationDevice},${levelPoint},${plainDevice},${counterPoint},${ADMIN_USER_ID})`;
+        // 只读目标不能通过规则 API 创建；真实设备配置变更使已持久化的路由重新生效。
+        await request('PUT', `/v1/devices/${plainDevice}/debug`, { enabled: true });
         await changes.changed();
     } finally {
         await changes.close();

@@ -306,17 +306,14 @@ try {
             },
         ],
     });
-    const stationLink = await createLink(
-        'SL651',
-        {
-            transport: 'tcp',
-            mode: 'TCP Server',
-            ip: '0.0.0.0',
-            port: stationPort,
-            targets: [],
-        },
-        'disabled'
-    );
+    const stationEndpoint = {
+        transport: 'tcp',
+        mode: 'TCP Server',
+        ip: '0.0.0.0',
+        port: stationPort,
+        targets: [],
+    };
+    const stationLink = await createLink('SL651', stationEndpoint, 'disabled');
     const stationDevice = await createDevice('station', {
         device_code: '0000000001',
         link_id: stationLink,
@@ -424,7 +421,13 @@ try {
     await request('PUT', `/v1/devices/${stationDevice}/debug`, { enabled: true });
     await request('PUT', `/v1/links/${stationLink}/debug`, { enabled: true });
     // 最后才允许监听。TCP 连通即证明该采集端已读到两个调试开关提交后的配置。
-    await db`UPDATE link SET status='enabled' WHERE id=${stationLink}`;
+    await request('PUT', `/v1/links/${stationLink}`, {
+        name: `${tag}-SL651`,
+        protocol: 'SL651',
+        execution: 'collector',
+        status: 'enabled',
+        endpoint: stationEndpoint,
+    });
     await connectStation(stationPort);
     station?.write(stationFrame(1));
     await until(() => stationAcknowledgements().length === 1, 'first report was not acknowledged');
@@ -649,7 +652,8 @@ try {
     modbus.stop(true);
     broker.stop(true);
     await db`UPDATE device SET deleted_at=NOW(),updated_at=NOW() WHERE name LIKE ${`${tag}%`}`;
-    await db`UPDATE link SET status='disabled',deleted_at=NOW(),updated_at=NOW() WHERE name LIKE ${`${tag}%`}`;
+    const links = await db`SELECT id FROM link WHERE name LIKE ${`${tag}%`}`;
+    for (const { id } of links) await request('DELETE', `/v1/links/${id}`);
     await db`UPDATE protocol_config SET deleted_at=NOW(),updated_at=NOW() WHERE name LIKE ${`${tag}%`}`;
     redis.close();
     await db.close();

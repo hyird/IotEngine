@@ -1,15 +1,18 @@
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdlib>
 #include <exception>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
 
 #include <ruvia/event_loop_ref.h>
+#include <ruvia/stop_token.h>
 #include <ruvia/task.h>
 #include <ruvia/worker_pool.h>
 
@@ -18,6 +21,7 @@
 #include "service/features/collector/command/inbox.h"
 #include "service/features/command/result/result_projector.h"
 #include "service/infra/worker/wake.h"
+#include "service/infra/worker/work_signal.h"
 
 namespace {
 
@@ -46,7 +50,7 @@ ProtocolTask command(std::string id) {
     return task;
 }
 
-// The producer is the calling thread; bind and destroy each latch on its loop.
+// Each loop can own the next dispatch turn; only loop 0 owns the device.
 class Fixture final {
   public:
     Fixture() {
@@ -56,21 +60,27 @@ class Fixture final {
             consumer = std::make_shared<WakeLatch>(loop.worker());
             commands.bind(0, loop.worker(), consumer);
         });
-        on(1, [&] {
-            const auto loop = pool_.loop(1);
-            dispatcher = std::make_shared<WakeLatch>(loop.worker());
-            commands.bindDispatch(loop.worker(), dispatcher);
-        });
+        for (std::size_t i = 0; i < waiters_.size(); ++i) {
+            on(i, [&] {
+                const auto loop = pool_.loop(i);
+                waiters_[i].emplace(commands.dispatch.signal, loop.worker());
+            });
+        }
     }
 
     ~Fixture() {
+        stop_.request_stop();
+        for (std::size_t i = 0; i < waiters_.size(); ++i) {
+            if (pending_[i]) {
+                pending_[i]->wait();
+            }
+            on(i, [&] {
+                waiters_[i].reset();
+            });
+        }
         on(0, [&] {
             commands.unbind(0);
             consumer.reset();
-        });
-        on(1, [&] {
-            commands.unbindDispatch();
-            dispatcher.reset();
         });
         pool_.request_stop();
         pool_.join();
@@ -86,9 +96,21 @@ class Fixture final {
         require(result == ruvia::wait_status::value, "a cross-worker notification was lost");
     }
 
+    void listen(std::size_t index) {
+        pending_[index].emplace(pool_.loop(index).submit(waiters_[index]->next(stop_.token())).take_value());
+    }
+
+    void expectDispatch(std::size_t index) {
+        auto& pending = pending_[index];
+        require(pending->wait_for(std::chrono::seconds(2)), "the Worker that triggered the command did not acquire the next turn");
+        auto turn = std::move(*pending);
+        pending.reset();
+        require(std::move(turn).take_value(), "command dispatch was cancelled");
+        require(!pending_[1 - index] || !pending_[1 - index]->ready(), "two Workers acquired the same command turn");
+    }
+
     Commands commands{ 2 };
     std::shared_ptr<WakeLatch> consumer;
-    std::shared_ptr<WakeLatch> dispatcher;
 
   private:
     template <typename Operation>
@@ -102,11 +124,18 @@ class Fixture final {
     }
 
     ruvia::worker_pool pool_{ { .loop_count_ = 2 } };
+    ruvia::stop_source stop_;
+    std::array<std::optional<service::infra::WorkSignal::Waiter>, 2> waiters_;
+    std::array<std::optional<ruvia::root_task<bool>>, 2> pending_;
 };
 
 void testPriorityAndSettlement() {
     Fixture f;
     auto& box = f.commands;
+    f.listen(1);
+    f.expectDispatch(1);
+    require(box.takeDispatchRequest(), "startup did not recover previously committed rows");
+    f.listen(0);
     require(box.enqueue(1, true, command("unbound"), 2) == "stale_session_epoch", "unbound slot took ownership");
     require(box.enqueue(2, true, command("outside"), 2) == "stale_session_epoch", "invalid slot was redirected");
     require(box.enqueue(0, false, command("normal"), 1).empty(), "normal command rejected");
@@ -134,7 +163,9 @@ void testPriorityAndSettlement() {
         box.unbind(0);
         require(box.take(0, false, 1).empty(), "detached commands may be delivered on a new socket");
     });
-    f.expectWake(1, *f.dispatcher);
+    f.listen(1);
+    f.expectDispatch(0);
+    require(!box.takeDispatchRequest(), "a receipt triggered a new command claim");
     const auto results = box.takeResults();
     require(results.size() == 3 && results[0].commandId == "first" && results[0].deviceId == "motor" && results[0].success, "a late failure replaced or duplicated the confirmed result");
     require(results[1].commandId == "second" && !results[1].success && results[1].reason == "dispatch_deadline_expired", "the reason for an unsent command was discarded");
@@ -146,10 +177,16 @@ void testPriorityAndSettlement() {
 void testOfflineRecoveryAndBatching() {
     Fixture f;
     auto& box = f.commands;
+    f.listen(0);
+    f.expectDispatch(0);
     require(box.takeDispatchRequest(), "startup did not recover previously committed rows");
-    box.notifyDispatch();
-    box.notifyDispatch();
-    f.expectWake(1, *f.dispatcher);
+    f.listen(1);
+    f.on(1, [&] {
+        box.notifyDispatch();
+        box.notifyDispatch();
+    });
+    f.listen(0);
+    f.expectDispatch(1);
     require(box.takeDispatchRequest() && !box.takeDispatchRequest(), "duplicate wakes were not coalesced");
     auto large = command("large");
     large.payload.assign(256 * 1024, 'x');
@@ -157,7 +194,9 @@ void testOfflineRecoveryAndBatching() {
     require(box.enqueue(0, false, command("tail"), 3).empty(), "small task rejected behind large task");
     auto batch = box.take(0, false, 3);
     require(batch.size() == 1 && batch[0].messageId == "large", "byte-bounded handoff consumed another task");
-    box.complete(std::move(batch[0]), true, "");
+    f.on(0, [&] {
+        box.complete(std::move(batch[0]), true, "");
+    });
     auto tail = box.take(0, false, 3);
     require(tail.size() == 1 && tail[0].messageId == "tail", "batch truncation dropped a following task");
     f.on(0, [&] {
@@ -172,11 +211,18 @@ void testOfflineRecoveryAndBatching() {
     f.on(0, [&] {
         box.unbind(0);
     });
+    f.listen(1);
+    f.expectDispatch(0);
     const auto head = box.takeResults();
-    const auto last = box.takeResults();
-    require(head.size() == 256 && last.size() == 1 && last.front().commandId == "254", "a burst of shutdown results was dropped or reordered across settlement batches");
+    require(head.size() == 256 && head.front().commandId == "large", "the first settlement exceeded its window or lost FIFO order");
     require(service::command::ResultProjector::collectorState(head[1].success, head[1].reason) == "UNKNOWN", "a session change after writing was treated as a definite rejection");
-    box.settled(head);
+    f.on(0, [&] {
+        box.settled(head);
+    });
+    f.listen(0);
+    f.expectDispatch(0);
+    const auto last = box.takeResults();
+    require(last.size() == 1 && last.front().commandId == "254", "a burst of shutdown results was dropped or reordered across settlement batches");
     box.settled(last);
 }
 

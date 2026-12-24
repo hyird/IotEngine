@@ -27,10 +27,18 @@ namespace sip {
 class SipServer;
 }
 
-// Single consumer. Only the originating Worker touches the waiter's latch and
-// result. A timeout detaches that waiter, not an already-started PG write.
-template <typename Payload, typename Result>
-class Inbox final {
+struct Command final {
+    Owner owner;
+    message::gb28181::ControlRequest request;
+    std::chrono::steady_clock::time_point deadline;
+    ruvia::stop_token stop;
+};
+
+// Only the originating Worker touches the waiter's latch and result.
+// A timeout detaches that waiter, not an already-started PG write.
+class Controls final {
+    using Result = message::gb28181::ControlResult;
+
     struct Reply {
         explicit Reply(const ruvia::worker_ref& worker) : ready(worker) {}
 
@@ -41,7 +49,7 @@ class Inbox final {
 
   public:
     struct Item {
-        Payload payload;
+        Command payload;
         ruvia::worker_ref origin;
         std::weak_ptr<Reply> reply;
 
@@ -79,7 +87,7 @@ class Inbox final {
         }
     }
 
-    [[nodiscard]] ruvia::task<Result> submit(Payload& payload, ruvia::operation_options options) {
+    [[nodiscard]] ruvia::task<Result> submit(Command& payload, ruvia::operation_options options) {
         const auto origin = ruvia::worker_ref::current();
         auto reply = std::make_shared<Reply>(origin);
         ruvia::worker_ref worker;
@@ -137,15 +145,6 @@ class Inbox final {
     std::deque<Item> pending_;
 };
 
-struct Command final {
-    Owner owner;
-    message::gb28181::ControlRequest request;
-    std::chrono::steady_clock::time_point deadline;
-    ruvia::stop_token stop;
-};
-
-using Controls = Inbox<Command, message::gb28181::ControlResult>;
-
 // The SIP socket owns its registration. Only a fresh authenticated REGISTER
 // may replace it. Lookup, admission and execution all use the same generation.
 class Directory final {
@@ -161,7 +160,7 @@ class Directory final {
     void registerDevice(const std::string& id, Owner owner);
     void disconnect(const std::string& id, Owner owner);
     [[nodiscard]] bool current(const ProjectionEvent& event) const;
-    void committed(const ProjectionEvent& event);
+    [[nodiscard]] bool committed(const ProjectionEvent& event);
 
     [[nodiscard]] bool preview(Owner owner, const std::string& device, const std::string& session, const std::string& stream);
     void closeSession(Owner owner, const std::string& session);
@@ -178,7 +177,6 @@ class Directory final {
     [[nodiscard]] std::optional<Route> route(const message::gb28181::ControlRequest& request) const;
     [[nodiscard]] bool executable(const Command& command) const;
 
-    Inbox<ProjectionEvent, bool> projections;
     std::shared_ptr<sip::DigestReplay> replay = std::make_shared<sip::DigestReplay>();
 
   private:

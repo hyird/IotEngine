@@ -19,16 +19,40 @@
 #include "service/features/gb28181/media/media.transport.h"
 #include "service/features/gb28181/projection/projection_queue.h"
 #include "service/features/gb28181/sip/sip.transport.h"
+#include "service/infra/worker/completion.h"
 #include "service/infra/worker/task_group.h"
 #include "service/infra/worker/wake.h"
 
 namespace service::gb28181 {
 
+// Each SIP Worker projects its own snapshots. The Collector waits for the
+// single in-flight write before it releases any associated SIP/control receipt.
+class GbProjectionRuntime final {
+  public:
+    void start(const infra::WorkerLaunch& launch);
+
+    void stop() noexcept { tasks_.stop(); }
+
+    [[nodiscard]] ruvia::task<bool> submit(ProjectionEvent& event, ruvia::stop_token stop);
+
+  private:
+    struct Pending {
+        ProjectionEvent event;
+        ruvia::stop_token cancelled;
+        infra::WorkerCompletionSender<bool> reply;
+    };
+
+    [[nodiscard]] ruvia::task<void> consume(ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop);
+    std::optional<infra::WakeLatch> wake_;
+    std::optional<Pending> pending_;
+    infra::WorkerTaskGroup<> tasks_;
+};
+
 // The accepting Collector owns the sockets, SIP timers, SDK callbacks, and
-// all mutable protocol state. Only typed requests and snapshots cross loops.
+// all mutable protocol state. Only typed control requests cross loops.
 class CollectorRuntime final {
   public:
-    CollectorRuntime(ruvia::event_loop_ref loop, common::UuidV7State& uuidState, Config config, std::size_t index, std::shared_ptr<Directory> directory);
+    CollectorRuntime(ruvia::event_loop_ref loop, common::UuidV7State& uuidState, Config config, std::size_t index, std::shared_ptr<Directory> directory, GbProjectionRuntime& projector);
     CollectorRuntime(const CollectorRuntime&) = delete;
     CollectorRuntime& operator=(const CollectorRuntime&) = delete;
     ~CollectorRuntime();
@@ -44,6 +68,7 @@ class CollectorRuntime final {
     ruvia::worker_ref worker_;
     const std::size_t index_;
     std::shared_ptr<Directory> directory_;
+    GbProjectionRuntime& projector_;
     std::shared_ptr<Controls> controls_ = std::make_shared<Controls>();
     ruvia::task_group scope_;
     ruvia::task_group projectionScope_;
@@ -69,18 +94,6 @@ class CollectorRuntime final {
     void enqueueStreamProjection(const media::StreamStatus& stream);
     void registerSdkRoute();
     void requireCurrentLoop() const;
-};
-
-// One Worker serializes all projections, including registration handoffs.
-class GbProjectionRuntime final {
-  public:
-    void start(const infra::WorkerLaunch& launch);
-
-    void stop() noexcept { tasks_.stop(); }
-
-  private:
-    [[nodiscard]] static ruvia::task<void> consume(ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop);
-    infra::WorkerTaskGroup<> tasks_;
 };
 
 } // namespace service::gb28181

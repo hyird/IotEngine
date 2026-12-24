@@ -326,7 +326,10 @@ async function verifyRuntimeAggregation() {
         assert.equal(item.runtime.lastActivityAt, reconnecting(item).lastActivityAt);
     }
     try {
-        await db`INSERT INTO link(id,name,protocol,endpoint,status,execution,created_by) VALUES(${runtimeLink},${runtimeTag},'Modbus',${endpoint}::jsonb,'enabled','collector',${admin})`;
+        const configuration = { name: runtimeTag, protocol: 'Modbus', endpoint };
+        await db`INSERT INTO link(id,name,protocol,endpoint,status,execution,created_by)
+            VALUES(${runtimeLink},${runtimeTag},'Modbus',${endpoint}::jsonb,'disabled','collector',${admin})`;
+        await request('PUT', `/v1/links/${runtimeLink}`, { ...configuration, status: 'enabled' });
         await until(async () => {
             if (!peers.connected()) return false;
             const item = await detail();
@@ -361,7 +364,7 @@ async function verifyRuntimeAggregation() {
         target = listen(port);
         healthy(await changed((row) => row.runtime.clientCount === count));
         healthy(await detail());
-        await db`UPDATE link SET status='disabled' WHERE id=${runtimeLink}`;
+        await request('PUT', `/v1/links/${runtimeLink}`, { ...configuration, status: 'disabled' });
         const stopped = await changed(
             (row) => row.status === 'disabled' && row.runtime.state === 'stopped'
         );
@@ -514,7 +517,8 @@ try {
     await request('POST', '/v1/links', { ...configuration, name: `${tag}_denied` }, 11007);
     await request('PUT', `/v1/links/${link}`, configuration, 15007);
     await request('DELETE', `/v1/links/${link}`, undefined, 15007);
-    await db`UPDATE sys_role SET permissions='["iot:link:query"]'::jsonb WHERE id=${role}`;
+    actor = admin;
+    await request('PUT', `/v1/roles/${role}`, { permissions: ['iot:link:query'] });
     const deniedDebug = await subscribe(
         `/v1/links/events?keyword=${tag}&debugLinkId=${link}`,
         other
@@ -523,7 +527,6 @@ try {
     const deniedPacketEvent = await deniedDebug.next();
     assert.equal(deniedPacketEvent.event, 'packets');
     assert.equal(JSON.parse(deniedPacketEvent.data).code, 11007);
-    actor = admin;
     await request('PUT', `/v1/links/${link}`, { ...configuration, name: `${tag}_query_only` });
     assert.equal((await delta(deniedDebug)).upsert[0].name, `${tag}_query_only`);
     await deniedDebug.close();

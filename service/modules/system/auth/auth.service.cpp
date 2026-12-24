@@ -22,6 +22,7 @@
 
 #include "service/common/database/expression.h"
 #include "service/common/http/http.h"
+#include "service/common/live/change.port.h"
 #include "service/common/live/live.message.h"
 #include "service/common/types/uuid.h"
 #include "service/infra/security/password.h"
@@ -98,16 +99,18 @@ Revocation sessionRevocation(service::common::UuidV7State& state, std::string_vi
     return event;
 }
 
-ruvia::task<void> revokeSession(ruvia::db_transaction& tx, service::common::UuidV7State& state, const JwtPayload& payload) {
+ruvia::task<bool> revokeSession(ruvia::db_transaction& tx, service::common::UuidV7State& state, const JwtPayload& payload) {
     using Session = entities::AuthSessionEntity;
     auto revoke = tx.repository<Session>().update_builder();
     revoke.set(Session::column<"revoked_at">().set_now())
         .set(Session::column<"updated_at">().set_now())
         .where(Session::column<"id">() == payload.sessionId && Session::column<"user_id">() == payload.userId && Session::column<"revoked_at">().is_null());
-    if ((co_await revoke.execute()).affected_rows() != 0) {
-        const auto event = sessionRevocation(state, payload.sessionId);
-        (void)co_await tx.repository<Revocation>().insert(event);
+    if ((co_await revoke.execute()).affected_rows() == 0) {
+        co_return false;
     }
+    const auto event = sessionRevocation(state, payload.sessionId);
+    (void)co_await tx.repository<Revocation>().insert(event);
+    co_return true;
 }
 
 std::string resolveClientIpSafe(ruvia::context& c) {
@@ -393,19 +396,20 @@ ruvia::db_query ResourceAcl::shares(std::string_view resourceType) {
     return query;
 }
 
-ruvia::task<void> ResourceAcl::replaceShares(ruvia::db_transaction& tx, service::common::UuidV7State& uuidState, std::string_view resourceType, std::string_view resourceId, std::string_view actorUserId, const std::vector<Share>& shares) {
+ruvia::task<bool> ResourceAcl::replaceShares(ruvia::db_transaction& tx, service::common::UuidV7State& uuidState, std::string_view resourceType, std::string_view resourceId, std::string_view actorUserId, const std::vector<Share>& shares) {
     using Grant = entities::ResourceGrantEntity;
     auto removeBuilder = tx.repository<Grant>().delete_builder();
     removeBuilder.where(Grant::column<"resource_type">() == resourceType)
         .and_where(Grant::column<"resource_id">() == resourceId)
         .and_where(ruvia::db_expr(ruvia::pg_column<Grant, "actions">().json_has_key("manage")).is_false());
-    (void)co_await removeBuilder.execute();
+    const auto removed = (co_await removeBuilder.execute()).affected_rows();
     static const auto viewActions = fixedGrantActions({ "read" });
     static const auto operateActions = fixedGrantActions({ "read", "control" });
     for (const auto& share : shares) {
         const auto& actions = share.accessLevel == "operate" ? operateActions : viewActions;
         co_await upsertGrantRow<ruvia::db_transaction&>(tx, uuidState, share.subjectType == "user" ? "user" : "dept", share.subjectId, resourceType, resourceId, actions, actorUserId);
     }
+    co_return removed != 0 || !shares.empty();
 }
 
 ruvia::task<void> ResourceAcl::grantCreatorManage(
@@ -513,6 +517,7 @@ ruvia::task<void> ResourceAcl::upsertGrant(
         actionsJson,
         actorUserId
     );
+    common::changed(c, message::live::topic::kAuth);
 }
 
 ruvia::task<void> ResourceAcl::revokeGrant(
@@ -537,7 +542,9 @@ ruvia::task<void> ResourceAcl::revokeGrant(
         .and_where(Grant::column<"subject_id">() == subjectId)
         .and_where(Grant::column<"resource_type">() == resourceType)
         .and_where(Grant::column<"resource_id">() == resourceId);
-    (void)co_await removeBuilder.execute();
+    if ((co_await removeBuilder.execute()).affected_rows() != 0) {
+        common::changed(c, message::live::topic::kAuth);
+    }
 }
 
 ruvia::task<std::vector<std::string>> AuthService::revokeUserSessions(ruvia::db_transaction& tx, service::common::UuidV7State& state, std::string_view userId) {
@@ -724,7 +731,8 @@ ruvia::task<LoginResultDto> AuthService::refresh(ruvia::context& c, const Refres
     using RefreshResult = std::variant<LoginResultDto, RefreshFailure>;
 
     // Return rejections rather than throwing so any revocation commits before the 401.
-    auto rotation = co_await ruvia::db(c).in_transaction([&c, &payload, &presentedHash](ruvia::db_transaction& tx) -> ruvia::task<RefreshResult> {
+    bool revoked = false;
+    auto rotation = co_await ruvia::db(c).in_transaction([&c, &payload, &presentedHash, &revoked](ruvia::db_transaction& tx) -> ruvia::task<RefreshResult> {
         const auto user = co_await identity::lockSessionOwner(tx, payload.userId, payload.tokenVersion);
         auto sessionBuilder = tx.repository<Session>().query_builder("s");
         sessionBuilder.select({
@@ -747,7 +755,7 @@ ruvia::task<LoginResultDto> AuthService::refresh(ruvia::context& c, const Refres
 
         const bool hashMatches = ruvia::constant_time_bytes_equal(std::as_bytes(std::span(storedHash)), std::as_bytes(std::span(presentedHash)));
         if (isRevoked || isExpired || !user || sessionUserId != payload.userId || session->get<"token_version">() != payload.tokenVersion || !hashMatches) {
-            co_await revokeSession(tx, c.worker_state<service::common::UuidV7State>(), payload);
+            revoked = co_await revokeSession(tx, c.worker_state<service::common::UuidV7State>(), payload);
             co_return RefreshFailure::Invalid;
         }
 
@@ -774,7 +782,7 @@ ruvia::task<LoginResultDto> AuthService::refresh(ruvia::context& c, const Refres
             .and_where(Session::column<"refresh_token_hash">() == presentedHash)
             .and_where(Session::column<"revoked_at">().is_null());
         if ((co_await casUpdate.execute()).affected_rows() != 1) {
-            co_await revokeSession(tx, c.worker_state<service::common::UuidV7State>(), payload);
+            revoked = co_await revokeSession(tx, c.worker_state<service::common::UuidV7State>(), payload);
             co_return RefreshFailure::Conflict;
         }
         LoginResultDto result;
@@ -786,6 +794,9 @@ ruvia::task<LoginResultDto> AuthService::refresh(ruvia::context& c, const Refres
         std::string_view message = "刷新令牌无效";
         if (*failure != RefreshFailure::Missing) {
             invalidateLocal(c, { &payload.sessionId, 1 });
+            if (revoked) {
+                common::outboxReady(c);
+            }
             message = *failure == RefreshFailure::Conflict ? "刷新令牌并发冲突，会话已注销" : "刷新令牌无效或已失效";
         }
         (void)co_await LoginRateLimiter::incrementKey(c, rateKey, LoginRateLimiter::refreshWindowMilliseconds);
@@ -808,10 +819,13 @@ ruvia::task<void> AuthService::logout(ruvia::context& c) {
     } catch (const JwtInvalidError&) {
         co_return;
     }
-    co_await ruvia::db(c).in_transaction([&c, &payload](ruvia::db_transaction& tx) {
+    const bool revoked = co_await ruvia::db(c).in_transaction([&c, &payload](ruvia::db_transaction& tx) {
         return revokeSession(tx, c.worker_state<service::common::UuidV7State>(), payload);
     });
     invalidateLocal(c, { &payload.sessionId, 1 });
+    if (revoked) {
+        common::outboxReady(c);
+    }
 }
 
 ruvia::task<AuthUserInfoDto> AuthService::current(ruvia::context& c, std::string_view userId) {

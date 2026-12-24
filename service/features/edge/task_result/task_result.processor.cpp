@@ -23,11 +23,13 @@
 #include "service/common/database/expression.h"
 #include "service/common/edge/edge.message.h"
 #include "service/common/edge/operations.port.h"
+#include "service/common/live/change.port.h"
 #include "service/common/telemetry/parsed.message.h"
 #include "service/common/types/uuid.h"
 #include "service/common/vpn/vpn.message.h"
 #include "service/features/edge/config_snapshot/config_snapshot.entity.h"
 #include "service/features/edge/config_snapshot/config_snapshot.protocol.h"
+#include "service/features/edge/config_snapshot/revision.processor.h"
 #include "service/features/edge/config_snapshot/status.internal.h"
 #include "service/features/edge/gateway/gateway.types.h"
 #include "service/features/edge/task_result/task_result.entity.h"
@@ -135,6 +137,7 @@ ruvia::task<void> TaskResultProjection::confirmFirmwareReboot(ruvia::upgraded_co
     ruvia::pg_write_query_builder(recoveryBuilder.with("target", target).with("completed", completed.query()).set(service::edge_node::entities::EdgeFirmwareEntity::column<"version">().set(ruvia::db_expr::value(std::string_view(softwareVersion)).cast(ruvia::db_data_type::text)))).update_from_cte("completed").builder().where(service::edge_node::entities::EdgeFirmwareEntity::column<"id">("firmware").to_expr() == ruvia::db_expr::table_column("completed", "firmware_id"));
     if ((co_await recoveryBuilder.execute()).affected_rows() > 0) {
         context.worker_state<common::EdgeFirmwarePort>().scheduleFirmwareCleanup();
+        common::changed(context, message::live::topic::kEdge, nodeId);
     }
 }
 
@@ -166,7 +169,9 @@ ruvia::task<void> updateControlTask(
         .and_where(Task::column<"node_id">().to_expr() == uuid(nodeId))
         .and_where(taskType)
         .and_where(Task::column<"status">().not_in({ "succeeded", "failed" }));
-    (void)co_await update.execute();
+    if ((co_await update.execute()).affected_rows() != 0) {
+        common::changed(context, message::live::topic::kEdge, nodeId);
+    }
 }
 
 } // namespace
@@ -249,7 +254,13 @@ ruvia::task<void> TaskResultProjection::saveVpnResult(
     VpnTaskResult receipt;
     receipt.set<"configVersion">(result.config_version()).set<"errorCode">(result.error_code()).set<"errorMessage">(result.error_message());
     const auto json = ruvia::to_json(receipt);
-    co_await ruvia::db(context).in_transaction([&context, nodeId, &id, &status, &json, applied, &result](ruvia::db_transaction& transaction) -> ruvia::task<void> {
+
+    struct Outcome {
+        bool transitioned;
+        bool enqueued{};
+    };
+
+    const auto outcome = co_await ruvia::db(context).in_transaction([&context, nodeId, &id, &status, &json, applied, &result](ruvia::db_transaction& transaction) -> ruvia::task<Outcome> {
         using Task = service::edge_node::entities::EdgeTaskEntity;
         using service::common::database::uuid;
         auto transition = transaction.repository<Task>().update_builder();
@@ -261,7 +272,7 @@ ruvia::task<void> TaskResultProjection::saveVpnResult(
             .and_where(Task::column<"node_id">().to_expr() == uuid(nodeId))
             .and_where(Task::column<"task_type">() == "vpn")
             .and_where(Task::column<"status">().not_in({ "succeeded", "failed" }));
-        (void)co_await transition.execute();
+        Outcome changes{ (co_await transition.execute()).affected_rows() != 0 };
         const auto request = Task::column<"request">().to_expr();
         auto completedBuilder = transaction.repository<Task>().query_builder();
         completedBuilder.select({ { "peer_id", ruvia::pg_expr::json_get_text(request, "peerId") }, { "enabled", ruvia::pg_expr::json_get_text(request, "enabled") }, { "config_version", ruvia::pg_expr::json_get_text(request, "configVersion") } })
@@ -284,8 +295,16 @@ ruvia::task<void> TaskResultProjection::saveVpnResult(
                 .set<"applied">(applied)
                 .set<"errorMessage">(std::string_view(result.error_message()));
             co_await VpnTaskEvents::enqueueVpn(context, transaction, nodeId, service::message::vpn::kEdgeConfigResultOperation, ruvia::to_json(event));
+            changes.enqueued = true;
         }
+        co_return changes;
     });
+    if (outcome.enqueued) {
+        common::outboxReady(context);
+    }
+    if (outcome.transitioned) {
+        common::changed(context, message::live::topic::kEdge, nodeId);
+    }
 }
 
 ruvia::task<void> TaskResultProjection::saveFirmwareResult(
@@ -327,8 +346,11 @@ ruvia::task<void> TaskResultProjection::saveFirmwareResult(
     auto queryBuilder = ruvia::db(context).template repository<service::edge_node::entities::EdgeTaskEntity>().update_builder();
     queryBuilder.set(service::edge_node::entities::EdgeTaskEntity::column<"status">().set(std::string_view(status))).set(service::edge_node::entities::EdgeTaskEntity::column<"result">().set((ruvia::db_expr::value(std::string_view(json))).cast(ruvia::db_data_type::jsonb))).set(service::edge_node::entities::EdgeTaskEntity::column<"updated_at">().set_now()).set(service::edge_node::entities::EdgeTaskEntity::column<"completed_at">().set(ruvia::db_expr::case_when({ { (ruvia::db_expr::value(completed)).cast(ruvia::db_data_type::boolean), ruvia::db_expr::now() } }, ruvia::db_expr::null()))).where(ruvia::db_expr::column(service::edge_node::entities::EdgeTaskEntity::column<"id">().name()) == ruvia::db_expr::value(id).cast(ruvia::db_data_type::uuid)).and_where(ruvia::db_expr::column(service::edge_node::entities::EdgeTaskEntity::column<"node_id">().name()) == ruvia::db_expr::value(nodeId).cast(ruvia::db_data_type::uuid)).and_where(ruvia::db_expr::column(service::edge_node::entities::EdgeTaskEntity::column<"task_type">().name()) == ruvia::db_expr::value(std::string_view{ "firmware" })).and_where(service::edge_node::entities::EdgeTaskEntity::column<"status">().not_in({ "succeeded", "failed" }));
     const auto updated = co_await queryBuilder.execute();
-    if (completed && updated.affected_rows() != 0) {
-        context.worker_state<common::EdgeFirmwarePort>().scheduleFirmwareCleanup();
+    if (updated.affected_rows() != 0) {
+        if (completed) {
+            context.worker_state<common::EdgeFirmwarePort>().scheduleFirmwareCleanup();
+        }
+        common::changed(context, message::live::topic::kEdge, nodeId);
     }
 }
 
@@ -369,33 +391,33 @@ ruvia::task<void> TaskResultProjection::saveConfigApplied(ruvia::upgraded_contex
         .builder()
         .where(Node::column<"id">().to_expr() == db_expr::table_column("applied", "node_id"))
         .and_where(config::detail::configVersion(status, "activeVersion") <= revisionValue);
-    (void)co_await nodeBuilder.execute();
+    if ((co_await nodeBuilder.execute()).affected_rows() != 0) {
+        common::changed(context, message::live::topic::kEdge, nodeId);
+    }
 }
 
 ruvia::task<void> TaskResultProjection::saveConfigRejected(ruvia::upgraded_context& context, std::string_view nodeId, const pb::ConfigRejected& result) {
     if (result.revision() == 0) {
         co_return;
     }
-    const std::string message = result.code() + ": " + result.message();
-    auto revisionBuilder = ruvia::db(context).template repository<service::edge::persistence::EdgeConfigRevisionEntity>().update_builder();
-    revisionBuilder.set(service::edge::persistence::EdgeConfigRevisionEntity::column<"status">().set(std::string_view{ "rejected" })).set(service::edge::persistence::EdgeConfigRevisionEntity::column<"message">().set(std::string_view(message))).set(service::edge::persistence::EdgeConfigRevisionEntity::column<"completed_at">().set_now()).where(ruvia::db_expr::column(service::edge::persistence::EdgeConfigRevisionEntity::column<"node_id">().name()) == ruvia::db_expr::value(nodeId).cast(ruvia::db_data_type::uuid)).and_where(ruvia::db_expr::column(service::edge::persistence::EdgeConfigRevisionEntity::column<"revision">().name()) == ruvia::db_expr::value(static_cast<std::int64_t>(result.revision())).cast(ruvia::db_data_type::big_int));
-    (void)co_await revisionBuilder.execute();
+    using Revision = service::edge::persistence::EdgeConfigRevisionEntity;
+    using Node = service::edge_node::entities::EdgeNodeEntity;
+    const auto revision = static_cast<std::int64_t>(result.revision());
+    const std::string reason = result.code() + ": " + result.message();
+    auto rejected = ruvia::db(context).repository<Revision>().update_builder();
+    rejected.set(Revision::column<"status">().set("rejected"))
+        .set(Revision::column<"message">().set(reason))
+        .set(Revision::column<"completed_at">().set_now())
+        .where(Revision::column<"node_id">() == nodeId)
+        .and_where(Revision::column<"revision">() == revision);
 
-    const auto status = ruvia::db_expr::column(service::edge_node::entities::EdgeNodeEntity::column<"status">().name());
-    const auto revisionValue = (ruvia::db_expr::value(static_cast<std::int64_t>(result.revision()))).cast(ruvia::db_data_type::big_int);
-    const auto matches = config::detail::configVersion(status, "desiredVersion") == revisionValue;
-    const auto state = ruvia::db_expr::case_when(
-        { { matches, (ruvia::db_expr::value(std::string_view{ "rejected" })).cast(ruvia::db_data_type::text) } },
-        config::detail::configState(status)
-    );
-    const auto messageValue = ruvia::db_expr::case_when(
-        { { matches, (ruvia::db_expr::value(std::string_view(message))).cast(ruvia::db_data_type::text) } },
-        ruvia::db_expr::coalesce({ ruvia::pg_expr::json_path_text(status, { "config", "message" }), ruvia::db_expr::value(std::string_view{}) })
-    );
-    const auto statusWithState = ruvia::pg_expr::jsonb_set(status, { "config", "state" }, ruvia::db_expr::call("to_jsonb", { state }));
-    auto nodeBuilder = ruvia::db(context).template repository<service::edge_node::entities::EdgeNodeEntity>().update_builder();
-    nodeBuilder.set(service::edge_node::entities::EdgeNodeEntity::column<"status">().set(ruvia::pg_expr::jsonb_set(statusWithState, { "config", "message" }, ruvia::db_expr::call("to_jsonb", { messageValue })))).set(service::edge_node::entities::EdgeNodeEntity::column<"updated_at">().set_now()).where(ruvia::db_expr::column(service::edge_node::entities::EdgeNodeEntity::column<"id">().name()) == ruvia::db_expr::value(nodeId).cast(ruvia::db_data_type::uuid));
-    (void)co_await nodeBuilder.execute();
+    // 旧回执只记录到对应版本；旧平台的目标版本可能没有快照，仍按节点目标判断。
+    auto nodeBuilder = config::detail::configStateQuery(ruvia::db(context), nodeId, "rejected", reason);
+    nodeBuilder.with("rejected", rejected.query())
+        .and_where(config::detail::configVersion(Node::column<"status">().to_expr(), "desiredVersion") == ruvia::db_expr::value(revision));
+    if ((co_await nodeBuilder.execute()).affected_rows() != 0) {
+        common::changed(context, message::live::topic::kEdge, nodeId);
+    }
 }
 
 ruvia::task<void> TaskResultProjection::saveIoResult(ruvia::upgraded_context& context, std::string_view nodeId, const pb::CommandResult& result) {
@@ -418,7 +440,9 @@ ruvia::task<void> TaskResultProjection::saveIoResult(ruvia::upgraded_context& co
         .where((Task::column<"id">() == id && Task::column<"node_id">() == nodeId && Task::column<"task_type">() == service::message::edge::kIoTaskType && Task::column<"status">() != std::string_view("succeeded") && Task::column<"status">() != std::string_view("failed")))
         .and_where(ruvia::pg_column<Task, "request">().json_text_equals("channel", result.node_io_channel()))
         .and_where(Task::column<"result">().to_expr() != ruvia::db_expr::value(json).cast(ruvia::db_data_type::jsonb));
-    (void)co_await update.execute();
+    if ((co_await update.execute()).affected_rows() != 0) {
+        common::changed(context, message::live::topic::kEdgeIo, nodeId);
+    }
 }
 
 ruvia::task<std::optional<message::ParsedDeviceMessage>> TaskResultProjection::saveCommandResult(ruvia::upgraded_context& context, const gateway::ConnectionIdentity& identity, const DeviceProfile& device, std::int64_t receivedAtMs, const pb::CommandResult& result, std::string_view readbackIdBytes) {
@@ -532,7 +556,10 @@ ruvia::task<std::optional<message::ParsedDeviceMessage>> TaskResultProjection::s
     };
     // 状态与事件提交后才能返回网关继续处理回读样本和 ACK。失败由设备按原标识重投。
     const auto& port = service::common::requirePort<service::common::CommandDispatchPort>(context, "Command dispatch port is not registered");
-    co_await port.project(ruvia::db(context), context.worker_state<service::common::UuidV7State>(), { &receipt, 1 });
+    const auto ids = co_await port.project(ruvia::db(context), context.worker_state<service::common::UuidV7State>(), { &receipt, 1 });
+    if (!ids.empty()) {
+        common::changed(context, message::live::topic::kCommand, ids);
+    }
     co_return sample;
 }
 

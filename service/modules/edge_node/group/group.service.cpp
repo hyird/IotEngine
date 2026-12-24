@@ -9,6 +9,7 @@
 #include <ruvia/db_repository.h>
 
 #include "service/common/http/http.h"
+#include "service/common/live/change.port.h"
 #include "service/common/types/uuid.h"
 #include "service/infra/worker/uuid_v7.h"
 #include "service/modules/edge_node/access/access.service.h"
@@ -103,6 +104,7 @@ ruvia::task<void> EdgeGroupService::createGroup(service::middleware::RequestCont
     queryValues.row({ ruvia::db_expr::value(groupId).cast(Type::uuid), ruvia::db_expr::value(name), entities::EdgeNodeGroupEntity::column<"parent_id">().set_null_if_empty(parentId).value_, ruvia::db_expr::value(status).cast({ .custom_name_ = "status_enum" }), ruvia::db_expr::value(sortOrder).cast(Type::integer), entities::EdgeNodeGroupEntity::column<"remark">().set_null_if_empty(remark).value_, ruvia::db_expr::value(c.userId).cast(Type::uuid) });
     queryBuilder.insert_from(queryColumns, queryValues.query());
     (void)co_await queryBuilder.execute();
+    common::changed(c, message::live::topic::kEdgeGroup, groupId);
 }
 
 ruvia::task<void> EdgeGroupService::updateGroup(service::middleware::RequestContext& c, std::string_view id, const EdgeGroupBody& body) {
@@ -130,7 +132,9 @@ ruvia::task<void> EdgeGroupService::updateGroup(service::middleware::RequestCont
         : std::string{};
     auto queryBuilder = db(c).repository<entities::EdgeNodeGroupEntity>().update_builder();
     queryBuilder.set(entities::EdgeNodeGroupEntity::column<"name">().set(name)).set(entities::EdgeNodeGroupEntity::column<"parent_id">().set_null_if_empty(parentId)).set(entities::EdgeNodeGroupEntity::column<"status">().set(status)).set(entities::EdgeNodeGroupEntity::column<"sort_order">().set(sortOrder)).set(entities::EdgeNodeGroupEntity::column<"remark">().set_null_if_empty(remark)).set(entities::EdgeNodeGroupEntity::column<"updated_at">().set_now()).where(entities::EdgeNodeGroupEntity::column<"id">() == id).and_where(entities::EdgeNodeGroupEntity::column<"deleted_at">().is_null());
-    (void)co_await queryBuilder.execute();
+    if ((co_await queryBuilder.execute()).affected_rows() != 0) {
+        common::changed(c, message::live::topic::kEdgeGroup, id);
+    }
 }
 
 ruvia::task<void> EdgeGroupService::removeGroup(service::middleware::RequestContext& c, std::string_view id) {
@@ -158,6 +162,7 @@ ruvia::task<void> EdgeGroupService::removeGroup(service::middleware::RequestCont
     if (removed.affected_rows() == 0) {
         service::common::fail(17004, "请先移除子分组和边缘节点", 409);
     }
+    common::changed(c, message::live::topic::kEdgeGroup, id);
 }
 
 ruvia::task<void> EdgeGroupService::setNodeGroup(service::middleware::RequestContext& c, std::string_view id, const NodeGroupBody& body) {
@@ -179,6 +184,7 @@ ruvia::task<void> EdgeGroupService::setNodeGroup(service::middleware::RequestCon
     if ((co_await updateBuilder.execute()).affected_rows() == 0) {
         service::common::fail(17001, "边缘节点不存在", 404);
     }
+    common::changed(c, message::live::topic::kEdge, id);
 }
 
 } // namespace service::edge_node

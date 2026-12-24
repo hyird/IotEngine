@@ -27,29 +27,41 @@ bool retryable(const ruvia::db_error& error) {
 } // namespace
 
 void GbProjectionRuntime::start(const infra::WorkerLaunch& launch) {
-    tasks_.start(launch, [](ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop, std::size_t) {
+    tasks_.start(launch, [this](ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop, std::size_t) {
         return consume(context, ready, stop);
     });
 }
 
+ruvia::task<bool> GbProjectionRuntime::submit(ProjectionEvent& event, ruvia::stop_token stop) {
+    if (!wake_ || pending_) {
+        throw std::logic_error("GB28181 projector unavailable or already busy");
+    }
+    auto [reply, receiver] = infra::makeWorkerCompletion<bool>(ruvia::worker_ref::current());
+    pending_.emplace(std::move(event), stop, std::move(reply));
+    wake_->notify();
+    auto result = co_await receiver.wait({ .stop_token_ = stop });
+    co_return result.has_value() && std::move(result).take_value();
+}
+
 ruvia::task<void> GbProjectionRuntime::consume(ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop) {
     auto& directory = *context.worker_state<std::shared_ptr<Directory>>();
-    co_await DeviceProjector::resetOnline(context);
-    auto& inbox = directory.projections;
-    inbox.open(context.worker());
+    wake_.emplace(context.worker());
 
-    struct CloseInbox {
-        Inbox<ProjectionEvent, bool>& inbox;
+    struct Close {
+        GbProjectionRuntime& runtime;
 
-        ~CloseInbox() { inbox.close(); }
-    } close{ inbox };
+        ~Close() {
+            runtime.wake_.reset();
+            runtime.pending_.reset();
+        }
+    } close{ *this };
 
     ready.markReady();
-    while (auto item = co_await inbox.next(stop)) {
+    while (co_await wake_->wait({ .stop_token_ = stop }) == ruvia::wait_status::value) {
         bool persisted = false;
-        while (!stop.stop_requested() && !item->reply.expired()) {
+        while (!stop.stop_requested() && !pending_->cancelled.stop_requested()) {
             try {
-                persisted = co_await DeviceProjector::apply(context, directory, item->payload);
+                persisted = co_await DeviceProjector::apply(context, directory, pending_->event);
                 break;
             } catch (const ruvia::db_error& error) {
                 LOG_WARN << "[GB28181] projection failed: " << error.what();
@@ -63,12 +75,14 @@ ruvia::task<void> GbProjectionRuntime::consume(ruvia::web_worker_context& contex
             // Retry the idempotent write in place, never the SIP/SDK action.
             (void)co_await ruvia::sleep_for(context.worker(), std::chrono::milliseconds(250), stop);
         }
-        item->settle(persisted);
+        auto reply = std::move(pending_->reply);
+        pending_.reset();
+        (void)reply.complete(persisted);
     }
 }
 
-CollectorRuntime::CollectorRuntime(ruvia::event_loop_ref loop, common::UuidV7State& uuidState, Config config, std::size_t index, std::shared_ptr<Directory> directory)
-    : uuidState_(uuidState), config_(std::move(config)), loop_(std::move(loop)), worker_(loop_.worker()), index_(index), directory_(std::move(directory)),
+CollectorRuntime::CollectorRuntime(ruvia::event_loop_ref loop, common::UuidV7State& uuidState, Config config, std::size_t index, std::shared_ptr<Directory> directory, GbProjectionRuntime& projector)
+    : uuidState_(uuidState), config_(std::move(config)), loop_(std::move(loop)), worker_(loop_.worker()), index_(index), directory_(std::move(directory)), projector_(projector),
       scope_(worker_), projectionScope_(worker_),
       devices_([this](const device::Device& device, device::DeviceChange change) {
           enqueueDeviceProjection(device, change);
@@ -248,8 +262,7 @@ ruvia::task<bool> CollectorRuntime::waitForProjection(std::uint64_t after) {
 }
 
 ruvia::task<void> CollectorRuntime::drainProjection(ruvia::lane_lease lease) {
-    // At most one snapshot per Collector is in the Service inbox. Later
-    // changes may coalesce locally, but cannot pass an uncommitted write.
+    // Later changes may coalesce locally, but cannot pass an uncommitted write.
     for (auto draining = std::move(lease); !projectionQueue_.empty() && !projectionScope_.stop_requested();) {
         auto event = projectionQueue_.pop();
         if (const auto* barrier = std::get_if<ProjectionBarrier>(&event)) {
@@ -259,7 +272,7 @@ ruvia::task<void> CollectorRuntime::drainProjection(ruvia::lane_lease lease) {
             const auto sequences = device ? device->sequences : std::get<StreamProjection>(event).sequences;
             bool persisted = false;
             try {
-                persisted = co_await directory_->projections.submit(event, { .stop_token_ = projectionScope_.token() });
+                persisted = co_await projector_.submit(event, projectionScope_.token());
             } catch (const std::exception& error) {
                 LOG_WARN << "[GB28181] projection not confirmed: " << error.what();
             }

@@ -13,6 +13,7 @@
 #include <ruvia/db_repository.h>
 
 #include "service/common/http/http.h"
+#include "service/common/live/change.port.h"
 #include "service/modules/alert/alert.entity.h"
 #include "service/modules/alert/alert.error.h"
 #include "service/modules/alert/alert.tables.entity.h"
@@ -92,10 +93,13 @@ ruvia::task<bool> acknowledgeActive(service::middleware::RequestContext& c, cons
         .set(Record::column<"acknowledged_by">().set(ruvia::db_expr::value(c.userId).cast(Type::uuid)))
         .set(Record::column<"updated_at">().set_now())
         .and_where(matches)
-        .and_where(Record::column<"status">().to_expr() == "active");
-    if ((co_await update.execute()).affected_rows() == 0) {
+        .and_where(Record::column<"status">().to_expr() == "active")
+        .returning({ { "id", Record::column<"id">().to_expr().cast(Type::text) } });
+    const auto ids = co_await update.get_scalars<std::string>();
+    if (ids.empty()) {
         co_return false;
     }
+    common::changed(c, message::live::topic::kAlert, message::live::joinIds(ids));
     co_return true;
 }
 

@@ -14,6 +14,8 @@ const platform = '00000000-0000-7000-8000-000000000001';
 const admin = ADMIN_USER_ID;
 const uuid = () => crypto.randomUUID();
 const bytes = (id: string) => Buffer.from(id.replaceAll('-', ''), 'hex');
+const token = await issueAccessToken(db, admin);
+const syncPeer = uuid();
 function integer(input: number | bigint) {
     let value = BigInt(input);
     const result: number[] = [];
@@ -243,6 +245,17 @@ async function reconnect(
     }
 }
 
+// 用独立节点的真实同步提交带动待办投递，不覆盖被测节点的队列、版本或投递代次。
+async function syncNode(node: string) {
+    const response = await fetch(`${apiBase}/v1/edge-nodes/${node}/sync`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(15000),
+    });
+    assert.equal(response.status, 200);
+    assert.equal((await response.json()).code, 0);
+}
+
 async function recoverCommittedSnapshot() {
     const node = uuid();
     const other = uuid();
@@ -254,6 +267,7 @@ async function recoverCommittedSnapshot() {
         !!(await db`SELECT published_at FROM outbox_event WHERE id=${event}`)[0]?.published_at;
     const retry = async () => {
         await db`UPDATE outbox_event SET published_at=NULL,available_at=now() WHERE id=${event}`;
+        await syncNode(syncPeer);
         await until(published, 'recovered edge snapshot not acknowledged');
     };
     try {
@@ -271,6 +285,7 @@ async function recoverCommittedSnapshot() {
             await tx`INSERT INTO outbox_event(id,event_type,aggregate_type,aggregate_id,action,schema_version,payload)
                 VALUES(${event},'edge.snapshot','edge_node',${node},'sync',1,${{ actorId: admin }}::jsonb)`;
         });
+        await syncNode(syncPeer);
         await until(
             async () =>
                 (
@@ -315,7 +330,6 @@ async function recoverCommittedSnapshot() {
         // Exercise a real business transaction as well. The synchronous error
         // must leave the deletion committed and its new revision recoverable.
         await redis.send('SET', [queue, 'blocked']);
-        const token = await issueAccessToken(db, admin);
         const remove = () =>
             fetch(`${apiBase}/v1/edge-nodes/${node}/dtu/${channel}`, {
                 method: 'DELETE',
@@ -362,7 +376,20 @@ async function repairSnapshots(legacy: bigint) {
         device = uuid();
     const deviceStatusKey = `iot:runtime:edge:${node}:device:${device}`;
     let connection: Awaited<ReturnType<typeof openNode>> | undefined;
-    let marker = 100;
+    const links = await watchTopic(redisUrl, 'link');
+    // 模拟设备写入已提交但未生成快照。节点改名会刷新关联链路，不会代替心跳生成版本。
+    async function changeWithoutSnapshot(name: string) {
+        await db`UPDATE device SET name=${name} WHERE id=${device}`;
+        const response = await fetch(`${apiBase}/v1/edge-nodes/${node}/name`, {
+            method: 'PUT',
+            headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name }),
+            signal: AbortSignal.timeout(15000),
+        });
+        assert.equal(response.status, 200);
+        assert.equal((await response.json()).code, 0);
+        await links.changed();
+    }
     async function connect(applied: bigint) {
         connection?.close();
         const current = await openNode(
@@ -406,16 +433,7 @@ async function repairSnapshots(legacy: bigint) {
                 'device status marker was not projected'
             );
         }
-        // 直接改库的变更经异步通知到达会话，此前的心跳仍按旧内容比较。
-        async function heartbeatUntilConfigured(revision: bigint, message: string) {
-            const deadline = Date.now() + 15000;
-            while (commits.length === 0) {
-                assert(Date.now() < deadline, message);
-                await heartbeat(revision, ++marker);
-                await Bun.sleep(100);
-            }
-        }
-        return { send, commits, heartbeat, heartbeatUntilConfigured, projectThrough };
+        return { send, commits, heartbeat, projectThrough };
     }
     async function applied(revision: bigint) {
         await until(
@@ -511,6 +529,7 @@ async function repairSnapshots(legacy: bigint) {
         assert(initial > empty.revision, 'first device replaced an empty revision in place');
         assert.notDeepEqual(original.digest, empty.digest);
         await db`UPDATE outbox_event SET available_at=now() WHERE id=${writer}`;
+        await syncNode(syncPeer);
         await until(
             async () =>
                 !!(await db`SELECT published_at FROM outbox_event WHERE id=${writer}`)[0]
@@ -553,13 +572,13 @@ async function repairSnapshots(legacy: bigint) {
         const live = await connect(initial);
         await live.heartbeat(initial, 1);
         assert.deepEqual(live.commits, [], 'a current snapshot was replayed');
-        // Simulate a committed writer change whose configuration notification was missed.
-        await db`UPDATE device SET name=${`reconfigured ${device}`} WHERE id=${device}`;
+        await changeWithoutSnapshot(`reconfigured ${device}`);
         await applied(initial);
-
-        await live.heartbeatUntilConfigured(
-            initial,
-            'heartbeat did not repair the stale applied snapshot'
+        await live.heartbeat(initial, 2);
+        await until(
+            () => live.commits.length > 0,
+            'heartbeat did not repair the stale applied snapshot',
+            15000
         );
         const repaired = live.commits[0];
         assert(repaired.revision > initial, 'stale revision was replayed rather than replaced');
@@ -612,8 +631,9 @@ async function repairSnapshots(legacy: bigint) {
         await current.heartbeat(repaired.revision, 3);
         assert.deepEqual(current.commits, [], 'the repaired snapshot was replayed');
 
-        await db`UPDATE device SET name=${`rejected ${device}`} WHERE id=${device}`;
-        await current.heartbeatUntilConfigured(repaired.revision, 'updated snapshot not sent');
+        await changeWithoutSnapshot(`rejected ${device}`);
+        await current.heartbeat(repaired.revision, 4);
+        await until(() => current.commits.length > 0, 'updated snapshot not sent', 15000);
         const rejected = current.commits[0];
         assert(rejected.revision > repaired.revision);
         current.send(
@@ -643,10 +663,12 @@ async function repairSnapshots(legacy: bigint) {
             'an unchanged rejection was superseded'
         );
 
-        await db`UPDATE device SET name=${`recovered ${device}`} WHERE id=${device}`;
-        await retry.heartbeatUntilConfigured(
-            repaired.revision,
-            'a changed configuration did not supersede a rejected snapshot'
+        await changeWithoutSnapshot(`recovered ${device}`);
+        await retry.heartbeat(repaired.revision, 6);
+        await until(
+            () => retry.commits.length > 0,
+            'a changed configuration did not supersede a rejected snapshot',
+            15000
         );
         const recovered = retry.commits[0];
         assert(
@@ -683,6 +705,7 @@ async function repairSnapshots(legacy: bigint) {
         );
     } finally {
         connection?.close();
+        await links.close();
         await redis.send('DEL', [
             `iot:edge:config:${node}`,
             `iot:edge:config-revision:${node}`,
@@ -702,7 +725,6 @@ async function repairSnapshots(legacy: bigint) {
 async function recoverCapability() {
     const node = uuid(),
         serial = imei();
-    const event = uuid();
     const queue = `iot:edge:config:${node}`;
     const version = `iot:edge:config-revision:${node}`;
     const delivered = `iot:edge:config-delivery:${node}`;
@@ -733,13 +755,14 @@ async function recoverCapability() {
         ]) as Promise<string[]>;
     const published = async (id: string) =>
         !!(await db`SELECT published_at FROM outbox_event WHERE id=${id}`)[0]?.published_at;
-    const requests = () => db`SELECT id,attempts,last_error,published_at FROM outbox_event
-        WHERE event_type='edge.snapshot' AND aggregate_id=${node} AND id<>${event}`;
     try {
         await db`INSERT INTO edge_node(id,platform_id,imei,enrollment_status,capability)
             VALUES(${node},${platform},${serial},'approved','{"deviceConfig":true}'::jsonb)`;
-        await db`INSERT INTO outbox_event(id,event_type,aggregate_type,aggregate_id,action,schema_version,payload)
-            VALUES(${event},'edge.snapshot','edge_node',${node},'sync',1,${{ actorId: admin }}::jsonb)`;
+        await syncNode(node);
+        const event = await redis.get(delivered);
+        assert(event);
+        const requests = () => db`SELECT id,attempts,last_error,published_at FROM outbox_event
+            WHERE event_type='edge.snapshot' AND aggregate_id=${node} AND id<>${event}`;
         await until(() => published(event), 'empty snapshot not published');
         const original = await frames();
         assert.equal(original.length, 2);
@@ -776,6 +799,7 @@ async function recoverCapability() {
         assert(latest && latest !== first && latest !== event);
         assert.equal((await requests()).length, 2);
         await db`UPDATE outbox_event SET published_at=NULL,available_at=now() WHERE id=${first}`;
+        await syncNode(syncPeer);
         await until(() => published(first), 'old request was not retired');
         await second.flush();
         assert.equal(await redis.send('GET', [delivered]), latest);
@@ -1019,6 +1043,8 @@ try {
     await reconnect(revision, revision, false);
     await reconnect(revision + 1n, revision, false);
     await reconnect(0n, revision, false, false);
+    await db`INSERT INTO edge_node(id,platform_id,imei,enrollment_status,capability)
+        VALUES(${syncPeer},${platform},${imei()},'approved','{"deviceConfig":true}'::jsonb)`;
     await recoverCommittedSnapshot();
     await repairSnapshots(revision);
     await recoverCapability();
@@ -1027,6 +1053,14 @@ try {
         'PASS configuration receipts, heartbeat fallback and epoch repair for applied and rejected snapshots'
     );
 } finally {
+    await db`DELETE FROM outbox_event WHERE aggregate_id=${syncPeer} AND event_type='edge.snapshot'`;
+    await db`DELETE FROM edge_node WHERE id=${syncPeer}`;
+    await redis.send('DEL', [
+        `iot:edge:config:${syncPeer}`,
+        `iot:edge:config-revision:${syncPeer}`,
+        `iot:edge:config-delivery:${syncPeer}`,
+        `iot:edge:config-generation:${syncPeer}`,
+    ]);
     await db.close();
     redis.close();
 }

@@ -23,7 +23,7 @@ class OperationsService final {
         try {
             const auto rows = co_await ruvia::db(context).query("SELECT 1");
             co_await ruvia::redis(context).ping();
-            ready = !rows.empty() && diagnostics.count != 0;
+            ready = !rows.empty();
         } catch (const std::exception&) {
             // 依赖不可用仍返回各 Worker 的诊断明细，HTTP 状态为 503。
             ready = false;
@@ -31,22 +31,20 @@ class OperationsService final {
 
         bool degraded = false;
         OperationsReadiness result;
+        auto& components = result.ensure<"components">();
+        auto& alerts = result.ensure<"alerts">();
         auto& workers = result.ensure<"workers">();
-        workers.reserve(diagnostics.count);
-        for (std::size_t index = 0; index < diagnostics.count; ++index) {
-            auto health = diagnostics.health(index);
+        diagnostics.health(workers);
+        ready = ready && !workers.empty();
+        for (const auto& [index, health] : workers) {
             const auto status = health.get<"status">().view();
             ready = ready && status != "not_ready";
             degraded = degraded || status == "degraded";
-            // 顶层沿用首个有效 Worker 的明细，状态则覆盖全部 Worker。
-            if (!result.has_value<"components">() && health.has_value<"alerts">()) {
-                result.set<"components">(health.get<"components">().clone())
-                    .set<"alerts">(health.get<"alerts">()->clone());
+            merge(components, health.get<"components">());
+            if (const auto& issues = health.get<"alerts">()) {
+                merge(alerts, *issues);
             }
-            workers.insert_or_assign(std::to_string(index), std::move(health));
         }
-        (void)result.ensure<"components">();
-        (void)result.ensure<"alerts">();
         result.set<"status">(!ready ? "not_ready" : degraded ? "degraded"
                                                              : "ready");
         co_return result;
@@ -54,7 +52,31 @@ class OperationsService final {
 
     static std::string metrics(const ruvia::context& context) {
         const auto& diagnostics = context.worker_state<common::DiagnosticsPort>();
-        return diagnostics.count ? diagnostics.metrics() : "# TYPE iot_engine_ready gauge\niot_engine_ready 0\n";
+        return diagnostics.metrics();
+    }
+
+  private:
+    // 同名条目优先显示故障或活动告警，同等严重时保留最近一次变化。
+    static auto priority(const message::worker_metrics::ComponentHealth& component) {
+        const auto state = component.get<"state">().view();
+        const int severity = state == "failed" ? 3 : state == "stopped" ? 2
+            : state == "starting"                                       ? 1
+                                                                        : 0;
+        return std::pair{ severity, component.get<"changed_at_ms">() };
+    }
+
+    static auto priority(const message::worker_metrics::AlertHealth& alert) {
+        return std::pair{ alert.get<"active">(), alert.get<"changed_at_ms">() };
+    }
+
+    template <class Entry>
+    static void merge(ruvia::model_map<Entry>& summary, const ruvia::model_map<Entry>& entries) {
+        for (const auto& [name, entry] : entries) {
+            const auto* current = summary.find(name.view());
+            if (!current || priority(entry) > priority(*current)) {
+                summary.insert_or_assign(name.view(), entry.clone());
+            }
+        }
     }
 };
 

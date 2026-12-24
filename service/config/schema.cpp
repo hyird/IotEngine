@@ -27,6 +27,7 @@
 #include "service/config/migrations/0006_local_delivery.h"
 #include "service/config/migrations/0007_local_commands.h"
 #include "service/config/migrations/0008_local_gb.h"
+#include "service/config/migrations/0009_local_changes.h"
 
 namespace service::config {
 
@@ -70,7 +71,8 @@ const std::vector<ruvia::db_migration> kSchemaMigrations{
     ruvia::db_migration({ .id_ = "0005_local_reports", .sql_ = std::string(migrations::kLocalReports) }),
     ruvia::db_migration({ .id_ = "0006_local_delivery", .sql_ = std::string(migrations::kLocalDelivery) }),
     ruvia::db_migration({ .id_ = "0007_local_commands", .sql_ = std::string(migrations::kLocalCommands) }),
-    ruvia::db_migration({ .id_ = "0008_local_gb", .sql_ = std::string(migrations::kLocalGb) })
+    ruvia::db_migration({ .id_ = "0008_local_gb", .sql_ = std::string(migrations::kLocalGb) }),
+    ruvia::db_migration({ .id_ = "0009_local_changes", .sql_ = std::string(migrations::kLocalChanges) })
 };
 
 } // namespace service::config

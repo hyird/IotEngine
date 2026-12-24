@@ -15,6 +15,7 @@
 #include "service/common/edge/edge.message.h"
 #include "service/common/edge/snapshot.port.h"
 #include "service/common/http/http.h"
+#include "service/common/live/change.port.h"
 #include "service/common/messaging/envelope.h"
 #include "service/features/configuration/configuration.processor.h"
 #include "service/features/edge/config_snapshot/config_snapshot.protocol.h"
@@ -87,6 +88,9 @@ ruvia::task<std::uint64_t> ConfigSnapshotPublisher::queueSnapshot(Context& c, st
         return prepare(c, transaction, eventId, delivery);
     },
                                   snapshotTransaction());
+    if (delivery.revisionChanged) {
+        common::changed(c, message::live::topic::kEdge, delivery.nodeId);
+    }
     if (!delivery.published) {
         co_await deliver(c, eventId, delivery);
     }
@@ -121,7 +125,11 @@ ruvia::task<bool> ConfigSnapshotPublisher::recover(ruvia::upgraded_context& c, s
         },
         snapshotTransaction()
     );
+    if (delivery.revisionChanged) {
+        common::changed(c, message::live::topic::kEdge, delivery.nodeId);
+    }
     if (!eventId.empty()) {
+        common::outboxReady(c);
         co_await deliver(c, eventId, delivery);
     }
     co_return true;
@@ -153,6 +161,7 @@ ruvia::task<std::string> ConfigSnapshotPublisher::prepareRecovery(ruvia::upgrade
             .and_where(Revision::column<"revision">() == static_cast<std::int64_t>(delivery.revision))
             .returning({ Revision::column<"delivery_generation">().select() });
         delivery.generation = (co_await pending.get_scalar<std::int64_t>()).value();
+        delivery.revisionChanged = true;
         delivery.snapshot = co_await loadSnapshotByRevision(transaction, delivery.nodeId, delivery.revision);
     } else {
         co_await createRevision(c, transaction, delivery, std::move(configuration), std::nullopt);
@@ -212,6 +221,7 @@ ruvia::task<void> ConfigSnapshotPublisher::lockNode(ruvia::db_transaction& trans
 template <typename Context>
 ruvia::task<void> ConfigSnapshotPublisher::createRevision(Context& c, ruvia::db_transaction& transaction, Delivery& delivery, NodeConfiguration configuration, std::optional<std::string_view> actorId) {
     delivery.revision = (co_await config::detail::nextRevisionQuery(transaction, delivery.nodeId).template get_scalar<std::uint64_t>()).value();
+    delivery.revisionChanged = true;
     if (!configuration.rejection.empty()) {
         (void)co_await config::detail::configStateQuery(transaction, delivery.nodeId, "rejected", configuration.rejection).execute();
         delivery.errorCode = 17012;

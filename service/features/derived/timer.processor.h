@@ -12,18 +12,19 @@
 #include <vector>
 
 #include <ruvia/db_executor.h>
+#include <ruvia/entity_storage.h>
 #include <ruvia/task.h>
 
 #include "service/features/derived/derived.entity.h"
 
 namespace service::derived {
 
-// 归属 Worker 的派生到期表，每台设备至多一个截止时间。
+// 启动时只读取截止时间，设备状态到期时才读取。
+ruvia::task<ruvia::entity_rows<persistence::PendingDeadline>> loadDeadlines(ruvia::db_executor database);
+
+// 归属 Worker 的派生窗口和离线规则共用，每台设备至多一个截止时间。
 class Deadlines final {
   public:
-    // 进程启动时装载本 Worker 归属设备的截止时间，设备状态到期时才读取。
-    ruvia::task<void> recover(ruvia::db_executor database, std::function<bool(std::string_view)> owns);
-
     void schedule(const std::string& deviceId, std::optional<std::int64_t> due);
     [[nodiscard]] std::optional<std::int64_t> next() const;
     // 摘下已到期的设备。未能处理的由调用方重新 schedule。

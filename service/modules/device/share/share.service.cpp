@@ -20,6 +20,7 @@
 #include "service/common/database/advisory_lock.h"
 #include "service/common/database/expression.h"
 #include "service/common/http/http.h"
+#include "service/common/live/change.port.h"
 #include "service/common/types/uuid.h"
 #include "service/modules/device/device.entity.h"
 #include "service/modules/device_access/device_access.service.h"
@@ -134,7 +135,7 @@ ruvia::task<void> validateShareTargets(ruvia::db_transaction& transaction, const
     }
 }
 
-ruvia::task<void> replaceResourceShares(
+ruvia::task<bool> replaceResourceShares(
     ruvia::db_transaction& transaction,
     service::common::UuidV7State& uuidState,
     std::string_view resourceType,
@@ -143,11 +144,12 @@ ruvia::task<void> replaceResourceShares(
     std::string_view auditAction,
     const std::vector<auth::ResourceAcl::Share>& shares
 ) {
-    co_await auth::ResourceAcl::replaceShares(transaction, uuidState, resourceType, resourceId, actorUserId, shares);
+    const bool changed = co_await auth::ResourceAcl::replaceShares(transaction, uuidState, resourceType, resourceId, actorUserId, shares);
     ShareAuditDetails audit{};
     audit.set<"share_count">(shares.size());
     const auto details = ruvia::to_json(audit);
     co_await service::audit::recordSuccess(transaction, uuidState, actorUserId, auditAction, resourceType, resourceId, details);
+    co_return changed;
 }
 
 } // namespace
@@ -195,7 +197,7 @@ ruvia::task<void> DeviceShareService::replace(service::middleware::RequestContex
     co_await DeviceAccessService::require(c, deviceId, DeviceAccessLevel::owner);
     auto shares = normalizeShares(body);
 
-    co_await db(c).in_transaction([&c, deviceId, &shares](ruvia::db_transaction& transaction) -> ruvia::task<void> {
+    const bool changed = co_await db(c).in_transaction([&c, deviceId, &shares](ruvia::db_transaction& transaction) -> ruvia::task<bool> {
         co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kAcquisitionConfiguration);
         auto deviceQueryBuilder = transaction.repository<entities::DeviceEntity>().query_builder();
         deviceQueryBuilder.select({ { "created_by", sql::text(ruvia::db_expr::column(entities::DeviceEntity::column_name<"created_by">())) } }).where((ruvia::db_expr::column(entities::DeviceEntity::column_name<"id">()) == sql::uuid(deviceId)) && ruvia::db_expr::column(entities::DeviceEntity::column_name<"deleted_at">()).is_null()).lock({ .mode_ = ruvia::db_row_lock::update });
@@ -204,7 +206,7 @@ ruvia::task<void> DeviceShareService::replace(service::middleware::RequestContex
             service::common::fail(18001, "设备不存在", 404);
         }
         co_await validateShareTargets(transaction, shares, *ownerId);
-        co_await replaceResourceShares(
+        co_return co_await replaceResourceShares(
             transaction,
             c.worker_state<service::common::UuidV7State>(),
             "device",
@@ -214,6 +216,9 @@ ruvia::task<void> DeviceShareService::replace(service::middleware::RequestContex
             shares
         );
     });
+    if (changed) {
+        common::changed(c, message::live::topic::kAuth);
+    }
 }
 
 ruvia::task<ruvia::model_boxed_array<DeviceShareItemDto>> DeviceShareService::listGroup(service::middleware::RequestContext& c, std::string_view groupId) {
@@ -238,7 +243,7 @@ ruvia::task<ruvia::model_boxed_array<DeviceShareTargetDto>> DeviceShareService::
 ruvia::task<void> DeviceShareService::replaceGroup(service::middleware::RequestContext& c, std::string_view groupId, const ReplaceDeviceSharesBody& body) {
     co_await DeviceAccessService::requireGroupOwner(c, groupId);
     auto shares = normalizeShares(body);
-    co_await db(c).in_transaction([&c, groupId, &shares](ruvia::db_transaction& transaction) -> ruvia::task<void> {
+    const bool changed = co_await db(c).in_transaction([&c, groupId, &shares](ruvia::db_transaction& transaction) -> ruvia::task<bool> {
         co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kAcquisitionConfiguration);
         auto groupQueryBuilder = transaction.repository<entities::DeviceGroupEntity>().query_builder();
         groupQueryBuilder.select({ { "created_by", sql::text(ruvia::db_expr::column(entities::DeviceGroupEntity::column_name<"created_by">())) } }).where((ruvia::db_expr::column(entities::DeviceGroupEntity::column_name<"id">()) == sql::uuid(groupId)) && ruvia::db_expr::column(entities::DeviceGroupEntity::column_name<"deleted_at">()).is_null()).lock({ .mode_ = ruvia::db_row_lock::update });
@@ -247,7 +252,7 @@ ruvia::task<void> DeviceShareService::replaceGroup(service::middleware::RequestC
             service::common::fail(18007, "设备分组不存在", 404);
         }
         co_await validateShareTargets(transaction, shares, *ownerId);
-        co_await replaceResourceShares(
+        co_return co_await replaceResourceShares(
             transaction,
             c.worker_state<service::common::UuidV7State>(),
             "device_group",
@@ -257,6 +262,9 @@ ruvia::task<void> DeviceShareService::replaceGroup(service::middleware::RequestC
             shares
         );
     });
+    if (changed) {
+        common::changed(c, message::live::topic::kAuth);
+    }
 }
 
 } // namespace service::device

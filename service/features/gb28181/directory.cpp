@@ -82,24 +82,28 @@ bool Directory::current(const ProjectionEvent& event) const {
         (!projection.stream.online || (it->second.open && live(it->second.binding)));
 }
 
-void Directory::committed(const ProjectionEvent& event) {
+bool Directory::committed(const ProjectionEvent& event) {
     const std::lock_guard lock(mutex_);
     if (const auto* device = std::get_if<DeviceProjection>(&event)) {
         const auto it = devices_.find(device->device.id);
-        if (it != devices_.end() && it->second.owner == device->owner) {
-            if (device->device.online) {
-                it->second.ready = true;
-            } else {
-                devices_.erase(it);
-            }
+        if (it == devices_.end() || it->second.owner != device->owner) {
+            return false;
         }
-        return;
+        if (device->device.online) {
+            it->second.ready = true;
+        } else {
+            devices_.erase(it);
+        }
+        return true;
     }
     const auto& projection = std::get<StreamProjection>(event);
     const auto& stream = projection.stream;
     const auto it = streams_.find(stream.stream);
-    if (stream.online || it == streams_.end() || it->second.binding.owner != projection.owner) {
-        return;
+    if (it == streams_.end() || it->second.binding.owner != projection.owner) {
+        return false;
+    }
+    if (stream.online) {
+        return it->second.open && live(it->second.binding);
     }
     auto& schemas = it->second.schemas;
     const auto schema = schemas.find(media::StreamStatus::identity(stream.app, stream.stream, stream.schema));
@@ -109,6 +113,7 @@ void Directory::committed(const ProjectionEvent& event) {
     if (!it->second.open && schemas.empty()) {
         streams_.erase(it);
     }
+    return true;
 }
 
 bool Directory::live(const Binding& binding) const {

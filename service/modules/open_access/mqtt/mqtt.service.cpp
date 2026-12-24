@@ -12,6 +12,7 @@
 
 #include "service/common/database/expression.h"
 #include "service/common/http/http.h"
+#include "service/common/live/change.port.h"
 #include "service/common/security/secret_key.h"
 #include "service/common/types/uuid.h"
 #include "service/infra/worker/uuid_v7.h"
@@ -124,6 +125,7 @@ ruvia::task<void> MqttService::save(service::middleware::RequestContext& c, std:
         insert.insert_from(columns, values.query());
         (void)co_await insert.execute();
     }
+    common::changed(c, message::live::topic::kDeliveryTarget);
 }
 
 ruvia::task<void> MqttService::remove(service::middleware::RequestContext& c, std::string_view id) {

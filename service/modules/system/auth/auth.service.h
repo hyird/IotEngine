@@ -285,7 +285,7 @@ class ResourceAcl final {
 
     static ruvia::db_query shareTargets(const ruvia::db_query& owner);
     static ruvia::db_query shares(std::string_view resourceType);
-    static ruvia::task<void> replaceShares(ruvia::db_transaction& tx, service::common::UuidV7State& uuidState, std::string_view resourceType, std::string_view resourceId, std::string_view actorUserId, const std::vector<Share>& shares);
+    static ruvia::task<bool> replaceShares(ruvia::db_transaction& tx, service::common::UuidV7State& uuidState, std::string_view resourceType, std::string_view resourceId, std::string_view actorUserId, const std::vector<Share>& shares);
 
     [[nodiscard]] static ruvia::db_query accessibleIdsQuery(
         const AclActor& actor,

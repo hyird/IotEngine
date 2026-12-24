@@ -1,7 +1,7 @@
 #pragma once
 
 #include <chrono>
-#include <cstdint>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -9,12 +9,12 @@
 #include <ruvia/stop_token.h>
 #include <ruvia/task.h>
 
-#include "service/common/messaging/redis_scope.h"
 #include "service/common/vpn/vpn.message.h"
 #include "service/common/vpn/vpn.port.h"
 #include "service/features/vpn/edge_config/edge_config.processor.h"
 #include "service/features/vpn/wireguard/wireguard.config.h"
 #include "service/features/vpn/wireguard/wireguard.types.h"
+#include "service/infra/worker/work_signal.h"
 
 namespace ruvia {
 class context;
@@ -23,20 +23,13 @@ class web_worker_context;
 
 namespace service::vpn {
 
-// Hub business operations are independent of the worker task driving deadlines.
+// 每个调用使用触发方的连接池和循环。只在修改同一个内核接口时串行。
 class VpnHubProcessor final {
   public:
-    VpnHubProcessor(wireguard::HubConfig fallback, std::string instanceId, service::message::RedisChannelScope channels, bool hubEnabled = true);
+    VpnHubProcessor(wireguard::HubConfig fallback, bool hubEnabled);
 
-    [[nodiscard]] std::string scheduleChannel() const;
-
-    ruvia::task<void> initialize(ruvia::web_worker_context& context);
-
-    ruvia::task<void> scheduleImmediate(ruvia::web_worker_context& context);
-
-    ruvia::task<std::optional<std::chrono::milliseconds>> nextDeadline(ruvia::web_worker_context& context);
-
-    ruvia::task<void> executeDue(ruvia::web_worker_context& context, ruvia::stop_token stop);
+    void request();
+    ruvia::task<void> maintain(ruvia::web_worker_context& context, ruvia::stop_token stop);
 
     ruvia::task<void> queueEdgeConfig(ruvia::context& context, std::string_view peerId, std::string_view actorId, ruvia::stop_token stop = {});
 
@@ -50,21 +43,22 @@ class VpnHubProcessor final {
     ruvia::task<void> notifyEdgeConfigResult(ruvia::web_worker_context& context, const service::message::vpn::EdgeConfigResult& request, ruvia::stop_token stop = {});
 
   private:
-    template <typename Context>
-    ruvia::task<void> updateSchedule(Context& context, std::string_view action, std::string_view owner = {}, std::optional<std::int64_t> desktop = std::nullopt, bool requireOwnership = false);
+    using Clock = std::chrono::steady_clock;
 
-    template <typename Context>
-    ruvia::task<std::string> claim(Context& context, bool dueOnly, ruvia::stop_token stop);
+    ruvia::task<bool> claim(const ruvia::worker_ref& worker, ruvia::stop_source& completion, bool background, ruvia::stop_token stop);
 
     ruvia::task<void> activateEdge(ruvia::web_worker_context& context, std::string_view nodeId, std::string_view publicKey, std::string_view sessionEpoch);
 
     template <typename Context>
-    ruvia::task<wireguard::RuntimeStatus> reconcile(Context& context, ruvia::stop_token stop, edge_config::Delivery delivery = {}, bool dueOnly = false);
+    ruvia::task<wireguard::RuntimeStatus> reconcile(Context& context, ruvia::stop_token stop, edge_config::Delivery delivery = {}, bool background = false);
 
     const wireguard::HubConfig fallback_;
-    const std::string instanceId_;
-    const service::message::RedisChannelScope channels_;
-    const bool hubEnabled_{ true };
+    const bool hubEnabled_;
+    infra::WorkSignal changes_{ true };
+    std::mutex mutex_;
+    ruvia::stop_source* active_{};
+    bool pending_{ true };
+    std::optional<Clock::time_point> deadline_;
 };
 
 [[nodiscard]] common::VpnControlPort controlPort();

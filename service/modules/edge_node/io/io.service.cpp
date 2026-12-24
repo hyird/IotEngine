@@ -19,6 +19,7 @@
 #include "service/common/database/expression.h"
 #include "service/common/edge/edge.message.h"
 #include "service/common/http/http.h"
+#include "service/common/live/change.port.h"
 #include "service/common/types/uuid.h"
 #include "service/modules/device/device.tables.entity.h"
 #include "service/modules/edge_node/access/access.service.h"
@@ -209,6 +210,7 @@ ruvia::task<TaskDto> IoService::controlIo(service::middleware::RequestContext& c
     if (!deadline) {
         co_return answer;
     }
+    common::changed(c, message::live::topic::kEdgeIo, nodeId);
     module_pb::CommandRequest command;
     std::uint8_t bytes[16]{};
     (void)service::common::uuidBytes(id, bytes);

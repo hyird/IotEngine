@@ -80,6 +80,7 @@ class Delivery final {
 class WriteDirectory final {
     friend class Buffer;
     using Retire = std::function<void(std::string)>;
+    using Review = std::function<void(const std::string&)>;
 
     struct Waiter {
         ruvia::worker_ref worker;
@@ -89,6 +90,7 @@ class WriteDirectory final {
     struct Entry {
         ruvia::worker_ref worker;
         std::weak_ptr<Retire> retire;
+        std::weak_ptr<Review> review;
         std::vector<Waiter> waiting;
     };
 
@@ -117,12 +119,14 @@ class Buffer final {
     ~Buffer() { close(); }
 
     // wake 借用至 close。关闭时拒绝排队样本；在途批次仍由提交方结算、释放。
-    void open(infra::WakeLatch& wake, std::shared_ptr<WriteDirectory> directory);
+    void open(infra::WakeLatch& wake, std::shared_ptr<WriteDirectory> directory, std::function<void(const std::string&)> review = {});
 
     void close() noexcept;
 
     // 普通上报只查本地集合。仅换连接的接入协程等待，两个 Worker 可同时排空，不相互等待。
     [[nodiscard]] bool claim(const std::string& device);
+    // 规则变化：无归属则就地接手，否则只通知当前归属方重算截止。
+    void review(const std::string& device);
     [[nodiscard]] ruvia::task<void> waitForTurn(const std::string& device, ruvia::stop_token stop);
     // 仅由消费协程在两批间调用。先清理本地状态，再放行新连接。
     void retireReady(const std::function<void(const std::string&)>& forget);
@@ -169,6 +173,7 @@ class Buffer final {
 
     std::shared_ptr<WriteDirectory> directory_;
     std::shared_ptr<WriteDirectory::Retire> retire_;
+    std::shared_ptr<WriteDirectory::Review> review_;
     std::unordered_set<std::string> owned_;
     std::deque<Retirement> retiring_;
     std::deque<Delivery> items_;

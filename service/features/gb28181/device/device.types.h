@@ -24,7 +24,7 @@ enum class DeviceChange {
     ChannelName,
 };
 
-// The device changes carried by one coalesced projection.  The Service applies
+// The device changes carried by one coalesced projection. The Worker applies
 // the union of the fields owned by these kinds from the latest snapshot, which
 // equals applying the individual changes of one session in order.
 class DeviceChangeSet final {

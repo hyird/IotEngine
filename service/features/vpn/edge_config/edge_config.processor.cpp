@@ -18,6 +18,7 @@
 
 #include "service/common/database/advisory_lock.h"
 #include "service/common/edge/edge.message.h"
+#include "service/common/live/change.port.h"
 #include "service/common/messaging/envelope.h"
 #include "service/common/types/uuid.h"
 #include "service/common/vpn/vpn.message.h"
@@ -49,7 +50,7 @@ ruvia::task<void> applyConfigResult(ruvia::web_worker_context& context, const se
     const auto lastError = applied ? std::string_view{} : result.get<"errorMessage">().view();
     // The LAN can disappear before the replacement revision is queued.
     // Even a current ACK applies only to routes eligible for that request.
-    co_await db(context).in_transaction([&result, &revision, peerId, status, lastError](ruvia::db_transaction& transaction) -> ruvia::task<void> {
+    const auto networkId = co_await db(context).in_transaction([&result, &revision, peerId, status, lastError](ruvia::db_transaction& transaction) -> ruvia::task<std::optional<std::string>> {
         co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kVpnAddressAllocation);
         auto updateBuilder = transaction.repository<Route>().update_builder("route");
         updateBuilder.set(Route::column<"status">().set(status))
@@ -60,8 +61,13 @@ ruvia::task<void> applyConfigResult(ruvia::web_worker_context& context, const se
             .and_where(Route::column<"status">("route") != "disabled")
             .and_where((Route::column<"status">("route") != status) || (Route::column<"last_error">("route") != lastError))
             .and_where(ruvia::db_expr::subquery(revision) == ruvia::db_expr::value(result.get<"configVersion">()).cast(ruvia::db_data_type::big_int));
-        (void)co_await updateBuilder.execute();
+        // 同一 Edge Peer 的所有路由都属于同一个网络。
+        updateBuilder.returning({ Route::column<"network_id">("route").select() });
+        co_return co_await updateBuilder.get_scalar<std::string>();
     });
+    if (networkId) {
+        common::changed(context, message::live::topic::kVpn, *networkId);
+    }
 }
 
 namespace {
@@ -86,6 +92,7 @@ ruvia::task<void> queueEdgeConfig(
         std::string nodeId;
         std::string wire;
         std::string requestId;
+        std::string changedNetwork{};
     };
 
     const auto dispatch = co_await db(c).in_transaction([&c, peerId, actorId, sessionEpoch, demanded](ruvia::db_transaction& configuration) -> ruvia::task<std::optional<Dispatch>> {
@@ -233,10 +240,15 @@ ruvia::task<void> queueEdgeConfig(
         (void)co_await taskBuilder.execute();
         auto revisionBuilder = configuration.template repository<service::vpn::entities::VpnPeerEntity>().update_builder();
         revisionBuilder.set(PeerRow::column<"config_revision">().set(nextVersion)).set(PeerRow::column<"updated_at">().set_now()).and_where(ruvia::db_expr::column(PeerRow::column<"id">().name()) == (ruvia::db_expr::value(peerId)).cast(ruvia::db_data_type::uuid));
-        (void)co_await revisionBuilder.execute();
-        co_return Dispatch{ .nodeId = std::move(nodeId), .wire = std::move(wire), .requestId = std::move(requestId) };
+        revisionBuilder.returning({ PeerRow::column<"network_id">().select() });
+        auto networkId = co_await revisionBuilder.template get_scalar<std::string>();
+        co_return Dispatch{ .nodeId = std::move(nodeId), .wire = std::move(wire), .requestId = std::move(requestId), .changedNetwork = std::move(networkId).value() };
     });
     if (dispatch) {
+        if (!dispatch->changedNetwork.empty()) {
+            common::changed(c, message::live::topic::kVpn, dispatch->changedNetwork);
+            common::changed(c, message::live::topic::kEdge, dispatch->nodeId);
+        }
         co_await service::edge::dispatch::enqueue(c, dispatch->nodeId, service::message::edge::vpnQueueKey(dispatch->nodeId), dispatch->wire);
         // Do not keep enqueuing an offline node's pending task on unrelated
         // changes. A gateway claim or superseding revision wins over this ACK.
@@ -246,7 +258,9 @@ ruvia::task<void> queueEdgeConfig(
             .where(Task::column<"id">() == dispatch->requestId)
             .and_where(Task::column<"status">() == "pending")
             .and_where(ruvia::pg_expr::json_get_text(body, "enqueued").is_null());
-        (void)co_await ack.execute();
+        if ((co_await ack.execute()).affected_rows() != 0) {
+            common::changed(c, message::live::topic::kEdge, dispatch->nodeId);
+        }
     }
 }
 

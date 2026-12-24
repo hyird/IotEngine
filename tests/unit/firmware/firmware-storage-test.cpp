@@ -2,19 +2,19 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
-#include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 
 #include <ruvia/event_loop_ref.h>
+#include <ruvia/stop_token.h>
 #include <ruvia/worker_pool.h>
 
 #include "service/common/types/uuid.h"
-#include "service/features/edge/gateway/firmware_cleanup.runtime.h"
 #include "service/features/edge/gateway/gateway.processor.h"
 #include "service/infra/worker/uuid_v7.h"
-#include "service/infra/worker/wake.h"
+#include "service/infra/worker/work_signal.h"
 
 namespace {
 
@@ -165,33 +165,56 @@ void testCleanupSignal() {
     pool.start();
     const auto owner = pool.loop(0);
     const auto peer = pool.loop(1);
-    const auto signal = std::make_shared<service::edge::gateway::FirmwareCleanupSignal>();
-    std::shared_ptr<service::infra::WakeLatch> wake;
-    auto bind = [&]() -> ruvia::task<void> {
-        wake = signal->bind(owner.worker());
+    using Clock = std::chrono::steady_clock;
+    using Signal = service::infra::WorkSignal;
+    Signal signal(true);
+    ruvia::stop_source stop;
+    std::optional<Signal::Waiter> first, second;
+    auto recover = [&]() -> ruvia::task<bool> {
+        first.emplace(signal, owner.worker());
+        co_return first->tryTake();
+    };
+    auto request = [&]() -> ruvia::task<bool> {
+        second.emplace(signal, peer.worker());
+        signal.request();
+        signal.request();
+        co_return second->tryTake();
+    };
+    require(owner.submit(recover()).take_value().take_value(), "startup cleanup was lost");
+    require(!peer.submit(request()).take_value().take_value(), "a new upload overlapped startup recovery");
+    auto handoff = peer.submit(second->next(stop.token())).take_value();
+    auto previous = owner.submit(first->next(stop.token(), Clock::now() + 80ms)).take_value();
+    const bool handedOff = handoff.wait_for(2s);
+    bool expired = false;
+    bool duplicated = false;
+    if (handedOff && std::move(handoff).take_value()) {
+        // A new scan replaces the old Worker's earlier expiry. The burst must
+        // not start another scan before the replacement deadline.
+        const auto due = Clock::now() + 160ms;
+        auto next = peer.submit(second->next(stop.token(), due)).take_value();
+        if (next.wait_for(2s)) {
+            expired = std::move(next).take_value() && Clock::now() >= due;
+        } else {
+            stop.request_stop();
+            next.wait();
+        }
+        duplicated = previous.ready();
+    }
+    stop.request_stop();
+    if (!handedOff) {
+        handoff.wait();
+    }
+    auto retire = [](std::optional<Signal::Waiter>& waiter) -> ruvia::task<void> {
+        waiter.reset();
         co_return;
     };
-    auto notify = [&]() -> ruvia::task<void> {
-        signal->request();
-        signal->request();
-        co_return;
-    };
-    auto consume = [&]() -> ruvia::task<void> {
-        require(co_await wake->wait({ .timeout_ = 2s }) == ruvia::wait_status::value, "firmware event missed the cleanup owner");
-        require(co_await wake->wait({ .timeout_ = 10ms }) == ruvia::wait_status::timed_out, "a single burst scheduled a second scan");
-    };
-    auto retire = [&]() -> ruvia::task<void> {
-        wake.reset();
-        co_return;
-    };
-    owner.submit(bind()).take_value().take_value();
-    peer.submit(notify()).take_value().take_value();
-    owner.submit(consume()).take_value().take_value();
-    owner.submit(notify()).take_value().take_value();
-    owner.submit(consume()).take_value().take_value();
-    owner.submit(retire()).take_value().take_value();
+    previous.wait();
+    owner.submit(retire(first)).take_value().take_value();
+    peer.submit(retire(second)).take_value().take_value();
     pool.request_stop();
     pool.join();
+    require(handedOff && expired, "upload burst was lost, duplicated or failed to arm the next cleanup");
+    require(!duplicated && !std::move(previous).take_value(), "a stale cleanup timer or cancellation ran a duplicate scan");
 }
 
 } // namespace

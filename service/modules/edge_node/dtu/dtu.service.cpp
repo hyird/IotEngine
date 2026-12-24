@@ -19,6 +19,7 @@
 #include "service/common/database/advisory_lock.h"
 #include "service/common/edge/snapshot.port.h"
 #include "service/common/http/http.h"
+#include "service/common/live/change.port.h"
 #include "service/common/types/uuid.h"
 #include "service/modules/edge_node/access/access.service.h"
 #include "service/modules/edge_node/edge_node.tables.entity.h"
@@ -191,6 +192,8 @@ ruvia::task<void> DtuService::saveDtuChannel(service::middleware::RequestContext
         (void)co_await saveBuilder.execute();
         co_return co_await service::common::stageEdgeSnapshot(c, transaction, nodeId, c.userId);
     });
+    common::outboxReady(c);
+    common::changed(c, message::live::topic::kEdgeDtu, nodeId);
     try {
         (void)co_await service::common::queueEdgeSnapshot(c, eventId);
     } catch (...) {
@@ -211,6 +214,8 @@ ruvia::task<void> DtuService::deleteDtuChannel(service::middleware::RequestConte
     if (eventId.empty()) {
         co_return;
     }
+    common::outboxReady(c);
+    common::changed(c, message::live::topic::kEdgeDtu, nodeId);
     try {
         (void)co_await service::common::queueEdgeSnapshot(c, eventId);
     } catch (...) {

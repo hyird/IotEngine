@@ -177,6 +177,7 @@ async function sessionRevocation() {
     const logoutId = crypto.randomUUID();
     const siblingId = crypto.randomUUID();
     const secondId = crypto.randomUUID();
+    const laterId = crypto.randomUUID();
     let stream: SnapshotSubscription | undefined;
     const expectProfile = async (profile: SnapshotSubscription) => {
         const initial = new Set<string>();
@@ -248,14 +249,18 @@ async function sessionRevocation() {
                 VALUES(gen_random_uuid(),'auth.revoked','user',${user.id},'revoke',1)`,
             { errno: '23514' }
         );
+        // Only the next real logout schedules delivery of the now-due revocations.
+        const later = await issueAccessToken(db, user.id, { sessionId: laterId });
         await db`UPDATE outbox_event SET available_at=clock_timestamp() WHERE event_type='auth.revoked'
             AND aggregate_id IN (${logoutId}, ${siblingId}, ${secondId})`;
+        await api('POST', '/v1/auth/logout', undefined, later);
+        await me(later, 401);
         await until(async () => {
             const [row] =
                 await db`SELECT count(*)::int AS n FROM outbox_event WHERE event_type='auth.revoked'
-                AND aggregate_id IN (${logoutId}, ${siblingId}, ${secondId})
+                AND aggregate_id IN (${logoutId}, ${siblingId}, ${secondId}, ${laterId})
                 AND published_at IS NOT NULL`;
-            return row.n === 3;
+            return row.n === 4;
         }, 'delayed session revocations were not recovered');
         await api('PUT', `/v1/users/${user.id}`, { nickname: tag });
         for (;;) {
@@ -278,7 +283,7 @@ async function sessionRevocation() {
         await db.unsafe('DROP TRIGGER IF EXISTS test_defer_session_revoke ON outbox_event');
         await db.unsafe('DROP FUNCTION IF EXISTS test_defer_session_revoke()');
         await db`DELETE FROM outbox_event WHERE event_type='auth.revoked' AND
-            aggregate_id IN (${logoutId}, ${siblingId}, ${secondId})`;
+            aggregate_id IN (${logoutId}, ${siblingId}, ${secondId}, ${laterId})`;
         await db`DELETE FROM sys_user_role WHERE user_id IN (SELECT id FROM sys_user WHERE username=${tag})`;
         await db`DELETE FROM sys_user WHERE username=${tag}`;
         await db`DELETE FROM sys_role WHERE code=${tag}`;
@@ -414,12 +419,16 @@ try {
     // state after resuming instead of an unbounded backlog of older snapshots.
     const latestName = `${marker}-latest`;
     await api('PUT', `/v1/links/${linkId}/debug`, { enabled: false });
+    assert.equal(linkView(await complete.next())?.debug_enabled, false);
+    // The stored endpoint exceeds the HTTP input budget. Stage a unique marker;
+    // the next debug commit must refresh both the fast and the paused subscriber.
     await db`UPDATE link SET name=${latestName} WHERE id=${linkId}`;
     await api('PUT', `/v1/links/${linkId}/debug`, { enabled: true });
+    const latest = linkView(await complete.next());
+    assert.equal(latest?.name, latestName);
+    assert.equal(latest.debug_enabled, true);
     // Kernel capacity varies; require a complete latest snapshot after resuming.
     await wait(Number(Bun.env.LIVE_QUERY_SLOW_PAUSE_MS ?? 1500));
-    // Each change re-queries committed state, so an earlier event may already
-    // carry the rename; the latest state has both the rename and debug enabled.
     const { snapshot: rawSnapshot, bytes } = await raw.readLatest(
         (item) => item.name === latestName && item.debug_enabled
     );

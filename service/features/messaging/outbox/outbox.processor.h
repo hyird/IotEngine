@@ -1,92 +1,77 @@
 #pragma once
 
+#include <atomic>
 #include <chrono>
-#include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <string>
-#include <string_view>
 
 #include <ruvia/db_result.h>
 #include <ruvia/stop_token.h>
 #include <ruvia/task.h>
 #include <ruvia/web_worker.h>
-#include <ruvia/worker_ref.h>
 
-#include "service/common/live/live.message.h"
 #include "service/features/messaging/messaging.config.h"
 #include "service/features/observability/runtime_diagnostics.h"
-#include "service/infra/worker/wake.h"
+#include "service/features/open_access/event_dispatcher.h"
+#include "service/infra/worker/work_signal.h"
 
 namespace service::messaging::outbox {
 
-struct Schedule;
+struct Acknowledgements final {
+    std::string claimId;
+    std::string ids;
 
-// 全进程最多挂一个唤醒。缺省仅唤醒投递，空 ID 串表示刷新整个主题。
-class Reports final : public std::enable_shared_from_this<Reports> {
-  public:
-    struct Changes {
-        std::optional<std::string> alerts{};
-        std::optional<std::string> commands{};
-    };
+    [[nodiscard]] bool empty() const noexcept { return ids.empty(); }
+};
 
-    void notify(Changes changes);
+// 每条有序路径只交接上批已完成的确认，不交接 I/O、连接或协程。
+struct Queues final {
+    struct Actions final {
+        infra::WorkSignal signal{ true };
+        Acknowledgements published;
+    } business, vpn;
 
-  private:
-    friend class OutboxRuntime;
-    ruvia::worker_ref worker_;
-    Schedule* schedule_{}; // 只在监听 Worker 上访问。
-    std::mutex mutex_;
-    bool pending_{};
-    Changes changes_;
+    access::delivery::Window reports;
+    infra::WorkSignal metrics{ true };
+    infra::WorkSignal retention{ true };
+    std::atomic<std::shared_ptr<const observability::OutboxSample>> sample;
+    std::chrono::steady_clock::time_point earliestSample{}; // 仅采样批次访问
+
+    void reportsReady() {
+        reports.signal.request();
+        metrics.request();
+    }
 };
 
 class OutboxProcessor {
   protected:
     using Clock = std::chrono::steady_clock;
+    using Deadline = std::optional<Clock::time_point>;
 
-    OutboxProcessor(observability::RuntimeDiagnostics& diagnostics, Policy policy)
-        : observability_(diagnostics), policy_(policy) {}
+    OutboxProcessor(observability::RuntimeDiagnostics& diagnostics, Queues& queues, Policy policy)
+        : observability_(diagnostics), queues_(queues), policy_(policy) {}
 
-    // VPN 操作耗时较长，单独认领，不阻塞其他事件。
     enum class Lane : bool { Business,
                              Vpn };
-
-    struct Acknowledgements final {
-        std::string claimId;
-        std::string ids;
-
-        [[nodiscard]] bool empty() const noexcept { return ids.empty(); }
-    };
 
     struct Batch final {
         std::string claimId;
         Clock::time_point started;
         std::optional<ruvia::db_rows> rows;
-        std::optional<Clock::time_point> deadline;
+        Deadline deadline;
     };
 
-    ruvia::task<void> deliverReports(ruvia::web_worker_context& context, infra::WakeLatch& wake, ruvia::stop_token stop, std::function<void()> changed);
-    ruvia::task<Batch> advance(ruvia::web_worker_context& context, Lane lane, Acknowledgements previous, bool admit);
+    ruvia::task<Batch> advance(ruvia::web_worker_context& context, Lane lane, Acknowledgements& previous, bool admit);
     ruvia::task<void> publish(ruvia::web_worker_context& context, Batch& batch, Acknowledgements& published, const ruvia::stop_token& stop);
-    static ruvia::task<void> refresh(ruvia::web_worker_context& context, const message::live::ChangeSet& changes);
-    ruvia::task<void> collectMetrics(ruvia::web_worker_context& context);
-    [[nodiscard]] std::optional<Clock::time_point> nextAgeAlert() const;
-    void updateAgeAlert();
-    ruvia::task<Clock::time_point> cleanup(ruvia::web_worker_context& context);
-    static ruvia::task<std::optional<Clock::time_point>> checkOffline(ruvia::web_worker_context& context, ruvia::stop_token stop);
-    void updateAlert(std::string name, std::int64_t value, std::int64_t threshold);
+    ruvia::task<Deadline> collectMetrics(ruvia::web_worker_context& context);
+    ruvia::task<Deadline> cleanup(ruvia::web_worker_context& context);
+    void recordPublished(std::uint64_t count);
 
     observability::RuntimeDiagnostics& observability_;
-    Policy policy_;
-    std::int64_t oldestOutboxAtMs_ = 0;
-    bool ageAlertActive_ = false;
-
-  private:
-    void recordPublished(std::uint64_t count);
+    Queues& queues_;
+    const Policy policy_;
 };
 
 } // namespace service::messaging::outbox

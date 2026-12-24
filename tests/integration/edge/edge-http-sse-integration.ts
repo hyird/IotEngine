@@ -199,8 +199,10 @@ try {
         id: crypto.randomUUID(),
         imei: imei(),
     }));
+    const [renamedNode, removedNode] = inventoryNodes;
     await db`INSERT INTO edge_node(id,platform_id,imei,name,enrollment_status,capability)
-        SELECT x.id,${platform}::uuid,x.imei,${tag + '_inventory'},'approved','{}'::jsonb
+        SELECT x.id,${platform}::uuid,x.imei,${tag + '_inventory'},
+            CASE WHEN x.id=${removedNode.id} THEN 'pending' ELSE 'approved' END,'{}'::jsonb
         FROM jsonb_to_recordset(${JSON.stringify(inventoryNodes)}::text::jsonb) AS x(id uuid,imei text)`;
     await until(
         async () =>
@@ -236,7 +238,6 @@ try {
         commentsBefore,
         'unchanged notification must not send a heartbeat'
     );
-    const [renamedNode, removedNode] = inventoryNodes;
     await request('PUT', `/v1/edge-nodes/${renamedNode.id}/name`, {
         name: `${tag}_inventory_renamed`,
     });
@@ -255,14 +256,17 @@ try {
         ).sort(),
         'delta rows keep the snapshot row shape'
     );
-    await db`DELETE FROM edge_node WHERE id=${removedNode.id}`;
+    await request('DELETE', `/v1/edge-nodes/${removedNode.id}`);
     assert.deepEqual(await nextNodes(), {
         code: 0,
         message: 'ok',
         delta: { upsert: [], remove: [removedNode.id] },
     });
     const addedNode = { id: crypto.randomUUID(), imei: imei() };
-    await db`INSERT INTO edge_node(id,platform_id,imei,name,enrollment_status,capability) VALUES(${addedNode.id},${platform},${addedNode.imei},${tag + '_inventory'},'approved','{}'::jsonb)`;
+    await db`INSERT INTO edge_node(id,platform_id,imei,name,enrollment_status) VALUES(${addedNode.id},${platform},${addedNode.imei},${tag + '_inventory'},'approved')`;
+    await request('PUT', `/v1/edge-nodes/${addedNode.id}/name`, {
+        name: `${tag}_inventory_added`,
+    });
     const added = await nextNodes();
     assert(
         added.data.some((item: { id: string }) => item.id === addedNode.id),
@@ -350,7 +354,7 @@ try {
         groupId: string;
     }[];
     const sortingView = new Map(snapshot.map((row) => [row.id, row]));
-    await db`UPDATE sys_role SET permissions='["iot:edge:query","iot:edge:edit"]'::jsonb WHERE id=${role}`;
+    await request('PUT', `/v1/roles/${role}`, { permissions: ['iot:edge:query', 'iot:edge:edit'] });
     const selectedOrder = [orderedNodes[3].id, orderedNodes[0].id, foreignNode.id];
     await request('PUT', '/v1/edge-nodes/order', { nodeIds: selectedOrder }, 0, user);
     const afterSort =
@@ -464,7 +468,7 @@ try {
             );
         }
     }
-    await db`UPDATE sys_role SET permissions='["iot:edge:query"]'::jsonb WHERE id=${role}`;
+    await request('PUT', `/v1/roles/${role}`, { permissions: ['iot:edge:query'] });
     await db`DELETE FROM edge_node WHERE name IN (${tag + '_sort'},${tag + '_foreign_sort'})`;
     await db`INSERT INTO edge_node(id,platform_id,imei,name,enrollment_status) VALUES(${reconnectPeer},${platform},${imei()},${tag + '_reconnect_peer'},'approved')`;
     await request('PUT', '/v1/edge-nodes/order', { nodeIds: [node, reconnectPeer] });
@@ -1338,7 +1342,7 @@ try {
     const restricted = await openSnapshotSubscription('/v1/edge-nodes/events', token(user));
     streams.push(restricted);
     assert.equal((await restricted.next()).event, 'nodes');
-    await db`UPDATE sys_role SET permissions='[]'::jsonb WHERE id=${role}`;
+    await request('PUT', `/v1/roles/${role}`, { permissions: [] });
     let revoked: Awaited<ReturnType<typeof restricted.next>>;
     do {
         revoked = await restricted.next();

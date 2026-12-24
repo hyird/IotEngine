@@ -16,6 +16,7 @@
 
 #include "service/common/live/live.message.h"
 #include "service/common/worker/identity.h"
+#include "service/features/live/live.processor.h"
 #include "service/infra/logging/log.h"
 #include "service/infra/worker/task_group.h"
 #include "service/infra/worker/wake.h"
@@ -166,9 +167,59 @@ ruvia::task<void> LiveChangeRuntime::run(ruvia::web_worker_context& context, inf
     hub->onSubscriptionLost();
 }
 
+void LiveChangeRuntime::changed(std::string_view topic, std::string_view ids) {
+    changes_.add(topic, ids);
+    if (wake_) {
+        wake_->notify();
+    }
+}
+
+ruvia::task<void> LiveChangeRuntime::publishChanges(ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop) {
+    const auto& scope = context.worker_state<std::optional<common::WorkerIdentity>>().value().channels;
+    const auto redis = ruvia::redis(context);
+    infra::WakeLatch wake(context.worker());
+
+    struct Detach {
+        infra::WakeLatch*& slot;
+
+        ~Detach() { slot = nullptr; }
+    } detach{ wake_ };
+
+    wake_ = &wake;
+    ready.markReady();
+    while (!stop.stop_requested()) {
+        if (changes_.empty()) {
+            (void)co_await wake.wait({ .stop_token_ = stop });
+            continue;
+        }
+        // 只转发视图变更。配置、命令和投递由提交者直接唤醒，不依赖订阅连接。
+        auto batch = std::exchange(changes_, {});
+        bool failed = false;
+        for (const auto& [topic, ids] : batch.topics) {
+            std::vector<std::string> affected;
+            if (ids) {
+                affected.assign(ids->begin(), ids->end());
+            }
+            try {
+                co_await publish(redis, scope, topic, affected);
+            } catch (const std::exception& error) {
+                if (stop.stop_requested()) {
+                    co_return;
+                }
+                LOG_WARN << "live change relay failed: " << error.what();
+                changes_.add(topic, message::live::joinIds(affected));
+                failed = true;
+            }
+        }
+        if (failed) {
+            (void)co_await ruvia::sleep_for(context.worker(), std::chrono::milliseconds(250), stop);
+        }
+    }
+}
+
 void LiveChangeRuntime::start(const infra::WorkerLaunch& launch) {
-    tasks_.start(launch, [this](ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop, std::size_t) {
-        return run(context, ready, stop);
+    tasks_.start(launch, [this](ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop, std::size_t task) {
+        return task == 0 ? run(context, ready, stop) : publishChanges(context, ready, stop);
     });
 }
 

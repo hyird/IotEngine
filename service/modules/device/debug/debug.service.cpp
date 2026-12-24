@@ -16,6 +16,7 @@
 #include "service/common/database/expression.h"
 #include "service/common/edge/snapshot.port.h"
 #include "service/common/http/http.h"
+#include "service/common/live/live.message.h"
 #include "service/common/packet_log/packet_log.message.h"
 #include "service/modules/debug/debug.service.h"
 #include "service/modules/device/device.entity.h"
@@ -38,7 +39,7 @@ ruvia::task<ruvia::model_boxed_array<service::debug::DebugAcquisitionDto>> Devic
 
 ruvia::task<void> DeviceDebugService::setEnabled(service::middleware::RequestContext& c, std::string_view id, bool enabled) {
     co_await DeviceAccessService::require(c, id, DeviceAccessLevel::owner);
-    const auto snapshot = co_await db(c).in_transaction([&c, id, enabled](ruvia::db_transaction& transaction) -> ruvia::task<std::string> {
+    const auto write = co_await db(c).in_transaction([&c, id, enabled](ruvia::db_transaction& transaction) -> ruvia::task<debug::DebugWrite> {
         co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kAcquisitionConfiguration);
         using Link = service::link::entities::LinkEntity;
         using Device = entities::DeviceEntity;
@@ -60,18 +61,17 @@ ruvia::task<void> DeviceDebugService::setEnabled(service::middleware::RequestCon
             }
             (void)co_await update.execute();
         }
-        if (!changed) {
-            co_return std::string{};
-        }
+        debug::DebugWrite result{ changed, {} };
         const auto& node = current->get<"edge_node_id">();
-        if (node.empty()) {
-            co_return std::string{};
+        if (changed && !node.empty()) {
+            result.snapshot = co_await common::stageEdgeSnapshot(c, transaction, node, c.userId);
         }
-        co_return co_await common::stageEdgeSnapshot(c, transaction, node, c.userId);
+        co_return result;
     });
+    write.publish(c, message::live::topic::kDevice, id, enabled);
     co_await service::debug::setLease(redis(c), message::packet_log::leaseKey("device", id), enabled);
-    if (!snapshot.empty()) {
-        (void)co_await common::queueEdgeSnapshot(c, snapshot);
+    if (!write.snapshot.empty()) {
+        (void)co_await common::queueEdgeSnapshot(c, write.snapshot);
     }
 }
 

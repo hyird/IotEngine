@@ -1,12 +1,15 @@
+#include <algorithm>
 #include <array>
 #include <optional>
 #include <span>
 #include <utility>
 
 #include <ruvia/db_executor.h>
+#include <ruvia/db_pg_query.h>
 #include <ruvia/db_query.h>
 #include <ruvia/db_repository.h>
 
+#include "service/common/live/live.message.h"
 #include "service/common/worker/port.h"
 #include "service/modules/device/device.tables.entity.h"
 #include "service/modules/protocol/config/bindings.internal.h"
@@ -21,6 +24,27 @@
 namespace service::protocol::internal {
 
 namespace {
+
+bool remapsIo(std::string_view stored, const ruvia::json_value& patch) {
+    const auto update = ruvia::from_json<ExternalIoConfig>(patch).value();
+    const auto& points = update.get<"points">();
+    if (!points) {
+        return false;
+    }
+    const auto previous = ruvia::parse_json<ExternalIoConfig>(stored).value();
+    const auto& before = previous.get<"points">();
+    if (!before || before->size() != points->size()) {
+        return true;
+    }
+    // 修改名称、单位或显示顺序不会触发 refresh_external_io_bindings。
+    return std::ranges::any_of(*points, [&](const auto& point) {
+        return std::ranges::none_of(*before, [&](const auto& old) {
+            return old.template get<"id">().view() == point.template get<"id">().view() &&
+                old.template get<"kind">().view() == point.template get<"kind">().view() &&
+                old.template get<"channel">().view() == point.template get<"channel">().view();
+        });
+    });
+}
 
 ruvia::task<void> validateDeviceDerivedConfigurations(const common::DerivedPointPort& derived, ruvia::db_transaction& transaction, std::string_view configId, ruvia::json_value replacement) {
     using Device = service::device::entities::DeviceEntity;
@@ -58,7 +82,7 @@ ruvia::task<void> validateDeviceDerivedConfigurations(const common::DerivedPoint
 
 } // namespace
 
-ruvia::task<void> validateConfigChange(
+ruvia::task<BindingChanges> validateConfigChange(
     middleware::RequestContext& c,
     ruvia::db_transaction& transaction,
     std::string_view id,
@@ -70,9 +94,16 @@ ruvia::task<void> validateConfigChange(
     const auto& mqtt = common::requirePort<common::MqttReportPort>(c, "MQTT report port is not registered");
     const auto& derived = common::requirePort<common::DerivedPointPort>(c, "Derived point port is not registered");
     ProtocolValidationService::validateConfig(mqtt, protocol, patch, false);
+    BindingChanges bindings;
+    std::string previousIdentity;
     ruvia::json_value mergedConfig;
     {
         auto fields = ruvia::parse_json<ruvia::model_map<ruvia::json_value>>(stored).value();
+        if (protocol == "MQTT") {
+            if (const auto* identity = fields.find("identityProperty"); identity && identity->is_string()) {
+                previousIdentity = identity->get<ruvia::model_string>().value().take_string();
+            }
+        }
         overlayConfig(fields, patch);
         mergedConfig = ruvia::json_value::parse(ruvia::to_json(fields)).value();
     }
@@ -80,6 +111,17 @@ ruvia::task<void> validateConfigChange(
     if (protocol == "MQTT") {
         ProtocolValidationService::validateConfig(mqtt, protocol, mergedConfig, true);
         co_await ProtocolMqttService::validateMqttDeviceProperties(mqtt, transaction, id, mergedConfig);
+        const auto identity = mergedConfig.get<ruvia::model_string>("identityProperty").take_value();
+        if (identity && identity->view() != previousIdentity) {
+            // 与 refresh_mqtt_device_identity 一致：同值改名不重写设备地址。
+            using Device = service::device::entities::DeviceEntity;
+            const auto params = ruvia::pg_expr::json_get(Device::column<"protocol_params">().to_expr(), "parameters");
+            auto devices = transaction.repository<Device>().query_builder();
+            devices.select({ { "id", Device::column<"id">().to_expr().cast(ruvia::db_data_type::text) } })
+                .where(Device::column<"protocol_config_id">() == id && Device::column<"deleted_at">().is_null())
+                .and_where(ruvia::pg_expr::json_get(params, previousIdentity).is_distinct_from(ruvia::pg_expr::json_get(params, identity->view())));
+            bindings.devices = co_await devices.get_scalars<std::string>();
+        }
     }
     if (ProtocolDerivedService::validateDerivedPoints(derived, mergedConfig)) {
         co_await ProtocolDerivedService::requireEdgeDerivedFunctions(derived, transaction, id, mergedConfig);
@@ -87,8 +129,12 @@ ruvia::task<void> validateConfigChange(
     if (protocol == "ExternalIO") {
         ProtocolValidationService::validateConfig(mqtt, protocol, mergedConfig, true);
         co_await ProtocolExternalIoService::validateNodes(transaction, nodeIds, mergedConfig);
+        if (!nodeIds.empty() && remapsIo(stored, patch)) {
+            bindings.ioNodes = message::live::joinIds(nodeIds);
+        }
     }
     co_await validateDeviceDerivedConfigurations(derived, transaction, id, std::move(mergedConfig));
+    co_return bindings;
 }
 
 } // namespace service::protocol::internal

@@ -15,10 +15,9 @@
 #include <ruvia/db_result.h>
 #include <ruvia/worker_timer.h>
 
-#include "service/common/live/live.message.h"
+#include "service/common/live/change.port.h"
 #include "service/common/messaging/envelope.h"
 #include "service/common/worker/identity.h"
-#include "service/features/messaging/outbox/outbox.processor.h"
 #include "service/features/open_access/delivery_catalog.h"
 #include "service/infra/database/commit.h"
 #include "service/infra/logging/log.h"
@@ -31,7 +30,6 @@ namespace topic = message::live::topic;
 using namespace std::chrono_literals;
 using Clock = std::chrono::steady_clock;
 using Sample = message::ParsedDeviceMessage;
-using messaging::outbox::Reports;
 
 RUVIA_MODEL(HistoryKey, RUVIA_REQUIRED_FIELD(slot, std::int64_t), RUVIA_REQUIRED_FIELD(device_id, ruvia::uuid), RUVIA_REQUIRED_FIELD(observed, std::int64_t), RUVIA_REQUIRED_FIELD(id, ruvia::uuid));
 
@@ -86,11 +84,8 @@ struct Owner::Effects final {
             snapshots.append(database, pipeline);
         }
         const bool reports = !alerts.empty() || !events.empty();
-        if (reports) {
-            pipeline.query(infra::database::kLocalReports);
-        }
         const auto firstAlert = pipeline.size();
-        alerts.append(database, pipeline, true);
+        alerts.append(database, pipeline);
         const auto afterAlerts = pipeline.size();
         if (!events.empty()) {
             events.append(database, pipeline);
@@ -147,6 +142,157 @@ struct Owner::Effects final {
     }
 };
 
+ruvia::task<Recovery> loadRecovery(ruvia::db_executor database, Policies& policies) {
+    Recovery result;
+    co_await policies.refresh(database);
+    const auto snapshot = policies.current();
+    auto sources = co_await sync::loadSources(database, *snapshot->routes);
+    for (const auto& [device, rules] : *snapshot->alerts) {
+        if (rules.offline) {
+            sources.try_emplace(device);
+        }
+    }
+    // 同一设备的告警、同步源与派生窗口在首次接入时一起交接。
+    for (auto& row : co_await derived::loadDeadlines(database)) {
+        auto id = std::move(row).take<"device_id">();
+        auto source = sources.extract(id);
+        result.push_back({ std::move(id), row.get<"due">(), source ? std::move(source.mapped()) : std::string{} });
+    }
+    for (auto& [id, source] : sources) {
+        result.push_back({ id, std::nullopt, std::move(source) });
+    }
+    co_return result;
+}
+
+void Policies::changed(std::string_view name) {
+    unsigned fields = 0;
+    if (name == topic::kDevice) {
+        fields = Alerts | Routes;
+    } else if (name == topic::kAlertRule) {
+        fields = Alerts;
+    } else if (name == topic::kSync) {
+        fields = Routes;
+    } else if (name == topic::kDeliveryTarget) {
+        fields = Subscriptions;
+    } else {
+        return;
+    }
+    {
+        const std::lock_guard lock(mutex_);
+        dirty_ |= fields;
+        changing_.store(true);
+    }
+    changes_.request();
+}
+
+ruvia::task<void> Policies::wait(const ruvia::worker_ref& worker, ruvia::stop_token stop) {
+    const auto wake = std::make_shared<infra::WakeLatch>(worker);
+    {
+        const std::lock_guard lock(mutex_);
+        if (!changing()) {
+            co_return;
+        }
+        (dirty_ ? queued_ : reading_).push_back({ worker, wake });
+    }
+    (void)co_await wake->wait({ .stop_token_ = stop });
+}
+
+void Policies::finish(unsigned retry) {
+    std::vector<Reader> readers;
+    {
+        const std::lock_guard lock(mutex_);
+        readers.swap(reading_);
+        // 失败时继续使用完整旧版；下一次实际变更或重试再加载。
+        changing_.store(dirty_ != 0);
+        dirty_ |= retry;
+    }
+    for (auto& reader : readers) {
+        (void)reader.worker.defer_completion([wake = std::move(reader.wake)] {
+            if (const auto latch = wake.lock()) {
+                latch->notify();
+            }
+        });
+    }
+}
+
+ruvia::task<void> Policies::refresh(ruvia::db_executor database) {
+    unsigned fields;
+    {
+        const std::lock_guard lock(mutex_);
+        fields = std::exchange(dirty_, 0U);
+        if (!fields) {
+            co_return;
+        }
+        reading_.swap(queued_);
+    }
+    try {
+        auto next = std::make_shared<Snapshot>();
+        if (const auto previous = current()) {
+            *next = *previous;
+        }
+        co_await database.in_transaction(
+            [&next, fields](ruvia::db_transaction& tx) -> ruvia::task<void> {
+                if (fields & Alerts) {
+                    next->alerts = co_await alert::loadRules(tx);
+                }
+                if (fields & Routes) {
+                    next->routes = co_await sync::loadRoutes(tx);
+                }
+                if (fields & Subscriptions) {
+                    next->subscribed = std::make_shared<const access::delivery::BoundDevices>(co_await access::delivery::loadBoundDevices(tx));
+                }
+            },
+            ruvia::db_transaction_options{ .isolation_ = ruvia::db_transaction_isolation::repeatable_read, .access_mode_ = ruvia::db_transaction_access_mode::read_only }
+        );
+        current_.store(std::move(next));
+    } catch (...) {
+        finish(fields);
+        throw;
+    }
+    finish(0);
+}
+
+ruvia::task<void> Policies::maintain(ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop) {
+    infra::WorkSignal::Waiter changes(changes_, context.worker());
+    ready.markReady();
+    std::optional<Clock::time_point> retry;
+    while (co_await changes.next(stop, retry)) {
+        try {
+            const auto before = current()->alerts;
+            co_await refresh(ruvia::db(context));
+            const auto after = current()->alerts;
+            if (after != before && !stop.stop_requested()) {
+                auto& buffer = context.worker_state<Buffer>();
+                for (const auto& [device, rules] : *after) {
+                    if (!rules.offline) {
+                        continue;
+                    }
+                    const auto old = before->find(device);
+                    if (old == before->end() || std::ranges::any_of(rules.entries, [&](const auto& rule) {
+                            return rule.conditions.usesOffline() && std::ranges::none_of(old->second.entries, [&](const auto& prior) {
+                                       return rule.id == prior.id && rule.version == prior.version;
+                                   });
+                        })) {
+                        buffer.review(device);
+                    }
+                }
+            }
+            retry.reset();
+        } catch (const std::exception& error) {
+            if (stop.stop_requested()) {
+                break;
+            }
+            LOG_ERROR << "telemetry policy reload failed: " << error.what();
+            retry = Clock::now() + 1s;
+        }
+    }
+}
+
+void Owner::restore(Recovery recovery) {
+    reload();
+    offline_ = std::move(recovery);
+}
+
 ruvia::task<void> Owner::consume(ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop) {
     const auto& identity = context.worker_state<std::optional<common::WorkerIdentity>>().value();
     const auto channel = [&identity](std::string_view name) {
@@ -154,7 +300,13 @@ ruvia::task<void> Owner::consume(ruvia::web_worker_context& context, infra::Star
     };
     infra::WakeLatch wake(context.worker());
     buffer_ = &context.worker_state<Buffer>();
-    buffer_->open(wake, context.worker_state<std::shared_ptr<WriteDirectory>>());
+    buffer_->open(wake, context.worker_state<std::shared_ptr<WriteDirectory>>(), [this, &wake](const std::string& id) {
+        const auto snapshot = policies_.current();
+        const auto rules = snapshot->alerts->find(id);
+        if (rules != snapshot->alerts->end() && rules->second.offline && reviews_.insert(id).second) {
+            wake.notify();
+        }
+    });
     buffer_->demand(kFlushSize, kBatchBytes);
 
     struct Closing final {
@@ -163,50 +315,30 @@ ruvia::task<void> Owner::consume(ruvia::web_worker_context& context, infra::Star
         ~Closing() { buffer.close(); }
     } closing{ *buffer_ };
 
-    const auto rules = channel(topic::kAlertRule);
-    const auto sync = channel(topic::kSync);
-    const auto device = channel(topic::kDevice);
-    const auto targets = channel(topic::kDeliveryTarget);
     const auto watcher = context.worker_state<std::shared_ptr<common::LivePort>>()->watch(
-        { rules, sync, device, targets },
-        [&](std::string_view name, std::string_view ids) {
-            if (name == targets) {
-                subscriptionsStale_ = true;
-                return;
-            }
-            if (name != sync) {
-                alerts_.invalidate();
-            }
-            if (name != rules) {
-                sync_.invalidate();
-            }
-            if (name == device) {
-                evictAll_ |= ids.empty();
-                if (!evictAll_) {
-                    for (const auto id : message::live::splitIds(ids)) {
-                        evictions_.emplace(id);
-                    }
+        { channel(topic::kDevice) },
+        [&](std::string_view, std::string_view ids) {
+            evictAll_ |= ids.empty();
+            if (!evictAll_) {
+                for (const auto id : message::live::splitIds(ids)) {
+                    evictions_.emplace(id);
                 }
             }
         },
         [&](bool) {
-            alerts_.invalidate();
-            sync_.invalidate();
-            subscriptionsStale_ = true;
             evictAll_ = true;
         }
     );
 
-    // 未重连的设备也可能有到期窗口和已提交的同步源。启动时只读一次，首报时随连接接手。
-    if (identity.index == 0) {
-        const auto restore = [this](std::string_view id) {
-            return buffer_->claim(std::string(id));
-        };
-        co_await deadlines_.recover(ruvia::db(context), restore);
-        co_await sync_.recover(ruvia::db(context), {}, restore);
-        if (reaction_ && sync_.pending()) {
-            reaction_->notify();
+    // 采集启动前在本地登记离线设备。首报若来自其他 Worker，仍走正常交接。
+    for (const auto& entry : std::exchange(offline_, {})) {
+        if (buffer_->claim(entry.id)) {
+            deadlines_.schedule(entry.id, entry.due);
+            sync_.restore(entry.id, entry.sources);
         }
+    }
+    if (reaction_ && sync_.pending()) {
+        reaction_->notify();
     }
 
     ready.markReady();
@@ -230,11 +362,17 @@ ruvia::task<void> Owner::consume(ruvia::web_worker_context& context, infra::Star
 ruvia::task<Owner::Batch> Owner::collect(infra::WakeLatch& wake, ruvia::stop_token stop) {
     while (!stop.stop_requested()) {
         buffer_->retireReady([this](const std::string& id) {
+            reviews_.erase(id);
             deadlines_.schedule(id, std::nullopt);
             states_.erase(id);
             alerts_.forget(id);
             sync_.forget(id);
         });
+        // 在途提交可能重排截止；因此在两批之间再处理配置变化和设备接管。
+        for (const auto& id : reviews_) {
+            deadlines_.schedule(id, 0);
+        }
+        reviews_.clear();
         const auto backlog = buffer_->backlog();
         const auto now = Clock::now();
         std::optional<Clock::time_point> deadline;
@@ -272,9 +410,10 @@ ruvia::task<Owner::Batch> Owner::collect(infra::WakeLatch& wake, ruvia::stop_tok
         work.samples.push_back(std::move(delivery));
     }
     for (auto& id : expired) {
-        // 同批有样本的设备会在计算样本时一并推进。
-        if (!positions.contains(id)) {
-            batch.push_back(Work{ std::move(id), {} });
+        if (const auto it = positions.find(id); it != positions.end()) {
+            batch[it->second].expired = true;
+        } else {
+            batch.push_back(Work{ std::move(id), {}, true });
         }
     }
     co_return batch;
@@ -287,6 +426,9 @@ ruvia::task<bool> Owner::process(ruvia::web_worker_context& context, Batch batch
     std::chrono::milliseconds delay = kRetryDelay;
     while (!pending.empty()) {
         auto& current = pending.back();
+        if (policies_.changing() && !stop.stop_requested()) {
+            co_await policies_.wait(context.worker(), stop);
+        }
         std::optional<std::string> failure;
         bool unavailable = false;
         const auto started = Clock::now();
@@ -319,8 +461,10 @@ ruvia::task<bool> Owner::process(ruvia::web_worker_context& context, Batch batch
         discard(current);
         if (unavailable) {
             // COMMIT 回包丢失时也要检查已持久化的待办；不能因此确认样本。
-            if (!effects.alerts.empty() || !effects.events.empty()) {
-                context.worker_state<std::shared_ptr<Reports>>()->notify({ .alerts = effects.alerts.empty() ? std::nullopt : std::optional<std::string>{ "" } });
+            if (!effects.alerts.empty()) {
+                common::changed(context, topic::kAlert);
+            } else if (!effects.events.empty()) {
+                context.worker_state<common::ChangePort>().reports();
             }
             if (stop.stop_requested()) {
                 co_return false;
@@ -340,7 +484,7 @@ ruvia::task<bool> Owner::process(ruvia::web_worker_context& context, Batch batch
             current.erase(middle, current.end());
         } else if (auto& samples = current.front().samples; samples.size() > 1) {
             const auto middle = samples.begin() + static_cast<std::ptrdiff_t>(samples.size() / 2);
-            rest.push_back(Work{ current.front().deviceId, { std::make_move_iterator(middle), std::make_move_iterator(samples.end()) } });
+            rest.push_back(Work{ current.front().deviceId, { std::make_move_iterator(middle), std::make_move_iterator(samples.end()) }, current.front().expired });
             samples.erase(middle, samples.end());
         } else {
             drop(current.front(), *failure);
@@ -354,8 +498,8 @@ ruvia::task<bool> Owner::process(ruvia::web_worker_context& context, Batch batch
 
 ruvia::task<void> Owner::commit(ruvia::db_executor database, Batch& batch, Effects& effects, bool checkHistory) {
     const auto now = message::utcNowMilliseconds();
-    co_await reload(database);
-    co_await prepare(database, effects.layouts, batch, now);
+    reload();
+    co_await prepare(database, effects.layouts, batch);
     if (batch.empty()) {
         co_return;
     }
@@ -380,7 +524,14 @@ void Owner::committed(ruvia::web_worker_context& context, Batch& batch, Effects&
     std::size_t samples = 0;
     for (auto& work : batch) {
         const auto& state = states_.at(work.deviceId);
-        deadlines_.schedule(work.deviceId, state.calculation.deadline());
+        // 迟到、重投和纯历史样本不能撤销已经登记的离线边界。
+        if (work.expired || work.evaluated) {
+            auto due = state.calculation.deadline();
+            if (work.offlineAt && (!due || *work.offlineAt < *due)) {
+                due = work.offlineAt;
+            }
+            deadlines_.schedule(work.deviceId, due);
+        }
         samples += work.samples.size();
         for (auto& delivery : work.samples) {
             delivery.settle(delivery.sample.historyOnly || delivery.sample.linkId == state.link);
@@ -401,20 +552,16 @@ void Owner::reportBacklog() const {
     diagnostics_.setGauge("iot_engine_telemetry_rejected_samples", static_cast<std::int64_t>(buffer_->rejected()));
 }
 
-ruvia::task<void> Owner::reload(ruvia::db_executor database) {
-    co_await alerts_.load(database);
-    co_await sync_.load(database);
-    if (std::exchange(subscriptionsStale_, false)) {
-        try {
-            subscribed_ = co_await access::delivery::loadBoundDevices(database);
-        } catch (...) {
-            subscriptionsStale_ = true;
-            throw;
-        }
+void Owner::reload() {
+    auto next = policies_.current();
+    if (snapshot_ != next) {
+        alerts_.bind(next->alerts);
+        sync_.bind(next->routes);
+        snapshot_ = std::move(next);
     }
 }
 
-ruvia::task<void> Owner::prepare(ruvia::db_executor database, LayoutCache& layouts, Batch& batch, std::int64_t now) {
+ruvia::task<void> Owner::prepare(ruvia::db_executor database, LayoutCache& layouts, Batch& batch) {
     // 只在首次接入、接管、配置失效或提交失败后恢复，不在会话之间复制可变状态。
     if (std::exchange(evictAll_, false)) {
         states_.clear();
@@ -446,12 +593,7 @@ ruvia::task<void> Owner::prepare(ruvia::db_executor database, LayoutCache& layou
     }
     std::vector<std::string_view> evaluated;
     for (const auto& work : batch) {
-        if (const auto* rules = alerts_.find(work.deviceId)) {
-            const auto& state = states_.at(work.deviceId);
-            // 静默超过离线时长，离线复核可能已经改变了告警记录。
-            if (rules->offline && now - state.reported >= rules->shortestOfflineMs) {
-                alerts_.forget(work.deviceId);
-            }
+        if (alerts_.find(work.deviceId)) {
             evaluated.push_back(work.deviceId);
         }
     }
@@ -473,6 +615,8 @@ ruvia::task<Owner::DeviceIds> Owner::expiring(ruvia::db_executor database, const
 }
 
 void Owner::apply(Work& work, DeviceState& state, bool configured, std::int64_t now, Effects& effects) {
+    work.evaluated = false;
+    work.offlineAt.reset();
     const auto stored = effects.history.size();
     const auto reported = effects.deltas.size();
     effects.updated.clear();
@@ -484,7 +628,7 @@ void Owner::apply(Work& work, DeviceState& state, bool configured, std::int64_t 
             if (!configured) {
                 state.calculation = {};
             } else if (auto output = state.calculation.expire()) {
-                (void)observe(work.deviceId, state, *output, effects);
+                (void)observe(work, state, *output, effects);
             }
         }
     }
@@ -511,12 +655,17 @@ void Owner::apply(Work& work, DeviceState& state, bool configured, std::int64_t 
         if (id && state.processed(*id)) {
             continue;
         }
-        const bool checkpoint = observe(work.deviceId, state, sample, effects);
+        const bool checkpoint = observe(work, state, sample, effects);
         save = save || checkpoint;
         if (id) {
             // 首条可重投的上报建立恢复游标，此前设备可能只轮询过。
             save = save || state.recent.empty();
             state.remember({ *id, checkpoint ? 0 : sample.observedAtMs, sample.occurredAtMs });
+        }
+    }
+    if (work.expired && !work.evaluated) {
+        if (const auto* rules = alerts_.find(work.deviceId); rules && rules->offline) {
+            work.offlineAt = alerts_.evaluate(*rules, work.deviceId, {}, state, now, {}, effects.alerts);
         }
     }
     if (effects.history.size() != stored) {
@@ -535,9 +684,11 @@ void Owner::apply(Work& work, DeviceState& state, bool configured, std::int64_t 
 
 // 合并一条样本及其派生值。返回是否必须同时保存快照：只有已入历史且不早于当前活动时间的
 // 样本，才能在恢复时由历史重放。
-bool Owner::observe(const std::string& deviceId, DeviceState& state, Sample& sample, Effects& effects) {
+bool Owner::observe(Work& work, DeviceState& state, Sample& sample, Effects& effects) {
+    const auto& deviceId = work.deviceId;
     state.sequence(sample);
     const bool late = sample.observedAtMs < state.reported;
+    work.evaluated |= !late;
     const auto* rules = late ? nullptr : alerts_.find(deviceId);
     const auto previous = rules && rules->previous ? alert::pointValues(*rules, state.points) : alert::PointValues{};
     const auto calculated = state.calculation.advance(sample);
@@ -566,9 +717,9 @@ bool Owner::observe(const std::string& deviceId, DeviceState& state, Sample& sam
         frames[count++] = std::move(frame);
     }
     if (rules) {
-        alerts_.evaluate(*rules, deviceId, previous, alert::pointValues(*rules, state.points), state.reported, sample.observedAtMs, std::span(frames).first(count), effects.alerts);
+        work.offlineAt = alerts_.evaluate(*rules, deviceId, previous, state, sample.observedAtMs, std::span(frames).first(count), effects.alerts);
     }
-    if (count && subscribed_.contains(deviceId)) {
+    if (count && snapshot_->subscribed->contains(deviceId)) {
         // 最后一帧（含派生值）应用完毕后，投递端才能复用该事件的实时视图。
         effects.deltas.back().reportId = effects.events.add(*frames.front(), sample.deviceCode);
     }
@@ -586,8 +737,10 @@ void Owner::announce(ruvia::web_worker_context& context, Effects& effects) {
         changes->history = encode(effects.historic);
         fanout_.publish(context, changes);
     }
-    if (effects.alertIds || !effects.events.empty()) {
-        context.worker_state<std::shared_ptr<Reports>>()->notify({ .alerts = std::move(effects.alertIds) });
+    if (effects.alertIds) {
+        common::changed(context, topic::kAlert, *effects.alertIds);
+    } else if (!effects.events.empty()) {
+        context.worker_state<common::ChangePort>().reports();
     }
     if (reaction_ && sync_.pending()) {
         reaction_->notify();
@@ -607,7 +760,9 @@ void Owner::drop(Work& work, std::string_view reason) {
         delivery.settle(false);
     }
     if (work.samples.empty()) {
-        LOG_ERROR << "derived point expiry failed: device=" << work.deviceId << " reason=" << reason;
+        LOG_ERROR << "device deadline failed: device=" << work.deviceId << " reason=" << reason;
+    } else if (work.expired) {
+        reviews_.insert(work.deviceId);
     }
     diagnostics_.incrementCounter("iot_engine_telemetry_discarded_total", work.samples.size());
 }

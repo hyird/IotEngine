@@ -362,6 +362,8 @@ try {
     const currentLease = await redis.get(`iot:edge:session:${node}`);
     assert(currentLease);
     await db`INSERT INTO edge_task(id,node_id,task_type,request,created_by) VALUES(${expired},${node},'io',${{ channel: 'do0', value: true, session: currentLease, startBeforeMs: Date.now() - 1000 }}::jsonb,${admin})`;
+    // SQL 只预置未投递的任务。解绑、重新绑定 do1 分别提交一次 IO 变更。
+    await request('PUT', `/v1/devices/${owner}`, { externalIo: null });
     await until(
         async () =>
             (await db`SELECT status FROM edge_task WHERE id=${expired}`)[0]?.status === 'failed',
@@ -374,6 +376,7 @@ try {
             jsonb_build_object('channel','do0','value',true,'session',${currentLease}::text,
                 'startBeforeMs',floor(extract(epoch FROM clock_timestamp())*1000)::bigint + 500),
             ${admin})`;
+    await request('PUT', `/v1/devices/${owner}`, { externalIo: { protocolConfigId: scheme } });
     await until(
         async () =>
             (await db`SELECT status FROM edge_task WHERE id=${scheduled}`)[0]?.status === 'failed',
@@ -428,6 +431,7 @@ try {
     await db`DELETE FROM device WHERE id=${owner}`;
     await db`DELETE FROM link WHERE id=${link}`;
     await db`DELETE FROM protocol_config WHERE id IN (${primary},${scheme})`;
+    await db`DELETE FROM outbox_event WHERE aggregate_id=${node} AND event_type='edge.snapshot'`;
     await db`DELETE FROM edge_node WHERE id=${node}`;
     await db`DELETE FROM sys_resource_grant WHERE subject_type='user' AND subject_id=${user}`;
     await db`DELETE FROM sys_user_role WHERE user_id=${user}`;
@@ -437,6 +441,10 @@ try {
         `iot:edge:session:${node}`,
         `iot:edge:io:${node}`,
         `iot:edge:egress:${node}`,
+        `iot:edge:config:${node}`,
+        `iot:edge:config-revision:${node}`,
+        `iot:edge:config-delivery:${node}`,
+        `iot:edge:config-generation:${node}`,
     ]);
     redis.close();
     await db.close();

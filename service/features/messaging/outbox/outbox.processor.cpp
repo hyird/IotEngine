@@ -34,13 +34,10 @@
 #include "service/common/vpn/vpn.message.h"
 #include "service/common/vpn/vpn.port.h"
 #include "service/common/worker/identity.h"
-#include "service/features/alert/alert.processor.h"
-#include "service/features/live/live.processor.h"
 #include "service/features/messaging/messaging.config.h"
 #include "service/features/messaging/outbox/outbox.entity.h"
 #include "service/features/observability/runtime_diagnostics.h"
 #include "service/features/open_access/access_control.h"
-#include "service/features/open_access/event_dispatcher.h"
 #include "service/features/packet_log/expiry/expiry.processor.h"
 #include "service/infra/logging/log.h"
 #include "service/infra/worker/uuid_v7.h"
@@ -142,26 +139,22 @@ ruvia::task<void> publishEvent(ruvia::web_worker_context& context, ruvia::db_row
 void OutboxProcessor::recordPublished(std::uint64_t count) {
     observability_.incrementCounter("iot_engine_outbox_published_total", count);
     observability_.setGauge("iot_engine_outbox_last_batch_size", static_cast<std::int64_t>(count));
+    queues_.metrics.request();
+    if (policy_.retentionDays > 0) {
+        queues_.retention.requestIfUnarmed();
+    }
 }
 
-ruvia::task<void> OutboxProcessor::deliverReports(ruvia::web_worker_context& context, infra::WakeLatch& wake, ruvia::stop_token stop, std::function<void()> changed) {
-    return access::delivery::dispatch(context, wake, stop, [this, changed = std::move(changed)](std::uint64_t count) {
-        recordPublished(count);
-        changed();
-    });
-}
-
-ruvia::task<OutboxProcessor::Batch> OutboxProcessor::advance(ruvia::web_worker_context& context, Lane lane, Acknowledgements previous, bool admit) {
+ruvia::task<OutboxProcessor::Batch> OutboxProcessor::advance(ruvia::web_worker_context& context, Lane lane, Acknowledgements& previous, bool admit) {
     Batch batch{};
     if (admit) {
         batch.claimId = infra::nextUuidV7(context.worker_state<common::UuidV7State>());
         observability_.incrementCounter("iot_engine_outbox_dispatch_checks_total");
     }
-    const bool acknowledged = !previous.ids.empty();
-    if (!acknowledged) {
-        previous.ids.push_back('{');
+    // 连接出错时仍按原 claim 和 ID 重试结算。只有读取到提交结果才释放这批确认。
+    if (!previous.empty() && previous.ids.back() != '}') {
+        previous.ids.push_back('}');
     }
-    previous.ids.push_back('}');
     const auto claim = [](const std::string& id) {
         return id.empty() ? ruvia::db_value(nullptr) : ruvia::db_value(std::string_view(id));
     };
@@ -169,11 +162,14 @@ ruvia::task<OutboxProcessor::Batch> OutboxProcessor::advance(ruvia::web_worker_c
                                                      : kBatchActions;
     // 从发出请求前计时。即便连接池或同步提交耗时过长，也不能在租约后开始外部动作。
     batch.started = Clock::now();
-    auto rows = co_await ruvia::db(context).query(kAdvanceOutbox, std::move(previous.ids), claim(previous.claimId), lane == Lane::Vpn, limit, claim(batch.claimId), static_cast<int>(kClaimLease.count()), kBatchBytes);
+    const auto ids = previous.empty() ? std::string_view("{}") : std::string_view(previous.ids);
+    auto rows = co_await ruvia::db(context).query(kAdvanceOutbox, ids, claim(previous.claimId), lane == Lane::Vpn, limit, claim(batch.claimId), static_cast<int>(kClaimLease.count()), kBatchBytes);
     const auto first = rows.front();
-    if (acknowledged) {
+    if (!previous.empty()) {
+        previous.ids.clear();
         recordPublished(static_cast<std::uint64_t>(first.at("acked").as<std::int64_t>().value()));
     }
+    previous.claimId.clear();
     if (!first.at("id").is_null()) {
         batch.rows.emplace(std::move(rows));
     } else if (const auto delay = first.at("delay").as<std::int64_t>()) {
@@ -212,6 +208,7 @@ ruvia::task<void> OutboxProcessor::publish(ruvia::web_worker_context& context, B
             retry.and_where(ownsClaim(published.claimId));
             if ((co_await retry.execute()).affected_rows()) {
                 observability_.incrementCounter("iot_engine_outbox_publish_retries_total");
+                queues_.metrics.request();
             }
         } else {
             append(published.ids, id);
@@ -219,73 +216,52 @@ ruvia::task<void> OutboxProcessor::publish(ruvia::web_worker_context& context, B
     }
 }
 
-ruvia::task<void> OutboxProcessor::refresh(ruvia::web_worker_context& context, const message::live::ChangeSet& changes) {
-    const auto& scope = context.worker_state<std::optional<common::WorkerIdentity>>().value().channels;
-    const auto redis = ruvia::redis(context);
-    for (const auto& [topic, ids] : changes.topics) {
-        const auto changed = ids ? std::vector<std::string>(ids->begin(), ids->end()) : std::vector<std::string>{};
-        co_await live::publish(redis, scope, topic, changed);
-    }
-}
-
-ruvia::task<void> OutboxProcessor::collectMetrics(ruvia::web_worker_context& context) {
+ruvia::task<OutboxProcessor::Deadline> OutboxProcessor::collectMetrics(ruvia::web_worker_context& context) {
     const auto metricsBuilder = outboxMetricsQuery(ruvia::db(context));
     const auto rows = co_await metricsBuilder.get_many<OutboxMetrics>();
     const auto& metrics = rows.front();
-    const auto pending = metrics.get<"pending">();
-    const auto deadLettered = metrics.get<"dead_lettered">();
-    oldestOutboxAtMs_ = metrics.get<"oldest_at_ms">();
-    observability_.setOutbox(pending, deadLettered, oldestOutboxAtMs_);
-    updateAlert("outbox_pending", pending, policy_.pendingAlertThreshold);
-    updateAgeAlert();
-    updateAlert("outbox_dead_lettered", deadLettered, policy_.deadLetterAlertThreshold);
-}
-
-std::optional<std::chrono::steady_clock::time_point> OutboxProcessor::nextAgeAlert() const {
-    if (oldestOutboxAtMs_ == 0 || policy_.oldestAgeAlertMs <= 0 || ageAlertActive_) {
-        return std::nullopt;
-    }
-    const auto delay = oldestOutboxAtMs_ + policy_.oldestAgeAlertMs - service::message::utcNowMilliseconds();
-    return ruvia::deadline_after(std::chrono::milliseconds(delay));
-}
-
-void OutboxProcessor::updateAgeAlert() {
-    const auto age = oldestOutboxAtMs_ == 0 ? 0 : std::max<std::int64_t>(0, service::message::utcNowMilliseconds() - oldestOutboxAtMs_);
-    ageAlertActive_ = policy_.oldestAgeAlertMs > 0 && age >= policy_.oldestAgeAlertMs;
-    updateAlert("outbox_oldest_age", age, policy_.oldestAgeAlertMs);
-}
-
-ruvia::task<std::optional<OutboxProcessor::Clock::time_point>> OutboxProcessor::checkOffline(ruvia::web_worker_context& context, ruvia::stop_token stop) {
-    while (!stop.stop_requested()) {
-        const auto deadline = co_await alert::OfflineMonitor::nextDeadline(context);
-        if (!deadline || stop.stop_requested()) {
-            co_return std::nullopt;
+    const auto previous = queues_.sample.load();
+    auto sample = std::make_shared<observability::OutboxSample>();
+    sample->worker = observability_.workerIndex();
+    sample->pending = metrics.get<"pending">();
+    sample->deadLettered = metrics.get<"dead_lettered">();
+    sample->oldestAtMs = metrics.get<"oldest_at_ms">();
+    sample->retentionDays = policy_.retentionDays;
+    const auto now = message::utcNowMilliseconds();
+    const auto update = [&](const char* name, std::int64_t value, std::int64_t threshold) {
+        const bool active = threshold > 0 && value >= threshold;
+        auto& alert = sample->alerts[name];
+        alert.active = active;
+        alert.detail = "value=" + std::to_string(value) + ", threshold=" + std::to_string(threshold);
+        const auto* old = previous ? &previous->alerts.at(name) : nullptr;
+        if (old && old->active == active) {
+            alert.changedAtMs = old->changedAtMs;
+        } else {
+            alert.changedAtMs = now;
+            if (old || active) {
+                LOG_WARN << "operational alert " << (active ? "active" : "cleared")
+                         << ": " << name << " (" << alert.detail << ")";
+            }
         }
-        const auto delay = *deadline - message::utcNowMilliseconds();
-        if (delay > 0) {
-            co_return ruvia::deadline_after(std::chrono::milliseconds(delay));
-        }
-        co_await alert::OfflineMonitor::evaluateDue(context);
+    };
+    const auto age = sample->oldestAtMs == 0 ? 0 : (std::max)(std::int64_t{ 0 }, now - sample->oldestAtMs);
+    update("outbox_pending", sample->pending, policy_.pendingAlertThreshold);
+    update("outbox_oldest_age", age, policy_.oldestAgeAlertMs);
+    update("outbox_dead_lettered", sample->deadLettered, policy_.deadLetterAlertThreshold);
+    Deadline deadline;
+    if (sample->oldestAtMs != 0 && policy_.oldestAgeAlertMs > age) {
+        deadline = ruvia::deadline_after(std::chrono::milliseconds(policy_.oldestAgeAlertMs - age));
     }
-    co_return std::nullopt;
+    queues_.sample.store(std::move(sample));
+    co_return deadline;
 }
 
-ruvia::task<std::chrono::steady_clock::time_point> OutboxProcessor::cleanup(ruvia::web_worker_context& context) {
+ruvia::task<OutboxProcessor::Deadline> OutboxProcessor::cleanup(ruvia::web_worker_context& context) {
     auto prune = ruvia::db(context).repository<Outbox>().query_builder();
     const auto days = ruvia::db_expr::value(static_cast<std::int32_t>(policy_.retentionDays));
     prune.from_nothing().select(ruvia::db_expr::call("prune_outbox", { days }), "delay");
     const auto delay = co_await prune.get_scalar<std::int64_t>();
-    co_return ruvia::deadline_after(std::chrono::milliseconds(delay.value()));
-}
-
-void OutboxProcessor::updateAlert(std::string name, std::int64_t value, std::int64_t threshold) {
-    const bool active = threshold > 0 && value >= threshold;
-    const auto detail = "value=" + std::to_string(value) +
-        ", threshold=" + std::to_string(threshold);
-    if (observability_.setAlertState(name, active, detail)) {
-        LOG_WARN << "operational alert " << (active ? "active" : "cleared")
-                 << ": " << name << " (" << detail << ")";
-    }
+    co_return delay ? Deadline(ruvia::deadline_after(std::chrono::milliseconds(*delay))) : std::nullopt;
 }
 
 } // namespace service::messaging::outbox

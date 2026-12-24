@@ -22,6 +22,7 @@
 
 #include "service/common/database/advisory_lock.h"
 #include "service/common/http/http.h"
+#include "service/common/live/change.port.h"
 #include "service/common/telemetry/derived_point.h"
 #include "service/common/telemetry/latest.message.h"
 #include "service/common/telemetry/telemetry.port.h"
@@ -425,6 +426,8 @@ ruvia::task<void> SyncRuleService::create(service::middleware::RequestContext& c
             id
         );
     });
+    common::changed(c, message::live::topic::kAuth);
+    common::changed(c, message::live::topic::kSync, id);
 }
 
 ruvia::task<void> SyncRuleService::update(service::middleware::RequestContext& c, std::string_view id, const SyncRuleInput& input) {
@@ -462,6 +465,7 @@ ruvia::task<void> SyncRuleService::update(service::middleware::RequestContext& c
             service::common::fail(kSyncRuleMissing, "同步规则不存在", 404);
         }
     });
+    common::changed(c, message::live::topic::kSync, id);
 }
 
 ruvia::task<void> SyncRuleService::remove(service::middleware::RequestContext& c, std::string_view id) {
@@ -480,6 +484,7 @@ ruvia::task<void> SyncRuleService::remove(service::middleware::RequestContext& c
             service::common::fail(kSyncRuleMissing, "同步规则不存在", 404);
         }
     });
+    common::changed(c, message::live::topic::kSync, id);
 }
 
 } // namespace service::sync

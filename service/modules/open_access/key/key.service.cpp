@@ -17,6 +17,7 @@
 #include "service/common/access/access.port.h"
 #include "service/common/database/expression.h"
 #include "service/common/http/http.h"
+#include "service/common/live/change.port.h"
 #include "service/common/types/uuid.h"
 #include "service/infra/worker/uuid_v7.h"
 #include "service/modules/device/device.tables.entity.h"
@@ -50,8 +51,13 @@ ruvia::task<void> stageKeyRefresh(service::middleware::RequestContext& c, ruvia:
     (void)co_await tx.repository<system::entities::OutboxEventEntity>().insert(event);
 }
 
-ruvia::task<void> notifyKeyCommitted(service::middleware::RequestContext& c) {
-    co_await service::common::requirePort<service::common::AccessControlPort>(c, "Access control port is not registered")
+ruvia::task<void> notifyKeyCommitted(service::middleware::RequestContext& c, bool deliveryChanged) {
+    common::outboxReady(c);
+    common::changed(c, message::live::topic::kAuth);
+    if (deliveryChanged) {
+        common::changed(c, message::live::topic::kDeliveryTarget);
+    }
+    return service::common::requirePort<service::common::AccessControlPort>(c, "Access control port is not registered")
         .refresh(service::common::connectionContext(c));
 }
 
@@ -175,7 +181,7 @@ ruvia::task<CreatedAccessKey> AccessKeyService::create(service::middleware::Requ
         );
         co_await stageKeyRefresh(c, transaction, id, "created");
     });
-    co_await notifyKeyCommitted(c);
+    co_await notifyKeyCommitted(c, !devices.empty());
 
     CreatedAccessKey result;
     result.set<"id">(id).set<"name">(name).set<"status">(status).set<"scopes">(std::move(scopeValues)).set<"deviceIds">(accessStrings(devices)).set<"accessKey">(std::move(rawKey)).set<"accessKeyPrefix">(std::move(prefix));
@@ -217,7 +223,7 @@ ruvia::task<void> AccessKeyService::update(service::middleware::RequestContext& 
         }
         co_await stageKeyRefresh(c, transaction, id, "updated");
     });
-    co_await notifyKeyCommitted(c);
+    co_await notifyKeyCommitted(c, payload.get<"deviceIds">() || payload.get<"status">() || payload.get<"scopes">() || payload.is_present<"expiresAt">());
 }
 
 ruvia::task<RotatedAccessKey> AccessKeyService::rotate(service::middleware::RequestContext& c, std::string_view id) {
@@ -233,7 +239,7 @@ ruvia::task<RotatedAccessKey> AccessKeyService::rotate(service::middleware::Requ
         (void)co_await updateBuilder.execute();
         co_await stageKeyRefresh(c, transaction, id, "rotated");
     });
-    co_await notifyKeyCommitted(c);
+    co_await notifyKeyCommitted(c, false);
     RotatedAccessKey result;
     result.set<"id">(id).set<"name">(existing.name).set<"accessKey">(std::move(rawKey)).set<"accessKeyPrefix">(std::move(prefix));
     co_return result;
@@ -242,17 +248,18 @@ ruvia::task<RotatedAccessKey> AccessKeyService::rotate(service::middleware::Requ
 ruvia::task<void> AccessKeyService::remove(service::middleware::RequestContext& c, std::string_view id) {
     service::common::requireUuid(kInvalidRequestErrorCode, id, "调用配置 ID 无效");
     (void)co_await KeyAuthorization::requireKey(c, id, "manage");
-    co_await db(c).in_transaction([&](ruvia::db_transaction& transaction) -> ruvia::task<void> {
+    const auto removedTargets = co_await db(c).in_transaction([&](ruvia::db_transaction& transaction) -> ruvia::task<bool> {
         using Target = entities::OpenDeliveryTargetEntity;
         auto targets = transaction.repository<Target>().update_builder();
         targets.set(Target::column<"deleted_at">().set_now()).set(Target::column<"updated_at">().set_now()).where((Target::column<"access_key_id">().to_expr() == sql::uuid(id)) && Target::column<"deleted_at">().is_null());
-        (void)co_await targets.execute();
+        const auto removed = (co_await targets.execute()).affected_rows();
         auto keyUpdateBuilder = transaction.repository<entities::OpenAccessKeyEntity>().update_builder();
         keyUpdateBuilder.set(entities::OpenAccessKeyEntity::column<"deleted_at">().set_now()).set(entities::OpenAccessKeyEntity::column<"updated_at">().set_now()).where((entities::OpenAccessKeyEntity::column<"id">().to_expr() == sql::uuid(id)) && entities::OpenAccessKeyEntity::column<"deleted_at">().is_null());
         (void)co_await keyUpdateBuilder.execute();
         co_await stageKeyRefresh(c, transaction, id, "deleted");
+        co_return removed != 0;
     });
-    co_await notifyKeyCommitted(c);
+    co_await notifyKeyCommitted(c, removedTargets);
 }
 
 } // namespace service::open_access

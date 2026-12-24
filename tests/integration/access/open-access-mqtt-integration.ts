@@ -10,8 +10,6 @@ import {
 
 const db = new Bun.SQL(databaseUrl);
 const admin = ADMIN_USER_ID;
-const user = crypto.randomUUID();
-const role = crypto.randomUUID();
 const name = `delivery_${crypto.randomUUID()}`;
 const device = crypto.randomUUID(),
     peer = crypto.randomUUID(),
@@ -33,7 +31,7 @@ const messages: { topic: string; body: DeliveryBody }[] = [];
 let key = '',
     destination = '',
     webhook = '';
-const webhookBodies: Record<string, unknown>[] = [];
+const webhookBodies: DeliveryBody[] = [];
 let failingWebhook = '';
 const receiver = Bun.serve({
     hostname: '127.0.0.1',
@@ -202,12 +200,15 @@ async function waitForPublication(eventId: string) {
     }, 'delivery event was not acknowledged');
 }
 
-async function publish(event: string, eventId = crypto.randomUUID(), waitForAck = false) {
-    const aggregate = event === 'device.data.reported' ? 'telemetry' : 'alert';
+// SQL prepares durable queue states; a committed target change starts dispatch.
+const setWebhookTrace = (id: string) =>
+    request('PUT', `/v1/open-access/webhooks/${webhook}`, { headers: { 'X-Trace': id } });
+
+async function publishAlert(id: string) {
     await db`INSERT INTO outbox_event(id,event_type,aggregate_type,aggregate_id,action,schema_version,payload)
-        VALUES(${eventId},${event},${aggregate},${device},'test',1,${payload()}::text::jsonb)`;
-    if (waitForAck) await waitForPublication(eventId);
-    return eventId;
+        VALUES(${id},'device.alert.triggered','alert',${device},'active',1,${payload()}::text::jsonb)`;
+    await setWebhookTrace(id);
+    await waitForPublication(id);
 }
 
 async function pendingRetry(id: string, target: string) {
@@ -245,6 +246,7 @@ async function publishOrderedPair() {
         await tx`INSERT INTO open_delivery_progress(event_id,target_id,access_key_id,kind,attempts)
             VALUES(${other},${webhook},${key},'webhook',1)`;
     });
+    await setWebhookTrace(alert);
     await until(
         () =>
             webhookBodies.some((body) => body.deliveryId === command) &&
@@ -293,7 +295,7 @@ async function publishOrderedPair() {
 }
 
 // Recreate a published event with an outstanding target, without an in-memory timer.
-async function recoverAbandonedRetry(reconnect: boolean) {
+async function recoverAbandonedRetry() {
     const event = 'device.alert.triggered';
     const deliveryId = crypto.randomUUID();
     const time = new Date().toISOString();
@@ -303,15 +305,8 @@ async function recoverAbandonedRetry(reconnect: boolean) {
             VALUES(${deliveryId},${event},'alert',${device},'active',1,${payload()}::text::jsonb,now())`;
         await tx`INSERT INTO open_delivery_progress(event_id,target_id,access_key_id,kind,attempts,retry_at,expires_at,body)
             VALUES(${deliveryId},${webhook},${key},'webhook',1,now()+interval '400 milliseconds',now()+interval '1 minute',${JSON.stringify(body)})`;
-        if (!reconnect) await tx`SELECT pg_notify('iot_changed','outbox')`;
     });
-    if (reconnect) {
-        // Commit before interrupting LISTEN so even an immediate reconnect sees the durable state.
-        const [row] =
-            await db`SELECT pg_terminate_backend(pid, 3000) AS stopped FROM pg_stat_activity
-            WHERE datname=current_database() AND usename=current_user AND application_name='iot-outbox-listener'`;
-        assert.equal(row?.stopped, true);
-    }
+    await setWebhookTrace(deliveryId);
     await assertRetrySettled(event, deliveryId, webhook);
     assert.deepEqual(
         webhookBodies.filter((row) => row.deliveryId === deliveryId),
@@ -422,9 +417,18 @@ try {
         ]
     );
     await request('GET', '/v1/open-access/mqtt-configs', undefined, 401, null);
-    await db`INSERT INTO sys_user(id,username,password_hash) VALUES(${user},${user},'test-unused')`;
-    await db`INSERT INTO sys_role(id,name,code,permissions) VALUES(${role},${role},${role},'["iot:open-access:query"]'::jsonb)`;
-    await db`INSERT INTO sys_user_role(id,user_id,role_id) VALUES(${crypto.randomUUID()},${user},${role})`;
+    await request('POST', '/v1/roles', {
+        name,
+        code: name,
+        permissions: ['iot:open-access:query'],
+    });
+    const [role] = await db`SELECT id FROM sys_role WHERE code=${name}`;
+    await request('POST', '/v1/users', {
+        username: name,
+        password: 'disposable-test-password',
+        role_ids: [role.id],
+    });
+    const [{ id: user }] = await db`SELECT id FROM sys_user WHERE username=${name}`;
     await ensureAuthSession(db, user);
     await request('POST', '/v1/open-access/mqtt-configs', {}, 403, user);
     key = (
@@ -450,15 +454,43 @@ try {
         { ...config, brokerUrl: 'http://example.com' },
         400
     );
-    await request('POST', '/v1/open-access/mqtt-configs', config);
-    webhook = (
-        await request('POST', '/v1/open-access/webhooks', {
-            accessKeyId: key,
-            name,
-            url: `http://127.0.0.1:${receiver.port}/events`,
-            eventTypes: config.eventTypes,
-        })
-    ).id;
+    // A device commit starts one policy read. Hold it after the alert query,
+    // then change subscriptions. The next report must wait for the newer read.
+    let firstReport: Promise<void> | undefined;
+    let confirmed = false;
+    await db.begin(async (tx) => {
+        await tx`LOCK TABLE data_sync_rule IN ACCESS EXCLUSIVE MODE`;
+        await request('PUT', `/v1/devices/${peer}/debug`, { enabled: true });
+        await until(async () => {
+            const rows = await tx`SELECT 1 FROM pg_locks s JOIN pg_locks a USING (pid, database)
+                WHERE s.relation='data_sync_rule'::regclass AND NOT s.granted
+                  AND a.relation='alert_rule'::regclass AND a.granted
+                  AND pg_backend_pid() = ANY(pg_blocking_pids(s.pid))`;
+            return rows.length > 0;
+        }, 'the first shared policy read did not reach its sync routes');
+        await request('POST', '/v1/open-access/mqtt-configs', config);
+        webhook = (
+            await request('POST', '/v1/open-access/webhooks', {
+                accessKeyId: key,
+                name,
+                url: `http://127.0.0.1:${receiver.port}/events`,
+                eventTypes: config.eventTypes,
+            })
+        ).id;
+        firstReport = report(writePoint, 30).then(() => {
+            confirmed = true;
+        });
+        await Bun.sleep(500);
+        assert.equal(confirmed, false, 'the new subscription was skipped before ACK');
+    });
+    await firstReport;
+    await request('PUT', `/v1/devices/${peer}/debug`, { enabled: false });
+    // Compare authorization views only after delivery has finished updating the target.
+    await until(async () => {
+        const [row] =
+            await db`SELECT last_success_at FROM open_delivery_target WHERE id=${webhook}`;
+        return !!row?.last_success_at;
+    }, 'the first subscribed report did not reach the webhook');
     const listed = await request('GET', '/v1/open-access/mqtt-configs');
     const item = listed.find((row: { name: string }) => row.name === name);
     assert(item?.hasPassword);
@@ -498,8 +530,13 @@ try {
     await request('DELETE', `/v1/open-access/mqtt-configs/${webhook}`, undefined, 404);
     // Even an open_webhook grant naming an MQTT UUID cannot authorize MQTT reads.
     for (const target of [webhook, destination]) {
-        await db`INSERT INTO sys_resource_grant(id,subject_type,subject_id,resource_type,resource_id,actions,created_by)
-            VALUES(${crypto.randomUUID()},'user',${user},'open_webhook',${target},'["read"]'::jsonb,${admin})`;
+        await request('PUT', '/v1/auth/grants', {
+            subject_type: 'user',
+            subject_id: user,
+            resource_type: 'open_webhook',
+            resource_id: target,
+            actions: ['read'],
+        });
     }
     assert.deepEqual(await request('GET', hooksUrl, undefined, 200, user), hooks);
     assert.deepEqual(await request('GET', mqttUrl, undefined, 200, user), []);
@@ -517,20 +554,26 @@ try {
         { errno: '23514' },
         'MQTT must not inherit a webhook TLS bypass'
     );
-    // 新建的投递目标异步生效，此前的上报不产生事件。投递内容取完整实时视图。
+    // 目标提交后的第一条上报即须投递，内容取完整实时视图。
     const published = (value: number) =>
         messages.find((row) =>
             row.body.data.points?.some((point) => point.id === writePoint && point.value === value)
         );
-    await until(
-        async () => {
-            if (!published(30)) await report(writePoint, 30);
-            return !!published(30);
-        },
-        'telemetry was not published',
-        25000,
-        250
-    );
+    // While MQTT is unavailable the successful webhook carries the real report ID.
+    async function reportForRetry(value: number) {
+        await report(writePoint, value);
+        let id = '';
+        await until(() => {
+            const report = webhookBodies.find((body) =>
+                body.data.points?.some((point) => point.id === writePoint && point.value === value)
+            );
+            if (!report) return false;
+            id = report.deliveryId;
+            return true;
+        }, 'missing webhook for the failed MQTT report');
+        return id;
+    }
+    await until(() => !!published(30), 'the first subscribed report was lost', 25000, 250);
     const delivered = published(30);
     assert(delivered?.body.data.points, 'telemetry event did not include points');
     const event = delivered.body.deliveryId;
@@ -607,8 +650,8 @@ try {
         ...config,
         password: 'wrong-password',
     });
-    const retry = crypto.randomUUID();
-    await publish('device.data.reported', retry, true);
+    const retry = await reportForRetry(32);
+    await waitForPublication(retry);
     assert(await pendingRetry(retry, destination));
     await until(
         async () =>
@@ -645,7 +688,7 @@ try {
             ...config,
             brokerUrl: wrongHost.href,
         });
-        const rejected = await publish('device.data.reported');
+        const rejected = await reportForRetry(33);
         await until(
             async () =>
                 (
@@ -710,6 +753,7 @@ try {
     // Recovery after result commit but before the parent ACK must not replay a target.
     const previous = (await request('GET', mqttUrl))[0];
     await db`UPDATE outbox_event SET published_at=NULL WHERE id=${retry}`;
+    await setWebhookTrace(retry);
     await waitForPublication(retry);
     assert.equal(messages.filter((row) => row.body.deliveryId === retry).length, 1);
     assert.equal(webhookBodies.filter((body) => body.deliveryId === retry).length, 1);
@@ -740,15 +784,14 @@ try {
     assert.equal(await storedPassword(), null);
     assert.equal((await request('GET', mqttUrl))[0].hasPassword, false);
     await request('PUT', `/v1/open-access/mqtt-configs/${destination}`, config);
-    await recoverAbandonedRetry(false);
-    await recoverAbandonedRetry(true);
+    await recoverAbandonedRetry();
 
-    // Revoke in PostgreSQL without first invalidating the worker's local
-    // catalog. The due retry must see the committed state even without a wake.
+    // Deliberately omit a target change: the scheduled retry must recheck
+    // committed permissions even without a new dispatch signal.
     for (const revoke of ['binding', 'scope']) {
         const id = crypto.randomUUID();
         failingWebhook = id;
-        await publish('device.alert.triggered', id, true);
+        await publishAlert(id);
         await until(
             () => pendingRetry(id, webhook),
             'failed webhook was acknowledged without durable retry'
@@ -780,7 +823,8 @@ try {
     }
     await request('PUT', `/v1/open-access/keys/${key}`, { scopes: ['device:realtime'] });
     await request('PUT', `/v1/open-access/mqtt-configs/${destination}`, config, 403);
-    const denied = await publish('device.alert.triggered', crypto.randomUUID(), true);
+    const denied = crypto.randomUUID();
+    await publishAlert(denied);
     assert(!messages.some((row) => row.body.deliveryId === denied));
     assert(!webhookBodies.some((row) => row.deliveryId === denied));
     await request('DELETE', `/v1/open-access/keys/${key}`);
@@ -810,9 +854,10 @@ try {
     await db`UPDATE device SET deleted_at=NOW() WHERE id IN (${device}, ${peer})`;
     await db`UPDATE link SET status='disabled',deleted_at=NOW() WHERE id=${link}`;
     await db`UPDATE protocol_config SET deleted_at=NOW() WHERE id=${model}`;
-    await db`DELETE FROM sys_resource_grant WHERE subject_type='user' AND subject_id=${user}`;
-    await db`DELETE FROM sys_user_role WHERE user_id=${user}`;
-    await db`DELETE FROM sys_role WHERE id=${role}`;
-    await db`DELETE FROM sys_user WHERE id=${user}`;
+    await db`DELETE FROM sys_resource_grant WHERE subject_type='user'
+        AND subject_id IN (SELECT id FROM sys_user WHERE username=${name})`;
+    await db`DELETE FROM sys_user_role WHERE user_id IN (SELECT id FROM sys_user WHERE username=${name})`;
+    await db`DELETE FROM sys_user WHERE username=${name}`;
+    await db`DELETE FROM sys_role WHERE code=${name}`;
     await db.close();
 }

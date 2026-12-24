@@ -12,6 +12,7 @@
 #include <ruvia/db_repository.h>
 
 #include "service/common/http/http.h"
+#include "service/common/live/change.port.h"
 #include "service/common/types/uuid.h"
 #include "service/infra/worker/uuid_v7.h"
 #include "service/modules/alert/alert.error.h"
@@ -74,23 +75,38 @@ ruvia::task<void> ensureRuleName(service::middleware::RequestContext& c, std::st
 }
 
 ruvia::task<void> resolveAndRemove(service::middleware::RequestContext& c, ruvia::db_predicate records, ruvia::db_predicate rules) {
-    co_await db(c).in_transaction([&records, &rules](ruvia::db_transaction& transaction) -> ruvia::task<void> {
+    struct Removed final {
+        std::vector<std::string> rules;
+        std::vector<std::string> records;
+    };
+
+    const auto removed = co_await db(c).in_transaction([&records, &rules](ruvia::db_transaction& transaction) -> ruvia::task<Removed> {
         // Fence evaluators first: one already holding the rule may still
         // commit a record. Resolve from the snapshot after that writer exits.
         auto rulesBuilder = transaction.repository<Rule>().update_builder();
         rulesBuilder.set(Rule::column<"deleted_at">().set_now())
             .set(Rule::column<"updated_at">().set_now())
             .and_where(rules)
-            .and_where(Rule::column<"deleted_at">().is_null());
-        (void)co_await rulesBuilder.execute();
+            .and_where(Rule::column<"deleted_at">().is_null())
+            .returning({ { "id", Rule::column<"id">().to_expr().cast(Type::text) } });
+        Removed result;
+        result.rules = co_await rulesBuilder.get_scalars<std::string>();
         auto recordsBuilder = transaction.repository<Record>().update_builder();
         recordsBuilder.set(Record::column<"status">().set("resolved"))
             .set(Record::column<"resolved_at">().set_now())
             .set(Record::column<"updated_at">().set_now())
             .and_where(records)
-            .and_where(Record::column<"status">().in({ "active", "acknowledged" }));
-        (void)co_await recordsBuilder.execute();
+            .and_where(Record::column<"status">().in({ "active", "acknowledged" }))
+            .returning({ { "id", Record::column<"id">().to_expr().cast(Type::text) } });
+        result.records = co_await recordsBuilder.get_scalars<std::string>();
+        co_return result;
     });
+    if (!removed.rules.empty()) {
+        common::changed(c, message::live::topic::kAlertRule, message::live::joinIds(removed.rules));
+    }
+    if (!removed.records.empty()) {
+        common::changed(c, message::live::topic::kAlert, message::live::joinIds(removed.records));
+    }
 }
 
 } // namespace
@@ -166,6 +182,8 @@ ruvia::task<void> AlertRuleService::create(service::middleware::RequestContext& 
             id
         );
     });
+    common::changed(c, message::live::topic::kAuth);
+    common::changed(c, message::live::topic::kAlertRule, id);
 }
 
 ruvia::task<void> AlertRuleService::update(service::middleware::RequestContext& c, std::string_view id, const RuleInput& input) {
@@ -188,7 +206,9 @@ ruvia::task<void> AlertRuleService::update(service::middleware::RequestContext& 
         .set(Rule::column<"updated_at">().set_now())
         .and_where(ruvia::db_expr::column(Rule::column_name<"id">()) == ruvia::db_expr::value(id).cast(Type::uuid))
         .and_where(ruvia::db_expr::column(Rule::column_name<"deleted_at">()).is_null());
-    (void)co_await queryBuilder.execute();
+    if ((co_await queryBuilder.execute()).affected_rows()) {
+        common::changed(c, message::live::topic::kAlertRule, id);
+    }
 }
 
 ruvia::task<void> AlertRuleService::remove(service::middleware::RequestContext& c, std::string_view id) {

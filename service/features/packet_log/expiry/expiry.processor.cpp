@@ -15,6 +15,7 @@
 #include "service/common/database/advisory_lock.h"
 #include "service/common/database/expression.h"
 #include "service/common/edge/snapshot.port.h"
+#include "service/common/live/change.port.h"
 #include "service/common/packet_log/packet_log.message.h"
 #include "service/features/packet_log/expiry/expiry.entity.h"
 #include "service/modules/device/device.tables.entity.h"
@@ -29,16 +30,20 @@ using Device = service::device::entities::DeviceEntity;
 using Link = service::link::entities::LinkEntity;
 using Node = service::edge_node::entities::EdgeNodeEntity;
 
+enum class Expiry { stale,
+                    disabled,
+                    snapshot };
+
 // The acquisition fence is always acquired before the event row, including
 // in management writes that supersede this event via the debug trigger.
 template <typename Resource>
-ruvia::task<void> disable(ruvia::web_worker_context& context, ruvia::db_transaction& tx, std::string_view id) {
+ruvia::task<Expiry> disable(ruvia::web_worker_context& context, ruvia::db_transaction& tx, std::string_view id) {
     auto changed = tx.repository<Resource>().update_builder();
     changed.set(Resource::template column<"debug_enabled">().set(false))
         .set(Resource::template column<"updated_at">().set_now())
         .where(common::database::activeId<Resource>(id) && Resource::template column<"debug_enabled">().is_true());
     if (!(co_await changed.execute()).affected_rows()) {
-        co_return;
+        co_return Expiry::stale;
     }
     auto target = tx.repository<Link>().query_builder("l");
     if constexpr (std::is_same_v<Resource, Device>) {
@@ -53,7 +58,9 @@ ruvia::task<void> disable(ruvia::web_worker_context& context, ruvia::db_transact
         .select({ Resource::template column<"created_by">(std::is_same_v<Resource, Device> ? "d" : "l").coalesce_text(), Link::column<"edge_node_id">("l").coalesce_text() });
     if (const auto row = co_await target.get_first<entities::DebugTarget>(); row && ruvia::uuid::try_parse(row->get<"created_by">())) {
         (void)co_await common::stageEdgeSnapshot(context, tx, row->get<"edge_node_id">(), row->get<"created_by">());
+        co_return Expiry::snapshot;
     }
+    co_return Expiry::disabled;
 }
 } // namespace
 
@@ -77,10 +84,12 @@ ruvia::task<void> expireDebug(ruvia::web_worker_context& context, std::string_vi
             .set(Outbox::column<"attempts">().set(0))
             .set(Outbox::column<"last_error">().set_null())
             .where(Outbox::column<"id">() == eventId && Outbox::column<"claim_id">() == claimId);
-        (void)co_await postpone.execute();
+        if ((co_await postpone.execute()).affected_rows()) {
+            common::outboxReady(context);
+        }
         co_return;
     }
-    co_await ruvia::db(context).in_transaction([&context, eventId, claimId, kind, id](ruvia::db_transaction& tx) -> ruvia::task<void> {
+    const auto result = co_await ruvia::db(context).in_transaction([&context, eventId, claimId, kind, id](ruvia::db_transaction& tx) -> ruvia::task<Expiry> {
         co_await ruvia::pg_transaction(tx).advisory_lock(message::lock::kAcquisitionConfiguration);
         auto claim = tx.repository<Outbox>().query_builder();
         claim.select({ Outbox::column<"id">().select() })
@@ -88,14 +97,19 @@ ruvia::task<void> expireDebug(ruvia::web_worker_context& context, std::string_vi
             .and_where(Outbox::column<"available_at">().to_expr() > ruvia::pg_expr::clock_timestamp())
             .lock({ .mode_ = ruvia::db_row_lock::update });
         if (!co_await claim.get_scalar<std::string>()) {
-            co_return;
+            co_return Expiry::stale;
         }
         if (kind == "device") {
-            co_await disable<Device>(context, tx, id);
-        } else {
-            co_await disable<Link>(context, tx, id);
+            co_return co_await disable<Device>(context, tx, id);
         }
+        co_return co_await disable<Link>(context, tx, id);
     });
+    if (result != Expiry::stale) {
+        common::changed(context, kind == "device" ? message::live::topic::kDevice : message::live::topic::kLink, id);
+    }
+    if (result == Expiry::snapshot) {
+        common::outboxReady(context);
+    }
 }
 
 } // namespace service::packet_log

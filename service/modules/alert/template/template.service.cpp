@@ -5,6 +5,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include <ruvia/db_executor.h>
 #include <ruvia/db_pg_query.h>
@@ -13,6 +14,7 @@
 #include <ruvia/model_json.h>
 
 #include "service/common/http/http.h"
+#include "service/common/live/change.port.h"
 #include "service/common/types/uuid.h"
 #include "service/infra/worker/uuid_v7.h"
 #include "service/modules/alert/alert.entity.h"
@@ -165,6 +167,7 @@ ruvia::task<void> AlertTemplateService::create(service::middleware::RequestConte
     });
     queryBuilder.insert_from(queryColumns, queryValues.query());
     (void)co_await queryBuilder.execute();
+    common::changed(c, message::live::topic::kAlertRule);
 }
 
 ruvia::task<void> AlertTemplateService::update(service::middleware::RequestContext& c, std::string_view id, const TemplateInput& input) {
@@ -190,7 +193,9 @@ ruvia::task<void> AlertTemplateService::update(service::middleware::RequestConte
         .set(Template::column<"updated_at">().set_now())
         .and_where(ruvia::db_expr::column(Template::column_name<"id">()) == ruvia::db_expr::value(id).cast(Type::uuid))
         .and_where(ruvia::db_expr::column(Template::column_name<"deleted_at">()).is_null());
-    (void)co_await queryBuilder.execute();
+    if ((co_await queryBuilder.execute()).affected_rows()) {
+        common::changed(c, message::live::topic::kAlertRule);
+    }
 }
 
 ruvia::task<void> AlertTemplateService::remove(service::middleware::RequestContext& c, std::string_view id) {
@@ -201,7 +206,9 @@ ruvia::task<void> AlertTemplateService::remove(service::middleware::RequestConte
         .set(Template::column<"updated_at">().set_now())
         .and_where(ruvia::db_expr::column(Template::column_name<"id">()) == ruvia::db_expr::value(id).cast(Type::uuid))
         .and_where(ruvia::db_expr::column(Template::column_name<"deleted_at">()).is_null());
-    (void)co_await removalBuilder.execute();
+    if ((co_await removalBuilder.execute()).affected_rows()) {
+        common::changed(c, message::live::topic::kAlertRule);
+    }
 }
 
 ruvia::task<ApplyTemplateResult> AlertTemplateService::apply(service::middleware::RequestContext& c, const ApplyTemplateInput& input) {
@@ -239,34 +246,38 @@ ruvia::task<ApplyTemplateResult> AlertTemplateService::apply(service::middleware
         .join(ruvia::db_join_type::inner, Device::table_name(), Device::column<"id">("device").to_expr() == ruvia::db_expr::table_column("requested", "device_id"))
         .and_where(Device::column<"deleted_at">("device").is_null())
         .and_where(!ruvia::db_predicate::exists(existing));
-    auto result = co_await db(c).in_transaction([&c, &source, &selected, &requested, &deviceIds](ruvia::db_transaction& transaction) -> ruvia::task<ApplyTemplateResult> {
+    auto created = co_await db(c).in_transaction([&c, &source, &selected, &requested](ruvia::db_transaction& transaction) -> ruvia::task<std::vector<std::string>> {
         auto createdBuilder = transaction.repository<Rule>().insert_builder();
         createdBuilder.insert_from(rule::kInsertColumns, source)
             .with("selected", selected)
             .with("requested", requested)
             .returning({ { "id", Rule::column<"id">().to_expr().cast(Type::text) } });
         auto ids = co_await createdBuilder.get_scalars<std::string>();
-        ruvia::model_array<ruvia::model_string> createdIds;
-        createdIds.reserve(ids.size());
-        for (auto& id : ids) {
-            if (!id.empty()) {
-                co_await service::auth::ResourceAcl::grantCreatorManage(
-                    transaction,
-                    c.worker_state<service::common::UuidV7State>(),
-                    c.userId,
-                    "alert_rule",
-                    id
-                );
-            }
-            createdIds.push_back(ruvia::model_string(std::move(id)));
+        for (const auto& id : ids) {
+            co_await service::auth::ResourceAcl::grantCreatorManage(
+                transaction,
+                c.worker_state<service::common::UuidV7State>(),
+                c.userId,
+                "alert_rule",
+                id
+            );
         }
-        ApplyTemplateResult response;
-        response.set<"success">(static_cast<std::int64_t>(ids.size()))
-            .set<"total">(static_cast<std::int64_t>(deviceIds.size()))
-            .set<"createdIds">(std::move(createdIds));
-        co_return response;
+        co_return ids;
     });
-    co_return result;
+    if (!created.empty()) {
+        common::changed(c, message::live::topic::kAuth);
+        common::changed(c, message::live::topic::kAlertRule, message::live::joinIds(created));
+    }
+    ruvia::model_array<ruvia::model_string> createdIds;
+    createdIds.reserve(created.size());
+    for (auto& id : created) {
+        createdIds.push_back(ruvia::model_string(std::move(id)));
+    }
+    ApplyTemplateResult response;
+    response.set<"success">(static_cast<std::int64_t>(created.size()))
+        .set<"total">(static_cast<std::int64_t>(deviceIds.size()))
+        .set<"createdIds">(std::move(createdIds));
+    co_return response;
 }
 
 } // namespace service::alert

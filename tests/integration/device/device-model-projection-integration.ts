@@ -1310,7 +1310,7 @@ try {
             await http('POST', '/v1/protocols', {
                 protocol,
                 name,
-                enabled: true,
+                enabled: false,
                 config: valid,
             });
             const [model] = await db`SELECT id FROM protocol_config WHERE name=${name}`;
@@ -1416,9 +1416,9 @@ try {
             }
         }
     await connect();
-    // Exercise the same notification and Edge sync paths as a user's edit.
+    // Activate the seeded legacy definitions through the same edit that stages Edge sync.
     for (const fixture of fixtures)
-        await http('PUT', `/v1/protocols/${fixture.model}`, { remark: 'projection ready' });
+        await http('PUT', `/v1/protocols/${fixture.model}`, { enabled: true });
     publicKey = await http('POST', '/v1/open-access/keys', {
         name: tag,
         scopes: ['device:realtime'],
@@ -1607,34 +1607,33 @@ try {
     await assertCollector(true);
     assertEdge(await sync(), () => true);
 
+    const defaults = fixtures.filter((fixture) => !fixture.explicit);
     for (const scope of ['device', 'model', 'link'] as const) {
-        for (const fixture of fixtures.filter((fixture) => !fixture.explicit)) {
-            if (scope === 'device') {
-                await db`UPDATE device SET status='disabled',updated_at=NOW() WHERE id=${fixture.collector} OR id=${fixture.edge ?? fixture.collector}`;
-            } else if (scope === 'link') {
-                await db`UPDATE link SET status='disabled',updated_at=NOW() WHERE id=${fixture.collectorLink} OR id=${fixture.edgeLink ?? fixture.collectorLink}`;
+        for (const enabled of [false, true]) {
+            const status = enabled ? 'enabled' : 'disabled';
+            for (const fixture of defaults) {
+                if (scope === 'device') {
+                    await http('PUT', `/v1/devices/${fixture.collector}`, { status });
+                    if (fixture.edge) await http('PUT', `/v1/devices/${fixture.edge}`, { status });
+                } else if (scope === 'model') {
+                    await http('PUT', `/v1/protocols/${fixture.model}`, { enabled });
+                } else {
+                    // Edge links cannot be edited independently. Seed that historical
+                    // state for the explicit node sync, then edit the Collector link.
+                    if (fixture.edgeLink)
+                        await db`UPDATE link SET status=${status},updated_at=NOW() WHERE id=${fixture.edgeLink}`;
+                    const [link] = await db`SELECT name,protocol,endpoint FROM link
+                        WHERE id=${fixture.collectorLink}`;
+                    await http('PUT', `/v1/links/${fixture.collectorLink}`, { ...link, status });
+                }
             }
-            await http(
-                'PUT',
-                `/v1/protocols/${fixture.model}`,
-                scope === 'model' ? { enabled: false } : { remark: `${scope} disabled` }
+            await assertCollector(enabled);
+            assertEdge(
+                await sync(),
+                (fixture) => enabled || fixture.explicit,
+                enabled || scope !== 'link'
             );
         }
-        await assertCollector(false);
-        assertEdge(await sync(), (fixture) => fixture.explicit, scope !== 'link');
-        for (const fixture of fixtures.filter((fixture) => !fixture.explicit)) {
-            if (scope === 'device')
-                await db`UPDATE device SET status='enabled',updated_at=NOW() WHERE id=${fixture.collector} OR id=${fixture.edge ?? fixture.collector}`;
-            if (scope === 'link')
-                await db`UPDATE link SET status='enabled',updated_at=NOW() WHERE id=${fixture.collectorLink} OR id=${fixture.edgeLink ?? fixture.collectorLink}`;
-            await http(
-                'PUT',
-                `/v1/protocols/${fixture.model}`,
-                scope === 'model' ? { enabled: true } : { remark: `${scope} restored` }
-            );
-        }
-        await assertCollector(true);
-        assertEdge(await sync(), () => true);
     }
     console.log(
         'PASS seven-protocol HTTP/SQL/TCP projections; repeated SL651 IDs across functions, live TCP latest ordering and command egress; six-protocol edge protobuf defaults/overrides, source order, disabled device/model/link, SSE model edits and revision-correct deterministic SHA'
@@ -1655,17 +1654,15 @@ try {
                 for (const id of linkIds)
                     await db`UPDATE link SET deleted_at=NOW(),status='disabled',updated_at=NOW() WHERE id=${id}`;
                 if (modelIds.length) {
-                    await http('PUT', `/v1/protocols/${modelIds[0]}`, {
-                        remark: 'projection fixture cleanup',
-                    });
+                    await http('DELETE', `/v1/protocols/${modelIds[0]}`);
                     const remaining = [...peers.values()];
                     await until(
                         () => remaining.every((peer) => peer.disconnected),
                         'deleted links retained live Collector connections'
                     );
                 }
-                for (const id of modelIds)
-                    await db`UPDATE protocol_config SET deleted_at=NOW(),updated_at=NOW() WHERE id=${id}`;
+                for (let i = 1; i < modelIds.length; i++)
+                    await db`UPDATE protocol_config SET deleted_at=NOW(),updated_at=NOW() WHERE id=${modelIds[i]}`;
                 await db`UPDATE edge_node SET enrollment_status='pending',updated_at=NOW() WHERE id=${node}`;
                 await redis.send('DEL', [
                     `iot:edge:config:${node}`,

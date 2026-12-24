@@ -122,25 +122,33 @@ std::string_view ResultProjector::collectorState(bool success, std::string_view 
     return "UNKNOWN";
 }
 
-ruvia::task<void> ResultProjector::project(ruvia::db_executor database, common::UuidV7State& uuidState, std::span<const message::CommandResult> messages) {
+ruvia::task<std::string> ResultProjector::project(ruvia::db_executor database, common::UuidV7State& uuidState, std::span<const message::CommandResult> messages) {
     const auto incoming = projectionInput(messages);
     if (!incoming) {
-        co_return;
+        co_return std::string{};
     }
-    co_await database.in_transaction([&uuidState, &incoming, messages](ruvia::db_transaction& transaction) -> ruvia::task<void> {
+    co_return co_await database.in_transaction([&uuidState, &incoming, messages](ruvia::db_transaction& transaction) -> ruvia::task<std::string> {
         auto outcomeBuilder = resultUpdate(transaction, *incoming);
         auto updated = co_await outcomeBuilder.get_scalars<std::int64_t>();
         if (updated.empty()) {
-            co_return;
+            co_return std::string{};
         }
         // RETURNING 不保证顺序，按每条命令首个匹配回执的顺序分配事件 ID。
         std::ranges::sort(updated);
         std::vector<std::string_view> ids;
         ids.reserve(updated.size());
+        std::string changed;
+        changed.reserve(updated.size() * (ruvia::uuid::text_size + 1));
         for (const auto index : updated) {
-            ids.push_back(messages[static_cast<std::size_t>(index)].commandId);
+            const auto& id = messages[static_cast<std::size_t>(index)].commandId;
+            ids.push_back(id);
+            if (!changed.empty()) {
+                changed.push_back(',');
+            }
+            changed += id;
         }
         co_await appendUpdatedEvents(transaction, uuidState, ids);
+        co_return changed;
     });
 }
 

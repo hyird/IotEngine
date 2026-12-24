@@ -18,6 +18,7 @@
 
 #include "service/common/edge/edge.message.h"
 #include "service/common/http/http.h"
+#include "service/common/live/change.port.h"
 #include "service/common/types/uuid.h"
 #include "service/infra/worker/uuid_v7.h"
 #include "service/modules/edge_node/access/access.service.h"
@@ -211,6 +212,7 @@ ruvia::task<void> createNetworkTaskAndQueue(
     entities::EdgeTaskEntity task;
     task.set<"id">(taskId).set<"node_id">(nodeId).set<"task_type">("network").set<"request">(ruvia::to_json(metadata)).set<"created_by">(c.userId);
     (void)co_await db(c).repository<entities::EdgeTaskEntity>().insert(task);
+    common::changed(c, message::live::topic::kEdge, nodeId);
     co_await EdgeOperationService::queueControl(c, nodeId, service::message::edge::NodeOperation::QueueNetwork, request);
 }
 

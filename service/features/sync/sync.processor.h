@@ -4,12 +4,14 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include <ruvia/db_executor.h>
+#include <ruvia/db_transaction.h>
 #include <ruvia/model_json.h>
 #include <ruvia/stop_token.h>
 #include <ruvia/task.h>
@@ -20,27 +22,38 @@
 
 namespace service::sync {
 
+// 共享只读路由。可变的比较基线和待办仅在接管设备的 Worker 上创建。
+struct RouteDefinition final {
+    Rule rule;
+    std::string updatedAt;
+    double deadband{};
+};
+
+using RouteCatalog = std::map<std::string, std::vector<std::shared_ptr<const RouteDefinition>>, std::less<>>;
+using StoredSources = std::map<std::string, std::string, std::less<>>;
+
+ruvia::task<std::shared_ptr<const RouteCatalog>> loadRoutes(ruvia::db_transaction& database);
+ruvia::task<StoredSources> loadSources(ruvia::db_executor database, const RouteCatalog& routes);
+
 // 归属 Worker 内的数据同步。提交后与上次同步值比较，越过死区的规则各留一个最新源值，
 // 由独立任务下发；比较只是预筛，下发前在规则行锁内按库中状态复核。
 class SynchronizationProcessor final {
   public:
     using Points = std::map<std::string, message::telemetry::Reading, std::less<>>;
 
-    void invalidate() noexcept { stale_ = true; }
-
-    ruvia::task<void> load(ruvia::db_executor database);
+    void bind(const std::shared_ptr<const RouteCatalog>& routes);
+    void restore(const std::string& deviceId, const std::string& sources);
 
     // 采集事务只写设备自己的候选，不等规则锁。
     struct Update final {
-        std::string_view device;
-        std::string_view rule;
+        std::shared_ptr<const RouteDefinition> route;
         SourceQueue::Candidate candidate;
     };
 
     std::optional<ruvia::json_value> capture(std::string_view deviceId, const Points& points, std::span<const message::telemetry::Frame* const> updated, std::vector<Update>& updates) const;
     void committed(std::vector<Update>& updates);
-    // 启动时只接管已有同步源的设备。接入或失败恢复只查本批缺失状态的设备。
-    ruvia::task<void> recover(ruvia::db_executor database, std::span<const std::string_view> ids, std::function<bool(std::string_view)> claim = {});
+    // 接管或提交失败后只查本批缺失状态的设备。
+    ruvia::task<void> recover(ruvia::db_executor database, std::span<const std::string_view> ids);
 
     // 消费协程在两批之间交出源设备；已挂起的下发不能再取走或覆盖重新接入后的候选。
     void forget(std::string_view deviceId);
@@ -52,17 +65,19 @@ class SynchronizationProcessor final {
 
   private:
     struct Route final {
-        Rule rule;
-        std::string updatedAt;
+        std::shared_ptr<const RouteDefinition> definition;
         double deadband{};
         SourceQueue values;
     };
 
-    void compare(const std::shared_ptr<Route>& route, SourceQueue::Candidate value);
+    void compare(const std::shared_ptr<const RouteDefinition>& definition, SourceQueue::Candidate value);
+    void replay(const std::string& deviceId, const std::string& sources);
 
-    bool stale_{ true };
-    std::map<std::string, std::vector<std::shared_ptr<Route>>, std::less<>> routes_;
-    std::map<std::string, std::shared_ptr<Route>, std::less<>> pending_;
+    std::shared_ptr<const RouteCatalog> routes_;
+    std::set<std::string_view> restored_;
+    using LocalRoutes = std::map<std::string, std::shared_ptr<Route>, std::less<>>;
+    LocalRoutes active_;
+    LocalRoutes pending_;
 };
 
 } // namespace service::sync

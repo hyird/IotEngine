@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
+#include <iterator>
 #include <limits>
 #include <span>
 #include <string_view>
@@ -20,12 +21,12 @@
 
 #include "service/common/database/advisory_lock.h"
 #include "service/common/http/http.h"
+#include "service/common/live/change.port.h"
 #include "service/common/vpn/vpn.message.h"
 #include "service/common/vpn/wireguard.h"
 #include "service/features/vpn/firewall/firewall.transport.h"
 #include "service/features/vpn/identity/identity.processor.h"
 #include "service/features/vpn/peers/peers.entity.h"
-#include "service/features/vpn/vpn.entity.h"
 #include "service/features/vpn/wireguard/wireguard.transport.h"
 #include "service/infra/redis/commands.h"
 #include "service/modules/vpn/vpn.tables.entity.h"
@@ -35,11 +36,16 @@ namespace service::vpn::peers {
 
 namespace {
 
-ruvia::task<std::vector<persistence::DeadlineSnapshot>> querySessionDeadlines(
+struct DeadlineSnapshot final {
+    std::int64_t redisNowMs{};
+    std::int64_t deadlineMs{};
+};
+
+ruvia::task<std::vector<DeadlineSnapshot>> querySessionDeadlines(
     const ruvia::redis_executor& executor,
     const std::vector<std::string>& clientPeerIds
 ) {
-    std::vector<persistence::DeadlineSnapshot> snapshots;
+    std::vector<DeadlineSnapshot> snapshots;
     if (clientPeerIds.empty()) {
         co_return snapshots;
     }
@@ -62,7 +68,7 @@ ruvia::task<std::vector<persistence::DeadlineSnapshot>> querySessionDeadlines(
             reply.array()[1].kind() != ruvia::redis_value::kind_type::integer) {
             service::infra::redis::throwReplyError("desktop VPN deadline", reply);
         }
-        snapshots.push_back(persistence::DeadlineSnapshot{ reply.array()[0].integer(), reply.array()[1].integer() });
+        snapshots.push_back({ reply.array()[0].integer(), reply.array()[1].integer() });
     }
     co_return snapshots;
 }
@@ -118,6 +124,20 @@ void appendList(std::string_view text, std::vector<std::string>& output) {
     }
 }
 
+template <typename Context>
+void publishNetworks(Context& context, std::vector<std::string> ids) {
+    if (ids.empty()) {
+        return;
+    }
+    std::sort(ids.begin(), ids.end());
+    const auto end = std::unique(ids.begin(), ids.end());
+    if (end == ids.begin() + 1) {
+        common::changed(context, message::live::topic::kVpn, ids.front());
+    } else {
+        common::changed(context, message::live::topic::kVpn, message::live::joinIds(std::span(ids.begin(), end)));
+    }
+}
+
 } // namespace
 
 template <typename Context>
@@ -152,11 +172,17 @@ ruvia::task<DesktopDemand> reclaimUnusedPeers(Context& context) {
     // An SSE open touches updated_at after registering its lease. With a
     // snapshot younger than one lease, the SQL idle predicate therefore
     // rejects every open racing this Redis read (even on a pool stall).
-    const auto snapshotEnd = std::chrono::steady_clock::now() + std::chrono::milliseconds(service::message::vpn::kDesktopSessionLeaseMs);
+    const auto sampledAt = std::chrono::steady_clock::now();
+    const auto snapshotEnd = sampledAt + std::chrono::milliseconds(service::message::vpn::kDesktopSessionLeaseMs);
     const auto snapshots = co_await querySessionDeadlines(redis(context), peerIds);
 
     DesktopDemand demand;
-    auto& nextExpiryMs = demand.nextExpiryMs;
+    const auto expiresIn = [&](std::int64_t remainingMs) {
+        const auto expiry = sampledAt + std::chrono::milliseconds(remainingMs);
+        if (!demand.nextExpiry || expiry < *demand.nextExpiry) {
+            demand.nextExpiry = expiry;
+        }
+    };
     std::vector<std::string_view> activePeerIds;
     std::vector<std::string_view> expiredPeerIds;
     for (std::size_t index = 0; index < rows.size(); ++index) {
@@ -164,7 +190,7 @@ ruvia::task<DesktopDemand> reclaimUnusedPeers(Context& context) {
         const auto& snapshot = snapshots[index];
         if (snapshot.deadlineMs > snapshot.redisNowMs) {
             activePeerIds.push_back(peerIds[index]);
-            nextExpiryMs = nextExpiryMs ? std::min(*nextExpiryMs, snapshot.deadlineMs) : snapshot.deadlineMs;
+            expiresIn(snapshot.deadlineMs - snapshot.redisNowMs);
             continue;
         }
         const auto updatedIdle = row.template get<"updated_idle_ms">();
@@ -176,14 +202,13 @@ ruvia::task<DesktopDemand> reclaimUnusedPeers(Context& context) {
         if (remainingMs <= 0) {
             expiredPeerIds.push_back(peerIds[index]);
         } else {
-            const auto expiryMs = snapshot.redisNowMs + remainingMs;
-            nextExpiryMs = nextExpiryMs ? std::min(*nextExpiryMs, expiryMs) : expiryMs;
+            expiresIn(remainingMs);
         }
     }
     // A concurrent open touches updated_at after obtaining its Redis lease.
     // An expired connection cannot renew itself. Rechecking both SQL clocks
     // closes the window between Redis inspection and this conditional write.
-    co_await db(context).in_transaction([&expiredPeerIds, &updatedIdleMs, &handshakeIdleMs, snapshotEnd](ruvia::db_transaction& transaction) -> ruvia::task<void> {
+    auto networks = co_await db(context).in_transaction([&expiredPeerIds, &updatedIdleMs, &handshakeIdleMs, snapshotEnd](ruvia::db_transaction& transaction) -> ruvia::task<std::vector<std::string>> {
         if (!expiredPeerIds.empty() && std::chrono::steady_clock::now() >= snapshotEnd) {
             service::common::fail(21005, "VPN desktop lease snapshot expired", 503);
         }
@@ -195,9 +220,10 @@ ruvia::task<DesktopDemand> reclaimUnusedPeers(Context& context) {
             .and_where(Peer::column<"status">() == "revoked")
             .and_where(Peer::column<"release_id">().is_null())
             .and_where(updatedIdleMs >= ruvia::db_expr::value(service::message::vpn::kDesktopSessionLeaseMs));
-        (void)co_await stale.execute();
+        stale.returning({ Peer::column<"network_id">().select() });
+        auto removed = co_await stale.get_scalars<std::string>();
         if (expiredPeerIds.empty()) {
-            co_return;
+            co_return removed;
         }
         auto revoke = transaction.repository<Peer>().update_builder();
         revoke.set(Peer::column<"status">().set("revoked"))
@@ -207,8 +233,17 @@ ruvia::task<DesktopDemand> reclaimUnusedPeers(Context& context) {
             .and_where(Peer::column<"status">() != "revoked")
             .and_where(updatedIdleMs >= ruvia::db_expr::value(service::message::vpn::kDesktopSessionLeaseMs))
             .and_where(Peer::column<"last_handshake_at">().is_null() || handshakeIdleMs >= ruvia::db_expr::value(service::message::vpn::kDesktopHandshakeGraceMs));
-        (void)co_await revoke.execute();
+        revoke.returning({ Peer::column<"network_id">().select() });
+        auto revoked = co_await revoke.get_scalars<std::string>();
+        if (removed.empty()) {
+            co_return revoked;
+        }
+        removed.reserve(removed.size() + revoked.size());
+        std::ranges::move(revoked, std::back_inserter(removed));
+        co_return removed;
     });
+    // 本次对账接着处理刚产生的 release_id，失败则按本次认领的重试期限恢复。
+    publishNetworks(context, std::move(networks));
     if (!activePeerIds.empty()) {
         using Access = service::vpn::entities::VpnEffectiveEdgeAccessEntity;
         auto selected = db(context).template repository<Access>().query_builder();
@@ -254,7 +289,8 @@ ruvia::task<void> updatePeerHandshakes(
         .where(publicKeyCol.in(publicKeys))
         .and_where(ruvia::db_expr::column(PeerRow::column<"status">().name()) == ruvia::db_expr::value("active"))
         .and_where(handshakeCol.is_null() || handshakeCol < targetTimestamp);
-    (void)co_await handshakeBuilder.execute();
+    handshakeBuilder.returning({ PeerRow::column<"network_id">().select() });
+    publishNetworks(context, co_await handshakeBuilder.template get_scalars<std::string>());
 }
 
 template <typename Context>
@@ -438,7 +474,8 @@ ruvia::task<wireguard::RuntimeStatus> applyHub(Context& context, const std::opti
     confirm.set(Peer::column<"release_id">().set_null())
         .where(Peer::column<"release_id">().in(identities))
         .and_where(Peer::column<"status">() == "revoked");
-    (void)co_await confirm.execute();
+    confirm.returning({ Peer::column<"network_id">().select() });
+    publishNetworks(context, co_await confirm.template get_scalars<std::string>());
     co_return result;
 }
 

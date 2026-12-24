@@ -7,6 +7,7 @@
 #include "service/common/database/expression.h"
 #include "service/common/edge/snapshot.port.h"
 #include "service/common/http/http.h"
+#include "service/common/live/change.port.h"
 #include "service/common/worker/port.h"
 #include "service/infra/logging/log.h"
 #include "service/modules/device/device.tables.entity.h"
@@ -95,6 +96,10 @@ ruvia::task<std::vector<std::string>> stageUpdate(
 }
 
 ruvia::task<void> publishUpdate(middleware::RequestContext& c, std::string_view id, const std::vector<std::string>& events) {
+    common::changed(c, message::live::topic::kProtocol, id);
+    if (!events.empty()) {
+        common::outboxReady(c);
+    }
     for (const auto& eventId : events) {
         try {
             (void)co_await service::common::queueEdgeSnapshot(c, eventId);

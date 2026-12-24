@@ -13,6 +13,7 @@
 
 #include "service/common/database/advisory_lock.h"
 #include "service/common/http/http.h"
+#include "service/common/live/change.port.h"
 #include "service/common/types/uuid.h"
 #include "service/common/vpn/vpn.message.h"
 #include "service/modules/system/auth/auth.service.h"
@@ -43,7 +44,9 @@ ruvia::task<std::string> ensureDefaultNetwork(service::middleware::RequestContex
     const auto hubPublicKey = std::string(c.env().get("VPN_HUB_PUBLIC_KEY").value_or(""));
     const auto hubEndpoint = std::string(c.env().get("VPN_HUB_ENDPOINT").value_or(""));
     const auto hubListenPort = c.env().get<std::uint16_t>("VPN_HUB_LISTEN_PORT").value_or(51820);
-    co_return co_await db(c).in_transaction([&c, &hubPublicKey, &hubEndpoint, hubListenPort](ruvia::db_transaction& transaction) -> ruvia::task<std::string> {
+    bool created = false;
+    bool updated = false;
+    auto id = co_await db(c).in_transaction([&c, &hubPublicKey, &hubEndpoint, hubListenPort, &created, &updated](ruvia::db_transaction& transaction) -> ruvia::task<std::string> {
         co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kVpnDefaultNetwork);
         auto existingQueryBuilder = transaction.repository<Network>().query_builder();
         existingQueryBuilder
@@ -52,10 +55,9 @@ ruvia::task<std::string> ensureDefaultNetwork(service::middleware::RequestContex
             .and_where(ruvia::db_expr::column(Network::column_name<"deleted_at">()).is_null());
         auto existing = co_await existingQueryBuilder.get_first();
         std::string networkId;
-        bool needsUpdate = false;
         if (existing) {
             networkId = std::move(*existing).take<"id">();
-            needsUpdate = existing->get<"overlay_cidr">() != kDefaultOverlayCidr || existing->get<"status">() != "enabled";
+            updated = existing->get<"overlay_cidr">() != kDefaultOverlayCidr || existing->get<"status">() != "enabled";
         } else {
             const std::array<std::string_view, 7> insertColumns{ Network::column_name<"id">(), Network::column_name<"name">(), Network::column_name<"overlay_cidr">(), Network::column_name<"hub_public_key">(), Network::column_name<"hub_endpoint">(), Network::column_name<"hub_listen_port">(), Network::column_name<"created_by">() };
             auto insertBuilder = transaction.repository<Network>().insert_builder();
@@ -71,6 +73,7 @@ ruvia::task<std::string> ensureDefaultNetwork(service::middleware::RequestContex
                 service::common::fail(kConfigCorruptedErrorCode, "默认 iot-server VPN 网络创建失败", 500);
             }
             networkId = std::move(*inserted);
+            created = true;
             if (!c.userId.empty()) {
                 co_await service::auth::ResourceAcl::grantCreatorManage(
                     transaction,
@@ -81,13 +84,20 @@ ruvia::task<std::string> ensureDefaultNetwork(service::middleware::RequestContex
                 );
             }
         }
-        if (needsUpdate) {
+        if (updated) {
             auto updateBuilder = transaction.repository<Network>().update_builder();
             updateBuilder.set(Network::column<"name">().set(service::message::vpn::kDefaultNetworkName)).set(Network::column<"overlay_cidr">().set(kDefaultOverlayCidr)).set(Network::column<"status">().set("enabled")).set(Network::column<"deleted_at">().set_null()).set(Network::column<"updated_at">().set_now()).where(ruvia::db_expr::column(Network::column_name<"id">()) == ruvia::db_expr::value(networkId).cast(ruvia::db_data_type::uuid));
             (void)co_await updateBuilder.execute();
         }
         co_return networkId;
     });
+    if (created && !c.userId.empty()) {
+        common::changed(c, message::live::topic::kAuth);
+    }
+    if (created || updated) {
+        common::changed(c, message::live::topic::kVpn, id);
+    }
+    co_return id;
 }
 
 // An enrollment may be the first request after a crash or an overdue timer.

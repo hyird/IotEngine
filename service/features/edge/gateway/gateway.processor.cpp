@@ -19,6 +19,7 @@
 
 #include "service/common/database/advisory_lock.h"
 #include "service/common/edge/edge.message.h"
+#include "service/common/live/change.port.h"
 #include "service/common/live/live.message.h"
 #include "service/common/messaging/envelope.h"
 #include "service/common/types/uuid.h"
@@ -229,6 +230,7 @@ ConnectionIdentity GatewayProcessor::connectionIdentity(ruvia::upgraded_context&
 
 ruvia::task<void> GatewayProcessor::openSession(ruvia::upgraded_context& c, const ConnectionIdentity& identity) {
     co_await session_state::claim(ruvia::redis(c), c.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, identity.nodeId, identity.lease);
+    c.worker_state<common::ChangePort>().sessionOpened();
 }
 
 ruvia::task<bool> GatewayProcessor::renewSession(ruvia::upgraded_context& c, const ConnectionIdentity& identity) {
@@ -377,6 +379,7 @@ ruvia::task<std::optional<QueuedEnvelope>> GatewayProcessor::takeQueuedEnvelope(
         if (!(co_await claim.execute()).affected_rows()) {
             co_return result;
         }
+        common::changed(c, message::live::topic::kEdge, identity.nodeId);
     } else if (result.envelope.has_command_request() && !result.envelope.command_request().node_io_channel().empty()) {
         using Task = service::edge_node::entities::EdgeTaskEntity;
         auto claim = ruvia::db(c).repository<Task>().update_builder();
@@ -387,6 +390,7 @@ ruvia::task<std::optional<QueuedEnvelope>> GatewayProcessor::takeQueuedEnvelope(
         if (!(co_await claim.execute()).affected_rows()) {
             co_return result;
         }
+        common::changed(c, message::live::topic::kEdgeIo, identity.nodeId);
     } else if (result.envelope.has_command_request()) {
         const auto id = service::common::uuidText(result.envelope.command_request().command_id());
         const auto deadlineMs = co_await claimCommand(c, id, identity.nodeId);

@@ -15,6 +15,7 @@
 
 #include "service/common/edge/edge.message.h"
 #include "service/common/http/http.h"
+#include "service/common/live/change.port.h"
 #include "service/common/types/timestamp.h"
 #include "service/common/types/uuid.h"
 #include "service/common/worker/identity.h"
@@ -144,7 +145,9 @@ ruvia::task<void> LogService::setLogLevel(service::middleware::RequestContext& c
     const auto withLevel = ruvia::pg_expr::jsonb_set(withLog, { "log", "level" }, ruvia::db_expr::call("to_jsonb", { ruvia::db_expr::value(currentLevel).cast(ruvia::db_data_type::text) }));
     auto updateBuilder = db(c).repository<entities::EdgeNodeEntity>().update_builder();
     updateBuilder.set(entities::EdgeNodeEntity::column<"status">().set(withLevel)).set(entities::EdgeNodeEntity::column<"updated_at">().set_now()).where(ruvia::db_expr::column(entities::EdgeNodeEntity::column_name<"id">()) == ruvia::db_expr::value(nodeId).cast(ruvia::db_data_type::uuid));
-    (void)co_await updateBuilder.execute();
+    if ((co_await updateBuilder.execute()).affected_rows() != 0) {
+        common::changed(c, message::live::topic::kEdge, nodeId);
+    }
 }
 
 } // namespace service::edge_node

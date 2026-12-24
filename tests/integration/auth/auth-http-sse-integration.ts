@@ -122,10 +122,7 @@ async function revokeDuringUnpositionedReload(
         // permission and waits on device rows: this proves the cache was
         // repopulated while the notification socket was unpositioned.
         await waitForLock('device');
-        await sql.begin(async (transaction) => {
-            await transaction`SET LOCAL session_replication_role=replica`;
-            await transaction`UPDATE sys_role SET permissions='[]'::jsonb WHERE id=${roleId}`;
-        });
+        await sql`UPDATE sys_role SET permissions='[]'::jsonb WHERE id=${roleId}`;
         await releaseDevice();
         releaseDevice = undefined;
         assert(
@@ -240,13 +237,7 @@ try {
     assert(grantedChannels.get('user').data.permissions.includes('iot:device:query'));
     // If a telemetry notification incorrectly reloads the profile, this
     // deliberate unannounced fixture change will appear as a user event.
-    // This disposable fixture database normally emits auth notifications from
-    // live_users even for direct SQL. Suppress triggers only in this transaction
-    // so the following telemetry event is the sole reason to execute a query.
-    await sql.begin(async (transaction) => {
-        await transaction`SET LOCAL session_replication_role = replica`;
-        await transaction`UPDATE sys_user SET nickname='unannounced fixture change' WHERE id=${user.id}`;
-    });
+    await sql`UPDATE sys_user SET nickname='unannounced fixture change' WHERE id=${user.id}`;
     // Telemetry of a device outside this user's scope must neither reach the
     // realtime channel nor reload any other channel.
     await redis.send('PUBLISH', [

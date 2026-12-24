@@ -41,10 +41,16 @@ class CommandSubmitter final {
         bool edgeOnline{ false };
     };
 
+    struct Accepted final {
+        std::vector<std::string> ids;
+        bool created;
+    };
+
     // 输入是本次提交中按 UUID 排序、去重的设备，结果与输入一一对应。
     ruvia::task<std::vector<PrefetchedTarget>> prefetchTargets(std::span<const std::string_view> deviceIds) const;
-    ruvia::task<std::vector<std::string>> submitInTransaction(ruvia::db_transaction& transaction, const CommandSubmission& submission, const PrefetchedTarget& prefetched) const;
-    ruvia::task<std::vector<std::string>> submit(const CommandSubmission& submission);
+    // 幂等重放只返回原命令 ID，只有新写入的命令需要在外层提交后唤醒派发。
+    ruvia::task<Accepted> submitInTransaction(ruvia::db_transaction& transaction, const CommandSubmission& submission, const PrefetchedTarget& prefetched) const;
+    ruvia::task<Accepted> submit(const CommandSubmission& submission);
 
   private:
     ruvia::db_executor database_;

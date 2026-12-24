@@ -1,10 +1,12 @@
 #pragma once
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -13,10 +15,11 @@
 
 #include "service/common/collector/protocol_task.h"
 #include "service/infra/worker/wake.h"
+#include "service/infra/worker/work_signal.h"
 
 namespace service::collector {
 
-// 命令由唯一的派发 Worker 投递。接入 Worker 各自消费两条 FIFO，结果归派发方批量结算。
+// 接入 Worker 各自消费两条 FIFO。各 Worker 共享认领顺序和回执窗口，每次仅推进一批。
 class Commands final {
   public:
     explicit Commands(std::size_t count) : targets_(count) {}
@@ -28,8 +31,14 @@ class Commands final {
     [[nodiscard]] std::vector<message::ProtocolTask> take(std::size_t index, bool high, std::size_t count);
     void complete(message::ProtocolTask&& task, bool success, std::string_view reason);
 
-    void bindDispatch(ruvia::worker_ref worker, std::weak_ptr<infra::WakeLatch> wake);
-    void unbindDispatch();
+    // 仅取得 signal 推进权的 Worker 读写截止和当前批。换 Worker 时沿用原截止，
+    // 先结算上个 Worker 停机时未完成的回执，不能放行后续批次。
+    struct Dispatch final {
+        infra::WorkSignal signal{ true };
+        std::optional<std::chrono::steady_clock::time_point> deadline;
+        std::vector<message::CommandResult> receipts;
+    } dispatch;
+
     void notifyDispatch();
     [[nodiscard]] bool takeDispatchRequest();
     [[nodiscard]] std::vector<message::CommandResult> takeResults();
@@ -49,8 +58,7 @@ class Commands final {
 
     std::mutex mutex_;
     std::vector<Target> targets_;
-    Receiver dispatcher_;
-    bool requested_{};
+    bool requested_{ true };
     std::deque<message::CommandResult> results_;
     // 接受时就为回执占位，取出命令、协议等待以及数据库失败重试都不能腾出名额。
     std::size_t reserved_{};

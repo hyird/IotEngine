@@ -1,5 +1,6 @@
 #include "service/assembly/workers.h"
 
+#include <atomic>
 #include <chrono>
 #include <exception>
 #include <memory>
@@ -9,6 +10,7 @@
 #include <utility>
 #include <vector>
 
+#include <ruvia/db_installer.h>
 #include <ruvia/redis_executor.h>
 #include <ruvia/stop_token.h>
 #include <ruvia/task.h>
@@ -17,26 +19,31 @@
 #include <ruvia/worker_timer.h>
 
 #include "service/assembly/component_lifecycle.h"
+#include "service/common/live/change.port.h"
 #include "service/common/live/live.message.h"
 #include "service/common/live/live.port.h"
 #include "service/common/messaging/redis_scope.h"
 #include "service/common/types/uuid.h"
+#include "service/common/vpn/vpn.message.h"
 #include "service/common/worker/identity.h"
 #include "service/features/collector/collector.processor.h"
 #include "service/features/collector/collector.runtime.h"
 #include "service/features/collector/command/inbox.h"
 #include "service/features/collector/state/state.processor.h"
 #include "service/features/command/command.runtime.h"
+#include "service/features/configuration/configuration.processor.h"
 #include "service/features/configuration/configuration.runtime.h"
 #include "service/features/edge/gateway/firmware_cleanup.runtime.h"
 #include "service/features/edge/session/session.runtime.h"
 #include "service/features/gb28181/gb28181.runtime.h"
+#include "service/features/gb28181/projection/device_projection.h"
 #include "service/features/ingest/ingest.processor.h"
 #include "service/features/live/hub/hub.processor.h"
 #include "service/features/live/live.runtime.h"
 #include "service/features/messaging/messaging.runtime.h"
 #include "service/features/observability/runtime_diagnostics.h"
 #include "service/features/open_access/access.runtime.h"
+#include "service/features/open_access/access_control.h"
 #include "service/features/telemetry/latest/latest.processor.h"
 #include "service/features/telemetry_flow/fanout.processor.h"
 #include "service/features/telemetry_flow/telemetry.runtime.h"
@@ -71,6 +78,7 @@ struct WorkerHeartbeat final {
 struct DeviceIntake final {
     const WorkerLinks& links;
     const gb28181::Config& gbConfig;
+    gb28181::GbProjectionRuntime& gbProjection;
     infra::WorkerTaskGroup<> tasks;
 
     void start(const infra::WorkerLaunch& launch) {
@@ -83,7 +91,7 @@ struct DeviceIntake final {
             std::exception_ptr failure;
             try {
                 if (gbConfig.enabled) {
-                    gb.emplace(loop, uuid, gbConfig, identity.index, links.gb);
+                    gb.emplace(loop, uuid, gbConfig, identity.index, links.gb, gbProjection);
                     co_await gb->initialize();
                 }
                 collector.initialize();
@@ -123,58 +131,79 @@ struct WorkerComponents final {
     std::shared_ptr<auth::AuthSessionCache> authSessionCache = std::make_shared<auth::AuthSessionCache>();
     std::shared_ptr<vpn::VpnHubProcessor> vpnHub;
     live::LiveChangeRuntime liveChanges;
-    std::optional<configuration::ConfigReconciliationRuntime> configReconciler;
-    std::optional<messaging::outbox::OutboxRuntime> outboxRuntime;
-    std::optional<command::CommandDispatchRuntime> commandProcessing;
+    configuration::ConfigReconciliationRuntime configReconciler;
+    messaging::outbox::OutboxRuntime outboxRuntime;
+    command::CommandDispatchRuntime commandProcessing;
     access::AccessDeliveryRuntime openDeliveries;
-    telemetry::TelemetryRuntime telemetry{ diagnostics };
+    telemetry::TelemetryRuntime telemetry;
     edge::SessionDispatchRuntime sessionDispatcherRuntime;
-    std::optional<edge::gateway::FirmwareCleanupRuntime> firmwareCleanup;
+    edge::gateway::FirmwareCleanupRuntime firmwareCleanup;
     vpn::VpnHubRuntime vpnHubRuntime;
-    std::optional<gb28181::GbProjectionRuntime> gbProjection;
+    gb28181::GbProjectionRuntime gbProjection;
     DeviceIntake intake;
     ComponentLifecycle componentLifecycle{ diagnostics };
+    ComponentLifecycle intakeLifecycle{ diagnostics };
 
-    WorkerComponents(const config::ProcessConfig& process, const config::WorkerBudget& budget, const std::string& instanceId, std::size_t index, const message::RedisChannelScope& channels, const edge::config::Config& edgeConfig, const vpn::config::Config& vpnConfig, const gb28181::Config& gbConfig, const WorkerLinks& links, const messaging::outbox::Policy& policy)
+    WorkerComponents(const config::WorkerBudget& budget, std::size_t index, const edge::config::Config& edgeConfig, const std::shared_ptr<vpn::VpnHubProcessor>& hub, const gb28181::Config& gbConfig, const WorkerLinks& links, const messaging::outbox::Policy& policy)
         : diagnostics(links.diagnostics->at(index)),
-          vpnHub(std::make_shared<vpn::VpnHubProcessor>(vpnConfig.hub, instanceId, channels, vpnConfig.enabled)),
+          vpnHub(hub),
           liveChanges(liveHub),
-          sessionDispatcherRuntime(index == 0), vpnHubRuntime(*vpnHub), intake{ links, gbConfig, {} } {
-        if (index == 0) {
-            configReconciler.emplace();
-            firmwareCleanup.emplace(edgeConfig.firmwareDirectory, *links.firmware);
-            gbProjection.emplace();
-            outboxRuntime.emplace(diagnostics, process.database, [this, commands = links.commands](std::string_view name) {
-                namespace topic = message::live::topic;
-                // 空主题表示重新建立 LISTEN，补读期间可能错过的变化。
-                if (name.empty() || name == topic::kDevice || name == topic::kLink || name == topic::kProtocol) {
-                    configReconciler->request();
-                }
-                if (name.empty() || name == topic::kCommand) {
-                    commands->notifyDispatch();
-                }
-                if (name.empty() || name == topic::kEdgeIo) {
-                    sessionDispatcherRuntime.requestIo();
-                }
-            },
-                                  policy);
-        }
-        // 多 Worker 时，命令认领和结果结算不和开放投递争用同一个数据库池。
-        if (index == (budget.count > 1 ? 1U : 0U)) {
-            commandProcessing.emplace();
-        }
+          configReconciler(links.signals->configuration),
+          outboxRuntime(diagnostics, *links.outbox, policy),
+          telemetry(diagnostics, *links.policies),
+          sessionDispatcherRuntime(links.signals->sessions, links.signals->io),
+          firmwareCleanup(edgeConfig.firmwareDirectory, links.signals->firmware),
+          vpnHubRuntime(*vpnHub), intake{ links, gbConfig, gbProjection, {} } {
         diagnostics.identifyWorker(index);
         diagnostics.setGauge("iot_engine_workers", static_cast<std::int64_t>(budget.count));
         liveHub->setAuthRevoke([cache = authSessionCache](std::string_view kind, std::string_view targetId) {
             cache->applyRevocation(kind, targetId);
         });
     }
+
+    common::ChangePort changePort() {
+        auto& signals = *intake.links.signals;
+        auto& queues = *intake.links.outbox;
+        return {
+            .publish = [this, &signals, &queues](std::string_view name, std::string_view ids) {
+                namespace topic = message::live::topic;
+                if (name == message::vpn::kHubReleaseTopic) {
+                    vpnHub->request();
+                    return;
+                }
+                intake.links.policies->changed(name);
+                if (name == topic::kDevice || name == topic::kLink || name == topic::kProtocol) {
+                    signals.configuration.request();
+                }
+                if (name == topic::kAuth) {
+                    vpnHub->request();
+                }
+                if (name == topic::kEdgeIo) {
+                    signals.io.request();
+                }
+                if (name == topic::kAlert || name == topic::kCommand || name == topic::kDeliveryTarget) {
+                    queues.reportsReady();
+                }
+                liveChanges.changed(name, ids);
+            },
+            .outbox = [&queues] {
+                queues.business.signal.request();
+                queues.vpn.signal.request();
+                queues.metrics.request();
+                queues.retention.requestIfUnarmed();
+            },
+            .reports = [&queues] {
+                queues.reportsReady();
+            },
+            .sessionOpened = [&signals] {
+                signals.sessions.requestIfUnarmed();
+            }
+        };
+    }
 };
 
 Workers createWorkers(
-    const config::ProcessConfig& process,
     const config::WorkerBudget& budget,
-    const std::string& instanceId,
     const edge::config::Config& edgeConfig,
     const vpn::config::Config& vpnConfig,
     const gb28181::Config& gbConfig,
@@ -183,9 +212,9 @@ Workers createWorkers(
 ) {
     Workers owners;
     owners.reserve(budget.count);
-    const message::RedisChannelScope channels{ process.redis.database_ };
+    const auto hub = std::make_shared<vpn::VpnHubProcessor>(vpnConfig.hub, vpnConfig.enabled);
     for (std::size_t index = 0; index < budget.count; ++index) {
-        owners.push_back(std::make_shared<WorkerComponents>(process, budget, instanceId, index, channels, edgeConfig, vpnConfig, gbConfig, links, policy));
+        owners.push_back(std::make_shared<WorkerComponents>(budget, index, edgeConfig, hub, gbConfig, links, policy));
     }
     return owners;
 }
@@ -194,27 +223,16 @@ void registerWorkerLifecycle(WorkerComponents& components, ruvia::web_worker_ref
     auto& lifecycle = components.componentLifecycle;
     lifecycle.addRuntime("heartbeat", components.heartbeat, worker, {});
     lifecycle.addRuntime("live-queries", components.liveChanges, worker, {});
-    // 其余 Worker 在监听 Worker 完整启动后才启动，无需本地投递调度器。
-    const auto* notifications = components.outboxRuntime ? messaging::outbox::OutboxRuntime::kName : "live-queries";
-    if (components.outboxRuntime) {
-        lifecycle.addRuntime(notifications, *components.outboxRuntime, worker, { "live-queries" });
-        lifecycle.addRuntime("config-reconciler", *components.configReconciler, worker, { notifications });
-        lifecycle.addRuntime("firmware-cleanup", *components.firmwareCleanup, worker, { notifications });
-    }
-    if (components.commandProcessing) {
-        lifecycle.addRuntime("command-results", *components.commandProcessing, worker, { notifications });
-    }
+    lifecycle.addRuntime("config-reconciler", components.configReconciler, worker, { "live-queries" });
+    lifecycle.addRuntime("firmware-cleanup", components.firmwareCleanup, worker, {});
+    lifecycle.addRuntime("outbox", components.outboxRuntime, worker, { "live-queries" });
+    lifecycle.addRuntime("command-results", components.commandProcessing, worker, { "outbox" });
     lifecycle.addRuntime("open-access-delivery", components.openDeliveries, worker, { "live-queries" });
-    lifecycle.addRuntime("telemetry", components.telemetry, worker, { notifications, "open-access-delivery" });
+    lifecycle.addRuntime("telemetry", components.telemetry, worker, { "outbox", "command-results", "open-access-delivery" });
     lifecycle.addRuntime("edge-dispatcher", components.sessionDispatcherRuntime, worker, { "live-queries", "telemetry" });
     lifecycle.addRuntime("vpn", components.vpnHubRuntime, worker, { "live-queries" });
-    std::vector<std::string> dependencies{ "telemetry" };
-    if (components.gbProjection) {
-        lifecycle.addRuntime("gb28181-projector", *components.gbProjection, worker, { "live-queries" });
-        dependencies.emplace_back("gb28181-projector");
-        dependencies.emplace_back("config-reconciler");
-    }
-    lifecycle.addRuntime("collector", components.intake, worker, std::move(dependencies));
+    lifecycle.addRuntime("gb28181-projector", components.gbProjection, worker, { "live-queries" });
+    components.intakeLifecycle.addRuntime("collector", components.intake, worker, {});
 }
 
 void prepareWorkers(const Workers& owners, std::span<const ruvia::web_worker_ref> workers, const std::string& instanceId, const message::RedisChannelScope& channels, const WorkerLinks& links) {
@@ -228,6 +246,9 @@ void prepareWorkers(const Workers& owners, std::span<const ruvia::web_worker_ref
     for (const auto& owner : owners) {
         owner->telemetry.bind(endpoints);
     }
+    // 只认领一次启动事件，不留下运行期角色。所有提交的初始化都结束后才开放接入。
+    std::atomic_flag loading{};
+    std::vector<telemetry::Recovery> recovery(owners.size());
     std::vector<ruvia::root_task<void>> readiness;
     readiness.reserve(workers.size());
     std::exception_ptr failure;
@@ -238,7 +259,10 @@ void prepareWorkers(const Workers& owners, std::span<const ruvia::web_worker_ref
                  owner = owners[index],
                  interests = endpoints->at(index).devices,
                  identity = common::WorkerIdentity{ instanceId, index, workers.size(), channels },
-                 &changes](ruvia::web_worker_context& context) -> ruvia::task<void> {
+                 &changes,
+                 &loading,
+                 &recovery,
+                 &links](ruvia::web_worker_context& context) -> ruvia::task<void> {
                     if (!context.worker().register_shutdown(owner, &WorkerComponents::shutdownRegistration)) {
                         throw std::runtime_error("worker stopped during initialization");
                     }
@@ -250,7 +274,13 @@ void prepareWorkers(const Workers& owners, std::span<const ruvia::web_worker_ref
                     context.worker_state<telemetry::latest::LiveView>().setInterests(interests);
                     context.worker_state<std::shared_ptr<service::auth::AuthSessionCache>>() = owner->authSessionCache;
                     context.worker_state<std::shared_ptr<service::vpn::VpnHubProcessor>>() = owner->vpnHub;
-                    co_return;
+                    context.worker_state<common::ChangePort>() = owner->changePort();
+                    if (!loading.test_and_set()) {
+                        co_await configuration::reloadRuntimeSnapshot(context);
+                        co_await access::session::refresh(context);
+                        co_await gb28181::DeviceProjector::resetOnline(context);
+                        recovery[identity.index] = co_await telemetry::loadRecovery(ruvia::db(context), *links.policies);
+                    }
                 }
             );
             if (!submitted.accepted()) {
@@ -274,6 +304,9 @@ void prepareWorkers(const Workers& owners, std::span<const ruvia::web_worker_ref
     if (failure) {
         std::rethrow_exception(failure);
     }
+    for (std::size_t i = 0; i < owners.size(); ++i) {
+        owners[i]->telemetry.restore(std::move(recovery[i]));
+    }
     auto notify = [changes = std::move(changes)](std::string_view topic, std::string_view ids) {
         for (const auto& endpoint : changes) {
             endpoint->notify(topic, ids);
@@ -286,10 +319,13 @@ void prepareWorkers(const Workers& owners, std::span<const ruvia::web_worker_ref
 }
 
 void startWorkers(const Workers& owners) {
-    // 先启动持有监听会话的 Worker，完成一次配置投影，再启动其余消费者。
     try {
         for (const auto& owner : owners) {
             owner->componentLifecycle.start();
+        }
+        // 所有离线状态已经在本地认领，任何接入 Worker 都可以安全地接手。
+        for (const auto& owner : owners) {
+            owner->intakeLifecycle.start();
         }
     } catch (...) {
         stopWorkers(owners);
@@ -298,6 +334,9 @@ void startWorkers(const Workers& owners) {
 }
 
 void stopWorkers(const Workers& owners) noexcept {
+    for (auto it = owners.rbegin(); it != owners.rend(); ++it) {
+        (*it)->intakeLifecycle.stop();
+    }
     for (auto it = owners.rbegin(); it != owners.rend(); ++it) {
         (*it)->componentLifecycle.stop();
     }

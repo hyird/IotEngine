@@ -9,10 +9,6 @@ namespace service::messaging::outbox {
 
 RUVIA_DB_PROJECTION(OutboxMetrics, RUVIA_DB_COLUMN(pending, std::int64_t), RUVIA_DB_COLUMN(dead_lettered, std::int64_t), RUVIA_DB_COLUMN(oldest_at_ms, std::int64_t));
 
-// Ruvia 2.0.0 has no LISTEN primitive or notification stream. This fixed
-// session command must run on a dedicated connection, never a pooled query.
-inline constexpr char kListenChanges[] = "LISTEN iot_changed";
-
 // 上批确认与下批认领共用一次同步提交。Ruvia 构造器不能对锁定后的候选集做窗口限量。
 // 截止时间查询和写入使用同一快照，须排除本批确认项。报告由独立的投递协程处理。
 inline constexpr std::string_view kAdvanceOutbox = R"sql(

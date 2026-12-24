@@ -16,6 +16,7 @@
 #include "service/common/database/advisory_lock.h"
 #include "service/common/database/expression.h"
 #include "service/common/http/http.h"
+#include "service/common/live/change.port.h"
 #include "service/common/security/secret_key.h"
 #include "service/common/types/uuid.h"
 #include "service/infra/worker/uuid_v7.h"
@@ -150,9 +151,9 @@ ruvia::task<CollectorLink> prepareLink(service::middleware::RequestContext& c, r
 
 ruvia::task<void> LinkService::create(service::middleware::RequestContext& c, const SaveLinkBody& body) {
     requireCollector(body);
-    co_await db(c).in_transaction([&c, &body](ruvia::db_transaction& transaction) -> ruvia::task<void> {
+    const auto linkId = co_await db(c).in_transaction([&c, &body](ruvia::db_transaction& transaction) -> ruvia::task<std::string> {
         co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kAcquisitionConfiguration);
-        const auto [id, name, protocol, endpointJson, status] = co_await prepareLink(c, transaction, body);
+        auto [id, name, protocol, endpointJson, status] = co_await prepareLink(c, transaction, body);
         entities::LinkEntity link;
         link.set<"id">(id);
         link.set<"name">(name);
@@ -169,12 +170,15 @@ ruvia::task<void> LinkService::create(service::middleware::RequestContext& c, co
             "link",
             id
         );
+        co_return std::move(id);
     });
+    common::changed(c, message::live::topic::kAuth);
+    common::changed(c, message::live::topic::kLink, linkId);
 }
 
 ruvia::task<void> LinkService::update(service::middleware::RequestContext& c, std::string_view id, const SaveLinkBody& body) {
     requireCollector(body);
-    co_await db(c).in_transaction([&c, id, &body](ruvia::db_transaction& transaction) -> ruvia::task<void> {
+    const bool updated = co_await db(c).in_transaction([&c, id, &body](ruvia::db_transaction& transaction) -> ruvia::task<bool> {
         co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kAcquisitionConfiguration);
         auto lookupBuilder = transaction.repository<entities::LinkEntity>().query_builder();
         lookupBuilder.select({ { "mode", ruvia::pg_expr::json_get_text(entities::LinkEntity::column<"endpoint">().to_expr(), "mode") }, entities::LinkEntity::column<"protocol">().select(), { "created_by", sql::text(entities::LinkEntity::column<"created_by">().to_expr()) }, { "endpoint", sql::text(entities::LinkEntity::column<"endpoint">().to_expr()) } }).where(sql::activeId<entities::LinkEntity>(id) && entities::LinkEntity::column<"execution">() == "collector");
@@ -190,8 +194,11 @@ ruvia::task<void> LinkService::update(service::middleware::RequestContext& c, st
         const auto endpointChanged = entities::LinkEntity::column<"endpoint">().to_expr().is_distinct_from(ruvia::db_expr::value(config.endpointJson).cast(ruvia::db_data_type::jsonb));
         const auto statusChanged = entities::LinkEntity::column<"status">().to_expr().is_distinct_from(ruvia::db_expr::value(config.status));
         queryBuilder.and_where((nameChanged || endpointChanged) || statusChanged);
-        (void)co_await queryBuilder.execute();
+        co_return (co_await queryBuilder.execute()).affected_rows() != 0;
     });
+    if (updated) {
+        common::changed(c, message::live::topic::kLink, id);
+    }
 }
 
 ruvia::task<void> LinkService::remove(service::middleware::RequestContext& c, std::string_view id) {
@@ -222,6 +229,7 @@ ruvia::task<void> LinkService::remove(service::middleware::RequestContext& c, st
             deletionChanges
         );
     });
+    common::changed(c, message::live::topic::kLink, id);
 }
 
 } // namespace service::link

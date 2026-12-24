@@ -1,6 +1,6 @@
 #include "service/features/vpn/vpn.processor.h"
 
-#include <algorithm>
+#include <chrono>
 #include <exception>
 #include <memory>
 #include <utility>
@@ -11,12 +11,10 @@
 #include <ruvia/model_scalars.h>
 #include <ruvia/redis_executor.h>
 #include <ruvia/web_worker.h>
+#include <ruvia/worker_timer.h>
 
 #include "service/common/edge/edge.message.h"
 #include "service/common/http/http.h"
-#include "service/common/live/live.port.h"
-#include "service/common/messaging/redis_scope.h"
-#include "service/common/types/uuid.h"
 #include "service/common/vpn/vpn.message.h"
 #include "service/common/vpn/wireguard.h"
 #include "service/features/edge/session/session.processor.h"
@@ -24,107 +22,71 @@
 #include "service/features/vpn/identity/identity.processor.h"
 #include "service/features/vpn/peers/peers.processor.h"
 #include "service/features/vpn/routes/routes.processor.h"
-#include "service/features/vpn/vpn.entity.h"
 #include "service/features/vpn/wireguard/wireguard.transport.h"
 #include "service/infra/logging/log.h"
-#include "service/infra/redis/commands.h"
-#include "service/infra/worker/uuid_v7.h"
-#include "service/infra/worker/wake.h"
 
 namespace service::vpn {
 
-// Live claims and deadlines survive takeover; only startup deduplication is instance-local.
-constexpr std::string_view kHubScheduleKey{ "iot:vpn:hub:schedule:v2" };
+VpnHubProcessor::VpnHubProcessor(wireguard::HubConfig fallback, bool hubEnabled)
+    : fallback_(std::move(fallback)), hubEnabled_(hubEnabled) {}
 
-VpnHubProcessor::VpnHubProcessor(wireguard::HubConfig fallback, std::string instanceId, service::message::RedisChannelScope channels, bool hubEnabled)
-    : fallback_(std::move(fallback)), instanceId_(std::move(instanceId)), channels_(channels), hubEnabled_(hubEnabled) {}
-
-std::string VpnHubProcessor::scheduleChannel() const {
-    return channels_.name({ "vpn:hub:schedule:changed" });
-}
-
-ruvia::task<void> VpnHubProcessor::initialize(ruvia::web_worker_context& context) {
-    return updateSchedule(context, "initialize");
-}
-
-ruvia::task<void> VpnHubProcessor::scheduleImmediate(ruvia::web_worker_context& context) {
-    return updateSchedule(context, "trigger");
-}
-
-ruvia::task<std::optional<std::chrono::milliseconds>> VpnHubProcessor::nextDeadline(ruvia::web_worker_context& context) {
-    const std::string_view keys[]{ kHubScheduleKey };
-    static const ruvia::redis_script script{ persistence::kHubScheduleReadScript };
-    const auto reply = co_await ruvia::redis(context).eval_script(script, keys);
-    if (reply.kind() != ruvia::redis_value::kind_type::array || reply.array().size() != 2 ||
-        reply.array()[0].kind() != ruvia::redis_value::kind_type::integer ||
-        reply.array()[1].kind() != ruvia::redis_value::kind_type::integer) {
-        service::infra::redis::throwReplyError("VPN deadline", reply);
+void VpnHubProcessor::request() {
+    {
+        const std::lock_guard lock(mutex_);
+        pending_ = true;
     }
-    const persistence::DeadlineSnapshot snapshot{ reply.array()[0].integer(), reply.array()[1].integer() };
-    if (snapshot.deadlineMs == 0) {
-        co_return std::nullopt;
-    }
-    // 等待时长必须为正，已到期的期限立即重新认领。
-    co_return std::chrono::milliseconds(std::max(std::int64_t{ 1 }, snapshot.deadlineMs - snapshot.redisNowMs));
+    changes_.request();
 }
 
-ruvia::task<void> VpnHubProcessor::executeDue(ruvia::web_worker_context& context, ruvia::stop_token stop) {
-    if (stop.stop_requested()) {
-        co_return;
-    }
-    const auto status = co_await reconcile(context, stop, {}, true);
-    if (status.supported && !status.configured && status.code != "hub_config_missing") {
-        LOG_WARN << "VPN reconciliation is incomplete: " << status.code << ' ' << status.message;
+ruvia::task<void> VpnHubProcessor::maintain(ruvia::web_worker_context& context, ruvia::stop_token stop) {
+    infra::WorkSignal::Waiter changes(changes_, context.worker());
+    std::optional<Clock::time_point> deadline;
+    while (co_await changes.next(stop, deadline)) {
+        try {
+            const auto status = co_await reconcile(context, stop, {}, true);
+            if (status.supported && !status.configured && status.code != "hub_config_missing") {
+                LOG_WARN << "VPN reconciliation is incomplete: " << status.code << ' ' << status.message;
+            }
+        } catch (const std::exception& error) {
+            if (stop.stop_requested()) {
+                break;
+            }
+            LOG_WARN << "VPN reconciliation failed: " << error.what();
+        }
+        const std::lock_guard lock(mutex_);
+        deadline = deadline_;
     }
 }
 
-template <typename Context>
-ruvia::task<std::string> VpnHubProcessor::claim(Context& context, bool dueOnly, ruvia::stop_token stop) {
-    const auto channel = scheduleChannel();
-    const std::string_view keys[]{ kHubScheduleKey, channel };
-    auto owner = service::infra::nextUuidV7(context.template worker_state<service::common::UuidV7State>());
-    static const ruvia::redis_script script{ persistence::kHubScheduleClaimScript };
-    std::optional<service::infra::WakeLatch> wake;
-    std::shared_ptr<service::common::LivePort::Watcher> watcher;
-    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+ruvia::task<bool> VpnHubProcessor::claim(const ruvia::worker_ref& worker, ruvia::stop_source& completion, bool background, ruvia::stop_token stop) {
+    const auto until = Clock::now() + std::chrono::seconds(10);
     while (!stop.stop_requested()) {
-        const std::string_view arguments[]{ owner, dueOnly ? "due" : watcher ? "waiting"
-                                                                             : "direct" };
-        const auto reply = co_await ruvia::redis(context).with_options({ .stop_token_ = stop }).eval_script(script, keys, arguments);
-        if (reply.kind() != ruvia::redis_value::kind_type::integer) {
-            service::infra::redis::throwReplyError("VPN deadline claim", reply);
+        ruvia::stop_token released;
+        {
+            const std::lock_guard lock(mutex_);
+            // RPC 也会更新下一截止。只有真实变更或到期才需要再次读取业务状态。
+            if (background && !pending_ && (!deadline_ || *deadline_ > Clock::now())) {
+                co_return false;
+            }
+            if (!active_) {
+                active_ = &completion;
+                pending_ = false;
+                deadline_.reset();
+                co_return true;
+            }
+            released = active_->token();
         }
-        if (reply.integer() == 1) {
-            co_return owner;
-        }
-        if (reply.integer() == 0) {
-            co_return std::string{};
-        }
-        if (!watcher) {
-            // Only contending RPCs subscribe. Register before rechecking the
-            // claim so a release between the first attempt and watch is seen.
-            wake.emplace(context.worker());
-            const auto& hub = context.template worker_state<std::shared_ptr<service::common::LivePort>>();
-            watcher = hub->watch({ channel }, [&wake](std::string_view, std::string_view) {
-                wake->notify();
-            },
-                                 [&wake](bool ready) {
-                                     if (ready) {
-                                         wake->notify();
-                                     }
-                                 });
-            continue;
-        }
-        const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(until - std::chrono::steady_clock::now());
-        if (remaining.count() <= 0) {
-            break;
-        }
-        const auto wait = std::min(remaining, std::chrono::milliseconds(-reply.integer()));
-        const auto status = co_await wake->wait({ .timeout_ = wait, .stop_token_ = stop });
-        if (status != ruvia::wait_status::value && status != ruvia::wait_status::timed_out) {
+        // 等待方只持有令牌，不借用另一 Worker 的协程或执行器。
+        const ruvia::stop_group wait({ stop, released });
+        if (co_await ruvia::sleep_until(worker, until, wait.token()) != ruvia::sleep_status::cancelled) {
             break;
         }
     }
+    if (background) {
+        // 正在执行的 RPC 会在结束时重新唤醒，保留尚未处理的变更。
+        co_return false;
+    }
+    request();
     service::common::fail(21005, "VPN Hub reconciliation unavailable", 503);
 }
 
@@ -205,25 +167,6 @@ ruvia::task<void> VpnHubProcessor::notifyEdgeConfigResult(ruvia::web_worker_cont
     }
 }
 
-template <typename Context>
-ruvia::task<void> VpnHubProcessor::updateSchedule(Context& context, std::string_view action, std::string_view owner, std::optional<std::int64_t> desktop, bool requireOwnership) {
-    const auto startup = action == "initialize" ? "iot:vpn:hub:startup:" + instanceId_ : std::string{};
-    const auto channel = scheduleChannel();
-    const auto deadline = desktop ? std::to_string(*desktop) : std::string{};
-    const std::string_view keys[]{ kHubScheduleKey, channel, startup };
-    const std::string_view arguments[]{ action, owner, deadline };
-    static const ruvia::redis_script script{ persistence::kHubScheduleUpdateScript };
-    const auto reply = co_await ruvia::redis(context).eval_script(script, keys, arguments);
-    if (reply.kind() != ruvia::redis_value::kind_type::integer) {
-        service::infra::redis::throwReplyError("VPN deadline update", reply);
-    }
-    // An expired background task simply resumes watching its successor.
-    // An RPC, on the other hand, cannot acknowledge another owner's work.
-    if (requireOwnership && reply.integer() != 1) {
-        service::common::fail(21005, "VPN Hub reconciliation claim expired", 503);
-    }
-}
-
 // Even on a dispatch failure the Hub must withdraw suspended routes.
 ruvia::task<void> VpnHubProcessor::activateEdge(ruvia::web_worker_context& context, std::string_view nodeId, std::string_view publicKey, std::string_view sessionEpoch) {
     const auto lease = co_await redis(context).get(service::message::edge::sessionKey(nodeId));
@@ -242,19 +185,17 @@ ruvia::task<void> VpnHubProcessor::activateEdge(ruvia::web_worker_context& conte
 }
 
 template <typename Context>
-ruvia::task<wireguard::RuntimeStatus> VpnHubProcessor::reconcile(Context& context, ruvia::stop_token stop, edge_config::Delivery delivery, bool dueOnly) {
-    const auto owner = co_await claim(context, dueOnly, stop);
-    if (owner.empty()) {
+ruvia::task<wireguard::RuntimeStatus> VpnHubProcessor::reconcile(Context& context, ruvia::stop_token stop, edge_config::Delivery delivery, bool background) {
+    ruvia::stop_source completion;
+    if (!co_await claim(context.worker(), completion, background, stop)) {
         co_return wireguard::RuntimeStatus{};
     }
 
     wireguard::RuntimeStatus result;
-    std::optional<std::int64_t> nextExpiry;
+    std::optional<Clock::time_point> nextExpiry;
     std::exception_ptr failure;
     try {
-        // Take the namespace reservation before reading the snapshot. If an
-        // expired process resumes after a new writer, it cannot install an
-        // older snapshot. No database connection is pinned across actions.
+        // 读取快照前先占用网络命名空间，避免旧快照覆盖新状态；不占用数据库连接。
         const wireguard::KernelReservation reservation;
         std::optional<wireguard::HubConfig> config;
         if (hubEnabled_) {
@@ -274,16 +215,28 @@ ruvia::task<wireguard::RuntimeStatus> VpnHubProcessor::reconcile(Context& contex
             }
         }
         const auto demand = co_await peers::reclaimUnusedPeers(context);
-        nextExpiry = demand.nextExpiryMs;
+        nextExpiry = demand.nextExpiry;
         result = co_await peers::applyHub(context, config, fallback_, hubEnabled_, stop);
         co_await edge_config::synchronizeEdgeDemand(context, demand, delivery);
     } catch (...) {
         failure = std::current_exception();
     }
 
-    // Keep the recovery lease until *all* actions are committed and dispatched.
-    const bool retry = failure || (result.supported && !result.configured && result.code != "hub_config_missing");
-    co_await updateSchedule(context, retry ? "failed" : "complete", owner, nextExpiry, !dueOnly);
+    if (failure || (result.supported && !result.configured && result.code != "hub_config_missing")) {
+        const auto retry = Clock::now() + std::chrono::seconds(5);
+        if (!nextExpiry || *nextExpiry < Clock::now() || retry < *nextExpiry) {
+            nextExpiry = retry;
+        }
+    }
+    {
+        const std::lock_guard lock(mutex_);
+        active_ = nullptr;
+        deadline_ = nextExpiry;
+    }
+    completion.request_stop();
+    if (!background) {
+        changes_.request();
+    }
     if (failure) {
         std::rethrow_exception(failure);
     }

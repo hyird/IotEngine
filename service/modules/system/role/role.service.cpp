@@ -17,6 +17,7 @@
 
 #include "service/common/database/expression.h"
 #include "service/common/http/http.h"
+#include "service/common/live/change.port.h"
 #include "service/common/types/uuid.h"
 #include "service/infra/worker/uuid_v7.h"
 #include "service/modules/system/dept/dept.service.h"
@@ -278,6 +279,7 @@ ruvia::task<void> RoleService::create(ruvia::context& c, const CreateRoleBody& b
         role.set_null<"description">();
     }
     (void)co_await ruvia::db(c).repository<entities::RoleEntity>().insert(role);
+    common::changed(c, message::live::topic::kAuth);
 }
 
 ruvia::task<void> RoleService::update(ruvia::context& c, std::string_view id, const UpdateRoleBody& body, std::string_view operatorId) {
@@ -313,8 +315,8 @@ ruvia::task<void> RoleService::update(ruvia::context& c, std::string_view id, co
             (void)co_await tx.repository<Role>().update(Role::column<"id">() == id, changes);
         }
     });
-    if (!changed) {
-        co_return;
+    if (changed) {
+        common::changed(c, message::live::topic::kAuth);
     }
 }
 
@@ -333,6 +335,7 @@ ruvia::task<void> RoleService::remove(ruvia::context& c, std::string_view id, st
             deletionChanges
         );
     });
+    common::changed(c, message::live::topic::kAuth);
 }
 
 } // namespace service::role

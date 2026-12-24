@@ -10,7 +10,6 @@ import {
 } from '../../fixtures/integration/integration-helpers-fixture';
 import { openSnapshotSubscription } from '../../fixtures/live/sse-fixture';
 import { watchTopic } from '../../fixtures/live/topic.fixture';
-import { sharedChannel } from '../../fixtures/redis/redis_channel.fixture';
 
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
@@ -165,9 +164,16 @@ try {
 
     // 手动链路的 ID 故意大于边缘链路，验证先分组排序再分页。
     assert(collectorLinks.every((id) => id > link));
-    for (const id of collectorLinks) {
+    const collectorEndpoint = (index: number) => ({
+        transport: 'tcp',
+        mode: 'TCP Server',
+        ip: '0.0.0.0',
+        port: 59889 + index,
+        targets: [],
+    });
+    for (const [index, id] of collectorLinks.entries()) {
         await db`INSERT INTO link(id,name,protocol,endpoint,status,execution,created_by)
-            VALUES(${id},${tag + '_manual_' + id},'Modbus','{"transport":"tcp","mode":"TCP Server","ip":"0.0.0.0","port":59889,"targets":[]}'::jsonb,'disabled','collector',${admin})`;
+            VALUES(${id},${tag + '_manual_' + id},'Modbus',${collectorEndpoint(index)}::jsonb,'disabled','collector',${admin})`;
     }
     const expectedOrder = [link, ...collectorLinks];
     const ordered = await request('GET', `/v1/links?keyword=${tag}`);
@@ -194,14 +200,22 @@ try {
         );
         await stream.close();
     }
-    // Drive the durable deadline forward, without the HTTP producer or a Redis wake.
-    // A live lease must keep the *same* event; a later enable must replace it.
-    const expiring = collectorLinks[0];
+    // Stage a due deadline, then open or renew debug on a different link to
+    // schedule outbox delivery without replacing the event under test.
+    const [expiring, sibling] = collectorLinks;
     const lease = 'iot:debug:lease:link:' + expiring;
-    await request('PUT', '/v1/links/' + expiring + '/debug', { enabled: true });
+    const originalName = `${tag}_manual_${expiring}`;
+    await request('PUT', `/v1/links/${expiring}/debug`, { enabled: true });
+    const expiryStream = await openSnapshotSubscription(
+        `/v1/links/events?keyword=${originalName}`,
+        token(admin)
+    );
+    streams.push(expiryStream);
+    assert.equal((await nextLinkRow(expiryStream, expiring)).debug_enabled, true);
     const [deadline] = await db`UPDATE outbox_event SET available_at=clock_timestamp()
         WHERE event_type='debug.expire' AND aggregate_id=${expiring} AND published_at IS NULL RETURNING id`;
     assert(deadline);
+    await request('PUT', `/v1/links/${sibling}/debug`, { enabled: true });
     await until(
         async () =>
             (
@@ -210,17 +224,21 @@ try {
             ).length === 1,
         'active debug lease did not postpone its durable deadline'
     );
-    await request('PUT', '/v1/links/' + expiring + '/debug', { enabled: true });
+    await request('PUT', `/v1/links/${expiring}/debug`, { enabled: true });
     await redis.send('DEL', [lease]);
     const due = await db`UPDATE outbox_event SET available_at=clock_timestamp()
         WHERE event_type='debug.expire' AND aggregate_id=${expiring} AND published_at IS NULL RETURNING id`;
     assert.equal(due.length, 1);
     assert.notEqual(due[0].id, deadline.id);
+    await request('PUT', `/v1/links/${sibling}/debug`, { enabled: true });
     await until(
         async () =>
             (await db`SELECT id FROM link WHERE id=${expiring} AND NOT debug_enabled`).length === 1,
         'expired debug lease did not disable capture'
     );
+    assert.equal((await nextLinkRow(expiryStream, expiring)).debug_enabled, false);
+    await expiryStream.close();
+    await request('PUT', `/v1/links/${sibling}/debug`, { enabled: false });
     // Interrupt only the first HTTP stream; the recovered connection must read a fresh page.
     const disconnect = new AbortController();
     type LinkPage = { list: { id: string; name: string }[]; total: number };
@@ -261,8 +279,13 @@ try {
         },
         error: (error) => errors.push(error),
     });
-    const linkTopic = sharedChannel(redisUrl, 'live:topic:link');
-    const originalName = `${tag}_manual_${expiring}`;
+    const rename = (name: string) =>
+        request('PUT', `/v1/links/${expiring}`, {
+            name,
+            protocol: 'Modbus',
+            endpoint: collectorEndpoint(0),
+            status: 'disabled',
+        });
     const recoveredName = `${tag}_recovered`;
     try {
         const initial = await page.first(signal);
@@ -271,7 +294,7 @@ try {
         signal.throwIfAborted();
         signal.addEventListener('abort', () => interrupted.reject(signal.reason), { once: true });
         await interrupted.promise;
-        await db`UPDATE link SET name=${recoveredName} WHERE id=${expiring}`;
+        await rename(recoveredName);
         const current = await request('GET', `/v1/links?keyword=${tag}`);
         const row = current.list.find((item: { id: string }) => item.id === expiring);
         assert.equal(row.runtime.state, 'stopped');
@@ -289,8 +312,7 @@ try {
             restored,
             'failed channel must recover from a full snapshot'
         );
-        await db`UPDATE link SET name=${originalName} WHERE id=${expiring}`;
-        await redis.send('PUBLISH', [linkTopic, expiring]);
+        await rename(originalName);
         const updated = await page
             .filter((value) =>
                 value.list.some((row) => row.id === expiring && row.name === originalName)
@@ -340,10 +362,10 @@ try {
     await request('PUT', `/v1/edge-nodes/${node}/name`, { name: `${tag}_renamed` });
     assert.equal((await renamed).name, `${tag}_renamed · Modbus`);
     await linkChanges.settled();
-    assert.deepEqual(linkChanges.payloads, ['']);
+    assert.deepEqual(linkChanges.payloads, [link]);
     await request('PUT', `/v1/edge-nodes/${node}/name`, { name: `${tag}_renamed` });
     await linkChanges.settled();
-    assert.deepEqual(linkChanges.payloads, ['']);
+    assert.deepEqual(linkChanges.payloads, [link]);
     await linkChanges.close();
     await subscription.expectQuiet(750);
     await subscription.close();
@@ -383,7 +405,9 @@ try {
         (await db`SELECT debug_enabled FROM link WHERE id=${link}`)[0].debug_enabled,
         true
     );
-    await db`UPDATE sys_role SET permissions='["iot:link:query"]'::jsonb WHERE id=${role}`;
+    actor = admin;
+    await request('PUT', `/v1/roles/${role}`, { permissions: ['iot:link:query'] });
+    actor = other;
     await request('PUT', `/v1/links/${link}/debug`, { enabled: false }, 11007);
     actor = admin;
     await db`UPDATE link SET created_by=${other} WHERE id=${link}`;
@@ -425,6 +449,7 @@ try {
     await redis.send('DEL', [
         `iot:debug:lease:link:${link}`,
         `iot:debug:lease:link:${deniedLink}`,
+        ...collectorLinks.map((id) => `iot:debug:lease:link:${id}`),
         `iot:edge:config:${node}`,
         `iot:edge:config-revision:${node}`,
     ]);

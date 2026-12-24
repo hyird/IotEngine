@@ -43,6 +43,7 @@ class ConfigSnapshotPublisher final {
         std::int64_t generation{};
         bool claimed{};
         bool published{};
+        bool revisionChanged{};
     };
 
     static ruvia::task<void> lockNode(ruvia::db_transaction& transaction, std::string_view nodeId);

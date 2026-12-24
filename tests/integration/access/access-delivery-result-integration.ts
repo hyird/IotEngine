@@ -15,8 +15,7 @@ const protocol = crypto.randomUUID(),
     peer = crypto.randomUUID();
 const first = crypto.randomUUID(),
     next = crypto.randomUUID(),
-    other = crypto.randomUUID(),
-    independent = crypto.randomUUID();
+    other = crypto.randomUUID();
 const expired = crypto.randomUUID();
 const secret = crypto.randomUUID();
 const slow = Promise.withResolvers<void>();
@@ -37,9 +36,9 @@ const receiver = Bun.serve({
     },
 });
 let key = '';
-async function create(path: string, fields: object) {
+async function request(method: string, path: string, fields?: object) {
     const response = await fetch(`${apiBase}/v1/open-access/${path}`, {
-        method: 'POST',
+        method,
         headers: {
             Authorization: `Bearer ${await issueAccessToken(db)}`,
             'Content-Type': 'application/json',
@@ -48,8 +47,8 @@ async function create(path: string, fields: object) {
         signal: AbortSignal.timeout(10000),
     });
     const result = await response.json();
-    assert.equal(result.code, 0, `failed to create ${path}`);
-    return result.data.id as string;
+    assert.equal(result.code, 0, `${method} ${path}: ${result.message}`);
+    return result.data;
 }
 async function published(id: string) {
     const [event] = await db`SELECT published_at FROM outbox_event WHERE id=${id}`;
@@ -63,13 +62,15 @@ try {
     await db`INSERT INTO device(id,name,link_id,protocol_config_id,protocol_params,created_by) VALUES
         (${device},${tag},${link},${protocol},'{"device_code":"D001","slave_id":1,"modbus_mode":"TCP"}'::jsonb,${ADMIN_USER_ID}),
         (${peer},${`${tag}_peer`},${link},${protocol},'{"device_code":"D002","slave_id":2,"modbus_mode":"TCP"}'::jsonb,${ADMIN_USER_ID})`;
-    key = await create('keys', {
-        name: tag,
-        scopes: ['device:command'],
-        deviceIds: [device, peer],
-    });
-    const hook = (name: string) =>
-        create('webhooks', {
+    key = (
+        await request('POST', 'keys', {
+            name: tag,
+            scopes: ['device:command'],
+            deviceIds: [device, peer],
+        })
+    ).id;
+    async function hook(name: string) {
+        const target = await request('POST', 'webhooks', {
             accessKeyId: key,
             name,
             url: `http://127.0.0.1:${receiver.port}/${name}`,
@@ -77,6 +78,8 @@ try {
             eventTypes: ['device.command.updated'],
             timeoutSeconds: 20,
         });
+        return target.id as string;
+    }
     const slowTarget = await hook('slow');
     const retry = await hook('retry');
     const command = JSON.stringify({
@@ -87,13 +90,21 @@ try {
         VALUES(${first},'device.command.updated','command',${device},'updated',2,${command}::text::jsonb,now()),
               (${next},'device.command.updated','command',${device},'updated',2,${command}::text::jsonb,now()+interval '1 millisecond'),
               (${other},'device.command.updated','command',${peer},'updated',2,${command}::text::jsonb,now())`;
+    await request('PUT', `webhooks/${retry}`, { timeoutSeconds: 5 });
     await until(
         () => arrivals.some((a) => a.id === first && a.path === '/slow'),
         'slow request never started'
     );
-    await db`INSERT INTO outbox_event(id,event_type,aggregate_type,aggregate_id,action,schema_version)
-        VALUES(${independent},'config.changed','test',${device},'test',1)`;
-    await until(() => published(independent), 'a webhook blocked the business Outbox', 5000);
+    const deadline = Date.now() + 5000;
+    await request('PUT', `keys/${key}`, { remark: 'dispatch in progress' });
+    const [independent] = await db`SELECT id FROM outbox_event WHERE aggregate_type='access_key'
+        AND aggregate_id=${key} AND event_type='config.changed' AND action='updated'`;
+    assert(independent, 'key update did not enqueue a business event');
+    await until(
+        () => published(independent.id),
+        'a webhook blocked the business Outbox',
+        deadline - Date.now()
+    );
     await until(() => published(other), 'one slow device blocked another device', 5000);
     assert.equal(
         await published(first),
@@ -162,8 +173,8 @@ try {
             VALUES(${expired},${slowTarget},${key},'webhook',2,now()-interval '1 second',now()-interval '1 second',${copies[0].body})`;
         await tx`SELECT prune_outbox(1)`;
         assert.equal((await tx`SELECT 1 FROM outbox_event WHERE id=${expired}`).length, 1);
-        await tx`SELECT pg_notify('iot_changed','outbox')`;
     });
+    await request('DELETE', `webhooks/${retry}`);
     await until(
         async () =>
             (
@@ -173,13 +184,14 @@ try {
         'expired retry not retired'
     );
     assert(!arrivals.some((a) => a.id === expired), 'an expired retry was sent');
+    await request('DELETE', `keys/${key}`);
     console.log(
         'PASS ordered device heads, independent network progress, exact signed retries, retention and expiry'
     );
 } finally {
     slow.resolve();
     receiver.stop(true);
-    await db`DELETE FROM outbox_event WHERE id IN (${first},${next},${other},${independent},${expired})`;
+    await db`DELETE FROM outbox_event WHERE id IN (${first},${next},${other},${expired})`;
     if (key) {
         await db`DELETE FROM open_access_log WHERE access_key_id=${key}`;
         await db`UPDATE open_delivery_target SET deleted_at=now() WHERE access_key_id=${key}`;

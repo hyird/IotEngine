@@ -253,6 +253,18 @@ void requireWorkerDiagnostics() {
     detail.push_back('\0');
     detail += "可用";
     diagnostics.setComponentStatus(component, service::observability::ComponentState::Ready, detail);
+    service::observability::OutboxSample queue{ .worker = "0", .pending = 7 };
+    queue.alerts["outbox_pending"] = { true, "queued", 100 };
+    const auto earlier = diagnostics.health(&queue);
+    queue.worker = "1";
+    const auto moved = RuntimeDiagnostics::prometheus(workers, &queue);
+    const auto formerSampler = diagnostics.health(&queue);
+    const auto currentSampler = workers[1].health(&queue);
+    require(earlier.get<"status">().view() == "degraded" && formerSampler.get<"status">().view() == "ready" && currentSampler.get<"status">().view() == "degraded", "queue alert was lost or retained by the previous sampler");
+    require(moved.find("iot_engine_outbox_pending{worker=\"1\"} 7") != std::string::npos && moved.find("iot_engine_outbox_pending{worker=\"0\"}") == std::string::npos, "outbox totals were double-counted after a Worker change");
+    queue.alerts.at("outbox_pending").active = false;
+    const auto cleared = workers[1].health(&queue);
+    require(cleared.get<"status">().view() == "ready", "a cleared queue alert left the sampler degraded");
     diagnostics.setAlertState(alert, true, detail);
     const auto snapshot = ruvia::parse_json<service::message::worker_metrics::WorkerHealth>(ruvia::to_json(diagnostics.health()));
     require(snapshot && snapshot->get<"status">().view() == "degraded", "active alert did not produce valid degraded health JSON");
@@ -454,18 +466,21 @@ void requireTextAndProcessValidation() {
 
 void requireInternalEndpointGuard() {
     using service::observability::RuntimeDiagnostics;
-    std::array<RuntimeDiagnostics, 1> workers;
-    workers[0].identifyWorker(0);
-    workers[0].setComponentStatus("collector", service::observability::ComponentState::Ready);
-    workers[0].heartbeat(std::chrono::steady_clock::now());
+    std::array<RuntimeDiagnostics, 2> workers;
+    for (std::size_t index = 0; index < workers.size(); ++index) {
+        workers[index].identifyWorker(index);
+        workers[index].setComponentStatus("collector", service::observability::ComponentState::Ready);
+        workers[index].heartbeat(std::chrono::steady_clock::now());
+    }
     ruvia::test_app app;
     app.controllers<service::system::OperationsController>()
         .set_trusted_proxies(ruvia::trusted_proxy_config{ .cidrs_ = { "127.0.0.1" } })
         .use_worker_state<service::common::DiagnosticsPort>([&workers] {
             return service::common::DiagnosticsPort{
-                .count = workers.size(),
-                .health = [&workers](std::size_t index) {
-                    return workers.at(index).health();
+                .health = [&workers](service::common::DiagnosticsPort::Workers& result) {
+                    for (const auto& worker : workers) {
+                        result.insert_or_assign(worker.workerIndex(), worker.health());
+                    }
                 },
                 .metrics = [&workers] {
                     return RuntimeDiagnostics::prometheus(workers);
@@ -500,6 +515,13 @@ void requireInternalEndpointGuard() {
     const auto health = ruvia::parse_json<service::system::OperationsReadiness>(unavailable.body());
     require(unavailable.status().value() == 503 && health && health->get<"status">().view() == "not_ready", "a healthy Worker masked missing storage");
     require(health->get<"workers">().at("0").get<"status">().view() == "ready" && health->get<"components">().at("collector").get<"state">().view() == "ready", "storage failure hid Worker diagnostics");
+    workers[1].setComponentStatus("collector", service::observability::ComponentState::Failed, "connection lost");
+    workers[1].setAlertState("backlog", true, "queue full");
+    workers[0].setAlertState("backlog", false);
+    const auto failure = app.dispatch(ruvia::test_request::get("/internal/health/ready").remote("127.0.0.1"));
+    const auto summary = ruvia::parse_json<service::system::OperationsReadiness>(failure.body());
+    require(summary && summary->get<"components">().at("collector").get<"detail">().view() == "connection lost", "healthy sibling masked a Worker failure");
+    require(summary->get<"alerts">().at("backlog").get<"active">() && summary->get<"workers">().at("0").get<"status">().view() == "ready", "rollup lost the active alert or changed sibling health");
     const auto metrics = app.dispatch(ruvia::test_request::get("/internal/metrics").remote("127.0.0.1"));
     require(metrics.status().value() == 200 && metrics.body().find("iot_engine_ready{worker=\"0\"} 1") != std::string_view::npos, "metrics required a storage connection");
 }

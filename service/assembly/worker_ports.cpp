@@ -15,6 +15,7 @@
 #include "service/common/edge/snapshot.port.h"
 #include "service/common/gb28181/gb28181.port.h"
 #include "service/common/http/http.h"
+#include "service/common/live/change.port.h"
 #include "service/common/live/live.port.h"
 #include "service/common/live/session.port.h"
 #include "service/common/observability/observability.port.h"
@@ -31,7 +32,6 @@
 #include "service/features/derived/derived.protocol.h"
 #include "service/features/edge/config_snapshot/config_snapshot.processor.h"
 #include "service/features/edge/control/control.processor.h"
-#include "service/features/edge/gateway/firmware_cleanup.runtime.h"
 #include "service/features/edge/gateway/gateway.runtime.h"
 #include "service/features/edge/gateway/gateway.transport.h"
 #include "service/features/edge/serial_debug/serial_debug.processor.h"
@@ -47,6 +47,7 @@
 #include "service/features/open_access/access_control.h"
 #include "service/features/telemetry/frame/frame.processor.h"
 #include "service/features/telemetry/latest/latest.processor.h"
+#include "service/features/telemetry_flow/owner.processor.h"
 #include "service/features/vpn/vpn.processor.h"
 #include "service/modules/edge_node/edge_node.types.h"
 #include "service/modules/link/public_ip/public_ip.service.h"
@@ -58,7 +59,8 @@ WorkerLinks::WorkerLinks(std::size_t count, bool enableGb)
     : routes(std::make_shared<collector::Directory>(count)),
       snapshots(std::make_shared<collector::SnapshotStore>(count)),
       commands(std::make_shared<collector::Commands>(count)),
-      firmware(std::make_shared<edge::gateway::FirmwareCleanupSignal>()),
+      policies(std::make_shared<telemetry::Policies>()),
+      outbox(std::make_shared<messaging::outbox::Queues>()),
       gb(std::make_shared<gb28181::Directory>(enableGb)),
       diagnostics(std::make_shared<std::vector<observability::RuntimeDiagnostics>>(count)) {}
 
@@ -71,20 +73,21 @@ void installWorkerState(ruvia::application& app, const config::ProcessConfig& pr
     app.use_worker_state<ruvia::web_worker_ref>()
         .use_worker_state<std::optional<service::common::WorkerIdentity>>()
         .use_worker_state<std::shared_ptr<service::common::LivePort>>()
-        .use_worker_state<common::DiagnosticsPort>([workers = links.diagnostics] {
+        .use_worker_state<common::DiagnosticsPort>([workers = links.diagnostics, queues = links.outbox] {
             return common::DiagnosticsPort{
-                .count = workers->size(),
-                .health = [workers](std::size_t index) {
-                    return workers->at(index).health();
+                .health = [workers, queues](common::DiagnosticsPort::Workers& result) {
+                    const auto sample = queues->sample.load();
+                    result.reserve(workers->size());
+                    for (const auto& worker : *workers) {
+                        result.insert_or_assign(worker.workerIndex(), worker.health(sample.get()));
+                    }
                 },
-                .metrics = [workers] {
-                    return observability::RuntimeDiagnostics::prometheus(*workers);
+                .metrics = [workers, queues] {
+                    return observability::RuntimeDiagnostics::prometheus(*workers, queues->sample.load().get());
                 }
             };
         })
-        .use_worker_state<std::shared_ptr<messaging::outbox::Reports>>([reports = std::make_shared<messaging::outbox::Reports>()] {
-            return reports;
-        })
+        .use_worker_state<common::ChangePort>()
         .use_worker_state<std::shared_ptr<service::auth::AuthSessionCache>>()
         .use_worker_state<std::shared_ptr<service::vpn::VpnHubProcessor>>()
         .use_worker_state<service::common::DerivedPointPort>(&service::derived::pointPort)
@@ -124,9 +127,9 @@ void installWorkerState(ruvia::application& app, const config::ProcessConfig& pr
         .use_worker_state<service::common::EdgeNodePort>(&service::edge::nodePort)
         .use_worker_state<service::common::EdgeSerialPort>(&service::edge::serial_debug::serialPort)
         .use_worker_state<service::common::EdgeTerminalPort>(&service::edge::terminal_state::terminalPort)
-        .use_worker_state<common::EdgeFirmwarePort>([firmware = links.firmware] {
-            return common::EdgeFirmwarePort{ .scheduleFirmwareCleanup = [firmware] {
-                firmware->request();
+        .use_worker_state<common::EdgeFirmwarePort>([signals = links.signals] {
+            return common::EdgeFirmwarePort{ .scheduleFirmwareCleanup = [signals] {
+                signals->firmware.request();
             } };
         })
         .use_worker_state<service::common::VpnControlPort>(&service::vpn::controlPort)

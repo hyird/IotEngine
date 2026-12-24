@@ -15,6 +15,7 @@
 #include <ruvia/web_worker.h>
 
 #include "service/common/database/advisory_lock.h"
+#include "service/common/live/change.port.h"
 #include "service/common/security/secret_key.h"
 #include "service/common/vpn/vpn.message.h"
 #include "service/common/vpn/wireguard.h"
@@ -55,7 +56,8 @@ bool VpnHubKeyStore::generateKeyPair(std::string& privateKey, std::string& publi
 template <typename Context>
 ruvia::task<std::optional<wireguard::HubConfig>> VpnHubKeyStore::loadOrInitialize(Context& context, const wireguard::HubConfig& fallback) {
     using Network = service::vpn::entities::VpnNetworkEntity;
-    auto loaded = co_await db(context).in_transaction([&context, &fallback](ruvia::db_transaction& transaction) -> ruvia::task<std::optional<wireguard::HubConfig>> {
+    bool persist = false;
+    auto loaded = co_await db(context).in_transaction([&context, &fallback, &persist](ruvia::db_transaction& transaction) -> ruvia::task<std::optional<wireguard::HubConfig>> {
         co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kVpnDefaultNetwork);
         auto networkBuilder = transaction.template repository<service::vpn::entities::VpnNetworkEntity>().query_builder();
         networkBuilder.select({ Network::column<"hub_private_key">().select(), Network::column<"hub_public_key">().select(), Network::column<"hub_endpoint">().select(), Network::column<"hub_listen_port">().select() }).and_where(ruvia::db_expr::column(Network::column<"id">().name()) == (ruvia::db_expr::value(service::message::vpn::kDefaultNetworkId)).cast(ruvia::db_data_type::uuid)).and_where(ruvia::db_expr::column(Network::column<"name">().name()) == ruvia::db_expr::value(service::message::vpn::kDefaultNetworkName)).and_where(ruvia::db_expr::column(Network::column<"status">().name()) == ruvia::db_expr::value("enabled")).and_where(ruvia::db_expr::column(Network::column<"deleted_at">().name()).is_null()).limit(1).lock({ .mode_ = ruvia::db_row_lock::update });
@@ -82,7 +84,6 @@ ruvia::task<std::optional<wireguard::HubConfig>> VpnHubKeyStore::loadOrInitializ
         const auto masterKey = service::common::masterSecretKey(context);
         const std::string keyAad = "vpn_network:hub_private_key:" + std::string(service::message::vpn::kDefaultNetworkId);
 
-        bool persist = false;
         if (storedPrivateKey.empty()) {
             if (service::common::wireguard::validManagedKey(fallback.privateKey) &&
                 derivePublicKey(fallback.privateKey, config.publicKey)) {
@@ -115,6 +116,9 @@ ruvia::task<std::optional<wireguard::HubConfig>> VpnHubKeyStore::loadOrInitializ
         }
         co_return config;
     });
+    if (persist) {
+        common::changed(context, message::live::topic::kVpn, message::vpn::kDefaultNetworkId);
+    }
     co_return loaded;
 }
 

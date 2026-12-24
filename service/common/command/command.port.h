@@ -1,6 +1,7 @@
 #pragma once
 
 #include <span>
+#include <string>
 
 #include <ruvia/context.h>
 #include <ruvia/db_executor.h>
@@ -19,8 +20,8 @@ struct CommandDispatchPort final {
         const service::message::command::SubmitRequest&
     ){};
 
-    // 返回即表示命令终态和相应事件已在同一事务内提交。
-    ruvia::task<void> (*project)(ruvia::db_executor, UuidV7State&, std::span<const message::CommandResult>){};
+    // 终态和事件同事务提交后返回实际更新的命令 ID（逗号分隔），无变更时为空。
+    ruvia::task<std::string> (*project)(ruvia::db_executor, UuidV7State&, std::span<const message::CommandResult>){};
 
     [[nodiscard]] explicit operator bool() const noexcept {
         return submit != nullptr && project != nullptr;

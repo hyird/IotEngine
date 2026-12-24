@@ -8,8 +8,10 @@
 #include <ruvia/task.h>
 #include <ruvia/web_worker.h>
 
+#include "service/common/live/live.message.h"
 #include "service/features/live/hub/hub.processor.h"
 #include "service/infra/worker/task_group.h"
+#include "service/infra/worker/wake.h"
 
 namespace service::live {
 
@@ -24,6 +26,8 @@ class LiveChangeRuntime final {
 
     void start(const infra::WorkerLaunch& launch);
 
+    void changed(std::string_view topic, std::string_view ids);
+
     void stop() noexcept { tasks_.stop(); }
 
     ~LiveChangeRuntime() { stop(); }
@@ -31,8 +35,12 @@ class LiveChangeRuntime final {
   private:
     ruvia::task<void> run(ruvia::web_worker_context& context, service::infra::StartupSignal& ready, ruvia::stop_token stop);
 
-    infra::WorkerTaskGroup<> tasks_;
+    ruvia::task<void> publishChanges(ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop);
+
+    infra::WorkerTaskGroup<2> tasks_;
     std::shared_ptr<LiveHub> hub_;
+    message::live::ChangeSet changes_;
+    infra::WakeLatch* wake_{};
 };
 
 } // namespace service::live

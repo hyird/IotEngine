@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <ruvia/db_installer.h>
@@ -12,6 +13,7 @@
 #include <ruvia/db_query.h>
 #include <ruvia/db_repository.h>
 
+#include "service/common/live/change.port.h"
 #include "service/common/types/timestamp.h"
 #include "service/features/gb28181/directory.h"
 #include "service/features/gb28181/gb28181.entity.h"
@@ -108,11 +110,11 @@ ruvia::task<void> syncChannels(ruvia::db_transaction& transaction, const device:
 
 // REGISTER does not hydrate metadata. Write only the fields actually changed
 // by this SIP registration so a fresh Collector cannot erase operator names.
-ruvia::task<void> applyDevice(ruvia::db_transaction& transaction, const device::Device& device, device::DeviceChangeSet changes) {
-    const auto lastSeen = service::common::utcTimestamp(device.lastSeen);
-
-    if (changes.contains(device::DeviceChange::Status) || changes.contains(device::DeviceChange::Catalog) ||
-        changes.contains(device::DeviceChange::DeviceName)) {
+ruvia::task<bool> applyDevice(ruvia::db_transaction& transaction, const device::Device& device, device::DeviceChangeSet changes) {
+    const bool writesDevice = changes.contains(device::DeviceChange::Status) || changes.contains(device::DeviceChange::Catalog) ||
+        changes.contains(device::DeviceChange::DeviceName);
+    if (writesDevice) {
+        const auto lastSeen = service::common::utcTimestamp(device.lastSeen);
 
         const std::array<std::string_view, 9> columns{ Device::column_name<"id">(), Device::column_name<"name">(), Device::column_name<"custom_name">(), Device::column_name<"manufacturer">(), Device::column_name<"remote_address">(), Device::column_name<"registration_source">(), Device::column_name<"online">(), Device::column_name<"last_seen_at">(), Device::column_name<"updated_at">() };
         ruvia::db_values_builder values(columns);
@@ -179,12 +181,24 @@ ruvia::task<void> applyDevice(ruvia::db_transaction& transaction, const device::
                 .set(Channel::column<"updated_at">().set_now())
                 .where(ruvia::db_expr::column(Channel::column_name<"device_id">()) == ruvia::db_expr::value(device.id))
                 .and_where(idCol.in(channelIds));
-            (void)co_await updateQueryBuilder.execute();
+            if (!writesDevice) {
+                // Serialize a channel-only edit with a replacement REGISTER on
+                // the same device row, just like the upsert above.
+                ruvia::db_query parent;
+                parent.select(ruvia::db_expr::value(1))
+                    .from(Device::table_name())
+                    .where(Device::column<"id">() == device.id)
+                    .lock({ .mode_ = ruvia::db_row_lock::update });
+                updateQueryBuilder.and_where(ruvia::db_predicate::exists(parent));
+            }
+            const auto result = co_await updateQueryBuilder.execute();
+            co_return writesDevice || result.affected_rows() != 0;
         }
     }
+    co_return writesDevice;
 }
 
-ruvia::task<void> applyStream(ruvia::db_transaction& transaction, const media::StreamStatus& stream) {
+ruvia::task<bool> applyStream(ruvia::db_transaction& transaction, const media::StreamStatus& stream) {
     const std::array<std::string_view, 6> upsertColumns{ "app", "stream", "schema", "online", "reader_count", "updated_at" };
     auto upsertBuilder = transaction.repository<Stream>().insert_builder();
     ruvia::db_values_builder upsertValues(upsertColumns);
@@ -201,7 +215,7 @@ ruvia::task<void> applyStream(ruvia::db_transaction& transaction, const media::S
 
     conflict.update_where_ = (ruvia::db_tuple({ Stream::column<"online">("gb28181_stream").to_expr(), Stream::column<"reader_count">("gb28181_stream").to_expr() })).is_distinct_from(ruvia::db_tuple({ Stream::column<"online">().excluded(), Stream::column<"reader_count">().excluded() }));
     upsertBuilder.insert_from(upsertColumns, upsertValues.query()).on_conflict(conflict);
-    (void)co_await upsertBuilder.execute();
+    co_return (co_await upsertBuilder.execute()).affected_rows() != 0;
 }
 
 struct Superseded {};
@@ -212,42 +226,51 @@ ruvia::task<bool> DeviceProjector::apply(ruvia::web_worker_context& context, Dir
     if (!directory.current(event)) {
         co_return false;
     }
+    bool modified = false;
     try {
-        co_await ruvia::db(context).in_transaction([&directory, &event](ruvia::db_transaction& transaction) -> ruvia::task<void> {
+        modified = co_await ruvia::db(context).in_transaction([&directory, &event](ruvia::db_transaction& transaction) -> ruvia::task<bool> {
+            bool wrote = false;
             if (const auto* device = std::get_if<DeviceProjection>(&event)) {
-                co_await applyDevice(transaction, device->device, device->changes);
+                wrote = co_await applyDevice(transaction, device->device, device->changes);
             } else {
-                co_await applyStream(transaction, std::get<StreamProjection>(event).stream);
+                wrote = co_await applyStream(transaction, std::get<StreamProjection>(event).stream);
             }
             // A REGISTER may have replaced this endpoint during a row-lock
             // wait. Roll back before committing any part of the old catalog.
             if (!directory.current(event)) {
                 throw Superseded{};
             }
+            co_return wrote;
         });
     } catch (const Superseded&) {
         co_return false;
     }
-    // A COMMIT response can itself be delayed past the next REGISTER.
-    if (!directory.current(event)) {
-        co_return false;
+    // A COMMIT response can itself be delayed past the next REGISTER. A
+    // committed change still invalidates readers, but cannot confirm a stale SIP request.
+    const bool accepted = directory.committed(event);
+    if (modified) {
+        const auto* device = std::get_if<DeviceProjection>(&event);
+        common::changed(context, message::live::topic::kGb28181, device ? std::string_view(device->device.id) : std::string_view{});
     }
-    directory.committed(event);
-    co_return true;
+    co_return accepted;
 }
 
 ruvia::task<void> DeviceProjector::resetOnline(ruvia::web_worker_context& context) {
-    co_await ruvia::db(context).in_transaction([](ruvia::db_transaction& transaction) -> ruvia::task<void> {
+    const bool modified = co_await ruvia::db(context).in_transaction([](ruvia::db_transaction& transaction) -> ruvia::task<bool> {
         auto devices = transaction.repository<Device>().update_builder();
         devices.set(Device::column<"online">().set(false)).set(Device::column<"updated_at">().set_now()).where(Device::column<"online">().is_true());
-        (void)co_await devices.execute();
+        const auto deviceRows = co_await devices.execute();
         auto channels = transaction.repository<Channel>().update_builder();
         channels.set(Channel::column<"online">().set(false)).set(Channel::column<"updated_at">().set_now()).where(Channel::column<"online">().is_true());
-        (void)co_await channels.execute();
+        const auto channelRows = co_await channels.execute();
         auto streams = transaction.repository<Stream>().update_builder();
         streams.set(Stream::column<"online">().set(false)).set(Stream::column<"reader_count">().set(0)).set(Stream::column<"updated_at">().set_now()).where(Stream::column<"online">().is_true() || Stream::column<"reader_count">() > 0);
-        (void)co_await streams.execute();
+        const auto streamRows = co_await streams.execute();
+        co_return deviceRows.affected_rows() != 0 || channelRows.affected_rows() != 0 || streamRows.affected_rows() != 0;
     });
+    if (modified) {
+        common::changed(context, message::live::topic::kGb28181);
+    }
 }
 
 } // namespace service::gb28181

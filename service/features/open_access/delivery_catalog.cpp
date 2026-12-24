@@ -19,7 +19,7 @@ using Entity = service::open_access::entities::OpenDeliveryTargetEntity;
 
 } // namespace
 
-ruvia::task<BoundDevices> loadBoundDevices(ruvia::db_executor database) {
+ruvia::task<BoundDevices> loadBoundDevices(ruvia::db_transaction& database) {
     const auto events = ruvia::pg_column<Entity, "event_types">("t");
     auto query = database.repository<Entity>().query_builder("t");
     query.select({ { "device_id", sql::text(Binding::column<"device_id">("binding").to_expr()) } })

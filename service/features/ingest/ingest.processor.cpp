@@ -67,10 +67,17 @@ void Delivery::settle(bool accepted) noexcept {
     }
 }
 
-void Buffer::open(infra::WakeLatch& wake, std::shared_ptr<WriteDirectory> directory) {
+void Buffer::open(infra::WakeLatch& wake, std::shared_ptr<WriteDirectory> directory, std::function<void(const std::string&)> review) {
     directory_ = std::move(directory);
     submitted_ = 0;
     wake_ = &wake;
+    if (review) {
+        review_ = std::make_shared<WriteDirectory::Review>([this, review = std::move(review)](const std::string& device) {
+            if (owned_.contains(device)) {
+                review(device);
+            }
+        });
+    }
     retire_ = std::make_shared<WriteDirectory::Retire>([this](std::string device) {
         // 此回调只在原 Worker 执行。封住后续准入，记下已接纳的最后一条。
         owned_.erase(device);
@@ -86,12 +93,43 @@ bool Buffer::claim(const std::string& device) {
     if (!directory_) {
         throw std::runtime_error("telemetry intake is closed");
     }
-    const std::lock_guard lock(directory_->mutex_);
-    if (!directory_->entries_.try_emplace(device, ruvia::worker_ref::current(), retire_, std::vector<WriteDirectory::Waiter>{}).second) {
-        return false;
+    {
+        const std::lock_guard lock(directory_->mutex_);
+        if (!directory_->entries_.try_emplace(device, ruvia::worker_ref::current(), retire_, review_, std::vector<WriteDirectory::Waiter>{}).second) {
+            return false;
+        }
     }
     owned_.insert(device);
+    if (review_) {
+        (*review_)(device);
+    }
     return true;
+}
+
+void Buffer::review(const std::string& device) {
+    ruvia::worker_ref worker;
+    std::weak_ptr<WriteDirectory::Review> review;
+    {
+        const std::lock_guard lock(directory_->mutex_);
+        if (const auto it = directory_->entries_.find(device); it != directory_->entries_.end()) {
+            worker = it->second.worker;
+            review = it->second.review;
+        }
+    }
+    if (!worker.valid()) {
+        // 并发接入先取得归属时，新归属方在 claim 中读取已经发布的版本。
+        (void)claim(device);
+    } else if (worker.is_current()) {
+        if (const auto local = review.lock()) {
+            (*local)(device);
+        }
+    } else {
+        (void)worker.defer_completion([review, device] {
+            if (const auto local = review.lock()) {
+                (*local)(device);
+            }
+        });
+    }
 }
 
 ruvia::task<void> Buffer::waitForTurn(const std::string& device, ruvia::stop_token stop) {
@@ -209,6 +247,7 @@ std::size_t Buffer::push(std::span<message::ParsedDeviceMessage> samples, const 
 void Buffer::close() noexcept {
     wake_ = nullptr;
     retire_.reset();
+    review_.reset();
     for (const auto& id : owned_) {
         relinquish(id);
     }

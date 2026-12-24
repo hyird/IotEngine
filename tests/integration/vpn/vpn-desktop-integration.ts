@@ -6,7 +6,10 @@ import {
     databaseUrl,
     redisUrl,
 } from '../../fixtures/integration/architecture-fixture';
-import { ADMIN_USER_ID } from '../../fixtures/integration/integration-helpers-fixture';
+import {
+    ADMIN_USER_ID,
+    issueAccessToken,
+} from '../../fixtures/integration/integration-helpers-fixture';
 import { sharedChannel } from '../../fixtures/redis/redis_channel.fixture';
 
 const db = new Bun.SQL(databaseUrl);
@@ -303,10 +306,12 @@ async function connectEdge() {
         close: () => socket.close(),
     };
 }
-const schedule = 'iot:vpn:hub:schedule:v2';
-const scheduleChannel = sharedChannel(redisUrl, 'vpn:hub:schedule:changed');
-const authChanged = () =>
-    presence.send('PUBLISH', [sharedChannel(redisUrl, 'live:topic:auth'), '']);
+const adminToken = await issueAccessToken(db, admin);
+const viewChanged = (topic: string, id = '') =>
+    presence.send('PUBLISH', [sharedChannel(redisUrl, `live:topic:${topic}`), id]);
+async function permissions(role: string, values: string[]) {
+    check(await request('PUT', `/v1/roles/${role}`, { permissions: values }, adminToken));
+}
 async function waitForVpn(predicate: () => Promise<boolean>, description: string) {
     const until = performance.now() + 10000;
     do {
@@ -315,14 +320,13 @@ async function waitForVpn(predicate: () => Promise<boolean>, description: string
     } while (performance.now() < until);
     assert.fail(description);
 }
-const idle = async () => Number(await presence.send('HLEN', [schedule])) === 0;
 
-// Exercise the running Workers (including the channel subscription), not Lua
-// copied from source. Hold a real SQL read *after* the demand snapshot.
+// Hold a real SQL read after the demand snapshot. Role commits wake the Hub
+// on the Worker that served the request, independently of Redis Pub/Sub.
 async function holdDemandSnapshot(change: () => Promise<void>) {
     await db.begin(async (tx) => {
         await tx`LOCK TABLE edge_task IN ACCESS EXCLUSIVE MODE`;
-        await authChanged();
+        await permissions(roleEdge, ['iot:edge:query']);
         await waitForVpn(async () => {
             const [state] = await tx`SELECT EXISTS(
               SELECT 1 FROM pg_locks WHERE relation='edge_task'::regclass AND NOT granted
@@ -395,85 +399,32 @@ async function routeOwnership() {
     console.log('PASS network-scoped Edge route ownership and cascading cleanup');
 }
 
-async function deadlineClaims() {
-    const notices = new Bun.RedisClient(redisUrl);
-    let claims = 0;
-    try {
-        await notices.subscribe(scheduleChannel, (payload) => {
-            if (payload === 'claimed') claims++;
-        });
-        await waitForVpn(idle, 'startup reconciliation did not drain');
-        const before = claims;
-        await holdDemandSnapshot(async () => {
-            const owner = await presence.send('HGET', [schedule, 'owner']);
-            assert.ok(owner);
-            const lease = Number(await presence.send('HGET', [schedule, 'lease']));
-            assert.ok(lease > Date.now() && lease <= Date.now() + 30000);
-            await authChanged();
-            await waitForVpn(
-                async () => !!(await presence.send('HGET', [schedule, 'pending'])),
-                'a second auth change while the claim ran was dropped'
-            );
-            assert.equal(await presence.send('HGET', [schedule, 'owner']), owner);
-        });
-        await waitForVpn(
-            async () => claims >= before + 2 && (await idle()),
-            'finishing an older snapshot swallowed the pending reconciliation'
-        );
-
-        // Model takeover of an abandoned attempt just before a late ACK.
-        // A short future lease must expire without another event or RPC.
-        const replacement = randomUUID();
-        await holdDemandSnapshot(async () => {
-            await presence.send('HSET', [
-                schedule,
-                'owner',
-                replacement,
-                'lease',
-                String(Date.now() + 30000),
-            ]);
-        });
-        await waitForVpn(async () => {
-            const [row] = await db`SELECT NOT EXISTS(
-                SELECT 1 FROM pg_locks WHERE relation='edge_task'::regclass AND NOT granted
-            ) AS released`;
-            return row.released;
-        }, 'previous claim did not leave its SQL read');
-        const taken = claims;
-        assert.equal(
-            Number(
-                await presence.send('EVAL', [
-                    `if redis.call('HGET',KEYS[1],'owner')~=ARGV[1] then return 0 end
-                 redis.call('HSET',KEYS[1],'lease',ARGV[2])
-                 redis.call('PUBLISH',KEYS[2],'changed')
-                 return 1`,
-                    '2',
-                    schedule,
-                    scheduleChannel,
-                    replacement,
-                    String(Date.now() + 300),
-                ])
-            ),
-            1,
-            'late completion changed the new owner'
-        );
-        await waitForVpn(
-            async () => claims > taken && (await idle()),
-            'a stale completion erased the successor or its recovery deadline'
-        );
-        assert.equal(
-            await presence.send('HGET', [schedule, 'desktop']),
-            null,
-            'idle must have no sweep'
-        );
-    } finally {
-        notices.close();
-    }
-    console.log('PASS live VPN claim fencing, trailing auth changes and bounded recovery');
+async function trailingDemand() {
+    // The new idle Peer is invisible to the blocked snapshot. Only a later
+    // reconciliation can reclaim it, without another RPC or a periodic sweep.
+    const stale = randomUUID();
+    await holdDemandSnapshot(async () => {
+        await db`INSERT INTO vpn_peer(id,network_id,peer_type,user_id,name,public_key,assigned_ipv4,status,client_managed,created_at,updated_at)
+            VALUES(${stale},${network},'windows',${user},'Trailing demand',${publicKey()},'100.96.0.31'::inet,'active',TRUE,NOW()-INTERVAL '60 seconds',NOW()-INTERVAL '60 seconds')`;
+        await permissions(roleEdge, ['iot:edge:query']);
+        const [row] = await db`SELECT count(*)::int AS waiting FROM pg_locks
+            WHERE relation='edge_task'::regclass AND NOT granted AND mode='AccessShareLock'
+              AND database=(SELECT oid FROM pg_database WHERE datname=current_database())`;
+        assert.equal(row.waiting, 1, 'Hub snapshots overlapped');
+    });
+    await waitForVpn(async () => {
+        const [row] = await db`SELECT status,release_id FROM vpn_peer WHERE id=${stale}`;
+        return row.status === 'revoked' && !row.release_id;
+    }, 'finishing an older snapshot swallowed the pending reconciliation');
+    assert.equal(
+        await presence.exists('iot:vpn:hub:schedule:v2'),
+        false,
+        'Hub still uses a global Redis schedule'
+    );
+    console.log('PASS one Hub writer and trailing local demand recovery');
 }
 
 try {
-    await deadlineClaims();
     assert.equal(
         (await db`SELECT to_regclass('public.vpn_effective_edge_access') AS name`)[0].name,
         'vpn_effective_edge_access'
@@ -492,6 +443,7 @@ try {
     await db`UPDATE vpn_network SET hub_public_key=${publicKey()},hub_endpoint='127.0.0.1',hub_listen_port=51820,status='enabled' WHERE id=${network}`;
     await db`INSERT INTO sys_resource_grant(id,subject_type,subject_id,resource_type,resource_id,actions,created_by)
         VALUES (${randomUUID()},'user',${user},'vpn_network',${network},'["control"]'::jsonb,${admin})`;
+    await trailingDemand();
     for (const [edge, name, address, imei] of [
         [edgeA, 'Edge A', '100.96.0.20', imeiA],
         [edgeB, 'Edge B', '100.96.0.21', imeiB],
@@ -749,6 +701,8 @@ try {
         const payload = { data: { nodeId: edgeA, publicKey: key, sessionEpoch } };
         await db`INSERT INTO outbox_event(id,event_type,aggregate_type,aggregate_id,action,schema_version,payload)
             VALUES(${id},'edge-capability','vpn',${edgeA},'notify',1,${payload}::jsonb)`;
+        const isolated = await issueAccessToken(db, admin, { sessionId: randomUUID() });
+        check(await request('POST', '/v1/auth/logout', {}, isolated));
         await waitForConfig(async () =>
             Boolean(
                 (await db`SELECT published_at FROM outbox_event WHERE id=${id}`)[0]?.published_at
@@ -838,11 +792,10 @@ try {
     const sessionKey = `iot:vpn:desktop:sessions:${peer}`;
     await presence.send('ZADD', [sessionKey, String(Date.now() + 30000), 'auth-fixture']);
     await presence.send('PEXPIRE', [sessionKey, '30000']);
-    await authChanged();
+    await permissions(roleEdge, ['iot:edge:query']);
     await requestedState(true);
     await holdDemandSnapshot(async () => {
-        await db`UPDATE sys_role SET permissions='["iot:vpn:query"]'::jsonb WHERE id=${roleVpn}`;
-        await authChanged();
+        await permissions(roleVpn, ['iot:vpn:query']);
     });
     await waitForVpn(async () => {
         const [task] = await db`SELECT request->>'enabled' AS enabled,status FROM edge_task
@@ -850,7 +803,7 @@ try {
         return task?.enabled === 'false' && task.status === 'succeeded';
     }, 'permission revocation lost behind an in-flight Hub snapshot');
     await presence.del(sessionKey);
-    await db`UPDATE sys_role SET permissions='["iot:vpn:query","iot:vpn:enroll"]'::jsonb WHERE id=${roleVpn}`;
+    await permissions(roleVpn, ['iot:vpn:query', 'iot:vpn:enroll']);
     console.log('PASS trailing permission revocation stops a real Edge without a desktop RPC');
     // A durable desktop session without an SSE connection models a client whose
     // Worker disappeared without running closeDesktopSession. Only its actual
@@ -1108,16 +1061,27 @@ try {
     console.log('PASS validation, ownership, empty selection and concurrent replacement');
     const live = await openStream(`/v1/vpn/desktop/peers/${peer}/config/events`);
     await live.next();
-    await db`UPDATE vpn_route SET virtual_cidr='172.31.11.0/24' WHERE id=${routeA}`;
+    check(
+        await request(
+            'PATCH',
+            `/v1/vpn/routes/${routeA}`,
+            { virtualCidr: '172.31.11.0/24' },
+            adminToken
+        )
+    );
     const changed = await live.next((x) => x.data?.allowedRoutes.includes('172.31.11.0/24'));
     assert.deepEqual(changed.data.edgeNodeIds, [edgeA]);
     assert.ok(!changed.data.allowedRoutes.includes('172.31.10.0/24'));
     await db`UPDATE vpn_route SET enabled=false,status='disabled' WHERE id=${routeA}`;
+    // These transitions have no management API. Exercise the corresponding
+    // external Live messages explicitly; a SQL fixture alone emits nothing.
+    await viewChanged('vpn', network);
     await live.next(
         (x) =>
             x.data?.allowedRoutes.length === 2 && !x.data?.allowedRoutes.includes('172.31.11.0/24')
     );
     await db`UPDATE edge_node SET enrollment_status='pending' WHERE id=${edgeA}`;
+    await viewChanged('edge', edgeA);
     await live.next((x) => x.data?.allowedRoutes.length === 0);
     assert.equal(
         check(await enroll(key, [edgeA])).peerId,
@@ -1129,8 +1093,9 @@ try {
     // This direct database fixture restores a fully applied mapping. Restoring
     // only enabled leaves a concurrent Edge acknowledgement's disabled status.
     await db`UPDATE vpn_route SET enabled=true,status='active' WHERE id=${routeA}`;
+    await viewChanged('vpn', network);
     await live.next((x) => x.data?.allowedRoutes.includes('172.31.11.0/24'));
-    await db`UPDATE sys_role SET permissions='["iot:vpn:query"]'::jsonb WHERE id=${roleVpn}`;
+    await permissions(roleVpn, ['iot:vpn:query']);
     const revoked = await live.next((x) => !!x.error);
     assert.equal(revoked.error?.code, 11007);
     assert.equal(
@@ -1147,19 +1112,21 @@ try {
     console.log(
         'PASS one-stream route changes, Edge approval removal and enroll-permission revocation'
     );
-    await db`UPDATE sys_role SET permissions='["iot:vpn:query","iot:vpn:enroll"]'::jsonb WHERE id=${roleVpn}`;
-    await db`UPDATE sys_role SET permissions='[]'::jsonb WHERE id=${roleEdge}`;
+    await permissions(roleVpn, ['iot:vpn:query', 'iot:vpn:enroll']);
+    await permissions(roleEdge, []);
     check(await request('GET', '/v1/vpn/desktop/devices', undefined, token), 11007);
-    await db`UPDATE sys_role SET permissions='["iot:edge:query"]'::jsonb WHERE id=${roleEdge}`;
+    await permissions(roleEdge, ['iot:edge:query']);
     const pauseStream = await openStream(`/v1/vpn/desktop/peers/${peer}/config/events`, token);
     await pauseStream.next();
     await db`UPDATE vpn_network SET status='disabled' WHERE id=${network}`;
+    await viewChanged('vpn', network);
     const paused = await pauseStream.next((x) => x.data?.networkEnabled === false);
     assert.deepEqual(paused.data.allowedRoutes, []);
     assert.deepEqual(paused.data.edgeAddresses, []);
     assert.deepEqual(check(await request('GET', '/v1/vpn/desktop/devices')), []);
     check(await enroll(publicKey(), [edgeA]), 21004);
     await db`UPDATE vpn_network SET status='enabled' WHERE id=${network}`;
+    await viewChanged('vpn', network);
     await pauseStream.next(
         (x) => x.data?.networkEnabled === true && x.data.allowedRoutes.length > 0
     );

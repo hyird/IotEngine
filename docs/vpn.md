@@ -4,14 +4,14 @@ WireGuard 接口（`VPN_HUB_INTERFACE`）和 nftables 表 `inet iot_vpn` 都属�
 
 ## 谁有权修改
 
-- `features/vpn/vpn.processor.h` 中的 `VpnHubProcessor` 负责对账、内核操作和业务持久化；`VpnHubRuntime` 只负责启动、订阅、最近截止时间和停止。每个 Worker 独占自己的处理器和运行时；运行时借用处理器，同 Worker 的 `VpnControlPort` 直接调用处理器，不通过运行时转发。
-- `wireguard::controller()` 是 `thread_local` 对象。netlink socket 每次调用时打开，Worker 之间不共享任何内核句柄或可变对象。
+- `service/features/vpn/vpn.processor.h` 中的 `VpnHubProcessor` 负责对账、内核操作和业务持久化。每个 Worker 都有自己的 `VpnHubRuntime`，共享同一个 Hub 的只读配置和操作协调状态。同 Worker 的 `VpnControlPort` 直接调用处理器，不通过运行时转发。
+- `wireguard::controller()` 是 `thread_local` 对象。netlink socket 每次调用时打开，Worker 之间不共享内核句柄。
 - 管理模块通过同 Worker 的 `VpnControlPort` 请求对账、同步路由或下发 Edge 配置，不直接触碰内核。
 - 节点网络快照、VPN 配置结果分别与 `edge-capability`、`edge-config-result` 待办在同一事务提交。Outbox 提交认领后通过端口投递，失败按单条事件退避重试。能力通知只对当前会话和公钥生效，配置结果只更新匹配版本。
 
 ## 如何串行
 
-- 共享 Redis 记录对账认领身份和恢复截止。Linux 上，在读取待应用状态前独占当前网络命名空间的内核操作权，直至应用结束。数据库事务不等待 Redis、WireGuard 或防火墙。
+- 同一时刻只允许一次 Hub 对账，其他请求在各自 Worker 等待完成事件。Linux 上，在读取待应用状态前独占当前网络命名空间的内核操作权，直至应用结束。数据库事务不等待 Redis、WireGuard 或防火墙。
 - 桌面回收在短事务中依次取得 `kVpnReconciliation`、`kVpnAddressAllocation`。撤销时同时生成 `release_id`，清理内核成功后只确认本次读取的释放标识；失败、超时或迟到的确认不能释放其他连接的地址。
 - 模块侧地址分配和路由映射取 `kVpnAddressAllocation`，提交后再调用同 Worker 的 `VpnControlPort`。
 - 创建 Edge Peer 时先以 `revoked` 状态提交新行（占用地址），映射路由后再在新事务中重新激活；复用已撤销的行时同样先映射再激活。对账和 `edge-capability` 都不会装入 `revoked` Peer 的密钥，所以映射失败时 Hub 上不会出现半创建的 Peer；新行随后被删除（仅当仍为 `revoked`）。
@@ -19,10 +19,9 @@ WireGuard 接口（`VPN_HUB_INTERFACE`）和 nftables 表 `inet iot_vpn` 都属�
 ## 执行粒度与调度
 
 - 事件触发：模块在 Peer、路由、桌面选择或会话发生变化后调用 `reconcile`；`edge-capability` 在激活 Peer 后也会执行一次对账。
-- 启动、授权变更和 Peer 撤销触发对账。并发事件合并为待办；认领后到达的变更保留到下一轮，不因当前对账成功而清除。
-- 各 Worker 通过 LiveHub 确认调度订阅后读取最近桌面会话到期、失败重试或认领超时的截止时间。只有认领者执行对账、同步 Edge 需求并保存下一截止。
-- 空闲且没有会话或失败重试截止时，不定时查询数据库或 Redis。停止时取消通知读取和截止等待，等待所属 Worker 的任务结束。
-- `VPN_HUB_ENABLED=false` 只关闭上述后台调度。`VpnControlPort` 控制操作仍然可用。
+- 启动时从数据库中的 Peer、`release_id` 和 Redis 中的真实桌面会话租约恢复。授权变更、Peer 撤销由提交它们的 Worker 触发；在途对账期间到达的新变化留给下一轮。
+- 执行对账的 Worker 按最近的会话或闲置截止时间等待，失败后在本地退避重试。其他 Worker 接手后，旧截止失效。没有待处理的截止时不查询数据库或 Redis，不维护 Redis 调度键或认领租约。
+- `VPN_HUB_ENABLED=false` 关闭内核接口配置，不关闭 `VpnControlPort`、桌面租约回收或 Edge 需求同步。显式撤销仍须清理旧密钥后才能释放地址。
 
 ## Edge 配置下发
 

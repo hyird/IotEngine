@@ -15,48 +15,60 @@ import {
 } from '../../fixtures/integration/collector-links.fixture';
 import { until } from '../../fixtures/integration/integration-helpers-fixture';
 
-async function verifyReady() {
-    const health = await fetch(`${base}/internal/health/ready`, {
-        signal: AbortSignal.timeout(5000),
-    });
-    assert.equal(health.status, 200, 'Single process is not ready');
-    const state = await health.json();
-    const workerIds = Object.keys(state.workers);
-    assert.deepEqual(workerIds, ['0', '1']);
-    for (const index of workerIds) {
-        assert.equal(state.workers[index].components.collector.state, 'ready');
-        assert.equal(state.workers[index].components.telemetry.state, 'ready');
+async function verifyReady(
+    proc: Subprocess,
+    output: Promise<string>,
+    workerIds: string[],
+    deadline: number
+) {
+    let health: Response | undefined;
+    for (;;) {
+        if (proc.exitCode !== null) throw new Error(`startup process exited: ${await output}`);
+        health = await fetch(`${base}/internal/health/ready`, {
+            signal: AbortSignal.timeout(500),
+        }).catch(() => undefined);
+        if (health?.status === 200) break;
+        await health?.body?.cancel();
+        assert(Date.now() < deadline, 'Workers did not become ready after projection');
+        await Bun.sleep(25);
     }
-    for (const name of ['outbox', 'firmware-cleanup']) {
-        assert.equal(
-            workerIds.filter((index) => state.workers[index].components[name]?.state === 'ready')
-                .length,
-            1,
-            `expected a single ready ${name} owner`
-        );
+    const state = await health.json();
+    assert.deepEqual(Object.keys(state.workers), workerIds);
+    const workerComponents = Object.keys(state.workers[workerIds[0]].components).sort();
+    for (const index of workerIds) {
+        const { components } = state.workers[index];
+        assert.deepEqual(Object.keys(components).sort(), workerComponents, `Worker ${index} roles`);
+        for (const name of workerComponents) {
+            assert.equal(components[name].state, 'ready', `Worker ${index}: ${name}`);
+        }
+    }
+    for (const name of [
+        'collector',
+        'telemetry',
+        'edge-dispatcher',
+        'vpn',
+        'outbox',
+        'config-reconciler',
+        'command-results',
+        'gb28181-projector',
+        'firmware-cleanup',
+    ]) {
+        assert(workerComponents.includes(name), `missing Worker component: ${name}`);
+    }
+    assert(!workerComponents.includes('process-heartbeat'));
+    assert.deepEqual(Object.keys(state.components).sort(), workerComponents);
+    for (const name of workerComponents) {
+        assert.equal(state.components[name].state, 'ready', `top-level component: ${name}`);
     }
     const metrics = await fetch(`${base}/internal/metrics`, { signal: AbortSignal.timeout(5000) });
     assert.equal(metrics.status, 200);
     const text = await metrics.text();
+    assert.doesNotMatch(text, /scope="process"/);
     assert.equal(text.match(/^# TYPE iot_engine_ready gauge$/gm)?.length, 1);
     assert.deepEqual(
-        [...text.matchAll(/^iot_engine_ready\{worker="(\d+)"\} 1$/gm)].map((m) => m[1]).sort(),
-        ['0', '1']
+        text.match(/^iot_engine_ready\b.*$/gm)?.sort(),
+        workerIds.map((id) => `iot_engine_ready{worker="${id}"} 1`)
     );
-    for (const component of [
-        'collector',
-        'telemetry',
-        'edge-dispatcher',
-        'outbox',
-        'gb28181-projector',
-        'vpn',
-    ]) {
-        assert.equal(
-            state.components?.[component]?.state,
-            'ready',
-            `${component} must run in the same process`
-        );
-    }
     for (const path of ['/v1/devices', '/v1/gb28181/health', '/v1/vpn/networks']) {
         const response = await fetch(base + path, { signal: AbortSignal.timeout(5000) });
         assert.equal(
@@ -67,6 +79,20 @@ async function verifyReady() {
         await response.body?.cancel();
     }
     console.log('PASS single-process readiness and shared API/media/VPN listener');
+    return workerComponents;
+}
+
+function startChild() {
+    const child = Bun.spawn([executable], {
+        cwd: fixtureDirectory,
+        stdout: 'pipe',
+        stderr: 'pipe',
+    });
+    const output = Promise.all([
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+    ]).then((parts) => parts.join('\n'));
+    return { child, output };
 }
 
 async function stopChild(child: Subprocess): Promise<number> {
@@ -84,8 +110,8 @@ assert(engine, 'IOT_TEST_ENGINE is required');
 const executable = join(fixtureDirectory, basename(engine));
 await link(engine, executable).catch(() => copyFile(engine, executable));
 
-async function runToExit(...args: string[]) {
-    const proc = Bun.spawn([executable, ...args], {
+async function migrate() {
+    const proc = Bun.spawn([executable, '--migrate-only'], {
         cwd: fixtureDirectory,
         stdout: 'pipe',
         stderr: 'pipe',
@@ -103,13 +129,17 @@ async function runToExit(...args: string[]) {
     }
 }
 
-async function verifyConnectionBudget() {
+async function verifyConnectionBudget(workers: number) {
+    // Probe the old instance key only for this statement, without launching a second service.
     const [pg] = await coordinator`SELECT
-        count(*) FILTER (WHERE application_name <> 'iot-outbox-listener')::int AS pooled,
-        count(*) FILTER (WHERE application_name = 'iot-outbox-listener')::int AS listeners
+        count(*)::int AS pooled,
+        count(*) FILTER (WHERE application_name = 'iot-outbox-listener')::int AS listeners,
+        pg_try_advisory_xact_lock(5282804697543808083::bigint) AS unlocked
         FROM pg_stat_activity WHERE datname=current_database() AND pid <> pg_backend_pid()
             AND backend_type='client backend'`;
-    assert.deepEqual(pg, { pooled: 6, listeners: 1 }, 'two Workers must share one LISTEN session');
+    assert.equal(pg.unlocked, true, 'the service still holds an instance lock');
+    assert.equal(pg.listeners, 0, 'unexpected dedicated LISTEN session');
+    assert.equal(pg.pooled, workers * 3, 'only per-Worker PostgreSQL pools should remain');
     const redis = new Bun.RedisClient(redisUrl);
     try {
         const probe = String(await redis.send('CLIENT', ['ID']));
@@ -118,10 +148,14 @@ async function verifyConnectionBudget() {
             .trim()
             .split('\n')
             .filter((line) => line.includes(` db=${db} `) && !line.startsWith(`id=${probe} `));
-        assert.equal(clients.length, 4, 'collecting must not open a second Redis command pool');
+        assert.equal(
+            clients.length,
+            workers * 2,
+            'collecting must not open a second Redis command pool'
+        );
         assert.equal(
             clients.filter((line) => / (?:p?sub)=[1-9]/.test(line)).length,
-            2,
+            workers,
             'one shared subscription per Worker'
         );
     } finally {
@@ -130,19 +164,7 @@ async function verifyConnectionBudget() {
     console.log('PASS shared collection and HTTP connection budgets');
 }
 
-async function verifyExclusive() {
-    for (const args of [[], ['--migrate-only']]) {
-        const duplicate = await runToExit(...args);
-        assert.notEqual(duplicate.code, 0);
-        assert.match(
-            duplicate.log,
-            /another IotEngine instance is already running on this database/
-        );
-    }
-    console.log('PASS second process and online migration rejected before startup');
-}
-
-const migrated = await runToExit('--migrate-only');
+const migrated = await migrate();
 assert.equal(migrated.code, 0, migrated.log);
 const coordinator = new Bun.SQL(databaseUrl, { max: 1 });
 const peers = collectorPeers();
@@ -175,11 +197,7 @@ try {
           AND l.relation='link'::regclass AND l.granted
           AND d.relation='device'::regclass AND NOT d.granted
           AND pg_backend_pid()=ANY(pg_blocking_pids(d.pid))`;
-    child = Bun.spawn([executable], { cwd: fixtureDirectory, stdout: 'pipe', stderr: 'pipe' });
-    output = Promise.all([
-        new Response(child.stdout).text(),
-        new Response(child.stderr).text(),
-    ]).then((parts) => parts.join('\n'));
+    ({ child, output } = startChild());
     const deadline = Date.now() + 20000;
     for (;;) {
         if (child.exitCode !== null) throw new Error(`startup process exited: ${await output}`);
@@ -196,18 +214,7 @@ try {
     assert(peers.disconnected(), 'Collector started on an incomplete startup projection');
     await coordinator`COMMIT`;
     locked = false;
-    for (;;) {
-        if (child.exitCode !== null) throw new Error(`startup process exited: ${await output}`);
-        const ready = await fetch(`${base}/internal/health/ready`, {
-            signal: AbortSignal.timeout(500),
-        }).catch(() => undefined);
-        const status = ready?.status;
-        await ready?.body?.cancel();
-        if (status === 200) break;
-        assert(Date.now() < deadline + 20000, 'Workers did not become ready after projection');
-        await Bun.sleep(25);
-    }
-    await verifyReady();
+    const components = await verifyReady(child, output, ['0', '1'], deadline + 20000);
     const [previous] = await coordinator`SELECT d.online AS device, c.online AS channel,
             s.online AS stream, s.reader_count AS readers
         FROM gb28181_device d JOIN gb28181_channel c ON c.device_id=d.id
@@ -220,9 +227,7 @@ try {
     );
     await assertTwoWorkers();
     await until(peers.connected, 'startup projection did not connect all configured targets');
-    await verifyConnectionBudget();
-    await verifyExclusive();
-    assert(peers.connected(), 'a rejected second process disturbed active connections');
+    await verifyConnectionBudget(2);
     console.log('PASS both Workers start collecting on the completed projection');
     assert.equal(child.exitCode, null, 'Startup child exited before SIGTERM');
     const exitCode = await stopChild(child);
@@ -233,6 +238,24 @@ try {
     );
     await until(peers.disconnected, 'SIGTERM left Collector TCP connections open', 3000);
     console.log('PASS graceful SIGTERM joins the shared Worker pool');
+
+    // The engine reads only the .env beside its executable.
+    const envPath = join(fixtureDirectory, '.env');
+    const original = await Bun.file(envPath).text();
+    try {
+        await Bun.write(envPath, original.replace(/^WORKERS=2$/m, 'WORKERS=1'));
+        ({ child, output } = startChild());
+        const single = await verifyReady(child, output, ['0'], Date.now() + 20000);
+        assert.deepEqual(single, components, 'changing the Worker count changed component roles');
+        await until(peers.connected, 'one Worker did not reconnect all configured targets');
+        await verifyConnectionBudget(1);
+        const code = await stopChild(child);
+        assert.equal(code, 0, `Single Worker failed to stop gracefully:\n${await output}`);
+        await until(peers.disconnected, 'single Worker left Collector TCP connections open', 3000);
+        console.log('PASS one Worker has the same components and shuts down cleanly');
+    } finally {
+        await Bun.write(envPath, original);
+    }
 } finally {
     if (locked) await coordinator`ROLLBACK`;
     if (child && child.exitCode === null) await stopChild(child);

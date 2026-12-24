@@ -8,11 +8,22 @@
 
 #include <ruvia/model_json.h>
 
+#include "service/common/live/change.port.h"
 #include "service/common/packet_log/packet_log.message.h"
 #include "service/infra/redis/commands.h"
 #include "service/modules/debug/debug.entity.h"
 
 namespace service::debug {
+
+void DebugWrite::publish(middleware::RequestContext& c, std::string_view topic, std::string_view id, bool enabled) const {
+    if (changed) {
+        common::changed(c, topic, id);
+    }
+    // 重复开启只重建 debug.expire，不改变设备或链路配置。
+    if (enabled || !snapshot.empty()) {
+        common::outboxReady(c);
+    }
+}
 
 ruvia::task<void> setLease(ruvia::redis_executor redis, std::string key, bool enabled) {
     if (enabled) {

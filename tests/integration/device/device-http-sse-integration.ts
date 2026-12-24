@@ -668,6 +668,7 @@ try {
     await commands.expectQuiet();
     // The gateway's one-time send claim does not change the public command snapshot.
     await db`UPDATE command_operation SET sent_at=now() WHERE id=${awaitingId}`;
+    await change('command', awaitingId);
     await commands.expectQuiet();
     // No telemetry event: a command-only change must not query the metrics channel.
     const checkpoint = await db`UPDATE telemetry_state
@@ -683,6 +684,8 @@ try {
     await db`UPDATE command_operation SET status='SUCCEEDED',completed_at=NOW(),
         actual_values=CASE WHEN id=${commandIds[0]} THEN ${JSON.stringify(readings)}::text::jsonb
         ELSE ${JSON.stringify([readings[0]])}::text::jsonb END WHERE request_id=${commandRequest}`;
+    // Simulate the external command view notification for this committed batch.
+    await change('command', ...commandIds);
     console.log('device integration: command batch completion');
     const completion = await commands.next();
     assert.equal(completion.event, 'commands');
@@ -722,7 +725,7 @@ try {
         idempotency_key: crypto.randomUUID(),
         elements: [{ elementId: modbusPointId, value: '21' }],
     };
-    await db`UPDATE device SET status='enabled' WHERE id=${device}`;
+    await request('PUT', `/v1/devices/${device}`, { status: 'enabled' });
     await request('GET', `${modbusApi}/devices`, undefined, 11004, null);
     await request('GET', modbusPoints, undefined, 11004, null);
     await request('GET', modbusEvents, undefined, 11004, null);
@@ -897,7 +900,7 @@ try {
     }
     await request('PUT', `/v1/devices/groups/${group}/shares`, { shares: [] });
     // Each channel enforces its own permission without terminating authorized channels.
-    await db`UPDATE sys_role SET permissions='["iot:device:query"]'::jsonb WHERE id=${role}`;
+    await request('PUT', `/v1/roles/${role}`, { permissions: ['iot:device:query'] });
     await request('GET', modbusCommandEvents, undefined, 11007, user);
     console.log('device integration: channel permission isolation');
     const partial = await subscribe(
@@ -914,7 +917,7 @@ try {
     assert.notEqual(initialChannels.get('groups').code, 0);
     assert.equal(initialChannels.get('packets').code, 11007);
     assert.equal(initialChannels.get('commands').code, 11007);
-    await db`UPDATE sys_role SET permissions='["iot:device-group:query"]'::jsonb WHERE id=${role}`;
+    await request('PUT', `/v1/roles/${role}`, { permissions: ['iot:device-group:query'] });
     await request('GET', historyPath, undefined, 11007, user);
     await request('GET', `${modbusApi}/devices`, undefined, 11007, user);
     let revokedModbus = await modbus.next();

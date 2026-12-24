@@ -14,6 +14,7 @@
 #include "service/common/database/advisory_lock.h"
 #include "service/common/database/expression.h"
 #include "service/common/http/http.h"
+#include "service/common/live/change.port.h"
 #include "service/common/types/uuid.h"
 #include "service/infra/worker/uuid_v7.h"
 #include "service/modules/device/device.tables.entity.h"
@@ -88,6 +89,7 @@ ruvia::task<void> ProtocolConfigService::create(service::middleware::RequestCont
         co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kAcquisitionConfiguration);
         (void)co_await transaction.repository<entities::ProtocolConfigEntity>().insert(configuration);
     });
+    common::changed(c, message::live::topic::kProtocol, id);
 }
 
 ruvia::task<void> ProtocolConfigService::update(service::middleware::RequestContext& c, std::string_view id, const UpdateProtocolBody& body) {
@@ -104,7 +106,14 @@ ruvia::task<void> ProtocolConfigService::update(service::middleware::RequestCont
         validateName(name->view());
         co_await ensureNameAvailable(c, name->view(), id);
     }
-    const auto events = co_await db(c).in_transaction([&c, id, &body, &protocol](ruvia::db_transaction& transaction) -> ruvia::task<std::vector<std::string>> {
+
+    struct Update final {
+        internal::BindingChanges bindings;
+        std::vector<std::string> events;
+    };
+
+    const auto result = co_await db(c).in_transaction([&c, id, &body, &protocol](ruvia::db_transaction& transaction) -> ruvia::task<Update> {
+        Update update;
         const auto locked = co_await internal::lockConfig(transaction, id);
         if (body.is_null<"config">()) {
             service::common::fail(16004, "config 必须是对象", 400);
@@ -115,7 +124,7 @@ ruvia::task<void> ProtocolConfigService::update(service::middleware::RequestCont
         const auto& config = body.get<"config">();
         const auto& enabled = body.get<"enabled">();
         if (config) {
-            co_await internal::validateConfigChange(c, transaction, id, protocol, locked.get<"config">(), *config, nodeIds);
+            update.bindings = co_await internal::validateConfigChange(c, transaction, id, protocol, locked.get<"config">(), *config, nodeIds);
         }
         std::vector<ruvia::db_assignment> changes{ entities::ProtocolConfigEntity::column<"updated_at">().set_now() };
         if (name) {
@@ -131,9 +140,16 @@ ruvia::task<void> ProtocolConfigService::update(service::middleware::RequestCont
         if (body.is_present<"remark">()) {
             changes.push_back(entities::ProtocolConfigEntity::column<"remark">().set(remark && !remark->view().empty() ? ruvia::db_expr::value(remark->view()) : ruvia::db_expr::null()));
         }
-        co_return co_await internal::stageUpdate(c, transaction, id, changes, std::move(nodeIds));
+        update.events = co_await internal::stageUpdate(c, transaction, id, changes, std::move(nodeIds));
+        co_return update;
     });
-    co_await internal::publishUpdate(c, id, events);
+    if (!result.bindings.devices.empty()) {
+        common::changed(c, message::live::topic::kDevice, message::live::joinIds(result.bindings.devices));
+    }
+    if (result.bindings.ioNodes) {
+        common::changed(c, message::live::topic::kEdgeIo, *result.bindings.ioNodes);
+    }
+    co_await internal::publishUpdate(c, id, result.events);
 }
 
 ruvia::task<void> ProtocolConfigService::remove(service::middleware::RequestContext& c, std::string_view id) {
@@ -155,6 +171,7 @@ ruvia::task<void> ProtocolConfigService::remove(service::middleware::RequestCont
             deletionChanges
         );
     });
+    common::changed(c, message::live::topic::kProtocol, id);
 }
 
 } // namespace service::protocol

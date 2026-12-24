@@ -12,8 +12,6 @@ inline constexpr std::int64_t kVpnAddressAllocation{ 5282804697543808068 };
 inline constexpr std::int64_t kVpnReconciliation{ 5282804697543808071 };
 // History chunk interval and compression policy reconciliation at startup.
 inline constexpr std::int64_t kDeviceDataStoragePolicy{ 5282804697543808078 };
-// 同一数据库只运行一个进程，由专用 LISTEN 会话持有。
-inline constexpr std::int64_t kServiceInstance{ 5282804697543808083 };
 // Two-key form pg_advisory_xact_lock(int4, int4) guarding firmware storage.
 inline constexpr std::int32_t kFirmwareStorageClass{ 17011 };
 inline constexpr std::int32_t kFirmwareStorageObject{ 1 };

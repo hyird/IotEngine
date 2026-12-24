@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <memory>
 #include <utility>
 
@@ -11,18 +12,21 @@ namespace service::telemetry {
 
 class TelemetryRuntime final {
   public:
-    explicit TelemetryRuntime(observability::RuntimeDiagnostics& diagnostics) : owner_(fanout_, diagnostics) {}
+    TelemetryRuntime(observability::RuntimeDiagnostics& diagnostics, Policies& policies) : policies_(policies), owner_(fanout_, diagnostics, policies) {}
 
     void bind(std::shared_ptr<const LiveEndpoints> endpoints) { fanout_.bind(std::move(endpoints)); }
+
+    void restore(Recovery recovery) { owner_.restore(std::move(recovery)); }
 
     void start(const infra::WorkerLaunch& launch);
 
     void stop() noexcept { tasks_.stop(); }
 
   private:
+    Policies& policies_;
     Fanout fanout_;
     Owner owner_;
-    infra::WorkerTaskGroup<3> tasks_;
+    infra::WorkerTaskGroup<4> tasks_;
 };
 
 } // namespace service::telemetry

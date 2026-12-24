@@ -241,10 +241,16 @@ void testHandoff(ruvia::worker_pool& pool) {
     const auto takeOver = [&]() -> ruvia::task<void> {
         service::infra::WakeLatch wake(ruvia::worker_ref::current());
         Buffer buffer;
-        buffer.open(wake, directory);
-        require(!buffer.claim(device), "two workers could write the same device");
+        std::string reviewed;
+        buffer.open(wake, directory, [&](const std::string& id) {
+            reviewed = id;
+        });
+        buffer.review("offline");
+        require(reviewed == "offline" && buffer.claim("offline"), "an unowned deadline was not handled locally");
+        buffer.review(device);
+        require(reviewed == "offline" && !buffer.claim(device), "a rule change took an active device away from its owner");
         co_await buffer.waitForTurn(device, {});
-        require(buffer.claim(device), "new connection did not take ownership after drain");
+        require(buffer.claim(device) && reviewed == device, "handoff did not restore the deadline on the receiving Worker");
         auto after = sample("after");
         const auto confirmed = buffer.submit({ &after, 1 });
         auto received = buffer.take(1);
@@ -256,8 +262,11 @@ void testHandoff(ruvia::worker_pool& pool) {
     auto original = [&]() -> ruvia::task<void> {
         service::infra::WakeLatch wake(ruvia::worker_ref::current());
         Buffer buffer;
-        buffer.open(wake, directory);
-        require(buffer.claim(device), "first connection could not write");
+        unsigned reviews = 0;
+        buffer.open(wake, directory, [&](const std::string& id) {
+            reviews += id == device;
+        });
+        require(buffer.claim(device) && reviews == 1, "first connection did not initialize local deadlines");
         auto input = sample("before");
         const auto receipt = buffer.submit({ &input, 1 });
         require(co_await wake.wait({ .timeout_ = 1s }) == ruvia::wait_status::value, "first sample was not scheduled");
@@ -267,6 +276,7 @@ void testHandoff(ruvia::worker_pool& pool) {
         require(co_await wake.wait({ .timeout_ = 1s }) == ruvia::wait_status::value, "queued sample was not scheduled");
         next.emplace(pool.loop(1).submit(takeOver()).take_value());
         require(co_await wake.wait({ .timeout_ = 2s }) == ruvia::wait_status::value, "replacement did not notify the old worker");
+        require(reviews == 2, "rule changes were not delivered to the previous owner before handoff");
         require(!buffer.claim(device), "retiring connection accepted another report");
         batch.front().settle(true);
         buffer.release();

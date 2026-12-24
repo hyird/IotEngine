@@ -317,10 +317,13 @@ try {
         'an in-flight command cannot disappear from expiry processing'
     );
 
-    // Only deadline changes. Withhold readback beyond the shortened deadline
-    // but not beyond the protocol timeout. No later mutation wakes the worker.
+    // The next submission makes dispatch discover the shortened deadline.
+    // Keep both commands waiting on the first readback: no further submission
+    // or receipt can drive expiry before the protocol timeout.
     await db`UPDATE command_operation SET deadline=clock_timestamp()+interval '800 milliseconds'
         WHERE id=${routedId}`;
+    const retry = await submit('0');
+    await waitForStatus(retry, 'AWAITING_RESULT');
     await waitForStatus(routedId, 'UNKNOWN');
     assert.equal(writes.length, 1, 'HTTP replay or expiry repeated the write');
     holdReadback = false;
@@ -339,9 +342,7 @@ try {
 
     // Hold the PG result write and kill its connection, not the device socket.
     // The command must be settled again without another physical write.
-    const retry = await submit('0');
     await expectWrite(1, 0);
-    await waitForStatus(retry, 'AWAITING_RESULT');
     await db.begin(async (tx) => {
         const [holder] = await tx`SELECT pg_backend_pid() AS pid FROM command_operation
             WHERE id=${retry} FOR NO KEY UPDATE`;
@@ -410,13 +411,6 @@ try {
         FROM command_operation o CROSS JOIN (VALUES
             (${staleIds[0]}::uuid,0),(${staleIds[1]}::uuid,1),(${staleIds[2]}::uuid,2)
         ) AS attempt(id,ordinal) WHERE o.id=${disconnected}`;
-    for (const staleId of staleIds)
-        await until(
-            () => expiredAs(staleId, 'REJECTED', 'stale_session_epoch'),
-            'a retired route was not rejected'
-        );
-    assert.equal(writes.length, 5);
-    console.log('PASS serialized write/readback, disconnect ambiguity and stale route fencing');
 
     // A locked overdue claim cannot block the rejection of other expired rows.
     const locked = id(),
@@ -426,7 +420,7 @@ try {
             queue_key,queue_kind,payload,max_length,claimed_at,deadline)
         VALUES(${locked},${group},3,${device},'0000000001','Modbus','DISPATCHING',
             '0','local','{}'::jsonb,100,now(),clock_timestamp()+interval '1 second')`;
-    await db.begin(async (tx) => {
+    const gate = await db.begin(async (tx) => {
         const [held] =
             await tx`SELECT status FROM command_operation WHERE id=${locked} FOR NO KEY UPDATE`;
         assert.equal(held.status, 'DISPATCHING');
@@ -441,16 +435,27 @@ try {
                 queue_key,queue_kind,payload,max_length,deadline)
             VALUES(${unsent},${group},4,${device},'0000000001','Modbus','ACCEPTED',
                 '0','local','{}'::jsonb,100,now())`;
+        // Only this live command (opposite value to the stale writes) may reach the socket.
+        const command = await submit('0');
         await until(
             () => expiredAs(unsent, 'REJECTED', 'dispatch_deadline_expired'),
             'a locked claim blocked expiry of another command'
         );
+        return command;
     });
     await until(
         () => expiredAs(locked, 'UNKNOWN', 'result_not_confirmed'),
         'a skipped claim was not reconsidered when its lock was released'
     );
-    assert.equal(writes.length, 5, 'expired commands reached the socket');
+    for (const staleId of staleIds)
+        await until(
+            () => expiredAs(staleId, 'REJECTED', 'stale_session_epoch'),
+            'a retired route was not rejected'
+        );
+    await expectWrite(5, 0);
+    await waitForStatus(gate, 'AWAITING_RESULT');
+    assert.equal(writes.length, 6, 'expired or stale commands reached the socket');
+    console.log('PASS serialized write/readback, disconnect ambiguity and stale route fencing');
     assert.equal(await commandStatus(routedId), 'SUCCEEDED');
     await db`INSERT INTO command_operation(id,request_id,ordinal,device_id,device_code,protocol,status)
         VALUES(${accepted},${group},5,${device},'0000000001','Modbus','ACCEPTED')`;
@@ -462,11 +467,8 @@ try {
         'incomplete delivery data must not make an operation dispatchable'
     );
 
-    // Block settlement, prepare and lock the next row, then release settlement.
-    // The only notification for the new command is sent while its row is locked.
-    const gate = await submit('1');
-    await expectWrite(5, 1);
-    await waitForStatus(gate, 'AWAITING_RESULT');
+    // Block settlement and lock the pending row before submitting another
+    // command. Dispatch must skip it, then retry without another submission.
     const holder = await db.reserve();
     let holding = false;
     try {
@@ -474,7 +476,7 @@ try {
         holding = true;
         const [blocker] = await holder`SELECT pg_backend_pid() AS pid FROM command_operation
             WHERE id=${gate} FOR NO KEY UPDATE`;
-        acknowledge(5, 1);
+        acknowledge(5, 0);
         await until(
             async () =>
                 (
@@ -489,7 +491,7 @@ try {
             FROM command_operation AS src WHERE src.id=${gate} AND dest.id=${accepted}
             RETURNING dest.status`;
         assert.equal(pending.status, 'ACCEPTED');
-        await db.begin(async (tx) => {
+        const next = await db.begin(async (tx) => {
             const [held] =
                 await tx`SELECT status FROM command_operation WHERE id=${accepted} FOR NO KEY UPDATE`;
             assert.equal(held.status, 'ACCEPTED');
@@ -498,23 +500,32 @@ try {
                     queue_key,queue_kind,payload,max_length,deadline)
                 VALUES(${marker},${group},6,${device},'0000000001','Modbus','ACCEPTED',
                     '0','local','{}'::jsonb,100,now())`;
+            const command = await submit('1');
             await holder`ROLLBACK`;
             holding = false;
             await until(
                 () => expiredAs(marker, 'REJECTED', 'dispatch_deadline_expired'),
                 'locked pending row blocked dispatch of other commands'
             );
-            assert.equal(writes.length, 6);
+            await expectWrite(6, 1);
+            await waitForStatus(command, 'AWAITING_RESULT');
+            assert.equal(await commandStatus(accepted), 'ACCEPTED');
+            return command;
         });
+        await waitForStatus(accepted, 'AWAITING_RESULT');
+        assert.equal(writes.length, 7);
+        acknowledge(6, 1);
+        await waitForStatus(next, 'SUCCEEDED');
     } finally {
         if (holding) await holder`ROLLBACK`;
         holder.release();
     }
-    await expectWrite(6, 1);
-    acknowledge(6, 1);
+    await expectWrite(7, 0);
+    acknowledge(7, 0);
     await waitForStatus(accepted, 'SUCCEEDED');
     await waitForStatus(gate, 'SUCCEEDED');
-    assert.equal(writes.length, 7);
+    assert.equal(writes.length, 8);
+    await setConnected(false);
     console.log(
         'PASS claimed and unclaimed expiry, skip locked recovery, one dispatch per operation'
     );

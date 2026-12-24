@@ -9,6 +9,7 @@
 
 #include "service/common/database/advisory_lock.h"
 #include "service/common/http/http.h"
+#include "service/common/live/change.port.h"
 #include "service/common/types/uuid.h"
 #include "service/common/vpn/vpn.message.h"
 #include "service/modules/system/audit/audit.service.h"
@@ -60,10 +61,11 @@ ruvia::task<void> VpnRouteService::update(
         }
         co_await requireNetworkAccess(c, *networkId, "write");
     }
-    const auto edgePeerId = co_await db(c).in_transaction([id, &payload](ruvia::db_transaction& transaction) -> ruvia::task<std::string> {
+    const auto [edgePeerId, networkId] = co_await db(c).in_transaction([id, &payload](ruvia::db_transaction& transaction) -> ruvia::task<std::pair<std::string, std::string>> {
         co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kVpnAddressAllocation);
         auto currentBuilder = transaction.repository<entities::VpnRouteEntity>().query_builder();
         currentBuilder.select({ entities::VpnRouteEntity::column<"edge_peer_id">().select(), entities::VpnRouteEntity::column<"lan_interface">().select(), entities::VpnRouteEntity::column<"target_cidr">().select(), entities::VpnRouteEntity::column<"virtual_cidr">().select(), entities::VpnRouteEntity::column<"mode">().select(), entities::VpnRouteEntity::column<"enabled">().select() }).where(ruvia::db_expr::column(entities::VpnRouteEntity::column_name<"id">()) == ruvia::db_expr::value(id).cast(ruvia::db_data_type::uuid));
+        currentBuilder.add_select({ entities::VpnRouteEntity::column<"network_id">().select() });
         auto current = co_await currentBuilder.get_first();
         if (!current) {
             service::common::fail(kNotFoundErrorCode, "VPN 路由不存在", 404);
@@ -114,8 +116,9 @@ ruvia::task<void> VpnRouteService::update(
         if (updated.affected_rows() == 0) {
             service::common::fail(kNotFoundErrorCode, "VPN 路由不存在", 404);
         }
-        co_return std::move(*current).take<"edge_peer_id">();
+        co_return std::pair{ std::move(*current).take<"edge_peer_id">(), std::move(*current).take<"network_id">() };
     });
+    common::changed(c, message::live::topic::kVpn, networkId);
     co_await service::audit::recordSuccess(db(c), c.worker_state<service::common::UuidV7State>(), c.userId, "vpn.route.update", "vpn_route", id);
     co_await queueEdgeConfig(c, edgePeerId);
 }

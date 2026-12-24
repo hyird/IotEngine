@@ -360,12 +360,11 @@ try {
     throw error;
 } finally {
     server.stop(true);
-    await db`UPDATE link SET status='disabled' WHERE id=${link}`;
     await db`UPDATE device SET deleted_at=NOW(),updated_at=NOW() WHERE id=${device}`;
     await db`UPDATE device SET deleted_at=NOW(),updated_at=NOW() WHERE id=${slDevice}`;
     await db`UPDATE link SET deleted_at=NOW(),updated_at=NOW() WHERE id=${slLink}`;
     await db`UPDATE protocol_config SET deleted_at=NOW(),updated_at=NOW() WHERE id=${slModel}`;
-    await db`UPDATE link SET deleted_at=NOW(),updated_at=NOW() WHERE id=${link}`;
     await db`UPDATE protocol_config SET deleted_at=NOW(),updated_at=NOW() WHERE id=${model}`;
+    await http('DELETE', `/v1/links/${link}`);
     await db.close();
 }

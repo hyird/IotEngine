@@ -250,7 +250,6 @@ endif()
 # Imported targets found inside Ruvia and ZLMediaKit are directory-scoped;
 # resolve the packages used directly by this project here.
 find_package(OpenSSL 3.5 REQUIRED COMPONENTS SSL Crypto)
-find_package(PostgreSQL REQUIRED)
 find_package(Protobuf CONFIG REQUIRED)
 find_package(pugixml CONFIG REQUIRED)
 find_package(spdlog CONFIG REQUIRED)
@@ -324,7 +323,6 @@ add_library(iot-engine-core STATIC
     service/features/live/session/session.processor.cpp
     service/features/messaging/messaging.runtime.cpp
     service/features/messaging/outbox/outbox.processor.cpp
-    service/features/messaging/outbox/outbox.transport.cpp
     service/features/observability/runtime_diagnostics.cpp
     service/features/open_access/access.runtime.cpp
     service/features/open_access/access_audit.cpp
@@ -439,7 +437,6 @@ target_include_directories(iot-engine-core PUBLIC
 target_link_libraries(iot-engine-core PUBLIC
     iot-engine-schema
     ruvia::db
-    PostgreSQL::PostgreSQL
     spdlog::spdlog
     edgenode-protocol
     OpenSSL::Crypto

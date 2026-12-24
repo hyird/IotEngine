@@ -1,54 +1,24 @@
 #pragma once
 
-#include <optional>
-
-#include <ruvia/stop_token.h>
-#include <ruvia/web_worker.h>
-
 #include "service/infra/worker/task_group.h"
-#include "service/infra/worker/wake.h"
+#include "service/infra/worker/work_signal.h"
 
 namespace service::edge {
 
 class SessionDispatchRuntime final {
   public:
-    explicit SessionDispatchRuntime(bool deadlines) {
-        if (deadlines) {
-            deadlines_.emplace();
-        }
-    }
-
-    SessionDispatchRuntime(const SessionDispatchRuntime&) = delete;
-    SessionDispatchRuntime& operator=(const SessionDispatchRuntime&) = delete;
-
-    ~SessionDispatchRuntime() { stop(); }
+    SessionDispatchRuntime(infra::WorkSignal& sessions, infra::WorkSignal& io) : sessions_(sessions), io_(io) {}
 
     void start(const infra::WorkerLaunch& launch);
 
-    // 同 Worker 的 PostgreSQL LISTEN 在 IO 任务提交及重连后调用。
-    void requestIo() noexcept {
-        if (ioWake_) {
-            ioWake_->notify();
-        }
-    }
-
-    void stop() noexcept {
-        tasks_.stop();
-        if (deadlines_) {
-            deadlines_->stop();
-        }
-    }
+    void stop() noexcept { tasks_.stop(); }
 
   private:
-    ruvia::task<void> expireSessions(ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop);
+    static ruvia::task<void> run(ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop);
 
-    ruvia::task<void> run(ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop);
-
-    ruvia::task<void> expireIo(ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop);
-
-    infra::WorkerTaskGroup<> tasks_;
-    std::optional<infra::WorkerTaskGroup<2>> deadlines_;
-    infra::WakeLatch* ioWake_{};
+    infra::WorkSignal& sessions_;
+    infra::WorkSignal& io_;
+    infra::WorkerTaskGroup<3> tasks_;
 };
 
 } // namespace service::edge

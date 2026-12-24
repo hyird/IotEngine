@@ -38,7 +38,7 @@ struct EdgeEndpoint final {
     ruvia::task<void> requireNodeSupport(ruvia::db_transaction& tx) const;
     std::string serialize() const;
     ruvia::task<std::optional<entities::EndpointMatch>> find(ruvia::db_transaction& tx, std::string_view deviceId) const;
-    ruvia::task<void> activate(ruvia::db_transaction& tx, const entities::EndpointMatch& match, std::string_view deviceId) const;
+    ruvia::task<bool> activate(ruvia::db_transaction& tx, const entities::EndpointMatch& match, std::string_view deviceId) const;
 };
 
 void EdgeEndpoint::validate() const {
@@ -178,7 +178,7 @@ ruvia::task<std::optional<entities::EndpointMatch>> EdgeEndpoint::find(ruvia::db
     co_return co_await existingBuilder.get_first<entities::EndpointMatch>();
 }
 
-ruvia::task<void> EdgeEndpoint::activate(ruvia::db_transaction& tx, const entities::EndpointMatch& match, std::string_view deviceId) const {
+ruvia::task<bool> EdgeEndpoint::activate(ruvia::db_transaction& tx, const entities::EndpointMatch& match, std::string_view deviceId) const {
     const auto& id = match.get<"id">();
     const bool same = match.get<"same_settings">();
     if (!same) {
@@ -199,12 +199,12 @@ ruvia::task<void> EdgeEndpoint::activate(ruvia::db_transaction& tx, const entiti
     } else {
         updateBuilder.and_where(entities::LinkEntity::column<"status">() != "enabled");
     }
-    (void)co_await updateBuilder.execute();
+    co_return (co_await updateBuilder.execute()).affected_rows() != 0;
 }
 
 } // namespace
 
-ruvia::task<std::string> LinkEndpointService::configure(
+ruvia::task<LinkEndpointService::Endpoint> LinkEndpointService::configure(
     service::middleware::RequestContext& c,
     ruvia::db_transaction& tx,
     const SaveLinkBody& body,
@@ -218,12 +218,12 @@ ruvia::task<std::string> LinkEndpointService::configure(
     const EdgeEndpoint settings{ endpoint, std::move(nodeId), std::string(body.get<"protocol">().view()), std::move(transport), std::move(interfaceName) };
     settings.validate();
     co_await settings.requireNodeSupport(tx);
-    if (const auto match = co_await settings.find(tx, deviceId)) {
-        co_await settings.activate(tx, *match, deviceId);
-        co_return match->get<"id">();
+    if (auto match = co_await settings.find(tx, deviceId)) {
+        const bool changed = co_await settings.activate(tx, *match, deviceId);
+        co_return Endpoint{ std::move(*match).take<"id">(), changed };
     }
     const auto name = body.get<"name">().view();
-    const auto id = service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>());
+    auto id = service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>());
     auto nameEnd = std::min<std::size_t>(name.size(), 60);
     while (nameEnd < name.size() && nameEnd > 0 && (static_cast<unsigned char>(name[nameEnd]) & 0xc0) == 0x80) {
         --nameEnd;
@@ -238,10 +238,10 @@ ruvia::task<std::string> LinkEndpointService::configure(
         .set<"execution">("edge")
         .set<"edge_node_id">(settings.nodeId);
     (void)co_await tx.repository<entities::LinkEntity>().insert(link);
-    co_return id;
+    co_return Endpoint{ std::move(id), true };
 }
 
-ruvia::task<void> LinkEndpointService::retireUnused(
+ruvia::task<bool> LinkEndpointService::retireUnused(
     ruvia::db_transaction& tx,
     std::string_view id
 ) {
@@ -249,7 +249,7 @@ ruvia::task<void> LinkEndpointService::retireUnused(
     attached.select(ruvia::db_expr::value(1)).from(service::device::entities::DeviceEntity::table_name()).where(service::device::entities::DeviceEntity::column<"link_id">() == id && service::device::entities::DeviceEntity::column<"deleted_at">().is_null());
     auto disableBuilder = tx.repository<entities::LinkEntity>().update_builder();
     disableBuilder.set(entities::LinkEntity::column<"status">().set("disabled")).where(entities::LinkEntity::column<"id">() == id && entities::LinkEntity::column<"execution">() == "edge" && entities::LinkEntity::column<"status">() != "disabled").and_where(ruvia::db_predicate::not_exists(attached));
-    (void)co_await disableBuilder.execute();
+    co_return (co_await disableBuilder.execute()).affected_rows() != 0;
 }
 
 } // namespace service::link

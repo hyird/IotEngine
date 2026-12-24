@@ -14,13 +14,18 @@ namespace service::link {
 // 边缘连接随设备配置在调用方事务中创建、复用或停用。
 class LinkEndpointService final {
   public:
-    static ruvia::task<std::string> configure(
+    struct Endpoint final {
+        std::string id;
+        bool changed;
+    };
+
+    static ruvia::task<Endpoint> configure(
         service::middleware::RequestContext& c,
         ruvia::db_transaction& tx,
         const SaveLinkBody& body,
         std::string_view deviceId = {}
     );
-    static ruvia::task<void> retireUnused(ruvia::db_transaction& tx, std::string_view id);
+    static ruvia::task<bool> retireUnused(ruvia::db_transaction& tx, std::string_view id);
 };
 
 } // namespace service::link

@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
 import { historyFrames } from '../../fixtures/database/telemetry_frame.fixture';
 import { apiBase, databaseUrl } from '../../fixtures/integration/architecture-fixture';
 import {
@@ -166,8 +165,8 @@ async function verify(protocol: 'MC' | 'FINS' | 'DLT645', version: string) {
     const name = `industrial-${protocol}-${crypto.randomUUID().slice(0, 8)}`,
         link = crypto.randomUUID(),
         target = crypto.randomUUID(),
-        device = crypto.randomUUID(),
-        keyId = crypto.randomUUID();
+        device = crypto.randomUUID();
+    let keyId: string | undefined;
     const point = {
         id: '00000000-0000-7000-8000-000000000111',
         name: '测试点',
@@ -251,17 +250,15 @@ async function verify(protocol: 'MC' | 'FINS' | 'DLT645', version: string) {
         )[0].actual_values;
         assert.equal((status.actual_values ?? []).length, recorded.length);
         if (protocol === 'MC' && version === '3E') {
-            const accessKey = `ak_${crypto.randomUUID().replaceAll('-', '')}`;
-            const hash = createHash('sha256').update(accessKey).digest('hex');
-            await db.begin(async (tx) => {
-                await tx`INSERT INTO open_access_key(id,name,access_key_prefix,access_key_hash,scopes,created_by)
-                    VALUES(${keyId},${keyId},${accessKey.slice(0, 12)},${hash},'["device:command"]'::jsonb,${admin})`;
-                await tx`INSERT INTO open_access_key_device(access_key_id,device_id) VALUES(${keyId},${device})`;
-                await tx`INSERT INTO outbox_event(id,event_type,aggregate_type,aggregate_id,action,schema_version,payload)
-                    VALUES(${crypto.randomUUID()},'config.changed','access_key',${keyId},'created',1,'{}'::jsonb)`;
+            const created = await http('POST', '/v1/open-access/keys', {
+                name,
+                status: 'enabled',
+                scopes: ['device:command'],
+                deviceIds: [device],
             });
+            keyId = created.id;
             const headers = {
-                'X-Access-Key': accessKey,
+                'X-Access-Key': created.accessKey,
                 Accept: 'application/json',
                 'Content-Type': 'application/json',
             };
@@ -316,7 +313,7 @@ async function verify(protocol: 'MC' | 'FINS' | 'DLT645', version: string) {
         );
     } finally {
         // Soft-delete like the API: late access audits still reference the key.
-        await db`UPDATE open_access_key SET deleted_at=NOW() WHERE id=${keyId}`;
+        if (keyId) await http('DELETE', `/v1/open-access/keys/${keyId}`);
         await db`UPDATE device SET deleted_at=NOW() WHERE id=${device}`;
         await db`UPDATE link SET status='disabled',deleted_at=NOW() WHERE id=${link}`;
         server.stop(true);

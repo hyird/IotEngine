@@ -1,12 +1,10 @@
 #include "service/features/alert/alert.processor.h"
 
 #include <algorithm>
-#include <array>
 #include <limits>
 #include <stdexcept>
 #include <utility>
 
-#include <ruvia/db_installer.h>
 #include <ruvia/db_pg_repository.h>
 #include <ruvia/decimal_text.h>
 
@@ -24,7 +22,6 @@ namespace {
 using RuleRow = entities::AlertRuleEntity;
 using Record = entities::AlertRecordEntity;
 using Device = device::entities::DeviceEntity;
-using Deadline = persistence::AlertDeadlineEntity;
 using Outbox = system::entities::OutboxEventEntity;
 using Type = ruvia::db_data_type;
 using Expr = ruvia::db_expr;
@@ -382,11 +379,7 @@ void AlertBatch::add(Transition transition, const Rule& rule, std::string_view d
     row.set<"id">(id).set<"event_id">(ruvia::uuid{ infra::nextUuidV7(uuids_) }).set<"rule_id">(ruvia::uuid{ rule.id }).set<"device_id">(ruvia::uuid{ deviceId }).set<"version">(rule.version).set<"severity">(rule.severity).set<"message">(rule.name + " 触发告警").set<"detail">(detail.clone()).set<"payload">(ruvia::json_value(payload)).set<"at">(nowMs).set<"occurred">(occurredAtMs);
 }
 
-void AlertBatch::appendEvents(ruvia::db_pipeline& pipeline, Events& events, bool returnRecordIds) {
-    if (!returnRecordIds) {
-        pipeline.execute(events.query());
-        return;
-    }
+void AlertBatch::appendEvents(ruvia::db_pipeline& pipeline, Events& events) {
     // 只返回实际写入的告警 ID。恢复用原记录的 ID，不能用本批生成的事件 ID。
     const auto data = ruvia::pg_expr::json_get(Outbox::column<"payload">().to_expr(), "data");
     events.returning({ { "record_id", ruvia::pg_expr::json_get_text(ruvia::pg_expr::json_get(data, "alert"), "id") } });
@@ -417,7 +410,7 @@ void AlertBatch::trigger(Events& events, Records& records, const Rows& rows) {
     events.with("incoming", current).with("created", records).insert_from({ "id", "event_type", "aggregate_type", "aggregate_id", "action", "schema_version", "payload", "occurred_at" }, outbox);
 }
 
-// 按规则恢复而不是按记录 ID：未恢复的记录可能由离线复核在别处创建。
+// 恢复原告警记录；触发和恢复可能跨越重启或者连接交接。
 void AlertBatch::resolve(Events& events, Records& records, const Rows& rows) {
     records.set(Record::column<"status">().set("resolved")).set(Record::column<"resolved_at">().set_now()).set(Record::column<"updated_at">().set_now());
     ruvia::pg_write_query_builder(records).update_from_cte("incoming", "i").builder().where(Record::column<"rule_id">("record").to_expr() == field("rule_id")).and_where(Record::column<"status">("record").in({ "active", "acknowledged" })).returning({ Record::column<"id">("record").select(), { "event_id", field("event_id") } });
@@ -429,40 +422,38 @@ void AlertBatch::resolve(Events& events, Records& records, const Rows& rows) {
     events.with("incoming", incoming(rows)).with("resolved", records).insert_from({ "id", "event_type", "aggregate_type", "aggregate_id", "action", "schema_version", "payload", "occurred_at" }, outbox);
 }
 
-ruvia::task<void> AlertEngine::load(ruvia::db_executor database) {
-    if (!stale_) {
-        co_return;
-    }
-    // 先清标记再查询，查询期间到达的变更留给下一批。
-    stale_ = false;
-    RuleIndex rules;
-    try {
-        auto query = database.repository<RuleRow>().query_builder("r");
-        selectDefinitions(query);
-        for (const auto& row : co_await query.get_many<persistence::RuleDefinition>()) {
-            auto& device = rules[row.get<"device_id">()];
-            const auto& rule = device.entries.emplace_back(compile(row));
-            device.deviceCode = row.get<"device_code">();
-            for (const auto key : rule.conditions.keys()) {
-                if (std::ranges::find(device.keys, key) == device.keys.end()) {
-                    device.keys.emplace_back(key);
-                }
-            }
-            device.previous |= rule.conditions.needsPrevious();
-            for (const auto duration : rule.conditions.durations()) {
-                device.shortestOfflineMs = device.offline ? (std::min)(device.shortestOfflineMs, duration) : duration;
-                device.offline = true;
+ruvia::task<std::shared_ptr<const RuleIndex>> loadRules(ruvia::db_transaction& database) {
+    auto rules = std::make_shared<RuleIndex>();
+    auto query = database.repository<RuleRow>().query_builder("r");
+    selectDefinitions(query);
+    for (const auto& row : co_await query.get_many<persistence::RuleDefinition>()) {
+        auto& device = (*rules)[row.get<"device_id">()];
+        const auto& rule = device.entries.emplace_back(compile(row));
+        device.deviceCode = row.get<"device_code">();
+        for (const auto key : rule.conditions.keys()) {
+            if (std::ranges::find(device.keys, key) == device.keys.end()) {
+                device.keys.emplace_back(key);
             }
         }
-    } catch (...) {
-        stale_ = true;
-        throw;
+        device.previous |= rule.conditions.needsPrevious();
+        device.offline |= rule.conditions.usesOffline();
+    }
+    co_return rules;
+}
+
+void AlertEngine::bind(const std::shared_ptr<const RuleIndex>& rules) {
+    if (rules_ == rules) {
+        return;
+    }
+    if (progress_.empty()) {
+        rules_ = rules;
+        return;
     }
     // 只有内容未变的规则保留触发进度。
     std::unordered_map<std::string, Progress> kept;
-    for (const auto& [id, device] : rules) {
-        const auto previous = rules_.find(id);
-        if (previous == rules_.end()) {
+    for (const auto& [id, device] : *rules) {
+        const auto previous = rules_->find(id);
+        if (previous == rules_->end()) {
             continue;
         }
         for (const auto& rule : device.entries) {
@@ -475,12 +466,12 @@ ruvia::task<void> AlertEngine::load(ruvia::db_executor database) {
         }
     }
     progress_ = std::move(kept);
-    rules_ = std::move(rules);
+    rules_ = rules;
 }
 
 const DeviceRules* AlertEngine::find(std::string_view deviceId) const {
-    const auto found = rules_.find(deviceId);
-    return found == rules_.end() ? nullptr : &found->second;
+    const auto found = rules_->find(deviceId);
+    return found == rules_->end() ? nullptr : &found->second;
 }
 
 void AlertEngine::forget(std::string_view deviceId) {
@@ -507,130 +498,54 @@ ruvia::task<void> AlertEngine::prepare(ruvia::db_executor database, std::span<co
     }
 }
 
-void AlertEngine::evaluate(const DeviceRules& rules, std::string_view deviceId, const PointValues& previous, const PointValues& current, std::int64_t activityAtMs, std::int64_t occurredAtMs, std::span<const telemetry::FramePtr> frames, AlertBatch& batch) {
+std::optional<std::int64_t> AlertEngine::evaluate(const DeviceRules& rules, std::string_view deviceId, const PointValues& previous, const telemetry::DeviceState& state, std::int64_t occurredAtMs, std::span<const telemetry::FramePtr> frames, AlertBatch& batch) {
     const auto now = message::utcNowMilliseconds();
+    const auto current = pointValues(rules, state.points);
+    std::optional<std::int64_t> next;
+    const auto schedule = [&](std::int64_t due) {
+        if (due > now && (!next || due < *next)) {
+            next = due;
+        }
+    };
     std::optional<ruvia::json_value> detail;
     for (const auto& rule : rules.entries) {
         if (frames.empty() && !rule.conditions.usesOffline()) {
             continue;
         }
-        const auto result = rule.conditions.evaluate(current, previous, activityAtMs, now);
-        const auto transition = rule.advance(progress_.at(rule.id), result.matched, now);
+        const auto result = rule.conditions.evaluate(current, previous, state.reported, now);
+        auto& progress = progress_.at(rule.id);
+        const auto transition = rule.advance(progress, result.matched, now);
+        if (rule.conditions.usesOffline()) {
+            schedule(result.nextOfflineAtMs);
+            if (result.matched && !progress.open) {
+                schedule(progress.triggeredAt + rule.silenceMs);
+            } else if (!result.matched && progress.open) {
+                if (rule.reverseWaitMs) {
+                    schedule(*progress.clearedAt + *rule.reverseWaitMs);
+                }
+                if (rule.automaticMs) {
+                    schedule(progress.triggeredAt + *rule.automaticMs);
+                }
+            }
+        }
         if (transition == Transition::none) {
             continue;
         }
         if (!detail) {
-            detail = detailOf(frames);
+            if (frames.empty()) {
+                Detail latest;
+                auto& values = latest.ensure<"values">();
+                for (const auto& [key, reading] : state.points) {
+                    values.insert_or_assign(key, message::telemetry::framePoint(reading));
+                }
+                detail.emplace(latest);
+            } else {
+                detail = detailOf(frames);
+            }
         }
         batch.add(transition, rule, deviceId, rules.deviceCode, *detail, now, occurredAtMs);
     }
-}
-
-ruvia::task<std::optional<std::int64_t>> OfflineMonitor::nextDeadline(ruvia::web_worker_context& context) {
-    auto query = ruvia::db(context).repository<Deadline>().query_builder();
-    query.select({ Deadline::column<"due_at_ms">().select() }).order_by(Deadline::column<"due_at_ms">().asc()).limit(1);
-    co_return co_await query.get_scalar<std::int64_t>();
-}
-
-namespace {
-
-// 复核期间规则可能被改动并重新置为立即复核，只推进读到的那次截止时间。
-void postpone(ruvia::db_write_query_builder<Deadline>& update, const ruvia::db_values_builder& next) {
-    update.with("next", next).set(Deadline::column<"due_at_ms">().set(Expr::table_column("n", "due")));
-    ruvia::pg_write_query_builder(update).update_from_cte("next", "n").builder().where(Deadline::column<"rule_id">("s").to_expr() == Expr::table_column("n", "rule_id")).and_where(Deadline::column<"due_at_ms">("s").to_expr() == Expr::table_column("n", "expected"));
-}
-
-} // namespace
-
-ruvia::task<void> OfflineMonitor::evaluateDue(ruvia::web_worker_context& context) {
-    const auto database = ruvia::db(context);
-    const auto now = message::utcNowMilliseconds();
-    const auto due = Deadline::column<"due_at_ms">();
-    auto pending = database.repository<Deadline>().query_builder();
-    pending.where(due.to_expr() <= now).order_by(due.asc()).limit(256);
-    const auto deadlines = co_await pending.get_many();
-    if (deadlines.empty()) {
-        co_return;
-    }
-    std::vector<std::string_view> ruleIds;
-    ruleIds.reserve(deadlines.size());
-    std::map<std::string_view, std::int64_t> expected;
-    for (const auto& row : deadlines) {
-        ruleIds.push_back(row.get<"rule_id">());
-        expected.emplace(ruleIds.back(), row.get<"due_at_ms">());
-    }
-    auto query = database.repository<RuleRow>().query_builder("r");
-    selectDefinitions(query);
-    query.and_where(RuleRow::column<"id">("r").in(ruleIds));
-    const auto definitions = co_await query.get_many<persistence::RuleDefinition>();
-    std::vector<std::string_view> deviceIds;
-    for (const auto& row : definitions) {
-        if (std::ranges::find(deviceIds, std::string_view(row.get<"device_id">())) == deviceIds.end()) {
-            deviceIds.push_back(row.get<"device_id">());
-        }
-    }
-    telemetry::DeviceStates states;
-    std::unordered_map<std::string, Progress> progress;
-    if (!definitions.empty()) {
-        // 库中状态随每次提交可完整恢复，活动时间不会落后于已提交的上报。
-        states = co_await telemetry::loadStates(database, context.worker_state<telemetry::LayoutCache>(), deviceIds, telemetry::Restore::View);
-        co_await loadProgress(database, ruleIds, progress);
-    }
-    const std::array<std::string_view, 3> columns{ "rule_id", "expected", "due" };
-    ruvia::db_values_builder next(columns);
-    AlertBatch batch(context.worker_state<common::UuidV7State>());
-    for (const auto& row : definitions) {
-        const auto rule = compile(row);
-        const auto& deviceId = row.get<"device_id">();
-        const auto found = states.find(deviceId);
-        const telemetry::DeviceState empty;
-        const auto& state = found == states.end() ? empty : found->second;
-        DeviceRules references;
-        for (const auto key : rule.conditions.keys()) {
-            references.keys.emplace_back(key);
-        }
-        const auto result = rule.conditions.evaluate(pointValues(references, state.points), {}, state.reported, now);
-        // 设备恢复上报时由归属 Worker 恢复告警；这里只兜底两边交错时遗留的记录。
-        auto& current = progress.at(rule.id);
-        current.clearedAt = current.triggeredAt;
-        if (const auto transition = rule.advance(current, result.matched, now); transition != Transition::none) {
-            std::vector<telemetry::FramePtr> frames;
-            for (const auto& [id, reading] : state.points) {
-                if (std::ranges::find(frames, reading.frame) == frames.end()) {
-                    frames.push_back(reading.frame);
-                }
-            }
-            batch.add(transition, rule, deviceId, row.get<"device_code">(), detailOf(frames), now, now);
-        }
-        // 已离线时按规则时长继续复核：期间恢复上报再离线，也能在下一次复核时按新的活动时间改期。
-        const auto& durations = rule.conditions.durations();
-        const auto later = durations.empty() ? now : now + *std::ranges::max_element(durations);
-        next.row({ sql::uuid(rule.id), Expr::value(expected.at(rule.id)).cast(Type::big_int), Expr::value(result.nextOfflineAtMs ? result.nextOfflineAtMs : later).cast(Type::big_int) });
-    }
-    co_await database.in_transaction([&](ruvia::db_transaction& transaction) -> ruvia::task<void> {
-        auto pipeline = transaction.pipeline();
-        batch.append(transaction, pipeline, false);
-        if (!definitions.empty()) {
-            auto update = transaction.repository<Deadline>().update_builder("s");
-            postpone(update, next);
-            pipeline.execute(update.query());
-        }
-        // 规则或设备已停用，不再复核；重新启用时触发器会重建。
-        std::vector<std::string_view> inactive;
-        for (const auto id : ruleIds) {
-            if (std::ranges::none_of(definitions, [id](const auto& row) {
-                    return row.template get<"id">() == id;
-                })) {
-                inactive.push_back(id);
-            }
-        }
-        if (!inactive.empty()) {
-            auto remove = transaction.repository<Deadline>().delete_builder();
-            remove.where(Deadline::column<"rule_id">().in(inactive));
-            pipeline.execute(remove.query());
-        }
-        (void)co_await pipeline.flush();
-    });
+    return next;
 }
 
 } // namespace service::alert

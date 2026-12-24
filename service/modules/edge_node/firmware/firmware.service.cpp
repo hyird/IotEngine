@@ -30,6 +30,7 @@
 #include "service/common/edge/edge.message.h"
 #include "service/common/edge/operations.port.h"
 #include "service/common/http/http.h"
+#include "service/common/live/change.port.h"
 #include "service/common/types/uuid.h"
 #include "service/infra/logging/log.h"
 #include "service/infra/worker/uuid_v7.h"
@@ -241,6 +242,7 @@ ruvia::task<void> finishFirmwareUpload(
             });
         }
         stored = true;
+        common::changed(c, message::live::topic::kEdge, nodeId);
         co_await EdgeOperationService::queueControl(c, nodeId, service::message::edge::NodeOperation::QueueFirmware, *request);
     } catch (...) {
         failure = std::current_exception();
@@ -296,6 +298,7 @@ ruvia::task<bool> FirmwareService::reuseFirmware(service::middleware::RequestCon
     if (!request) {
         co_return false;
     }
+    common::changed(c, message::live::topic::kEdge, nodeId);
     co_await EdgeOperationService::queueControl(c, nodeId, service::message::edge::NodeOperation::QueueFirmware, *request);
     co_return true;
 }

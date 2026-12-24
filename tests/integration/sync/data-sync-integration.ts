@@ -787,6 +787,12 @@ try {
             }
         });
         if (phase === 'revision') {
+            // 锁内的 SQL 只模拟并发版本冲突；提交真实配置事件后才切换内存路由。
+            await ok(
+                'PUT',
+                `/v1/sync/rules/${rule.id}`,
+                rulePayload({ expression: 'x', deadband: 0 })
+            );
             await rulesApplied();
             await send(90, offset + 25);
         }

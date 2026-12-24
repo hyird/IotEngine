@@ -13,6 +13,7 @@
 
 #include "service/common/database/expression.h"
 #include "service/common/http/http.h"
+#include "service/common/live/change.port.h"
 #include "service/common/security/secret_key.h"
 #include "service/common/types/uuid.h"
 #include "service/infra/worker/uuid_v7.h"
@@ -132,6 +133,8 @@ ruvia::task<CreatedWebhook> WebhookService::create(service::middleware::RequestC
             id
         );
     });
+    common::changed(c, message::live::topic::kAuth);
+    common::changed(c, message::live::topic::kDeliveryTarget);
     CreatedWebhook result;
     result.set<"id">(id).set<"accessKeyId">(accessKeyId).set<"name">(name).set<"url">(url).set<"status">(status).set<"timeoutSeconds">(timeout).set<"skipTlsVerify">(skipTlsVerify).set<"headers">(std::move(headerValues)).set<"eventTypes">(std::move(eventValues)).set<"hasSecret">(secret.has_value());
     co_return result;
@@ -178,6 +181,7 @@ ruvia::task<void> WebhookService::update(service::middleware::RequestContext& c,
     if ((co_await updateBuilder.execute()).affected_rows() == 0) {
         service::common::fail(kNotFoundErrorCode, "Webhook 不存在", 404);
     }
+    common::changed(c, message::live::topic::kDeliveryTarget);
 }
 
 ruvia::task<void> WebhookService::remove(service::middleware::RequestContext& c, std::string_view id) {

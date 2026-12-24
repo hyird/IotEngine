@@ -7,6 +7,7 @@
 #include <ruvia/db_installer.h>
 
 #include "service/common/http/http.h"
+#include "service/common/live/change.port.h"
 #include "service/common/types/uuid.h"
 #include "service/infra/security/password.h"
 #include "service/infra/worker/uuid_v7.h"
@@ -128,6 +129,7 @@ ruvia::task<void> UserService::create(ruvia::context& c, const CreateUserBody& b
         co_await identity::createAccount(tx, id, account);
         co_await identity::replaceRoles(tx, id, body.get<"roleIds">(), c.worker_state<service::common::UuidV7State>());
     });
+    common::changed(c, message::live::topic::kAuth);
 }
 
 ruvia::task<void> UserService::update(ruvia::context& c, std::string_view id, const UpdateUserBody& body, std::string_view operatorId) {
@@ -175,6 +177,10 @@ ruvia::task<void> UserService::update(ruvia::context& c, std::string_view id, co
     });
     if (!revoked.empty()) {
         auth::AuthService::invalidateLocal(c, revoked);
+        common::outboxReady(c);
+    }
+    if (changed || body.get<"roleIds">()) {
+        common::changed(c, message::live::topic::kAuth);
     }
 }
 
@@ -192,7 +198,11 @@ ruvia::task<void> UserService::remove(ruvia::context& c, std::string_view id, st
         co_await identity::deleteAccount(tx, target.id);
         co_return co_await auth::AuthService::revokeUserSessions(tx, c.worker_state<service::common::UuidV7State>(), target.id);
     });
-    auth::AuthService::invalidateLocal(c, revoked);
+    if (!revoked.empty()) {
+        auth::AuthService::invalidateLocal(c, revoked);
+        common::outboxReady(c);
+    }
+    common::changed(c, message::live::topic::kAuth);
 }
 
 } // namespace service::user

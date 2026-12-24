@@ -63,7 +63,7 @@ async function stop() {
 async function waitForWrite(table: string) {
     await until(async () => {
         const rows = await gate`SELECT pid FROM pg_locks l
-            WHERE NOT granted AND relation=${table}::regclass AND mode='RowExclusiveLock'
+            WHERE relation=${table}::regclass AND mode='RowExclusiveLock'
               AND pg_backend_pid()=ANY(pg_blocking_pids(pid))
               AND (relation='open_access_log'::regclass OR EXISTS (
                   SELECT FROM pg_locks WHERE pid=l.pid AND relation='command_operation'::regclass
@@ -75,13 +75,15 @@ async function waitForWrite(table: string) {
 // A disconnected PostgreSQL client can still have a statement waiting on our lock.
 // Force the uncommitted side of that race before unlocking the isolated fixture.
 async function abortBlockedWrites() {
-    await gate`SELECT pg_terminate_backend(pid, 3000) FROM pg_stat_activity
+    return gate`SELECT pg_terminate_backend(pid, 3000) AS stopped FROM pg_stat_activity
         WHERE datname=current_database() AND usename=current_user
           AND pg_backend_pid()=ANY(pg_blocking_pids(pid))`;
 }
 
 try {
+    // Bootstrap the schema and administrator, then seed an overdue command offline.
     await until(ready, 'initial startup failed');
+    await stop();
     const [{ id: admin }] = await db`SELECT id FROM sys_user WHERE username='admin'`;
     const protocol = crypto.randomUUID();
     const channel = crypto.randomUUID();
@@ -100,15 +102,33 @@ try {
     await db`INSERT INTO command_request(id,actor,idempotency_key,device_id,payload)
         VALUES(${command},${admin},gen_random_uuid(),${device},'[]')`;
 
-    await gate`BEGIN`;
-    await gate`LOCK TABLE outbox_event IN SHARE MODE`;
     await db`INSERT INTO command_operation(id,request_id,ordinal,device_id,device_code,protocol,status,
             queue_key,queue_kind,payload,max_length,claimed_at,deadline)
         VALUES(${command},${command},0,${device},'D1','Modbus','AWAITING_RESULT','0','local','{}',100,now(),now())`;
-    await waitForWrite('outbox_event');
-    await stop();
-    await abortBlockedWrites();
-    await gate`COMMIT`;
+
+    // Hold only the command event insert. Other startup work must be able to
+    // claim and clean up outbox rows without exhausting the connection pools.
+    await db.unsafe(`CREATE FUNCTION test_hold_command_event() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            PERFORM pg_advisory_xact_lock(hashtextextended('test_hold_command_event', 0));
+            RETURN NEW;
+        END $$`);
+    try {
+        await db.unsafe(`CREATE TRIGGER test_hold_command_event BEFORE INSERT ON outbox_event
+            FOR EACH ROW WHEN (NEW.aggregate_type = 'command')
+            EXECUTE FUNCTION test_hold_command_event()`);
+        await gate`BEGIN`;
+        await gate`SELECT pg_advisory_xact_lock(hashtextextended('test_hold_command_event', 0))`;
+        running = launch();
+        await until(ready, 'expiry recovery startup failed');
+        await waitForWrite('outbox_event');
+        await stop();
+        await abortBlockedWrites();
+    } finally {
+        await gate`ROLLBACK`;
+        await db.unsafe('DROP TRIGGER IF EXISTS test_hold_command_event ON outbox_event');
+        await db.unsafe('DROP FUNCTION test_hold_command_event()');
+    }
     const status = async () =>
         (await db`SELECT status FROM command_operation WHERE id=${command}`)[0].status;
     assert.equal(await status(), 'AWAITING_RESULT', 'expiry committed without its event');
@@ -131,32 +151,31 @@ try {
     assert.equal(JSON.parse(deliveries[0]).deliveryId, event);
     console.log('PASS SIGTERM cancels in-flight writes, preserving command and delivery identity');
 
-    // Lose only LISTEN, then fail the blocked write. The live Worker can still settle
-    // its completed request before reconnecting, without a third HTTP delivery.
+    // Fail just the audit write. The running Worker must retry settlement
+    // without repeating the HTTP request that the receiver already accepted.
     await gate`BEGIN`;
     await gate`LOCK TABLE open_access_log IN SHARE MODE`;
     running = launch();
     await until(ready, 'delivery recovery startup failed');
     await waitForWrite('open_access_log');
-    const stopped = await db`SELECT pg_terminate_backend(pid, 3000) AS stopped FROM pg_stat_activity
-        WHERE datname=current_database() AND usename=current_user AND application_name='iot-outbox-listener'`;
+    assert.equal(deliveries.length, 2);
+    assert.equal(deliveries[1], deliveries[0], 'restart changed the event identity or payload');
+    const stopped = await abortBlockedWrites();
     assert.equal(stopped.length, 1);
     assert.equal(stopped[0].stopped, true);
-    await until(async () => {
-        const health = await fetch(`${apiBase}/internal/health/ready`);
-        return (await health.json()).components.outbox.state === 'starting';
-    }, 'listener loss did not suspend admission');
-    await abortBlockedWrites();
+    await waitForWrite('open_access_log');
     await gate`COMMIT`;
-    await until(ready, 'LISTEN did not reconnect');
-    const logs = await db`SELECT l.status FROM open_access_log l JOIN outbox_event e
-        ON l.request_payload->>'deliveryId'=e.id::text WHERE e.id=${event} AND e.published_at IS NOT NULL`;
-    assert.equal(logs.length, 1);
-    assert.equal(logs[0].status, 'success');
-    assert.equal(deliveries.length, 2, 'listener reconnect repeated a completed delivery');
-    assert.equal(deliveries[1], deliveries[0], 'restart changed the event identity or payload');
+    await until(async () => {
+        const logs = await db`SELECT l.status FROM open_access_log l JOIN outbox_event e
+            ON l.request_payload->>'deliveryId'=e.id::text WHERE e.id=${event} AND e.published_at IS NOT NULL`;
+        if (!logs.length) return false;
+        assert.equal(logs.length, 1);
+        assert.equal(logs[0].status, 'success');
+        return true;
+    }, 'the completed request was not settled after losing its database connection');
+    assert.equal(deliveries.length, 2, 'settlement retried a completed HTTP request');
     console.log(
-        'PASS restart redelivers the original event; LISTEN recovery only retries settlement'
+        'PASS restart redelivers the original event; write failure only retries settlement'
     );
 } finally {
     try {

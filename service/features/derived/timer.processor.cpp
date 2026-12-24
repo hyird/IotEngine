@@ -55,15 +55,11 @@ void selectConfigurations(ruvia::db_query_builder<Device>& query, const std::vec
 
 } // namespace
 
-ruvia::task<void> Deadlines::recover(ruvia::db_executor database, std::function<bool(std::string_view)> owns) {
+ruvia::task<ruvia::entity_rows<persistence::PendingDeadline>> loadDeadlines(ruvia::db_executor database) {
     const auto due = StateRow::column<"derived_due_ms">();
     auto query = database.repository<StateRow>().query_builder();
     query.select({ { "device_id", StateRow::column<"device_id">().to_expr().cast(Type::text) }, { "due", due.to_expr() } }).where(due.is_not_null());
-    for (const auto& row : co_await query.get_many<persistence::PendingDeadline>()) {
-        if (owns(row.get<"device_id">())) {
-            schedule(row.get<"device_id">(), row.get<"due">());
-        }
-    }
+    co_return co_await query.get_many<persistence::PendingDeadline>();
 }
 
 void Deadlines::schedule(const std::string& deviceId, std::optional<std::int64_t> due) {

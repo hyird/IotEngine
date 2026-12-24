@@ -12,8 +12,6 @@ import { sharedChannel } from '../../fixtures/redis/redis_channel.fixture';
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
 const admin = ADMIN_USER_ID;
-const user = crypto.randomUUID(),
-    role = crypto.randomUUID();
 const tag = `access_http_${crypto.randomUUID()}`;
 const point = crypto.randomUUID();
 let model = '',
@@ -505,10 +503,19 @@ try {
         19002
     );
     await request('GET', '/v1/open-access/logs?deviceId=invalid', undefined, 10001);
-    await db`INSERT INTO sys_user(id,username,password_hash) VALUES(${user},${user},'unused-test-password')`;
+    await request('POST', '/v1/roles', {
+        name: tag,
+        code: tag,
+        permissions: ['iot:open-access:query', 'iot:open-access:add'],
+    });
+    const [role] = await db`SELECT id FROM sys_role WHERE code=${tag}`;
+    await request('POST', '/v1/users', {
+        username: tag,
+        password: 'disposable-test-password',
+        role_ids: [role.id],
+    });
+    const [{ id: user }] = await db`SELECT id FROM sys_user WHERE username=${tag}`;
     await ensureAuthSession(db, user);
-    await db`INSERT INTO sys_role(id,name,code,permissions) VALUES(${role},${role},${role},'["iot:open-access:query","iot:open-access:add"]'::jsonb)`;
-    await db`INSERT INTO sys_user_role(id,user_id,role_id) VALUES(${crypto.randomUUID()},${user},${role})`;
     await request('DELETE', `/v1/open-access/keys/${key}`, undefined, 11007, user);
     await request(
         'POST',
@@ -608,9 +615,9 @@ try {
     if (device) await db`UPDATE device SET deleted_at=NOW() WHERE id=${device}`;
     if (link) await db`UPDATE link SET status='disabled',deleted_at=NOW() WHERE id=${link}`;
     if (model) await db`UPDATE protocol_config SET deleted_at=NOW() WHERE id=${model}`;
-    await db`DELETE FROM sys_user_role WHERE user_id=${user}`;
-    await db`DELETE FROM sys_role WHERE id=${role}`;
-    await db`DELETE FROM sys_user WHERE id=${user}`;
+    await db`DELETE FROM sys_user_role WHERE user_id IN (SELECT id FROM sys_user WHERE username=${tag})`;
+    await db`DELETE FROM sys_user WHERE username=${tag}`;
+    await db`DELETE FROM sys_role WHERE code=${tag}`;
     await db.close();
     redis.close();
 }

@@ -7,7 +7,6 @@
 #include <vector>
 
 #include <ruvia/db_installer.h>
-#include <ruvia/db_pipeline.h>
 #include <ruvia/db_result.h>
 #include <ruvia/model_json.h>
 #include <ruvia/utf8.h>
@@ -96,58 +95,37 @@ std::shared_ptr<const Delivery> readEvent(const ruvia::db_row& row, bool retry, 
 
 } // namespace
 
-ruvia::task<Batch> advance(ruvia::web_worker_context& context, const std::list<Attempt>& active, std::list<Attempt>& completed, common::LiveSubscription* subscription) {
-    int initial = kInitialLimit;
-    int retries = kRetryLimit;
-    std::size_t bytes = 0;
-    std::string busyDevices{ "{" };
-    std::string busyRetries{ "{" };
-    // 只拼接来自数据库的规范 UUID。已完成但尚未提交的目标仍占用名额。
-    for (const auto& item : active) {
-        bytes += item.bytes();
-        const bool retry = item.previousAttempts != 0;
-        --(retry ? retries : initial);
-        auto& busy = retry ? busyRetries : busyDevices;
-        if (busy.size() > 1) {
-            busy.push_back(',');
-        }
-        busy.append(retry ? item.event->id : item.event->deviceId);
-    }
-    // 在同一隐式事务中先结算，再按已写入的目标进度选下一批。失败时仍持有原结果。
-    Batch batch;
-    auto pipeline = ruvia::db(context).pipeline();
-    if (!completed.empty()) {
-        ruvia::model_array<Result> rows;
-        rows.reserve(completed.size());
-        for (const auto& item : completed) {
+ruvia::task<std::uint64_t> persist(ruvia::web_worker_context& context, const std::list<Attempt>& completed) {
+    ruvia::model_array<Result> rows;
+    rows.reserve(completed.size());
+    for (const auto& item : completed) {
+        if (item.completedAtMs > 0) {
             appendResult(rows.emplace_back(), item);
         }
-        pipeline.query(persistence::kPersistDeliveries, ruvia::to_json(rows));
     }
-    const bool fetch = subscription && bytes < kDeliveryBytes && (initial || retries);
-    if (fetch) {
-        busyDevices.push_back('}');
-        busyRetries.push_back('}');
-        pipeline.query(persistence::kDueDeliveries, std::move(busyDevices), std::move(busyRetries), initial, retries, static_cast<std::int64_t>(kDeliveryBytes - bytes), active.empty());
+    if (rows.empty()) {
+        co_return 0;
     }
-    if (pipeline.empty()) {
+    const auto result = co_await ruvia::db(context).query(persistence::kPersistDeliveries, ruvia::to_json(rows));
+    co_return static_cast<std::uint64_t>(result.front().at("published").as<std::int64_t>().value());
+}
+
+ruvia::task<Batch> advance(ruvia::web_worker_context& context, Capacity capacity, common::LiveSubscription& subscription) {
+    auto& [initial, retries, bytes, busyDevices, busyRetries] = capacity;
+    Batch batch;
+    if (bytes >= kDeliveryBytes || (!initial && !retries)) {
         co_return batch;
     }
-    const auto results = co_await pipeline.flush();
-    if (!completed.empty()) {
-        batch.published = static_cast<std::uint64_t>(results.front().rows().front().at("published").as<std::int64_t>().value());
-        completed.clear();
-    }
-    if (!fetch) {
-        co_return batch;
-    }
-    const auto& rows = results.back().rows();
+    const bool empty = initial == kInitialLimit && retries == kRetryLimit;
+    busyDevices.push_back('}');
+    busyRetries.push_back('}');
+    const auto rows = co_await ruvia::db(context).query(persistence::kDueDeliveries, std::move(busyDevices), std::move(busyRetries), initial, retries, static_cast<std::int64_t>(kDeliveryBytes - bytes), empty);
     const auto first = rows.front();
-    batch.published += static_cast<std::uint64_t>(first.at("published").as<std::int64_t>().value());
+    batch.published = static_cast<std::uint64_t>(first.at("published").as<std::int64_t>().value());
     batch.retired = first.at("retired").as<std::int64_t>().value() != 0;
     if (first.at("event_id").is_null()) {
         // 已到期但没有足够字节时等在途结果归还容量，不能空转。
-        if (const auto delay = first.at("delay").as<std::int64_t>(); delay && (*delay > 0 || active.empty())) {
+        if (const auto delay = first.at("delay").as<std::int64_t>(); delay && (*delay > 0 || empty)) {
             batch.delay = std::chrono::milliseconds(std::max<std::int64_t>(1, *delay));
         }
         co_return batch;
@@ -169,7 +147,7 @@ ruvia::task<Batch> advance(ruvia::web_worker_context& context, const std::list<A
             }
         }
     }
-    subscription->include(realtimeIds);
+    subscription.include(realtimeIds);
     const auto realtime = co_await loadRealtimeDataBatch(context, realtimeIds, devices);
     const auto masterKey = common::masterSecretKey(context);
     for (const auto row : rows) {

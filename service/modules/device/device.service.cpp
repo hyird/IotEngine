@@ -28,6 +28,7 @@
 #include "service/common/database/expression.h"
 #include "service/common/edge/snapshot.port.h"
 #include "service/common/http/http.h"
+#include "service/common/live/change.port.h"
 #include "service/common/telemetry/defaults.h"
 #include "service/common/types/uuid.h"
 #include "service/common/worker/port.h"
@@ -133,11 +134,51 @@ ruvia::task<void> requireEdgeDerivedFunctions(const common::DerivedPointPort& ru
     }
 }
 
+struct DeviceWrite final {
+    bool device{};
+    std::string links;
+    std::string ioNodes;
+    std::array<std::string, 2> snapshots;
+
+    static void add(std::string& ids, std::string_view id) {
+        if (!ids.empty()) {
+            if (ids == id) {
+                return;
+            }
+            ids.push_back(',');
+        }
+        ids.append(id);
+    }
+
+    ruvia::task<void> publish(middleware::RequestContext& c, std::string_view id) const {
+        if (device) {
+            common::changed(c, message::live::topic::kDevice, id);
+        }
+        if (!links.empty()) {
+            common::changed(c, message::live::topic::kLink, links);
+        }
+        if (!ioNodes.empty()) {
+            common::changed(c, message::live::topic::kEdgeIo, ioNodes);
+        }
+        if (!snapshots[0].empty() || !snapshots[1].empty()) {
+            common::outboxReady(c);
+            for (const auto& eventId : snapshots) {
+                if (!eventId.empty()) {
+                    (void)co_await common::queueEdgeSnapshot(c, eventId);
+                }
+            }
+        }
+    }
+};
+
 ruvia::task<entities::DeviceConnection> currentConnection(ruvia::db_transaction& transaction, std::string_view id) {
     using Device = entities::DeviceEntity;
     using Link = service::link::entities::LinkEntity;
+    using Source = entities::ExternalIoSourceEntity;
+    ruvia::db_query io;
+    io.select(sql::integer(1)).from(Source::table_name()).where(Source::column<"device_id">() == id);
     auto query = transaction.repository<Device>().query_builder("d");
-    query.select({ { "link_id", sql::text(Device::column<"link_id">("d").to_expr()) }, Link::column<"edge_node_id">("l").coalesce_text(), { "protocol_config_id", sql::text(Device::column<"protocol_config_id">("d").to_expr()) }, Link::column<"execution">("l").select() })
+    query.select({ { "link_id", sql::text(Device::column<"link_id">("d").to_expr()) }, Link::column<"edge_node_id">("l").coalesce_text(), { "protocol_config_id", sql::text(Device::column<"protocol_config_id">("d").to_expr()) }, Link::column<"execution">("l").select(), { "has_io", ruvia::db_predicate::exists(io) } })
         .join<Link>(ruvia::db_join_type::inner, "l", Link::column<"id">("l") == Device::column<"link_id">("d"))
         .where(Device::column<"id">("d") == id && Device::column<"deleted_at">("d").is_null());
     auto current = co_await query.get_first<entities::DeviceConnection>();
@@ -453,7 +494,9 @@ ruvia::task<void> ensureUnique(ruvia::db_transaction& transaction, std::string_v
 } // namespace
 
 ruvia::task<void> DeviceService::create(service::middleware::RequestContext& c, const CreateDeviceBody& input) {
-    const auto snapshotEvent = co_await db(c).in_transaction([&c, &input](ruvia::db_transaction& transaction) -> ruvia::task<std::string> {
+    const auto id = service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>());
+    const auto result = co_await db(c).in_transaction([&c, &input, &id](ruvia::db_transaction& transaction) -> ruvia::task<DeviceWrite> {
+        DeviceWrite write;
         co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kAcquisitionConfiguration);
         const auto& body = input;
         std::string resolvedLinkId = str(body.get<"linkId">());
@@ -461,14 +504,16 @@ ruvia::task<void> DeviceService::create(service::middleware::RequestContext& c, 
             if (!resolvedLinkId.empty()) {
                 service::common::fail(18002, "本地链路和边缘连接不能同时配置", 400);
             }
-            const auto endpointId = co_await service::link::LinkEndpointService::configure(c, transaction, *body.get<"edgeConnection">());
-            resolvedLinkId = endpointId;
+            auto endpoint = co_await service::link::LinkEndpointService::configure(c, transaction, *body.get<"edgeConnection">());
+            resolvedLinkId = std::move(endpoint.id);
+            if (endpoint.changed) {
+                write.links = resolvedLinkId;
+            }
         }
 
         co_await validate(c, transaction, resolvedLinkId, body, true);
         co_await ensureUnique(transaction, resolvedLinkId, body, std::nullopt);
         co_await validateRuntimeIdentity(transaction, resolvedLinkId, body, std::nullopt);
-        auto id = service::infra::nextUuidV7(c.worker_state<service::common::UuidV7State>());
         const auto& linkId = resolvedLinkId;
         auto channelQueryBuilder = transaction.repository<service::link::entities::LinkEntity>().query_builder();
         channelQueryBuilder.select({ { "edge_node_id", ruvia::db_expr::coalesce({ sql::text(ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"edge_node_id">())), ruvia::db_expr::value("") }) }, service::link::entities::LinkEntity::column<"protocol">().select() }).where((ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"id">()) == sql::uuid(linkId)) && ruvia::db_expr::column(service::link::entities::LinkEntity::column_name<"deleted_at">()).is_null());
@@ -492,14 +537,17 @@ ruvia::task<void> DeviceService::create(service::middleware::RequestContext& c, 
             device.set_null<"remark">();
         }
         (void)co_await transaction.repository<entities::DeviceEntity>().insert(device);
+        write.device = true;
         const auto& derivedRules = common::requirePort<common::DerivedPointPort>(c, "Derived point port is not registered");
         if (channel->get<"protocol">() == "ExternalIO") {
             DeviceExternalIoBody io{};
             io.set<"protocolConfigId">(protocolConfigId);
             DeviceExternalIoService::validateStandalone(body, protocolConfigId);
             co_await DeviceExternalIoService::save(derivedRules, transaction, id, linkId, protocolConfigId, io);
+            write.ioNodes = edgeNodeId;
         } else if (body.get<"externalIo">()) {
             co_await DeviceExternalIoService::save(derivedRules, transaction, id, linkId, protocolConfigId, *body.get<"externalIo">());
+            write.ioNodes = edgeNodeId;
         }
         co_await requireEdgeDerivedFunctions(derivedRules, transaction, id);
         co_await service::auth::ResourceAcl::grantCreatorManage(
@@ -509,11 +557,11 @@ ruvia::task<void> DeviceService::create(service::middleware::RequestContext& c, 
             "device",
             id
         );
-        co_return co_await service::common::stageEdgeSnapshot(c, transaction, edgeNodeId, c.userId);
+        write.snapshots[0] = co_await service::common::stageEdgeSnapshot(c, transaction, edgeNodeId, c.userId);
+        co_return write;
     });
-    if (!snapshotEvent.empty()) {
-        (void)co_await service::common::queueEdgeSnapshot(c, snapshotEvent);
-    }
+    common::changed(c, message::live::topic::kAuth);
+    co_await result.publish(c, id);
 }
 
 ruvia::task<void> DeviceService::reorder(service::middleware::RequestContext& c, const ReorderDevicesBody& body) {
@@ -582,7 +630,9 @@ ruvia::task<void> DeviceService::reorder(service::middleware::RequestContext& c,
     }
     update.and_where(changed).returning({ Device::column<"id">("target").select() });
     result.with("updated", update.query()).from_nothing();
-    result.select({ { "complete", complete }, { "valid_group", validGroup } });
+    ruvia::db_query updated;
+    updated.select(Expr::call("string_agg", { sql::text(Expr::table_column("updated", "id")), sql::text(",") })).from("updated");
+    result.select({ { "complete", complete }, { "valid_group", validGroup }, { "updated_ids", Expr::coalesce({ Expr::subquery(updated), sql::text("") }) } });
     const auto outcome = (co_await result.get_first<entities::DeviceOrderResult>()).value();
     if (!outcome.get<"complete">()) {
         service::common::fail(18001, "设备不存在", 404);
@@ -590,12 +640,16 @@ ruvia::task<void> DeviceService::reorder(service::middleware::RequestContext& c,
     if (!outcome.get<"valid_group">()) {
         service::common::fail(18003, "设备分组不存在", 400);
     }
+    if (const auto& updatedIds = outcome.get<"updated_ids">(); !updatedIds.empty()) {
+        common::changed(c, message::live::topic::kDevice, updatedIds);
+    }
 }
 
 ruvia::task<void> DeviceService::update(service::middleware::RequestContext& c, std::string_view id, const UpdateDeviceBody& input) {
     const auto& body = input;
     co_await DeviceAccessService::require(c, id, DeviceAccessLevel::owner);
-    const auto events = co_await db(c).in_transaction([&c, id, &body](ruvia::db_transaction& transaction) -> ruvia::task<std::array<std::string, 2>> {
+    const auto result = co_await db(c).in_transaction([&c, id, &body](ruvia::db_transaction& transaction) -> ruvia::task<DeviceWrite> {
+        DeviceWrite write;
         std::string resolvedLinkId = str(body.get<"linkId">());
         co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kAcquisitionConfiguration);
         const auto current = co_await currentConnection(transaction, id);
@@ -605,8 +659,11 @@ ruvia::task<void> DeviceService::update(service::middleware::RequestContext& c, 
             if (!resolvedLinkId.empty()) {
                 service::common::fail(18002, "本地链路和边缘连接不能同时配置", 400);
             }
-            const auto endpointId = co_await service::link::LinkEndpointService::configure(c, transaction, *body.get<"edgeConnection">(), id);
-            resolvedLinkId = endpointId;
+            auto endpoint = co_await service::link::LinkEndpointService::configure(c, transaction, *body.get<"edgeConnection">(), id);
+            resolvedLinkId = std::move(endpoint.id);
+            if (endpoint.changed) {
+                write.links = resolvedLinkId;
+            }
         }
         const auto& currentLinkId = current.get<"link_id">();
         const auto& currentProtocolConfigId = current.get<"protocol_config_id">();
@@ -624,20 +681,25 @@ ruvia::task<void> DeviceService::update(service::middleware::RequestContext& c, 
         const auto& targetEdgeNodeId = target->get<"edge_node_id">();
         const bool targetEdge = !targetEdgeNodeId.empty();
         const bool connectionChanged = targetLinkId != currentLinkId || targetProtocolConfigId != currentProtocolConfigId;
-        auto externalIo = co_await DeviceExternalIoService::load(transaction.repository<entities::ExternalIoSourceEntity>(), id);
-        const DeviceExternalIoBody* ioConfiguration = externalIo ? &*externalIo : nullptr;
+        const bool hadIo = current.get<"has_io">();
         const bool standaloneIo = target->get<"protocol">() == "ExternalIO";
-        DeviceExternalIoBody standaloneConfiguration{};
+        const bool ioChanged = connectionChanged || body.is_present<"externalIo">() || (standaloneIo && !hadIo);
+        std::optional<DeviceExternalIoBody> retainedIo;
+        const DeviceExternalIoBody* ioConfiguration = nullptr;
         if (standaloneIo) {
             DeviceExternalIoService::validateStandalone(body, targetProtocolConfigId);
-            standaloneConfiguration.set<"protocolConfigId">(targetProtocolConfigId);
-            ioConfiguration = &standaloneConfiguration;
+            retainedIo.emplace().set<"protocolConfigId">(targetProtocolConfigId);
         } else if (body.is_present<"externalIo">()) {
             ioConfiguration = body.get<"externalIo">() ? &*body.get<"externalIo">() : nullptr;
+        } else if (ioChanged && hadIo) {
+            retainedIo = co_await DeviceExternalIoService::load(transaction.repository<entities::ExternalIoSourceEntity>(), id);
         }
-        const bool ioChanged = connectionChanged || body.is_present<"externalIo">() || (standaloneIo && !externalIo);
-        if (ioChanged && externalIo) {
+        if (retainedIo) {
+            ioConfiguration = &*retainedIo;
+        }
+        if (ioChanged && hadIo) {
             co_await DeviceExternalIoService::clear(transaction, id);
+            write.ioNodes = currentEdgeNodeId;
         }
         co_await ensureUnique(transaction, resolvedLinkId, body, std::string(id));
         co_await validateRuntimeIdentity(transaction, resolvedLinkId, body, std::string(id));
@@ -679,50 +741,49 @@ ruvia::task<void> DeviceService::update(service::middleware::RequestContext& c, 
                 updateBuilder.set(Device::column<"protocol_params">().set(params));
             }
             updateBuilder.set(Device::column<"updated_at">().set_now()).where(Device::column<"id">() == id);
-            (void)co_await updateBuilder.execute();
+            write.device = (co_await updateBuilder.execute()).affected_rows() != 0;
         }
         if (ioChanged) {
             const auto& derivedRules = common::requirePort<common::DerivedPointPort>(c, "Derived point port is not registered");
             if (ioConfiguration) {
                 co_await DeviceExternalIoService::save(derivedRules, transaction, id, targetLinkId, targetProtocolConfigId, *ioConfiguration);
+                DeviceWrite::add(write.ioNodes, targetEdgeNodeId);
             }
             co_await requireEdgeDerivedFunctions(derivedRules, transaction, id);
         }
-        if (connectionChanged && currentExecution == "edge") {
-            co_await service::link::LinkEndpointService::retireUnused(transaction, currentLinkId);
+        if (connectionChanged && currentExecution == "edge" && co_await service::link::LinkEndpointService::retireUnused(transaction, currentLinkId)) {
+            DeviceWrite::add(write.links, currentLinkId);
         }
-        std::array<std::string, 2> snapshots;
-        snapshots[0] = co_await service::common::stageEdgeSnapshot(c, transaction, currentEdgeNodeId, c.userId);
+        write.snapshots[0] = co_await service::common::stageEdgeSnapshot(c, transaction, currentEdgeNodeId, c.userId);
         if (targetEdgeNodeId != currentEdgeNodeId) {
-            snapshots[1] = co_await service::common::stageEdgeSnapshot(c, transaction, targetEdgeNodeId, c.userId);
+            write.snapshots[1] = co_await service::common::stageEdgeSnapshot(c, transaction, targetEdgeNodeId, c.userId);
         }
-        co_return snapshots;
+        co_return write;
     });
-    for (const auto& eventId : events) {
-        if (!eventId.empty()) {
-            (void)co_await service::common::queueEdgeSnapshot(c, eventId);
-        }
-    }
+    co_await result.publish(c, id);
 }
 
 ruvia::task<void> DeviceService::remove(service::middleware::RequestContext& c, std::string_view id) {
     co_await DeviceAccessService::require(c, id, DeviceAccessLevel::owner);
-    const auto snapshotEvent = co_await db(c).in_transaction([&c, id](ruvia::db_transaction& transaction) -> ruvia::task<std::string> {
+    const auto result = co_await db(c).in_transaction([&c, id](ruvia::db_transaction& transaction) -> ruvia::task<DeviceWrite> {
+        DeviceWrite write;
         co_await ruvia::pg_transaction(transaction).advisory_lock(service::message::lock::kAcquisitionConfiguration);
         const auto current = co_await currentConnection(transaction, id);
         const auto& edgeNodeId = current.get<"edge_node_id">();
         co_await lockConnectionNodes(transaction, edgeNodeId, {});
         auto removeQueryBuilder = transaction.repository<entities::DeviceEntity>().update_builder();
         removeQueryBuilder.set(entities::DeviceEntity::column<"deleted_at">().set_now()).set(entities::DeviceEntity::column<"updated_at">().set_now()).where(ruvia::db_expr::column(entities::DeviceEntity::column_name<"id">()) == sql::uuid(id));
-        (void)co_await removeQueryBuilder.execute();
-        if (!edgeNodeId.empty()) {
-            co_await service::link::LinkEndpointService::retireUnused(transaction, current.get<"link_id">());
+        write.device = (co_await removeQueryBuilder.execute()).affected_rows() != 0;
+        if (current.get<"has_io">()) {
+            write.ioNodes = edgeNodeId;
         }
-        co_return co_await service::common::stageEdgeSnapshot(c, transaction, edgeNodeId, c.userId);
+        if (!edgeNodeId.empty() && co_await service::link::LinkEndpointService::retireUnused(transaction, current.get<"link_id">())) {
+            write.links = current.get<"link_id">();
+        }
+        write.snapshots[0] = co_await service::common::stageEdgeSnapshot(c, transaction, edgeNodeId, c.userId);
+        co_return write;
     });
-    if (!snapshotEvent.empty()) {
-        (void)co_await service::common::queueEdgeSnapshot(c, snapshotEvent);
-    }
+    co_await result.publish(c, id);
 }
 
 } // namespace service::device

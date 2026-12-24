@@ -24,7 +24,7 @@ return previous or ''
 
 RUVIA_DB_PROJECTION(SessionSnapshot, RUVIA_DB_COLUMN(access_key_hash, std::string), RUVIA_DB_COLUMN(id, std::string), RUVIA_DB_COLUMN(name, std::string), RUVIA_DB_COLUMN(status, std::string), RUVIA_DB_COLUMN(expires_at_ms, std::string), RUVIA_DB_COLUMN(scopes, std::string), RUVIA_DB_COLUMN(device_ids, std::string));
 
-// 单一调度协程保留在途设备和重试事件；重启时从已提交进度继续，不需要租约。
+// 本轮投递窗口排除在途设备和重试事件；重启时从已提交进度继续，不需要租约。
 // Ruvia 构造器不能组合两个有界队首、每设备横向限量和同快照的撤权结算。
 inline constexpr std::string_view kDueDeliveries = R"sql(
 WITH pending AS MATERIALIZED (

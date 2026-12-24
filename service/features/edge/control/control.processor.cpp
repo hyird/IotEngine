@@ -13,6 +13,7 @@
 #include <ruvia/redis_executor.h>
 
 #include "service/common/http/http.h"
+#include "service/common/live/change.port.h"
 #include "service/common/messaging/envelope.h"
 #include "service/common/types/uuid.h"
 #include "service/features/edge/edge.config.h"
@@ -42,8 +43,14 @@ ruvia::task<std::optional<std::chrono::milliseconds>> NodeCommandDispatcher::exp
         .set(Task::column<"updated_at">().set_now())
         .set(Task::column<"completed_at">().set_now())
         .where(pending)
-        .and_where(deadline <= now);
-    (void)co_await expired.execute();
+        .and_where(deadline <= now)
+        .returning({ Task::column<"node_id">().select() });
+    auto nodes = ruvia::db(context).repository<Task>().query_builder("expired");
+    nodes.with("expired", expired.query()).from_cte("expired").select({ Task::column<"node_id">("expired").select() }).distinct();
+    const auto ids = co_await nodes.get_scalars<std::string>();
+    if (!ids.empty()) {
+        common::changed(context, message::live::topic::kEdgeIo, message::live::joinIds(ids));
+    }
     auto next = ruvia::db(context).repository<Task>().query_builder();
     const auto remaining = ruvia::db_expr::call("ceil", { (ruvia::db_expr::min)(deadline)-now });
     next.select({ { "delay", remaining.cast(ruvia::db_data_type::big_int) } }).where(pending);

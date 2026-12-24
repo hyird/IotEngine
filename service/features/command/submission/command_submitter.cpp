@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <stdexcept>
 #include <utility>
 
@@ -19,10 +20,12 @@
 #include "service/common/database/advisory_lock.h"
 #include "service/common/edge/edge.message.h"
 #include "service/common/http/http.h"
+#include "service/common/live/change.port.h"
 #include "service/common/messaging/envelope.h"
 #include "service/features/collector/collector.config.h"
 #include "service/features/collector/collector.protocol.h"
 #include "service/features/collector/collector.types.h"
+#include "service/features/collector/command/inbox.h"
 #include "service/features/command/command.entity.h"
 #include "service/features/command/command_events.h"
 #include "service/features/command/result/result_projector.h"
@@ -464,10 +467,15 @@ ruvia::task<message::command::SubmitResult> submitRequest(ruvia::context& contex
         submission.elements.emplace_back(std::string(pair[0].view()), std::string(pair[1].view()));
     }
     CommandSubmitter submitter(context, stop);
-    const auto commandIds = co_await submitter.submit(submission);
+    auto accepted = co_await submitter.submit(submission);
+    if (accepted.created) {
+        context.worker_state<std::shared_ptr<collector::Commands>>()->notifyDispatch();
+        common::changed(context, message::live::topic::kCommand, message::live::joinIds(accepted.ids));
+    }
     ruvia::model_array<ruvia::model_string> ids;
-    for (const auto& id : commandIds) {
-        ids.emplace_back(id);
+    ids.reserve(accepted.ids.size());
+    for (auto& id : accepted.ids) {
+        ids.emplace_back(std::move(id));
     }
     service::message::command::SubmitResult result;
     result.set<"commandIds">(std::move(ids));
@@ -525,7 +533,7 @@ ruvia::task<std::vector<CommandSubmitter::PrefetchedTarget>> CommandSubmitter::p
     co_return targets;
 }
 
-ruvia::task<std::vector<std::string>> CommandSubmitter::submit(const CommandSubmission& submission) {
+ruvia::task<CommandSubmitter::Accepted> CommandSubmitter::submit(const CommandSubmission& submission) {
     validateSubmission(submission);
     const std::string_view deviceIds[]{ submission.deviceId };
     const auto prefetched = co_await prefetchTargets(deviceIds);
@@ -534,7 +542,7 @@ ruvia::task<std::vector<std::string>> CommandSubmitter::submit(const CommandSubm
     });
 }
 
-ruvia::task<std::vector<std::string>> CommandSubmitter::submitInTransaction(ruvia::db_transaction& transaction, const CommandSubmission& submission, const PrefetchedTarget& prefetched) const {
+ruvia::task<CommandSubmitter::Accepted> CommandSubmitter::submitInTransaction(ruvia::db_transaction& transaction, const CommandSubmission& submission, const PrefetchedTarget& prefetched) const {
     using Type = ruvia::db_data_type;
     using Request = persistence::CommandRequestEntity;
     using Operation = service::command::entities::CommandOperationEntity;
@@ -556,7 +564,7 @@ ruvia::task<std::vector<std::string>> CommandSubmitter::submitInTransaction(ruvi
         acceptedBuilder.select({ { "id", (Operation::column<"id">().to_expr()).cast(Type::text) } })
             .where(Operation::column<"request_id">().to_expr() == ruvia::db_expr::value(prior->get<"id">()).cast(Type::uuid))
             .order_by(Operation::column<"ordinal">().asc());
-        co_return co_await acceptedBuilder.get_scalars<std::string>();
+        co_return Accepted{ .ids = co_await acceptedBuilder.get_scalars<std::string>(), .created = false };
     }
 
     // 设备共享锁与编译读取同属本事务：配置写入方的排他锁会等待命令提交完成。
@@ -596,7 +604,7 @@ ruvia::task<std::vector<std::string>> CommandSubmitter::submitInTransaction(ruvi
     if (stop_.stop_requested()) {
         common::fail(service::common::kServiceUnavailableErrorCode, "Command submission cancelled", 503);
     }
-    co_return commandIds;
+    co_return Accepted{ .ids = std::move(commandIds), .created = true };
 }
 
 } // namespace service::command

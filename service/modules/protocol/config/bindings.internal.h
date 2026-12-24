@@ -1,5 +1,6 @@
 #pragma once
 
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -12,7 +13,13 @@
 
 namespace service::protocol::internal {
 
-ruvia::task<void> validateConfigChange(
+// 同一事务中由协议配置联动更新的 MQTT 地址或 IO 通道预留。
+struct BindingChanges final {
+    std::vector<std::string> devices;
+    std::optional<std::string> ioNodes;
+};
+
+ruvia::task<BindingChanges> validateConfigChange(
     middleware::RequestContext& c,
     ruvia::db_transaction& transaction,
     std::string_view id,

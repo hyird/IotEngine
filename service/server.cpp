@@ -27,7 +27,6 @@
 
 #include "service/assembly/component_lifecycle.h"
 #include "service/assembly/workers.h"
-#include "service/common/database/advisory_lock.h"
 #include "service/common/http/http.h"
 #include "service/common/messaging/redis_scope.h"
 #include "service/common/types/uuid.h"
@@ -80,7 +79,7 @@ struct DatabaseMigrationReport final {
     bool storagePolicyChanged{};
 };
 
-// 旧版已从 PG 确认的事件、审计和回执可能只剩 Redis 副本。持有进程锁时只读检查，
+// 旧版已从 PG 确认的事件、审计和回执可能只剩 Redis 副本。停服升级时只读检查，
 // 不能清空旧库或把尚未投递的消息当成已经完成。新装和已升级的库不需要这个连接。
 ruvia::task<void> checkUpgradeQueues(ruvia::event_loop_ref loop, const ruvia::redis_config& config) {
     ruvia::redis_client client(loop, config);
@@ -126,11 +125,6 @@ ruvia::task<DatabaseMigrationReport> prepareDatabaseOnLoop(
     try {
         co_await client.connect();
         const auto database = client.executor();
-        // 迁移和管理员初始化也不能改动运行中的库。准备连接关闭后，运行期由 LISTEN 会话持锁。
-        const auto lock = co_await database.query("SELECT pg_try_advisory_lock($1::bigint) AS acquired", service::message::lock::kServiceInstance);
-        if (!lock.front().at("acquired").as<bool>().value()) {
-            throw std::runtime_error("another IotEngine instance is already running on this database");
-        }
         // 0001 安装这张表，0008 在三项本地化迁移的最后删除它。失败重试仍须检查。
         const auto legacy = co_await database.query("SELECT to_regclass('public.gb28181_owner_fence') IS NOT NULL AS upgrading");
         if (legacy.front().at("upgrading").as<bool>().value()) {
@@ -389,9 +383,7 @@ int main(int argc, char* argv[]) {
         service::common::UuidV7State processUuid;
         components->instanceId = service::infra::nextUuidV7(processUuid);
         components->workers = service::assembly::createWorkers(
-            process,
             budget,
-            components->instanceId,
             edge,
             vpn,
             components->gb28181,

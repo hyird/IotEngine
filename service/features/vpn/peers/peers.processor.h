@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -17,8 +18,7 @@ namespace service::vpn {
 // Edge peers demanded by live desktop sessions, and when that demand may shrink.
 struct DesktopDemand final {
     std::unordered_set<std::string> edgePeers;
-    // Next session expiry or idle-peer reclaim, in Redis-clock milliseconds.
-    std::optional<std::int64_t> nextExpiryMs;
+    std::optional<std::chrono::steady_clock::time_point> nextExpiry;
 };
 
 namespace peers {

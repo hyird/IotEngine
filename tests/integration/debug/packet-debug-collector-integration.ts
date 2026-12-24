@@ -12,16 +12,17 @@ const db = new Bun.SQL(databaseUrl),
 const admin = ADMIN_USER_ID;
 const uuid = () => crypto.randomUUID();
 const token = await issueAccessToken(db, admin, { username: 'debug-test' });
-async function toggle(scope: string, id: string, enabled: boolean) {
-    const plural = scope === 'device' ? 'devices' : scope === 'link' ? 'links' : scope;
-    const response = await fetch(`${apiBase}/v1/${plural}/${id}/debug`, {
-        method: 'PUT',
+async function request(method: string, path: string, body?: unknown) {
+    const response = await fetch(apiBase + path, {
+        method,
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ enabled }),
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(15000),
     });
-    const body = await response.text();
-    assert.equal(response.status, 200, body);
+    assert.equal(response.status, 200, await response.text());
 }
+const toggle = (scope: 'device' | 'link', id: string, enabled: boolean) =>
+    request('PUT', `/v1/${scope}s/${id}/debug`, { enabled });
 async function snapshot(path: string, eventName?: string) {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 15000);
@@ -365,7 +366,7 @@ try {
 } finally {
     server.stop(true);
     await db`UPDATE device SET deleted_at=NOW() WHERE id IN (${device1},${device2})`;
-    await db`UPDATE link SET status='disabled',deleted_at=NOW() WHERE id=${link}`;
+    await request('DELETE', `/v1/links/${link}`);
     await db.close();
     redis.close();
 }

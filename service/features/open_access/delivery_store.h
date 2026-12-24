@@ -24,6 +24,7 @@ struct Attempt final {
     DeliveryResponse response;
     std::int64_t completedAtMs{};
     std::string logId;
+    std::size_t slot{};
 
     std::size_t bytes() const noexcept {
         return event->body.size() + target.headers.size() + target.url.size() + target.secret.size() +
@@ -43,8 +44,17 @@ struct Batch final {
     std::optional<std::chrono::milliseconds> delay;
 };
 
-// 停机时不再订阅和读取新事件，只结算已完成的请求。
-ruvia::task<Batch> advance(ruvia::web_worker_context& context, const std::list<Attempt>& active, std::list<Attempt>& completed, common::LiveSubscription* subscription);
+// 选批时只需在途标识和剩余名额，不借用发送方的请求或互斥量。
+struct Capacity final {
+    int initial{ kInitialLimit };
+    int retries{ kRetryLimit };
+    std::size_t bytes{};
+    std::string busyDevices{ "{" };
+    std::string busyRetries{ "{" };
+};
+
+ruvia::task<Batch> advance(ruvia::web_worker_context& context, Capacity capacity, common::LiveSubscription& subscription);
+ruvia::task<std::uint64_t> persist(ruvia::web_worker_context& context, const std::list<Attempt>& completed);
 std::chrono::milliseconds retryDelay(std::int64_t attempts);
 
 } // namespace service::access::delivery

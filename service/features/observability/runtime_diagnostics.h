@@ -5,7 +5,6 @@
 #include <cstdint>
 #include <map>
 #include <mutex>
-#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -14,6 +13,16 @@
 #include "service/features/observability/observability.types.h"
 
 namespace service::observability {
+
+// 队列只有一份读数，按实际采样的 Worker 输出。下一次采样整体替换，不累加各 Worker 的旧值。
+struct OutboxSample final {
+    std::string worker;
+    std::int64_t pending{};
+    std::int64_t deadLettered{};
+    std::int64_t oldestAtMs{};
+    std::int64_t retentionDays{};
+    std::map<std::string, AlertStatus, std::less<>> alerts;
+};
 
 class RuntimeDiagnostics final {
   public:
@@ -33,18 +42,15 @@ class RuntimeDiagnostics final {
 
     void setGauge(std::string_view name, std::int64_t value);
 
-    void setOutbox(std::int64_t pending, std::int64_t deadLettered, std::int64_t oldestAtMs);
-
     bool setAlertState(std::string name, bool active, std::string detail = {});
 
-    [[nodiscard]] message::worker_metrics::WorkerHealth health() const;
+    [[nodiscard]] message::worker_metrics::WorkerHealth health(const OutboxSample* sample = nullptr) const;
 
-    [[nodiscard]] static std::string prometheus(std::span<const RuntimeDiagnostics> workers);
+    [[nodiscard]] static std::string prometheus(std::span<const RuntimeDiagnostics> workers, const OutboxSample* sample = nullptr);
 
   private:
     std::string workerIndex_;
     std::chrono::steady_clock::time_point expires_{};
-    std::optional<std::int64_t> oldestOutboxAtMs_;
 
     [[nodiscard]] bool areAllComponentsReadyLocked() const;
 
