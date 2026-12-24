@@ -22,7 +22,6 @@
 #include <ruvia/model_scalars.h>
 #include <ruvia/operation_options.h>
 #include <ruvia/redis_executor.h>
-#include <ruvia/redis_repository.h>
 #include <ruvia/stop_token.h>
 #include <ruvia/timeout_duration.h>
 #include <ruvia/web_worker.h>
@@ -30,7 +29,6 @@
 #include "service/common/edge/snapshot.port.h"
 #include "service/common/live/live.message.h"
 #include "service/common/messaging/envelope.h"
-#include "service/common/observability/observability.message.h"
 #include "service/common/packet_log/packet_log.message.h"
 #include "service/common/types/uuid.h"
 #include "service/common/vpn/vpn.message.h"
@@ -39,7 +37,6 @@
 #include "service/features/alert/alert.processor.h"
 #include "service/features/live/live.processor.h"
 #include "service/features/messaging/messaging.config.h"
-#include "service/features/messaging/messaging.entity.h"
 #include "service/features/messaging/outbox/outbox.entity.h"
 #include "service/features/observability/runtime_diagnostics.h"
 #include "service/features/open_access/access_control.h"
@@ -230,54 +227,15 @@ ruvia::task<void> OutboxProcessor::refresh(ruvia::web_worker_context& context, c
 
 ruvia::task<void> OutboxProcessor::collectMetrics(ruvia::web_worker_context& context) {
     const auto metricsBuilder = outboxMetricsQuery(ruvia::db(context));
-    const auto rows = co_await metricsBuilder.get_many<persistence::OutboxMetrics>();
-    {
-        const auto& metrics = rows.front();
-        const auto pending = metrics.get<"pending">();
-        const auto deadLettered = metrics.get<"dead_lettered">();
-        oldestOutboxAtMs_ = metrics.get<"oldest_at_ms">();
-        const auto oldestAge = oldestOutboxAtMs_ == 0 ? 0 : (std::max)(std::int64_t{ 0 }, service::message::utcNowMilliseconds() - oldestOutboxAtMs_);
-        observability_.setGauge("iot_engine_outbox_pending", pending);
-        observability_.setGauge("iot_engine_outbox_oldest_age_ms", oldestAge);
-        observability_.setGauge("iot_engine_outbox_dead_lettered", deadLettered);
-        updateAlert("outbox_pending", pending, policy_.pendingAlertThreshold);
-        updateAgeAlert();
-        updateAlert("outbox_dead_lettered", deadLettered, policy_.deadLetterAlertThreshold);
-    }
-    observability_.setGauge("iot_engine_outbox_retention_days", policy_.retentionDays);
-
-    co_await publishDiagnostics(context);
-}
-
-// No aggregate business query on the health lease. Unchanged diagnostics
-// only extend the existing record; a real change or Redis recovery writes it.
-ruvia::task<void> OutboxProcessor::publishDiagnostics(ruvia::web_worker_context& context) {
-    const auto& identity = context.worker_state<std::optional<service::common::WorkerIdentity>>().value();
-    const auto id = service::message::worker_metrics::snapshotId(identity.index, identity.instanceId);
-    auto snapshots = ruvia::redis(context).repository<WorkerSnapshotEntity>();
-    const auto revision = observability_.revision();
-    if (snapshotRevision_ == revision && snapshotOldestAtMs_ == oldestOutboxAtMs_ &&
-        co_await snapshots.expire_by_id(id, std::chrono::duration_cast<std::chrono::seconds>(service::message::worker_metrics::kSnapshotTtl))) {
-        co_return;
-    }
-    WorkerSnapshotEntity snapshot;
-    snapshot.set<"id">(id);
-    snapshot.set<"metrics">(observability_.prometheus());
-    snapshot.set<"ready">(observability_.areComponentsReady());
-    snapshot.set<"health">(observability_.healthJson());
-    snapshot.set<"outbox_oldest_at_ms">(oldestOutboxAtMs_);
-    const ruvia::redis_write_options expiration{ .ttl_ = service::message::worker_metrics::kSnapshotTtl };
-    (void)co_await snapshots.upsert(snapshot, expiration);
-    snapshotRevision_ = revision;
-    snapshotOldestAtMs_ = oldestOutboxAtMs_;
-}
-
-ruvia::task<void> OutboxProcessor::retireDiagnostics(ruvia::web_worker_context& context) {
-    const auto& identity = context.worker_state<std::optional<service::common::WorkerIdentity>>().value();
-    const auto id = service::message::worker_metrics::snapshotId(identity.index, identity.instanceId);
-    auto snapshots = ruvia::redis(context).repository<WorkerSnapshotEntity>();
-    (void)co_await snapshots.delete_by_id(id);
-    snapshotRevision_.reset();
+    const auto rows = co_await metricsBuilder.get_many<OutboxMetrics>();
+    const auto& metrics = rows.front();
+    const auto pending = metrics.get<"pending">();
+    const auto deadLettered = metrics.get<"dead_lettered">();
+    oldestOutboxAtMs_ = metrics.get<"oldest_at_ms">();
+    observability_.setOutbox(pending, deadLettered, oldestOutboxAtMs_);
+    updateAlert("outbox_pending", pending, policy_.pendingAlertThreshold);
+    updateAgeAlert();
+    updateAlert("outbox_dead_lettered", deadLettered, policy_.deadLetterAlertThreshold);
 }
 
 std::optional<std::chrono::steady_clock::time_point> OutboxProcessor::nextAgeAlert() const {

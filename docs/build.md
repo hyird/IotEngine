@@ -163,7 +163,7 @@ HTTP、设备 SSE 和开放接口共用 Live View。只有活跃订阅保留授�
 - Edge 空快照随配置版本保存。下行仍由节点持久队列保证恢复，进程内只唤醒持有连接的 Worker，过期任务按最近截止时间执行。VPN 撤销后地址保留至旧 Peer 清理成功。GB28181 控制发给原 SIP Worker，投影由一个 Worker 串行入库；重启清除旧在线标记，保留设备目录。
 
 Redis 稳态连接预算为 `WORKERS × (REDIS_POOL_SIZE_PER_WORKER + 1)`，默认每个 Worker 一条普通命令连接和一条订阅连接。阻塞池按需另建，容量为每个 Worker 一条。用部署实例的 `CONFIG GET maxclients` 核定容量。升级已有构建目录时先取消旧源码覆盖：`cmake -S . -B build -UFETCHCONTENT_SOURCE_DIR_RUVIA`，依赖必须从上述新 pin 下载。
-运维快照仅在实际指标/健康状态变化时写入，空闲期只续健康租约；租约缺失或过期仍判定 Worker 不就绪。Outbox 聚合查询不再每 5 秒执行，最老待处理事件的 age 由读取端按持久时间戳计算，告警阈值按真实截止时间触发。空闲验收须区分业务查询与基础设施健康续租命令，不能把后者报告为零 Redis 命令。
+`/internal/health/ready` 检查 PostgreSQL、Redis 和所有 Worker。各 Worker 每 5 秒更新本地心跳，未收到心跳或连续 15 秒未更新即判为不就绪。仅持有 `LISTEN` 的 Worker 运行 Outbox，监听重连期间不就绪。`/internal/metrics` 按请求读取进程内指标，存储不可用时仍能查看。Outbox 仅在启动、重连和队列变化时采样，最老待办年龄按读取时刻计算，告警按截止时间触发。
 查询直接将拥有存储的 `db_expr` 与 `db_predicate` 交给 Builder；PostgreSQL JSON 字段通过 `pg_expr::json_get()`、`pg_expr::json_get_text()` 读取。
 需要复用 SQL 节点时在目标查询上使用 `expression(query)`，不为转换表达式另建查询。
 `db_query` 组装通用语句并通过 `compile(driver, mode)` 编译；需要 `DISTINCT ON` 等方言子句时用 `pg_query`，保留参数绑定与事务边界。

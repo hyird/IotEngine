@@ -1,9 +1,5 @@
 #pragma once
 
-#include <string>
-#include <string_view>
-#include <utility>
-
 #include <ruvia/controller.h>
 #include <ruvia/crypto.h>
 #include <ruvia/http_status.h>
@@ -61,8 +57,7 @@ class OperationsController final {
 
     ruvia::task<ruvia::http_response> metrics(ruvia::context& context) {
         requireInternalAccess(context);
-        auto text = co_await OperationsService::metrics(context);
-        auto response = context.response_body(std::move(text));
+        auto response = context.response_body(OperationsService::metrics(context));
         response.header("Content-Type", "text/plain; version=0.0.4; charset=UTF-8");
         co_return response;
     }

@@ -17,6 +17,7 @@
 #include "service/common/http/http.h"
 #include "service/common/live/live.port.h"
 #include "service/common/live/session.port.h"
+#include "service/common/observability/observability.port.h"
 #include "service/common/security/secret_key.h"
 #include "service/common/telemetry/telemetry.port.h"
 #include "service/common/types/uuid.h"
@@ -41,6 +42,7 @@
 #include "service/features/ingest/ingest.processor.h"
 #include "service/features/live/session/session.processor.h"
 #include "service/features/messaging/outbox/outbox.processor.h"
+#include "service/features/observability/runtime_diagnostics.h"
 #include "service/features/open_access/access_audit.h"
 #include "service/features/open_access/access_control.h"
 #include "service/features/telemetry/frame/frame.processor.h"
@@ -56,7 +58,8 @@ WorkerLinks::WorkerLinks(std::size_t count, bool enableGb)
     : routes(std::make_shared<collector::Directory>(count)),
       snapshots(std::make_shared<collector::SnapshotStore>(count)),
       commands(std::make_shared<collector::Commands>(count)),
-      gb(std::make_shared<gb28181::Directory>(enableGb)) {}
+      gb(std::make_shared<gb28181::Directory>(enableGb)),
+      diagnostics(std::make_shared<std::vector<observability::RuntimeDiagnostics>>(count)) {}
 
 void installWorkerState(ruvia::application& app, const config::ProcessConfig& process, const edge::config::Config& edgeConfig, const WorkerLinks& links) {
     ruvia::update_worker_capabilities(app, [](ruvia::worker_capability_catalog& catalog) {
@@ -67,6 +70,17 @@ void installWorkerState(ruvia::application& app, const config::ProcessConfig& pr
     app.use_worker_state<ruvia::web_worker_ref>()
         .use_worker_state<std::optional<service::common::WorkerIdentity>>()
         .use_worker_state<std::shared_ptr<service::common::LivePort>>()
+        .use_worker_state<common::DiagnosticsPort>([workers = links.diagnostics] {
+            return common::DiagnosticsPort{
+                .count = workers->size(),
+                .health = [workers](std::size_t index) {
+                    return workers->at(index).health();
+                },
+                .metrics = [workers] {
+                    return observability::RuntimeDiagnostics::prometheus(*workers);
+                }
+            };
+        })
         .use_worker_state<std::shared_ptr<messaging::outbox::Reports>>([reports = std::make_shared<messaging::outbox::Reports>()] {
             return reports;
         })

@@ -1,8 +1,6 @@
 #pragma once
 
-#include <cstddef>
 #include <functional>
-#include <optional>
 #include <string_view>
 #include <utility>
 
@@ -15,20 +13,18 @@
 
 namespace service::messaging::outbox {
 
-// 每个 Worker 发布自己的健康快照。装配层只给一个 Worker 启用数据库监听和调度。
+// 仅在持有数据库监听会话的 Worker 上运行。
 class OutboxRuntime final : private OutboxProcessor {
   public:
+    static constexpr char kName[] = "outbox";
+
     OutboxRuntime(
         observability::RuntimeDiagnostics& observability,
-        const ruvia::db_config* database,
+        const ruvia::db_config& database,
         std::function<void(std::string_view)> onChange,
-        Policy policy = {}
+        Policy policy
     ) : OutboxProcessor(observability, policy),
-        onChange_(std::move(onChange)) {
-        if (database) {
-            database_.emplace(*database);
-        }
-    }
+        onChange_(std::move(onChange)), database_(database) {}
 
     OutboxRuntime(const OutboxRuntime&) = delete;
     OutboxRuntime& operator=(const OutboxRuntime&) = delete;
@@ -48,16 +44,12 @@ class OutboxRuntime final : private OutboxProcessor {
 
     static ruvia::task<void> watchOffline(ruvia::web_worker_context& context, Schedule& schedule, ruvia::stop_token stop);
 
-    ruvia::task<void> publishHealth(ruvia::web_worker_context& context);
-
     ruvia::task<void> maintain(ruvia::web_worker_context& context, Schedule& schedule, ruvia::stop_token stop);
 
     ruvia::task<void> dispatch(ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop);
 
-    ruvia::task<void> run(ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop);
-
     std::function<void(std::string_view)> onChange_;
-    std::optional<ruvia::db_config> database_;
+    ruvia::db_config database_;
     infra::WorkerTaskGroup<> tasks_;
 };
 

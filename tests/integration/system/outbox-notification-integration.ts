@@ -75,9 +75,7 @@ try {
             )[0].n === 0,
         'fixture outbox did not drain'
     );
-    // Statistics timers still run, but an empty queue must not cause dispatch SQL.
-    // Worker metrics are exported in five-second snapshots.
-    await Bun.sleep(5500);
+    // A local heartbeat must not dispatch or poll an empty queue.
     const idle = await checks();
     await Bun.sleep(5500);
     assert.equal(await checks(), idle, 'empty outbox is still periodically dispatched');
@@ -144,6 +142,11 @@ try {
             return remaining.n === 1;
         }, 'dispatcher did not resume expired events without another delivery');
         await until(dispatchActive, 'dispatcher did not recover after reconnect');
+        const health = await fetch(`${apiBase}/internal/health/ready`, {
+            signal: AbortSignal.timeout(5000),
+        });
+        assert.equal(health.status, 200);
+        assert.equal((await health.json()).components.outbox.state, 'ready');
     } finally {
         await Promise.all([devices.close(), targets.close()]);
         await db`DELETE FROM outbox_event WHERE aggregate_type=${expiredTopic}`;

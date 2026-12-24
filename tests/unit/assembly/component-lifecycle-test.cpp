@@ -39,7 +39,9 @@ void testLifecycleOrder() {
                       calls.emplace_back("stop-consumer");
                   } });
     runtime.start();
-    require(metrics.areComponentsReady(), "runtime did not become ready");
+    metrics.heartbeat(std::chrono::steady_clock::now());
+    const auto health = metrics.health();
+    require(health.get<"status">().view() == "ready", "runtime did not become ready");
     runtime.stop();
     const std::vector<std::string> expected{ "start-database", "start-consumer", "stop-consumer", "stop-database" };
     require(calls == expected, "runtime lifecycle order is incorrect");
@@ -114,10 +116,12 @@ void testLifecycleRollback() {
         rejected = std::string_view(error.what()) == "expected";
     }
     require(rejected && stopped, "runtime did not propagate failure and roll back started components");
-    require(!metrics.areComponentsReady(), "failed runtime reported ready");
-    const auto health = metrics.healthJson();
-    require(health.find(R"("broken":{"state":"failed","detail":"expected")") != std::string::npos, "startup failure lost its cause");
-    require(health.find(R"("waiting":{"state":"stopped")") != std::string::npos, "unstarted dependent was blamed for startup failure");
+    metrics.heartbeat(std::chrono::steady_clock::now());
+    const auto health = metrics.health();
+    require(health.get<"status">().view() == "not_ready", "failed runtime reported ready");
+    const auto& broken = health.get<"components">().at("broken");
+    require(broken.get<"state">().view() == "failed" && broken.get<"detail">().view() == "expected", "startup failure lost its cause");
+    require(health.get<"components">().at("waiting").get<"state">().view() == "stopped", "unstarted dependent was blamed for startup failure");
 }
 
 void testFailureDuringStartup() {
@@ -139,17 +143,25 @@ void testFailureDuringStartup() {
         rejected = true;
     }
     require(rejected && stopped, "failure during startup did not roll back the admitted component");
-    require(metrics.healthJson().find(R"("projector":{"state":"failed","detail":"lease lost")") != std::string::npos, "rollback replaced the first failure");
+    metrics.heartbeat(std::chrono::steady_clock::now());
+    const auto health = metrics.health();
+    const auto& projector = health.get<"components">().at("projector");
+    require(projector.get<"state">().view() == "failed" && projector.get<"detail">().view() == "lease lost", "rollback replaced the first failure");
 }
 
 void testOperationalAlerts() {
     service::observability::RuntimeDiagnostics metrics;
+    metrics.identifyWorker(0);
+    metrics.heartbeat(std::chrono::steady_clock::now());
     metrics.setComponentStatus("outbox", service::observability::ComponentState::Ready);
     require(metrics.setAlertState("outbox_dead_lettered", true, "value=1, threshold=1"), "activating an alert did not report a transition");
-    require(metrics.healthJson().find("\"status\":\"degraded\"") != std::string::npos, "active operational alert does not degrade health status");
-    require(metrics.prometheus().find("iot_engine_alert_active{alert=\"outbox_dead_lettered\"} 1") != std::string::npos, "active operational alert is missing from metrics");
+    const auto active = metrics.health();
+    require(active.get<"status">().view() == "degraded", "active operational alert does not degrade health status");
+    const auto text = service::observability::RuntimeDiagnostics::prometheus({ &metrics, 1 });
+    require(text.find("iot_engine_alert_active{worker=\"0\",alert=\"outbox_dead_lettered\"} 1") != std::string::npos, "active operational alert is missing from metrics");
     require(metrics.setAlertState("outbox_dead_lettered", false, "value=0, threshold=1"), "clearing an alert did not report a transition");
-    require(metrics.healthJson().find("\"status\":\"ready\"") != std::string::npos, "cleared operational alert did not restore health status");
+    const auto cleared = metrics.health();
+    require(cleared.get<"status">().view() == "ready" && active.get<"alerts">()->at("outbox_dead_lettered").get<"active">(), "clearing an alert failed to restore readiness or changed an earlier snapshot");
 }
 
 void testWorkerSupervision(const ruvia::web_worker_ref& worker) {
@@ -174,12 +186,17 @@ void testWorkerSupervision(const ruvia::web_worker_ref& worker) {
                             throw std::runtime_error("consumer failed");
                         }
                     });
-        require(metrics.markComponentReady("consumer") && metrics.areComponentsReady(), "healthy Worker did not become ready");
+        metrics.heartbeat(std::chrono::steady_clock::now());
+        require(metrics.markComponentReady("consumer"), "consumer failed during startup");
+        const auto ready = metrics.health();
+        require(ready.get<"status">().view() == "ready", "healthy Worker did not become ready");
         finish.request_stop();
         require(failure.wait_for(5s) == std::future_status::ready, "Worker failure was not reported");
         tasks.stop();
-        require(!metrics.markComponentReady("consumer") && !metrics.areComponentsReady(), "late startup overwrote Worker failure");
-        require(metrics.healthJson().find(throws ? "threw" : "exited") != std::string::npos, "Worker exit reason was lost");
+        require(!metrics.markComponentReady("consumer"), "late startup overwrote Worker failure");
+        const auto health = metrics.health();
+        require(health.get<"status">().view() == "not_ready", "failed Worker remained ready");
+        require(health.get<"components">().at("consumer").get<"detail">().view().find(throws ? "threw" : "exited") != std::string_view::npos, "Worker exit reason was lost");
     }
     {
         WorkerTaskGroup<2> consumers;

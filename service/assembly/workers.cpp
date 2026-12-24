@@ -1,5 +1,6 @@
 #include "service/assembly/workers.h"
 
+#include <chrono>
 #include <exception>
 #include <memory>
 #include <optional>
@@ -13,6 +14,7 @@
 #include <ruvia/task.h>
 #include <ruvia/web_worker.h>
 #include <ruvia/worker_ref.h>
+#include <ruvia/worker_timer.h>
 
 #include "service/assembly/component_lifecycle.h"
 #include "service/common/live/live.message.h"
@@ -33,6 +35,7 @@
 #include "service/features/live/hub/hub.processor.h"
 #include "service/features/live/live.runtime.h"
 #include "service/features/messaging/messaging.runtime.h"
+#include "service/features/observability/runtime_diagnostics.h"
 #include "service/features/open_access/access.runtime.h"
 #include "service/features/telemetry/latest/latest.processor.h"
 #include "service/features/telemetry_flow/fanout.processor.h"
@@ -45,6 +48,24 @@
 namespace service::assembly {
 
 namespace {
+
+// 只检测事件循环能否运行，不等待投递、清理或存储操作。
+struct WorkerHeartbeat final {
+    observability::RuntimeDiagnostics& diagnostics;
+    infra::WorkerTaskGroup<> tasks;
+
+    void start(const infra::WorkerLaunch& launch) {
+        tasks.start(launch, [this](ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop, std::size_t) -> ruvia::task<void> {
+            diagnostics.heartbeat(std::chrono::steady_clock::now());
+            ready.markReady();
+            while (co_await ruvia::sleep_for(context.worker(), observability::RuntimeDiagnostics::kHeartbeatInterval, stop) == ruvia::sleep_status::elapsed) {
+                diagnostics.heartbeat(std::chrono::steady_clock::now());
+            }
+        });
+    }
+
+    void stop() noexcept { tasks.stop(); }
+};
 
 // 运行根持有 TCP 和 SIP，会话、计时器和 SDK 回调在同一循环停止后才释放。
 struct DeviceIntake final {
@@ -96,13 +117,14 @@ struct WorkerComponents final {
 
     // Published Worker handles also outlive individual requests. All runtimes
     // below are owned by this stable object and borrow their dependencies.
-    observability::RuntimeDiagnostics diagnostics;
+    observability::RuntimeDiagnostics& diagnostics;
+    WorkerHeartbeat heartbeat{ diagnostics, {} };
     std::shared_ptr<live::LiveHub> liveHub = std::make_shared<live::LiveHub>();
     std::shared_ptr<auth::AuthSessionCache> authSessionCache = std::make_shared<auth::AuthSessionCache>();
     std::shared_ptr<vpn::VpnHubProcessor> vpnHub;
     live::LiveChangeRuntime liveChanges;
     std::optional<configuration::ConfigReconciliationRuntime> configReconciler;
-    messaging::outbox::OutboxRuntime outboxRuntime;
+    std::optional<messaging::outbox::OutboxRuntime> outboxRuntime;
     std::optional<command::CommandDispatchRuntime> commandProcessing;
     access::AccessDeliveryRuntime openDeliveries;
     telemetry::TelemetryRuntime telemetry{ diagnostics };
@@ -114,26 +136,27 @@ struct WorkerComponents final {
     ComponentLifecycle componentLifecycle{ diagnostics };
 
     WorkerComponents(const config::ProcessConfig& process, const config::WorkerBudget& budget, const std::string& instanceId, std::size_t index, const message::RedisChannelScope& channels, const edge::config::Config& edgeConfig, const vpn::config::Config& vpnConfig, const gb28181::Config& gbConfig, const WorkerLinks& links, const messaging::outbox::Policy& policy)
-        : vpnHub(std::make_shared<vpn::VpnHubProcessor>(vpnConfig.hub, instanceId, channels, vpnConfig.enabled)),
+        : diagnostics(links.diagnostics->at(index)),
+          vpnHub(std::make_shared<vpn::VpnHubProcessor>(vpnConfig.hub, instanceId, channels, vpnConfig.enabled)),
           liveChanges(liveHub),
-          outboxRuntime(diagnostics, index == 0 ? &process.database : nullptr, [this, commands = links.commands](std::string_view name) {
-              namespace topic = message::live::topic;
-              // 仅监听 Worker 触发。空主题表示重新建立 LISTEN，补读期间可能错过的变化。
-              if (name.empty() || name == topic::kDevice || name == topic::kLink || name == topic::kProtocol) {
-                  configReconciler->request();
-              }
-              if (name.empty() || name == topic::kCommand) {
-                  commands->notifyDispatch();
-              }
-              if (name.empty() || name == topic::kEdgeIo) {
-                  sessionDispatcherRuntime.requestIo();
-              }
-          },
-                        policy),
           sessionDispatcherRuntime(index == 0), firmwareCleanup(edgeConfig.firmwareDirectory), vpnHubRuntime(*vpnHub), intake{ links, gbConfig, {} } {
         if (index == 0) {
             configReconciler.emplace();
             gbProjection.emplace();
+            outboxRuntime.emplace(diagnostics, process.database, [this, commands = links.commands](std::string_view name) {
+                namespace topic = message::live::topic;
+                // 空主题表示重新建立 LISTEN，补读期间可能错过的变化。
+                if (name.empty() || name == topic::kDevice || name == topic::kLink || name == topic::kProtocol) {
+                    configReconciler->request();
+                }
+                if (name.empty() || name == topic::kCommand) {
+                    commands->notifyDispatch();
+                }
+                if (name.empty() || name == topic::kEdgeIo) {
+                    sessionDispatcherRuntime.requestIo();
+                }
+            },
+                                  policy);
         }
         // 多 Worker 时，命令认领和结果结算不和开放投递争用同一个数据库池。
         if (index == (budget.count > 1 ? 1U : 0U)) {
@@ -168,18 +191,21 @@ Workers createWorkers(
 
 void registerWorkerLifecycle(WorkerComponents& components, ruvia::web_worker_ref worker) {
     auto& lifecycle = components.componentLifecycle;
+    lifecycle.addRuntime("heartbeat", components.heartbeat, worker, {});
     lifecycle.addRuntime("live-queries", components.liveChanges, worker, {});
-    lifecycle.addRuntime("outbox", components.outboxRuntime, worker, { "live-queries" });
-    if (components.configReconciler) {
-        lifecycle.addRuntime("config-reconciler", *components.configReconciler, worker, { "outbox" });
+    // 其余 Worker 在监听 Worker 完整启动后才启动，无需本地投递调度器。
+    const auto* notifications = components.outboxRuntime ? messaging::outbox::OutboxRuntime::kName : "live-queries";
+    if (components.outboxRuntime) {
+        lifecycle.addRuntime(notifications, *components.outboxRuntime, worker, { "live-queries" });
+        lifecycle.addRuntime("config-reconciler", *components.configReconciler, worker, { notifications });
     }
     if (components.commandProcessing) {
-        lifecycle.addRuntime("command-results", *components.commandProcessing, worker, { "outbox" });
+        lifecycle.addRuntime("command-results", *components.commandProcessing, worker, { notifications });
     }
     lifecycle.addRuntime("open-access-delivery", components.openDeliveries, worker, { "live-queries" });
-    lifecycle.addRuntime("telemetry", components.telemetry, worker, { "live-queries", "outbox", "open-access-delivery" });
+    lifecycle.addRuntime("telemetry", components.telemetry, worker, { notifications, "open-access-delivery" });
     lifecycle.addRuntime("edge-dispatcher", components.sessionDispatcherRuntime, worker, { "live-queries", "telemetry" });
-    lifecycle.addRuntime("firmware-cleanup", components.firmwareCleanup, worker, { "outbox" });
+    lifecycle.addRuntime("firmware-cleanup", components.firmwareCleanup, worker, { notifications });
     lifecycle.addRuntime("vpn", components.vpnHubRuntime, worker, { "live-queries" });
     std::vector<std::string> dependencies{ "telemetry" };
     if (components.gbProjection) {

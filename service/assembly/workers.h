@@ -30,6 +30,10 @@ namespace service::gb28181 {
 class Directory;
 }
 
+namespace service::observability {
+class RuntimeDiagnostics;
+}
+
 namespace service::assembly {
 
 // 设备 TCP 和 SIP 借用 Ruvia 创建的本地循环，不另建线程或执行器。
@@ -46,6 +50,7 @@ struct WorkerLinks final {
     std::shared_ptr<collector::SnapshotStore> snapshots;
     std::shared_ptr<collector::Commands> commands;
     std::shared_ptr<gb28181::Directory> gb;
+    std::shared_ptr<std::vector<observability::RuntimeDiagnostics>> diagnostics;
 };
 
 void installWorkerState(ruvia::application& app, const config::ProcessConfig& process, const edge::config::Config& edgeConfig, const WorkerLinks& links);

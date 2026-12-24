@@ -74,8 +74,6 @@ class OutboxProcessor {
     ruvia::task<void> publish(ruvia::web_worker_context& context, Batch& batch, Acknowledgements& published, const ruvia::stop_token& stop);
     static ruvia::task<void> refresh(ruvia::web_worker_context& context, const message::live::ChangeSet& changes);
     ruvia::task<void> collectMetrics(ruvia::web_worker_context& context);
-    ruvia::task<void> publishDiagnostics(ruvia::web_worker_context& context);
-    ruvia::task<void> retireDiagnostics(ruvia::web_worker_context& context);
     [[nodiscard]] std::optional<Clock::time_point> nextAgeAlert() const;
     void updateAgeAlert();
     ruvia::task<Clock::time_point> cleanup(ruvia::web_worker_context& context);
@@ -84,8 +82,6 @@ class OutboxProcessor {
 
     observability::RuntimeDiagnostics& observability_;
     Policy policy_;
-    std::optional<std::uint64_t> snapshotRevision_;
-    std::int64_t snapshotOldestAtMs_ = 0;
     std::int64_t oldestOutboxAtMs_ = 0;
     bool ageAlertActive_ = false;
 

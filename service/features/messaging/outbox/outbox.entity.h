@@ -1,8 +1,13 @@
 #pragma once
 
+#include <cstdint>
 #include <string_view>
 
+#include <ruvia/db_entity.h>
+
 namespace service::messaging::outbox {
+
+RUVIA_DB_PROJECTION(OutboxMetrics, RUVIA_DB_COLUMN(pending, std::int64_t), RUVIA_DB_COLUMN(dead_lettered, std::int64_t), RUVIA_DB_COLUMN(oldest_at_ms, std::int64_t));
 
 // Ruvia 2.0.0 has no LISTEN primitive or notification stream. This fixed
 // session command must run on a dedicated connection, never a pooled query.

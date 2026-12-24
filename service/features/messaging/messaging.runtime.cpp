@@ -3,9 +3,11 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstddef>
 #include <exception>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -26,7 +28,6 @@ namespace service::messaging::outbox {
 namespace {
 
 constexpr auto kRetryDelay = std::chrono::milliseconds(250);
-constexpr auto kHealthInterval = std::chrono::seconds(5);
 
 // 数据库触发器通知的主题。重新监听后全部刷新一次，补上断开期间的变更。
 constexpr std::array kDatabaseTopics{
@@ -136,8 +137,19 @@ void Reports::notify(Changes changes) {
 }
 
 void OutboxRuntime::start(const infra::WorkerLaunch& launch) {
-    tasks_.start(launch, [this](ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop, std::size_t) {
-        return run(context, ready, stop);
+    tasks_.start(launch, [this](ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop, std::size_t) -> ruvia::task<void> {
+        try {
+            co_await dispatch(context, ready, stop);
+        } catch (const std::exception& error) {
+            if (!ready.signalled()) {
+                throw;
+            }
+            if (!stop.stop_requested()) {
+                // 监听会话也持有进程互斥锁，不能仅停调度而让其余 Worker 继续写入。
+                tasks_.fail(error.what());
+                ruvia::app().request_stop();
+            }
+        }
     });
 }
 
@@ -252,24 +264,14 @@ ruvia::task<void> OutboxRuntime::watchOffline(ruvia::web_worker_context& context
     }
 }
 
-ruvia::task<void> OutboxRuntime::publishHealth(ruvia::web_worker_context& context) {
-    try {
-        co_await publishDiagnostics(context);
-    } catch (const std::exception& error) {
-        LOG_ERROR << "worker health snapshot: " << error.what();
-    }
-}
-
 ruvia::task<void> OutboxRuntime::maintain(ruvia::web_worker_context& context, Schedule& schedule, ruvia::stop_token stop) {
-    auto diagnostics = Clock::now();
-    auto outboxCleanup = policy_.retentionDays > 0 ? diagnostics : Clock::time_point::max();
-    auto earliestSample = diagnostics;
+    auto earliestSample = Clock::now();
+    auto outboxCleanup = policy_.retentionDays > 0 ? earliestSample : Clock::time_point::max();
     while (!stop.stop_requested()) {
         if (schedule.dirty && Clock::now() >= earliestSample) {
             schedule.dirty = false;
             try {
                 co_await collectMetrics(context);
-                diagnostics = Clock::now() + kHealthInterval;
                 earliestSample = Clock::now() + std::chrono::milliseconds(250);
             } catch (const std::exception& error) {
                 schedule.dirty = true;
@@ -287,22 +289,16 @@ ruvia::task<void> OutboxRuntime::maintain(ruvia::web_worker_context& context, Sc
                 outboxCleanup = Clock::now() + std::chrono::seconds(1);
             }
         }
-        if (const auto age = nextAgeAlert(); age && Clock::now() >= *age) {
-            updateAgeAlert();
-            diagnostics = Clock::now();
-        }
-        if (Clock::now() >= diagnostics) {
-            co_await publishHealth(context);
-            diagnostics = Clock::now() + kHealthInterval;
-        }
-        auto deadline = (std::min)(diagnostics, outboxCleanup);
-        if (schedule.dirty) {
-            deadline = (std::min)(deadline, earliestSample);
-        }
+        auto deadline = schedule.dirty ? (std::min)(outboxCleanup, earliestSample) : outboxCleanup;
         if (const auto age = nextAgeAlert()) {
-            deadline = (std::min)(deadline, *age);
+            if (Clock::now() >= *age) {
+                updateAgeAlert();
+            } else {
+                deadline = (std::min)(deadline, *age);
+            }
         }
-        (void)co_await schedule.metrics.wait({ .timeout_ = ruvia::operation_deadline(deadline).timeout(), .stop_token_ = stop });
+        const auto timeout = deadline == Clock::time_point::max() ? std::nullopt : ruvia::operation_deadline(deadline).timeout();
+        (void)co_await schedule.metrics.wait({ .timeout_ = timeout, .stop_token_ = stop });
     }
 }
 
@@ -311,9 +307,10 @@ ruvia::task<void> OutboxRuntime::dispatch(ruvia::web_worker_context& context, in
     auto& reports = *context.worker_state<std::shared_ptr<Reports>>();
     // 监听组件先于所有采集任务就绪，重连不改变所属 Worker。
     reports.worker_ = worker;
+    observability_.setGauge("iot_engine_outbox_retention_days", policy_.retentionDays);
     while (!stop.stop_requested()) {
         ChangeListener listener(worker);
-        if (!co_await listener.connect(*database_, stop, ready.signalled())) {
+        if (!co_await listener.connect(database_, stop, ready.signalled())) {
             break;
         }
         // 首次投影在 LISTEN 就绪后启动。断线期间可能丢通知，重连时再读一次。
@@ -341,10 +338,17 @@ ruvia::task<void> OutboxRuntime::dispatch(ruvia::web_worker_context& context, in
             tasks.spawn(watchOffline(context, schedule, lifetime.token()));
             tasks.spawn(maintain(context, schedule, lifetime.token()));
             reports.schedule_ = &schedule;
-            ready.markReady();
+            if (ready.signalled()) {
+                (void)observability_.markComponentReady(kName);
+            } else {
+                ready.markReady();
+            }
             co_await listener.listenForChanges(lifetime.token(), [this, &schedule](std::string_view payload) {
                 receive(schedule, payload);
             });
+            if (!stop.stop_requested()) {
+                observability_.setComponentStatus(kName, observability::ComponentState::Starting, "reconnecting");
+            }
         } catch (...) {
             failure = std::current_exception();
         }
@@ -355,39 +359,6 @@ ruvia::task<void> OutboxRuntime::dispatch(ruvia::web_worker_context& context, in
         if (failure) {
             std::rethrow_exception(failure);
         }
-        if (!stop.stop_requested()) {
-            co_await publishHealth(context);
-        }
-    }
-}
-
-ruvia::task<void> OutboxRuntime::run(ruvia::web_worker_context& context, infra::StartupSignal& ready, ruvia::stop_token stop) {
-    if (database_) {
-        try {
-            co_await dispatch(context, ready, stop);
-        } catch (const std::exception& error) {
-            if (!ready.signalled()) {
-                throw;
-            }
-            if (!stop.stop_requested()) {
-                // 监听会话也持有进程互斥锁，不能只停调度而让其余 Worker 继续写入。
-                tasks_.fail(error.what());
-                ruvia::app().request_stop();
-            }
-        }
-    } else {
-        ready.markReady();
-        while (!stop.stop_requested()) {
-            co_await publishHealth(context);
-            if (co_await ruvia::sleep_for(context.worker(), kHealthInterval, stop) != ruvia::sleep_status::elapsed) {
-                break;
-            }
-        }
-    }
-    try {
-        co_await retireDiagnostics(context);
-    } catch (const std::exception& error) {
-        LOG_WARN << "worker health snapshot retirement: " << error.what();
     }
 }
 

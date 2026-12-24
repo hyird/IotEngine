@@ -20,6 +20,7 @@
 #include "service/common/http/http.h"
 #include "service/common/live/live.message.h"
 #include "service/common/observability/observability.message.h"
+#include "service/common/observability/observability.port.h"
 #include "service/config/process.h"
 #include "service/features/live/hub/hub.processor.h"
 #include "service/features/observability/runtime_diagnostics.h"
@@ -223,14 +224,29 @@ void requireRolePermissionValidation() {
     }
 }
 
-void requireWorkerMetricSnapshotContract() {
-    const auto worker0 = service::message::worker_metrics::snapshotId(0, "test");
-    const auto worker1 = service::message::worker_metrics::snapshotId(1, "test");
-    require(worker0 != worker1, "worker snapshots share an identity");
-    require(worker0 == "test:worker:0", "snapshot omits process and worker identity");
-    require(worker0 != service::message::worker_metrics::snapshotId(0, "other"), "snapshots from different processes share an identity");
-
-    service::observability::RuntimeDiagnostics diagnostics;
+void requireWorkerDiagnostics() {
+    using namespace std::chrono_literals;
+    using service::observability::RuntimeDiagnostics;
+    std::array<RuntimeDiagnostics, 2> workers;
+    auto& diagnostics = workers[0];
+    diagnostics.identifyWorker(0);
+    workers[1].identifyWorker(1);
+    workers[1].setComponentStatus("collector", service::observability::ComponentState::Ready);
+    const auto missing = workers[1].health();
+    require(missing.get<"status">().view() == "not_ready", "missing heartbeat reported ready");
+    const auto now = std::chrono::steady_clock::now();
+    diagnostics.heartbeat(now);
+    workers[1].heartbeat(now - 16s);
+    workers[1].incrementCounter("iot_engine_telemetry_samples_total", 7);
+    const auto expired = workers[1].health();
+    const auto stale = RuntimeDiagnostics::prometheus(workers);
+    require(expired.get<"status">().view() == "not_ready" && expired.get<"components">().empty(), "stale Worker published healthy components");
+    require(stale.find("iot_engine_ready{worker=\"1\"} 0") != std::string::npos && stale.find("iot_engine_telemetry_samples_total") == std::string::npos, "stale Worker exported live telemetry");
+    workers[1].heartbeat(now);
+    workers[1].incrementCounter("iot_engine_telemetry_samples_total", 2);
+    const auto recovered = RuntimeDiagnostics::prometheus(workers);
+    require(recovered.find("iot_engine_ready{worker=\"1\"} 1") != std::string::npos && recovered.find("iot_engine_telemetry_samples_total{worker=\"1\"} 9") != std::string::npos, "recovered Worker lost its counters");
+    require(recovered.find("iot_engine_ready{worker=\"0\"} 0") != std::string::npos, "healthy sibling made an unstarted Worker ready");
     const std::string component = "collector\t\"primary\"";
     const std::string alert = "disk\\full\r";
     std::string detail = "line\r\n\t\b\f";
@@ -238,7 +254,7 @@ void requireWorkerMetricSnapshotContract() {
     detail += "可用";
     diagnostics.setComponentStatus(component, service::observability::ComponentState::Ready, detail);
     diagnostics.setAlertState(alert, true, detail);
-    const auto snapshot = ruvia::parse_json<service::message::worker_metrics::WorkerHealth>(diagnostics.healthJson());
+    const auto snapshot = ruvia::parse_json<service::message::worker_metrics::WorkerHealth>(ruvia::to_json(diagnostics.health()));
     require(snapshot && snapshot->get<"status">().view() == "degraded", "active alert did not produce valid degraded health JSON");
     const auto& entry = snapshot->get<"components">().at(component);
     require(entry.get<"state">().view() == "ready" && entry.get<"detail">().view() == detail, "worker health lost component details");
@@ -437,9 +453,25 @@ void requireTextAndProcessValidation() {
 }
 
 void requireInternalEndpointGuard() {
+    using service::observability::RuntimeDiagnostics;
+    std::array<RuntimeDiagnostics, 1> workers;
+    workers[0].identifyWorker(0);
+    workers[0].setComponentStatus("collector", service::observability::ComponentState::Ready);
+    workers[0].heartbeat(std::chrono::steady_clock::now());
     ruvia::test_app app;
     app.controllers<service::system::OperationsController>()
         .set_trusted_proxies(ruvia::trusted_proxy_config{ .cidrs_ = { "127.0.0.1" } })
+        .use_worker_state<service::common::DiagnosticsPort>([&workers] {
+            return service::common::DiagnosticsPort{
+                .count = workers.size(),
+                .health = [&workers](std::size_t index) {
+                    return workers.at(index).health();
+                },
+                .metrics = [&workers] {
+                    return RuntimeDiagnostics::prometheus(workers);
+                }
+            };
+        })
         .use_worker_state<service::common::InternalMetricsConfig>([] {
             return service::common::InternalMetricsConfig{ .token = "metrics-token-123456" };
         })
@@ -466,7 +498,10 @@ void requireInternalEndpointGuard() {
 
     const auto unavailable = app.dispatch(ruvia::test_request::get("/internal/health/ready").remote("127.0.0.1"));
     const auto health = ruvia::parse_json<service::system::OperationsReadiness>(unavailable.body());
-    require(unavailable.status().value() == 503 && health && health->get<"status">().view() == "not_ready" && health->get<"workers">().empty() && health->get<"components">().empty() && health->get<"alerts">().empty(), "missing worker snapshots must return a complete not_ready response");
+    require(unavailable.status().value() == 503 && health && health->get<"status">().view() == "not_ready", "a healthy Worker masked missing storage");
+    require(health->get<"workers">().at("0").get<"status">().view() == "ready" && health->get<"components">().at("collector").get<"state">().view() == "ready", "storage failure hid Worker diagnostics");
+    const auto metrics = app.dispatch(ruvia::test_request::get("/internal/metrics").remote("127.0.0.1"));
+    require(metrics.status().value() == 200 && metrics.body().find("iot_engine_ready{worker=\"0\"} 1") != std::string_view::npos, "metrics required a storage connection");
 }
 
 void requireJwtSessionRoundtrip() {
@@ -695,7 +730,7 @@ int main() {
         requireInjectedAuthentication();
         requireUnwiredAuthenticationFailsClosed();
         requireRolePermissionValidation();
-        requireWorkerMetricSnapshotContract();
+        requireWorkerDiagnostics();
         requireAeadEncryption();
         requireOutboundSsrfPolicy();
         requireTextAndProcessValidation();

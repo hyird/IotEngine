@@ -1,25 +1,29 @@
 #pragma once
 
-#include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <mutex>
-#include <sstream>
+#include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 
+#include "service/common/observability/observability.message.h"
 #include "service/features/observability/observability.types.h"
 
 namespace service::observability {
 
 class RuntimeDiagnostics final {
   public:
+    static constexpr auto kHeartbeatInterval = std::chrono::seconds(5);
+
     void identifyWorker(std::size_t index);
 
     [[nodiscard]] std::string_view workerIndex() const noexcept { return workerIndex_; }
 
-    [[nodiscard]] std::uint64_t revision() const;
+    void heartbeat(std::chrono::steady_clock::time_point now);
 
     void setComponentStatus(std::string name, ComponentState state, std::string detail = {});
 
@@ -29,19 +33,18 @@ class RuntimeDiagnostics final {
 
     void setGauge(std::string_view name, std::int64_t value);
 
+    void setOutbox(std::int64_t pending, std::int64_t deadLettered, std::int64_t oldestAtMs);
+
     bool setAlertState(std::string name, bool active, std::string detail = {});
 
-    [[nodiscard]] bool areComponentsReady() const;
+    [[nodiscard]] message::worker_metrics::WorkerHealth health() const;
 
-    [[nodiscard]] std::string healthJson() const;
-
-    [[nodiscard]] std::string prometheus() const;
+    [[nodiscard]] static std::string prometheus(std::span<const RuntimeDiagnostics> workers);
 
   private:
     std::string workerIndex_;
-    std::uint64_t revision_ = 0;
-
-    static std::int64_t nowMilliseconds();
+    std::chrono::steady_clock::time_point expires_{};
+    std::optional<std::int64_t> oldestOutboxAtMs_;
 
     [[nodiscard]] bool areAllComponentsReadyLocked() const;
 

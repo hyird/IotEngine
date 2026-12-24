@@ -21,6 +21,25 @@ async function verifyReady() {
     });
     assert.equal(health.status, 200, 'Single process is not ready');
     const state = await health.json();
+    const workerIds = Object.keys(state.workers);
+    assert.deepEqual(workerIds, ['0', '1']);
+    for (const index of workerIds) {
+        assert.equal(state.workers[index].components.collector.state, 'ready');
+        assert.equal(state.workers[index].components.telemetry.state, 'ready');
+    }
+    assert.equal(
+        workerIds.filter((index) => state.workers[index].components.outbox).length,
+        1,
+        'only the LISTEN owner runs the outbox dispatcher'
+    );
+    const metrics = await fetch(`${base}/internal/metrics`, { signal: AbortSignal.timeout(5000) });
+    assert.equal(metrics.status, 200);
+    const text = await metrics.text();
+    assert.equal(text.match(/^# TYPE iot_engine_ready gauge$/gm)?.length, 1);
+    assert.deepEqual(
+        [...text.matchAll(/^iot_engine_ready\{worker="(\d+)"\} 1$/gm)].map((m) => m[1]).sort(),
+        ['0', '1']
+    );
     for (const component of [
         'collector',
         'telemetry',
