@@ -82,9 +82,9 @@ SessionDirectory::Opening::~Opening() {
 }
 
 SessionDirectory::EnrollmentWatch::EnrollmentWatch(SessionDirectory& directory, const std::string& nodeId) : directory_(directory) {
+    auto signal = std::make_shared<ruvia::stop_source>();
     const std::lock_guard lock(directory_.mutex_);
-    // 覆盖写入 Hello 与登记之间已经完成的审批。
-    entry_ = directory_.enrollments_.emplace(nodeId, true);
+    entry_ = directory_.enrollments_.emplace(nodeId, std::move(signal));
 }
 
 SessionDirectory::EnrollmentWatch::~EnrollmentWatch() {
@@ -92,16 +92,18 @@ SessionDirectory::EnrollmentWatch::~EnrollmentWatch() {
     directory_.enrollments_.erase(entry_);
 }
 
-bool SessionDirectory::EnrollmentWatch::changed() {
-    const std::lock_guard lock(directory_.mutex_);
-    return std::exchange(entry_->second, false);
-}
-
 void SessionDirectory::enrollmentChanged(std::string_view nodeId) {
-    const std::lock_guard lock(mutex_);
-    auto [first, last] = enrollments_.equal_range(nodeId);
-    for (; first != last; ++first) {
-        first->second = true;
+    std::vector<std::shared_ptr<ruvia::stop_source>> signals;
+    {
+        const std::lock_guard lock(mutex_);
+        auto [first, last] = enrollments_.equal_range(nodeId);
+        for (; first != last; ++first) {
+            signals.push_back(first->second);
+        }
+    }
+    // 取消回调可以同步执行，不能持有目录锁，也不能再按节点查找新连接。
+    for (const auto& signal : signals) {
+        signal->request_stop();
     }
 }
 

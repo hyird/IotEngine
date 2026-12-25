@@ -150,11 +150,14 @@ std::optional<GatewayProtocol::Session::OutboundFrame> GatewayProtocol::nextOutb
 }
 
 GatewayProtocol::Session GatewayProtocol::approveSession(const Session& pending, std::string nodeId, std::uint64_t epoch) {
-    return makeSession(
+    auto approved = makeSession(
         std::move(nodeId),
         std::string_view(reinterpret_cast<const char*>(pending.platformBytes.data()), pending.platformBytes.size()),
         epoch
     );
+    approved.pendingSequence = pending.inboundSequence;
+    approved.activeRevision = pending.activeRevision;
+    return approved;
 }
 
 void GatewayProtocol::bindQueuedEnvelope(Session& session, pb::Envelope& envelope) {
@@ -175,8 +178,23 @@ bool GatewayProtocol::decodePendingHeartbeat(std::string_view wire, pb::Envelope
     return protocol::decode(wire, input) && validPendingHeartbeat(input, session);
 }
 
-bool GatewayProtocol::decodeInbound(std::string_view wire, pb::Envelope& input, const Session& session) {
-    return protocol::decode(wire, input) && validInbound(input, session);
+GatewayProtocol::Inbound GatewayProtocol::decodeInbound(std::string_view wire, pb::Envelope& input, Session& session) {
+    if (!protocol::decode(wire, input)) {
+        return Inbound::Reject;
+    }
+    // HelloAck 与节点已发出的待审批心跳可能交错。仅首帧允许丢弃一次，不进入正式会话。
+    if (session.pendingSequence) {
+        const auto previous = *session.pendingSequence;
+        session.pendingSequence.reset();
+        if (input.sequence() > previous && validPendingHeartbeat(input, session)) {
+            return Inbound::IgnorePendingHeartbeat;
+        }
+    }
+    if (!validInbound(input, session)) {
+        return Inbound::Reject;
+    }
+    session.inboundSequence = input.sequence();
+    return Inbound::Accept;
 }
 
 bool GatewayProtocol::validHello(const pb::Envelope& input) {

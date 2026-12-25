@@ -3,6 +3,7 @@
 #include <exception>
 #include <optional>
 #include <stdexcept>
+#include <system_error>
 #include <utility>
 
 #include <ruvia/redis_executor.h>
@@ -70,10 +71,45 @@ void GatewayRuntime::LiveSession::abort() noexcept {
     }
 }
 
-ruvia::task<void> GatewayRuntime::sendEnrollment(ruvia::upgraded_context& c, ruvia::websocket& socket, GatewayProtocol::Session& session) {
-    auto reply = makeEnvelope(c, session);
-    GatewayProtocol::enrollmentPending(reply);
-    co_await send(socket, reply);
+ruvia::task<bool> GatewayRuntime::waitForEnrollmentChange(ruvia::upgraded_context& c, ruvia::websocket& socket, GatewayProtocol::Session& session, ruvia::stop_token changed) {
+    const ruvia::stop_group readStop({ c.stop_token(), changed });
+    pb::Envelope pending;
+    while (!changed.stop_requested()) {
+        std::optional<ruvia::websocket_message> message;
+        try {
+            message = co_await socket.read({ .stop_token_ = readStop.token() });
+        } catch (const std::system_error& error) {
+            if (error.code() != std::errc::operation_canceled || !changed.stop_requested()) {
+                throw;
+            }
+            break;
+        }
+        if (!message) {
+            co_return false;
+        }
+        if (!message->is_binary() || !GatewayProtocol::decodePendingHeartbeat(message->text(), pending, session)) {
+            co_await socket.close({ .code_ = kProtocolError, .reason_ = "invalid pending heartbeat" });
+            co_return false;
+        }
+        session.inboundSequence = pending.sequence();
+        session.activeRevision = pending.heartbeat().active_config_version();
+
+        auto heartbeat = makeEnvelope(c, session);
+        auto* heartbeatAck = heartbeat.mutable_heartbeat_ack();
+        heartbeatAck->set_platform_time_ms(service::message::utcNowMilliseconds());
+        heartbeatAck->set_nonce(pending.heartbeat().nonce());
+        try {
+            heartbeatAck->set_database_time_ms(co_await GatewayProcessor::databaseTimeMilliseconds(c));
+        } catch (const std::exception& error) {
+            LOG_ERROR << "pending edge heartbeat database time sample failed: " << error.what();
+        }
+        if (!heartbeatAck->has_database_time_ms()) {
+            co_await socket.close({ .code_ = ruvia::websocket_close_status::internal_error, .reason_ = "database time sample unavailable" });
+            co_return false;
+        }
+        co_await send(socket, heartbeat);
+    }
+    co_return !c.stop_token().stop_requested() && !c.worker_stop_token().stop_requested();
 }
 
 ruvia::task<void> GatewayRuntime::send(ruvia::websocket& socket, const pb::Envelope& envelope) {
@@ -103,69 +139,37 @@ auto GatewayRuntime::runConnection(ruvia::upgraded_context& c, ruvia::websocket&
         co_return;
     }
     auto session = GatewayProtocol::makeSession(nodeId, input.platform_id(), approved ? epoch : GatewayProcessor::newSessionEpoch());
-    auto revision = input.hello().last_applied_config_version();
+    session.activeRevision = input.hello().last_applied_config_version();
     if (!approved) {
         opening.reset();
-        SessionDirectory::EnrollmentWatch enrollment(directory, nodeId);
-        co_await sendEnrollment(c, socket, session);
-
         session.inboundSequence = input.sequence();
-        pb::Envelope pending;
-        while (auto message = co_await socket.read()) {
-            if (!message->is_binary() ||
-                !GatewayProtocol::decodePendingHeartbeat(message->text(), pending, session)) {
-                co_await socket.close({ .code_ = kProtocolError, .reason_ = "invalid pending heartbeat" });
+        auto reply = makeEnvelope(c, session);
+        GatewayProtocol::enrollmentPending(reply);
+        co_await send(socket, reply);
+
+        for (;;) {
+            // 覆盖 Hello 写回至监听建立之间的审批；之后仅在变更通知到达时复核。
+            SessionDirectory::EnrollmentWatch enrollment(directory, nodeId);
+            opening.emplace(directory, input.hello().imei(), c.worker());
+            if (!co_await opening->ready(c.stop_token())) {
                 co_return;
             }
-            session.inboundSequence = pending.sequence();
-            if (enrollment.changed()) {
-                opening.emplace(directory, input.hello().imei(), c.worker());
-                if (!co_await opening->ready(c.stop_token())) {
-                    co_return;
-                }
-                const auto refreshed = co_await GatewayProcessor::loadEnrollment(c, input.hello().imei(), epoch);
-                if (nodeId != refreshed.nodeId) {
-                    co_await socket.close({ .reason_ = "registration removed" });
-                    co_return;
-                }
-                if (refreshed.approved) {
-                    approved = true;
-                    revision = pending.heartbeat().active_config_version();
-                    break;
-                }
+            const auto refreshed = co_await GatewayProcessor::loadEnrollment(c, input.hello().imei(), epoch);
+            if (nodeId != refreshed.nodeId) {
                 opening.reset();
-            }
-
-            auto heartbeat = makeEnvelope(c, session);
-            auto* heartbeatAck = heartbeat.mutable_heartbeat_ack();
-            heartbeatAck->set_platform_time_ms(service::message::utcNowMilliseconds());
-            heartbeatAck->set_nonce(pending.heartbeat().nonce());
-            bool sampleAvailable = false;
-            try {
-                heartbeatAck->set_database_time_ms(
-                    co_await GatewayProcessor::databaseTimeMilliseconds(c)
-                );
-                sampleAvailable = true;
-            } catch (const std::exception& error) {
-                LOG_ERROR << "pending edge heartbeat database time sample failed: " << error.what();
-            }
-            if (!sampleAvailable) {
-                co_await socket.close({ .code_ = ruvia::websocket_close_status::internal_error, .reason_ = "database time sample unavailable" });
+                co_await socket.close({ .reason_ = "registration removed" });
                 co_return;
             }
-            co_await send(socket, heartbeat);
+            if (refreshed.approved) {
+                break;
+            }
+            opening.reset();
+            if (!co_await waitForEnrollmentChange(c, socket, session, enrollment.token())) {
+                co_return;
+            }
         }
-        if (!approved) {
-            co_return;
-        }
-        session = GatewayProtocol::approveSession(
-            session,
-            nodeId,
-            epoch
-        );
+        session = GatewayProtocol::approveSession(session, nodeId, epoch);
     }
-
-    session.activeRevision = revision;
     const auto identity = GatewayProcessor::connectionIdentity(c, session.nodeId, session.epoch);
     co_await GatewayProcessor::openSession(c, identity);
     auto ack = makeEnvelope(c, session);
@@ -240,11 +244,14 @@ auto GatewayRuntime::runConnection(ruvia::upgraded_context& c, ruvia::websocket&
             if (!message) {
                 break;
             }
-            if (!message->is_binary() || !GatewayProtocol::decodeInbound(message->text(), input, session)) {
+            const auto inbound = message->is_binary() ? GatewayProtocol::decodeInbound(message->text(), input, session) : GatewayProtocol::Inbound::Reject;
+            if (inbound == GatewayProtocol::Inbound::Reject) {
                 rejected = true;
                 break;
             }
-            session.inboundSequence = input.sequence();
+            if (inbound == GatewayProtocol::Inbound::IgnorePendingHeartbeat) {
+                continue;
+            }
             if (input.has_pong()) {
                 if (live->commandProbeNonce && input.pong().nonce() == live->commandProbeNonce) {
                     live->commandProbeTimer.cancel();

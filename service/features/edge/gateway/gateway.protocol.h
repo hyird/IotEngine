@@ -33,6 +33,7 @@ class GatewayProtocol final {
         std::array<std::uint8_t, 16> platformBytes{};
         std::uint64_t epoch{};
         std::uint64_t inboundSequence{};
+        std::optional<std::uint64_t> pendingSequence;
         std::uint64_t outboundSequence{};
         std::uint64_t activeRevision{};
 
@@ -75,7 +76,10 @@ class GatewayProtocol final {
     static void bindQueuedEnvelope(Session& session, pb::Envelope& envelope);
     static bool decodeHello(std::string_view wire, pb::Envelope& input);
     static bool decodePendingHeartbeat(std::string_view wire, pb::Envelope& input, const Session& session);
-    static bool decodeInbound(std::string_view wire, pb::Envelope& input, const Session& session);
+    enum class Inbound { Accept,
+                         IgnorePendingHeartbeat,
+                         Reject };
+    static Inbound decodeInbound(std::string_view wire, pb::Envelope& input, Session& session);
     static bool validHello(const pb::Envelope& input);
     static bool validPendingHeartbeat(const pb::Envelope& input, const Session& session);
     static void stampEnvelope(Session& session, pb::Envelope& envelope, std::string_view messageId, std::int64_t now);

@@ -84,7 +84,7 @@ class GatewayRuntime final {
     static ruvia::task<void> runConnection(ruvia::upgraded_context& c, ruvia::websocket& socket);
 
   private:
-    static ruvia::task<void> sendEnrollment(ruvia::upgraded_context& c, ruvia::websocket& socket, GatewayProtocol::Session& session);
+    static ruvia::task<bool> waitForEnrollmentChange(ruvia::upgraded_context& c, ruvia::websocket& socket, GatewayProtocol::Session& session, ruvia::stop_token changed);
 
     static pb::Envelope makeEnvelope(ruvia::upgraded_context& c, GatewayProtocol::Session& session);
 

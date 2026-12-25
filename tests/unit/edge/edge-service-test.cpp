@@ -282,9 +282,46 @@ int main() {
             if (service::edge::gateway::GatewayProtocol::validPendingHeartbeat(input, session)) {
                 throw std::runtime_error("gateway accepted an uncorrelated pending heartbeat");
             }
-            input.Clear();
             using service::edge::gateway::GatewayProtocol;
             using Admission = GatewayProtocol::Admission;
+            {
+                using Inbound = GatewayProtocol::Inbound;
+                auto pending = session;
+                pending.inboundSequence = 7;
+                pending.activeRevision = 42;
+                auto approved = GatewayProtocol::approveSession(pending, pending.nodeId, 43);
+                service::edge::pb::Envelope decoded;
+                const auto receive = [&](auto& peer) {
+                    return GatewayProtocol::decodeInbound(GatewayProtocol::serialize(input), decoded, peer);
+                };
+                input.mutable_heartbeat()->set_nonce(10);
+                input.set_sequence(8);
+                if (receive(approved) != Inbound::IgnorePendingHeartbeat || approved.inboundSequence != 0 || approved.activeRevision != 42) {
+                    throw std::runtime_error("an in-flight pending heartbeat disturbed the approved session");
+                }
+                input.set_sequence(9);
+                if (receive(approved) != Inbound::Reject || receive(session) != Inbound::Reject) {
+                    throw std::runtime_error("gateway allowed pending traffic outside the approval boundary");
+                }
+                auto stale = GatewayProtocol::approveSession(pending, pending.nodeId, 44);
+                input.set_sequence(7);
+                if (receive(stale) != Inbound::Reject) {
+                    throw std::runtime_error("approval accepted a replayed pending heartbeat");
+                }
+                auto direct = GatewayProtocol::approveSession(pending, pending.nodeId, 45);
+                auto sender = direct;
+                GatewayProtocol::stampEnvelope(sender, input, "00000000-0000-7000-8000-000000000003", 1000);
+                if (receive(direct) != Inbound::Accept || receive(direct) != Inbound::Reject) {
+                    throw std::runtime_error("approval broke formal session sequence checks");
+                }
+                input.clear_node_id();
+                input.set_session_epoch(0);
+                input.set_sequence(10);
+                if (receive(direct) != Inbound::Reject) {
+                    throw std::runtime_error("pending heartbeat accepted after the first formal frame");
+                }
+            }
+            input.Clear();
             {
                 const std::string id(16, 'q');
                 service::edge::pb::Envelope request;

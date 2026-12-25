@@ -31,32 +31,63 @@ async function enrollmentChange() {
     probes.push(obsolete);
     await obsolete.expectOpen(obsolete.pending, 'waiting for original enrollment', 4000);
     await obsolete.heartbeat(10n);
+    await db.begin(async (tx) => {
+        await tx`LOCK TABLE edge_node IN ACCESS EXCLUSIVE MODE`;
+        await obsolete.heartbeat(12n);
+    });
     const probe = connectProbe(identity, true);
     probes.push(probe);
     await probe.expectOpen(probe.pending, 'waiting for pending enrollment', 4000);
-    await probe.heartbeat(11n);
-    await db.begin(async (tx) => {
-        await tx`LOCK TABLE edge_node IN ACCESS EXCLUSIVE MODE`;
-        await probe.heartbeat(12n);
-    });
+    await probe.expectOpen(
+        probe.thirdPing,
+        'pending connection did not survive native probes',
+        9000
+    );
     assert.equal(probe.acknowledged, false);
-    const response = await fetch(`${apiBase}/v1/edge-nodes/${identity.node}/enrollment`, {
+    assert.equal(await redis.send('GET', [probe.sessionKey]), null, 'pending node claimed a lease');
+    const authorization = `Bearer ${await issueAccessToken(db)}`;
+    const url = `${apiBase}/v1/edge-nodes/${identity.node}`;
+    const response = await fetch(`${url}/enrollment`, {
         method: 'PUT',
         headers: {
-            Authorization: `Bearer ${await issueAccessToken(db)}`,
+            Authorization: authorization,
             'Content-Type': 'application/json',
         },
         body: JSON.stringify({ status: 'approved' }),
         signal: AbortSignal.timeout(5000),
     });
     assert.equal((await response.json()).code, 0);
-    obsolete.send(24, field(26, 13n));
+    // Neither peer sends an application frame to trigger the approval.
+    await probe.expectOpen(probe.helloAck, 'approval did not reach the pending connection', 4000);
+    await lease(probe);
+    const detail = await fetch(url, {
+        headers: { Authorization: authorization },
+        signal: AbortSignal.timeout(5000),
+    });
+    assert.equal((await detail.json()).data.status.online, true, 'online waited for a heartbeat');
     await within(obsolete.closed, 4000, 'superseded Hello waited for approval indefinitely');
     assert.ifError(obsolete.failure);
     assert.equal(obsolete.acknowledged, false, 'approval revived the old Hello');
-    probe.send(24, field(26, 13n));
-    await probe.expectOpen(probe.helloAck, 'approval did not reach the pending connection', 4000);
     await probe.heartbeat(14n);
+}
+
+async function removeEnrollment() {
+    const identity = await seed();
+    await db`UPDATE edge_node SET enrollment_status='pending' WHERE id=${identity.node}`;
+    const probe = connectProbe(identity, true);
+    probes.push(probe);
+    await probe.expectOpen(probe.pending, 'waiting for enrollment before removal', 4000);
+    const response = await fetch(`${apiBase}/v1/edge-nodes/${identity.node}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${await issueAccessToken(db)}` },
+        signal: AbortSignal.timeout(5000),
+    });
+    assert.equal((await response.json()).code, 0);
+    const close = await within(probe.closed, 4000, 'removed registration stayed connected');
+    assert.ifError(probe.failure);
+    assert.equal(close.reason, 'registration removed');
+    assert.equal(probe.acknowledged, false);
+    assert.equal(await redis.send('GET', [probe.sessionKey]), null);
 }
 
 async function blockedTaskClaim() {
@@ -304,6 +335,7 @@ async function verifySilentPeer(probe: Probe) {
 
 try {
     await enrollmentChange();
+    await removeEnrollment();
     await vpnExpiry();
     for (const version of [2, 5]) {
         const probe = connectProbe(await seed(), true, version);

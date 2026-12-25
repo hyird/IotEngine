@@ -19,6 +19,7 @@
 #include <vector>
 
 #include <ruvia/redis_executor.h>
+#include <ruvia/stop_token.h>
 #include <ruvia/task.h>
 #include <ruvia/worker_ref.h>
 
@@ -56,6 +57,8 @@ class SessionDispatcher;
 
 // 目录只路由提示，不持有连接或任务。真实下行内容及授权仍由节点队列和会话租约决定。
 class SessionDirectory final {
+    using EnrollmentSignals = std::multimap<std::string, std::shared_ptr<ruvia::stop_source>, std::less<>>;
+
   public:
     void notify(SessionDispatcher& origin, std::string_view nodeId, Queue queue);
     void configurationChanged(std::string_view ids);
@@ -81,18 +84,19 @@ class SessionDirectory final {
         std::multimap<std::string, Waiter, std::less<>>::iterator entry_;
     };
 
-    // 待注册连接依协议在下一次心跳升级。只在注册窗口和审批变更后核对节点。
+    // 先登记再复核。审批变更只中断这次待审批读取，不关闭连接。
     class EnrollmentWatch final {
       public:
         EnrollmentWatch(SessionDirectory& directory, const std::string& nodeId);
         EnrollmentWatch(const EnrollmentWatch&) = delete;
         EnrollmentWatch& operator=(const EnrollmentWatch&) = delete;
         ~EnrollmentWatch();
-        [[nodiscard]] bool changed();
+
+        [[nodiscard]] ruvia::stop_token token() const { return entry_->second->token(); }
 
       private:
         SessionDirectory& directory_;
-        std::multimap<std::string, bool, std::less<>>::iterator entry_;
+        EnrollmentSignals::iterator entry_;
     };
 
     // 首次加载和引用集合变化时，读事务期间新引用的失效事件不能漏掉。
@@ -145,7 +149,7 @@ class SessionDirectory final {
     std::mutex mutex_;
     std::map<std::string, Route, std::less<>> routes_;
     std::multimap<std::string, Opening::Waiter, std::less<>> openings_;
-    std::multimap<std::string, bool, std::less<>> enrollments_;
+    EnrollmentSignals enrollments_;
     Index index_;
     std::uint64_t generation_{};
     std::multiset<std::uint64_t> readers_;
