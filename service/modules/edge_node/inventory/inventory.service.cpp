@@ -5,11 +5,9 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
-#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
-#include <vector>
 
 #include <ruvia/db_executor.h>
 #include <ruvia/db_pg_repository.h>
@@ -17,6 +15,7 @@
 #include <ruvia/db_repository.h>
 
 #include "service/common/edge/edge.message.h"
+#include "service/common/edge/operations.port.h"
 #include "service/common/http/http.h"
 #include "service/common/live/live.message.h"
 #include "service/common/types/uuid.h"
@@ -294,19 +293,11 @@ ruvia::task<ruvia::model_boxed_array<EdgeNodeDto>> nodeRows(service::middleware:
     if (rows.empty()) {
         co_return nodes;
     }
-    std::vector<std::string> sessionKeys;
-    sessionKeys.reserve(rows.size());
-    std::vector<std::string_view> keyViews;
-    keyViews.reserve(rows.size());
+    const auto& edge = common::requirePort<common::EdgeNodePort>(c, "Edge operation port is not registered");
+    nodes.reserve(rows.size());
     for (const auto& row : rows) {
-        sessionKeys.push_back(service::message::edge::sessionKey(row[0].template as<std::string_view>().value_or(std::string_view{})));
-        keyViews.push_back(sessionKeys.back());
-    }
-    const auto sessions = co_await redis(c).mget(std::span<const std::string_view>(keyViews));
-    for (std::size_t index = 0; index < rows.size(); ++index) {
-        auto& node = nodes.emplace_back();
-        const bool sessionOnline = index < sessions.size() && sessions[index].has_value();
-        fillNode(node, rows[index], sessionOnline);
+        const auto id = row[0].template as<std::string_view>().value();
+        fillNode(nodes.emplace_back(), row, edge.connected(id));
     }
     co_return nodes;
 }

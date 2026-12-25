@@ -1,6 +1,7 @@
 #include "service/features/edge/projection/projection.processor.h"
 
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <utility>
 
@@ -11,6 +12,7 @@
 #include "service/common/types/uuid.h"
 #include "service/features/edge/config_snapshot/config_snapshot.processor.h"
 #include "service/features/edge/node_snapshot/node_snapshot.processor.h"
+#include "service/features/edge/session/session.processor.h"
 #include "service/features/edge/task_result/task_result.processor.h"
 #include "service/infra/logging/log.h"
 
@@ -86,9 +88,10 @@ ruvia::task<Projected> EdgeProjector::project(ruvia::upgraded_context& context, 
     switch (envelope.payload_case()) {
         // 心跳和能力整份替换节点状态，已被新会话取代的连接不得覆盖新会话的上报。
         case pb::Envelope::kHeartbeat:
-            if (co_await ownsSession(context, identity)) {
-                co_await NodeSnapshotProjection::saveHeartbeat(context, identity, envelope.heartbeat(), receivedAtMs);
+            if (!co_await session_state::refresh(ruvia::redis(context), identity.sessionKey, identity.lease)) {
+                throw std::runtime_error("edge heartbeat lost session ownership");
             }
+            co_await NodeSnapshotProjection::saveHeartbeat(context, identity, envelope.heartbeat(), receivedAtMs);
             break;
         case pb::Envelope::kCapabilityReport:
             if (co_await ownsSession(context, identity) &&

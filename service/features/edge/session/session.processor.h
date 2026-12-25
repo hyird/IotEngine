@@ -55,11 +55,12 @@ struct SessionCallbacks final {
 
 class SessionDispatcher;
 
-// 目录只路由提示，不持有连接或任务。真实下行内容及授权仍由节点队列和会话租约决定。
+// 只有已完成握手的 WebSocket 在目录中。Redis 租约约束下行归属，不能证明连接仍在。
 class SessionDirectory final {
     using EnrollmentSignals = std::multimap<std::string, std::shared_ptr<ruvia::stop_source>, std::less<>>;
 
   public:
+    [[nodiscard]] bool connected(std::string_view nodeId);
     void notify(SessionDispatcher& origin, std::string_view nodeId, Queue queue);
     void configurationChanged(std::string_view ids);
     void enrollmentChanged(std::string_view nodeId);
@@ -165,7 +166,7 @@ class SessionDispatcher final {
     // 返回 0 表示成功；遇到并发接入时不移动回调，返回需重新核实的前任 epoch。
     [[nodiscard]] std::uint64_t tryRegisterSession(const std::string& nodeId, std::uint64_t epoch, SessionCallbacks&& callbacks, std::uint64_t predecessor);
 
-    void unregisterSession(std::string_view nodeId, std::uint64_t epoch) noexcept;
+    bool unregisterSession(std::string_view nodeId, std::uint64_t epoch) noexcept;
 
     void drain();
 
@@ -189,12 +190,9 @@ namespace service::edge::session_state {
 
 ruvia::task<std::optional<std::chrono::milliseconds>> expireDueSessions(const ruvia::redis_executor& redis, const message::RedisChannelScope& scope);
 
-template <typename Redis>
-ruvia::task<bool> mutate(const Redis& redis, const service::message::RedisChannelScope& scope, const ruvia::redis_script& script, std::string_view nodeId, std::string_view lease) {
-    const auto sessionKey = service::message::edge::sessionKey(nodeId);
-    const auto channel = service::message::live::channel(scope, service::message::live::topic::kEdge);
-    const std::string_view keys[]{ sessionKey, kDeadlines, channel };
-    const std::string_view args[]{ lease, nodeId };
+inline ruvia::task<bool> mutate(ruvia::redis_executor redis, const ruvia::redis_script& script, std::string_view sessionKey, std::string_view lease) {
+    const std::string_view keys[]{ sessionKey, kDeadlines };
+    const std::string_view args[]{ lease };
     const auto reply = co_await redis.eval_script(script, keys, args);
     if (reply.kind() != ruvia::redis_value::kind_type::integer) {
         service::infra::redis::throwReplyError("edge session transition", reply);
@@ -202,23 +200,9 @@ ruvia::task<bool> mutate(const Redis& redis, const service::message::RedisChanne
     co_return reply.integer() == 1;
 }
 
-// 后建立的会话直接取代旧会话，旧会话在续约时发现。
-template <typename Redis>
-ruvia::task<void> claim(const Redis& redis, const service::message::RedisChannelScope& scope, std::string_view nodeId, std::string_view lease) {
-    static const ruvia::redis_script script{ kClaimScript };
-    (void)co_await mutate(redis, scope, script, nodeId, lease);
-}
-
-template <typename Redis>
-ruvia::task<bool> refresh(const Redis& redis, const service::message::RedisChannelScope& scope, std::string_view nodeId, std::string_view lease) {
+inline ruvia::task<bool> refresh(const ruvia::redis_executor& redis, std::string_view sessionKey, std::string_view lease) {
     static const ruvia::redis_script script{ kRefreshScript };
-    return mutate(redis, scope, script, nodeId, lease);
-}
-
-template <typename Redis>
-ruvia::task<void> release(const Redis& redis, const service::message::RedisChannelScope& scope, std::string_view nodeId, std::string_view lease) {
-    static const ruvia::redis_script script{ kReleaseScript };
-    (void)co_await mutate(redis, scope, script, nodeId, lease);
+    return mutate(redis, script, sessionKey, lease);
 }
 } // namespace service::edge::session_state
 

@@ -28,6 +28,7 @@
 #include "service/common/collector/collector.port.h"
 #include "service/common/database/expression.h"
 #include "service/common/edge/edge.message.h"
+#include "service/common/edge/operations.port.h"
 #include "service/common/http/http.h"
 #include "service/common/messaging/envelope.h"
 #include "service/common/telemetry/defaults.h"
@@ -332,8 +333,8 @@ return redis.call('HMGET',KEYS[2],'state','reason','client_count','last_activity
 )lua";
 
 template <typename Item>
-void applyEdgeRuntime(Item& item, const ruvia::redis_value& reply) {
-    if (reply.is_integer() && reply.integer() == 0) {
+void applyEdgeRuntime(Item& item, const ruvia::redis_value& reply, bool nodeConnected) {
+    if (!nodeConnected || (reply.is_integer() && reply.integer() == 0)) {
         item.template set<"connected">(false);
         item.template set<"connectionState">("disconnected");
         EdgeStatusDto status{};
@@ -451,7 +452,8 @@ ruvia::task<void> fillLatest(service::middleware::RequestContext& c, Items& item
             applyLatestElements(item, *live);
         }
         if (edgeTcp(item)) {
-            applyEdgeRuntime(item, replies[index++]);
+            const auto& edge = common::requirePort<common::EdgeNodePort>(c, "Edge operation port is not registered");
+            applyEdgeRuntime(item, replies[index++], edge.connected(item.template get<"edgeNodeId">()->view()));
         }
     }
 }

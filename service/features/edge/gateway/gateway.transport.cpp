@@ -6,11 +6,14 @@ namespace {
 #ifdef IOT_ENGINE_TESTING
 constexpr auto kProbeInterval = std::chrono::milliseconds(1200);
 constexpr auto kPongTimeout = std::chrono::milliseconds(240);
+// Allow three native probes even with the server's one-second connection scan.
+constexpr auto kHeartbeatTimeout = std::chrono::seconds(8);
 constexpr auto kConfigurationTimeout = std::chrono::milliseconds(1500);
 constexpr auto kVpnInFlightTimeout = std::chrono::milliseconds(600);
 #else
 constexpr auto kProbeInterval = std::chrono::seconds(300);
 constexpr auto kPongTimeout = std::chrono::seconds(60);
+constexpr auto kHeartbeatTimeout = std::chrono::seconds(930);
 constexpr auto kConfigurationTimeout = std::chrono::seconds(30);
 constexpr auto kVpnInFlightTimeout = std::chrono::seconds(60);
 #endif
@@ -28,8 +31,8 @@ static_assert(
 
 } // namespace
 
-std::chrono::milliseconds probeInterval() noexcept {
-    return kProbeInterval;
+std::chrono::milliseconds heartbeatTimeout() noexcept {
+    return kHeartbeatTimeout;
 }
 
 std::chrono::milliseconds configurationTimeout() noexcept {

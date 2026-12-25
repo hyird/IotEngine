@@ -227,7 +227,7 @@ ruvia::task<bool> claimIo(ruvia::upgraded_context& c, const ConnectionIdentity& 
         .and_where(deadline == ruvia::db_expr::value(command.start_before_ms()))
         .and_where(deadline > epochMilliseconds(ruvia::pg_expr::clock_timestamp()));
     try {
-        if (!(co_await claim.execute()).affected_rows()) {
+        if (!co_await NodeCommandDispatcher::claimTask(c, claim.query())) {
             co_return false;
         }
     } catch (const std::exception&) {
@@ -261,7 +261,7 @@ ruvia::task<bool> claimLegacyTask(ruvia::upgraded_context& c, const ConnectionId
         .and_where(Task::column<"status">() == "pending")
         .and_where(ruvia::pg_expr::json_get(body, "delivery").is_null())
         .and_where(ruvia::pg_expr::json_get(body, "sessionEpoch").is_null());
-    if (!(co_await claim.execute()).affected_rows()) {
+    if (!co_await NodeCommandDispatcher::claimTask(c, claim.query())) {
         co_return false;
     }
     common::changed(c, message::live::topic::kEdge, nodeId);
@@ -279,7 +279,10 @@ ruvia::task<std::optional<std::int64_t>> claimCommand(
     claimBuilder.set(Operation::column<"sent_at">().set_now())
         .where(pendingCommand(operationId, nodeId))
         .returning({ { "deadline_ms", epochMilliseconds(deadline) } });
-    co_return co_await claimBuilder.get_scalar<std::int64_t>();
+    // 与节点任务认领一样，隔离可能等待行锁的 UPDATE RETURNING。
+    const auto results = co_await db(context).pipeline().query(claimBuilder.query()).flush();
+    const auto& rows = results.front().rows();
+    co_return rows.empty() ? std::nullopt : rows.front()[0].as<std::int64_t>();
 }
 
 ruvia::task<std::optional<FirmwareSource>> loadFirmwareSource(
@@ -338,21 +341,15 @@ std::uint64_t GatewayProcessor::newSessionEpoch() {
     return value == 0 ? 1 : value;
 }
 
-GatewayProcessor::ConnectionRegistration::ConnectionRegistration(ruvia::upgraded_context& context, const ConnectionIdentity& identity)
-    : dispatcher_(context.worker_state<SessionDispatcher>()), identity_(identity) {}
-
-ruvia::task<void> GatewayProcessor::ConnectionRegistration::bind(ruvia::upgraded_context& context, SessionCallbacks callbacks) {
-    // 两次 Hello 的数据库采样、发送和注册可能以任意顺序完成。只有当前租约才能替换已登记的接收者。
+ruvia::task<void> GatewayProcessor::bindSession(ruvia::upgraded_context& context, const ConnectionIdentity& identity, SessionCallbacks callbacks) {
+    auto& dispatcher = context.worker_state<SessionDispatcher>();
     std::uint64_t predecessor{};
-    while ((predecessor = dispatcher_.tryRegisterSession(identity_.nodeId, identity_.epoch, std::move(callbacks), predecessor)) != 0) {
-        if (!co_await GatewayProcessor::renewSession(context, identity_)) {
+    while ((predecessor = dispatcher.tryRegisterSession(identity.nodeId, identity.epoch, std::move(callbacks), predecessor)) != 0) {
+        if (!co_await session_state::refresh(ruvia::redis(context), identity.sessionKey, identity.lease)) {
             throw std::runtime_error("edge session superseded during hello");
         }
     }
-}
-
-GatewayProcessor::ConnectionRegistration::~ConnectionRegistration() {
-    dispatcher_.unregisterSession(identity_.nodeId, identity_.epoch);
+    common::changed(context, message::live::topic::kEdge, identity.nodeId);
 }
 
 ConnectionIdentity GatewayProcessor::connectionIdentity(ruvia::upgraded_context& c, std::string nodeId, std::uint64_t epoch) {
@@ -362,16 +359,21 @@ ConnectionIdentity GatewayProcessor::connectionIdentity(ruvia::upgraded_context&
 }
 
 ruvia::task<void> GatewayProcessor::openSession(ruvia::upgraded_context& c, const ConnectionIdentity& identity) {
-    co_await session_state::claim(ruvia::redis(c), c.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, identity.nodeId, identity.lease);
+    static const ruvia::redis_script claim{ session_state::kClaimScript };
+    (void)co_await session_state::mutate(ruvia::redis(c), claim, identity.sessionKey, identity.lease);
     c.worker_state<common::ChangePort>().sessionOpened();
 }
 
-ruvia::task<bool> GatewayProcessor::renewSession(ruvia::upgraded_context& c, const ConnectionIdentity& identity) {
-    co_return co_await session_state::refresh(ruvia::redis(c), c.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, identity.nodeId, identity.lease);
-}
-
 ruvia::task<void> GatewayProcessor::closeSession(ruvia::upgraded_context& c, const ConnectionIdentity& identity) {
-    co_await session_state::release(ruvia::redis(c), c.worker_state<std::optional<service::common::WorkerIdentity>>().value().channels, identity.nodeId, identity.lease);
+    if (c.worker_state<SessionDispatcher>().unregisterSession(identity.nodeId, identity.epoch)) {
+        common::changed(c, message::live::topic::kEdge, identity.nodeId);
+    }
+    // 断开的 WebSocket 已取消请求上下文，清理须使用同一 Worker 自己的 Redis 执行器。
+    auto release = [key = identity.sessionKey, lease = identity.lease](ruvia::web_worker_context& worker) -> ruvia::task<void> {
+        static const ruvia::redis_script script{ session_state::kReleaseScript };
+        (void)co_await session_state::mutate(ruvia::redis(worker), script, key, lease);
+    };
+    co_await c.worker_state<ruvia::web_worker_ref>().call(std::move(release));
 }
 
 ruvia::task<projection::Projected> GatewayProcessor::acceptPayload(
@@ -558,7 +560,7 @@ ruvia::task<std::optional<QueuedEnvelope>> GatewayProcessor::takeQueuedEnvelope(
             .and_where(ruvia::pg_expr::json_text_equals(body, "configVersion", version))
             .and_where(ruvia::db_expr::subquery(peer).cast(ruvia::db_data_type::text) == ruvia::db_expr::value(version))
             .and_where((Task::column<"status">() == "pending") || ((Task::column<"status">() == "running") && (ruvia::pg_expr::json_get_text(body, "sessionEpoch") != ruvia::db_expr::value(epoch))));
-        if (!(co_await claim.execute()).affected_rows()) {
+        if (!co_await NodeCommandDispatcher::claimTask(c, claim.query())) {
             co_return result;
         }
         common::changed(c, message::live::topic::kEdge, identity.nodeId);

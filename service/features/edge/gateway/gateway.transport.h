@@ -8,7 +8,7 @@
 
 namespace service::edge::gateway::transport {
 
-std::chrono::milliseconds probeInterval() noexcept;
+std::chrono::milliseconds heartbeatTimeout() noexcept;
 std::chrono::milliseconds configurationTimeout() noexcept;
 std::chrono::milliseconds vpnInFlightTimeout() noexcept;
 

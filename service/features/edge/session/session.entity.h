@@ -14,13 +14,13 @@
 namespace service::edge::session_state {
 
 // 租约固定为 930s；新建和续约不会把已有的最近截止时间提前。
-// KEYS: session key, kDeadlines, edge topic channel. ARGV: session value, node id.
+// KEYS: session key, kDeadlines. ARGV: session value.
+// 单节点频道通知持有租约的请求；管理视图由正式连接登记和撤销通知。
 inline constexpr std::string_view kClaimScript = R"lua(
 local now=redis.call('TIME')
 redis.call('SET',KEYS[1],ARGV[1],'EX',930)
 redis.call('ZADD',KEYS[2],now[1]*1000+math.floor(now[2]/1000)+930000,KEYS[1])
 redis.call('PUBLISH',KEYS[1],'')
-redis.call('PUBLISH',KEYS[3],ARGV[2])
 return 1
 )lua";
 inline constexpr std::string_view kRefreshScript = R"lua(
@@ -35,7 +35,6 @@ if redis.call('GET',KEYS[1]) ~= ARGV[1] then return 0 end
 redis.call('DEL',KEYS[1])
 redis.call('ZREM',KEYS[2],KEYS[1])
 redis.call('PUBLISH',KEYS[1],'')
-redis.call('PUBLISH',KEYS[3],ARGV[2])
 return 1
 )lua";
 // 归属进程异常退出后，仍需补发一次离线变化。返回距最近截止的毫秒数，空集合返回 -1。

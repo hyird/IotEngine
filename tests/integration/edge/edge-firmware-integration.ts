@@ -299,41 +299,13 @@ try {
     assert(lease);
     await disconnect();
 
-    // A lost process can leave its lease until expiry, but not a Worker that
-    // can drain the queue. An HTTP timeout must revoke this request.
-    await db`UPDATE edge_node SET capability = capability ||
-        '{"modbusGateway":true,"modbusGatewayConfig":true}'::jsonb WHERE id=${node}`;
-    await db`INSERT INTO edge_node_resource(node_id,kind,resource_key,address_mode)
-        VALUES(${node},'network','lan','dhcp')`;
+    // A lost process can leave its lease until expiry. Reject before queueing
+    // instead of waiting for an HTTP timeout when there is no actual socket.
     await redis.send('SET', [sessionKey, lease, 'EX', '30']);
-    const timedOut = setLevel('silent');
-    await until(
-        async () => Number(await redis.send('LLEN', [queue])) === 1,
-        'control was not staged'
-    );
-    const staged = await redis.send('EVAL', [
-        `local s=redis.call('LINDEX',KEYS[1],0)
-         return (s:gsub('.',function(c) return string.format('%02x',string.byte(c)) end))`,
-        '1',
-        queue,
-    ]);
-    const original = decode(Buffer.from(String(staged), 'hex'));
-    assert.equal(original.get(5), epoch, 'control not bound to the original session');
-    assert(original.has(74));
-    const gateway = fetch(`${apiBase}/v1/edge-nodes/${node}/modbus-gateway`, {
-        method: 'PUT',
-        headers: { ...authorization, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ enabled: true, port: 1502, interfaceName: 'lan', unitId: 7 }),
-        signal: AbortSignal.timeout(15000),
-    });
-    await until(
-        async () => Number(await redis.send('LLEN', [queue])) === 2,
-        'Modbus settings were not staged'
-    );
-    for (const reply of await Promise.all([timedOut, gateway])) {
-        assert.equal(reply.status, 504);
-        assert.equal((await reply.json()).code, 17027);
-    }
+    const offline = await setLevel('silent');
+    assert.equal(offline.status, 409);
+    assert.equal((await offline.json()).code, 17019);
+    assert.equal(Number(await redis.send('LLEN', [queue])), 0);
     await redis.send('DEL', [sessionKey]);
 
     // Both commands must survive an offline owner without a Redis queue entry.
@@ -355,7 +327,7 @@ try {
     );
     for (const row of pending) assert.match(row.request.delivery, /^v1:/);
     assert(!JSON.stringify(pending).includes('temp_route'));
-    assert.equal(Number(await redis.send('LLEN', [queue])), 2, 'durable tasks leaked into Redis');
+    assert.equal(Number(await redis.send('LLEN', [queue])), 0, 'durable tasks leaked into Redis');
 
     // Hold the database claim long enough to replace the lease *before* the
     // socket write. This is a definite non-send, unlike a missing response.
@@ -370,6 +342,40 @@ try {
                 ).length > 0,
             'the owner did not attempt delivery'
         );
+        // This socket is real, but its task queue is blocked on the row lock.
+        // Both short controls must expire before it can write to the socket.
+        await db`UPDATE edge_node SET capability = capability ||
+            '{"modbusGateway":true,"modbusGatewayConfig":true}'::jsonb WHERE id=${node}`;
+        await db`INSERT INTO edge_node_resource(node_id,kind,resource_key,address_mode)
+            VALUES(${node},'network','lan','dhcp')`;
+        const timedOut = setLevel('silent');
+        await until(
+            async () => Number(await redis.send('LLEN', [queue])) === 1,
+            'control was not staged'
+        );
+        const staged = await redis.send('EVAL', [
+            `local s=redis.call('LINDEX',KEYS[1],0)
+             return (s:gsub('.',function(c) return string.format('%02x',string.byte(c)) end))`,
+            '1',
+            queue,
+        ]);
+        const original = decode(Buffer.from(String(staged), 'hex'));
+        assert.equal(original.get(5), epoch, 'control not bound to the original session');
+        assert(original.has(74));
+        const gateway = fetch(`${apiBase}/v1/edge-nodes/${node}/modbus-gateway`, {
+            method: 'PUT',
+            headers: { ...authorization, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ enabled: true, port: 1502, interfaceName: 'lan', unitId: 7 }),
+            signal: AbortSignal.timeout(15000),
+        });
+        await until(
+            async () => Number(await redis.send('LLEN', [queue])) === 2,
+            'Modbus settings were not staged'
+        );
+        for (const reply of await Promise.all([timedOut, gateway])) {
+            assert.equal(reply.status, 504);
+            assert.equal((await reply.json()).code, 17027);
+        }
         const owner = await redis.get(sessionKey);
         assert(owner);
         await redis.send('SET', [

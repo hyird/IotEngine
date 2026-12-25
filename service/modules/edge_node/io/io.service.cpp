@@ -18,6 +18,7 @@
 #include "service/common/database/advisory_lock.h"
 #include "service/common/database/expression.h"
 #include "service/common/edge/edge.message.h"
+#include "service/common/edge/operations.port.h"
 #include "service/common/http/http.h"
 #include "service/common/live/change.port.h"
 #include "service/common/types/uuid.h"
@@ -38,7 +39,7 @@ namespace {
 using Type = ruvia::db_data_type;
 
 template <typename Database>
-ruvia::task<IoStateDto> loadIoState(Database& database, std::string_view nodeId, const std::optional<std::string>& session, const std::optional<std::string>& storedJson) {
+ruvia::task<IoStateDto> loadIoState(Database& database, const common::EdgeNodePort& edge, std::string_view nodeId, const std::optional<std::string>& session, const std::optional<std::string>& storedJson) {
     using Node = entities::EdgeNodeEntity;
     using Binding = service::device::entities::ExternalIoBindingEntity;
     using Device = service::device::entities::DeviceEntity;
@@ -134,7 +135,8 @@ ruvia::task<IoStateDto> loadIoState(Database& database, std::string_view nodeId,
         }
     }
     IoStateDto result{};
-    result.set<"online">(session.has_value()).set<"current">(current).set<"controlSupported">(ioSupported && capability.get<"nodeIoControl">().value_or(false)).set<"channels">(std::move(rows));
+    const bool online = edge.connected(nodeId);
+    result.set<"online">(online).set<"current">(online && current).set<"controlSupported">(ioSupported && capability.get<"nodeIoControl">().value_or(false)).set<"channels">(std::move(rows));
     if (stored) {
         result.set<"observedAtMs">(stored->get<"observed_at_ms">());
     }
@@ -148,7 +150,8 @@ ruvia::task<IoStateDto> IoService::ioState(service::middleware::RequestContext& 
     co_await EdgeAccessService::requireNodeAccess(c, nodeId, "read");
     const auto io = co_await redis(c).mget(service::message::edge::sessionKey(nodeId), service::message::edge::ioStateKey(nodeId));
     auto database = db(c);
-    co_return co_await loadIoState(database, nodeId, io[0], io[1]);
+    const auto& edge = common::requirePort<common::EdgeNodePort>(c, "Edge operation port is not registered");
+    co_return co_await loadIoState(database, edge, nodeId, io[0], io[1]);
 }
 
 ruvia::task<TaskDto> IoService::controlIo(service::middleware::RequestContext& c, std::string_view node, const IoControlBody& body) {
@@ -185,7 +188,8 @@ ruvia::task<TaskDto> IoService::controlIo(service::middleware::RequestContext& c
         ruvia::db_query lock;
         lock.select(ruvia::db_expr::call("iot_lock_io_output", { sql::uuid(nodeId), sql::text(channel) }));
         (void)co_await transaction.query(lock);
-        const auto state = co_await loadIoState(transaction, nodeId, io[0], io[1]);
+        const auto& edge = common::requirePort<common::EdgeNodePort>(c, "Edge operation port is not registered");
+        const auto state = co_await loadIoState(transaction, edge, nodeId, io[0], io[1]);
         if (!state.get<"online">() || !state.get<"current">() || !state.get<"controlSupported">()) {
             service::common::fail(17004, "节点离线、状态尚未就绪或固件不支持节点 IO 控制", 409);
         }

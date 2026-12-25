@@ -3,12 +3,14 @@
 #include <chrono>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
 
 #include <ruvia/context.h>
+#include <ruvia/db_query.h>
 #include <ruvia/stop_token.h>
 #include <ruvia/task.h>
 #include <ruvia/web_worker.h>
@@ -42,11 +44,14 @@ class NodeCommandDispatcher final {
 
     [[nodiscard]] static bool admitControl(ruvia::upgraded_context& context, const ::iot::edge::v1::Envelope& envelope);
 
+    static ruvia::task<bool> claimTask(ruvia::upgraded_context& context, const ruvia::db_query& update);
+
     static ruvia::task<std::optional<gateway::QueuedEnvelope>> takeDurableTask(ruvia::upgraded_context& context, const gateway::ConnectionIdentity& identity);
 
     static ruvia::task<void> returnDurableTask(ruvia::web_worker_context& context, const gateway::ConnectionIdentity& identity, const ::iot::edge::v1::Envelope& envelope);
 };
 
-[[nodiscard]] common::EdgeNodePort nodePort();
+class SessionDirectory;
+[[nodiscard]] common::EdgeNodePort nodePort(const std::shared_ptr<SessionDirectory>& sessions);
 
 } // namespace service::edge

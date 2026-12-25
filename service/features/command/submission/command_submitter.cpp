@@ -522,7 +522,7 @@ ruvia::task<std::vector<CommandSubmitter::PrefetchedTarget>> CommandSubmitter::p
                     if (reply.is_error()) {
                         target.routeError = std::make_exception_ptr(ruvia::redis_error(ruvia::backend_error_code::command_failed, reply.error()));
                     } else {
-                        target.edgeOnline = !reply.is_null();
+                        target.edgeOnline = !reply.is_null() && edge_.connected(target.edgeNodeId);
                     }
                 }
             }

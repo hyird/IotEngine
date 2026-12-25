@@ -26,31 +26,13 @@ class GatewayProcessor final {
   public:
     static std::uint64_t newSessionEpoch();
 
-    // The driver owns this scope on the accepting Worker. This resource only
-    // registers its business delivery target; it owns no socket or running task.
-    class ConnectionRegistration final {
-      public:
-        ConnectionRegistration(ruvia::upgraded_context& context, const ConnectionIdentity& identity);
-
-        ruvia::task<void> bind(ruvia::upgraded_context& context, SessionCallbacks callbacks);
-
-        ConnectionRegistration(const ConnectionRegistration&) = delete;
-        ConnectionRegistration& operator=(const ConnectionRegistration&) = delete;
-
-        ~ConnectionRegistration();
-
-      private:
-        SessionDispatcher& dispatcher_;
-        const ConnectionIdentity& identity_;
-    };
+    static ruvia::task<void> bindSession(ruvia::upgraded_context& context, const ConnectionIdentity& identity, SessionCallbacks callbacks);
 
     static ruvia::task<Enrollment> loadEnrollment(ruvia::upgraded_context& c, std::string_view imei, std::uint64_t epoch);
 
     [[nodiscard]] static ConnectionIdentity connectionIdentity(ruvia::upgraded_context& c, std::string nodeId, std::uint64_t epoch);
 
     static ruvia::task<void> openSession(ruvia::upgraded_context& c, const ConnectionIdentity& identity);
-
-    static ruvia::task<bool> renewSession(ruvia::upgraded_context& c, const ConnectionIdentity& identity);
 
     static ruvia::task<void> closeSession(ruvia::upgraded_context& c, const ConnectionIdentity& identity);
 

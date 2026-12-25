@@ -16,6 +16,7 @@
 
 #include "service/common/collector/collector.port.h"
 #include "service/common/command/command.port.h"
+#include "service/common/edge/operations.port.h"
 #include "service/common/live/change.port.h"
 #include "service/common/types/uuid.h"
 #include "service/common/worker/identity.h"
@@ -35,6 +36,7 @@ class CommandSubmitter final {
         : database_(ruvia::db(context)),
           redis_(ruvia::redis(context)),
           collector_(context.template worker_state<common::CollectorPort>()),
+          edge_(context.template worker_state<common::EdgeNodePort>()),
           commands_(*context.template worker_state<std::shared_ptr<collector::Commands>>()),
           changes_(context.template worker_state<common::ChangePort>()),
           identity_(context.template worker_state<std::optional<common::WorkerIdentity>>()),
@@ -67,6 +69,7 @@ class CommandSubmitter final {
     ruvia::db_executor database_;
     ruvia::redis_executor redis_;
     const common::CollectorPort& collector_;
+    const common::EdgeNodePort& edge_;
     collector::Commands& commands_;
     const common::ChangePort& changes_;
     const std::optional<common::WorkerIdentity>& identity_;

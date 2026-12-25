@@ -185,7 +185,7 @@ ruvia::task<void> NodeCommandDispatcher::executeOperation(ruvia::context& contex
         }
         const auto session = session_state::parse(window->session);
         const auto current = co_await ruvia::redis(context).get(message::edge::sessionKey(nodeId));
-        if (!session || !current || *current != window->session) {
+        if (!session || !current || *current != window->session || !context.worker_state<std::shared_ptr<SessionDirectory>>()->connected(nodeId)) {
             common::fail(17019, "节点已断开或重新连接", 409);
         }
         if (window->deadline.expired() || window->stop.stop_requested()) {
@@ -214,6 +214,12 @@ bool NodeCommandDispatcher::admitControl(ruvia::upgraded_context& context, const
     std::lock_guard lock(admissions.mutex_);
     auto entry = admissions.pending_.extract(*id);
     return !entry.empty() && entry.mapped().epoch == envelope.session_epoch() && !entry.mapped().deadline.expired() && !entry.mapped().stop.stop_requested();
+}
+
+ruvia::task<bool> NodeCommandDispatcher::claimTask(ruvia::upgraded_context& context, const ruvia::db_query& update) {
+    // 显式管线独占一个池槽。认领等待行锁时，心跳与离线视图不能排在同一连接后面。
+    const auto results = co_await ruvia::db(context).pipeline().execute(update).flush();
+    co_return results.front().exec().affected_rows() != 0;
 }
 
 ruvia::task<std::optional<gateway::QueuedEnvelope>> NodeCommandDispatcher::takeDurableTask(ruvia::upgraded_context& context, const gateway::ConnectionIdentity& identity) {
@@ -249,7 +255,7 @@ ruvia::task<std::optional<gateway::QueuedEnvelope>> NodeCommandDispatcher::takeD
         .and_where(Task::column<"node_id">() == nodeId)
         .and_where(Task::column<"status">() == "pending")
         .and_where(delivery == ruvia::db_expr::value(task->get<"delivery">()));
-    if ((co_await claim.execute()).affected_rows()) {
+    if (co_await claimTask(context, claim.query())) {
         item.deliver = true;
         common::changed(context, message::live::topic::kEdge, nodeId);
     }
@@ -288,8 +294,11 @@ ruvia::task<void> NodeCommandDispatcher::returnDurableTask(ruvia::web_worker_con
     );
 }
 
-common::EdgeNodePort nodePort() {
+common::EdgeNodePort nodePort(const std::shared_ptr<SessionDirectory>& sessions) {
     return common::EdgeNodePort{
+        .connected = [sessions](std::string_view nodeId) {
+            return sessions->connected(nodeId);
+        },
         .executeNodeOperation = &NodeCommandDispatcher::executeOperation,
         .stageTask = &stageTask,
         .notifyTask = [](ruvia::context& context, std::string_view nodeId) {

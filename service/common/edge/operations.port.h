@@ -48,12 +48,13 @@ struct EdgeTask final {
 };
 
 struct EdgeNodePort final {
+    std::function<bool(std::string_view)> connected;
     ruvia::task<void> (*executeNodeOperation)(ruvia::context&, message::edge::NodeOperation, std::string_view, std::string_view, EdgeControlWindow*){};
     ruvia::task<void> (*stageTask)(ruvia::context&, ruvia::db_transaction&, EdgeTask){};
     void (*notifyTask)(ruvia::context&, std::string_view){};
 
     [[nodiscard]] explicit operator bool() const noexcept {
-        return executeNodeOperation && stageTask && notifyTask;
+        return connected && executeNodeOperation && stageTask && notifyTask;
     }
 };
 

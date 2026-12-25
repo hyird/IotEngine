@@ -588,27 +588,17 @@ try {
     });
     console.log('PASS default network HTTP read');
 
+    const deviceA = async () =>
+        check(await request('GET', '/v1/vpn/desktop/devices')).find(
+            (d: DesktopDevice) => d.id === edgeA
+        );
     assert.equal(initialDevices.find((d: DesktopDevice) => d.id === edgeA).online, false);
-    await db`UPDATE edge_node SET last_seen_at=NOW() - INTERVAL '1 day' WHERE id=${edgeA}`;
-    await presence.set(`iot:edge:session:${edgeA}`, 'disposable-session');
-    assert.equal(
-        check(await request('GET', '/v1/vpn/desktop/devices')).find(
-            (d: DesktopDevice) => d.id === edgeA
-        ).online,
-        true
-    );
     await db`UPDATE edge_node SET last_seen_at=NOW() WHERE id=${edgeA}`;
-    await presence.del(`iot:edge:session:${edgeA}`);
-    assert.equal(
-        check(await request('GET', '/v1/vpn/desktop/devices')).find(
-            (d: DesktopDevice) => d.id === edgeA
-        ).online,
-        false
-    );
-    console.log(
-        'PASS desktop online follows live Edge session, independent of stale or fresh telemetry timestamp'
-    );
+    await presence.set(`iot:edge:session:${edgeA}`, `1|0|${randomUUID()}`);
+    assert.equal((await deviceA()).online, false, 'a stale lease revived a disconnected node');
     const edge = await connectEdge();
+    await db`UPDATE edge_node SET last_seen_at=NOW() - INTERVAL '1 day' WHERE id=${edgeA}`;
+    assert.equal((await deviceA()).online, true, 'desktop ignored the live connection');
     assert.equal(
         (await db`SELECT vpn_desktop_user_authorized(${user}::uuid) AS allowed`)[0].allowed,
         true
@@ -715,8 +705,11 @@ try {
         remapped.version + 1n,
         'successful config survives a repeat report'
     );
+    await db`UPDATE edge_node SET last_seen_at=NOW() WHERE id=${edgeA}`;
     edge.close();
+    await waitForVpn(async () => !(await deviceA()).online, 'desktop retained the closed socket');
     const reconnected = await connectEdge();
+    assert.equal((await deviceA()).online, true, 'desktop missed the replacement socket');
     reconnected.report('192.168.1.1');
     await waitForConfig(() => reconnected.configurations.length > 0);
     await requestedState(true);
@@ -727,10 +720,6 @@ try {
 
     const lanCidr = '172.31.10.0/24';
     const overlays = ['100.96.0.1/32', '100.96.0.20/32'];
-    const deviceA = async () =>
-        check(await request('GET', '/v1/vpn/desktop/devices')).find(
-            (d: DesktopDevice) => d.id === edgeA
-        );
     const routesA = async () =>
         db`SELECT id,lan_interface,target_cidr,virtual_cidr,enabled,status,last_error
            FROM vpn_route WHERE edge_peer_id=${edgeA} ORDER BY lan_interface`;

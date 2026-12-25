@@ -56,7 +56,7 @@ void GatewayRuntime::LiveSession::stop() noexcept {
     scope.request_stop();
     (void)writer.close();
     projectionFinished.notify();
-    renewalTimer.cancel();
+    heartbeatTimer.cancel();
     commandProbeTimer.cancel();
     configuration.clear();
     projectionFinished.close();
@@ -171,7 +171,6 @@ auto GatewayRuntime::runConnection(ruvia::upgraded_context& c, ruvia::websocket&
         session = GatewayProtocol::approveSession(session, nodeId, epoch);
     }
     const auto identity = GatewayProcessor::connectionIdentity(c, session.nodeId, session.epoch);
-    co_await GatewayProcessor::openSession(c, identity);
     auto ack = makeEnvelope(c, session);
     GatewayProtocol::helloAcknowledgement(session, input, ack, service::message::utcNowMilliseconds());
     auto* helloAck = ack.mutable_hello_ack();
@@ -185,7 +184,6 @@ auto GatewayRuntime::runConnection(ruvia::upgraded_context& c, ruvia::websocket&
         LOG_ERROR << "edge hello database time sample failed: " << error.what();
     }
     if (!sampleAvailable) {
-        co_await GatewayProcessor::closeSession(c, identity);
         co_await socket.close({ .code_ = ruvia::websocket_close_status::internal_error, .reason_ = "database time sample unavailable" });
         co_return;
     }
@@ -196,9 +194,9 @@ auto GatewayRuntime::runConnection(ruvia::upgraded_context& c, ruvia::websocket&
     auto live = std::make_shared<LiveSession>(c, socket, session, identity, scope);
     bool rejected = false;
     try {
+        co_await GatewayProcessor::openSession(c, identity);
         co_await send(socket, ack);
         const std::weak_ptr<LiveSession> weak = live;
-        GatewayProcessor::ConnectionRegistration registration(c, identity);
         SessionCallbacks callbacks{
             .wake = [weak](QueueSet queues) {
                 if (const auto current = weak.lock()) {
@@ -225,9 +223,9 @@ auto GatewayRuntime::runConnection(ruvia::upgraded_context& c, ruvia::websocket&
                 }
             },
         };
-        co_await registration.bind(c, std::move(callbacks));
+        co_await GatewayProcessor::bindSession(c, identity, std::move(callbacks));
         opening.reset();
-        scheduleRenewal(live);
+        armHeartbeatDeadline(live);
         // Reliable per-node queues may already contain work from while the
         // node was offline; connection establishment is itself a wakeup.
         live->queuesPending.set();
@@ -251,6 +249,9 @@ auto GatewayRuntime::runConnection(ruvia::upgraded_context& c, ruvia::websocket&
             }
             if (inbound == GatewayProtocol::Inbound::IgnorePendingHeartbeat) {
                 continue;
+            }
+            if (input.has_heartbeat()) {
+                armHeartbeatDeadline(live);
             }
             if (input.has_pong()) {
                 if (live->commandProbeNonce && input.pong().nonce() == live->commandProbeNonce) {
@@ -285,6 +286,14 @@ auto GatewayRuntime::runConnection(ruvia::upgraded_context& c, ruvia::websocket&
         LOG_ERROR << "edge session failed: node=" << identity.nodeId << " error=" << ruvia::exception_text(sessionFailure);
     }
     live->stop();
+    // 先撤销在线状态；在途事务和未发出的任务可以继续善后，但不能延长连接寿命。
+    try {
+        co_await GatewayProcessor::closeSession(c, identity);
+    } catch (...) {
+        if (!sessionFailure) {
+            sessionFailure = std::current_exception();
+        }
+    }
     try {
         co_await scope.join();
     } catch (...) {
@@ -298,13 +307,6 @@ auto GatewayRuntime::runConnection(ruvia::upgraded_context& c, ruvia::websocket&
         try {
             co_await socket.close({ .code_ = kProtocolError, .reason_ = "invalid envelope" });
         } catch (...) {
-            sessionFailure = std::current_exception();
-        }
-    }
-    try {
-        co_await GatewayProcessor::closeSession(c, identity);
-    } catch (...) {
-        if (!sessionFailure) {
             sessionFailure = std::current_exception();
         }
     }
@@ -487,30 +489,11 @@ void GatewayRuntime::armTimer(
     }
 }
 
-void GatewayRuntime::scheduleRenewal(const std::shared_ptr<LiveSession>& live) {
-    armTimer(live, live->renewalTimer, transport::probeInterval(), [](const auto& current) {
-        current->scope.spawn(maintainSession(current));
+void GatewayRuntime::armHeartbeatDeadline(const std::shared_ptr<LiveSession>& live) {
+    live->heartbeatTimer.cancel();
+    armTimer(live, live->heartbeatTimer, transport::heartbeatTimeout(), [](const auto& current) {
+        current->abort();
     });
-}
-
-auto GatewayRuntime::maintainSession(std::shared_ptr<LiveSession> live) -> ruvia::task<void> {
-    try {
-        const auto renewed = co_await GatewayProcessor::renewSession(live->context, live->identity);
-        if (!live->running()) {
-            co_return;
-        }
-        if (!renewed) {
-            live->abort();
-            co_return;
-        }
-        scheduleRenewal(live);
-    } catch (const std::exception& error) {
-        LOG_ERROR << "edge session maintenance failed: " << error.what();
-        live->abort();
-    } catch (...) {
-        LOG_ERROR << "edge session maintenance failed: unknown error";
-        live->abort();
-    }
 }
 
 void GatewayRuntime::trackInFlight(const std::shared_ptr<LiveSession>& live, InFlight& slot, const pb::Envelope& envelope) {

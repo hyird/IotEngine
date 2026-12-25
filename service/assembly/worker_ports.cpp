@@ -70,6 +70,7 @@ void installWorkerState(ruvia::application& app, const config::ProcessConfig& pr
             return std::make_unique<DeviceLoop>(context.loop_);
         });
     });
+    const auto sessions = std::make_shared<edge::SessionDirectory>();
     app.use_worker_state<ruvia::web_worker_ref>()
         .use_worker_state<std::optional<service::common::WorkerIdentity>>()
         .use_worker_state<std::shared_ptr<service::common::LivePort>>()
@@ -114,8 +115,8 @@ void installWorkerState(ruvia::application& app, const config::ProcessConfig& pr
         .use_worker_state<std::shared_ptr<gb28181::Directory>>([directory = links.gb] {
             return directory;
         })
-        .use_worker_state<std::shared_ptr<edge::SessionDirectory>>([directory = std::make_shared<edge::SessionDirectory>()] {
-            return directory;
+        .use_worker_state<std::shared_ptr<edge::SessionDirectory>>([sessions] {
+            return sessions;
         })
         .use_worker_state<common::CollectorPort>([routes = links.routes, snapshots = links.snapshots] {
             auto port = routes->port();
@@ -130,7 +131,9 @@ void installWorkerState(ruvia::application& app, const config::ProcessConfig& pr
         .use_worker_state<service::common::AccessControlPort>(&service::access::controlPort)
         .use_worker_state<service::common::CommandDispatchPort>(&service::command::dispatchPort)
         .use_worker_state<service::common::EdgeSnapshotPort>(&service::edge::snapshotPort)
-        .use_worker_state<service::common::EdgeNodePort>(&service::edge::nodePort)
+        .use_worker_state<service::common::EdgeNodePort>([sessions] {
+            return edge::nodePort(sessions);
+        })
         .use_worker_state<service::common::EdgeSerialPort>(&service::edge::serial_debug::serialPort)
         .use_worker_state<service::common::EdgeTerminalPort>(&service::edge::terminal_state::terminalPort)
         .use_worker_state<common::EdgeFirmwarePort>([signals = links.signals] {

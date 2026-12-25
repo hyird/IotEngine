@@ -26,6 +26,11 @@ SessionDirectory::Pending& SessionDirectory::Inbox::post(std::string_view nodeId
     return added->second;
 }
 
+bool SessionDirectory::connected(std::string_view nodeId) {
+    const std::lock_guard lock(mutex_);
+    return routes_.contains(nodeId);
+}
+
 void SessionDirectory::notify(SessionDispatcher& origin, std::string_view nodeId, Queue queue) {
     std::unique_lock lock(mutex_);
     const auto route = routes_.find(nodeId);
@@ -250,10 +255,11 @@ std::uint64_t SessionDispatcher::tryRegisterSession(const std::string& nodeId, s
     return 0;
 }
 
-void SessionDispatcher::unregisterSession(std::string_view nodeId, std::uint64_t epoch) noexcept {
+bool SessionDispatcher::unregisterSession(std::string_view nodeId, std::uint64_t epoch) noexcept {
     if (!directory_) {
-        return;
+        return false;
     }
+    bool removed = false;
     {
         std::lock_guard lock(directory_->mutex_);
         const auto route = directory_->routes_.find(nodeId);
@@ -261,12 +267,14 @@ void SessionDispatcher::unregisterSession(std::string_view nodeId, std::uint64_t
             directory_->unindex(nodeId, route->second);
             inbox_.nodes.erase(route->first);
             directory_->routes_.erase(route);
+            removed = true;
         }
     }
     const auto current = sessions_.find(nodeId);
     if (current != sessions_.end() && current->second.epoch == epoch) {
         sessions_.erase(current);
     }
+    return removed;
 }
 
 void SessionDispatcher::drain() {

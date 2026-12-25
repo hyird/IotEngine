@@ -1,19 +1,15 @@
 #include "service/modules/vpn/desktop/config.service.h"
 
 #include <array>
-#include <optional>
-#include <span>
 #include <utility>
-#include <vector>
 
 #include <ruvia/db_executor.h>
 #include <ruvia/db_pg_query.h>
 #include <ruvia/db_query.h>
 #include <ruvia/db_repository.h>
 #include <ruvia/entity_interop.h>
-#include <ruvia/redis_executor.h>
 
-#include "service/common/edge/edge.message.h"
+#include "service/common/edge/operations.port.h"
 #include "service/common/http/http.h"
 #include "service/common/vpn/vpn.message.h"
 #include "service/common/vpn/wireguard.h"
@@ -76,23 +72,12 @@ ruvia::task<ruvia::model_boxed_array<VpnDesktopDevice>> VpnDesktopConfigService:
     }
     queryBuilder.order_by(ruvia::db_expr::coalesce({ service::edge_node::entities::EdgeNodeEntity::column<"name">("edge").to_expr(), ruvia::db_expr::value("") })).add_order_by(service::edge_node::entities::EdgeNodeEntity::column<"id">("edge").asc());
     const auto rows = co_await queryBuilder.get_many<entities::DesktopDevice>();
-    std::vector<std::optional<std::string>> sessions;
-    if (!rows.empty()) {
-        std::vector<std::string> sessionKeys;
-        sessionKeys.reserve(rows.size());
-        std::vector<std::string_view> keyViews;
-        keyViews.reserve(rows.size());
-        for (const auto& row : rows) {
-            sessionKeys.push_back(service::message::edge::sessionKey(row.get<"id">()));
-            keyViews.push_back(sessionKeys.back());
-        }
-        sessions = co_await redis(c).mget(std::span<const std::string_view>(keyViews));
-    }
+    const auto& edge = common::requirePort<common::EdgeNodePort>(c, "Edge operation port is not registered");
     ruvia::model_boxed_array<VpnDesktopDevice> result;
     result.reserve(rows.size());
-    for (std::size_t index = 0; index < rows.size(); ++index) {
-        auto& device = result.emplace_back(ruvia::from_entity<VpnDesktopDevice>(rows[index]));
-        device.set<"online">(sessions[index].has_value());
+    for (const auto& row : rows) {
+        auto& device = result.emplace_back(ruvia::from_entity<VpnDesktopDevice>(row));
+        device.set<"online">(edge.connected(row.get<"id">()));
     }
     co_return result;
 }

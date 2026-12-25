@@ -69,7 +69,7 @@ class GatewayRuntime final {
         bool commandProbeReady{};
         std::chrono::steady_clock::time_point commandProbeConfirmedAt{};
         ruvia::worker_timer_registration commandProbeTimer;
-        ruvia::worker_timer_registration renewalTimer;
+        ruvia::worker_timer_registration heartbeatTimer;
         InFlight command;
         InFlight vpn;
 
@@ -112,9 +112,7 @@ class GatewayRuntime final {
         auto onExpiry
     );
 
-    static void scheduleRenewal(const std::shared_ptr<LiveSession>& live);
-
-    static ruvia::task<void> maintainSession(std::shared_ptr<LiveSession> live);
+    static void armHeartbeatDeadline(const std::shared_ptr<LiveSession>& live);
 
     static void trackInFlight(const std::shared_ptr<LiveSession>& live, InFlight& slot, const pb::Envelope& envelope);
 

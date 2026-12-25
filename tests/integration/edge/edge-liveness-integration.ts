@@ -16,13 +16,57 @@ import {
     issueAccessToken,
     until,
 } from '../../fixtures/integration/integration-helpers-fixture';
+import {
+    openSnapshotSubscription,
+    type SnapshotSubscription,
+} from '../../fixtures/live/sse-fixture';
 
 const db = new Bun.SQL(databaseUrl);
 const redis = new Bun.RedisClient(redisUrl);
 const deadlinesKey = 'iot:edge:session-deadlines';
+const heartbeatTimeoutMs = 8000;
 const seed = () => seedNode(db);
 type Probe = ReturnType<typeof connectProbe>;
 const probes: Probe[] = [];
+
+async function online(node: string, token: string) {
+    const response = await fetch(`${apiBase}/v1/edge-nodes/${node}`, {
+        headers: { Authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(3000),
+    });
+    assert.equal(response.status, 200);
+    return (await response.json()).data.status.online;
+}
+
+async function expectPresence(
+    stream: SnapshotSubscription,
+    node: string,
+    online: boolean,
+    initial = false
+) {
+    const pending = new Set(['nodes', 'detail', 'io']);
+    const end = performance.now() + 2000;
+    while (pending.size) {
+        const remaining = end - performance.now();
+        const missing = `missing online=${online} for ${[...pending]}`;
+        assert(remaining > 0, missing);
+        const event = await within(stream.next(), remaining, missing);
+        assert.notEqual(event.event, 'error', event.data);
+        if (!pending.has(event.event)) continue;
+        const { data, delta } = JSON.parse(event.data);
+        if (event.event === 'nodes') {
+            const rows = initial ? data : delta.upsert;
+            const row = rows.find((item: { id: string }) => item.id === node);
+            if (row?.status.online === online) pending.delete(event.event);
+        } else if (event.event === 'detail') {
+            assert.equal(data.id, node);
+            if (data.status.online === online) pending.delete(event.event);
+        } else if (data.online === online) {
+            if (!online) assert.equal(data.current, false);
+            pending.delete(event.event);
+        }
+    }
+}
 
 async function enrollmentChange() {
     const identity = await seed();
@@ -39,9 +83,9 @@ async function enrollmentChange() {
     probes.push(probe);
     await probe.expectOpen(probe.pending, 'waiting for pending enrollment', 4000);
     await probe.expectOpen(
-        probe.thirdPing,
-        'pending connection did not survive native probes',
-        9000
+        Promise.all([probe.thirdPing, Bun.sleep(heartbeatTimeoutMs + 300)]),
+        'pending connection was incorrectly subject to the formal heartbeat deadline',
+        heartbeatTimeoutMs + 2000
     );
     assert.equal(probe.acknowledged, false);
     assert.equal(await redis.send('GET', [probe.sessionKey]), null, 'pending node claimed a lease');
@@ -90,7 +134,7 @@ async function removeEnrollment() {
     assert.equal(await redis.send('GET', [probe.sessionKey]), null);
 }
 
-async function blockedTaskClaim() {
+async function blockedTaskClaim(disconnect: boolean) {
     const identity = await seed();
     const { node } = identity;
     const task = crypto.randomUUID();
@@ -106,7 +150,23 @@ async function blockedTaskClaim() {
         request.toString('hex'),
     ]);
     const delivered: Buffer[] = [];
+    let stream: SnapshotSubscription | undefined;
+    const token = await issueAccessToken(db);
     try {
+        if (disconnect) {
+            await redis.send('SET', [
+                `iot:edge:session:${node}`,
+                `1|0|${crypto.randomUUID()}`,
+                'EX',
+                '930',
+            ]);
+            assert.equal(await online(node, token), false, 'a stale lease revived a dead socket');
+            stream = await openSnapshotSubscription(
+                `/v1/edge-nodes/events?nodeId=${node}&io=true`,
+                token
+            );
+            await expectPresence(stream, node, false, true);
+        }
         await db.begin(async (tx) => {
             await tx`SELECT id FROM edge_task WHERE id=${task} FOR UPDATE`;
             const probe = connectProbe(identity, true);
@@ -125,12 +185,33 @@ async function blockedTaskClaim() {
                 'gateway never reached the task claim',
                 4000
             );
+            if (stream) await expectPresence(stream, node, true);
             await probe.heartbeat(22n);
             assert.deepEqual(delivered, [], 'gateway sent without a claim');
+            if (stream) {
+                probe.socket.terminate();
+                await Promise.all([
+                    within(probe.closed, 1000, 'probe did not terminate its socket'),
+                    until(
+                        async () => !(await redis.get(probe.sessionKey)),
+                        'disconnect failed to release the current lease before draining',
+                        1500
+                    ),
+                    expectPresence(stream, node, false),
+                ]);
+                assert.equal(
+                    await online(node, token),
+                    false,
+                    'offline waited for a task row lock'
+                );
+            }
         });
-        await until(() => delivered.length > 0, 'claim release missed queued task', 4000);
-        assert.deepEqual(delivered, [bytes(task)]);
+        if (!disconnect) {
+            await until(() => delivered.length > 0, 'claim release missed queued task', 4000);
+            assert.deepEqual(delivered, [bytes(task)]);
+        }
     } finally {
+        await stream?.close();
         await redis.send('DEL', [queue]);
         await db`DELETE FROM edge_task WHERE id=${task}`;
     }
@@ -334,6 +415,8 @@ async function verifySilentPeer(probe: Probe) {
 }
 
 try {
+    await blockedTaskClaim(false);
+    await blockedTaskClaim(true);
     await enrollmentChange();
     await removeEnrollment();
     await vpnExpiry();
@@ -360,7 +443,13 @@ try {
             probe.expectOpen(probe.helloAck, 'waiting for v6 HelloAck', 4000)
         )
     );
-    const [before] = await Promise.all([lease(pongOnly), lease(reporting), lease(silent)]);
+    const acknowledgedAt = performance.now();
+    const [before, reportingBefore] = await Promise.all([
+        lease(pongOnly),
+        lease(reporting),
+        lease(silent),
+    ]);
+    const token = await issueAccessToken(db);
 
     // Real WebSocket control frames; only the reporting client sends protobuf
     // heartbeats. Observe three native probes (the scaled 900s reporting span).
@@ -384,23 +473,43 @@ try {
         })(),
     ]);
 
-    const [after] = await Promise.all([lease(pongOnly), lease(reporting)]);
-    assert.equal(after.owner, before.owner, 'native keepalive changed the session owner');
+    const [quiet, after] = await Promise.all([lease(pongOnly), lease(reporting)]);
+    assert.deepEqual(quiet, before, 'native Pong renewed the application lease');
+    assert.equal(after.owner, reportingBefore.owner);
     assert(
-        after.deadline - before.deadline >= 2400,
-        'native keepalive did not renew the quiet session lease'
+        after.deadline > reportingBefore.deadline,
+        'application heartbeat did not renew the lease'
     );
-    for (const probe of [reporting, pongOnly]) {
-        assert.ifError(probe.failure);
-        assert.equal(
-            probe.socket.readyState,
-            WebSocket.OPEN,
-            'responsive session disconnected despite native Pong'
-        );
-    }
+    assert.equal(
+        await online(nodes[1].node, token),
+        true,
+        'missing first heartbeat before deadline'
+    );
+    // Neither an application probe response nor a capability report is a Heartbeat.
+    pongOnly.send(81, field(1, 1));
+    pongOnly.send(26, Buffer.alloc(0));
+    const expiresAt = acknowledgedAt + heartbeatTimeoutMs;
+    const expired = await within(
+        pongOnly.closed,
+        expiresAt + 1500 - performance.now(),
+        'native Pong kept an expired session online'
+    );
+    assert.ifError(pongOnly.failure);
+    assert(expired.at >= expiresAt - 250, 'application heartbeat deadline fired early');
+    await until(
+        async () =>
+            !(await online(nodes[1].node, token)) && !(await redis.get(pongOnly.sessionKey)),
+        'expired session retained online status or its lease',
+        1500
+    );
+    assert.equal(
+        await online(nodes[0].node, token),
+        true,
+        'valid heartbeat lost the current session'
+    );
     // Only a real enqueue notification or connection recovery may activate
     // these queues. The orphaned command must not even elicit a probe.
-    const { node } = nodes[1];
+    const { node } = nodes[0];
     const queues = [
         `iot:edge:config:${node}`,
         `iot:edge:terminal:in:${node}`,
@@ -433,17 +542,16 @@ try {
         ...queues,
         ...stale,
     ]);
-    await pongOnly.heartbeat(0x20_0000_0000_0012n);
-    await pongOnly.heartbeat(0x20_0000_0000_0013n);
+    await reporting.heartbeat(0x20_0000_0000_0012n);
+    await reporting.heartbeat(0x20_0000_0000_0013n);
     assert.equal(
         Number(await redis.send('EXISTS', queues)),
         queues.length,
         'status heartbeat swept idle downlink queues'
     );
 
-    // A replaced but still responsive peer must stop on its next renewal.
-    // Its late cleanup must neither release nor renew the new owner's lease.
-    const replacement = connectProbe(nodes[1], true);
+    // Takeover retires the old socket immediately, not on the next heartbeat.
+    const replacement = connectProbe(nodes[0], true);
     const unexpected: number[] = [];
     replacement.socket.on('message', (data: ArrayBuffer) => {
         const frame = decode(Buffer.from(data));
@@ -453,7 +561,9 @@ try {
     await replacement.expectOpen(replacement.helloAck, 'waiting for replacement HelloAck', 4000);
     const claimed = await lease(replacement);
     assert.notEqual(claimed.owner, after.owner, 'reconnect reused the old session identity');
-    await within(pongOnly.closed, 4000, 'replaced session kept renewing despite losing ownership');
+    await within(reporting.closed, 2000, 'replaced session stayed connected');
+    assert.ifError(reporting.failure);
+    assert.equal(await online(node, token), true, 'old close displaced the replacement');
     await until(
         async () => Number(await redis.send('EXISTS', queues)) === 0,
         'reconnect missed queued work',
@@ -471,12 +581,11 @@ try {
         claimed.owner,
         'old session disturbed its successor'
     );
-    await blockedTaskClaim();
     await takeoverDuringReceipt(false);
     await takeoverDuringReceipt(true);
     await configurationExpiry();
     console.log(
-        'PASS protocol v6 status reports, correlated HeartbeatAck, native Ping/Pong lease renewal, replacement and silent-peer expiry'
+        'PASS v6 enrollment, native probes, application heartbeat deadlines, takeover and immediate HTTP/SSE disconnect during a blocked claim'
     );
 } finally {
     for (const probe of probes) {

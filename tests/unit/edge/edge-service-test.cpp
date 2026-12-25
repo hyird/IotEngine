@@ -87,6 +87,9 @@ void testSessionDispatch() {
         co_return;
     });
     run(0, [&]() -> ruvia::task<void> {
+        if (!directory.connected("0") || directory.connected("missing")) {
+            throw std::runtime_error("edge presence did not follow the other worker's registered sessions");
+        }
         for (std::size_t i = 0; i < 1000; ++i) {
             directory.notify(dispatchers[0], "0", i % 2 ? Queue::Command : Queue::Terminal);
         }
@@ -151,12 +154,20 @@ void testSessionDispatch() {
         if (co_await signals[1]->wait({ .timeout_ = std::chrono::seconds(2) }) != ruvia::wait_status::value || replacements[1] != 1) {
             throw std::runtime_error("replaced edge connection kept accepting telemetry");
         }
-        dispatchers[1].unregisterSession("0", 1);
+        if (dispatchers[1].unregisterSession("0", 1) || !directory.connected("0")) {
+            throw std::runtime_error("retired edge worker reported its successor offline");
+        }
         directory.configurationChanged("link");
         directory.notify(dispatchers[1], "0", Queue::SerialDebug);
         co_return;
     });
     pool.loop(0).submit(drain(0)).take_value().take_value();
+    run(0, [&]() -> ruvia::task<void> {
+        if (!dispatchers[0].unregisterSession("0", 2) || directory.connected("0") || dispatchers[0].unregisterSession("0", 2)) {
+            throw std::runtime_error("current edge close did not withdraw presence exactly once");
+        }
+        co_return;
+    });
     for (std::size_t owner = 0; owner < dispatchers.size(); ++owner) {
         run(owner, [&]() -> ruvia::task<void> {
             dispatchers[owner].clear();

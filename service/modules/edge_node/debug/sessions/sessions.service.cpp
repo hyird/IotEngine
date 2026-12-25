@@ -88,7 +88,7 @@ RUVIA_MODEL(SerialCommandWire, RUVIA_REQUIRED_FIELD(id, ruvia::model_string), RU
 
 ruvia::task<std::string> nodeSession(debug::EventContext& c, std::string_view node) {
     auto current = co_await redis(c).get(message::edge::sessionKey(node));
-    if (!current) {
+    if (!current || !common::requirePort<common::EdgeNodePort>(c, "Edge operation port is not registered").connected(node)) {
         common::fail(kNodeOfflineErrorCode, "节点当前离线", 409);
     }
     co_return std::move(*current);
